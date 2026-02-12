@@ -1,5 +1,5 @@
 # dosfstools — Utilities for making and checking FAT filesystems
-{ mkDerivation, fetchurl, gcc, coreutils, make }:
+{ mkDerivation, fetchurl, make }:
 
 let version = "4.2"; in
 mkDerivation {
@@ -13,7 +13,7 @@ mkDerivation {
     hash = "sha256-ZJJu6/kAktyiGxQlmlMBt7mOexlD6KIBx9cmCEgJtSc=";
   };
 
-  buildDeps = [ gcc coreutils make ];
+  buildDeps = [ make ];
   runtimeDeps = [];
   propagatedDeps = [];
 
