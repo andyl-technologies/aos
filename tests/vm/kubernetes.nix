@@ -1,6 +1,6 @@
 # tests/vm/kubernetes.nix — Kubernetes component test
 #
-# Verifies containerd, kubelet, CNI plugins, required kernel modules,
+# Verifies containerd, kubelet, CNI plugins, required kernel features,
 # and Kubernetes-specific sysctl values on a k8s-worker image.
 #
 # Usage:
@@ -15,31 +15,27 @@
 
 let
   harness = import ../../lib/testing { inherit pkgs lib testTools; };
+  containerSupport = import ./checks/container-support.nix {
+    inherit (harness) mkCheck mkCheckGroup;
+  };
+  containerd = import ./checks/containerd.nix {
+    inherit (harness) mkCheck mkCheckGroup;
+  };
+  kubelet = import ./checks/kubelet.nix {
+    inherit (harness) mkCheck mkCheckGroup;
+  };
+  k8sNetworking = import ./checks/k8s-networking.nix {
+    inherit (harness) mkCheck mkCheckGroup;
+  };
 in
 harness.mkVMTest {
   name = "kubernetes";
-  system = systems.base;
+  system = systems.k8s-worker;
   timeout = 300;
-  testScript = ''
-    # --- Kernel capabilities for containers ---
-    # These kernel features are prerequisites for Kubernetes workloads.
-
-    # cgroups v2 is available
-    assert_success "test -d /sys/fs/cgroup" \
-      "cgroups filesystem is mounted"
-
-    # Kernel supports namespaces (needed for containers)
-    assert_success "test -f /proc/self/ns/pid" \
-      "PID namespaces available"
-
-    assert_success "test -f /proc/self/ns/net" \
-      "Network namespaces available"
-
-    assert_success "test -f /proc/self/ns/mnt" \
-      "Mount namespaces available"
-
-    # IP forwarding sysctl (kernel default)
-    assert_output_contains "cat /proc/sys/net/ipv4/ip_forward" "0" \
-      "IP forwarding sysctl is accessible"
-  '';
+  checks = [
+    containerSupport
+    containerd
+    kubelet
+    k8sNetworking
+  ];
 }
