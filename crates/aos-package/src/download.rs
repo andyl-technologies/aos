@@ -373,8 +373,11 @@ mod tests {
             url: "https://registry.aos.dev/core".into(),
             priority: 500,
             enabled: true,
-            pin: None,
+            commit: None,
             branch: None,
+            tag: None,
+            version: None,
+            pin: None,
             signing: None,
         };
         assert_eq!(resolve_mirror(&reg), "https://registry.aos.dev/core/nar");
@@ -387,8 +390,11 @@ mod tests {
             url: "https://registry.aos.dev/core/".into(),
             priority: 500,
             enabled: true,
-            pin: None,
+            commit: None,
             branch: None,
+            tag: None,
+            version: None,
+            pin: None,
             signing: None,
         };
         assert_eq!(resolve_mirror(&reg), "https://registry.aos.dev/core/nar");
