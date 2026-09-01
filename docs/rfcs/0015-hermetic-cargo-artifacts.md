@@ -1,4 +1,4 @@
-# RFC-0014: Hermetic Cargo artifact graphs and parallel Rust testing
+# RFC-0015: Hermetic Cargo artifact graphs and parallel Rust testing
 
 - Status: Implemented
 - Date: 2026-08-21
