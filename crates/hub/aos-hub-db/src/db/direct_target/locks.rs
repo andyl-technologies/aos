@@ -378,7 +378,9 @@ impl DirectAuthorityBatch<'_> {
                 .direct_topology_locks(&self.record.admission.placements)
                 .await?,
         );
-        locks.extend(self.db.direct_target_dependency_locks(self.record).await?);
+        if self.evaluates_pointer_barrier(statements)? {
+            locks.extend(self.db.direct_target_dependency_locks(self.record).await?);
+        }
         let mut statements = statements.to_vec();
         if shared {
             for statement in locks.iter_mut().chain(&mut statements) {
@@ -403,5 +405,25 @@ impl DirectAuthorityBatch<'_> {
             self.db.invalidate_direct_dependency_plan();
         }
         result
+    }
+
+    /// Reports whether `statements` evaluate this publication's pointer barrier.
+    ///
+    /// The immutable dependency set is locked only to hold the barrier's
+    /// inputs still between its evaluation and commit. A transaction that never
+    /// evaluates the barrier relies on none of those rows, so it does not lock
+    /// every immutable object of the publication. The barrier is recognized by
+    /// its exact fence statement for this original's publication.
+    fn evaluates_pointer_barrier(&self, statements: &[CheckedStatement]) -> Result<bool> {
+        let crate::direct_upload::DirectUploadTarget::PublicationObject { publication_id, .. } =
+            &self.record.admission.intent.target
+        else {
+            return Ok(false);
+        };
+        let barrier = Database::direct_publication_phase_fence(publication_id, true)?;
+        Ok(statements.iter().any(|statement| {
+            statement.statement.sql == barrier.statement.sql
+                && statement.statement.params == barrier.statement.params
+        }))
     }
 }
