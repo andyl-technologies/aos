@@ -99,30 +99,24 @@ async fn upload_with_coordinator(
                 !object.verified && (object.kind == "mutable_pointer") == mutable_pointers
             })
             .collect();
-        if mutable_pointers
-            && !selected.is_empty()
-            && selected.iter().all(|object| {
-                u64::try_from(object.byte_size).is_ok_and(|size| size <= coordinator.part_size())
-            })
-        {
-            coordinator
-                .stage_metadata_batches(selected, |object| {
-                    admit_file(
-                        root,
-                        publication_id,
-                        &declared,
-                        object,
-                        coordinator.part_size(),
-                    )
-                })
-                .await?;
-            staged = true;
-            continue;
+        let mut single_part = Vec::new();
+        let mut multipart = Vec::new();
+        for object in selected {
+            let byte_size = u64::try_from(object.byte_size)
+                .context("publication direct object size is invalid")?;
+            if byte_size <= coordinator.part_size() {
+                single_part.push(object);
+            } else {
+                multipart.push(object);
+            }
         }
-
-        let mut pending = selected.into_iter().peekable();
         let mut staged_class = false;
 
+        // Multipart objects keep descriptor-budgeted waves and their serial
+        // bulk lane. Single-part objects, usually nearly all of them, stream
+        // through lazily admitted batches instead, so no batch waits for the
+        // slowest member of a fixed wave and source hashing overlaps uploads.
+        let mut pending = multipart.into_iter().peekable();
         while pending.peek().is_some() {
             let mut files = Vec::new();
             let mut budget = SourceWaveBudget::default();
@@ -147,9 +141,31 @@ async fn upload_with_coordinator(
                 pending.next();
             }
             coordinator.stage(files).await?;
-            staged = true;
             staged_class = true;
         }
+
+        if !single_part.is_empty() {
+            let prepare = |object| {
+                admit_file(
+                    root,
+                    publication_id,
+                    &declared,
+                    object,
+                    coordinator.part_size(),
+                )
+            };
+            if mutable_pointers {
+                coordinator
+                    .stage_metadata_batches(single_part, prepare)
+                    .await?;
+            } else {
+                coordinator
+                    .stage_single_part_batches(single_part, prepare)
+                    .await?;
+            }
+            staged_class = true;
+        }
+        staged |= staged_class;
 
         if staged_class && !mutable_pointers && (immutable_only || has_pending_pointers) {
             // Native admits pointers only after every immutable dependency is

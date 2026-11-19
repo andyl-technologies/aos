@@ -1,8 +1,10 @@
-//! Admits replacement metadata batches only when prior descriptor custody ends.
+//! Admits replacement single-part batches only when prior descriptor custody ends.
 //!
 //! Batch descriptions carry no admitted sources. At most eight batches own
 //! sources concurrently, with at most 64 descriptors across those batches.
 //! Provider streams retain the coordinator's existing shared capacity limits.
+//! A finished batch frees its position for the next one immediately, so no
+//! batch waits for the slowest neighbor of a fixed wave.
 
 use std::future::Future;
 
@@ -16,10 +18,8 @@ use super::{
 impl DirectUploadCoordinator {
     /// Stages single-part metadata through lazily admitted bounded batches.
     ///
-    /// The preparer opens one original source per description. Descriptions may
-    /// cover the full inventory; source descriptors are retained only by active
-    /// batches. Every dispatched batch drains after a preparation or staging
-    /// failure, and no new batch starts after that failure is observed.
+    /// This is [`Self::stage_single_part_batches`] restricted to metadata: it
+    /// additionally refuses any Content source.
     ///
     /// # Errors
     /// Returns preparation or staging errors, or refuses a content source,
@@ -34,16 +34,47 @@ impl DirectUploadCoordinator {
         Fut: Future<Output = Result<DirectStageFile, E>>,
         E: From<DirectClientError>,
     {
+        let prepare = &prepare;
+        self.stage_single_part_batches(descriptions, |description| async move {
+            let file = prepare(description).await?;
+            if file.phase == DirectDependencyPhase::Content {
+                return Err(DirectClientError::Invalid.into());
+            }
+            Ok(file)
+        })
+        .await
+    }
+
+    /// Stages single-part files of any phase through lazily admitted batches.
+    ///
+    /// The preparer opens one original source per description. Descriptions may
+    /// cover the full inventory; source descriptors are retained only by active
+    /// batches. Every dispatched batch drains after a preparation or staging
+    /// failure, and no new batch starts after that failure is observed.
+    /// Retained completions are resent in the background meanwhile, as in
+    /// [`Self::stage`].
+    ///
+    /// # Errors
+    /// Returns preparation or staging errors, or refuses a multipart source or
+    /// invalid advertised batch geometry.
+    pub async fn stage_single_part_batches<T, F, Fut, E>(
+        &self,
+        descriptions: Vec<T>,
+        prepare: F,
+    ) -> Result<(), E>
+    where
+        F: Fn(T) -> Fut,
+        Fut: Future<Output = Result<DirectStageFile, E>>,
+        E: From<DirectClientError>,
+    {
         let batch_items = self.capabilities.maximum_batch_items as usize;
         let prepare = &prepare;
-        run_batches(
+        let staging = run_batches(
             descriptions,
             batch_items,
             |description| async move {
                 let file = prepare(description).await?;
-                if file.phase == DirectDependencyPhase::Content
-                    || file.source.byte_size() > file.source.part_size()
-                {
+                if file.source.byte_size() > file.source.part_size() {
                     return Err(DirectClientError::Invalid.into());
                 }
                 Ok(file)
@@ -51,8 +82,8 @@ impl DirectUploadCoordinator {
             // A control-byte limit may split this admitted batch again. Keep
             // those pieces serial so nested scheduling cannot multiply slots.
             |files| async move { self.stage_with_parallelism(files, 1).await.map_err(E::from) },
-        )
-        .await
+        );
+        self.with_background_completion(staging).await
     }
 }
 
