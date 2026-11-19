@@ -411,55 +411,99 @@ pub(crate) async fn admit_read(env: &Env, job: &VerificationJob) -> Result<()> {
     admit_read_observed(env, job, None).await
 }
 
-/// Preserves the original admission decision while observing fixture failure boundaries.
+/// Admits the original immutable read, resuming an exact retained admission.
+///
+/// While the original is still eligible, a fresh admission comes first: its
+/// Begin admits the read, resumes an identical retained pending read or
+/// replays its terminal receipt. Probing for a retained read before that would
+/// cost two journal turns that every first enqueue refuses. After eligibility
+/// ends, or when the fresh admission is refused, only the exact read admitted
+/// under the original guard can be resumed.
 ///
 /// # Errors
 ///
-/// Returns the existing original, recovery or fresh-admission error unchanged.
+/// Returns the fresh-admission error when neither path admits the read.
 pub(crate) async fn admit_read_observed(
     env: &Env,
     job: &VerificationJob,
     diagnostics: Option<&Diagnostics>,
 ) -> Result<()> {
-    if let ClosedStage::External { result } = &job.closed {
-        if let Some(diagnostics) = diagnostics {
-            diagnostics.begin_recovery();
-        }
-        let operation_id = step_id(
-            &job.admission,
-            job.placement_id,
-            &job.complete.operation_id,
-            "verify-stage",
-        )?;
-        let operation = external_verification_operation(result)?;
-        let recovery = crate::external_object::prepare_stage_read_recovery(
+    let ClosedStage::External { result } = &job.closed else {
+        return Ok(());
+    };
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.begin_recovery();
+    }
+    let operation_id = step_id(
+        &job.admission,
+        job.placement_id,
+        &job.complete.operation_id,
+        "verify-stage",
+    )?;
+    let operation = external_verification_operation(result)?;
+    let admit_fresh = || {
+        admit_fresh_read(
             env,
-            &job.admission,
-            job.placement_id,
+            job,
             operation_id.clone(),
             operation.clone(),
             diagnostics,
         )
-        .await;
-        let needs_fresh = qualification_failure::needs_fresh(diagnostics, &recovery);
-        drop(recovery);
-        if needs_fresh {
-            qualification_failure::enter(diagnostics, EnqueuePhase::FallbackPreparation);
-            let work = crate::external_object::prepare_stage_request(
-                env,
-                &job.admission,
-                job.placement_id,
-                operation_id,
-                operation,
-            )
-            .await?;
-            // Queue delay never creates a new post-expiry read admission. Only
-            // the exact read admitted under the original guard can be resumed.
-            qualification_failure::enter(diagnostics, EnqueuePhase::FallbackBegin);
-            crate::external_object::admit_stage_read(env, &work).await?;
+    };
+
+    // The guard repeats this eligibility check under its CAS; this local
+    // reading only selects which admission to try first.
+    let eligible =
+        aos_hub_model::clock::now_unix_secs() < i64::try_from(job.admission.expires_at.get())?;
+    let fresh = if eligible {
+        match admit_fresh().await {
+            Ok(()) => return Ok(()),
+            Err(error) => Some(error),
         }
+    } else {
+        None
+    };
+
+    let recovery = crate::external_object::prepare_stage_read_recovery(
+        env,
+        &job.admission,
+        job.placement_id,
+        operation_id.clone(),
+        operation.clone(),
+        diagnostics,
+    )
+    .await;
+    let needs_fresh = qualification_failure::needs_fresh(diagnostics, &recovery);
+    drop(recovery);
+    match (needs_fresh, fresh) {
+        (false, _) => Ok(()),
+        (true, Some(error)) => Err(error),
+        (true, None) => admit_fresh().await,
     }
-    Ok(())
+}
+
+/// Prepares and begins a fresh admission of the original immutable read.
+///
+/// Queue delay never creates a new post-expiry read admission: an expired
+/// original prepares no lease, and the guard refuses its Begin.
+async fn admit_fresh_read(
+    env: &Env,
+    job: &VerificationJob,
+    operation_id: String,
+    operation: ExternalStageOperation,
+    diagnostics: Option<&Diagnostics>,
+) -> Result<()> {
+    qualification_failure::enter(diagnostics, EnqueuePhase::FallbackPreparation);
+    let work = crate::external_object::prepare_stage_request(
+        env,
+        &job.admission,
+        job.placement_id,
+        operation_id,
+        operation,
+    )
+    .await?;
+    qualification_failure::enter(diagnostics, EnqueuePhase::FallbackBegin);
+    crate::external_object::admit_stage_read(env, &work).await
 }
 
 /// Uses the same source integrity and capacity path for an isolated admitted fixture.
