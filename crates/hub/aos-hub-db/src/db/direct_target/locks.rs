@@ -365,6 +365,15 @@ impl DirectAuthorityBatch<'_> {
     }
 
     async fn run(&self, statements: &[CheckedStatement], shared: bool) -> Result<()> {
+        let mut transaction = DirectTransaction::default();
+        self.plan(statements, shared)
+            .await?
+            .append_to(&mut transaction);
+        self.db.run_direct_plan(&transaction.plan).await
+    }
+
+    /// Builds this original's authority locks and statements without executing them.
+    async fn plan(&self, statements: &[CheckedStatement], shared: bool) -> Result<DirectPlan> {
         let mut locks = self
             .db
             .direct_owner_locks(
@@ -387,24 +396,7 @@ impl DirectAuthorityBatch<'_> {
                 statement.share_postgres_authority();
             }
         }
-        let mut plan = locks.clone();
-        // Native authority plans use these same lock builders. Keep each exact
-        // row lock once, but never deduplicate eligibility or target mutations.
-        for statement in &statements {
-            if !locks.iter().any(|held| {
-                held.statement.sql == statement.statement.sql
-                    && held.statement.params == statement.statement.params
-                    && held.expected_rows == statement.expected_rows
-                    && held.postgres_lock_sql == statement.postgres_lock_sql
-            }) {
-                plan.push(statement.clone());
-            }
-        }
-        let result = self.db.backend.checked_batch(&plan).await;
-        if result.is_err() {
-            self.db.invalidate_direct_dependency_plan();
-        }
-        result
+        Ok(DirectPlan { locks, statements })
     }
 
     /// Reports whether `statements` evaluate this publication's pointer barrier.
@@ -425,5 +417,86 @@ impl DirectAuthorityBatch<'_> {
             statement.statement.sql == barrier.statement.sql
                 && statement.statement.params == barrier.statement.params
         }))
+    }
+}
+
+/// One original's authority locks and its eligibility and mutation statements.
+struct DirectPlan {
+    locks: Vec<CheckedStatement>,
+    statements: Vec<CheckedStatement>,
+}
+
+impl DirectPlan {
+    /// Appends this plan to a transaction, keeping each exact row lock once.
+    ///
+    /// Native authority plans use these same lock builders, and originals of
+    /// one group share their owner, parent and dependency rows. A statement
+    /// identical to a lock already held earlier in the transaction is skipped,
+    /// so shared rows keep their first, globally consistent position.
+    /// Eligibility and target mutations are never deduplicated.
+    fn append_to(self, transaction: &mut DirectTransaction) {
+        let held = |transaction: &DirectTransaction, statement: &CheckedStatement| {
+            transaction.locks.iter().any(|held| {
+                held.statement.sql == statement.statement.sql
+                    && held.statement.params == statement.statement.params
+                    && held.expected_rows == statement.expected_rows
+                    && held.postgres_lock_sql == statement.postgres_lock_sql
+            })
+        };
+        let first = transaction.locks.len();
+        for lock in self.locks {
+            // A single original keeps its complete lock prefix, as before.
+            if first == 0 || !held(transaction, &lock) {
+                transaction.plan.push(lock.clone());
+                transaction.locks.push(lock);
+            }
+        }
+        for statement in self.statements {
+            if !held(transaction, &statement) {
+                transaction.plan.push(statement);
+            }
+        }
+    }
+}
+
+/// Statements of one transaction and the authority locks it already holds.
+#[derive(Default)]
+struct DirectTransaction {
+    plan: Vec<CheckedStatement>,
+    locks: Vec<CheckedStatement>,
+}
+
+impl Database {
+    async fn run_direct_plan(&self, plan: &[CheckedStatement]) -> Result<()> {
+        let result = self.backend.checked_batch(plan).await;
+        if result.is_err() {
+            self.invalidate_direct_dependency_plan();
+        }
+        result
+    }
+
+    /// Commits several originals' exclusive plans in one transaction.
+    ///
+    /// Each original contributes exactly the plan its own
+    /// [`DirectAuthorityBatch::checked_batch`] would run. Rows shared by the
+    /// group, such as owner, publication and immutable dependency locks, are
+    /// locked and checked once, so the transaction holds them for one lock
+    /// acquisition rather than one per original. The group commits or rolls
+    /// back as a whole.
+    ///
+    /// # Errors
+    /// Returns the first plan, eligibility or SQL failure; nothing commits.
+    pub(crate) async fn checked_direct_group(
+        &self,
+        group: &[(&DirectUploadSessionRecord, Vec<CheckedStatement>)],
+    ) -> Result<()> {
+        let mut transaction = DirectTransaction::default();
+        for (record, statements) in group {
+            self.direct_batch(record)
+                .plan(statements, false)
+                .await?
+                .append_to(&mut transaction);
+        }
+        self.run_direct_plan(&transaction.plan).await
     }
 }

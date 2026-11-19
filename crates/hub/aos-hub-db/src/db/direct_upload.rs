@@ -28,7 +28,11 @@ mod tests;
 
 mod abort;
 mod baseline;
+mod commit;
 mod load;
+
+pub use commit::DirectCommit;
+use commit::validate_final_guards;
 
 /// Canonical SQL owner resolved by current target authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,145 +507,6 @@ impl Database {
             ])
             .await
     }
-
-    pub async fn commit_direct_upload(
-        &self,
-        deployment: &str,
-        record: &DirectUploadSessionRecord,
-        evidence: &DirectCompletionEvidence,
-        final_guards: &[DirectFinalGuardRecord],
-        mut target_statements: Vec<CheckedStatement>,
-        now: i64,
-    ) -> Result<()> {
-        let observation =
-            crate::application_body_observation::sql_projection::dynamic::Started::new();
-        evidence.validate_against(&record.admission, deployment)?;
-        let complete = record
-            .complete_intent
-            .as_ref()
-            .context("direct complete original unavailable")?;
-        ensure!(
-            complete.operation_id == evidence.operation_id,
-            "direct commit original operation mismatch"
-        );
-        validate_final_guards(
-            &record.admission,
-            complete,
-            evidence,
-            final_guards,
-            deployment,
-        )?;
-        if let Some(original) = &record.completion_evidence {
-            ensure!(
-                original == evidence && record.final_guards == final_guards,
-                DirectUploadRefusal {
-                    code: DirectItemErrorCode::Conflict
-                }
-            );
-            if let Some(observation) = observation {
-                observation.direct_commit(deployment, record, evidence, final_guards, None);
-            }
-            return Ok(());
-        }
-        ensure!(
-            record.state == DirectSessionState::StagedVerified
-                && record.stage_evidence.is_some()
-                && !target_statements.is_empty()
-                && record.baselines.len() == record.admission.placements.len()
-                && target_statements
-                    .iter()
-                    .any(|statement| statement.expected_rows == Some(1)),
-            "direct atomic target commit unavailable"
-        );
-        for (guard, baseline) in final_guards.iter().zip(&record.baselines) {
-            ensure!(
-                guard.reservation == baseline.binding,
-                "direct final original reservation changed"
-            );
-        }
-        let stage = record
-            .stage_evidence
-            .as_ref()
-            .context("direct stage original unavailable")?;
-        ensure!(
-            stage.projection == evidence.projection
-                && stage.placements.len() == evidence.placements.len(),
-            "direct final projection changed"
-        );
-        for (source, final_object) in stage.placements.iter().zip(&evidence.placements) {
-            ensure!(
-                source.manifest == final_object.manifest
-                    && source.staging_incarnation == final_object.staging_incarnation,
-                "direct final original stage changed"
-            );
-        }
-
-        // Fresh independent final verification settles originals after expiry
-        // without authorizing another provider effect.
-        let mut statements = self.direct_publication_accounting_prefix(record).await?;
-        statements.push(current_guard_with_recovery(record, now, true)?);
-        statements.append(&mut target_statements);
-        statements.push(Statement::new(
-            "INSERT INTO direct_upload_completion_receipts
-               (deployment_id, session_id, operation_id, logical_fingerprint,
-                evidence_digest, evidence_json, final_guards_json, committed_at, resulting_resource_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            vals![deployment, evidence.session_id, evidence.operation_id,
-                evidence.logical_fingerprint, digest(evidence)?, canonical(evidence)?,
-                canonical(&final_guards)?, now,
-                integer(record.resource_version)?.checked_add(1)
-                    .context("direct resource version exhausted")?],
-        ).expecting(1));
-        statements.push(
-            Statement::new(
-                "UPDATE direct_upload_sessions SET state = 'committed', completed_at = ?4,
-               updated_at = ?4, resource_version = resource_version + 1
-             WHERE deployment_id = ?1 AND session_id = ?2 AND resource_version = ?3
-               AND state = 'staged_verified'",
-                vals![
-                    deployment,
-                    evidence.session_id,
-                    integer(record.resource_version)?,
-                    now
-                ],
-            )
-            .expecting(1),
-        );
-        self.direct_batch(&record)
-            .checked_batch(&statements)
-            .await?;
-        if let Some(observation) = observation {
-            observation.direct_commit(
-                deployment,
-                record,
-                evidence,
-                final_guards,
-                Some(&statements),
-            );
-        }
-        Ok(())
-    }
-}
-
-fn validate_final_guards(
-    admission: &DirectUploadAdmission,
-    complete: &DirectCompleteRequest,
-    evidence: &DirectCompletionEvidence,
-    guards: &[DirectFinalGuardRecord],
-    deployment: &str,
-) -> Result<()> {
-    ensure!(
-        guards.len() == admission.placements.len(),
-        "direct final receipt required set changed"
-    );
-    for (guard, placement) in guards.iter().zip(&admission.placements) {
-        guard.validate_for(admission, complete, evidence, deployment)?;
-        ensure!(
-            guard.selected.manifest.placement == placement.public_ref(deployment)?,
-            "direct final receipt destination order changed"
-        );
-    }
-    Ok(())
 }
 
 fn current_guard(record: &DirectUploadSessionRecord, now: i64) -> Result<CheckedStatement> {

@@ -344,24 +344,38 @@ async fn target_mutation_and_terminal_receipt_roll_back_together_on_failed_cas()
 
     let settlement =
         Database::complete_cache_write_ticket_statements("cache-single-pre", 2, 14).unwrap();
-    let (committed_result, projection) =
+    let guards = [guard.clone()];
+    let (committed_results, projection) =
         crate::application_body_observation::observe_with_sql_projection(async {
-            let result = db
-                .commit_direct_upload(
-                    "deployment",
-                    &record,
-                    &evidence,
-                    &[guard.clone()],
-                    settlement,
-                    14,
-                )
-                .await;
+            // The stale original refuses the shared transaction. Its valid
+            // neighbor then commits alone instead of being refused with it.
+            let commits = [
+                DirectCommit {
+                    record: &stale,
+                    evidence: &evidence,
+                    final_guards: &guards,
+                    target_statements: vec![Statement::new(
+                        "UPDATE org_usage SET used_bytes = 99 WHERE org_id = 1",
+                        vec![],
+                    )
+                    .expecting(1)],
+                },
+                DirectCommit {
+                    record: &record,
+                    evidence: &evidence,
+                    final_guards: &guards,
+                    target_statements: settlement,
+                },
+            ];
+            let results = db.commit_direct_uploads("deployment", &commits, 14).await;
             crate::application_body_observation::confirm_sql_constructor(
                 "direct_logical_validated",
             );
-            result
+            results
         })
         .await;
+    let [stale_result, committed_result] = <[_; 2]>::try_from(committed_results).unwrap();
+    assert!(stale_result.is_err());
     committed_result.unwrap();
     let projection = serde_json::to_value(projection.unwrap()).unwrap();
     let checkpoints = projection["checkpoints"].as_array().unwrap();

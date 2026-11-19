@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::{ensure, Context as _, Result};
 use futures_util::{stream, StreamExt};
 
-use aos_hub_db::db::{Database, DirectUploadSessionRecord};
+use aos_hub_db::db::{Database, DirectCommit, DirectUploadSessionRecord};
 use aos_hub_db::direct_upload::*;
 use aos_hub_model::auth::jwt::Claims;
 
@@ -473,7 +473,7 @@ impl DirectUploadService {
                                     "direct terminal replay changed"
                                 );
                                 self.refresh_time(claims, context, now)?;
-                                return Ok(record);
+                                return Ok(FinalCommit::Retained(record));
                             }
                             ensure!(
                                 guards.len() == record.admission.placements.len(),
@@ -490,48 +490,23 @@ impl DirectUploadService {
                             let statements = authority
                                 .verify_final(claims, context, &record, item, &guards, now)
                                 .await?;
-                            let now = self.refresh_time(claims, context, now)?;
-                            let expires_at = context.expires_at.get()
-                                .min(u64::try_from(claims.exp)?);
-                            let remaining = expires_at.checked_sub(u64::try_from(now)?)
-                                .filter(|seconds| *seconds > 0)
-                                .context("direct final SQL authority expired")?;
-                            // A blocked SQL transaction cannot outlive the exact
-                            // lookup or authenticated claims window. Cancellation provides no
-                            // settlement assertion; exact retained replay resolves
-                            // a possibly committed result after the reply is lost.
-                            let transaction = self.db.commit_direct_upload(
-                                &context.deployment_id,
-                                &record,
-                                item,
-                                &guards,
+                            Ok(FinalCommit::Verified {
+                                session,
+                                record,
+                                guards,
                                 statements,
-                                now,
-                            );
-                            let deadline = aos_hub_model::clock::sleep(
-                                std::time::Duration::from_secs(remaining),
-                            );
-                            futures_util::pin_mut!(transaction, deadline);
-                            match futures_util::future::select(transaction, deadline).await {
-                                futures_util::future::Either::Left((result, _)) => result?,
-                                futures_util::future::Either::Right(((), _)) => {
-                                    anyhow::bail!("direct final SQL outcome unavailable at authority deadline");
-                                }
-                            }
-                            // Both futures can become ready before a delayed executor
-                            // polls select. A SQL result never extends reply authority.
-                            let after_commit = self.refresh_time(claims, context, now)?;
-                            let committed = self.load_owned(context, &session, &actor).await?;
-                            self.refresh_time(claims, context, after_commit)?;
-                            Ok(committed)
+                            })
                         }
                         .await;
                         (item, result)
                     })
                     .collect::<Vec<_>>();
-                let results = stream::iter(work)
+                let verified = stream::iter(work)
                     .buffered(MAX_AUTHORITY_ITEM_CONCURRENCY)
                     .collect::<Vec<_>>()
+                    .await;
+                let results = self
+                    .commit_verified(claims, context, actor, verified, now)
                     .await;
                 for (item, result) in results {
                     // A different batch item may have waited after this one loaded
@@ -606,6 +581,110 @@ impl DirectUploadService {
         Ok(reply)
     }
 
+    /// Commits every freshly verified original of one Commit request together.
+    ///
+    /// Verified originals share one SQL transaction, so their owner,
+    /// publication and dependency rows are locked once for the request. A
+    /// blocked transaction cannot outlive the earliest exact lookup or
+    /// authenticated claims window among them. Cancellation provides no
+    /// settlement assertion; exact retained replay resolves a possibly
+    /// committed result after the reply is lost.
+    async fn commit_verified<'a>(
+        &self,
+        claims: &Claims,
+        context: &DirectRequestContext,
+        actor: &DirectActorSlot,
+        verified: Vec<(&'a DirectCompletionEvidence, Result<FinalCommit>)>,
+        now: i64,
+    ) -> Vec<(&'a DirectCompletionEvidence, Result<DirectUploadSessionRecord>)> {
+        let commits: Vec<_> = verified
+            .iter()
+            .filter_map(|(item, result)| match result {
+                Ok(FinalCommit::Verified {
+                    record,
+                    guards,
+                    statements,
+                    ..
+                }) => Some(DirectCommit {
+                    record,
+                    evidence: item,
+                    final_guards: guards,
+                    target_statements: statements.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        let mut outcomes = if commits.is_empty() {
+            Vec::new()
+        } else {
+            match self.commit_before_deadline(claims, context, &commits, now).await {
+                Ok(outcomes) => outcomes,
+                Err(error) => commits
+                    .iter()
+                    .map(|_| Err(anyhow::anyhow!("{error:#}")))
+                    .collect(),
+            }
+        }
+        .into_iter();
+
+        let mut results = Vec::with_capacity(verified.len());
+        for (item, result) in verified {
+            let result = match result {
+                Ok(FinalCommit::Retained(record)) => Ok(record),
+                Ok(FinalCommit::Verified { session, .. }) => match outcomes.next() {
+                    Some(Ok(())) => self.reload_committed(claims, context, &session, actor, now).await,
+                    Some(Err(error)) => Err(error),
+                    None => Err(anyhow::anyhow!("direct final SQL outcome absent")),
+                },
+                Err(error) => Err(error),
+            };
+            results.push((item, result));
+        }
+        results
+    }
+
+    async fn commit_before_deadline(
+        &self,
+        claims: &Claims,
+        context: &DirectRequestContext,
+        commits: &[DirectCommit<'_>],
+        now: i64,
+    ) -> Result<Vec<Result<()>>> {
+        let now = self.refresh_time(claims, context, now)?;
+        let expires_at = context.expires_at.get().min(u64::try_from(claims.exp)?);
+        let remaining = expires_at
+            .checked_sub(u64::try_from(now)?)
+            .filter(|seconds| *seconds > 0)
+            .context("direct final SQL authority expired")?;
+        let transaction = self
+            .db
+            .commit_direct_uploads(&context.deployment_id, commits, now);
+        let deadline = aos_hub_model::clock::sleep(std::time::Duration::from_secs(remaining));
+        futures_util::pin_mut!(transaction, deadline);
+        match futures_util::future::select(transaction, deadline).await {
+            futures_util::future::Either::Left((outcomes, _)) => Ok(outcomes),
+            futures_util::future::Either::Right(((), _)) => {
+                anyhow::bail!("direct final SQL outcome unavailable at authority deadline")
+            }
+        }
+    }
+
+    async fn reload_committed(
+        &self,
+        claims: &Claims,
+        context: &DirectRequestContext,
+        session: &DirectSessionRef,
+        actor: &DirectActorSlot,
+        now: i64,
+    ) -> Result<DirectUploadSessionRecord> {
+        // Both futures can become ready before a delayed executor polls
+        // select. A SQL result never extends reply authority.
+        let after_commit = self.refresh_time(claims, context, now)?;
+        let committed = self.load_owned(context, session, actor).await?;
+        self.refresh_time(claims, context, after_commit)?;
+        Ok(committed)
+    }
+
     fn refresh_time(
         &self,
         claims: &Claims,
@@ -651,6 +730,19 @@ impl DirectUploadService {
         );
         Ok(record)
     }
+}
+
+/// One Commit original after independent final verification.
+enum FinalCommit {
+    /// The exact terminal receipt is already retained.
+    Retained(DirectUploadSessionRecord),
+    /// Fresh final verification produced the target commit plan.
+    Verified {
+        session: DirectSessionRef,
+        record: DirectUploadSessionRecord,
+        guards: Vec<DirectFinalGuardRecord>,
+        statements: Vec<aos_hub_db::backend::CheckedStatement>,
+    },
 }
 
 fn append_record(
