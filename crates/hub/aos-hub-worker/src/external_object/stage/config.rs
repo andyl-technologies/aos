@@ -259,7 +259,7 @@ fn contained(prefix: &str, key: &str) -> bool {
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static VALIDATED: super::super::config::ValidatedCache<(String, String), Config> =
+    static VALIDATED: crate::validated_cache::ValidatedCache<(String, String), Config> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -280,7 +280,7 @@ pub(super) fn configured(env: &worker::Env, object: &ObjectConfig) -> Result<Opt
         .ok_or_else(|| anyhow::anyhow!("staging configuration must be JSON string"))?;
     let installed_object = super::super::config::installed(env)?
         .ok_or_else(|| anyhow::anyhow!("object consumer disabled"))?;
-    super::super::config::reuse_validated(&VALIDATED, (raw, installed_object), |(raw, _)| {
+    crate::validated_cache::reuse_validated(&VALIDATED, (raw, installed_object), |(raw, _)| {
         Config::parse(raw, object)
     })
     .map(Some)

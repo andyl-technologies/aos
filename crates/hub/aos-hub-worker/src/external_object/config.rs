@@ -25,6 +25,7 @@ use aos_hub_db::storage_work::StorageBindingSnapshot;
 use serde::{Deserialize, Serialize};
 
 use super::protocol::{digest, digest_string};
+use crate::validated_cache::{reuse_validated, ValidatedCache};
 
 pub(super) const CONFIG_VAR: &str = "HUB_EXTERNAL_OBJECT_CONSUMER";
 const MAX_CONFIG: usize = 128 * 1024;
@@ -125,14 +126,14 @@ impl Config {
     }
 
     pub(super) fn verifier(&self) -> Result<EpochLeaseVerifier> {
-        ensure!(
-            digest_string(&self.issuer_public_key),
-            "invalid configured issuer pin"
-        );
-        let public: [u8; 32] = hex::decode(&self.issuer_public_key)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid issuer pin"))?;
-        EpochLeaseVerifier::from_bytes(self.issuer_key_id.clone(), &public)
+        let pin = (self.issuer_key_id.clone(), self.issuer_public_key.clone());
+        reuse_validated(&VERIFIER, pin, |(key_id, public_key)| {
+            ensure!(digest_string(public_key), "invalid configured issuer pin");
+            let public: [u8; 32] = hex::decode(public_key)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid issuer pin"))?;
+            EpochLeaseVerifier::from_bytes(key_id.clone(), &public)
+        })
     }
 
     pub(super) fn clock(&self) -> LeaseClock {
@@ -193,44 +194,19 @@ pub(super) fn coordinates(snapshot: &StorageBindingSnapshot) -> Result<StorageAu
     Ok(spec)
 }
 
-/// The last configuration validated from exactly these installed bytes.
-#[cfg(any(target_arch = "wasm32", test))]
-pub(super) type ValidatedCache<K, T> = std::cell::RefCell<Option<(K, T)>>;
-
-/// Reuses a configuration already validated from byte-identical input.
-///
-/// Configuration validation decodes the issuer key and recomputes every cohort
-/// and publication digest. It depends only on the installed bytes, never on
-/// the clock or request, so an isolate repeats it only when those bytes differ.
-/// Refusals are not retained; the next call validates the same bytes again.
-///
-/// # Errors
-/// Returns the unchanged parse or validation error for new input.
-#[cfg(any(target_arch = "wasm32", test))]
-pub(super) fn reuse_validated<K: PartialEq, T: Clone>(
-    cache: &'static std::thread::LocalKey<ValidatedCache<K, T>>,
-    key: K,
-    parse: impl FnOnce(&K) -> Result<T>,
-) -> Result<T> {
-    let cached = cache.with(|cache| {
-        cache
-            .borrow()
-            .as_ref()
-            .filter(|(validated, _)| *validated == key)
-            .map(|(_, value)| value.clone())
-    });
-    if let Some(value) = cached {
-        return Ok(value);
-    }
-
-    let value = parse(&key)?;
-    cache.with(|cache| *cache.borrow_mut() = Some((key, value.clone())));
-    Ok(value)
-}
-
+// Configuration validation decodes the issuer key and recomputes every cohort
+// and publication digest. It depends only on the installed bytes, never on the
+// clock or request, so an isolate repeats it only when those bytes differ.
 #[cfg(target_arch = "wasm32")]
 thread_local! {
     static VALIDATED: ValidatedCache<String, Config> = const { std::cell::RefCell::new(None) };
+}
+
+// Every guard turn and lease check decodes the same pinned issuer key. Point
+// decompression depends only on the pin, so the last decoded key is reused.
+thread_local! {
+    static VERIFIER: ValidatedCache<(String, String), EpochLeaseVerifier> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Reads the installed consumer configuration text, when present.
@@ -252,38 +228,4 @@ pub(super) fn configured(env: &worker::Env) -> Result<Option<Config>> {
         return Ok(None);
     };
     reuse_validated(&VALIDATED, raw, |raw| Config::parse(raw)).map(Some)
-}
-
-#[cfg(test)]
-mod validated_cache_tests {
-    use std::cell::{Cell, RefCell};
-
-    use super::*;
-
-    thread_local! {
-        static CACHE: ValidatedCache<String, u32> = const { RefCell::new(None) };
-    }
-
-    #[test]
-    fn identical_bytes_reuse_validation_and_changed_or_refused_bytes_do_not() {
-        let parses = Cell::new(0);
-        let parse = |raw: &String| {
-            parses.set(parses.get() + 1);
-            ensure!(raw != "refused", "refused configuration");
-            Ok(u32::try_from(raw.len())?)
-        };
-
-        assert_eq!(reuse_validated(&CACHE, "first".into(), parse).unwrap(), 5);
-        assert_eq!(reuse_validated(&CACHE, "first".into(), parse).unwrap(), 5);
-        assert_eq!(parses.get(), 1);
-
-        assert_eq!(reuse_validated(&CACHE, "second!".into(), parse).unwrap(), 7);
-        assert_eq!(parses.get(), 2);
-
-        // A refusal is never retained, so the same bytes are checked again.
-        assert!(reuse_validated(&CACHE, "refused".into(), parse).is_err());
-        assert!(reuse_validated(&CACHE, "refused".into(), parse).is_err());
-        assert_eq!(parses.get(), 4);
-        assert_eq!(reuse_validated(&CACHE, "second!".into(), parse).unwrap(), 7);
-    }
 }

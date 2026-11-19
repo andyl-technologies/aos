@@ -233,6 +233,8 @@ mod hybrid_object_state;
 pub mod indexer;
 #[cfg(any(target_arch = "wasm32", test))]
 mod tree_projection;
+#[cfg(any(target_arch = "wasm32", test))]
+mod validated_cache;
 // Pure (no `worker`/wasm dependency) DO-SQLite placeholder translation, so it
 // is unit-tested on the native target too — see [`placeholder`].
 mod hybrid_front;

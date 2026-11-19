@@ -5,9 +5,57 @@
 //! evidence, and the adapter additionally probes the actual native interfaces.
 //! Absence or a changed credential/profile fails before first admission.
 
+use std::rc::Rc;
+
 use anyhow::{ensure, Result};
 use aos_hub_db::direct_upload::*;
 use worker::Env;
+
+use crate::validated_cache::ValidatedCache;
+
+/// Every input of one acceptance artifact's clock-independent verification.
+///
+/// Parsing, the evidence commitment and the reviewer signature depend only
+/// on these values. The signed producer window is the sole clock-dependent
+/// check, and [`QualifiedConfig::load`] repeats it on every use.
+#[derive(PartialEq)]
+struct AcceptanceInput {
+    raw: String,
+    deployment: String,
+    public_origin: String,
+    trusted_public_key: String,
+    source: &'static str,
+    version: String,
+}
+
+impl AcceptanceInput {
+    /// Fully verifies the installed artifact at `now`.
+    fn verify(&self, now: u64) -> Result<Rc<DirectWorkerQualificationArtifact>> {
+        ensure!(
+            self.raw.len() <= 64 * 1024,
+            "direct qualification artifact exceeds bound"
+        );
+        let artifact: DirectWorkerQualificationArtifact = serde_json::from_str(&self.raw)
+            .map_err(|_| anyhow::anyhow!("direct qualification artifact malformed"))?;
+        artifact.verify(
+            &self.deployment,
+            &self.public_origin,
+            &self.trusted_public_key,
+            now,
+        )?;
+        artifact.verify_runtime_identity(self.source, &self.version)?;
+        Ok(Rc::new(artifact))
+    }
+}
+
+// Every broker request, verification delivery and guard call loads the same
+// installed acceptance. The KV read still runs each time, so revocation or
+// replacement takes effect as before; only identical bytes skip the parse,
+// evidence digest and Ed25519 verification.
+thread_local! {
+    static VERIFIED: ValidatedCache<AcceptanceInput, Rc<DirectWorkerQualificationArtifact>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 pub(crate) struct QualifiedConfig {
     /// Exact independently verified prerequisite measurement commitment.
@@ -45,21 +93,31 @@ impl QualifiedConfig {
             .text()
             .await?
             .ok_or_else(|| anyhow::anyhow!("direct measured acceptance absent"))?;
-        ensure!(
-            raw.len() <= 64 * 1024,
-            "direct qualification artifact exceeds bound"
-        );
-        let artifact: DirectWorkerQualificationArtifact = serde_json::from_str(&raw)
-            .map_err(|_| anyhow::anyhow!("direct qualification artifact malformed"))?;
         let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
-        artifact.verify(
-            &deployment,
-            &env.var("HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN")?.to_string(),
-            &env.var("HUB_DIRECT_UPLOAD_QUALIFICATION_PUBLIC_KEY")?
+        let accepted = AcceptanceInput {
+            raw,
+            deployment,
+            public_origin: env.var("HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN")?.to_string(),
+            trusted_public_key: env
+                .var("HUB_DIRECT_UPLOAD_QUALIFICATION_PUBLIC_KEY")?
                 .to_string(),
-            now,
+            source,
+            version,
+        };
+        let artifact = crate::validated_cache::reuse_validated(&VERIFIED, accepted, |accepted| {
+            accepted.verify(now)
+        })?;
+
+        // Only the signed producer window depends on the clock. Check it on
+        // every load, because a cached signature verification never renews it.
+        let facts = &artifact.evidence;
+        let acceptance_window = super::acceptance_window::AcceptedProducerWindow::new(
+            facts.issued_at.get(),
+            facts.valid_until.get(),
+            facts.clock.uncertainty_seconds.get(),
         )?;
-        artifact.verify_runtime_identity(source, &version)?;
+        acceptance_window.latest_now(now)?;
+
         ensure!(
             matches!(
                 (cfg!(feature = "do-e2e"), artifact.execution_kind),
@@ -68,7 +126,6 @@ impl QualifiedConfig {
             ),
             "direct qualification execution kind differs from runtime"
         );
-        let facts = artifact.evidence;
         ensure!(
             qualification_limits(env)? == facts.qualification_limits,
             "direct actual qualification limits differ from accepted measurements"
@@ -135,18 +192,14 @@ impl QualifiedConfig {
             facts.runtime.maximum_parallel_provider_requests.get() as u32,
         )?;
         Ok(Self {
-            acceptance_evidence: artifact.evidence_sha256,
-            acceptance_window: super::acceptance_window::AcceptedProducerWindow::new(
-                facts.issued_at.get(),
-                facts.valid_until.get(),
-                facts.clock.uncertainty_seconds.get(),
-            )?,
+            acceptance_evidence: artifact.evidence_sha256.clone(),
+            acceptance_window,
             clock_qualification: facts.clock_policy.commitment()?,
             uncertainty: facts.clock.uncertainty_seconds.get(),
-            runtime: facts.runtime,
-            policy: facts.private_stage_policy,
-            accepted_managed: facts.managed_profile,
-            accepted_external: facts.external_profiles,
+            runtime: facts.runtime.clone(),
+            policy: facts.private_stage_policy.clone(),
+            accepted_managed: facts.managed_profile.clone(),
+            accepted_external: facts.external_profiles.clone(),
         })
     }
 
