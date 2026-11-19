@@ -419,6 +419,66 @@ async fn metadata_completion_pages_overlap_and_preserve_every_original() {
 }
 
 #[tokio::test]
+async fn slow_metadata_completion_page_does_not_hold_back_later_pages() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    let mut originals = Vec::new();
+    for index in 0..10 {
+        originals.push(
+            retain_completion(
+                &coordinator,
+                &profile,
+                &format!("metadata-{index}"),
+                index + 1,
+                &format!("web/packages/{index}.json"),
+                DirectDependencyPhase::Visibility,
+            )
+            .await,
+        );
+    }
+    let worker = std::thread::spawn(move || {
+        let committed = |stream: &mut TcpStream, batch: &DirectBatch<DirectCompleteRequest>| {
+            let original = originals
+                .iter()
+                .find(|(item, _)| item.session == batch.items[0].session)
+                .unwrap();
+            reply(
+                stream,
+                batch,
+                DirectSessionStatus {
+                    state: DirectSessionState::Committed,
+                    resource_version: WireInteger::new(2),
+                    ..original.1.clone()
+                },
+            );
+        };
+
+        // Hold the first page open. Later pages must keep flowing through the
+        // remaining slots instead of waiting for the held page's group.
+        let mut held = request(&listener);
+        for _ in 0..9 {
+            let (mut stream, batch) = request(&listener);
+            committed(&mut stream, &batch);
+        }
+        committed(&mut held.0, &held.1);
+    });
+    coordinator.finish(Duration::from_secs(10)).await.unwrap();
+    worker.join().unwrap();
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn failed_metadata_completion_drains_neighbors_before_returning_or_dispatching_more() {
     let Fixture {
         directory,
