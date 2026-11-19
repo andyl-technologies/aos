@@ -7,11 +7,13 @@
 //! the metadata pages. The server owns the dependency checks between phases,
 //! so content never needs to wait for metadata. After any error no further
 //! page starts, and every dispatched neighbor drains before the error returns;
-//! only validated Committed replies enter this barrier's local cache.
+//! only validated Committed replies enter the coordinator's committed set.
 //!
-//! The first pass reads every retained original from the journal. Later passes
-//! resend only the originals whose last reply was still pending, in journal
-//! order, instead of rereading and revalidating every committed original.
+//! The first pass reads every retained original from the journal and resends
+//! each one this coordinator has not yet seen Committed, whether from staging,
+//! background completion or an earlier barrier. Later passes resend only the
+//! originals whose last reply was still pending, in journal order, instead of
+//! rereading and revalidating every committed original.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -27,10 +29,12 @@ use super::*;
 // promotion has its own server-owned dependency checks and shared provider pool.
 const MAX_PARALLEL_COMPLETION_BATCHES: usize = 8;
 
-struct Progress {
-    confirmed: Vec<String>,
+/// Validated outcome of one completion page.
+pub(super) struct Progress {
+    /// Fingerprints of originals whose validated reply was Committed.
+    pub(super) confirmed: Vec<String>,
     /// Originals whose validated reply was not yet Committed.
-    unconfirmed: Vec<DirectRetainedCompletion>,
+    pub(super) unconfirmed: Vec<DirectRetainedCompletion>,
 }
 
 /// One dispatched completion page, its originals and whether it is serial.
@@ -141,45 +145,54 @@ impl DirectUploadCoordinator {
         let deadline = tokio::time::Instant::now()
             .checked_add(timeout)
             .ok_or(DirectClientError::Invalid)?;
-        // Confirmation belongs to this barrier only. Reopening independently
+
+        // Confirmation is shared only within this coordinator: validated
+        // Committed replies from staging, background pages and earlier
+        // barriers. A reopened coordinator starts empty and independently
         // rechecks every original, including already committed content.
-        let mut confirmed = BTreeSet::new();
+        let mut confirmed = self.background.committed();
+        let result = self.replay_phase(deadline, phase, &mut confirmed).await;
+        self.background.record_committed(confirmed);
+
+        // Every Content original of this run has now committed, which is
+        // when Native admits Visibility, so background pages may re-drive it.
+        if result.is_ok() {
+            self.background.open_visibility();
+        }
+        result
+    }
+
+    /// Replays every retained original of `phase` until each is Committed.
+    async fn replay_phase(
+        &self,
+        deadline: tokio::time::Instant,
+        phase: Option<DirectDependencyPhase>,
+        confirmed: &mut BTreeSet<String>,
+    ) -> Result<(), DirectClientError> {
         let mut retained: Option<Vec<DirectRetainedCompletion>> = None;
         loop {
             let mut pending = Vec::new();
             let mut in_flight = InFlight::new();
             match retained.take() {
                 None => {
-                    self.first_pass(
-                        deadline,
-                        phase,
-                        &mut in_flight,
-                        &mut confirmed,
-                        &mut pending,
-                    )
-                    .await?;
+                    self.first_pass(deadline, phase, &mut in_flight, confirmed, &mut pending)
+                        .await?;
                 }
                 Some(originals) => {
                     let page = (self.capabilities.maximum_batch_items as usize).max(1);
                     let mut originals = originals.into_iter().peekable();
                     while originals.peek().is_some() {
                         let items: Vec<_> = originals.by_ref().take(page).collect();
-                        self.dispatch(
-                            deadline,
-                            &mut in_flight,
-                            items,
-                            &mut confirmed,
-                            &mut pending,
-                        )
-                        .await?;
+                        self.dispatch(deadline, &mut in_flight, items, confirmed, &mut pending)
+                            .await?;
                         if tokio::time::Instant::now() >= deadline {
-                            in_flight.drain(&mut confirmed, &mut pending).await?;
+                            in_flight.drain(confirmed, &mut pending).await?;
                             return Err(DirectClientError::ControlUnavailable);
                         }
                     }
                 }
             }
-            in_flight.drain(&mut confirmed, &mut pending).await?;
+            in_flight.drain(confirmed, &mut pending).await?;
             if pending.is_empty() {
                 return Ok(());
             }
@@ -298,7 +311,10 @@ impl DirectUploadCoordinator {
         Ok(())
     }
 
-    async fn complete_wave(
+    /// Resends one page of retained originals and validates every reply.
+    ///
+    /// The barrier and the background pump share this exact request shape.
+    pub(super) async fn complete_wave(
         &self,
         deadline: tokio::time::Instant,
         items: Vec<DirectRetainedCompletion>,

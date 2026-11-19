@@ -1,4 +1,4 @@
-//! Exercises actual overlap, draining, and the unchanged serial content bound.
+//! Exercises actual overlap, draining, and the serial multipart lane bound.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -164,4 +164,53 @@ async fn drained_failures_preserve_input_order_after_admission_stops() {
 
     assert_eq!(result, Err(DirectClientError::Blocked));
     assert_eq!(started.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn serial_lane_runs_one_batch_beside_overlapping_parallel_batches() {
+    // Two serial batches and seven parallel ones: the first serial batch and
+    // every parallel batch must all be in flight together.
+    let mut batches = vec![(Lane::Serial, 0), (Lane::Serial, 1)];
+    batches.extend((2..9).map(|index| (Lane::Parallel, index)));
+    let together = Barrier::new(MAX_PARALLEL_BATCHES);
+    let serial_active = AtomicUsize::new(0);
+    let serial_started = AtomicUsize::new(0);
+    let parallel_peak = AtomicUsize::new(0);
+    let parallel_active = AtomicUsize::new(0);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        run_lanes::<_, _, _, DirectClientError>(batches, MAX_PARALLEL_BATCHES, |index| {
+            let together = &together;
+            let serial_active = &serial_active;
+            let serial_started = &serial_started;
+            let parallel_peak = &parallel_peak;
+            let parallel_active = &parallel_active;
+            async move {
+                if index < 2 {
+                    assert_eq!(serial_active.fetch_add(1, Ordering::SeqCst), 0);
+                    // Only the first serial batch meets the parallel batches.
+                    if serial_started.fetch_add(1, Ordering::SeqCst) == 0 {
+                        together.wait().await;
+                    }
+                    serial_active.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    let count = parallel_active.fetch_add(1, Ordering::SeqCst) + 1;
+                    parallel_peak.fetch_max(count, Ordering::SeqCst);
+                    together.wait().await;
+                    parallel_active.fetch_sub(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }),
+    )
+    .await
+    .expect("parallel batches must overlap the first serial batch")
+    .expect("every batch staged");
+
+    assert_eq!(serial_started.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        parallel_peak.load(Ordering::SeqCst),
+        MAX_PARALLEL_BATCHES - 1
+    );
 }

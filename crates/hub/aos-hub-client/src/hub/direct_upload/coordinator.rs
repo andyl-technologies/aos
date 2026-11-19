@@ -5,6 +5,7 @@
 //! final promotion. Only actual Committed replies permit a caller's release
 //! visibility step; Freezing, CompletingStaging and StagedVerified remain pending.
 
+mod background;
 mod barrier;
 mod metadata;
 mod staging;
@@ -43,6 +44,7 @@ pub struct DirectUploadCoordinator {
     started: std::time::Instant,
     stage_millis: std::sync::atomic::AtomicU64,
     barrier_millis: std::sync::atomic::AtomicU64,
+    background: background::BackgroundCompletion,
 }
 
 impl fmt::Debug for DirectUploadCoordinator {
@@ -136,6 +138,7 @@ impl DirectUploadCoordinator {
             started: std::time::Instant::now(),
             stage_millis: std::sync::atomic::AtomicU64::new(0),
             barrier_millis: std::sync::atomic::AtomicU64::new(0),
+            background: background::BackgroundCompletion::default(),
         })
     }
 
@@ -146,11 +149,12 @@ impl DirectUploadCoordinator {
     pub fn diagnostic_summary(&self) -> String {
         use std::sync::atomic::Ordering;
         format!(
-            "{} wall_ms={} stage_ms={} barrier_ms={}",
+            "{} wall_ms={} stage_ms={} barrier_ms={} background_commits={}",
             self.metrics.snapshot(),
             self.started.elapsed().as_millis(),
             self.stage_millis.load(Ordering::Relaxed),
-            self.barrier_millis.load(Ordering::Relaxed)
+            self.barrier_millis.load(Ordering::Relaxed),
+            self.background.commits()
         )
     }
 
@@ -171,22 +175,33 @@ impl DirectUploadCoordinator {
     /// A pending freeze, verification or verified stage allows independent waves
     /// to proceed. Call [`Self::finish`] after all files have been staged before
     /// any public root/channel/tag commit. No request uses a proxy body fallback.
-    /// Metadata batches share the same provider pool while progressing in
-    /// bounded parallel waves; the admitted descriptor budget stays unchanged.
+    /// Batches of single-part files, Content or metadata, share the same
+    /// provider pool while progressing in bounded parallel waves; batches with a
+    /// multipart file stage one at a time. The admitted descriptor budget stays
+    /// unchanged.
+    ///
+    /// While the wave stages, retained completions of earlier waves are resent
+    /// in the background so their commits overlap later uploads. Background
+    /// work stops and drains before this returns, and never changes its result.
     ///
     /// # Errors
     /// Refuses changed source/owner/geometry, stale discovery, persistence,
     /// provider control fences, malformed replies or exhausted bounded retries.
     pub async fn stage(&self, files: Vec<DirectStageFile>) -> Result<(), DirectClientError> {
-        self.stage_with_parallelism(files, staging::MAX_PARALLEL_BATCHES)
-            .await
+        self.with_background_completion(
+            self.stage_with_parallelism(files, staging::MAX_PARALLEL_BATCHES),
+        )
+        .await
     }
 
-    /// Keeps control-byte splits inside a lazily admitted batch serial.
+    /// Stages one wave with at most `parallelism` single-part batches in flight.
+    ///
+    /// Lazily admitted batches pass one, so their control-byte splits stay
+    /// serial and nested scheduling cannot multiply in-flight batches.
     async fn stage_with_parallelism(
         &self,
         files: Vec<DirectStageFile>,
-        metadata_parallelism: usize,
+        parallelism: usize,
     ) -> Result<(), DirectClientError> {
         let _phase_clock = PhaseClock {
             started: std::time::Instant::now(),
@@ -244,7 +259,9 @@ impl DirectUploadCoordinator {
         if completions.len() != objects.len() {
             return Err(DirectClientError::Checkpoint);
         }
-        let mut remaining = std::collections::VecDeque::with_capacity(objects.len());
+        let mut single_part = std::collections::VecDeque::with_capacity(objects.len());
+        let mut multipart = std::collections::VecDeque::new();
+        let mut resumed = Vec::new();
         for (object, completion) in objects.into_iter().zip(completions) {
             if let Some(completion) = completion {
                 let placements: Vec<_> = completion
@@ -256,17 +273,57 @@ impl DirectUploadCoordinator {
                 discovery
                     .validate_placements_for(&discovery_target(&discovery), &placements, now()?)
                     .map_err(|_| DirectClientError::Invalid)?;
+                resumed.push(completion);
+            } else if object.intent.byte_size.get() <= object.intent.part_size.get() {
+                single_part.push_back(object);
             } else {
-                remaining.push_back(object);
+                multipart.push_back(object);
             }
         }
+        // A resumed original needs no new staging effect; its pending
+        // completion may already be re-driven while this wave stages.
+        self.background.enqueue(resumed);
+
         // Dependency ordering does not determine transfer geometry. Multipart
-        // metadata retains serial batch admission and its original bulk limits.
-        let metadata_only = remaining.iter().all(|object| {
-            object.intent.dependency_phase != DirectDependencyPhase::Content
-                && object.intent.byte_size.get() <= object.intent.part_size.get()
-        });
-        let mut objects = remaining;
+        // objects retain serial batch admission and their original bulk
+        // limits; single-part batches of any phase overlap.
+        let mut batches = self.pack_batches(multipart, staging::Lane::Serial)?;
+        batches.extend(self.pack_batches(single_part, staging::Lane::Parallel)?);
+
+        staging::run_lanes(batches, parallelism, |mut wave| async move {
+            let discovery = self.control.snapshot().await?;
+            for object in &mut wave {
+                object.discovery = discovery.clone();
+            }
+            let statuses =
+                upload_direct_batch(&self.control, &self.store, &self.provider, wave).await?;
+            if statuses.iter().any(|status| {
+                !matches!(
+                    status.state,
+                    DirectSessionState::Freezing
+                        | DirectSessionState::CompletingStaging
+                        | DirectSessionState::StagedVerified
+                        | DirectSessionState::Committed
+                )
+            }) {
+                return Err(DirectClientError::Blocked);
+            }
+            self.note_staged(&statuses).await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Packs objects in order into batches within the advertised item and
+    /// control-byte limits.
+    ///
+    /// # Errors
+    /// Refuses an object whose Begin alone exceeds the control-byte limit.
+    fn pack_batches(
+        &self,
+        mut objects: std::collections::VecDeque<DirectUploadObject>,
+        lane: staging::Lane,
+    ) -> Result<Vec<(staging::Lane, Vec<DirectUploadObject>)>, DirectClientError> {
         let mut batches = Vec::new();
         while !objects.is_empty() {
             let mut wave = Vec::new();
@@ -293,35 +350,10 @@ impl DirectUploadCoordinator {
             if wave.is_empty() {
                 return Err(DirectClientError::Invalid);
             }
-            batches.push(wave);
+            batches.push((lane, wave));
         }
 
-        let parallel = if metadata_only {
-            metadata_parallelism
-        } else {
-            1
-        };
-        staging::run(batches, parallel, |mut wave| async move {
-            let discovery = self.control.snapshot().await?;
-            for object in &mut wave {
-                object.discovery = discovery.clone();
-            }
-            let statuses =
-                upload_direct_batch(&self.control, &self.store, &self.provider, wave).await?;
-            if statuses.iter().any(|status| {
-                !matches!(
-                    status.state,
-                    DirectSessionState::Freezing
-                        | DirectSessionState::CompletingStaging
-                        | DirectSessionState::StagedVerified
-                        | DirectSessionState::Committed
-                )
-            }) {
-                return Err(DirectClientError::Blocked);
-            }
-            Ok(())
-        })
-        .await
+        Ok(batches)
     }
 
     /// Replays all original completions until actual server-owned final commit.
@@ -863,3 +895,6 @@ impl Drop for PhaseClock<'_> {
 
 #[cfg(test)]
 mod completion_tests;
+
+#[cfg(test)]
+mod pipeline_tests;

@@ -8,7 +8,7 @@ use aos_transfer::direct_upload::DirectCheckpointStore as _;
 
 use super::*;
 
-async fn retain_completion(
+pub(super) async fn retain_completion(
     coordinator: &DirectUploadCoordinator,
     profile: &DirectProviderProfile,
     session_id: &str,
@@ -115,7 +115,7 @@ async fn retain_completion(
     (original_complete, original_status)
 }
 
-fn request(listener: &TcpListener) -> (TcpStream, DirectBatch<DirectCompleteRequest>) {
+pub(super) fn request(listener: &TcpListener) -> (TcpStream, DirectBatch<DirectCompleteRequest>) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut stream = loop {
         match listener.accept() {
@@ -159,7 +159,7 @@ fn request(listener: &TcpListener) -> (TcpStream, DirectBatch<DirectCompleteRequ
     }
 }
 
-fn reply(
+pub(super) fn reply(
     stream: &mut TcpStream,
     batch: &DirectBatch<DirectCompleteRequest>,
     status: DirectSessionStatus,
@@ -175,16 +175,16 @@ fn reply(
     stream.write_all(&bytes).unwrap();
 }
 
-struct Fixture {
-    directory: std::path::PathBuf,
-    checkpoint: std::path::PathBuf,
-    listener: TcpListener,
-    hub: HubClient,
-    profile: DirectProviderProfile,
-    capabilities: DirectUploadCapabilities,
+pub(super) struct Fixture {
+    pub(super) directory: std::path::PathBuf,
+    pub(super) checkpoint: std::path::PathBuf,
+    pub(super) listener: TcpListener,
+    pub(super) hub: HubClient,
+    pub(super) profile: DirectProviderProfile,
+    pub(super) capabilities: DirectUploadCapabilities,
 }
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let directory =
         std::env::temp_dir().join(format!("aos-content-barrier-{}", rand::random::<u64>()));
     std::fs::create_dir(&directory).unwrap();
