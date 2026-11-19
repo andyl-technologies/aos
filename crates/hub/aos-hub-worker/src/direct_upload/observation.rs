@@ -411,13 +411,15 @@ impl Control {
     }
 }
 
+/// Reads the runtime's millisecond wall clock for local elapsed-time decisions.
 #[cfg(target_arch = "wasm32")]
-fn now_millis() -> u64 {
+pub(crate) fn now_millis() -> u64 {
     js_sys::Date::now().max(0.0) as u64
 }
 
+/// Native unit tests observe no elapsed runtime time.
 #[cfg(not(target_arch = "wasm32"))]
-fn now_millis() -> u64 {
+pub(crate) fn now_millis() -> u64 {
     0
 }
 

@@ -32,6 +32,12 @@ pub(crate) use super::verification_capacity::{object_observation, ObjectObservat
 pub(crate) const BULK_QUEUE: &str = "HUB_DIRECT_VERIFY_BULK";
 pub(crate) const METADATA_QUEUE: &str = "HUB_DIRECT_VERIFY_METADATA";
 
+/// Longest provider-slot wait that may still use a read lease prepared before it.
+///
+/// Borrowed leases keep at least five seconds before their refresh margin, so
+/// a prepared read survives a short wait. A longer wait prepares it again.
+const PREPARED_READ_SLOT_WAIT_MILLIS: u64 = 1_000;
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ClosedStage {
@@ -630,19 +636,33 @@ async fn verify_with_attempt(
             };
             let operation = external_verification_operation(result)?;
             let verified = {
-                // Queue backpressure precedes read authentication. The same
-                // owner then covers dispatch and the complete integrity read.
-                let _capacity = super::provider_capacity::acquire_class(1, class).await?;
+                // Preparation only looks up the stage journal and borrows a
+                // read lease; Begin repeats eligibility under the guard's CAS.
+                // Keep those Durable Object turns off the shared provider slot.
+                // The slot then covers Begin, dispatch and the integrity read.
                 qualification_attempt::enter(attempt, Phase::ImmutableStagePreparation);
-                let work = crate::external_object::prepare_stage_read_recovery(
-                    env,
-                    &job.admission,
-                    job.placement_id,
-                    operation_id.into(),
-                    operation,
-                    None,
-                )
-                .await?;
+                let prepare = || {
+                    crate::external_object::prepare_stage_read_recovery(
+                        env,
+                        &job.admission,
+                        job.placement_id,
+                        operation_id.into(),
+                        operation.clone(),
+                        None,
+                    )
+                };
+                let prepared = prepare().await?;
+                let waiting = super::observation::now_millis();
+                let _capacity = super::provider_capacity::acquire_class(1, class).await?;
+
+                // A long slot wait can consume most of the borrowed lease.
+                // Prepare again while owning the slot, as before this split.
+                let waited = super::observation::now_millis().saturating_sub(waiting);
+                let work = if waited > PREPARED_READ_SLOT_WAIT_MILLIS {
+                    prepare().await?
+                } else {
+                    prepared
+                };
                 #[cfg(feature = "do-e2e")]
                 let fault_observation = super::verification_observation::configured(env, &work)
                     .and_then(|selection| {
