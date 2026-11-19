@@ -1184,7 +1184,11 @@ in {
           listen_addresses = '{database_listen_address}'
           port = 5432
           unix_socket_directories = '/tmp'
-          shared_buffers = '32MB'
+          # Sized for the 2 GiB database VM. Direct publication commits write
+          # gigabytes of WAL; the default 1 GB max_wal_size forced a
+          # checkpoint every one to three minutes under that load.
+          shared_buffers = '256MB'
+          max_wal_size = '4GB'
           dynamic_shared_memory_type = 'mmap'
           logging_collector = off
           EOF
