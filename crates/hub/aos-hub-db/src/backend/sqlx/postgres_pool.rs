@@ -10,8 +10,14 @@ use sqlx::{postgres::PgPoolOptions, Connection as _};
 
 const HEALTH_CHECK_IDLE: Duration = Duration::from_secs(1);
 
+// The sqlx default of 10 lets transactions waiting on row locks hold every
+// connection while independent reads queue behind them. PostgreSQL's default
+// server limit of 100 leaves room for several such clients.
+const MAX_CONNECTIONS: u32 = 32;
+
 pub(super) fn options() -> PgPoolOptions {
     PgPoolOptions::new()
+        .max_connections(MAX_CONNECTIONS)
         .test_before_acquire(false)
         .before_acquire(|connection, metadata| {
             Box::pin(async move {
