@@ -479,6 +479,78 @@ async fn slow_metadata_completion_page_does_not_hold_back_later_pages() {
 }
 
 #[tokio::test]
+async fn content_completion_page_does_not_hold_back_metadata_pages() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    // Journal order places the content original first.
+    let mut originals = vec![
+        retain_completion(
+            &coordinator,
+            &profile,
+            "content-0",
+            1,
+            "nar/content-0.nar",
+            DirectDependencyPhase::Content,
+        )
+        .await,
+    ];
+    for index in 0..9 {
+        originals.push(
+            retain_completion(
+                &coordinator,
+                &profile,
+                &format!("metadata-{index}"),
+                index + 2,
+                &format!("web/packages/{index}.json"),
+                DirectDependencyPhase::Visibility,
+            )
+            .await,
+        );
+    }
+    let worker = std::thread::spawn(move || {
+        let committed = |stream: &mut TcpStream, batch: &DirectBatch<DirectCompleteRequest>| {
+            let original = originals
+                .iter()
+                .find(|(item, _)| item.session == batch.items[0].session)
+                .unwrap();
+            reply(
+                stream,
+                batch,
+                DirectSessionStatus {
+                    state: DirectSessionState::Committed,
+                    resource_version: WireInteger::new(2),
+                    ..original.1.clone()
+                },
+            );
+        };
+
+        // Hold the content page open while every metadata page completes.
+        let mut held = request(&listener);
+        assert_eq!(held.1.items[0].session.session_id, "content-0");
+        for _ in 0..9 {
+            let (mut stream, batch) = request(&listener);
+            assert!(batch.items[0].session.session_id.starts_with("metadata-"));
+            committed(&mut stream, &batch);
+        }
+        committed(&mut held.0, &held.1);
+    });
+    coordinator.finish(Duration::from_secs(10)).await.unwrap();
+    worker.join().unwrap();
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn failed_metadata_completion_drains_neighbors_before_returning_or_dispatching_more() {
     let Fixture {
         directory,

@@ -2,7 +2,10 @@
 //!
 //! Independent single-part metadata pages overlap: a new page starts as soon as
 //! any in-flight page replies, so one slow page never idles the others. Content
-//! and multipart pages retain serial completion. After any error no further
+//! and multipart originals are split from each page and retain serial
+//! completion among themselves: at most one such page is in flight, alongside
+//! the metadata pages. The server owns the dependency checks between phases,
+//! so content never needs to wait for metadata. After any error no further
 //! page starts, and every dispatched neighbor drains before the error returns;
 //! only validated Committed replies enter this barrier's local cache.
 //!
@@ -30,9 +33,9 @@ struct Progress {
     unconfirmed: Vec<DirectRetainedCompletion>,
 }
 
-/// One dispatched completion page and the number of originals it carries.
+/// One dispatched completion page, its originals and whether it is serial.
 type InFlightWave<'a> =
-    Pin<Box<dyn Future<Output = (usize, Result<Progress, DirectClientError>)> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = (usize, bool, Result<Progress, DirectClientError>)> + Send + 'a>>;
 
 /// Completion pages currently dispatched by one barrier pass.
 ///
@@ -41,6 +44,8 @@ type InFlightWave<'a> =
 struct InFlight<'a> {
     waves: FuturesUnordered<InFlightWave<'a>>,
     queued: usize,
+    /// Content or multipart pages in flight; never more than one.
+    serial: usize,
     failure: Option<DirectClientError>,
 }
 
@@ -49,12 +54,14 @@ impl<'a> InFlight<'a> {
         Self {
             waves: FuturesUnordered::new(),
             queued: 0,
+            serial: 0,
             failure: None,
         }
     }
 
-    fn push(&mut self, items: usize, wave: InFlightWave<'a>) {
+    fn push(&mut self, items: usize, serial: bool, wave: InFlightWave<'a>) {
         self.queued += items;
+        self.serial += usize::from(serial);
         self.waves.push(wave);
     }
 
@@ -64,10 +71,11 @@ impl<'a> InFlight<'a> {
         confirmed: &mut BTreeSet<String>,
         pending: &mut Vec<DirectRetainedCompletion>,
     ) {
-        let Some((items, result)) = self.waves.next().await else {
+        let Some((items, serial, result)) = self.waves.next().await else {
             return;
         };
         self.queued -= items;
+        self.serial -= usize::from(serial);
         match result {
             Ok(progress) => {
                 confirmed.extend(progress.confirmed);
@@ -80,16 +88,20 @@ impl<'a> InFlight<'a> {
     }
 
     /// Makes room for another page of `items` within the item and page bounds.
+    ///
+    /// A serial page also waits for the previous serial page to reply.
     async fn reserve(
         &mut self,
         items: usize,
+        serial: bool,
         confirmed: &mut BTreeSet<String>,
         pending: &mut Vec<DirectRetainedCompletion>,
     ) -> Result<(), DirectClientError> {
         while self.failure.is_none()
             && !self.waves.is_empty()
             && (self.waves.len() == MAX_PARALLEL_COMPLETION_BATCHES
-                || self.queued + items > MAX_DIRECT_BATCH_ITEMS)
+                || self.queued + items > MAX_DIRECT_BATCH_ITEMS
+                || (serial && self.serial > 0))
         {
             self.next(confirmed, pending).await;
         }
@@ -253,7 +265,7 @@ impl DirectUploadCoordinator {
         Ok(())
     }
 
-    /// Starts one page: metadata overlaps, content and multipart run alone.
+    /// Starts one page, split into overlapping metadata and a serial remainder.
     async fn dispatch<'a>(
         &'a self,
         deadline: tokio::time::Instant,
@@ -262,28 +274,27 @@ impl DirectUploadCoordinator {
         confirmed: &mut BTreeSet<String>,
         pending: &mut Vec<DirectRetainedCompletion>,
     ) -> Result<(), DirectClientError> {
-        let metadata = items.iter().all(|item| {
+        let (metadata, serial): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
             item.intent.dependency_phase != DirectDependencyPhase::Content
                 && item.intent.byte_size.get() <= item.intent.part_size.get()
         });
-        if metadata {
-            in_flight.reserve(items.len(), confirmed, pending).await?;
+        for (items, serial) in [(serial, true), (metadata, false)] {
+            if items.is_empty() {
+                continue;
+            }
+            in_flight
+                .reserve(items.len(), serial, confirmed, pending)
+                .await?;
             in_flight.push(
                 items.len(),
+                serial,
                 Box::pin(async move {
                     let count = items.len();
-                    (count, self.complete_wave(deadline, items).await)
+                    (count, serial, self.complete_wave(deadline, items).await)
                 }),
             );
-            return Ok(());
         }
 
-        // Content and multipart pages run alone, after every earlier
-        // metadata page has replied.
-        in_flight.drain(confirmed, pending).await?;
-        let progress = self.complete_wave(deadline, items).await?;
-        confirmed.extend(progress.confirmed);
-        pending.extend(progress.unconfirmed);
         Ok(())
     }
 
