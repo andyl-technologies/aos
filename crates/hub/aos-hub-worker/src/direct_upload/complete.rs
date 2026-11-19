@@ -305,10 +305,12 @@ async fn run<R: Runtime>(
         }
     }
 
-    // Select one physical wave for the original foreground window. Bounding
-    // in-flight futures alone would queue later waves behind the same signed
-    // permission, including their reservation and provider-capacity waits.
-    let mut remaining_objects = maximum;
+    // Select one copy budget for the original foreground window. The budget
+    // bounds the provider work queued behind the same signed permission,
+    // including reservation and provider-capacity waits; `maximum` still
+    // bounds the effects in flight. Every selected original shares the four
+    // Native phase calls, so a wave of small originals spans the whole budget
+    // instead of one original per provider slot.
     let mut remaining_copies = MAX_FOREGROUND_COPY_PARTS;
     pending.retain(|ready| {
         let cost = ready
@@ -317,8 +319,7 @@ async fn run<R: Runtime>(
             .part_count()
             .map(|parts| parts.clamp(1, MAX_FOREGROUND_COPY_PARTS as u32) as usize);
         match cost {
-            Ok(cost) if remaining_objects > 0 && cost <= remaining_copies => {
-                remaining_objects -= 1;
+            Ok(cost) if cost <= remaining_copies => {
                 remaining_copies -= cost;
                 true
             }

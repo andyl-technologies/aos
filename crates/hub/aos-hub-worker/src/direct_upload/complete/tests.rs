@@ -493,7 +493,8 @@ async fn batches_use_four_actual_http_phase_calls_and_keep_partial_errors() {
 
     assert_eq!(runtime.peak.get(), 3);
     assert_eq!(runtime.inflight.get(), 0);
-    assert_eq!(runtime.promotion_peak.get(), 2);
+    // All seven fit one copy budget; effects stay bounded by provider slots.
+    assert_eq!(runtime.promotion_peak.get(), 3);
     assert_eq!(runtime.promotion_inflight.get(), 0);
     assert_ne!(
         runtime.promotion_order.borrow()[0],
@@ -506,12 +507,12 @@ async fn batches_use_four_actual_http_phase_calls_and_keep_partial_errors() {
             .map(|item| item.session.session_id.clone())
             .collect::<Vec<_>>()
     );
-    assert_eq!(runtime.store.count(), 2);
+    assert_eq!(runtime.store.count(), 6);
     assert_eq!(
         *runtime.failures.borrow(),
         [FailurePhase::BaselineAuthorization]
     );
-    assert_eq!(runtime.acknowledged.borrow().len(), 2);
+    assert_eq!(runtime.acknowledged.borrow().len(), 6);
     assert_eq!(
         output.errors,
         vec![DirectItemError {
@@ -539,13 +540,13 @@ async fn batches_use_four_actual_http_phase_calls_and_keep_partial_errors() {
         matches!(&captured.requests[0].request, DirectUploadLogicalRequest::Authorize { complete_step: Some(DirectCompleteStep::Freeze), sessions, .. } if sessions.len() == 7)
     );
     assert!(
-        matches!(&captured.requests[1].request, DirectUploadLogicalRequest::Authorize { complete_step: Some(DirectCompleteStep::Baseline), sessions, .. } if sessions.len() == 3)
+        matches!(&captured.requests[1].request, DirectUploadLogicalRequest::Authorize { complete_step: Some(DirectCompleteStep::Baseline), sessions, .. } if sessions.len() == 7)
     );
     assert!(
-        matches!(&captured.requests[2].request, DirectUploadLogicalRequest::Authorize { complete_step: Some(DirectCompleteStep::Promote), sessions, .. } if sessions.len() == 2)
+        matches!(&captured.requests[2].request, DirectUploadLogicalRequest::Authorize { complete_step: Some(DirectCompleteStep::Promote), sessions, .. } if sessions.len() == 6)
     );
     assert!(
-        matches!(&captured.requests[3].request, DirectUploadLogicalRequest::Commit { evidence, .. } if evidence.len() == 2)
+        matches!(&captured.requests[3].request, DirectUploadLogicalRequest::Commit { evidence, .. } if evidence.len() == 6)
     );
     for envelope in &captured.requests {
         assert_eq!(envelope.context.foreground, context.foreground);
@@ -575,7 +576,8 @@ async fn bounded_publications_resume_unselected_originals_without_repeating_effe
         .iter()
         .map(|item| item.complete.clone())
         .collect::<Vec<_>>();
-    let invocations = originals.len().div_ceil(runtime.maximum());
+    let wave = super::MAX_FOREGROUND_COPY_PARTS;
+    let invocations = originals.len().div_ceil(wave);
     for invocation in 0..invocations {
         let mut next = context.clone();
         next.request_nonce = digest(format!("completion-request-{invocation}"));
@@ -593,7 +595,7 @@ async fn bounded_publications_resume_unselected_originals_without_repeating_effe
 
         output.validate().unwrap();
         assert!(output.errors.is_empty());
-        let committed = ((invocation + 1) * runtime.maximum()).min(originals.len());
+        let committed = ((invocation + 1) * wave).min(originals.len());
         assert_eq!(runtime.store.count(), committed);
         assert_eq!(runtime.promotion_order.borrow().len(), committed);
         assert_eq!(runtime.acknowledged.borrow().len(), committed);
@@ -758,7 +760,8 @@ async fn full_metadata_batch_keeps_four_bounded_http_calls_for_one_copy_budget()
         output.errors.len(),
         server.captured().requests.len()
     );
-    assert_eq!(runtime.acknowledged.borrow().len(), runtime.maximum());
+    let wave = super::MAX_FOREGROUND_COPY_PARTS;
+    assert_eq!(runtime.acknowledged.borrow().len(), wave);
     assert_eq!(output.sessions.len(), MAX_DIRECT_BATCH_ITEMS);
     assert_eq!(
         output
@@ -766,7 +769,7 @@ async fn full_metadata_batch_keeps_four_bounded_http_calls_for_one_copy_budget()
             .iter()
             .filter(|status| status.state == DirectSessionState::Freezing)
             .count(),
-        MAX_DIRECT_BATCH_ITEMS - runtime.maximum()
+        MAX_DIRECT_BATCH_ITEMS - wave
     );
     assert_eq!(capture.requests.len(), 4);
     assert_eq!(capture.reply_bytes.len(), 4);
@@ -815,7 +818,7 @@ async fn full_metadata_batch_keeps_four_bounded_http_calls_for_one_copy_budget()
             if index == 0 {
                 MAX_DIRECT_BATCH_ITEMS
             } else {
-                runtime.maximum()
+                wave
             }
         );
         assert_eq!(request.attempt_digest, reply.attempt_digest);
