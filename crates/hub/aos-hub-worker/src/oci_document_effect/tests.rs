@@ -220,10 +220,12 @@ async fn cancelled_pending_sdk_retains_aggregate_capacity_and_memory_until_settl
     sender.send(()).unwrap();
     actual_pending_sdk.await;
 
+    // Settlement grants the slot to the queued request, which refuses it on
+    // its own next poll because its original expired while waiting.
+    assert_eq!(Rc::strong_count(&memory), 1);
+    assert!(awaiting_capacity.await.is_err());
     assert_eq!(provider_capacity::observation().active, 0);
     assert_eq!(provider_capacity::observation().peak_active, 1);
     assert_eq!(provider_capacity::observation().dispatches, 1);
-    assert_eq!(Rc::strong_count(&memory), 1);
-    assert!(awaiting_capacity.await.is_err());
     assert_eq!(original.expires_at, 130);
 }
