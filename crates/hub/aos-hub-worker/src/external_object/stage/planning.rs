@@ -118,6 +118,7 @@ pub(crate) async fn prepare_stage_request(
         operation_id,
         operation,
         ExternalStageAdmissionMode::Fresh,
+        Leases::Acquire,
         None,
     )
     .await
@@ -137,8 +138,70 @@ pub(crate) async fn prepare_stage_request_with_cutoff(
     operation: ExternalStageOperation,
     expires_at: WireInteger,
 ) -> Result<ExternalStageRequest> {
-    let mut work =
-        prepare_stage_request(env, admission, placement_id, operation_id, operation).await?;
+    prepare_with_cutoff(
+        env,
+        admission,
+        placement_id,
+        operation_id,
+        operation,
+        expires_at,
+        Leases::Acquire,
+    )
+    .await
+}
+
+/// Prepares the original stage identity without borrowing any lease.
+///
+/// The result carries empty leases, so it can address the journal lookup and
+/// binding checks but can never admit a Begin. A caller that waits for a
+/// provider slot prepares the leased request with
+/// [`prepare_stage_request_with_cutoff`] once the slot is owned; a burst of
+/// waiting originals therefore never piles onto one lease renewal.
+///
+/// # Errors
+///
+/// Returns an error for an invalid admission, absent qualified domain, or an
+/// original cutoff that has already passed.
+pub(crate) async fn prepare_stage_identity_with_cutoff(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    placement_id: WireInteger,
+    operation_id: String,
+    operation: ExternalStageOperation,
+    expires_at: WireInteger,
+) -> Result<ExternalStageRequest> {
+    prepare_with_cutoff(
+        env,
+        admission,
+        placement_id,
+        operation_id,
+        operation,
+        expires_at,
+        Leases::Deferred,
+    )
+    .await
+}
+
+async fn prepare_with_cutoff(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    placement_id: WireInteger,
+    operation_id: String,
+    operation: ExternalStageOperation,
+    expires_at: WireInteger,
+    leases: Leases,
+) -> Result<ExternalStageRequest> {
+    let mut work = prepare_stage_with_mode(
+        env,
+        admission,
+        placement_id,
+        operation_id,
+        operation,
+        ExternalStageAdmissionMode::Fresh,
+        leases,
+        None,
+    )
+    .await?;
     work.expires_at = WireInteger::new(work.expires_at.get().min(expires_at.get()));
     work.validate(
         &env.var("HUB_DEPLOYMENT_ID")?.to_string(),
@@ -176,9 +239,17 @@ pub(crate) async fn prepare_stage_read_recovery(
         operation_id,
         operation,
         ExternalStageAdmissionMode::ResumeImmutableRead,
+        Leases::Acquire,
         diagnostics,
     )
     .await
+}
+
+/// Whether fresh preparation borrows its write and read leases.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leases {
+    Acquire,
+    Deferred,
 }
 
 async fn prepare_stage_with_mode(
@@ -188,6 +259,7 @@ async fn prepare_stage_with_mode(
     operation_id: String,
     operation: ExternalStageOperation,
     admission_mode: ExternalStageAdmissionMode,
+    leases: Leases,
     diagnostics: Option<&Diagnostics>,
 ) -> Result<ExternalStageRequest> {
     if let Some(diagnostics) = diagnostics {
@@ -273,6 +345,10 @@ async fn prepare_stage_with_mode(
                 _ => anyhow::bail!("immutable read original lookup differs"),
             };
             (String::new(), read_lease)
+        } else if leases == Leases::Deferred {
+            // Lookup and binding checks need only the original identity. The
+            // caller prepares leased authority once it owns a provider slot.
+            (String::new(), String::new())
         } else if now < i64::try_from(admission.expires_at.get())? {
             (
                 acquire_lease(env, &object, domain, &domain.write_cohort)

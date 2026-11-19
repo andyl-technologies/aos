@@ -11,7 +11,9 @@ use anyhow::{ensure, Result};
 use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome;
+use aos_hub_db::storage_authority::external_object::stage::ExternalStageRequest;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageResult;
+use futures_util::future::LocalBoxFuture;
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use worker::{Env, MessageExt as _};
@@ -308,9 +310,11 @@ pub(crate) async fn close_checked_with_signal<F: Fn() -> Result<()>>(
                 before_dispatch()?;
                 crate::external_object::execute_stage(env, &work).await?;
             }
-            // Closing a multipart stage opens a durable mutation turn. Own
-            // provider capacity before preparing its short-lived authority so
-            // a scheduling wait cannot strand that turn before Fetch starts.
+            // Closing a multipart stage opens a durable mutation turn. The
+            // executor owns provider capacity before that Begin, so a
+            // scheduling wait cannot strand the turn before Fetch starts.
+            // The journal lookup stays off the slot; short-lived leases are
+            // borrowed only once the slot is owned.
             let policy = super::provider_capacity::policy::installed(env)?;
             let current = || {
                 ensure!(
@@ -319,28 +323,41 @@ pub(crate) async fn close_checked_with_signal<F: Fn() -> Result<()>>(
                 );
                 before_dispatch()
             };
-            let (capacity, work) = super::provider_capacity::policy::request::prepare(
-                policy.as_ref(),
-                super::provider_capacity::Class::Foreground,
-                &current,
-                || {
-                    crate::external_object::prepare_stage_request_with_cutoff(
-                        env,
-                        admission,
-                        placement_id,
-                        operation_id,
-                        ExternalStageOperation::CompleteStage {
-                            upload_id: upload_id.clone(),
-                            manifest: manifest.clone(),
-                        },
-                        expires_at,
-                    )
+            let prepare = || -> LocalBoxFuture<'_, Result<ExternalStageRequest>> {
+                Box::pin(crate::external_object::prepare_stage_request_with_cutoff(
+                    env,
+                    admission,
+                    placement_id,
+                    operation_id.clone(),
+                    ExternalStageOperation::CompleteStage {
+                        upload_id: upload_id.clone(),
+                        manifest: manifest.clone(),
+                    },
+                    expires_at,
+                ))
+            };
+            current()?;
+            let work = crate::external_object::prepare_stage_identity_with_cutoff(
+                env,
+                admission,
+                placement_id,
+                operation_id.clone(),
+                ExternalStageOperation::CompleteStage {
+                    upload_id: upload_id.clone(),
+                    manifest: manifest.clone(),
                 },
+                expires_at,
             )
             .await?;
             before_dispatch()?;
+            let capacity = crate::external_object::BeginCapacity {
+                policy: policy.as_ref(),
+                class: super::provider_capacity::Class::Foreground,
+                fresh: &current,
+                prepare: &prepare,
+            };
             Ok(ClosedStage::External {
-                result: crate::external_object::execute_stage_with_capacity(
+                result: crate::external_object::execute_stage_reserving_before_begin(
                     env,
                     &work,
                     signal.clone(),

@@ -8,6 +8,8 @@ use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageGrant;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome;
+use aos_hub_db::storage_authority::external_object::stage::ExternalStageRequest;
+use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use worker::Env;
 
@@ -139,9 +141,11 @@ pub(super) async fn begin_with_signal(
                             diagnostics,
                             BeginPhase::ExternalPreparation,
                         );
-                        // A cached lease can have only a few seconds left. Wait
-                        // for the provider slot before borrowing that lease;
-                        // capacity waiting remains inside the original cutoff.
+                        // The journal lookup and binding resolution run before
+                        // the provider slot is taken. The executor waits for
+                        // the slot just before Begin and only then borrows a
+                        // lease: a cached lease can have only a few seconds
+                        // left. Waiting remains inside the original cutoff.
                         let policy = super::provider_capacity::policy::installed(env)?;
                         let fresh = || {
                             ensure!(
@@ -150,11 +154,14 @@ pub(super) async fn begin_with_signal(
                             );
                             current(authority, context, admission)
                         };
-                        let (capacity, work) = super::provider_capacity::policy::request::prepare(
-                            policy.as_ref(),
-                            super::provider_capacity::Class::Foreground,
-                            &fresh,
-                            || {
+                        let refused = |error: &anyhow::Error| {
+                            worker::console_error!(
+                                "external_upload_preparation_refused check={}",
+                                qualification_failure::preparation_check(error)
+                            );
+                        };
+                        let prepare = || -> LocalBoxFuture<'_, Result<ExternalStageRequest>> {
+                            Box::pin(async {
                                 timed(
                                     TimingPhase::StagePreparation,
                                     crate::external_object::prepare_stage_request_with_cutoff(
@@ -166,24 +173,36 @@ pub(super) async fn begin_with_signal(
                                         context.foreground.expires_at,
                                     ),
                                 )
-                            },
+                                .await
+                                .inspect_err(refused)
+                            })
+                        };
+                        fresh()?;
+                        let work = crate::external_object::prepare_stage_identity_with_cutoff(
+                            env,
+                            admission,
+                            placement.placement_id,
+                            operation_id.clone(),
+                            ExternalStageOperation::CreateStage,
+                            context.foreground.expires_at,
                         )
                         .await
-                        .inspect_err(|error| {
-                            worker::console_error!(
-                                "external_upload_preparation_refused check={}",
-                                qualification_failure::preparation_check(error)
-                            );
-                        })?;
+                        .inspect_err(refused)?;
                         current(authority, context, admission)?;
                         qualification_failure::enter_begin(
                             diagnostics,
                             BeginPhase::ExternalExecution,
                         );
+                        let capacity = crate::external_object::BeginCapacity {
+                            policy: policy.as_ref(),
+                            class: super::provider_capacity::Class::Foreground,
+                            fresh: &fresh,
+                            prepare: &prepare,
+                        };
                         Ok(CreatedStage::External {
                             result: timed(
                                 TimingPhase::StageCreation,
-                                crate::external_object::execute_stage_with_capacity(
+                                crate::external_object::execute_stage_reserving_before_begin(
                                     env,
                                     &work,
                                     signal.clone(),

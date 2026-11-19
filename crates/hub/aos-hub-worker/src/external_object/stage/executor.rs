@@ -25,6 +25,7 @@ use aos_hub_db::storage_work::StorageCredentialSelector;
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_service::s3surface;
 use aos_hub_service::s3surface::S3Surface;
+use futures_util::future::LocalBoxFuture;
 use worker::{Env, Headers, Method, Request, RequestInit, RequestRedirect, Response};
 
 use super::super::{
@@ -107,29 +108,22 @@ pub(crate) async fn execute_stage_with_signal(
     work: &ExternalStageRequest,
     signal: Option<worker::web_sys::AbortSignal>,
 ) -> Result<ExternalStageResult> {
-    execute_stage_with_capacity(env, work, signal, None).await
+    execute_logged(env, work, signal, Capacity::Held(None)).await
 }
 
-/// Executes a stage under capacity reserved before its lease preparation.
-///
-/// The executor owns the reservation through the complete provider response,
-/// then releases it before acknowledging the physical journal. The provider
-/// boundary checks its pool identity and repeats current authority.
-///
-/// # Errors
-/// Returns the unchanged executor errors or refuses incompatible capacity.
-pub(crate) async fn execute_stage_with_capacity(
+/// Runs one unobserved execution and logs only its fixed refusal labels.
+async fn execute_logged(
     env: &Env,
     work: &ExternalStageRequest,
     signal: Option<worker::web_sys::AbortSignal>,
-    held: Option<crate::direct_upload::provider_capacity::Permit>,
+    capacity: Capacity<'_>,
 ) -> Result<ExternalStageResult> {
     execute_stage_observed_inner(
         env,
         work,
         &|| {},
         signal,
-        held,
+        capacity,
         #[cfg(feature = "do-e2e")]
         None,
     )
@@ -141,6 +135,53 @@ pub(crate) async fn execute_stage_with_capacity(
             diagnostics::reason(error)
         );
     })
+}
+
+/// Provider capacity that a stage reserves immediately before its Begin turn.
+///
+/// Lookup, binding resolution and source proof are journal and configuration
+/// reads, so they run without a provider slot. The slot is owned before Begin
+/// opens a durable pending turn; no scheduling wait separates that turn from
+/// its provider Fetch. Leases are borrowed only once the slot is owned, so a
+/// lease never ages in the queue and waiting originals do not pile onto one
+/// lease renewal.
+pub(crate) struct BeginCapacity<'a> {
+    /// Installed shared scheduling policy; `None` reserves no slot.
+    pub(crate) policy: Option<&'a crate::direct_upload::provider_capacity::policy::Policy>,
+    /// Scheduling class of the provider request.
+    pub(crate) class: crate::direct_upload::provider_capacity::Class,
+    /// Original eligibility and cancellation, checked while waiting.
+    pub(crate) fresh: &'a dyn Fn() -> Result<()>,
+    /// Prepares the leased original request once the slot is owned.
+    pub(crate) prepare: &'a dyn Fn() -> LocalBoxFuture<'a, Result<ExternalStageRequest>>,
+}
+
+/// Executes a stage that reserves provider capacity just before Begin.
+///
+/// `work` addresses the lookup and binding checks and may carry empty leases;
+/// see `prepare_stage_identity_with_cutoff`. A historical terminal found by
+/// the lookup returns without waiting for a slot. The leased request prepared
+/// under the slot must keep the original operation, context, effect and
+/// admission mode.
+///
+/// # Errors
+/// Returns the unchanged executor errors, capacity, eligibility and lease
+/// refusals, or a leased request that differs from the original.
+pub(crate) async fn execute_stage_reserving_before_begin(
+    env: &Env,
+    work: &ExternalStageRequest,
+    signal: Option<worker::web_sys::AbortSignal>,
+    capacity: BeginCapacity<'_>,
+) -> Result<ExternalStageResult> {
+    execute_logged(env, work, signal, Capacity::BeforeBegin(capacity)).await
+}
+
+/// How one execution owns its provider slot.
+enum Capacity<'a> {
+    /// The caller already owns the slot, or no slot is reserved.
+    Held(Option<crate::direct_upload::provider_capacity::Permit>),
+    /// The executor reserves the slot just before Begin.
+    BeforeBegin(BeginCapacity<'a>),
 }
 
 /// Observes actual provider dispatch while preserving retained terminal replay.
@@ -162,7 +203,7 @@ pub(crate) async fn execute_stage_observed(
         work,
         before_dispatch,
         None,
-        Some(held),
+        Capacity::Held(Some(held)),
         #[cfg(feature = "do-e2e")]
         None,
     )
@@ -181,7 +222,15 @@ pub(crate) async fn execute_stage_observed_with_fault(
     observation: Option<&super::observation::Attempt>,
     held: crate::direct_upload::provider_capacity::Permit,
 ) -> Result<ExternalStageResult> {
-    execute_stage_observed_inner(env, work, before_dispatch, None, Some(held), observation).await
+    execute_stage_observed_inner(
+        env,
+        work,
+        before_dispatch,
+        None,
+        Capacity::Held(Some(held)),
+        observation,
+    )
+    .await
 }
 
 async fn execute_stage_observed_inner(
@@ -189,7 +238,7 @@ async fn execute_stage_observed_inner(
     work: &ExternalStageRequest,
     before_dispatch: &dyn Fn(),
     signal: Option<worker::web_sys::AbortSignal>,
-    held: Option<crate::direct_upload::provider_capacity::Permit>,
+    capacity: Capacity<'_>,
     #[cfg(feature = "do-e2e")] observation: Option<&super::observation::Attempt>,
 ) -> Result<ExternalStageResult> {
     executor_key(env)?;
@@ -273,6 +322,39 @@ async fn execute_stage_observed_inner(
     } else {
         None
     };
+
+    // Reserve the provider slot only now: every turn above is a journal or
+    // configuration read. Begin opens a durable pending turn, so the slot is
+    // owned before it and no scheduling wait follows Begin.
+    let (held, leased) = match capacity {
+        Capacity::Held(held) => (held, None),
+        Capacity::BeforeBegin(capacity) => {
+            let (held, leased) = crate::direct_upload::provider_capacity::policy::request::prepare(
+                capacity.policy,
+                capacity.class,
+                capacity.fresh,
+                || (capacity.prepare)(),
+            )
+            .await?;
+            (held, Some(leased))
+        }
+    };
+    let work = match &leased {
+        Some(leased) => {
+            ensure!(
+                leased.operation_id == work.operation_id
+                    && leased.context == work.context
+                    && leased.operation == work.operation
+                    && leased.admission_mode == work.admission_mode,
+                "leased stage request changed its original"
+            );
+            // The slot wait may outlast the binding publication's validity.
+            validate_publication(&object, &config, leased, &publication, &deployment)?;
+            leased
+        }
+        None => work,
+    };
+
     let reply = timed(
         TimingPhase::StageBegin,
         call(

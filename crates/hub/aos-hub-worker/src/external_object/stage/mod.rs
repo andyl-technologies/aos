@@ -40,8 +40,8 @@ pub(crate) use direct_guard::{
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use executor::{
-    execute_stage, execute_stage_observed, execute_stage_with_capacity, execute_stage_with_signal,
-    fetch,
+    execute_stage, execute_stage_observed, execute_stage_reserving_before_begin,
+    execute_stage_with_signal, fetch, BeginCapacity,
 };
 #[cfg(target_arch = "wasm32")]
 pub(in crate::external_object) use planning::acquire_configured_lease;
@@ -49,8 +49,8 @@ pub(in crate::external_object) use planning::acquire_configured_lease;
 pub(in crate::external_object) use planning::prepare_observation_read_lease;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use planning::{
-    prepare_stage_read_recovery, prepare_stage_request, prepare_stage_request_with_cutoff,
-    presign_registered_parts,
+    prepare_stage_identity_with_cutoff, prepare_stage_read_recovery, prepare_stage_request,
+    prepare_stage_request_with_cutoff, presign_registered_parts,
 };
 #[cfg(target_arch = "wasm32")]
 pub(crate) use profiles::resolve_external_profiles;
