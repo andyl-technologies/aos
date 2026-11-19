@@ -193,15 +193,97 @@ pub(super) fn coordinates(snapshot: &StorageBindingSnapshot) -> Result<StorageAu
     Ok(spec)
 }
 
+/// The last configuration validated from exactly these installed bytes.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) type ValidatedCache<K, T> = std::cell::RefCell<Option<(K, T)>>;
+
+/// Reuses a configuration already validated from byte-identical input.
+///
+/// Configuration validation decodes the issuer key and recomputes every cohort
+/// and publication digest. It depends only on the installed bytes, never on
+/// the clock or request, so an isolate repeats it only when those bytes differ.
+/// Refusals are not retained; the next call validates the same bytes again.
+///
+/// # Errors
+/// Returns the unchanged parse or validation error for new input.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn reuse_validated<K: PartialEq, T: Clone>(
+    cache: &'static std::thread::LocalKey<ValidatedCache<K, T>>,
+    key: K,
+    parse: impl FnOnce(&K) -> Result<T>,
+) -> Result<T> {
+    let cached = cache.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .filter(|(validated, _)| *validated == key)
+            .map(|(_, value)| value.clone())
+    });
+    if let Some(value) = cached {
+        return Ok(value);
+    }
+
+    let value = parse(&key)?;
+    cache.with(|cache| *cache.borrow_mut() = Some((key, value.clone())));
+    Ok(value)
+}
+
 #[cfg(target_arch = "wasm32")]
-pub(super) fn configured(env: &worker::Env) -> Result<Option<Config>> {
+thread_local! {
+    static VALIDATED: ValidatedCache<String, Config> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reads the installed consumer configuration text, when present.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn installed(env: &worker::Env) -> Result<Option<String>> {
     let raw = js_sys::Reflect::get(env.as_ref(), &wasm_bindgen::JsValue::from_str(CONFIG_VAR))
         .map_err(|_| anyhow::anyhow!("consumer configuration unavailable"))?;
     if raw.is_undefined() {
         return Ok(None);
     }
-    let raw = raw
-        .as_string()
-        .ok_or_else(|| anyhow::anyhow!("consumer configuration must be a JSON string"))?;
-    Config::parse(&raw).map(Some)
+    raw.as_string()
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("consumer configuration must be a JSON string"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn configured(env: &worker::Env) -> Result<Option<Config>> {
+    let Some(raw) = installed(env)? else {
+        return Ok(None);
+    };
+    reuse_validated(&VALIDATED, raw, |raw| Config::parse(raw)).map(Some)
+}
+
+#[cfg(test)]
+mod validated_cache_tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+
+    thread_local! {
+        static CACHE: ValidatedCache<String, u32> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn identical_bytes_reuse_validation_and_changed_or_refused_bytes_do_not() {
+        let parses = Cell::new(0);
+        let parse = |raw: &String| {
+            parses.set(parses.get() + 1);
+            ensure!(raw != "refused", "refused configuration");
+            Ok(u32::try_from(raw.len())?)
+        };
+
+        assert_eq!(reuse_validated(&CACHE, "first".into(), parse).unwrap(), 5);
+        assert_eq!(reuse_validated(&CACHE, "first".into(), parse).unwrap(), 5);
+        assert_eq!(parses.get(), 1);
+
+        assert_eq!(reuse_validated(&CACHE, "second!".into(), parse).unwrap(), 7);
+        assert_eq!(parses.get(), 2);
+
+        // A refusal is never retained, so the same bytes are checked again.
+        assert!(reuse_validated(&CACHE, "refused".into(), parse).is_err());
+        assert!(reuse_validated(&CACHE, "refused".into(), parse).is_err());
+        assert_eq!(parses.get(), 4);
+        assert_eq!(reuse_validated(&CACHE, "second!".into(), parse).unwrap(), 7);
+    }
 }

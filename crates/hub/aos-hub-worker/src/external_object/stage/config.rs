@@ -258,6 +258,17 @@ fn contained(prefix: &str, key: &str) -> bool {
 }
 
 #[cfg(target_arch = "wasm32")]
+thread_local! {
+    static VALIDATED: super::super::config::ValidatedCache<(String, String), Config> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Loads the staging configuration validated against the object consumer.
+///
+/// Every caller passes the object configuration read from this same `env`.
+/// The cache key therefore pairs the staging bytes with the installed object
+/// bytes, so a change to either one repeats the full cross-validation.
+#[cfg(target_arch = "wasm32")]
 pub(super) fn configured(env: &worker::Env, object: &ObjectConfig) -> Result<Option<Config>> {
     let value = js_sys::Reflect::get(env, &wasm_bindgen::JsValue::from_str(CONFIG_VAR))
         .map_err(|_| anyhow::anyhow!("staging configuration unavailable"))?;
@@ -267,5 +278,10 @@ pub(super) fn configured(env: &worker::Env, object: &ObjectConfig) -> Result<Opt
     let raw = value
         .as_string()
         .ok_or_else(|| anyhow::anyhow!("staging configuration must be JSON string"))?;
-    Ok(Some(Config::parse(&raw, object)?))
+    let installed_object = super::super::config::installed(env)?
+        .ok_or_else(|| anyhow::anyhow!("object consumer disabled"))?;
+    super::super::config::reuse_validated(&VALIDATED, (raw, installed_object), |(raw, _)| {
+        Config::parse(raw, object)
+    })
+    .map(Some)
 }
