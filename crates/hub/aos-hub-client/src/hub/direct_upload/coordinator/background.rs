@@ -230,13 +230,20 @@ impl BackgroundCompletion {
         (!page.is_empty()).then_some(page)
     }
 
-    /// Returns the earliest queued due time, if background work may continue.
-    fn next_due(&self) -> Option<Instant> {
+    /// Returns the earliest due time of an original that may be dispatched.
+    ///
+    /// While the serial lane is busy, multipart originals are ignored so a
+    /// due but blocked original never turns the pump's sleep into a spin.
+    fn next_due(&self, serial_open: bool) -> Option<Instant> {
         let state = self.lock();
         if state.disabled {
             return None;
         }
-        state.queue.keys().next().map(|(due, _)| *due)
+        state
+            .queue
+            .iter()
+            .find(|(_, entry)| serial_open || !is_serial(&entry.item))
+            .map(|((due, _), _)| *due)
     }
 
     /// Folds one finished page into the shared state.
@@ -414,7 +421,7 @@ impl DirectUploadCoordinator {
             // Sleep until the next resend is due, a page replies, staging
             // queues new originals or staging ends.
             let next_due = (!stopping && in_flight.len() < MAX_BACKGROUND_COMPLETION_PAGES)
-                .then(|| self.background.next_due())
+                .then(|| self.background.next_due(!serial_in_flight))
                 .flatten();
             let sleep = async {
                 match next_due {
