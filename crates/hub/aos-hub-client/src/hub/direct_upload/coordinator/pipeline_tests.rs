@@ -150,12 +150,17 @@ async fn single_part_content_batches_begin_concurrently() {
         files.push(content_file(&source, object_id, ABC_SHA256).await);
     }
 
-    // One-item server batches split the wave into one batch per file. Every
-    // Begin must arrive before the first one is answered.
+    // One-item server batches split the wave into one batch per file. The
+    // Content bound of Begins must arrive before the first one is answered,
+    // and no further Content batch starts beside them.
     let worker = std::thread::spawn(move || {
-        let begins: Vec<_> = (0..staging::MAX_PARALLEL_BATCHES)
+        let begins: Vec<_> = (0..staging::MAX_PARALLEL_CONTENT_BATCHES)
             .map(|_| begin_request(&listener, Duration::from_secs(5)).expect("concurrent begin"))
             .collect();
+        assert!(
+            begin_request(&listener, Duration::from_millis(200)).is_none(),
+            "Content batches exceeded their in-flight bound"
+        );
         for (stream, begin) in begins {
             assert_eq!(begin.items.len(), 1);
             assert_eq!(
@@ -206,9 +211,9 @@ async fn multipart_content_keeps_one_batch_beside_overlapping_single_part_batche
     }
 
     let worker = std::thread::spawn(move || {
-        // One multipart batch and six single-part batches fill seven of the
-        // eight positions; the second multipart batch must not start.
-        let begins: Vec<_> = (0..7)
+        // The serial multipart batch shares the Content bound with a
+        // single-part batch; the second multipart batch must not start.
+        let begins: Vec<_> = (0..staging::MAX_PARALLEL_CONTENT_BATCHES)
             .map(|_| begin_request(&listener, Duration::from_secs(5)).expect("concurrent begin"))
             .collect();
         let multipart = begins
@@ -218,7 +223,7 @@ async fn multipart_content_keeps_one_batch_beside_overlapping_single_part_batche
         assert_eq!(multipart, 1, "multipart batches stay serial");
         assert!(
             begin_request(&listener, Duration::from_millis(200)).is_none(),
-            "a second multipart batch started beside the first"
+            "a second multipart or extra Content batch started"
         );
         for (stream, _) in begins {
             refuse(stream);

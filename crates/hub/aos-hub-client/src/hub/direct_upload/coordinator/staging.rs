@@ -30,6 +30,14 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 /// [`SourceWaveBudget::MAX_FILES`]: aos_transfer::direct_upload::SourceWaveBudget::MAX_FILES
 pub(super) const MAX_PARALLEL_BATCHES: usize = 8;
 
+/// Maximum single-part batches in flight when a wave carries Content.
+///
+/// Immutable content is large, and the Worker verifies every staged byte on a
+/// shared provider pool. Eight overlapping Content batches queued Begin
+/// behind that verification until requests outlived their foreground window,
+/// so Content overlaps only modestly; metadata keeps [`MAX_PARALLEL_BATCHES`].
+pub(super) const MAX_PARALLEL_CONTENT_BATCHES: usize = 2;
+
 /// Scheduling class of one packed staging batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Lane {

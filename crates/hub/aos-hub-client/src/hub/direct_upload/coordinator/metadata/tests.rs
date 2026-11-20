@@ -78,7 +78,7 @@ async fn metadata_crosses_descriptor_waves_without_exceeding_sixty_four_sources(
             Ok(())
         }
     };
-    let uploads = run_batches((0..256).collect(), 8, prepare, stage);
+    let uploads = run_batches((0..256).collect(), 8, staging::MAX_PARALLEL_BATCHES, prepare, stage);
     let release_after_later_waves = async {
         while staged.load(Ordering::SeqCst) < 128 {
             tokio::task::yield_now().await;
@@ -104,6 +104,7 @@ async fn invalid_batch_geometry_never_opens_a_source() {
         let result: Result<(), DirectClientError> = run_batches(
             vec![0],
             size,
+            staging::MAX_PARALLEL_BATCHES,
             |_| -> std::future::Ready<Result<(), DirectClientError>> {
                 panic!("invalid geometry admitted a source")
             },

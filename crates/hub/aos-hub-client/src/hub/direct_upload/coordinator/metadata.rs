@@ -35,7 +35,7 @@ impl DirectUploadCoordinator {
         E: From<DirectClientError>,
     {
         let prepare = &prepare;
-        self.stage_single_part_batches(descriptions, |description| async move {
+        self.stage_rolling(descriptions, staging::MAX_PARALLEL_BATCHES, |description| async move {
             let file = prepare(description).await?;
             if file.phase == DirectDependencyPhase::Content {
                 return Err(DirectClientError::Invalid.into());
@@ -67,11 +67,29 @@ impl DirectUploadCoordinator {
         Fut: Future<Output = Result<DirectStageFile, E>>,
         E: From<DirectClientError>,
     {
+        // Callers may pass Content, so overlap stays at the Content bound.
+        self.stage_rolling(descriptions, staging::MAX_PARALLEL_CONTENT_BATCHES, prepare)
+            .await
+    }
+
+    /// Stages single-part files with at most `parallel` batches in flight.
+    async fn stage_rolling<T, F, Fut, E>(
+        &self,
+        descriptions: Vec<T>,
+        parallel: usize,
+        prepare: F,
+    ) -> Result<(), E>
+    where
+        F: Fn(T) -> Fut,
+        Fut: Future<Output = Result<DirectStageFile, E>>,
+        E: From<DirectClientError>,
+    {
         let batch_items = self.capabilities.maximum_batch_items as usize;
         let prepare = &prepare;
         let staging = run_batches(
             descriptions,
             batch_items,
+            parallel,
             |description| async move {
                 let file = prepare(description).await?;
                 if file.source.byte_size() > file.source.part_size() {
@@ -90,6 +108,7 @@ impl DirectUploadCoordinator {
 async fn run_batches<T, S, F, Fut, G, Staged, E>(
     descriptions: Vec<T>,
     batch_items: usize,
+    parallel: usize,
     prepare: F,
     stage: G,
 ) -> Result<(), E>
@@ -106,7 +125,9 @@ where
     {
         return Err(DirectClientError::Invalid.into());
     }
-    let maximum = (SourceWaveBudget::MAX_FILES / batch_items).min(staging::MAX_PARALLEL_BATCHES);
+    let maximum = (SourceWaveBudget::MAX_FILES / batch_items)
+        .min(parallel)
+        .min(staging::MAX_PARALLEL_BATCHES);
     let mut remaining = descriptions.into_iter();
     let mut batches = Vec::new();
     loop {

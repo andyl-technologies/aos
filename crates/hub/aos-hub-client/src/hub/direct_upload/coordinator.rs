@@ -287,6 +287,14 @@ impl DirectUploadCoordinator {
         // Dependency ordering does not determine transfer geometry. Multipart
         // objects retain serial batch admission and their original bulk
         // limits; single-part batches of any phase overlap.
+        let parallelism = if single_part
+            .iter()
+            .any(|object| object.intent.dependency_phase == DirectDependencyPhase::Content)
+        {
+            parallelism.min(staging::MAX_PARALLEL_CONTENT_BATCHES)
+        } else {
+            parallelism
+        };
         let mut batches = self.pack_batches(multipart, staging::Lane::Serial)?;
         batches.extend(self.pack_batches(single_part, staging::Lane::Parallel)?);
 
