@@ -43,10 +43,13 @@ verification queue through the production immutable integrity and narinfo reader
 foreground upload owners, four foreground rounds, and 50 ms controlled provider
 latency. It checks positive first-delivery receipts, requires every queue wait to
 stay below eight seconds and every enqueue-to-finish interval below ten seconds,
-and requires metadata admission during bulk verification. Actual object and
-provider concurrency remain bounded by three, with at most two bulk objects.
-The foreground fanout reproduced the fleet's roughly 1.8-second capacity waits
-without booting VMs or transferring gigabytes. Both use the matching Miniflare
+and requires metadata admission during bulk verification. `queue` keeps the
+minimal three-slot object and provider pool, with at most two bulk objects.
+`stress` uses the hybrid fleet's eight slots, with at most four bulk objects or
+bulk provider requests. Bulk work may hold at most half of a pool, rounded up,
+and never its final slot; set `AOS_DIRECT_QUEUE_CAPACITY` to select another
+pool size. With three slots, the foreground fanout reproduced the fleet's
+roughly 1.8-second capacity waits without booting VMs or transferring gigabytes. Both use the matching Miniflare
 runtime shipped with Wrangler; the older standalone Miniflare is incompatible
 with current workerd's queue protocol.
 
@@ -105,7 +108,7 @@ publication workload to three 16 MiB content objects and 64 added metadata
 objects. Its APR inventory includes the real helper package and dependencies;
 the unrelated CLI and Native packages are excluded from this development release.
 It retains the APR-authored release, ordinary publisher CLI, independent
-Native/Worker/database/provider VMs, shared three-request provider policy, real
+Native/Worker/database/provider VMs, shared eight-request provider policy, real
 verification queues, and the Visibility enqueue that starts publisher B. Both
 publishers must reach `ready`, and their content hashes and metadata catalogue
 must match their sources. Publication has a 180-second deadline.

@@ -155,6 +155,11 @@ const origin = `https://localhost:${port}`;
 const source = process.env.AOS_COPY_PROVIDER_SOURCE_DIGEST;
 assert(/^[a-f0-9]{64}$/.test(source));
 const version = `emulated-${source}`;
+// One isolate's object and provider pools share this size. Bulk verification
+// may hold at most half of it, rounded up (direct_bulk_class_limit).
+const capacity = Number(process.env.AOS_DIRECT_QUEUE_CAPACITY ?? 3);
+assert(Number.isInteger(capacity) && capacity >= 2 && capacity <= 32);
+const bulkCapacity = capacity - Math.max(1, Math.floor(capacity / 2));
 const journalKey = "queue-journal-private-key-at-least-thirty-two-bytes";
 const controlKey = "queue-control-private-key-at-least-thirty-two-bytes";
 const policy = { policyId: "controlled-provider-policy", policyDigest: "6".repeat(64), namespace: b.staging_prefix };
@@ -189,13 +194,15 @@ const bindings = {
   HUB_DIRECT_UPLOAD_CLOCK_MODE: "bounded_utc", HUB_DIRECT_UPLOAD_CLOCK_UNCERTAINTY_SECONDS: "1",
   HUB_DIRECT_UPLOAD_CLOCK_QUALIFICATION: "39b56754e1529d7090138c9798df5b4c045338cce500548f095a08220f7bfe40",
   HUB_DIRECT_VERIFY_BULK_NAME: "queue-bulk", HUB_DIRECT_VERIFY_METADATA_NAME: "queue-metadata",
-  HUB_DIRECT_VERIFY_BULK_MAX_BATCH_SIZE: "2", HUB_DIRECT_VERIFY_METADATA_MAX_BATCH_SIZE: "3",
+  HUB_DIRECT_VERIFY_BULK_MAX_BATCH_SIZE: String(bulkCapacity),
+  HUB_DIRECT_VERIFY_METADATA_MAX_BATCH_SIZE: String(capacity),
   HUB_DIRECT_VERIFY_BULK_MAX_CONCURRENT_INVOCATIONS: "unsupported",
   HUB_DIRECT_VERIFY_METADATA_MAX_CONCURRENT_INVOCATIONS: "unsupported",
-  HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS: "3", HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS: "3",
+  HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS: String(capacity),
+  HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS: String(capacity),
   HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES: "16777216",
   HUB_PROVIDER_CAPACITY_POLICY: JSON.stringify({ version: 1, deployment_id: b.deployment_id,
-    source_digest: source, script_version: version, maximum_provider_requests: 3 }),
+    source_digest: source, script_version: version, maximum_provider_requests: capacity }),
 };
 const durableObjects = Object.fromEntries([
   ["HYBRID_OBJECT_GUARD", "HybridObjectGuard"], ["HYBRID_BINDING_STATE", "HybridBindingState"],
@@ -213,7 +220,8 @@ const runtime = new Miniflare({
   durableObjects, durableObjectsPersist: join(root, "state"), bindings,
   kvNamespaces: ["HUB_DIRECT_UPLOAD_ACCEPTANCE"],
   queueProducers: { HUB_DIRECT_VERIFY_BULK: "queue-bulk", HUB_DIRECT_VERIFY_METADATA: "queue-metadata" },
-  queueConsumers: { "queue-bulk": { maxBatchSize: 2, maxBatchTimeout: 0 }, "queue-metadata": { maxBatchSize: 3, maxBatchTimeout: 0 } },
+  queueConsumers: { "queue-bulk": { maxBatchSize: bulkCapacity, maxBatchTimeout: 0 },
+    "queue-metadata": { maxBatchSize: capacity, maxBatchTimeout: 0 } },
   serviceBindings: { HUB_AUTHORITY_ISSUER: forwardIssuer },
   outboundService: provider,
 });
@@ -311,10 +319,10 @@ async function run() {
       assert.equal(receipt.verificationReplayed, false);
       assert.equal(receipt.proof.sha256, expectedSha256);
       assert.equal(receipt.proof.byte_size, byteSize);
-      assert.equal(receipt.providerAfter.maximum, 3);
-      assert(receipt.providerAfter.peakActive <= 3, "verification exceeded the provider request bound");
+      assert.equal(receipt.providerAfter.maximum, capacity);
+      assert(receipt.providerAfter.peakActive <= capacity, "verification exceeded the provider request bound");
       assert.equal(receipt.queueName, metadata ? "queue-metadata" : "queue-bulk");
-      assert(receipt.objects.aggregateActive <= 3 && receipt.objects.bulkActive <= 2);
+      assert(receipt.objects.aggregateActive <= capacity && receipt.objects.bulkActive <= bulkCapacity);
       rows.push({ peakProviderRequests: receipt.providerAfter.peakActive, waitMillis: Number(receipt.attempt.startedAtMillis) - Number(receipt.queuedAtMillis),
         activeMillis: Number(receipt.finishedAtMillis) - Number(receipt.attempt.startedAtMillis),
         metadata, bulkActive: receipt.objects.bulkActive });
@@ -322,7 +330,7 @@ async function run() {
   }
   const verified = status.objects.filter(item => item.verified).length;
   await writeFile(join(root, "queue-summary.json"), JSON.stringify({
-    objects: count, bulkObjects: bulkCount, metadataObjects: count - bulkCount,
+    capacity, bulkCapacity, objects: count, bulkObjects: bulkCount, metadataObjects: count - bulkCount,
     verified, uploadMillis: queued - started, drainMillis: drained - queued,
     foregroundRounds, foregroundCount, foregroundMillis: Date.now() - foregroundStarted, rows, counters,
     scope: "controlled-provider-production-verification-path-no-runtime-acceptance",

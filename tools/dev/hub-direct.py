@@ -160,6 +160,9 @@ def main():
                     AOS_DIRECT_QUEUE_OBJECTS="32", AOS_DIRECT_QUEUE_PROVIDER_MILLIS="50",
                     AOS_DIRECT_QUEUE_BULK_OBJECTS="8",
                     AOS_DIRECT_QUEUE_FOREGROUND_ROUNDS="4", AOS_DIRECT_QUEUE_FOREGROUND_OBJECTS="64",
+                    # Match the hybrid fleet's eight object and provider slots;
+                    # the queue scope keeps the minimal three-slot pool.
+                    AOS_DIRECT_QUEUE_CAPACITY=os.environ.get("AOS_DIRECT_QUEUE_CAPACITY", "8"),
                 )
             if args.scope not in ("queue", "stress"):
                 run_phase("guard-restarts", ["node", "pkgs/tools/aos-hub-direct-guard-e2e.mjs", str(root / "guards")],
