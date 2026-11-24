@@ -122,6 +122,7 @@ pub(crate) fn uncertainty(env: &Env) -> Result<u64> {
 /// Checks the installed candidate controls against the immutable run original.
 pub(crate) fn installed(env: &Env, original: &Original) -> Result<()> {
     let maximum = original.maximum_parallel_objects.get();
+    let bulk_share = direct_bulk_class_limit(maximum);
     ensure!(
         (2..=32).contains(&maximum)
             && config::qualification_limits(env)?.as_ref() == Some(&original.limits)
@@ -132,7 +133,7 @@ pub(crate) fn installed(env: &Env, original: &Original) -> Result<()> {
             && env.var("HUB_DIRECT_VERIFY_BULK_NAME")?.to_string() == original.bulk_queue_name
             && env.var("HUB_DIRECT_VERIFY_METADATA_NAME")?.to_string()
                 == original.metadata_queue_name
-            && config::queue_policy(env, "HUB_DIRECT_VERIFY_BULK", direct_bulk_class_limit(maximum))?
+            && config::queue_policy(env, "HUB_DIRECT_VERIFY_BULK", bulk_share)?
                 == original.bulk_queue_policy
             && config::queue_policy(env, "HUB_DIRECT_VERIFY_METADATA", maximum)?
                 == original.metadata_queue_policy,

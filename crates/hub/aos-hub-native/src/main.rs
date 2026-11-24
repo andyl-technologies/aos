@@ -511,6 +511,12 @@ impl HybridConfigArgs {
                         ),
                     }
                 };
+                // Default to the whole bounded bulk share; a value that cannot
+                // convert is refused by queue validation.
+                let bulk_share = aos_hub_db::direct_upload::direct_bulk_class_limit(u64::from(
+                    maximum_parallel_objects,
+                ));
+                let bulk_share = u32::try_from(bulk_share).unwrap_or(0);
 
                 Some(cloudflare::HybridDirectUploadQueueConfig {
                     bulk: bulk.clone(),
@@ -518,16 +524,7 @@ impl HybridConfigArgs {
                     maximum_parallel_objects,
                     bulk_delivery_policy: delivery_policy(
                         self.direct_upload_bulk_maximum_batch_size
-                            .unwrap_or_else(|| {
-                                // Default to the whole bounded bulk share; a value
-                                // that cannot convert is refused by validation.
-                                u32::try_from(
-                                    aos_hub_db::direct_upload::direct_bulk_class_limit(
-                                        u64::from(maximum_parallel_objects),
-                                    ),
-                                )
-                                .unwrap_or(0)
-                            }),
+                            .unwrap_or(bulk_share),
                         bulk_invocations,
                     ),
                     metadata_delivery_policy: delivery_policy(
