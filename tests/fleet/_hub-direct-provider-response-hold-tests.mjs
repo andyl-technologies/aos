@@ -785,10 +785,10 @@ test('mixed cutoff stays destructive and cannot be padded by late resume', async
   });
 });
 
-test('mixed fresh cohort bound is four and never resets consumed nonce history', async () => {
+test('mixed fresh cohort bound is eight and never resets consumed nonce history', async () => {
   const body = Buffer.alloc(131072, 0x45);
   await fixture(normal(body), async facts => {
-    for (const nonce of ['1'.repeat(64), 'a'.repeat(64), 'c'.repeat(64), 'd'.repeat(64)]) {
+    for (const nonce of ['1', 'a', 'c', 'd', '2', '3', '4', '5'].map(digit => digit.repeat(64))) {
       const arm = mixedArm(body, nonce);
       assert.equal((await control(facts.root, arm)).status, 'armed');
       assert.equal((await control(facts.root, mixedCommand(arm, 'cancel_mixed_read'))).state, 'cancelled');
@@ -845,11 +845,17 @@ test('concurrent mixed selections require one run and distinct originals and tar
       { ...second, selection: first.selection },
     ]) assert.equal((await control(facts.root, invalid)).status, 'refused');
     assert.equal((await control(facts.root, second)).status, 'armed');
-    const third = mixedArm(body, 'd'.repeat(64), {
-      bindings: { ...first.bindings, objectId: 'e'.repeat(64) },
-      selection: { ...first.selection, target: '/third-original' } });
-    assert.equal((await control(facts.root, third)).status, 'refused');
-    for (const arm of [first, second]) await control(facts.root, mixedCommand(arm, 'cancel_mixed_read'));
+    // Four held bulk streams fill an eight-slot pool's bulk share.
+    const later = ['d', 'e', 'f'].map((digit, index) => mixedArm(body, digit.repeat(64), {
+      bindings: { ...first.bindings, objectId: `${index}`.repeat(64) },
+      selection: { ...first.selection, target: `/later-original-${index}` } }));
+    for (const arm of later.slice(0, 2)) {
+      assert.equal((await control(facts.root, arm)).status, 'armed');
+    }
+    assert.equal((await control(facts.root, later[2])).status, 'refused');
+    for (const arm of [first, second, ...later.slice(0, 2)]) {
+      await control(facts.root, mixedCommand(arm, 'cancel_mixed_read'));
+    }
   });
 });
 

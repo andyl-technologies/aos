@@ -8,6 +8,10 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const BODY_BOUND = 65536;
+// Mixed qualification holds the bulk share of an eight-slot pool, four
+// streams, in each of the preflight and final runs.
+const MAX_ACTIVE_MIXED_COHORTS = 4;
+const MAX_MIXED_COHORTS = 2 * MAX_ACTIVE_MIXED_COHORTS;
 const HEADER_BOUND = 16384;
 const CONTROL_BOUND = 16384;
 const HEX = /^[0-9a-f]{64}$/;
@@ -233,8 +237,9 @@ export async function createResponseHold(root, ports = { listen: 3902, upstream:
   // the later small-body calibration or verification-timeout selection.
   let queuePause = null;
 
-  // Preflight and final each hold two distinct bulk originals. Consumed
-  // nonces remain recorded; no response pause is ever rearmed.
+  // Preflight and final each hold up to MAX_ACTIVE_MIXED_COHORTS distinct bulk
+  // originals. Consumed nonces remain recorded; no response pause is ever
+  // rearmed.
   const mixedCohorts = new Map();
 
   function mixedCutoff(selection) {
@@ -786,7 +791,7 @@ export async function createResponseHold(root, ports = { listen: 3902, upstream:
         'expectedSourceSha256', 'expectedSourceBytes', 'expectedPrefixSha256',
         'selectionContextSha256', 'selectionDeadlineUnixMillis', 'pauseMillis', 'streamMillis'])
         && value.version === 1 && HEX.test(value.cohortNonce) && !mixedCohorts.has(value.cohortNonce)
-        && mixedCohorts.size < 4
+        && mixedCohorts.size < MAX_MIXED_COHORTS
         && closed(value.bindings, ['runId', 'objectId', 'originalSha256', 'closedSha256', 'jobProjectionSha256'])
         && Object.values(value.bindings).every(item => typeof item === 'string' && HEX.test(item))
         && closed(value.selection, ['target', 'host', 'etag'])
@@ -806,7 +811,7 @@ export async function createResponseHold(root, ports = { listen: 3902, upstream:
       'mixed arm differs from one-use bounded selection');
       const active = [...mixedCohorts.values()].filter(item =>
         ['armed', 'selected', 'receiving_prefix', 'held', 'resuming'].includes(item.state));
-      requireFact(active.length < 2 && active.every(item =>
+      requireFact(active.length < MAX_ACTIVE_MIXED_COHORTS && active.every(item =>
         item.arm.bindings.runId === value.bindings.runId
         && item.arm.bindings.originalSha256 === value.bindings.originalSha256
         && item.arm.bindings.objectId !== value.bindings.objectId
