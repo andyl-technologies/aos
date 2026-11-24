@@ -33,7 +33,7 @@ class RevisionFaultTests(unittest.TestCase):
                 "HUB_EXTERNAL_COPY_CONSUMER": "actual installed configuration bytes",
                 "HUB_PROVIDER_CAPACITY_POLICY": json.dumps({"version": 1, "deployment_id": "controlled",
                     "source_digest": "a" * 64, "script_version": "emulated-" + "a" * 64,
-                    "maximum_provider_requests": 3})},
+                    "maximum_provider_requests": 8})},
             "durableObjects": {"EXTERNAL_OBJECT_GUARD": {"className": "ExternalObjectGuard"}},
             "kvNamespaces": {"HUB_DIRECT_UPLOAD_ACCEPTANCE": "actual installed namespace"},
             "queueConsumers": {"bulk": {"maxBatchSize": 2}},
@@ -79,6 +79,11 @@ class RevisionFaultTests(unittest.TestCase):
         policy = json.loads(configuration["bindings"]["HUB_PROVIDER_CAPACITY_POLICY"])
         policy["source_digest"] = self.digest
         policy["script_version"] = self.fixture["scriptVersion"]
+        configuration["bindings"]["HUB_PROVIDER_CAPACITY_POLICY"] = json.dumps(policy)
+        variants.append((configuration, self.fixture))
+        configuration = copy.deepcopy(self.configuration)
+        policy = json.loads(configuration["bindings"]["HUB_PROVIDER_CAPACITY_POLICY"])
+        policy["maximum_provider_requests"] = 3
         configuration["bindings"]["HUB_PROVIDER_CAPACITY_POLICY"] = json.dumps(policy)
         variants.append((configuration, self.fixture))
         configuration = copy.deepcopy(self.configuration)

@@ -1177,8 +1177,14 @@ def run_external_direct_fleet(client, native, worker, s3, database_machine, tool
     identity = inspect_direct_external_deployment(worker, tools["python"], tools["hub"],
         authority["exported"], tools["workerUrl"], tools["nativeOriginUrl"], "hub-hybrid-fleet",
         "hybrid-fleet-r2", worker_controls["keyFiles"]["HUB_DIRECT_UPLOAD_GUARD_KEY"])
-    bulk = prepare_direct_qualification_bulk(worker, tools["python"], "/var/lib/hybrid-worker/qualification-bulk")
-    metadata = prepare_direct_qualification_metadata(worker, tools["python"], "/var/lib/hybrid-worker/qualification-metadata")
+    # The protected discovery reports the installed object pool. Qualification
+    # must hold its whole bulk share and fill every metadata slot in one batch.
+    parallel_objects = int(identity["identity"]["maximumParallelObjects"])
+    original_counts = direct_qualification_original_counts(parallel_objects)
+    bulk = prepare_direct_qualification_bulk(worker, tools["python"], "/var/lib/hybrid-worker/qualification-bulk",
+        count=original_counts["bulk"])
+    metadata = prepare_direct_qualification_metadata(worker, tools["python"],
+        "/var/lib/hybrid-worker/qualification-metadata", count=original_counts["metadata"])
     queue_restart, process = run_direct_queue_restart(worker, s3, tools, process, identity,
         worker_controls["keyFiles"]["HUB_DIRECT_UPLOAD_CONFORMANCE_KEY"],
         authority["exported"]["bootstrap"]["selector"], bulk[0],
@@ -1192,7 +1198,8 @@ def run_external_direct_fleet(client, native, worker, s3, database_machine, tool
     preflight = run_direct_prequalification(worker, tools["python"], tools["node"], tools["qualificationDriver"],
         tools["workerUrl"], worker_controls["keyFiles"]["HUB_DIRECT_UPLOAD_CONFORMANCE_KEY"],
         identity["identityFile"], authority["exported"]["bootstrap"]["selector"], bulk, metadata,
-        worker_process=process, mixed_admission={"s3": s3, "tools": tools, "identity": identity["identity"]})
+        worker_process=process, mixed_admission={"s3": s3, "tools": tools, "identity": identity["identity"]},
+        maximum_parallel_objects=parallel_objects)
     preflight_sha = retain_direct_flow("actual-runtime-preflight.json", preflight)
     profile = prepare_current_runtime_profile(tools, identity, preflight_measured, {
         **observations, "protectedIdentity": identity["identitySha256"],
@@ -1226,7 +1233,8 @@ def run_external_direct_fleet(client, native, worker, s3, database_machine, tool
     qualification = run_direct_prequalification(worker, tools["python"], tools["node"], tools["qualificationDriver"],
         tools["workerUrl"], worker_controls["keyFiles"]["HUB_DIRECT_UPLOAD_CONFORMANCE_KEY"],
         identity["identityFile"], authority["exported"]["bootstrap"]["selector"], bulk, metadata,
-        worker_process=process, mixed_admission={"s3": s3, "tools": tools, "identity": identity["identity"]})
+        worker_process=process, mixed_admission={"s3": s3, "tools": tools, "identity": identity["identity"]},
+        maximum_parallel_objects=parallel_objects)
     qualification_sha = retain_direct_flow("actual-prequalification.json", qualification)
     acceptance = install_direct_reviewed_acceptance(native, worker, tools, process, identity, worker_controls, {
         **observations, "protectedIdentity": identity["identitySha256"],

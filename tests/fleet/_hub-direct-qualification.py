@@ -17,8 +17,32 @@ import stat
 import textwrap
 
 
-def prepare_direct_qualification_bulk(worker, python, directory):
-    """Create three distinct disk-backed 2 GiB originals on Worker."""
+def direct_bulk_class_limit(maximum):
+    """Mirror the Worker's bounded bulk share of one verification object pool.
+
+    Bulk work may hold at most half of the pool, rounded up, and never its
+    final slot. Pools of two and three keep their previous all-but-one limit.
+    """
+    if type(maximum) is not int or not 2 <= maximum <= 32:
+        raise ValueError("direct parallel object bound is outside the qualified range")
+    return maximum - max(1, maximum // 2)
+
+
+def direct_qualification_original_counts(maximum_parallel_objects):
+    """Select the bulk and metadata originals one qualification run needs.
+
+    Every bulk slot holds one original during mixed admission, and one more
+    bulk original verifies afterwards. One metadata original is admitted under
+    that held bulk load; the rest fill the whole object pool in one batch.
+    """
+    bulk = direct_bulk_class_limit(maximum_parallel_objects)
+    return {"bulk": bulk + 1, "metadata": maximum_parallel_objects + 1, "heldBulk": bulk}
+
+
+def prepare_direct_qualification_bulk(worker, python, directory, count=3):
+    """Create distinct disk-backed 2 GiB originals on Worker."""
+    if type(count) is not int or not 1 <= count <= 16:
+        raise ValueError("bulk qualification original count is outside its bound")
     originals = json.loads(private_guest_command(worker, textwrap.dedent(f"""
         {shlex.quote(python)} - <<'QUALIFICATION_BULK_ORIGINALS'
         import hashlib, json, os
@@ -29,7 +53,7 @@ def prepare_direct_qualification_bulk(worker, python, directory):
             raise ValueError('bulk originals require an absolute private directory')
         root.mkdir(mode=0o700, parents=True, exist_ok=False)
         originals = []
-        for number in range(3):
+        for number in range({count}):
             path = root / ('bulk-' + str(number) + '.bin')
             block = bytes([number + 1]) * 1048576
             digest = hashlib.sha256()
@@ -46,7 +70,7 @@ def prepare_direct_qualification_bulk(worker, python, directory):
         QUALIFICATION_BULK_ORIGINALS
     """), timeout=600))
     if (
-        len(originals) != 3 or len({item["sha256"] for item in originals}) != 3
+        len(originals) != count or len({item["sha256"] for item in originals}) != count
         or any(item["metadata"] is not False or item["byte_size"] != 2147483648
                or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
                for item in originals)
@@ -639,10 +663,11 @@ def run_direct_prequalification(worker, python, node, driver_file, origin,
                                 control_key_file, identity_file, selector,
                                 bulk_originals, metadata_originals, wait_seconds=600, *,
                                 operator_root="/var/lib/hybrid-worker/operator", worker_process=None,
-                                mixed_admission=None):
+                                mixed_admission=None, maximum_parallel_objects=3):
     """Dispatch one fresh protected run and preserve terminal or incomplete facts."""
-    if len(bulk_originals) != 3 or len(metadata_originals) != 4:
-        raise ValueError("prequalification requires three bulk and four metadata originals")
+    counts = direct_qualification_original_counts(maximum_parallel_objects)
+    if len(bulk_originals) != counts["bulk"] or len(metadata_originals) != counts["metadata"]:
+        raise ValueError("prequalification originals do not fill the installed object pool")
     if type(wait_seconds) is not int or not 1 <= wait_seconds <= 3600:
         raise ValueError("qualification wait exceeds the existing driver's bound")
     originals = [*bulk_originals, *metadata_originals]
@@ -671,7 +696,7 @@ def run_direct_prequalification(worker, python, node, driver_file, origin,
     arguments += ["--mixed-admission-file", root + "/mixed-admission-release.json"]
     receipt = run_mixed_prequalification(worker, mixed_admission["s3"], mixed_admission["tools"],
         root, run_id, arguments, encoded, originals, mixed_admission["identity"], worker_process,
-        wait_seconds)
+        wait_seconds, held_bulk=counts["heldBulk"])
     if receipt["runId"] != run_id or (
         type(receipt["exitCode"]) is not int
         and not (receipt["exitCode"] is None and (receipt["timedOut"] is True or receipt.get("childReaped") is False))

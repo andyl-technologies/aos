@@ -27,6 +27,37 @@ mixed = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mixed)
 
 
+# Three bulk originals followed by the metadata originals of a three-slot pool.
+SOURCES = ([{"file": "/private/bulk", "metadata": False}] * 3
+           + [{"file": "/private/metadata", "metadata": True}] * 4)
+
+
+class MixedCohorts(unittest.TestCase):
+    def test_cohort_names_keep_the_first_pair_and_cover_every_bulk_slot(self):
+        self.assertEqual(mixed.MIXED_COHORT_PREFIXES[:4], ("mixed", "mixed-second", "mixed-3", "mixed-4"))
+        self.assertEqual(len(set(mixed.MIXED_COHORT_PREFIXES)), mixed.MIXED_MAXIMUM_COHORTS)
+        self.assertIn("mixed-4-admission-release.json", mixed.MIXED_RELEASE_FILES)
+        self.assertIn("mixed-4-arm-ready.json", mixed.MIXED_READY_FILES)
+        for index in (-1, mixed.MIXED_MAXIMUM_COHORTS, True):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                mixed.mixed_cohort_prefix(index)
+
+    def test_held_cohorts_must_fit_the_selected_bulk_originals(self):
+        tools = {"python": sys.executable, "providerHoldInstallation": {}}
+        root = "/var/lib/hybrid-worker/operator/prequalification-" + "a" * 64
+        wide = ([{"file": "/private/bulk", "metadata": False}] * 5
+                + [{"file": "/private/metadata", "metadata": True}] * 9)
+        cases = ((SOURCES, 4), (SOURCES, 0), (SOURCES[3:], 1), (SOURCES[:3], 2),
+                 (SOURCES[3:4] + SOURCES[:3] + SOURCES[4:], 2), (wide, 6))
+        with patch.object(mixed, "direct_guest_python", create=True) as guest:
+            for sources, held in cases:
+                with self.subTest(held=held, count=len(sources)), \
+                        self.assertRaisesRegex(ValueError, "held bulk cohorts"):
+                    mixed.run_mixed_prequalification(None, None, tools, root, "a" * 64,
+                        [], "", sources, {}, {"configurationSha256": "b" * 64}, 600, held_bulk=held)
+            guest.assert_not_called()
+
+
 class MixedAdmission(unittest.TestCase):
     def setUp(self):
         self.source = {"sha256": "a" * 64, "byte_size": 2147483648}
@@ -92,6 +123,25 @@ class MixedAdmission(unittest.TestCase):
         self.assertIs(mixed.validate_mixed_ready(ready, capture, self.auth,
             original["runId"], source, self.identity, object_index=1), capture["result"])
         for index in (0, 2, True):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                mixed.validate_mixed_ready(ready, capture, self.auth,
+                    original["runId"], source, self.identity, object_index=index)
+
+    def test_later_bulk_cohort_is_bound_to_its_own_original_slot(self):
+        source = {"sha256": "9" * 64, "byte_size": 2147483648}
+        original = copy.deepcopy(self.original)
+        for number in range(4):
+            original["objects"].append({**original["objects"][0], "objectId": str(number + 4) * 64,
+                "expectedSha256": source["sha256"] if number == 3 else str(number + 1) * 64})
+        capture = copy.deepcopy(self.capture)
+        capture["result"].update(original=original, objectId="7" * 64)
+        ready = {**self.ready, "objectId": "7" * 64,
+            "originalSha256": mixed.mixed_document_digest(original),
+            "expectedSourceSha256": source["sha256"]}
+
+        self.assertIs(mixed.validate_mixed_ready(ready, capture, self.auth,
+            original["runId"], source, self.identity, object_index=4), capture["result"])
+        for index in (3, 5, mixed.MIXED_MAXIMUM_COHORTS):
             with self.subTest(index=index), self.assertRaises(ValueError):
                 mixed.validate_mixed_ready(ready, capture, self.auth,
                     original["runId"], source, self.identity, object_index=index)
@@ -326,7 +376,7 @@ class SupervisorOwnership(unittest.TestCase):
             with self.assertRaises(ValueError) as raised:
                 mixed.run_mixed_prequalification(None, None, tools,
                     "/var/lib/hybrid-worker/operator/prequalification-" + "a" * 64, "a" * 64,
-                    [], "", [], {}, {"configurationSha256": "b" * 64}, 600)
+                    [], "", SOURCES, {}, {"configurationSha256": "b" * 64}, 600)
         self.assertIs(raised.exception, original)
         self.assertTrue(any("RuntimeError" in note for note in original.__notes__))
         self.assertTrue(any("OSError" in note for note in original.__notes__))
@@ -377,7 +427,7 @@ class OriginalCleanupBounds(unittest.TestCase):
                         patch.object(mixed, "retain_direct_flow", create=True):
                     result = mixed.run_mixed_prequalification(None, None, tools,
                         "/var/lib/hybrid-worker/operator/prequalification-" + "a" * 64, "a" * 64,
-                        [], "", [], {}, {"configurationSha256": "b" * 64}, 600)
+                        [], "", SOURCES, {}, {"configurationSha256": "b" * 64}, 600)
                 self.assertEqual(result["exitCode"], 0)
                 self.assertEqual(result["ownerFailure"], "ValueError")
 

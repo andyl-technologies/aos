@@ -571,6 +571,31 @@ class WorkerLogRetention(unittest.TestCase):
         self.assertNotIn("synthetic private", json.dumps(unknown))
 
 
+class OriginalCounts(unittest.TestCase):
+    def test_bulk_share_matches_the_worker_rule(self):
+        limits = [qualification.direct_bulk_class_limit(maximum) for maximum in (2, 3, 4, 8, 12, 32)]
+
+        self.assertEqual(limits, [1, 2, 2, 4, 6, 16])
+        for maximum in (1, 33, True, "8"):
+            with self.subTest(maximum=maximum), self.assertRaises(ValueError):
+                qualification.direct_bulk_class_limit(maximum)
+
+    def test_originals_fill_the_held_bulk_share_and_the_whole_metadata_pool(self):
+        self.assertEqual(qualification.direct_qualification_original_counts(3),
+            {"bulk": 3, "metadata": 4, "heldBulk": 2})
+        self.assertEqual(qualification.direct_qualification_original_counts(8),
+            {"bulk": 5, "metadata": 9, "heldBulk": 4})
+
+    def test_originals_for_another_pool_refuse_before_guest_effect(self):
+        bulk = [{"file": "/private/bulk", "metadata": False}] * 3
+        metadata = [{"file": "/private/metadata", "metadata": True}] * 4
+        with self.assertRaisesRegex(ValueError, "fill the installed object pool"):
+            qualification.run_direct_prequalification(None, "/nix/store/python", "/nix/store/node",
+                "/nix/store/driver", "https://worker.fleet.test", "/private/control", "/private/identity",
+                {}, bulk, metadata, mixed_admission={"s3": None, "tools": {}, "identity": {}},
+                maximum_parallel_objects=8)
+
+
 class ExplicitMixedCaller(unittest.TestCase):
     def test_unwired_main_and_paired_callers_fail_before_guest_effect(self):
         bulk = [{"file": "/private/bulk", "metadata": False}] * 3

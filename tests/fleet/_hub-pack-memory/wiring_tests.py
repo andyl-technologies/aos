@@ -204,8 +204,9 @@ class WiringTests(unittest.TestCase):
                 pair_fixture.external_oci_pair_coordinates(run), roles, clock, "c" * 64)
             self.assertEqual(configured["bindings"]["HUB_DIRECT_UPLOAD_MANAGED_R2"],
                 "true" if enabled and case == "same_worker" else "false")
-            self.assertEqual(configured["queueConsumers"], {"external-" + run + "-bulk": {"maxBatchSize": 1},
-                "external-" + run + "-metadata": {"maxBatchSize": 2}})
+            # The pair installs its own capacity-three batches, not the main Worker's.
+            self.assertEqual(configured["queueConsumers"], {"external-" + run + "-bulk": {"maxBatchSize": 2},
+                "external-" + run + "-metadata": {"maxBatchSize": 3}})
             self.assertNotIn("HUB_MIRROR_CANDIDATE_KEY", original["bindings"])
 
     def test_persistent_sdk_poison_blocks_even_a_known_outer_wait(self):

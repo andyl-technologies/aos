@@ -15,6 +15,10 @@ import re
 import time
 
 
+# The hub-hybrid fleet Worker installs one eight-request provider policy.
+HYBRID_PROVIDER_REQUESTS = 8
+
+
 def revision_worker_configuration(original, fixture):
     """Change only the actually imported module, preserving authority and state."""
     if (set(fixture) != {"source", "distribution", "purpose", "sourceDigest", "scriptVersion", "features"}
@@ -28,7 +32,7 @@ def revision_worker_configuration(original, fixture):
         raise ValueError("Revision fixture lacks its genuine source/distribution selection")
     policy = json.loads(original["bindings"]["HUB_PROVIDER_CAPACITY_POLICY"])
     if (set(policy) != {"version", "deployment_id", "source_digest", "script_version", "maximum_provider_requests"}
-            or policy["version"] != 1 or policy["maximum_provider_requests"] != 3
+            or policy["version"] != 1 or policy["maximum_provider_requests"] != HYBRID_PROVIDER_REQUESTS
             or policy["deployment_id"] != original["bindings"]["HUB_DEPLOYMENT_ID"]
             or not re.fullmatch(r"[0-9a-f]{64}", policy["source_digest"])
             or policy["script_version"] != "emulated-" + policy["source_digest"]
@@ -36,7 +40,7 @@ def revision_worker_configuration(original, fixture):
             or original["scriptPath"] == fixture["distribution"] + "/shim.mjs"
             or original["resourcePersistencePath"] != "/var/lib/hybrid-worker/state"
             or original["host"] != "127.0.0.1" or original["port"] != 4443):
-        raise ValueError("Revision fixture does not preserve an installed current-source C3 policy")
+        raise ValueError("Revision fixture does not preserve an installed current-source fleet provider policy")
     configuration = copy.deepcopy(original)
     configuration["scriptPath"] = fixture["distribution"] + "/shim.mjs"
     return configuration

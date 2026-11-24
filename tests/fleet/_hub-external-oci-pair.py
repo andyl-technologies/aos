@@ -14,6 +14,18 @@ import re
 import shlex
 
 
+# The fresh External pair keeps its own reviewed capacity-three domain: three
+# object and provider slots, a two-object bulk share and full class batches.
+# The main hybrid Worker's larger Direct pool does not carry into this pair.
+EXTERNAL_OCI_PAIR_CAPACITY = {
+    "HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS": "3",
+    "HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS": "3",
+    "HUB_DIRECT_VERIFY_BULK_MAX_BATCH_SIZE": "2",
+    "HUB_DIRECT_VERIFY_METADATA_MAX_BATCH_SIZE": "3",
+}
+EXTERNAL_OCI_PAIR_BATCH_SIZES = {"bulk": 2, "metadata": 3}
+
+
 EXTERNAL_OCI_PAIR_KEYS = (
     "HUB_STORAGE_WORK_KEY", "HUB_HYBRID_INGRESS_KEY",
     "HUB_DIRECT_UPLOAD_GUARD_KEY", "HUB_DIRECT_UPLOAD_CONFORMANCE_KEY",
@@ -93,9 +105,11 @@ def external_oci_initial_configuration(original, tools, coordinates, roles, cloc
     queue_options = {}
     for kind in queue_names:
         original_name = original["queueProducers"]["HUB_DIRECT_VERIFY_" + kind.upper()]
-        queue_options[queue_names[kind]] = copy.deepcopy(original["queueConsumers"][original_name])
+        queue_options[queue_names[kind]] = {**copy.deepcopy(original["queueConsumers"][original_name]),
+            "maxBatchSize": EXTERNAL_OCI_PAIR_BATCH_SIZES[kind]}
     queue_bindings = {name: value for name, value in original["bindings"].items()
         if name.startswith("HUB_DIRECT_VERIFY_") or name.startswith("HUB_DIRECT_QUALIFY_")}
+    queue_bindings.update(EXTERNAL_OCI_PAIR_CAPACITY)
     queue_bindings.update({"HUB_DIRECT_VERIFY_" + kind.upper() + "_NAME": name
         for kind, name in queue_names.items()})
     configuration.update({"name": "fleet-external-oci-" + run,

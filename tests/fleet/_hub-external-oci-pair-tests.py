@@ -63,6 +63,21 @@ class ExternalPairTests(unittest.TestCase):
         self.assertEqual(selected["copyIsolationSelection"],
             {"version": 1, "sourceWorkerName": selected["name"]})
 
+    def test_fresh_pair_keeps_its_capacity_three_domain_beside_a_larger_main_pool(self):
+        original = copy.deepcopy(self.original)
+        original["queueConsumers"]["main-bulk"]["maxBatchSize"] = 4
+        original["queueConsumers"]["main-metadata"]["maxBatchSize"] = 8
+        original["bindings"].update({"HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS": "8",
+            "HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS": "8",
+            "HUB_DIRECT_VERIFY_BULK_MAX_BATCH_SIZE": "4",
+            "HUB_DIRECT_VERIFY_METADATA_MAX_BATCH_SIZE": "8"})
+        selected = self.configuration(original=original)
+
+        self.assertEqual(sorted(row["maxBatchSize"] for row in selected["queueConsumers"].values()), [2, 3])
+        for name, value in fixture.EXTERNAL_OCI_PAIR_CAPACITY.items():
+            self.assertEqual(selected["bindings"][name], value)
+        self.assertEqual(selected["bindings"]["HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES"], "2147483648")
+
     def test_reused_control_role_or_source_refuses_before_start(self):
         reused = {**self.roles, "HUB_EXTERNAL_STAGE_KEY": self.roles["HUB_STORAGE_WORK_KEY"]}
         with self.assertRaises(ValueError):

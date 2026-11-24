@@ -202,8 +202,12 @@ def prepare_direct_signed_surface(client, python, apr, git, openssh, nix,
     return result
 
 
-def prepare_direct_qualification_metadata(machine, python, directory):
-    """Create one mixed and three pure metadata originals at the parser ceiling."""
+def prepare_direct_qualification_metadata(machine, python, directory,
+                                           count=DIRECT_QUALIFICATION_NARINFO_COUNT):
+    """Create one mixed and the pure-batch metadata originals at the parser ceiling."""
+    # Each original appends one decimal digit to a 31-character store hash.
+    if type(count) is not int or not 2 <= count <= 10:
+        raise ValueError("metadata qualification original count is outside its bound")
     script = textwrap.dedent("""
         import hashlib
         import json
@@ -239,14 +243,14 @@ def prepare_direct_qualification_metadata(machine, python, directory):
     configuration = (
         f"ROOT = {directory!r}\n"
         f"BYTE_SIZE = {DIRECT_QUALIFICATION_NARINFO_BYTES}\n"
-        f"COUNT = {DIRECT_QUALIFICATION_NARINFO_COUNT}\n"
+        f"COUNT = {count}\n"
     )
     originals = json.loads(machine.succeed(
         f"{shlex.quote(python)} - <<'QUALIFICATION_NARINFO'\n"
         + configuration + script + "\nQUALIFICATION_NARINFO\n",
         timeout=60,
     ))
-    assert len(originals) == DIRECT_QUALIFICATION_NARINFO_COUNT, originals
+    assert len(originals) == count, originals
     assert all(
         item["metadata"] is True
         and item["byte_size"] == DIRECT_QUALIFICATION_NARINFO_BYTES

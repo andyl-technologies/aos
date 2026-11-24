@@ -12,6 +12,24 @@ import time
 import textwrap
 
 
+# Every bulk slot holds one cohort; the largest qualified pool has sixteen.
+MIXED_MAXIMUM_COHORTS = 16
+
+
+def mixed_cohort_prefix(index):
+    """Name one held cohort's evidence; the first two keep their original names."""
+    if type(index) is not int or not 0 <= index < MIXED_MAXIMUM_COHORTS:
+        raise ValueError("mixed cohort index differs")
+    return ("mixed", "mixed-second")[index] if index < 2 else "mixed-" + str(index + 1)
+
+
+MIXED_COHORT_PREFIXES = tuple(mixed_cohort_prefix(index) for index in range(MIXED_MAXIMUM_COHORTS))
+MIXED_RELEASE_FILES = frozenset(prefix + "-" + stage + "-release.json"
+    for prefix in MIXED_COHORT_PREFIXES for stage in ("arm", "admission"))
+MIXED_READY_FILES = tuple(prefix + "-" + stage + "-ready.json"
+    for prefix in MIXED_COHORT_PREFIXES for stage in ("arm", "admission"))
+
+
 MIXED_READY_FIELDS = {
     "version", "cohortNonce", "jobProjectionSha256", "runId", "sourceDigest", "scriptVersion", "originalSha256",
     "objectId", "expectedSourceSha256", "expectedSourceBytes", "closedSha256",
@@ -54,7 +72,7 @@ def validate_mixed_ready(ready, capture, authentication, run_id, source, identit
             or original["publicOrigin"] != identity["publicOrigin"]
             or mixed_document_digest(original) != ready["originalSha256"]):
         raise ValueError("mixed readiness original differs")
-    if (type(object_index) is not int or object_index not in (0, 1)
+    if (type(object_index) is not int or not 0 <= object_index < MIXED_MAXIMUM_COHORTS
             or object_index >= len(original["objects"])):
         raise ValueError("mixed object index differs")
     first = original["objects"][object_index]
@@ -376,9 +394,7 @@ def mixed_guest_snapshot(worker, tools, root, process, *, cutoff):
             evidence_fd = os.open('evidence', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
             try:
                 result = {'outcome': outcome, 'child': child}
-                for name in ('mixed-arm-ready.json', 'mixed-admission-ready.json',
-                             'mixed-second-arm-ready.json', 'mixed-second-admission-ready.json',
-                             'mixed-admission-metadata-finish.json'):
+                for name in (*selected['readyFiles'], 'mixed-admission-metadata-finish.json'):
                     item = read_at(evidence_fd, name, 262144)
                     if item is not None and name != 'mixed-admission-metadata-finish.json':
                         filename = item['value']['inspectionFile']
@@ -395,13 +411,13 @@ def mixed_guest_snapshot(worker, tools, root, process, *, cutoff):
             result['outcome'] = outcome
             print(json.dumps(result))
         finally: os.close(root_fd)
-    """, {"root": root, "process": process}, timeout=mixed_remaining(cutoff)))
+    """, {"root": root, "process": process, "readyFiles": MIXED_READY_FILES},
+        timeout=mixed_remaining(cutoff)))
 
 
 def publish_mixed_barrier(worker, tools, root, filename, value, *, cutoff):
     """Create exactly one private canonical barrier; never rewrite a release."""
-    if filename not in {"mixed-arm-release.json", "mixed-admission-release.json",
-                        "mixed-second-arm-release.json", "mixed-second-admission-release.json"}:
+    if filename not in MIXED_RELEASE_FILES:
         raise ValueError("mixed barrier filename differs")
     direct_guest_python(worker, tools["python"], r"""
         import ctypes, os, stat, tempfile
@@ -485,11 +501,21 @@ def assert_mixed_supervisor_completion(receipt):
 
 
 def run_mixed_prequalification(worker, s3, tools, root, run_id, arguments, encoded_manifest,
-                              sources, identity, worker_process, wait_seconds):
-    """Own one serialized pump; both actual held reads join the metadata proof."""
+                              sources, identity, worker_process, wait_seconds, *, held_bulk=2):
+    """Own one serialized pump; every actual held read joins the metadata proof.
+
+    The driver holds one bulk original for each slot of the bounded bulk share,
+    so held_bulk follows the installed object pool rather than a fixed pair.
+    """
     if (worker_process is None or tools.get("providerHoldInstallation") is None
             or root != "/var/lib/hybrid-worker/operator/prequalification-" + run_id):
         raise ValueError("mixed qualification caller is not explicitly wired")
+    bulk_sources = [item for item in sources if item["metadata"] is False]
+    if (type(held_bulk) is not int or not 1 <= held_bulk <= MIXED_MAXIMUM_COHORTS
+            or len(bulk_sources) < held_bulk or sources[:len(bulk_sources)] != bulk_sources
+            or len(sources) == len(bulk_sources)):
+        raise ValueError("mixed held bulk cohorts differ from the selected originals")
+    metadata_source = sources[len(bulk_sources)]
     original_cutoff = time.monotonic() + wait_seconds + 1800
     # All owner control, cooperative stop, final snapshot and local retention
     # consume the existing wrapper budget. Fifteen seconds are reserved inside
@@ -517,7 +543,7 @@ def run_mixed_prequalification(worker, s3, tools, root, run_id, arguments, encod
         {"NODE_EXTRA_CA_CERTS": "/etc/ssl/certs/ca-certificates.crt"})
     cohorts = [{"prefix": prefix, "index": index, "arm": None, "ready": None,
                 "resumed": False, "terminal": None}
-               for index, prefix in enumerate(("mixed", "mixed-second"))]
+               for index, prefix in enumerate(MIXED_COHORT_PREFIXES[:held_bulk])]
     owner_events = {"version": 1, "runId": run_id, "supervisor": process, "events": []}
     primary = None
     receipt = None
@@ -593,7 +619,8 @@ def run_mixed_prequalification(worker, s3, tools, root, run_id, arguments, encod
             finish = snapshot["mixed-admission-metadata-finish.json"]
             if finish is not None and not resumed:
                 if ready is None: raise ValueError("metadata finished without this actual held Begin")
-                validate_mixed_metadata_finish(finish["value"], cohorts[0]["ready"], sources[3], expected_bulk=len(cohorts))
+                validate_mixed_metadata_finish(finish["value"], cohorts[0]["ready"], metadata_source,
+                    expected_bulk=len(cohorts))
                 held = mixed_owner_command(s3, tools, command, cutoff=work_cutoff)
                 validate_mixed_held(held, arm["selection"] | {"sourceSha256": arm["expectedSourceSha256"],
                     "sourceBytes": arm["expectedSourceBytes"]}, arm, tools["providerHoldInstallation"]["ready"])

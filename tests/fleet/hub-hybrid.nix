@@ -691,21 +691,29 @@
           HUB_DIRECT_UPLOAD_CLOCK_QUALIFICATION = "39b56754e1529d7090138c9798df5b4c045338cce500548f095a08220f7bfe40";
           HUB_DIRECT_VERIFY_BULK_NAME = "fleet-direct-verify-bulk";
           HUB_DIRECT_VERIFY_METADATA_NAME = "fleet-direct-verify-metadata";
-          HUB_DIRECT_VERIFY_BULK_MAX_BATCH_SIZE = "2";
-          HUB_DIRECT_VERIFY_METADATA_MAX_BATCH_SIZE = "3";
+          # Eight object and provider slots: bulk verification may hold at most
+          # four (direct_bulk_class_limit), so stage creation, Reserve, Promote
+          # copies and Commit keep four slots within their foreground windows.
+          # Each queue batch fills its whole class, as qualification requires.
+          HUB_DIRECT_VERIFY_BULK_MAX_BATCH_SIZE = "4";
+          HUB_DIRECT_VERIFY_METADATA_MAX_BATCH_SIZE = "8";
           # Miniflare has no global invocation cap. Participating-isolate capacity
           # and actual provider pool observations are reviewed independently.
           HUB_DIRECT_VERIFY_BULK_MAX_CONCURRENT_INVOCATIONS = "unsupported";
           HUB_DIRECT_VERIFY_METADATA_MAX_CONCURRENT_INVOCATIONS = "unsupported";
-          HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS = "3";
-          HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS = "3";
+          # Hosted Workers allow six simultaneous open connections per
+          # invocation, which an eight-object metadata batch would exceed.
+          # This emulated workerd deployment has no such per-invocation limit;
+          # qualification measures the actual eight-request peak instead.
+          HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS = "8";
+          HUB_DIRECT_QUALIFY_MAX_PROVIDER_REQUESTS = "8";
           # This fixed initial policy is measured with the genuine preflight.
           HUB_PROVIDER_CAPACITY_POLICY = builtins.toJSON {
             version = 1;
             deployment_id = "fleet-hybrid-v1";
             source_digest = builtins.hashString "sha256" (toString workerDist.src);
             script_version = "emulated-${builtins.hashString "sha256" (toString workerDist.src)}";
-            maximum_provider_requests = 3;
+            maximum_provider_requests = 8;
           };
           HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES = "2147483648";
         };
@@ -725,11 +733,11 @@
         HUB_DIRECT_VERIFY_METADATA = "fleet-direct-verify-metadata";
       };
       queueConsumers = {
-        fleet-direct-verify-bulk.maxBatchSize = 2;
+        fleet-direct-verify-bulk.maxBatchSize = 4;
         fleet-direct-verify-bulk.maxBatchTimeout = 0;
-        fleet-direct-verify-metadata.maxBatchSize = 3;
+        fleet-direct-verify-metadata.maxBatchSize = 8;
         # Partial metadata batches are delivered immediately during bulk work.
-        # The separate pure metadata batch still measures all three admissions.
+        # The separate pure metadata batch still measures all eight admissions.
         fleet-direct-verify-metadata.maxBatchTimeout = 0;
       };
     }));
