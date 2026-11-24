@@ -435,32 +435,49 @@ async function bindMixedRead(object, cohort, deadline, prefix) {
   return pending;
 }
 
+// Mirrors aos_hub_db::direct_upload::direct_bulk_class_limit: bulk work may
+// hold at most half of the object pool, rounded up, and never its final slot.
+function bulkClassLimit(maximum) {
+  if (!Number.isInteger(maximum) || maximum < 2 || maximum > 32) {
+    throw new Error("Original parallel object bound is outside the qualified range.");
+  }
+  return maximum - Math.max(1, Math.floor(maximum / 2));
+}
+
+// Evidence names keep the original first two cohort spellings.
+const mixedPrefix = index => index === 0 ? "mixed" : index === 1 ? "mixed-second" : `mixed-${index + 1}`;
+
 async function enqueueMixedWithAdmission(bulkObjects, metadataObjects) {
   if (!bulkObjects.length || !metadataObjects.length) throw new Error("Mixed admission requires both classes.");
-  const first = bulkObjects[0], concurrentBulk = bulkObjects[1];
-  // Arm both original GETs before one queue batch can dispatch either stream.
-  // Holding just the first lets the second finish during the owner rendezvous.
-  const cohorts = [await armMixedRead(first, "mixed")];
-  if (concurrentBulk) cohorts.push(await armMixedRead(concurrentBulk, "mixed-second"));
-  await control({ kind: "enqueue", objectIds: [first, concurrentBulk].filter(Boolean).map(item => item.objectId) });
+  // Hold one original GET for every bulk slot, so metadata is admitted while
+  // the whole bounded bulk share is occupied by actual verification streams.
+  const held = bulkObjects.slice(0, bulkClassLimit(Number(original.maximumParallelObjects)));
+  // Arm every original GET before one queue batch can dispatch any stream.
+  // Holding just the first lets the others finish during the owner rendezvous.
+  const cohorts = [];
+  for (const [index, object] of held.entries()) cohorts.push(await armMixedRead(object, mixedPrefix(index)));
+  await control({ kind: "enqueue", objectIds: held.map(item => item.objectId) });
   const deadline = Date.now() + 35000;
-  const pending = await bindMixedRead(first, cohorts[0], deadline, "mixed");
-  if (concurrentBulk) await bindMixedRead(concurrentBulk, cohorts[1], deadline, "mixed-second");
+  let pending;
+  for (const [index, object] of held.entries()) {
+    const bound = await bindMixedRead(object, cohorts[index], deadline, mixedPrefix(index));
+    pending ??= bound;
+  }
   const metadata = metadataObjects[0];
   // Remaining originals still run once after the real metadata proof.
   await control({ kind: "enqueue", objectIds: [metadata.objectId] });
   await waitForObjects([metadata.objectId]);
   const verified = await inspectOriginalObjects([metadata.objectId], { deadline: Date.now() + 30000, maximumPages: 128 });
   const positive = verified.filter(item => item.receipt.verificationReplayed === false
-    && Number(item.receipt.objects.bulkActive) === (concurrentBulk ? 2 : 1)
+    && Number(item.receipt.objects.bulkActive) === held.length
     && item.receipt.providerAfter.metadataAdmissionsDuringBulk > item.receipt.attempt.providerBefore.metadataAdmissionsDuringBulk);
   if (positive.length !== 1) throw new Error("Metadata lacks actual fresh admission under bulk.");
   await save("mixed-admission-metadata-finish.json", { version: 1, runId,
     readySha256: canonicalHash(pending), record: positive[0] });
   const bulkDeadline = Date.now() + wait * 1000;
-  await waitForObjects([first, concurrentBulk].filter(Boolean).map(item => item.objectId), bulkDeadline);
-  if (bulkObjects.length > 2) {
-    const remaining = bulkObjects.slice(2).map(item => item.objectId);
+  await waitForObjects(held.map(item => item.objectId), bulkDeadline);
+  if (bulkObjects.length > held.length) {
+    const remaining = bulkObjects.slice(held.length).map(item => item.objectId);
     await control({ kind: "enqueue", objectIds: remaining });
     await waitForObjects(remaining, bulkDeadline);
   }

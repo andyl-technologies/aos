@@ -280,6 +280,8 @@ const server = createServer({ cert: await readFile(cert), key: await readFile(pr
       case "start":
         original = { version: 1, runId: control.runId, sourceDigest: control.sourceDigest, scriptVersion: control.scriptVersion,
           deploymentId: "driver-test", publicOrigin: origin, executionKind: "hosted", objects: action.objects,
+          // Three object slots give a two-stream bulk share, as in the managed fixtures.
+          maximumParallelObjects: "3",
           bulkQueueName: "driver-bulk", metadataQueueName: "driver-metadata", material: { profile: { checksumAlgorithm: "md5" } } };
         if (scenario.startsWith("mixed-")) for (const object of original.objects) {
           mixedEntries.set(object.objectId, { attempt: null, receipt: null,
