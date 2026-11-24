@@ -84,6 +84,14 @@ async fn fresh_logical<R: Runtime>(
 const MAX_FOREGROUND_COPY_PARTS: usize =
     crate::direct_guard::copy_progress::MAX_COPY_PARTS_PER_INVOCATION;
 
+// Originals at most this size share one copy budget without a slot each.
+// Metadata documents are far smaller; immutable content usually is not.
+const SMALL_ORIGINAL_BYTES: u64 = 1024 * 1024;
+
+fn is_large(admission: &DirectUploadAdmission) -> bool {
+    admission.intent.byte_size.get() > SMALL_ORIGINAL_BYTES
+}
+
 #[cfg(target_arch = "wasm32")]
 pub(super) async fn execute(
     request: &::worker::Request,
@@ -309,8 +317,10 @@ async fn run<R: Runtime>(
     // bounds the provider work queued behind the same signed permission,
     // including reservation and provider-capacity waits; `maximum` still
     // bounds the effects in flight. Every selected original shares the four
-    // Native phase calls, so a wave of small originals spans the whole budget
-    // instead of one original per provider slot.
+    // Native phase calls, so small originals span the whole copy budget.
+    // Large originals copy for long enough that queueing one behind another
+    // can outlive the permission, so they keep one original per slot.
+    let mut remaining_large = maximum;
     let mut remaining_copies = MAX_FOREGROUND_COPY_PARTS;
     pending.retain(|ready| {
         let cost = ready
@@ -319,8 +329,14 @@ async fn run<R: Runtime>(
             .part_count()
             .map(|parts| parts.clamp(1, MAX_FOREGROUND_COPY_PARTS as u32) as usize);
         match cost {
-            Ok(cost) if cost <= remaining_copies => {
+            Ok(cost)
+                if cost <= remaining_copies
+                    && (!is_large(&ready.admission) || remaining_large > 0) =>
+            {
                 remaining_copies -= cost;
+                if is_large(&ready.admission) {
+                    remaining_large -= 1;
+                }
                 true
             }
             Ok(_) => false,
