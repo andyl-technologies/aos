@@ -227,12 +227,9 @@ fn queue(
                 && sample.aggregate_active.get()
                     <= artifact.evidence.runtime.maximum_parallel_objects.get()
                 && sample.bulk_active.get()
-                    <= artifact
-                        .evidence
-                        .runtime
-                        .maximum_parallel_objects
-                        .get()
-                        .saturating_sub(1)
+                    <= direct_bulk_class_limit(
+                        artifact.evidence.runtime.maximum_parallel_objects.get()
+                    )
                 && sample
                     .bulk_active
                     .get()
@@ -292,13 +289,11 @@ fn mixed(
                 && sample.bulk_started_at_millis.get() <= sample.metadata_started_at_millis.get()
                 && sample.metadata_finished_at_millis.get() <= sample.bulk_finished_at_millis.get()
                 && sample.bulk_active == meta.bulk_active
+                // Metadata must be admitted while every bulk slot holds a stream.
                 && sample.bulk_active.get()
-                    == artifact
-                        .evidence
-                        .runtime
-                        .maximum_parallel_objects
-                        .get()
-                        .saturating_sub(1),
+                    == direct_bulk_class_limit(
+                        artifact.evidence.runtime.maximum_parallel_objects.get()
+                    ),
             "mixed observation lacks held bulk overlap in the same isolate"
         );
         let (_, receipt) = captures.receipt(

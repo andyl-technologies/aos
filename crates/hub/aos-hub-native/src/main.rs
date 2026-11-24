@@ -518,7 +518,16 @@ impl HybridConfigArgs {
                     maximum_parallel_objects,
                     bulk_delivery_policy: delivery_policy(
                         self.direct_upload_bulk_maximum_batch_size
-                            .unwrap_or(maximum_parallel_objects.saturating_sub(1)),
+                            .unwrap_or_else(|| {
+                                // Default to the whole bounded bulk share; a value
+                                // that cannot convert is refused by validation.
+                                u32::try_from(
+                                    aos_hub_db::direct_upload::direct_bulk_class_limit(
+                                        u64::from(maximum_parallel_objects),
+                                    ),
+                                )
+                                .unwrap_or(0)
+                            }),
                         bulk_invocations,
                     ),
                     metadata_delivery_policy: delivery_policy(

@@ -308,7 +308,7 @@ pub(super) mod tests {
                 metadata: "direct-metadata".into(),
                 maximum_parallel_objects: 4,
                 bulk_delivery_policy: aos_hub_db::direct_upload::DirectQueueDeliveryPolicy {
-                    maximum_batch_size: aos_hub_db::direct_upload::WireInteger::new(3),
+                    maximum_batch_size: aos_hub_db::direct_upload::WireInteger::new(2),
                     maximum_concurrent_invocations: Some(
                         aos_hub_db::direct_upload::WireInteger::new(2),
                     ),

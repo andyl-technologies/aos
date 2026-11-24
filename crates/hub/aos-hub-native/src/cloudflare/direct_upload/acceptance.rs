@@ -182,7 +182,9 @@ impl HybridDirectUploadQueueConfig {
             "direct verification queue coordinates invalid"
         );
         self.bulk_delivery_policy.validate_for_execution(
-            u64::from(self.maximum_parallel_objects - 1),
+            aos_hub_db::direct_upload::direct_bulk_class_limit(u64::from(
+                self.maximum_parallel_objects,
+            )),
             aos_hub_db::direct_upload::DirectWorkerExecutionKind::Hosted,
         )?;
         self.metadata_delivery_policy.validate_for_execution(

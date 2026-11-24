@@ -109,14 +109,15 @@ pub(super) fn fixture() -> Fixture {
     let original = json!({"deploymentId":artifact.deployment_id,"publicOrigin":artifact.public_origin,
         "sourceDigest":artifact.source_digest,"scriptVersion":artifact.script_version,
         "material":{"kind":"managed","profile":artifact.evidence.managed_profile,"policy":artifact.evidence.private_stage_policy}});
-    for (phase, total) in [("content", 3), ("metadata", 4)] {
+    // Four object slots give a two-object bulk share and four metadata slots.
+    for (phase, total) in [("content", 2), ("metadata", 4)] {
         for index in 1..=total {
             let object = format!("{phase}-{index}");
             let is_mixed = phase == "metadata" && index == 1;
             let bulk_active = if phase == "content" {
                 index
             } else if is_mixed {
-                3
+                2
             } else {
                 0
             };
@@ -155,7 +156,7 @@ pub(super) fn fixture() -> Fixture {
         }
     }
     let mixed = inputs.document(&report(&artifact,json!({"samples":[{"isolateId":"isolate-one","bulkStartedAtMillis":"1000","bulkFinishedAtMillis":"3000",
-        "metadataStartedAtMillis":"1500","metadataFinishedAtMillis":"2000","bulkActive":"3","metadataAdmissionsBefore":"0",
+        "metadataStartedAtMillis":"1500","metadataFinishedAtMillis":"2000","bulkActive":"2","metadataAdmissionsBefore":"0",
         "metadataAdmissionsAfter":"1","metadataReplySha256":metadata[0]["replySha256"]}]})));
     artifact
         .evidence
