@@ -81,7 +81,7 @@ pub fn direct_worker_qualification_fixture() -> (DirectWorkerQualificationArtifa
     let script_version = "script-1".to_string();
     let queue = |phase: &str| DirectQueueMeasurement {
         delivery_policy: DirectQueueDeliveryPolicy {
-            maximum_batch_size: WireInteger::new(if phase == "content" { 3 } else { 4 }),
+            maximum_batch_size: WireInteger::new(if phase == "content" { 2 } else { 4 }),
             maximum_concurrent_invocations: Some(WireInteger::new(2)),
         },
         configuration_readback_sha256: "9a".repeat(32),
@@ -89,7 +89,7 @@ pub fn direct_worker_qualification_fixture() -> (DirectWorkerQualificationArtifa
         queue_name: format!("direct-{phase}"),
         dependency_phase: phase.into(),
         completed_jobs: WireInteger::new(16),
-        peak_parallel_objects: WireInteger::new(if phase == "content" { 3 } else { 4 }),
+        peak_parallel_objects: WireInteger::new(if phase == "content" { 2 } else { 4 }),
         maximum_verified_object_bytes: WireInteger::new(1024 * 1024),
         source_digest: source_digest.clone(),
         script_version: script_version.clone(),

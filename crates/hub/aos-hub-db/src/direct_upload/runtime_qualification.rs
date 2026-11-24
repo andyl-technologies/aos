@@ -133,3 +133,47 @@ impl DirectRuntimeQualification {
         Ok(())
     }
 }
+
+/// Returns the largest share of a participating-isolate pool that bulk work may hold.
+///
+/// Bulk content verification streams large immutable objects and can hold one
+/// slot for most of a queue invocation. Foreground requests and metadata
+/// verification have short fixed windows, so bulk work may hold at most half
+/// of the pool, rounded up, and never its final slot. The same rule bounds
+/// verification object slots (`maximumParallelObjects`) and provider request
+/// slots (`maximumParallelProviderRequests`).
+///
+/// Pools of two and three keep the earlier "all but one" limit:
+///
+/// ```text
+/// maximum:  1  2  3  4  5  6  8  10  12  32
+/// bulk:     0  1  2  2  3  3  4   5   6  16
+/// ```
+pub const fn direct_bulk_class_limit(maximum: u64) -> u64 {
+    let half = maximum / 2;
+    let reserved = if half > 1 { half } else { 1 };
+    maximum.saturating_sub(reserved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::direct_bulk_class_limit;
+
+    #[test]
+    fn bulk_share_keeps_small_pools_and_reserves_half_of_larger_pools() {
+        let limits = [1, 2, 3, 4, 5, 6, 8, 10, 12, 32].map(direct_bulk_class_limit);
+
+        assert_eq!(limits, [0, 1, 2, 2, 3, 3, 4, 5, 6, 16]);
+        assert_eq!(direct_bulk_class_limit(0), 0);
+    }
+
+    #[test]
+    fn bulk_never_takes_more_than_half_rounded_up_or_the_final_slot() {
+        for maximum in 1..=32 {
+            let bulk = direct_bulk_class_limit(maximum);
+
+            assert!(bulk < maximum);
+            assert!(bulk <= maximum.div_ceil(2));
+        }
+    }
+}

@@ -649,8 +649,10 @@ impl DirectQueueMeasurement {
                 .get()
                 .min(aos_hub_model::storage::MAX_CACHE_NARINFO_BYTES as u64)
         };
+        // Bulk content may hold only its bounded share of the object pool;
+        // metadata may borrow every slot the shared aggregate leaves free.
         let class_limit = if phase == "content" {
-            runtime.maximum_parallel_objects.get().saturating_sub(1)
+            direct_bulk_class_limit(runtime.maximum_parallel_objects.get())
         } else {
             runtime.maximum_parallel_objects.get()
         };
