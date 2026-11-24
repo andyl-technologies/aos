@@ -132,7 +132,7 @@ pub(crate) fn installed(env: &Env, original: &Original) -> Result<()> {
             && env.var("HUB_DIRECT_VERIFY_BULK_NAME")?.to_string() == original.bulk_queue_name
             && env.var("HUB_DIRECT_VERIFY_METADATA_NAME")?.to_string()
                 == original.metadata_queue_name
-            && config::queue_policy(env, "HUB_DIRECT_VERIFY_BULK", maximum - 1)?
+            && config::queue_policy(env, "HUB_DIRECT_VERIFY_BULK", direct_bulk_class_limit(maximum))?
                 == original.bulk_queue_policy
             && config::queue_policy(env, "HUB_DIRECT_VERIFY_METADATA", maximum)?
                 == original.metadata_queue_policy,
@@ -218,7 +218,7 @@ pub(crate) async fn original(
         bulk_queue_policy: config::queue_policy(
             env,
             super::super::verification::BULK_QUEUE,
-            maximum_parallel_objects.get() - 1,
+            direct_bulk_class_limit(maximum_parallel_objects.get()),
         )?,
         metadata_queue_policy: config::queue_policy(
             env,

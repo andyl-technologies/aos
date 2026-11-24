@@ -158,11 +158,7 @@ impl QualifiedConfig {
                 "direct measured queue binding differs"
             );
             let ceiling = if binding == super::verification::BULK_QUEUE {
-                facts
-                    .runtime
-                    .maximum_parallel_objects
-                    .get()
-                    .saturating_sub(1)
+                direct_bulk_class_limit(facts.runtime.maximum_parallel_objects.get())
             } else {
                 facts.runtime.maximum_parallel_objects.get()
             };

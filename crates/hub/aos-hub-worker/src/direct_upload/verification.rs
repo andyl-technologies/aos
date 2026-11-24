@@ -895,7 +895,7 @@ pub(crate) async fn consume(
         ));
     }
     let parallel = if expected == env.var("HUB_DIRECT_VERIFY_BULK_NAME")?.to_string() {
-        maximum_objects.saturating_sub(1)
+        aos_hub_db::direct_upload::direct_bulk_class_limit(maximum_objects)
     } else {
         maximum_objects
     };

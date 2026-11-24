@@ -30,7 +30,7 @@ fn available(bulk: bool, maximum: u32) -> bool {
     let active = object_observation();
     active.aggregate_active < maximum
         && if bulk {
-            active.bulk_active < maximum - 1
+            active.bulk_active < super::provider_capacity::bulk_limit(maximum)
         } else {
             active.metadata_active < maximum
         }
@@ -177,7 +177,7 @@ impl Capacity {
             "direct verification requires reserved metadata capacity"
         );
         let ceiling = if phase == DirectDependencyPhase::Content {
-            maximum - 1
+            super::provider_capacity::bulk_limit(maximum)
         } else {
             maximum
         };

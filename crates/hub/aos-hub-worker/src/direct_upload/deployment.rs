@@ -102,9 +102,9 @@ async fn discover(request: &mut Request, env: &Env) -> Result<Response> {
         bulk_queue_policy: config::queue_policy(
             env,
             super::verification::BULK_QUEUE,
-            config::integer(env, "HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS")?
-                .get()
-                .saturating_sub(1),
+            aos_hub_db::direct_upload::direct_bulk_class_limit(
+                config::integer(env, "HUB_DIRECT_VERIFY_MAX_PARALLEL_OBJECTS")?.get(),
+            ),
         )?,
         metadata_queue_policy: config::queue_policy(
             env,

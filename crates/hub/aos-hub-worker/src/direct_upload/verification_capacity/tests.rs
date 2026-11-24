@@ -69,3 +69,23 @@ async fn cancelled_waiter_cannot_block_the_reserved_metadata_slot() {
     drop((second, metadata, replacement));
     assert_eq!(object_observation().aggregate_active, 0);
 }
+
+#[tokio::test]
+async fn bulk_objects_hold_at_most_half_of_a_larger_object_pool() {
+    let bulk = (0..4)
+        .map(|_| Capacity::acquire(DirectDependencyPhase::Content, 8).unwrap())
+        .collect::<Vec<_>>();
+
+    // A fifth bulk object waits; metadata keeps the four remaining slots.
+    assert!(Capacity::acquire(DirectDependencyPhase::Content, 8).is_err());
+    let metadata = (0..4)
+        .map(|_| Capacity::acquire(DirectDependencyPhase::Visibility, 8).unwrap())
+        .collect::<Vec<_>>();
+    let occupied = object_observation();
+    assert_eq!(occupied.aggregate_active, 8);
+    assert_eq!(occupied.bulk_active, 4);
+    assert_eq!(occupied.metadata_active, 4);
+
+    drop((bulk, metadata));
+    assert_eq!(object_observation().aggregate_active, 0);
+}

@@ -42,6 +42,17 @@ impl Class {
     }
 }
 
+/// Applies the shared bulk share rule to one participating-isolate pool size.
+///
+/// Long bulk streams may hold at most half of the pool, rounded up, so short
+/// foreground and metadata requests keep the rest within their fixed windows.
+pub(crate) fn bulk_limit(maximum: u32) -> u32 {
+    let limit = aos_hub_db::direct_upload::direct_bulk_class_limit(u64::from(maximum));
+
+    // The shared rule never exceeds its input; refuse bulk work otherwise.
+    u32::try_from(limit).unwrap_or(0)
+}
+
 /// Re-poll interval for a waiter that a single admission pass could grant.
 #[cfg(any(target_arch = "wasm32", test))]
 const ADMISSIBLE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
@@ -96,7 +107,7 @@ impl Pool {
 
     fn class_limit(&self, class: Class) -> u32 {
         match class {
-            Class::Bulk => self.maximum.saturating_sub(1),
+            Class::Bulk => bulk_limit(self.maximum),
             Class::Foreground | Class::Metadata => self.maximum,
         }
     }
@@ -339,8 +350,8 @@ pub(crate) async fn acquire_class_checked<F: Fn() -> Result<()>>(
     check: &F,
 ) -> Result<Permit> {
     let pool = POOL.with(|current| Rc::clone(&current.borrow()));
-    // Bulk cannot consume the final slot. Metadata and short foreground work
-    // share the remaining capacity without an unbounded class priority.
+    // Bulk holds at most its bounded share and never the final slot. Metadata
+    // and short foreground work share the rest without an unbounded priority.
     let class_limit = pool.class_limit(class);
     ensure!(
         count > 0 && count <= class_limit,
@@ -780,6 +791,40 @@ mod tests {
         drop(reader);
         configure(1).unwrap();
         assert!(acquire(2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bulk_streams_leave_half_of_a_larger_pool_to_foreground_work() {
+        configure(8).unwrap();
+        let bulk = acquire_class(4, Class::Bulk).await.unwrap();
+        let mut excess_bulk = Box::pin(acquire_class(1, Class::Bulk));
+        let waker = futures_util::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+
+        // Four long verification reads already hold the bulk share. A fifth
+        // waits even though the aggregate pool still has four free slots.
+        assert!(excess_bulk.as_mut().poll(&mut context).is_pending());
+        assert!(acquire_class(5, Class::Bulk).await.is_err());
+
+        // Stage creation, Reserve and Promote copies keep every other slot.
+        let foreground = acquire_class(4, Class::Foreground).await.unwrap();
+        assert_eq!(observation().active, 8);
+        assert_eq!(observation().bulk_active, 4);
+        assert!(excess_bulk.as_mut().poll(&mut context).is_pending());
+
+        drop(foreground);
+        assert!(excess_bulk.as_mut().poll(&mut context).is_pending());
+        drop(bulk);
+        drop(excess_bulk.await.unwrap());
+        assert_eq!(observation().active, 0);
+        configure(2).unwrap();
+    }
+
+    #[test]
+    fn bulk_share_matches_the_accepted_queue_rule() {
+        let limits = [1, 2, 3, 4, 8, 12, 32].map(bulk_limit);
+
+        assert_eq!(limits, [0, 1, 2, 2, 4, 6, 16]);
     }
 
     #[tokio::test]
