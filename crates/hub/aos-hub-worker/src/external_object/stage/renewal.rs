@@ -37,7 +37,12 @@ pub(super) fn validate_roles(
 /// Matches the existing independently configured cohort and cache ceiling.
 pub(super) const MAX_COHORTS: usize = 32;
 /// Bounds followers of one owner without a deployment-wide cache assumption.
-pub(super) const MAX_FOLLOWERS: usize = 32;
+///
+/// Every invocation the provider pool can hold waiting (256) may need the same
+/// stage lease. A larger pool lets more of them reach preparation during one
+/// renewal, and a refused follower fails its foreground request outright. A
+/// follower holds only a counter and polls its own timer.
+pub(super) const MAX_FOLLOWERS: usize = 256;
 /// Matches the existing short issuer request horizon.
 pub(super) const REQUEST_SECONDS: i64 = 30;
 /// Preserves the existing conservative cache refresh margin.
