@@ -34,6 +34,20 @@ impl Database {
         ))
     }
 
+    /// Builds atomic quota, claim, and upload-session release statements for
+    /// background reaping of an abandoned direct upload.
+    ///
+    /// The caller must fence the owning `direct_upload_sessions` or
+    /// `native_direct_uploads` row inside the same checked batch.
+    pub(crate) fn reap_direct_oci_upload_statements(
+        upload_id: &str,
+        now: i64,
+    ) -> Vec<CheckedStatement> {
+        release_upload_statements(
+            upload_id, None, None, None, now, "failed", false, true, true,
+        )
+    }
+
     // Direct source scalars are trusted only alongside the exact independently
     // guarded terminal receipt. A cold database cannot substitute streaming state.
     pub(super) async fn validate_direct_oci_source(&self, upload: &OciUploadRecord) -> Result<()> {

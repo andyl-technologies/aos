@@ -16,6 +16,104 @@ use aos_hub_db::direct_upload::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+/// Maximum benign isolate clock regression (in seconds) tolerated by clamping
+/// to the persisted monotonic `clock_floor`. Larger regressions fail closed.
+pub(crate) const MAX_BENIGN_CLOCK_REGRESSION_SECONDS: u64 = 5;
+
+/// Receipt-replay retention grace (24 hours) after terminal `committed` or
+/// `aborted` settlement before a `HybridDirectUpload` DO deletes its storage.
+pub(crate) const TERMINAL_REPLAY_GRACE_SECONDS: u64 = 24 * 60 * 60;
+
+/// Grace period (24 hours) past `admission.expires_at` before an abandoned
+/// `HybridDirectUpload` DO deletes its storage.
+pub(crate) const ABANDONED_CLEANUP_GRACE_SECONDS: u64 = 24 * 60 * 60;
+
+/// Resolves the effective monotonic turn timestamp against a persisted floor.
+///
+/// Small isolate clock regressions (`<= MAX_BENIGN_CLOCK_REGRESSION_SECONDS`)
+/// clamp to `floor` without rolling the persisted floor backwards. Regressions
+/// strictly exceeding `MAX_BENIGN_CLOCK_REGRESSION_SECONDS` fail closed.
+///
+/// Returns `(effective_now, should_persist_clock)`.
+///
+/// # Errors
+///
+/// Returns `"direct durable clock regressed"` when `now` trails `floor` by
+/// more than [`MAX_BENIGN_CLOCK_REGRESSION_SECONDS`].
+pub(crate) fn resolve_turn_clock(floor: Option<u64>, now: u64) -> Result<(u64, bool)> {
+    let Some(floor) = floor else {
+        return Ok((now, true));
+    };
+    if now > floor {
+        return Ok((now, true));
+    }
+    if now == floor {
+        return Ok((floor, false));
+    }
+    let regression = floor - now;
+    ensure!(
+        regression <= MAX_BENIGN_CLOCK_REGRESSION_SECONDS,
+        "direct durable clock regressed"
+    );
+    Ok((floor, false))
+}
+
+/// Action taken by [`HybridDirectUpload`](super::storage::HybridDirectUpload)
+/// when its cleanup alarm fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CleanupAlarmAction {
+    /// No upload session metadata exists in this DO (for example, a fixture or
+    /// already-evicted object); leave storage untouched.
+    Ignore,
+    /// The cleanup deadline has not yet elapsed; reschedule the alarm.
+    Reschedule {
+        /// Seconds until the cleanup deadline (`>= 1`).
+        delay_seconds: u64,
+    },
+    /// The cleanup deadline has elapsed; call `storage.delete_all()`.
+    DeleteAll,
+}
+
+/// Computes the cleanup deadline for an admitted session if it is abandoned.
+#[must_use]
+pub(crate) fn abandoned_cleanup_at(admission_expires_at: u64) -> u64 {
+    admission_expires_at.saturating_add(ABANDONED_CLEANUP_GRACE_SECONDS)
+}
+
+/// Computes the cleanup deadline after terminal `committed` or `aborted`
+/// settlement, preserving a bounded replay grace window.
+#[must_use]
+pub(crate) fn terminal_cleanup_at(settled_at: u64) -> u64 {
+    settled_at.saturating_add(TERMINAL_REPLAY_GRACE_SECONDS)
+}
+
+/// Computes a positive alarm delay (in seconds) from `now` to `cleanup_at`.
+#[must_use]
+pub(crate) fn cleanup_alarm_delay(now: u64, cleanup_at: u64) -> u64 {
+    cleanup_at.saturating_sub(now).max(1)
+}
+
+/// Decides whether an alarm firing at `now` should delete all DO storage,
+/// reschedule, or ignore the object.
+#[must_use]
+pub(crate) fn evaluate_cleanup_alarm(
+    now: u64,
+    cleanup_at: Option<u64>,
+    admission_expires_at: Option<u64>,
+) -> CleanupAlarmAction {
+    let Some(deadline) = cleanup_at.or_else(|| admission_expires_at.map(abandoned_cleanup_at))
+    else {
+        return CleanupAlarmAction::Ignore;
+    };
+    if now >= deadline {
+        CleanupAlarmAction::DeleteAll
+    } else {
+        CleanupAlarmAction::Reschedule {
+            delay_seconds: cleanup_alarm_delay(now, deadline),
+        }
+    }
+}
+
 /// Acquires one journal turn and checks its original transport deadline.
 ///
 /// # Errors
@@ -407,5 +505,77 @@ mod tests {
             .is_err());
         let changed = Effect::new("11".repeat(32), &"replacement-incarnation", true).unwrap();
         assert!(second.begin(&changed, &"44".repeat(32)).is_err());
+    }
+
+    #[test]
+    fn turn_clock_clamps_small_isolate_regressions_and_rejects_large_ones() {
+        assert_eq!(resolve_turn_clock(None, 1_000).unwrap(), (1_000, true));
+        assert_eq!(
+            resolve_turn_clock(Some(1_000), 1_000).unwrap(),
+            (1_000, false)
+        );
+        assert_eq!(
+            resolve_turn_clock(Some(1_000), 1_005).unwrap(),
+            (1_005, true)
+        );
+
+        // Benign isolate clock jitter (1..=5s) clamps to the persisted floor.
+        assert_eq!(
+            resolve_turn_clock(Some(1_000), 999).unwrap(),
+            (1_000, false)
+        );
+        assert_eq!(
+            resolve_turn_clock(Some(1_000), 995).unwrap(),
+            (1_000, false)
+        );
+
+        // Large regressions (> 5s) fail closed with the canonical refusal reason.
+        let err = resolve_turn_clock(Some(1_000), 994).unwrap_err();
+        assert_eq!(refusal_category(&err), "clock_regressed");
+        assert!(resolve_turn_clock(Some(1_000), 900).is_err());
+    }
+
+    #[test]
+    fn cleanup_alarm_policy_handles_empty_pending_and_due_sessions() {
+        assert_eq!(
+            evaluate_cleanup_alarm(1_000, None, None),
+            CleanupAlarmAction::Ignore
+        );
+
+        // Abandoned session falls back to admission.expires_at + 24h.
+        let expires_at = 2_000;
+        let abandoned_deadline = abandoned_cleanup_at(expires_at);
+        assert_eq!(
+            abandoned_deadline,
+            expires_at + ABANDONED_CLEANUP_GRACE_SECONDS
+        );
+        assert_eq!(
+            evaluate_cleanup_alarm(abandoned_deadline - 10, None, Some(expires_at)),
+            CleanupAlarmAction::Reschedule { delay_seconds: 10 }
+        );
+        assert_eq!(
+            evaluate_cleanup_alarm(abandoned_deadline, None, Some(expires_at)),
+            CleanupAlarmAction::DeleteAll
+        );
+
+        // Terminal settlement schedules a 24h receipt-replay grace window.
+        let settled_at = 1_500;
+        let terminal_deadline = terminal_cleanup_at(settled_at);
+        assert_eq!(
+            terminal_deadline,
+            settled_at + TERMINAL_REPLAY_GRACE_SECONDS
+        );
+        assert_eq!(
+            evaluate_cleanup_alarm(
+                terminal_deadline - 1,
+                Some(terminal_deadline),
+                Some(expires_at)
+            ),
+            CleanupAlarmAction::Reschedule { delay_seconds: 1 }
+        );
+        assert_eq!(
+            evaluate_cleanup_alarm(terminal_deadline, Some(terminal_deadline), Some(expires_at)),
+            CleanupAlarmAction::DeleteAll
+        );
     }
 }

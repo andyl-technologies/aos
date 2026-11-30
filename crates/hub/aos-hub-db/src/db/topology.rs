@@ -1003,7 +1003,12 @@ impl Database {
                AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                  WHERE ticket.cache_id = ?1 AND (ticket.active_cache_slot = 1 OR
                    (ticket.state = 'completed'
-                     AND ticket.covered_inventory_generation IS NULL)))",
+                     AND ticket.covered_inventory_generation IS NULL)))
+               AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
+                 WHERE session.state NOT IN ('committed', 'aborted')
+                   AND (session.cache_id = ?1
+                     OR session.cache_ticket_id IN (
+                       SELECT ticket_id FROM cache_write_tickets WHERE cache_id = ?1)))",
                 &vals![id, expected_version, now],
             )
             .await?
