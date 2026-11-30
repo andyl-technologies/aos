@@ -65,8 +65,11 @@ pub(super) async fn send<'a>(
         ));
     };
     let scope = Scope::new(expires_at, uncertainty, client_signal, fresh)?;
+    let deadline = u64::try_from(expires_at).unwrap_or(0);
     let permit = scope
-        .run(policy::request::acquire(&policy, class, fresh))
+        .run(policy::request::acquire_until(
+            &policy, class, deadline, fresh,
+        ))
         .await?;
     scope.lifetime.retain_capacity(permit)?;
     let (status, headers, reader) = scope

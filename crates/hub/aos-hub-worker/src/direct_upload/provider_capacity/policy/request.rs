@@ -20,8 +20,21 @@ pub(crate) async fn acquire(
     class: Class,
     fresh: &dyn Fn() -> Result<()>,
 ) -> Result<Permit> {
+    acquire_until(policy, class, u64::MAX, fresh).await
+}
+
+/// Reserves one configured request ordered by its original window's cutoff.
+///
+/// # Errors
+/// Refuses an incompatible active pool, stale original or bounded wait failure.
+pub(crate) async fn acquire_until(
+    policy: &Policy,
+    class: Class,
+    deadline: u64,
+    fresh: &dyn Fn() -> Result<()>,
+) -> Result<Permit> {
     provider_capacity::configure(policy.maximum_provider_requests)?;
-    provider_capacity::acquire_class_checked(1, class, &|| fresh()).await
+    provider_capacity::acquire_class_until(1, class, deadline, &|| fresh()).await
 }
 
 /// Prepares short-lived authority only after configured request capacity is owned.
@@ -35,6 +48,7 @@ pub(crate) async fn acquire(
 pub(crate) async fn prepare<T, F, Fut>(
     policy: Option<&Policy>,
     class: Class,
+    deadline: u64,
     fresh: &dyn Fn() -> Result<()>,
     prepare: F,
 ) -> Result<(Option<Permit>, T)>
@@ -44,7 +58,7 @@ where
 {
     fresh()?;
     let permit = match policy {
-        Some(policy) => Some(acquire(policy, class, fresh).await?),
+        Some(policy) => Some(acquire_until(policy, class, deadline, fresh).await?),
         None => None,
     };
 

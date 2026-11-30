@@ -332,6 +332,7 @@ async fn execute_stage_observed_inner(
             let (held, leased) = crate::direct_upload::provider_capacity::policy::request::prepare(
                 capacity.policy,
                 capacity.class,
+                work.expires_at.get(),
                 capacity.fresh,
                 || (capacity.prepare)(),
             )

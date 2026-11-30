@@ -82,6 +82,7 @@ async fn queued_creation_prepares_its_lease_after_capacity_becomes_available() {
     let mut queued = Box::pin(prepare(
         Some(&selected),
         Class::Foreground,
+        u64::MAX,
         &fresh,
         || async {
             prepared_at.set(Some(now.get()));
@@ -124,6 +125,7 @@ async fn expired_creation_never_prepares_authority_or_dispatches_after_queuing()
     let mut queued = Box::pin(prepare(
         Some(&selected),
         Class::Foreground,
+        u64::MAX,
         &fresh,
         || async {
             prepared.set(true);
@@ -154,6 +156,7 @@ async fn canceled_preparation_releases_capacity_and_expired_preparation_is_refus
     let mut pending = Box::pin(prepare(
         Some(&selected),
         Class::Foreground,
+        u64::MAX,
         &|| Ok(()),
         || futures_util::future::pending::<Result<()>>(),
     ));
@@ -170,10 +173,16 @@ async fn canceled_preparation_releases_capacity_and_expired_preparation_is_refus
         anyhow::ensure!(valid.get(), "original expired");
         Ok(())
     };
-    let result = prepare(Some(&selected), Class::Foreground, &fresh, || async {
-        valid.set(false);
-        Ok(())
-    })
+    let result = prepare(
+        Some(&selected),
+        Class::Foreground,
+        u64::MAX,
+        &fresh,
+        || async {
+            valid.set(false);
+            Ok(())
+        },
+    )
     .await;
 
     assert!(result.is_err());

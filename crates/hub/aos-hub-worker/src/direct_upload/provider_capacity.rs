@@ -68,6 +68,9 @@ struct Waiter {
     id: u64,
     class: Class,
     count: u32,
+    // Unix second at which the waiting request's fixed window closes. Within
+    // a class, the request closest to its cutoff is admitted first.
+    deadline: u64,
     // Set when an admission pass reserves this waiter's capacity. The waiting
     // invocation collects the reservation on its own next poll.
     granted: Rc<Cell<bool>>,
@@ -120,13 +123,20 @@ impl Pool {
         aggregate.min(class)
     }
 
-    /// Orders waiters by class turn after the last admission, then FIFO.
-    fn priority(&self, id: u64, class: Class) -> (usize, u64) {
+    /// Orders waiters by class turn after the last admission, then by the
+    /// earliest request cutoff, then FIFO.
+    ///
+    /// A request that must pass several provider acquisitions inside one fixed
+    /// window (a Complete's reservation, copies and closure) was admitted
+    /// earlier than fresh staging work. Serving it first keeps its remaining
+    /// acquisitions inside its window instead of queueing each one behind
+    /// every newer request.
+    fn priority(&self, waiter: &Waiter) -> (usize, u64, u64) {
         let class_turn = self
             .last_class
             .get()
-            .map_or(0, |last| (class.index() + 3 - last - 1) % 3);
-        (class_turn, id)
+            .map_or(0, |last| (waiter.class.index() + 3 - last - 1) % 3);
+        (class_turn, waiter.deadline, waiter.id)
     }
 
     /// Counts one admitted reservation in occupancy and every live observation.
@@ -174,7 +184,7 @@ impl Pool {
                 .filter(|waiter| {
                     !waiter.granted.get() && self.available(waiter.class) >= waiter.count
                 })
-                .min_by_key(|waiter| self.priority(waiter.id, waiter.class))
+                .min_by_key(|waiter| self.priority(waiter))
             {
                 waiter.granted.set(true);
                 self.reserve(waiter.class, waiter.count);
@@ -192,12 +202,14 @@ impl Pool {
     #[cfg(any(target_arch = "wasm32", test))]
     fn poll_interval(&self, id: u64, class: Class) -> std::time::Duration {
         let waiters = self.waiters.borrow();
-        let granted = waiters
-            .iter()
-            .any(|waiter| waiter.id == id && waiter.granted.get());
+        let Some(current) = waiters.iter().find(|waiter| waiter.id == id) else {
+            return ADMISSIBLE_POLL;
+        };
+        let granted = current.granted.get();
+        let order = (current.deadline, current.id);
         let ahead = waiters
             .iter()
-            .filter(|waiter| waiter.class == class && waiter.id < id)
+            .filter(|waiter| waiter.class == class && (waiter.deadline, waiter.id) < order)
             .count();
         if granted || ahead < self.maximum as usize {
             ADMISSIBLE_POLL
@@ -352,6 +364,23 @@ pub(crate) async fn acquire_class_checked<F: Fn() -> Result<()>>(
     class: Class,
     check: &F,
 ) -> Result<Permit> {
+    acquire_class_until(count, class, u64::MAX, check).await
+}
+
+/// Reserves capacity for a request whose fixed window closes at `deadline`.
+///
+/// Within one class, waiters closer to their cutoff are admitted first;
+/// callers without a cutoff pass `u64::MAX` and keep FIFO order among
+/// themselves.
+///
+/// # Errors
+/// Returns the `check` error, an over-capacity request or a full wait list.
+pub(crate) async fn acquire_class_until<F: Fn() -> Result<()>>(
+    count: u32,
+    class: Class,
+    deadline: u64,
+    check: &F,
+) -> Result<Permit> {
     let pool = POOL.with(|current| Rc::clone(&current.borrow()));
     // Bulk holds at most its bounded share and never the final slot. Metadata
     // and short foreground work share the rest without an unbounded priority.
@@ -385,6 +414,7 @@ pub(crate) async fn acquire_class_checked<F: Fn() -> Result<()>>(
                 id,
                 class,
                 count,
+                deadline,
                 granted: Rc::clone(&granted),
                 waker: Rc::clone(&waker),
             });
@@ -566,6 +596,29 @@ mod tests {
         assert!(excess.as_mut().poll(&mut context).is_pending());
         drop(all_metadata);
         drop(excess.await.unwrap());
+        configure(2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_waiter_closest_to_its_cutoff_is_admitted_first() {
+        configure(1).unwrap();
+        let occupied = acquire_class(1, Class::Foreground).await.unwrap();
+        let mut fresh = Box::pin(acquire_class_until(1, Class::Foreground, 200, &|| Ok(())));
+        let mut older = Box::pin(acquire_class_until(1, Class::Foreground, 100, &|| Ok(())));
+        let waker = futures_util::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+
+        // The fresh request registers first; FIFO alone would admit it.
+        assert!(fresh.as_mut().poll(&mut context).is_pending());
+        assert!(older.as_mut().poll(&mut context).is_pending());
+        drop(occupied);
+
+        assert!(fresh.as_mut().poll(&mut context).is_pending());
+        let Poll::Ready(admitted) = older.as_mut().poll(&mut context) else {
+            panic!("the request closest to its cutoff was not admitted first");
+        };
+        drop(admitted.unwrap());
+        drop(fresh.await.unwrap());
         configure(2).unwrap();
     }
 
