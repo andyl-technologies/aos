@@ -458,3 +458,79 @@ printf 'result\n!result/\n' > "$sources/.gitignore"
   source "$root/tools/dev/lib/commands.bash"
   aos_dev_check_sources
 )
+
+# Local Bazel REAPI Unix socket auto-detection, explicit flags, and release isolation.
+bazel_sock_cache=$scratch/bazel-remote-cache
+mkdir -p "$bazel_sock_cache"
+python3 - "$bazel_sock_cache/bazel-remote.sock" <<'PY' &
+import socket, sys, time
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.bind(sys.argv[1])
+sock.listen(1)
+time.sleep(30)
+PY
+sock_pid=$!
+trap 'kill "$sock_pid" 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do
+  [[ -S "$bazel_sock_cache/bazel-remote.sock" ]] && break
+  sleep 0.05
+done
+test -S "$bazel_sock_cache/bazel-remote.sock"
+
+: > "$AOS_DEV_TEST_LOG"
+AOS_DEV_CACHE_DIR="$bazel_sock_cache" \
+  bash "$root/tools/dev/aos-dev" --no-go-cache --no-bazel-cache --no-rust-target-cache \
+    --no-image-cache --no-accache --no-rust-incremental build package alpha --no-out-link >/dev/null
+grep -Fq -- '--argstr sharedBazelRemoteSocket /aos-build-cache/bazel-remote.sock' "$AOS_DEV_TEST_LOG"
+grep -Fq -- "/aos-build-cache/bazel-remote.sock=$bazel_sock_cache/bazel-remote.sock" "$AOS_DEV_TEST_LOG"
+if grep -Fq -- 'sharedBazelRemoteExec' "$AOS_DEV_TEST_LOG"; then
+  echo 'auto-detected Bazel socket enabled remote exec without opt-in' >&2
+  exit 1
+fi
+
+: > "$AOS_DEV_TEST_LOG"
+AOS_DEV_CACHE_DIR="$bazel_sock_cache" \
+  bash "$root/tools/dev/aos-dev" --no-go-cache --no-bazel-cache --no-rust-target-cache \
+    --no-image-cache --no-accache --no-rust-incremental --bazel-remote-exec \
+    build package alpha --no-out-link >/dev/null
+grep -Fq -- '--argstr sharedBazelRemoteSocket /aos-build-cache/bazel-remote.sock' "$AOS_DEV_TEST_LOG"
+grep -Fq -- '--arg sharedBazelRemoteExec true' "$AOS_DEV_TEST_LOG"
+
+: > "$AOS_DEV_TEST_LOG"
+AOS_DEV_CACHE_DIR="$bazel_sock_cache" \
+  bash "$root/tools/dev/aos-dev" --no-go-cache --no-bazel-cache --no-rust-target-cache \
+    --no-image-cache --no-accache --no-rust-incremental --no-bazel-remote \
+    build package alpha --no-out-link >/dev/null
+if grep -Eq -- 'sharedBazelRemote|bazel-remote\.sock' "$AOS_DEV_TEST_LOG"; then
+  echo '--no-bazel-remote still injected the local Bazel socket' >&2
+  exit 1
+fi
+
+: > "$AOS_DEV_TEST_LOG"
+AOS_DEV_CACHE_DIR="$bazel_sock_cache" \
+  bash "$root/tools/dev/aos-dev" --release --bazel-remote --bazel-remote-exec \
+    build package alpha --no-out-link >/dev/null
+if grep -Eq -- 'sharedBazelRemote|bazel-remote\.sock|extra-sandbox-paths' "$AOS_DEV_TEST_LOG"; then
+  echo 'release mode allowed a local Bazel remote socket' >&2
+  exit 1
+fi
+
+if AOS_DEV_CACHE_DIR="$bazel_sock_cache" \
+    bash "$root/tools/dev/aos-dev" --bazel-remote-socket "$scratch/missing.sock" \
+      build package alpha --no-out-link >"$scratch/missing-sock.log" 2>&1; then
+  echo 'missing explicit Bazel remote socket was accepted' >&2
+  exit 1
+fi
+grep -Fq 'Bazel remote backend socket not found' "$scratch/missing-sock.log"
+
+if AOS_DEV_CACHE_DIR="$bazel_sock_cache" \
+    AOS_DEV_BAZEL_REMOTE_SOCKET=/aos-build-cache/bazel \
+    bash "$root/tools/dev/aos-dev" build package alpha --no-out-link >"$scratch/dup-sock.log" 2>&1; then
+  echo 'duplicate Bazel remote socket sandbox path was accepted' >&2
+  exit 1
+fi
+grep -Fq 'sandbox cache paths must be distinct' "$scratch/dup-sock.log"
+
+kill "$sock_pid" 2>/dev/null || true
+wait "$sock_pid" 2>/dev/null || true
+trap - EXIT

@@ -12,17 +12,21 @@
   sharedImageCacheDir ? null,
   sharedGoCacheDir ? null,
   sharedBazelCacheDir ? null,
+  sharedBazelRemoteSocket ? null,
+  sharedBazelRemoteExec ? false,
   sharedRustTargetDir ? null,
   sharedRustIncremental ? false,
   sharedAccacheDir ? null,
   sharedAccacheStateDir ? null,
   ordinaryToolchainPackages ? null,
 }:
-assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
+assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null);
+assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
   anySharedCache =
     sharedGoCacheDir
     != null
     || sharedBazelCacheDir != null
+    || sharedBazelRemoteSocket != null
     || sharedRustTargetDir != null
     || sharedRustIncremental
     || sharedAccacheDir != null;
@@ -789,6 +793,7 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
     "captureModuleLock"
     "installPhase"
     "preBazelBuild"
+    "bazelShellExtraLibDirs"
   ];
 
   # Re-thread `overrideAttrs` (and `override`) through a language wrapper
@@ -1198,6 +1203,34 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
     then resolvedBuildPackages.cc
     else bootstrapTools;
 
+  bazelBuildStdenv =
+    if stdenv.isCross
+    then resolvedBuildPackages.stdenv
+    else stdenv;
+
+  # Immutable store directory with legacy glibc soname symlinks for Bazel Rust
+  # link actions. Keeping this in /nix/store rather than $TMPDIR keeps
+  # --linkopt and --host_linkopt valid on local REAPI workers and keeps action
+  # keys stable across builds.
+  bazelRustLinkLibs =
+    resolvedBuildPackages.runCommand "bazel-rust-link-libs"
+    {
+      allowSubstitutes = false;
+      preferLocalBuild = true;
+    }
+    ''
+      mkdir -p "$out"
+      INTERP=$(cat "${bazelBootstrapTools}/nix-support/dynamic-linker")
+      BT_LIB=$(dirname "$INTERP")
+      for compat_lib in util:1 rt:1 dl:2 pthread:0; do
+        compat_name="''${compat_lib%%:*}"
+        compat_soname="''${compat_lib##*:}"
+        if [ -e "$BT_LIB/lib$compat_name.so.$compat_soname" ]; then
+          ln -sf "$BT_LIB/lib$compat_name.so.$compat_soname" "$out/lib$compat_name.so"
+        fi
+      done
+    '';
+
   # Wire fetchBazelDeps with AOS-specific defaults
   fetchBazelDeps = args:
     lib.fetchBazelDeps (
@@ -1209,11 +1242,11 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
     );
 
   mkBazelPackage = args: let
-    sharedBazelBuild =
-      sharedBazelCacheDir
-      != null
-      && (args.sharedBuildCache or true)
+    allowSharedBazel =
+      (args.sharedBuildCache or true)
       && !isToolchainName (args.pname or args.name or "");
+    sharedBazelBuild = sharedBazelCacheDir != null && allowSharedBazel;
+    sharedBazelRemote = sharedBazelRemoteSocket != null && allowSharedBazel;
     # Extract bazel-specific parameters
     bazel = args.bazel or resolvedBuildPackages.bazel;
     jdk = args.jdk or resolvedBuildPackages.openjdk;
@@ -1224,6 +1257,49 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
     bazelBuildFlags = args.bazelBuildFlags or [];
     scrubMap = args.scrubMap or {};
     installPhase = args.installPhase or (throw "mkBazelPackage: installPhase required");
+    bazelShellExtraLibDirs = args.bazelShellExtraLibDirs or [];
+    # Lock Bazel actions and genrules to Nix-provided tool directories so
+    # neither Nix sandboxes nor local REAPI workers can fall back to ambient
+    # host tools on PATH.
+    bazelActionTools = lib.unique (
+      tools
+      ++ bazelBuildStdenv.initialPath
+      ++ [bazelBootstrapTools]
+    );
+    bazelActionPath = builtins.concatStringsSep ":" (
+      builtins.map (d: "${builtins.toString d}/bin") bazelActionTools
+    );
+    bazelBuildTools = lib.unique (
+      bazelActionTools
+      ++ [
+        jdk
+        bazel
+        resolvedBuildPackages.patchelf
+        resolvedBuildPackages.nuke-references
+      ]
+      ++ stdenv.initialPath
+      ++ builtins.map spliceBuildDependency (args.buildDeps or [])
+    );
+    bazelBashWrapper =
+      resolvedBuildPackages.runCommand "${args.pname or "bazel"}-bash-with-path"
+      {
+        allowSubstitutes = false;
+        preferLocalBuild = true;
+      }
+      ''
+        mkdir -p "$out/bin"
+        INTERP=$(cat "${bazelBootstrapTools}/nix-support/dynamic-linker")
+        BT_LIB=$(dirname "$INTERP")
+        LIB_DIRS="${lib.concatMapStrings (d: "${toString d}:") bazelShellExtraLibDirs}$BT_LIB"
+        {
+          printf '#!%s\n' "${bazelBuildStdenv.bash}/bin/bash"
+          printf "export PATH='%s'\n" ${lib.escapeShellArg bazelActionPath}
+          printf 'export LD_LIBRARY_PATH="%s''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n' "$LIB_DIRS"
+          printf 'exec %s "$@"\n' "${bazelBuildStdenv.bash}/bin/bash"
+        } > "$out/bin/bash-with-path"
+        chmod +x "$out/bin/bash-with-path"
+        "${bazelBuildStdenv.bash}/bin/bash" -n "$out/bin/bash-with-path"
+      '';
 
     # Create or use provided deps FOD
     deps =
@@ -1262,6 +1338,14 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
         // lib.optionalAttrs sharedBazelBuild {
           AOS_BAZEL_DISK_CACHE = sharedBazelCacheDir;
         }
+        // lib.optionalAttrs sharedBazelRemote (
+          {
+            AOS_BAZEL_REMOTE_SOCKET = sharedBazelRemoteSocket;
+          }
+          // lib.optionalAttrs sharedBazelRemoteExec {
+            AOS_BAZEL_REMOTE_EXEC = "1";
+          }
+        )
         // {
           buildDeps =
             [
@@ -1277,10 +1361,14 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
           ];
           phases = phases.bazelPhases {
             bazelDeps = deps;
-            inherit bazel jdk tools;
+            inherit bazel jdk;
+            tools = bazelActionTools;
+            buildPathTools = bazelBuildTools;
+            bashWrapper = bazelBashWrapper;
+            rustLinkLibs = bazelRustLinkLibs;
             bootstrapTools = bazelBootstrapTools;
             patchelf = resolvedBuildPackages.patchelf;
-            bash = stdenv.bash;
+            bash = bazelBuildStdenv.bash;
             caCertificates = caCerts;
             inherit bazelTarget bazelFlags bazelBuildFlags;
             inherit scrubMap;

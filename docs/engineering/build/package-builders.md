@@ -93,9 +93,20 @@ the system configuration and prevent an available remote executor from
 receiving actions. When nested Bazel sandboxing is unavailable and a package
 needs standalone execution as its portable local fallback, use
 `--spawn_strategy=remote,standalone`; Bazel then consumes a remote executor from
-the system configuration when present and otherwise falls back locally. If one
-action class cannot run remotely, scope its strategy by mnemonic instead of
-forcing the entire build local, and document why that exception is required.
+the system configuration when present and otherwise falls back locally. When
+`mkBazelPackage` receives `sharedBazelRemoteSocket` (and optionally
+`sharedBazelRemoteExec`), `bazelPhases` configures `--remote_cache=unix://...`
+and, for execution, `--remote_executor=unix://...` with
+`--spawn_strategy=remote,standalone`, failing closed if the declared socket is
+absent. `bazelPhases` also locks Bazel to Nix-only store paths
+(`--nosystem_rc`, `--nohome_rc`, `--incompatible_strict_action_env`,
+`--sandbox_block_path=/bin/sh`, and store-backed shell wrapper and
+compatibility-library paths) so neither Nix sandboxes nor local REAPI workers
+can fall back to host tools; any local REAPI worker used with
+`sharedBazelRemoteExec` must itself run actions in a network-isolated, Nix-only
+sandbox without host tools. If one action class cannot run remotely, scope its
+strategy by mnemonic instead of forcing the entire build local, and document why
+that exception is required.
 
 Do not retain Bazel's `host_platform`, `internal_platforms_do_not_use`, or
 `local_config_*` repositories in a fixed-output dependency closure. They

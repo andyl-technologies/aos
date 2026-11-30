@@ -26,9 +26,29 @@ aos_dev_cache_dir=${AOS_DEV_CACHE_DIR:-$(aos_dev_default_cache_dir)}
 aos_dev_image_cache_path=${AOS_DEV_IMAGE_CACHE_DIR:-/aos-build-cache/images}
 aos_dev_go_cache_path=${AOS_DEV_GO_CACHE_DIR:-/aos-build-cache/go}
 aos_dev_bazel_cache_path=${AOS_DEV_BAZEL_CACHE_DIR:-/aos-build-cache/bazel}
+aos_dev_bazel_remote_socket_path=${AOS_DEV_BAZEL_REMOTE_SOCKET:-/aos-build-cache/bazel-remote.sock}
 aos_dev_rust_cache_path=${AOS_DEV_RUST_TARGET_DIR:-/aos-build-cache/rust}
 aos_dev_accache_path=${AOS_DEV_ACCACHE_DIR:-/aos-build-cache/accache}
 aos_dev_accache_state_path=${AOS_DEV_ACCACHE_STATE_DIR:-/aos-build-cache/accache-state}
+
+aos_dev_bazel_remote_host_socket_effective() {
+  printf '%s\n' "${aos_dev_bazel_remote_host_socket:-$aos_dev_cache_dir/bazel-remote.sock}"
+}
+
+aos_dev_bazel_remote_active() {
+  local mode=${aos_dev_bazel_remote:-auto}
+  [[ ${aos_dev_mode:-development} != release && $mode != false ]] || return 1
+  local host_socket
+  host_socket=$(aos_dev_bazel_remote_host_socket_effective)
+  if [[ $mode == true ]]; then
+    [[ $host_socket == /* && $host_socket != *' '* ]] || \
+      aos_dev_error "Bazel remote socket path must be an absolute path without spaces: $host_socket"
+    [[ -S $host_socket ]] || \
+      aos_dev_error "Bazel remote backend socket not found at '$host_socket'"
+    return 0
+  fi
+  [[ $host_socket == /* && $host_socket != *' '* && -S $host_socket ]]
+}
 
 aos_dev_cache_validate_sandbox_paths() {
   # Each backend is mounted separately. A developer may choose the exact path
@@ -39,6 +59,9 @@ aos_dev_cache_validate_sandbox_paths() {
     cache_paths+=("$aos_dev_accache_path" "$aos_dev_accache_state_path")
   fi
   [[ ${aos_dev_image_cache:-false} != true ]] || cache_paths+=("$aos_dev_image_cache_path")
+  if aos_dev_bazel_remote_active; then
+    cache_paths+=("$aos_dev_bazel_remote_socket_path")
+  fi
   local index other_index
   for ((index = 0; index < ${#cache_paths[@]}; index++)); do
     for ((other_index = index + 1; other_index < ${#cache_paths[@]}; other_index++)); do
@@ -83,6 +106,9 @@ aos_dev_cache_check_nix() {
     esac
     mappings+=("$sandbox_path=$aos_dev_cache_dir/$backend")
   done
+  if aos_dev_bazel_remote_active; then
+    mappings+=("$aos_dev_bazel_remote_socket_path=$(aos_dev_bazel_remote_host_socket_effective)")
+  fi
   configuration=$(nix config show 2>/dev/null) || \
     configuration=$(nix show-config 2>/dev/null) || \
     aos_dev_error 'cannot read Nix daemon configuration'
@@ -114,6 +140,8 @@ aos_dev_cache_check_nix() {
      ( ${aos_dev_image_cache:-false} == false || $aos_dev_image_cache_path == /aos-build-cache/images ) && \
      ( ${aos_dev_accache:-false} == false || ( $aos_dev_accache_path == /aos-build-cache/accache && \
      $aos_dev_accache_state_path == /aos-build-cache/accache-state ) ) && \
+     ( ! $(aos_dev_bazel_remote_active && printf true || printf false) || ( $aos_dev_bazel_remote_socket_path == /aos-build-cache/bazel-remote.sock && \
+     $(aos_dev_bazel_remote_host_socket_effective) == "$aos_dev_cache_dir/bazel-remote.sock" ) ) && \
      " $paths " == *" /aos-build-cache=$aos_dev_cache_dir "* ]]; then
     return
   fi
