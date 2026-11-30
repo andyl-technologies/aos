@@ -82,17 +82,20 @@ fn invalid_documentation_modes_fail_before_loading_any_source() {
         ),
         (
             &["doc", "package", "aos", "--registry", "org/main"],
-            "require `aos doc hub",
+            "unexpected argument '--registry'",
         ),
         (
             &["doc", "package", "aos", "--token", "private-test-token"],
-            "require `aos doc hub",
+            "unexpected argument '--token'",
         ),
         (
-            &["doc", ".", "--hub", "https://example.test"],
-            "require `aos doc hub",
+            &["doc", "repo", ".", "--hub", "https://example.test"],
+            "unexpected argument '--hub'",
         ),
-        (&["doc", ".", "--version", "1"], "require `aos doc package"),
+        (
+            &["doc", "repo", ".", "--version", "1"],
+            "unexpected argument '--version'",
+        ),
         (
             &[
                 "doc",
@@ -102,13 +105,16 @@ fn invalid_documentation_modes_fail_before_loading_any_source() {
                 "--platform",
                 "x86_64-linux",
             ],
-            "searches do not accept",
+            "cannot be used with",
         ),
         (
             &["doc", "package", "aos", "--rebuild"],
-            "only to repository",
+            "unexpected argument '--rebuild'",
         ),
-        (&["doc", "package", "aos", "--search", "query"], "not both"),
+        (
+            &["doc", "package", "aos", "--search", "query"],
+            "cannot be used with",
+        ),
     ];
     for (arguments, expected) in cases {
         let output = run(arguments, false);
@@ -310,20 +316,31 @@ fn native_runtime_documents_work_offline_and_export_html() {
 
 #[test]
 fn native_runtime_mode_rejects_missing_documents_and_mixed_selectors() {
-    for arguments in [
-        vec!["docs", "runtime"],
-        vec!["docs", "runtime", "options.json", "--system"],
-        vec![
-            "docs",
-            "runtime",
-            "options.json",
-            "--hub",
-            "https://example.test",
-        ],
-        vec!["docs", "package", "example", "--format", "html"],
-    ] {
-        let output = run(&arguments, false);
+    let cases: &[(&[&str], &str)] = &[
+        (&["docs", "runtime"], "<PATH>"),
+        (
+            &["docs", "runtime", "options.json", "--system"],
+            "unexpected argument '--system'",
+        ),
+        (
+            &[
+                "docs",
+                "runtime",
+                "options.json",
+                "--hub",
+                "https://example.test",
+            ],
+            "unexpected argument '--hub'",
+        ),
+        (
+            &["docs", "package", "example", "--format", "html"],
+            "unexpected argument '--format'",
+        ),
+    ];
+    for (arguments, expected) in cases {
+        let output = run(arguments, false);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{arguments:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("runtime"));
+        assert!(stderr.contains(expected), "{arguments:?}: {stderr}");
     }
 }

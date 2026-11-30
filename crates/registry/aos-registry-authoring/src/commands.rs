@@ -370,6 +370,9 @@ pub enum RegistryCommand {
         command: ChangeCommand,
     },
     /// Static Nix-cache operations
+    #[command(
+        after_help = "Related commands:\n  aos cache      Push or pull Nix store closures to/from a binary cache URL\n  aos hub cache  Inspect or administer Hub-hosted cache entries and origins"
+    )]
     Cache {
         /// The cache operation to run
         #[command(subcommand)]
@@ -1140,8 +1143,8 @@ pub enum UploadConfigField {
 /// Authentication flags for registry static-cache uploads.
 #[derive(Debug, Clone, Args, Default)]
 pub struct CacheUploadAuthArgs {
-    /// AOS provisioning token (AOS_TOKEN env)
-    #[arg(long, env = "AOS_TOKEN")]
+    /// AOS provisioning token (AOS_CACHE_TOKEN or AOS_TOKEN env)
+    #[arg(long, env = "AOS_CACHE_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     /// AOS cache view (default: "default", AOS_VIEW env)
     #[arg(long, env = "AOS_VIEW")]
@@ -1150,7 +1153,7 @@ pub struct CacheUploadAuthArgs {
     #[arg(long)]
     pub http_user: Option<String>,
     /// Basic auth password (AOS_HTTP_PASSWORD env)
-    #[arg(long, env = "AOS_HTTP_PASSWORD")]
+    #[arg(long, env = "AOS_HTTP_PASSWORD", hide_env_values = true)]
     pub http_password: Option<String>,
     /// Arbitrary HTTP header (repeatable, e.g. "Authorization: Bearer ...")
     #[arg(long)]
@@ -1168,7 +1171,7 @@ pub struct CacheUploadAuthArgs {
     #[arg(long)]
     pub ssh_key: Option<String>,
     /// SSH password (AOS_SSH_PASSWORD env)
-    #[arg(long, env = "AOS_SSH_PASSWORD")]
+    #[arg(long, env = "AOS_SSH_PASSWORD", hide_env_values = true)]
     pub ssh_password: Option<String>,
     /// Prompt for SSH password interactively
     #[arg(long)]
@@ -1203,8 +1206,12 @@ impl CacheUploadAuthArgs {
                     ..aos_nix_cache::AuthOptions::default()
                 });
 
-        if let Some(token) = &self.token {
-            auth.token = Some(token.clone());
+        let resolved_token = self
+            .token
+            .clone()
+            .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+        if let Some(token) = resolved_token {
+            auth.token = Some(token);
         }
         if let Some(view) = &self.view {
             auth.view = view.clone();

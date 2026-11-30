@@ -42,19 +42,7 @@ pub async fn run(command: &AbilityCommand, printer: &Printer) -> Result<()> {
         }
         AbilityCommand::Inspect(args) => {
             let document = read_document(&args.document, args.expected_digest.as_deref())?;
-            let format = args
-                .format
-                .unwrap_or(if printer.mode() == OutputMode::Json {
-                    AbilityRenderFormat::Json
-                } else {
-                    AbilityRenderFormat::Text
-                });
-            match format {
-                AbilityRenderFormat::Text => printer.raw(&document.render_plain()),
-                AbilityRenderFormat::Html => printer.raw(&document.render_html()),
-                AbilityRenderFormat::Json => printer.json(document.value()),
-            }
-            Ok(())
+            crate::commands::runtime_docs::emit_document(&document, args.format, None, printer)
         }
         AbilityCommand::Operator(args) => {
             let document = read_document(&args.document, args.expected_digest.as_deref())?;

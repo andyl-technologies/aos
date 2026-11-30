@@ -13,7 +13,6 @@
 //! removal; `apm autoremove` removes all current orphans.
 
 use std::collections::HashSet;
-use std::io::Write;
 
 use anyhow::{Context, Result};
 
@@ -132,7 +131,7 @@ async fn run_inner(
 
     // Step 6: Confirm unless --yes.
     if !yes && !config.settings.assume_yes {
-        confirm(printer)?;
+        crate::confirm::confirm()?;
     }
 
     let profile = Profile::open(config.scope)?;
@@ -253,7 +252,7 @@ pub async fn run_autoremove(
 
     // Step 5: Confirm.
     if !yes && !config.settings.assume_yes {
-        confirm(printer)?;
+        crate::confirm::confirm()?;
     }
 
     let profile = Profile::open(config.scope)?;
@@ -622,26 +621,6 @@ fn print_removal_summary(
     printer.plain(&format!(
         "0 upgraded, 0 newly installed, {total} to remove.",
     ));
-}
-
-/// Prompt for Y/n confirmation.  Returns `Err(UserCancelled)` on "n".
-fn confirm(printer: &Printer) -> Result<()> {
-    printer.plain("Do you want to continue? [Y/n] ");
-
-    // Flush stderr since the prompt goes there via `plain`.
-    let _ = std::io::stderr().flush();
-
-    let mut input = String::new();
-    std::io::stdin()
-        .read_line(&mut input)
-        .context("reading user input")?;
-
-    let trimmed = input.trim().to_lowercase();
-    if trimmed.is_empty() || trimmed == "y" || trimmed == "yes" {
-        Ok(())
-    } else {
-        Err(PackageError::UserCancelled.into())
-    }
 }
 
 // ---------------------------------------------------------------------------

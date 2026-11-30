@@ -20,7 +20,8 @@ use super::conditional::{
     outcome_with_reported_versions, read_small_object, send_conditional_put, validate_relative_path,
 };
 use super::{
-    CacheBackend, ConditionalOutcome, Expectation, ObjectVersion, add_static_metadata_headers,
+    CacheBackend, ConditionalOutcome, Expectation, ObjectVersion, TransferOptions,
+    add_static_metadata_headers,
 };
 
 /// SFTP cache backend.
@@ -33,6 +34,8 @@ pub struct SftpBackend {
     base_url: String,
     /// Remote root directory path.
     root: String,
+    /// Configured transport and streaming tuning options.
+    transfer: TransferOptions,
 }
 
 impl SftpBackend {
@@ -51,7 +54,15 @@ impl SftpBackend {
             engine,
             base_url,
             root: path.trim_end_matches('/').to_string(),
+            transfer: TransferOptions::default(),
         }
+    }
+
+    /// Attaches transport and streaming tuning options to this backend.
+    #[must_use]
+    pub fn with_transfer_options(mut self, transfer: TransferOptions) -> Self {
+        self.transfer = transfer;
+        self
     }
 
     /// Builds a full sftp:// URL for a path relative to the remote root.
@@ -72,6 +83,10 @@ impl SftpBackend {
 impl CacheBackend for SftpBackend {
     fn transfer_manager(&self) -> Option<&TransferEngine> {
         Some(self.engine.as_ref())
+    }
+
+    fn transfer_options(&self) -> TransferOptions {
+        self.transfer.clone()
     }
 
     async fn exists(&self, relative_path: &str) -> Result<bool> {
