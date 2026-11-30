@@ -173,7 +173,7 @@ pub(super) fn assemble(
                 relationships,
                 expected: Some((artifact.size_bytes, artifact.sha256)),
             };
-            payload.copy(
+            payload.link_immutable(
                 &root.join(artifact.path.as_str()),
                 planned.id.clone(),
                 ArtifactKind::Image,

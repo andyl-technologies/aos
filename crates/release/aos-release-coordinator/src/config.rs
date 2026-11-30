@@ -111,6 +111,9 @@ pub struct MaintainerConfig {
     pub registry: String,
     /// Protected source branch planned releases must build from.
     pub protected_branch: String,
+    /// Maintainer branch prefix for overridden hotfix branches (for example `alice/`).
+    #[serde(default)]
+    pub branch_prefix: Option<String>,
     /// Public contributor-authorization summary bound by every plan.
     pub contributor_authorization: PathBuf,
     /// Public retention policy bound by every plan.
@@ -540,6 +543,9 @@ impl MaintainerConfig {
             );
         }
         aos_release_format::registry::registry_policy(&self.registry)?;
+        if let Some(prefix) = &self.branch_prefix {
+            normalize_branch_prefix(prefix)?;
+        }
         self.git.validate()?;
         for role in [SurfaceRole::Staging, SurfaceRole::Production] {
             self.surface(role).planned(role).validate()?;
@@ -614,6 +620,55 @@ impl MaintainerConfig {
             .map(|alert| Sha256Digest::of_canonical(ALERT_DOMAIN, alert))
             .transpose()
     }
+}
+
+/// Normalizes and validates a maintainer hotfix branch prefix.
+///
+/// A valid prefix is one or more non-empty Git ref path segments separated by
+/// `/`, normalized with a single trailing `/` (for example `"alice"` and
+/// `"alice/"` both become `"alice/"`). Leading slashes, consecutive slashes,
+/// relative components, whitespace, control characters, and Git ref
+/// metacharacters are rejected.
+///
+/// # Errors
+///
+/// Returns an error when `raw` is empty or contains invalid Git ref characters
+/// or path segments.
+pub fn normalize_branch_prefix(raw: &str) -> Result<String> {
+    if raw.is_empty() {
+        bail!("branch prefix cannot be empty");
+    }
+    if raw.starts_with('/') {
+        bail!("branch prefix cannot start with '/': {raw:?}");
+    }
+    if raw.contains("//") {
+        bail!("branch prefix cannot contain consecutive slashes: {raw:?}");
+    }
+    let stripped = raw.strip_suffix('/').unwrap_or(raw);
+    if stripped.is_empty() {
+        bail!("branch prefix cannot be empty: {raw:?}");
+    }
+    if stripped.contains("..") || stripped.contains("@{") {
+        bail!("branch prefix contains forbidden Git ref sequence: {raw:?}");
+    }
+    for segment in stripped.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment.starts_with('.')
+            || segment.ends_with('.')
+            || segment.ends_with(".lock")
+        {
+            bail!("branch prefix contains an invalid segment {segment:?}");
+        }
+        if segment.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        }) {
+            bail!("branch prefix contains forbidden character in {segment:?}");
+        }
+    }
+    Ok(format!("{stripped}/"))
 }
 
 /// Returns the configuration path selected by the environment and defaults.
@@ -908,5 +963,46 @@ keys = [
             "{MINIMAL}\n[executors.x86_64-linux]\npath = \"/nix/store/aaaa-executor/bin/run\"\nidentity = \"x\"\n"
         );
         assert!(MaintainerConfig::parse(executors.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn branch_prefix_normalizes_and_rejects_invalid_ref_prefixes() -> Result<()> {
+        assert_eq!(normalize_branch_prefix("alice")?, "alice/");
+        assert_eq!(normalize_branch_prefix("alice/")?, "alice/");
+        assert_eq!(normalize_branch_prefix("team/alice")?, "team/alice/");
+        assert_eq!(normalize_branch_prefix("team/alice/")?, "team/alice/");
+
+        for invalid in [
+            "",
+            "/",
+            "/alice",
+            "alice//",
+            "alice//bob",
+            "../alice",
+            "alice/..",
+            "alice bob",
+            "alice~1",
+            "alice:bob",
+            "alice.lock",
+        ] {
+            assert!(
+                normalize_branch_prefix(invalid).is_err(),
+                "{invalid:?} must be rejected"
+            );
+        }
+
+        let configured = MINIMAL.replace(
+            "protected_branch = \"master\"",
+            "protected_branch = \"master\"\nbranch_prefix = \"alice\"",
+        );
+        let parsed = MaintainerConfig::parse(configured.as_bytes())?;
+        assert_eq!(parsed.branch_prefix.as_deref(), Some("alice"));
+
+        let bad_config = MINIMAL.replace(
+            "protected_branch = \"master\"",
+            "protected_branch = \"master\"\nbranch_prefix = \"/bad\"",
+        );
+        assert!(MaintainerConfig::parse(bad_config.as_bytes()).is_err());
+        Ok(())
     }
 }

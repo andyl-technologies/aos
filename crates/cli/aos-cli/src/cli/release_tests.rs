@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use clap::Parser as _;
 
-use super::{ReleaseCommand, ReleaseFitnessCommand, ReleaseStepCommand};
+use super::{
+    ReleaseCommand, ReleaseFitnessCommand, ReleaseOverrideTemplateKind, ReleaseRetireTarget,
+    ReleaseStepCommand, ReleaseTemplateCommand,
+};
 use crate::cli::{Cli, Commands, MaintainArgs, MaintainCommand};
 
 #[test]
@@ -1014,4 +1017,233 @@ fn upload_stop_and_explicit_publication_are_distinct_commands() {
     assert!(matches!(parsed.command, Commands::Maintain(MaintainArgs {
         command: Some(MaintainCommand::Release { command: ReleaseCommand::Publish(args) }), ..
     }) if args.work == Some(PathBuf::from("release-work"))));
+}
+
+#[test]
+fn lifecycle_porcelain_commands_parse_their_flags() {
+    let parsed = Cli::try_parse_from(["aos", "maintain", "release", "list", "--config", "m.toml"])
+        .expect("list parses");
+    assert!(matches!(
+        parsed.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::List(args),
+            }),
+            ..
+        }) if args.config == Some(PathBuf::from("m.toml"))
+    ));
+
+    // abort requires --reason
+    assert!(Cli::try_parse_from(["aos", "maintain", "release", "abort"]).is_err());
+    let parsed = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "abort",
+        "--reason",
+        "superseded",
+        "--yes",
+    ])
+    .expect("abort parses");
+    assert!(matches!(
+        parsed.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Abort(args),
+            }),
+            ..
+        }) if args.reason == "superseded" && args.yes
+    ));
+
+    // discard requires --to
+    assert!(Cli::try_parse_from(["aos", "maintain", "release", "discard"]).is_err());
+    let parsed = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "discard",
+        "--to",
+        "staging/edge",
+        "--stage-revision",
+        "2",
+        "--yes",
+    ])
+    .expect("discard parses");
+    assert!(matches!(
+        parsed.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Discard(args),
+            }),
+            ..
+        }) if args.to == "staging/edge" && args.stage_revision == Some(2) && args.yes
+    ));
+
+    // retire accepts target enum + optional selectors
+    let parsed = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "retire",
+        "--target",
+        "qualification",
+        "--to",
+        "production/stable",
+        "--phase",
+        "staging",
+        "--yes",
+    ])
+    .expect("retire parses");
+    assert!(matches!(
+        parsed.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Retire(args),
+            }),
+            ..
+        }) if args.target == ReleaseRetireTarget::Qualification
+            && args.to.as_deref() == Some("production/stable")
+            && args.phase.as_deref() == Some("staging")
+            && args.yes
+    ));
+
+    // template images & override
+    let parsed = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "template",
+        "images",
+        "--registry",
+        "andyl/main",
+    ])
+    .expect("template images parses");
+    assert!(matches!(
+        parsed.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Template {
+                    command: ReleaseTemplateCommand::Images(args),
+                },
+            }),
+            ..
+        }) if args.registry == "andyl/main"
+    ));
+
+    let parsed = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "template",
+        "override",
+        "--kind",
+        "soak-and-rings",
+        "--reason",
+        "INC-2026-0914",
+        "--release-id",
+        "release-2026.9.1",
+        "--authority-id",
+        "release-evidence-v1",
+        "--soak-seconds",
+        "86400",
+        "--ring",
+        "32:3600",
+        "--ring",
+        "256:0",
+    ])
+    .expect("template override parses");
+    assert!(matches!(
+        parsed.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Template {
+                    command: ReleaseTemplateCommand::Override(args),
+                },
+            }),
+            ..
+        }) if args.kind == ReleaseOverrideTemplateKind::SoakAndRings
+            && args.reason == "INC-2026-0914"
+            && args.rings.len() == 2
+    ));
+}
+
+#[test]
+fn review_and_branch_prefix_flags_parse() {
+    let parsed = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "review",
+        "--to",
+        "production/stable",
+        "--phase",
+        "rollout-1",
+        "--dry-run",
+    ])
+    .expect("review dry-run parses");
+    assert!(matches!(
+        parsed.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Review(args),
+            }),
+            ..
+        }) if args.to.as_deref() == Some("production/stable")
+            && args.phase.as_deref() == Some("rollout-1")
+            && args.dry_run
+            && !args.yes
+    ));
+
+    let parsed = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "new",
+        "--registry",
+        "andyl/main",
+        "--version",
+        "2026.10.1",
+        "--images",
+        "images.json",
+        "--branch-prefix",
+        "alice/",
+    ])
+    .expect("new --branch-prefix parses");
+    assert!(matches!(
+        parsed.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::New(args),
+            }),
+            ..
+        }) if args.branch_prefix.as_deref() == Some("alice/")
+    ));
+
+    let parsed = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "step",
+        "plan",
+        "--request",
+        "req.json",
+        "--contributor-authorization",
+        "auth.json",
+        "--branch-prefix",
+        "alice",
+        "--output",
+        "plan.json",
+    ])
+    .expect("step plan --branch-prefix parses");
+    assert!(matches!(
+        parsed.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Step {
+                    command: ReleaseStepCommand::Plan(args),
+                },
+            }),
+            ..
+        }) if args.branch_prefix.as_deref() == Some("alice")
+    ));
 }

@@ -251,6 +251,15 @@ pub(super) struct AdvancedRing {
     pub(super) committed_at: SystemTime,
 }
 
+/// An active unpublished `--stop-after-upload` candidate under `publish/<slug>/uploaded/`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct UploadedCandidate {
+    /// Revision from `stage.json`, when readable.
+    pub(super) revision: Option<u64>,
+    /// Diagnostic when `uploaded/` exists but `stage.json` is missing or unreadable.
+    pub(super) diagnostic: Option<String>,
+}
+
 /// Destination facts gathered from the plan, journal, and work directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DestinationFacts {
@@ -260,6 +269,8 @@ pub(super) struct DestinationFacts {
     pub(super) surface: SurfaceRole,
     /// Journal state; `None` while unpublished.
     pub(super) state: Option<ReleaseState>,
+    /// Active unpublished `--stop-after-upload` candidate, if any.
+    pub(super) uploaded_candidate: Option<UploadedCandidate>,
     /// Why the destination may not be published yet (`after`), if blocked.
     pub(super) after_blocker: Option<String>,
     /// The `step bootstrap` instruction while a first release's base is not
@@ -297,6 +308,9 @@ pub(super) struct Options {
     pub(super) accept_transaction: bool,
     /// `--ring N`: stop after ring N.
     pub(super) ring_limit: Option<u16>,
+    /// Whether this invocation is explicitly authorized to act on an uploaded
+    /// candidate (`release publish` or `release advance --stop-after-upload`).
+    pub(super) allow_uploaded_candidate: bool,
     /// Decision time.
     pub(super) now: SystemTime,
 }
@@ -444,7 +458,35 @@ fn publication_step(destination: &DestinationFacts, options: &Options) -> Next {
     if let Some(next) = surface_metadata_step(destination, options, false) {
         return next;
     }
+    // Enforce strict --stop-after-upload boundary: an active uploaded candidate
+    // must be explicitly published or discarded rather than silently released
+    // by a plain `advance` invocation.
+    if !options.allow_uploaded_candidate
+        && let Some(candidate) = &destination.uploaded_candidate
+    {
+        return Next::Wait(uploaded_candidate_instruction(&destination.name, candidate));
+    }
     Next::Run(Step::Publish)
+}
+
+/// Renders the human instruction when an active uploaded candidate blocks plain `advance`.
+fn uploaded_candidate_instruction(destination: &str, candidate: &UploadedCandidate) -> String {
+    match (candidate.revision, candidate.diagnostic.as_deref()) {
+        (Some(revision), _) => format!(
+            "run aos maintain release publish --to {destination} --stage-revision {revision} \
+             (or aos maintain release discard --to {destination} --stage-revision {revision} to cancel)"
+        ),
+        (None, Some(diagnostic)) => format!(
+            "publish/{}/uploaded/ holds an incomplete or unreadable candidate ({diagnostic}); \
+             inspect it, discard it, or rerun aos maintain release advance --to {destination} \
+             --stop-after-upload",
+            destination_slug(destination)
+        ),
+        (None, None) => format!(
+            "run aos maintain release publish --to {destination} \
+             (or aos maintain release discard --to {destination} to cancel)"
+        ),
+    }
 }
 
 /// The next surface-metadata step, or `None` when nothing is pending.

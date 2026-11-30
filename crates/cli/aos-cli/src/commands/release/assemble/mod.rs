@@ -16,9 +16,10 @@ mod images;
 mod oci;
 mod registry;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -86,6 +87,10 @@ struct LicenseInventoryEntry<'a> {
 struct PayloadBuilder {
     root: PathBuf,
     artifacts: Vec<ArtifactRecord>,
+    /// `(dev, ino)` pairs already hardlinked into this payload tree so duplicate
+    /// references (such as two outputs sharing a store path) fall back to a copy
+    /// rather than creating an intra-tree hardlink alias.
+    linked_inodes: BTreeSet<(u64, u64)>,
 }
 
 impl PayloadBuilder {
@@ -95,6 +100,7 @@ impl PayloadBuilder {
         Ok(Self {
             root,
             artifacts: Vec::new(),
+            linked_inodes: BTreeSet::new(),
         })
     }
 
@@ -106,12 +112,46 @@ impl PayloadBuilder {
         relative: String,
         attributes: ArtifactAttributes,
     ) -> Result<()> {
+        self.stage(source, id, kind, relative, attributes, false)
+    }
+
+    /// Stages an immutable binary artifact, hardlinking when the filesystem
+    /// allows and no intra-tree alias would be created, else falling back to copy.
+    fn link_immutable(
+        &mut self,
+        source: &Path,
+        id: String,
+        kind: ArtifactKind,
+        relative: String,
+        attributes: ArtifactAttributes,
+    ) -> Result<()> {
+        self.stage(source, id, kind, relative, attributes, true)
+    }
+
+    fn stage(
+        &mut self,
+        source: &Path,
+        id: String,
+        kind: ArtifactKind,
+        relative: String,
+        attributes: ArtifactAttributes,
+        allow_hard_link: bool,
+    ) -> Result<()> {
         let destination = self.root.join(&relative);
         let parent = destination
             .parent()
             .context("release artifact destination has no parent")?;
         fs::create_dir_all(parent)?;
-        let captured = capture::copy_payload_file(source, &destination, &relative)?;
+        let can_link = allow_hard_link
+            && fs::symlink_metadata(source)
+                .ok()
+                .filter(|meta| meta.file_type().is_file())
+                .is_some_and(|meta| self.linked_inodes.insert((meta.dev(), meta.ino())));
+        let captured = if can_link {
+            capture::link_or_copy_payload_file(source, &destination, &relative)?
+        } else {
+            capture::copy_payload_file(source, &destination, &relative)?
+        };
         if let Some(expected) = attributes.expected {
             if captured.size_bytes != expected.0 || captured.sha256 != expected.1 {
                 bail!("release artifact {id} differs from its finalized identity");

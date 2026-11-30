@@ -55,7 +55,8 @@ use aos_release_coordinator::{projection as project, readback};
 const MAX_EXECUTOR_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EXECUTOR_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
 
-/// Runs one qualification phase inside a retained attempt directory.
+/// Runs one qualification phase, cleaning up its scratch directory on success
+/// and retaining it with diagnostics on failure.
 pub(super) async fn run(args: &ReleaseQualifyRunArgs, printer: &Printer) -> Result<()> {
     if args.output.exists() {
         bail!(
@@ -71,14 +72,25 @@ pub(super) async fn run(args: &ReleaseQualifyRunArgs, printer: &Printer) -> Resu
     fs::create_dir_all(parent)?;
     let attempt = tempfile::Builder::new()
         .prefix(".aos-qualification-attempt-")
-        .tempdir_in(parent)?
-        .keep();
-    let result = run_attempt(args, printer, &attempt).await;
-    match &result {
-        Ok(()) => fs::write(attempt.join("result"), b"passed\n")?,
-        Err(error) => fs::write(attempt.join("failure.txt"), format!("{error:#}\n"))?,
+        .tempdir_in(parent)?;
+    match run_attempt(args, printer, attempt.path()).await {
+        Ok(()) => {
+            if let Err(error) = attempt.close() {
+                printer.warning(&format!(
+                    "qualification succeeded, but removing temporary attempt directory failed: {error}"
+                ));
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let retained = attempt.keep();
+            let _ = fs::write(retained.join("failure.txt"), format!("{error:#}\n"));
+            Err(error.context(format!(
+                "qualification attempt retained at {}",
+                retained.display()
+            )))
+        }
     }
-    result.with_context(|| format!("qualification attempt retained at {}", attempt.display()))
 }
 
 async fn run_attempt(

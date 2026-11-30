@@ -709,11 +709,13 @@ pub(super) fn publication_args(
         (Some(_), Some(tuf)) => (tuf.trusted_root_keys.clone(), tuf.trusted_root_threshold),
         (Some(_), None) => bail!("publishing a composed surface requires the [tuf] section"),
     };
+    let has_active_staged_upload = !stage_only
+        && work.staged_upload_record(name).is_file()
+        && observe::observe_uploaded_candidate(work, name).is_some();
     Ok(ReleasePublishArgs {
         stage_revision,
         stage_only,
-        staged_upload: (!stage_only && work.staged_upload_record(name).is_file())
-            .then(|| work.staged_upload(name)),
+        staged_upload: has_active_staged_upload.then(|| work.staged_upload(name)),
         to: name.to_owned(),
         bundle: work.bundle(),
         journal: journal.clone(),

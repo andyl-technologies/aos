@@ -79,6 +79,7 @@ fn args(fixture: &ConfigFixture, registry: &str) -> Result<ReleaseNewArgs> {
         registry: registry.to_owned(),
         version: "2026.9.0-dev.20260929.1".to_owned(),
         release_id: None,
+        branch_prefix: None,
         config: None,
         work: None,
         override_dir: None,

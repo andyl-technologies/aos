@@ -4,10 +4,10 @@
 //! `aos-release-coordinator` owns bounded filesystem capture, durable journals,
 //! publication preparation and read-back, configuration, and external signing.
 //! `aos-release-format` owns portable schemas and semantic verification. The [`porcelain`](self) (`aos maintain release new / advance / publish / status /
-//! explain / review / fitness`) drives a release from the maintainer
-//! configuration and a work directory by calling the leaf commands' `run`
-//! functions in process. `aos maintain release step ...` exposes each operation as a
-//! leaf command:
+//! list / explain / review / abort / discard / retire / template / fitness`)
+//! drives a release from the maintainer configuration and a work directory by
+//! calling the leaf commands' `run` functions in process.
+//! `aos maintain release step ...` exposes each operation as a leaf command:
 //!
 //! - planning and build: [`plan`](self) freezes a plan, `build`, `assemble`,
 //!   `finalize-*`, and `prepare-registry` produce and sign the bundle;
@@ -73,11 +73,17 @@ pub fn requires_nix(command: &ReleaseCommand) -> bool {
         // `new` exports the contract and plans; `advance` builds, finalizes
         // images, and assembles through Nix.
         ReleaseCommand::New(_) | ReleaseCommand::Advance(_) => true,
+        // `fitness` only needs Nix when no frozen plan or contract.json exists under work_root.
+        ReleaseCommand::Fitness { command } => porcelain::fitness_requires_nix(command),
         ReleaseCommand::Publish(_)
         | ReleaseCommand::Status(_)
+        | ReleaseCommand::List(_)
         | ReleaseCommand::Explain(_)
         | ReleaseCommand::Review(_)
-        | ReleaseCommand::Fitness { .. } => false,
+        | ReleaseCommand::Abort(_)
+        | ReleaseCommand::Discard(_)
+        | ReleaseCommand::Retire(_)
+        | ReleaseCommand::Template { .. } => false,
     }
 }
 
