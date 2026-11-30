@@ -463,7 +463,9 @@ in {
       # down (each cross-VM round-trip is a flake surface under load).
       client.succeed(
           "mkdir -p ${serverStoreRoot}/store ${serverStoreRoot}/var/nix/db && "
-          "AOS_ROOT=${serverStoreRoot} HOME=/tmp USER=apmfleet ${pkgs.aos.apm}/bin/apm install ${testPkg.name} --registry test-reg",
+          "! AOS_ROOT=${serverStoreRoot} HOME=/tmp USER=apmfleet ${pkgs.aos.apm}/bin/apm install ${testPkg.name} --registry test-reg < /dev/null && "
+          "AOS_ROOT=${serverStoreRoot} HOME=/tmp USER=apmfleet ${pkgs.aos.apm}/bin/apm install --yes ${testPkg.name} --registry test-reg && "
+          "${pkgs.aos.apm}/bin/apm completions bash | grep -q '_apm'",
           timeout=240,
       )
       # Path was absent in step 2; its presence here proves the NAR
