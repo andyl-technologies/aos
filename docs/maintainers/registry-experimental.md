@@ -157,24 +157,24 @@ After the `andyl` organization exists in staging, create the public registry
 topology there with the ordinary reviewed Hub plan/apply protocol. Plan first:
 
 ```sh
-aos hub registry create \
+aos hub registry create plan \
   --hub https://aos.staging.andyl.org \
   --org andyl \
   --name experimental \
   --visibility public \
   --trust-key "$ANDYL_EXPERIMENTAL_TRUST_KEY" \
   --if-version "" \
-  --idempotency-key create-andyl-experimental-v1 \
-  --plan
+  --idempotency-key create-andyl-experimental-v1-plan
 ```
 
 Review the returned effect manifest, then apply only that exact plan:
 
 ```sh
-aos hub registry create \
+aos hub registry create apply \
   --hub https://aos.staging.andyl.org \
   --plan-id <plan-id> \
   --confirm-hash <effect-manifest-hash> \
+  --idempotency-key create-andyl-experimental-v1-apply \
   --yes
 
 aos hub registry show \
@@ -297,11 +297,12 @@ later edge release. The x86_64 maintainer tooling closure carries both the
 native x86_64 executor and the hosted aarch64 executor (QEMU TCG), so no extra
 machine is needed to qualify aarch64 claims.
 
-Both Hub surfaces authenticate through their `aos hub login` profiles unless
-the configuration sets `token_credential`. Only the active profile is used
-(see [Hub credentials](release-maintainer-machine.md#hub-credentials)): sign in to
-`https://aos.staging.andyl.org` before the staging steps below and to
-`https://aos.andyl.org` before the production ones.
+Both Hub surfaces authenticate through their matching `aos hub login` profiles
+unless the configuration sets `token_credential`. Sign in to both
+`https://aos.staging.andyl.org` and `https://aos.andyl.org` (inspect or switch
+the default with `aos hub profile`; see
+[Hub credentials](release-maintainer-machine.md#hub-credentials)); explicit Hub
+origins resolve their stored profile directly.
 
 The epoch's first release starts from Hubs that hold only the topology rows
 created above. Freeze its plan from the epoch-one clone's root commit with the
@@ -481,20 +482,19 @@ resource version with `registry show`, plan the update, and apply its returned
 plan exactly:
 
 ```sh
-aos hub registry update \
+aos hub registry update plan \
   --hub https://aos.andyl.org \
   andyl/experimental \
   --trust-key "$OLD_TRUST_KEY" \
   --trust-key "$NEW_TRUST_KEY" \
   --if-version <exact-resource-version> \
-  --idempotency-key overlap-andyl-experimental-keys \
-  --plan
+  --idempotency-key overlap-andyl-experimental-keys-plan
 
-aos hub registry update \
+aos hub registry update apply \
   --hub https://aos.andyl.org \
-  andyl/experimental \
   --plan-id <plan-id> \
   --confirm-hash <effect-manifest-hash> \
+  --idempotency-key overlap-andyl-experimental-keys-apply \
   --yes
 ```
 
@@ -534,18 +534,17 @@ decision are recorded. Capture its exact resource version with `registry show`,
 then use the same two-step mutation contract:
 
 ```sh
-aos hub registry delete \
+aos hub registry delete plan \
   --hub https://aos.andyl.org \
   andyl/experimental \
   --if-version <exact-resource-version> \
-  --idempotency-key retire-andyl-experimental-v1 \
-  --plan
+  --idempotency-key retire-andyl-experimental-v1-plan
 
-aos hub registry delete \
+aos hub registry delete apply \
   --hub https://aos.andyl.org \
-  andyl/experimental \
   --plan-id <plan-id> \
   --confirm-hash <effect-manifest-hash> \
+  --idempotency-key retire-andyl-experimental-v1-apply \
   --yes
 ```
 

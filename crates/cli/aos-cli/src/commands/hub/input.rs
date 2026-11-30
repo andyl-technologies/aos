@@ -100,6 +100,60 @@ pub(super) fn parse_generation_ref(value: &str, kind: &str) -> Result<(String, i
     Ok((stable_id.into(), generation))
 }
 
+/// Normalizes `snake_case` JSON object keys recursively into ProtoJSON
+/// `lowerCamelCase` while leaving already-camelCase keys untouched.
+///
+/// Fails closed if two keys in the same object collide after normalization
+/// (for example, when a document supplies both `pin_id` and `pinId`).
+///
+/// # Errors
+///
+/// Returns an error when two keys in the same JSON object normalize to the
+/// same `lowerCamelCase` key.
+pub(super) fn camel_case_json(value: serde_json::Value) -> Result<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut normalized = serde_json::Map::with_capacity(object.len());
+            for (key, value) in object {
+                let camel = snake_to_camel(&key);
+                if normalized.contains_key(&camel) {
+                    anyhow::bail!(
+                        "duplicate JSON key '{camel}' after normalizing snake_case and camelCase keys"
+                    );
+                }
+                normalized.insert(camel, camel_case_json(value)?);
+            }
+            Ok(serde_json::Value::Object(normalized))
+        }
+        serde_json::Value::Array(values) => Ok(serde_json::Value::Array(
+            values
+                .into_iter()
+                .map(camel_case_json)
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        scalar => Ok(scalar),
+    }
+}
+
+fn snake_to_camel(key: &str) -> String {
+    if !key.contains('_') {
+        return key.to_string();
+    }
+    let mut result = String::with_capacity(key.len());
+    let mut capitalize_next = false;
+    for character in key.chars() {
+        if character == '_' {
+            capitalize_next = true;
+        } else if capitalize_next {
+            result.push(character.to_ascii_uppercase());
+            capitalize_next = false;
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +164,31 @@ mod tests {
         assert!(canonical_cidr("10.0.0.1/8").is_err());
         assert!(canonical_cidr("2001:db8::1/32").is_err());
         assert_eq!(canonical_cidr("2001:db8::/32").unwrap(), "2001:db8::/32");
+    }
+
+    #[test]
+    fn camel_case_json_normalizes_snake_case_and_rejects_collisions() {
+        let normalized = camel_case_json(serde_json::json!({
+            "schema_version": "v1",
+            "existingEndpoint": { "endpoint_id": "ep:1" },
+            "items": [{ "pin_id": "pin:1" }]
+        }))
+        .unwrap();
+        assert_eq!(
+            normalized,
+            serde_json::json!({
+                "schemaVersion": "v1",
+                "existingEndpoint": { "endpointId": "ep:1" },
+                "items": [{ "pinId": "pin:1" }]
+            })
+        );
+
+        assert!(
+            camel_case_json(serde_json::json!({
+                "pin_id": "a",
+                "pinId": "b"
+            }))
+            .is_err()
+        );
     }
 }

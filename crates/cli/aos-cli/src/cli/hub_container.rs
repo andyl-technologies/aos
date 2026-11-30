@@ -7,7 +7,7 @@
 
 use clap::Subcommand;
 
-use super::{HubAccessArgs, HubMutationArgs, HubPaginationArgs};
+use super::{HubAccessArgs, HubPaginationArgs, HubReviewedApplyArgs, HubReviewedPlanArgs};
 
 #[derive(Subcommand)]
 pub enum HubContainerCmd {
@@ -76,22 +76,31 @@ pub enum HubContainerNamespaceCmd {
         access: HubAccessArgs,
         registry: String,
     },
-    /// Plan enabling the namespace or apply a reviewed plan
+    /// Enable the namespace through immutable review
     Enable {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubContainerNamespaceToggleCmd,
     },
-    /// Plan disabling the namespace or apply a reviewed plan
+    /// Disable the namespace through immutable review
     Disable {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubContainerNamespaceToggleCmd,
     },
+}
+
+#[derive(Subcommand)]
+pub enum HubContainerNamespaceToggleCmd {
+    /// Create and print an immutable container-namespace plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        /// Require this exact current namespace revision when supplied
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed container-namespace plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -113,39 +122,72 @@ pub enum HubContainerRepositoryCmd {
         registry: String,
         repository: String,
     },
-    /// Plan creation or apply a reviewed repository plan
+    /// Create a container repository through immutable review
     Create {
+        #[command(subcommand)]
+        command: HubContainerRepositoryCreateCmd,
+    },
+    /// Update a container repository description through immutable review
+    Update {
+        #[command(subcommand)]
+        command: HubContainerRepositoryUpdateCmd,
+    },
+    /// Delete an empty container repository through immutable review
+    Delete {
+        #[command(subcommand)]
+        command: HubContainerRepositoryDeleteCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubContainerRepositoryCreateCmd {
+    /// Create and print an immutable repository-creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
-        repository: Option<String>,
+        request: HubReviewedPlanArgs,
+        registry: String,
+        repository: String,
         #[arg(long)]
         description: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Plan a description update or apply a reviewed plan
-    Update {
+    /// Apply an exact previously reviewed repository-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubContainerRepositoryUpdateCmd {
+    /// Create and print an immutable repository-update plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
-        repository: Option<String>,
+        request: HubReviewedPlanArgs,
+        registry: String,
+        repository: String,
         #[arg(long, conflicts_with = "clear_description")]
         description: Option<String>,
         #[arg(long, conflicts_with = "description")]
         clear_description: bool,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Plan deletion of an empty repository or apply a reviewed plan
-    Delete {
+    /// Apply an exact previously reviewed repository-update plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubContainerRepositoryDeleteCmd {
+    /// Create and print an immutable repository-deletion plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
-        repository: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        request: HubReviewedPlanArgs,
+        registry: String,
+        repository: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed repository-deletion plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -187,32 +229,54 @@ pub enum HubContainerTagCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
-    /// Plan a manual tag compare-and-swap or apply a reviewed plan
+    /// Set a manual tag compare-and-swap through immutable review
     Set {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
-        repository: Option<String>,
-        tag: Option<String>,
-        #[arg(long)]
-        digest: Option<String>,
-        #[arg(long)]
-        if_digest: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubContainerTagSetCmd,
     },
-    /// Plan removal of a manual tag or apply a reviewed plan
+    /// Remove a manual tag through immutable review
     Unset {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
-        repository: Option<String>,
-        tag: Option<String>,
-        #[arg(long, required_unless_present = "plan_id")]
-        if_digest: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubContainerTagUnsetCmd,
     },
+}
+
+#[derive(Subcommand)]
+pub enum HubContainerTagSetCmd {
+    /// Create and print an immutable manual-tag plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        repository: String,
+        tag: String,
+        #[arg(long)]
+        digest: String,
+        #[arg(long)]
+        if_digest: Option<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed manual-tag plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubContainerTagUnsetCmd {
+    /// Create and print an immutable manual-tag removal plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        repository: String,
+        tag: String,
+        #[arg(long)]
+        if_digest: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed manual-tag removal plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -345,11 +409,20 @@ pub enum HubContainerRetentionCmd {
         access: HubAccessArgs,
         registry: String,
     },
-    /// Plan a retention-policy update or apply a reviewed plan
+    /// Update the retention policy through immutable review
     Set {
+        #[command(subcommand)]
+        command: HubContainerRetentionSetCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubContainerRetentionSetCmd {
+    /// Create and print an immutable container-retention plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
+        request: HubReviewedPlanArgs,
+        registry: String,
         #[arg(long)]
         untagged_grace: Option<String>,
         #[arg(long)]
@@ -358,9 +431,11 @@ pub enum HubContainerRetentionCmd {
         recent_manual_tag_revisions: Option<u32>,
         #[arg(long, value_parser = ["enabled", "disabled"])]
         retain_referrers: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed container-retention plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -368,29 +443,16 @@ pub enum HubContainerGcCmd {
     /// Create a reviewable garbage-collection plan
     Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         registry: String,
-        #[arg(long)]
+        #[arg(long, value_name = "VERSION")]
         if_version: String,
-        #[arg(long)]
-        idempotency_key: Option<String>,
         /// Retire the whole catalog ahead of registry deletion (requires every OCI route disabled)
         #[arg(long)]
         retire_registry: bool,
     },
     /// Apply one reviewed garbage-collection plan
-    Apply {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        #[arg(long)]
-        plan_id: String,
-        #[arg(long)]
-        confirm_hash: String,
-        #[arg(long)]
-        idempotency_key: String,
-        #[arg(long)]
-        yes: bool,
-    },
+    Apply(HubReviewedApplyArgs),
     /// Cancel one unapplied plan so it stops blocking registry deletion
     Cancel {
         #[command(flatten)]
@@ -459,29 +521,19 @@ pub enum HubContainerGcPurgeFenceCmd {
     /// Plan acquisition or explicit abort of the purge writer fence
     Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         registry: String,
         #[arg(long, value_parser = ["begin", "abort"])]
         action: String,
-        #[arg(long)]
+        #[arg(long, value_name = "VERSION")]
         if_version: String,
-        #[arg(long)]
-        idempotency_key: Option<String>,
     },
     /// Apply one reviewed purge-fence plan
     Apply {
         #[command(flatten)]
-        access: HubAccessArgs,
-        #[arg(long)]
-        plan_id: String,
-        #[arg(long)]
-        confirm_hash: String,
-        #[arg(long)]
+        apply: HubReviewedApplyArgs,
+        #[arg(long, value_name = "VERSION")]
         if_version: String,
-        #[arg(long)]
-        idempotency_key: String,
-        #[arg(long)]
-        yes: bool,
     },
     /// Read one actor-owned purge-fence plan and current readiness
     Status {
@@ -501,25 +553,41 @@ pub enum HubContainerGcUntrackedCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
-    /// Plan an exact conditional delete or apply its reviewed plan
+    /// Repair one untracked provider object through immutable review
     Repair {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
-        #[arg(long)]
-        placement_id: Option<i64>,
-        #[arg(long)]
-        inventory_generation_id: Option<String>,
-        #[arg(long)]
-        object_key: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubContainerGcUntrackedRepairCmd,
     },
     /// Read one actor-owned durable repair and its conditional evidence
     RepairStatus {
         #[command(flatten)]
         access: HubAccessArgs,
         plan_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubContainerGcUntrackedRepairCmd {
+    /// Create and print an immutable conditional-delete repair plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        #[arg(long)]
+        placement_id: i64,
+        #[arg(long)]
+        inventory_generation_id: String,
+        #[arg(long)]
+        object_key: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed untracked-object repair plan
+    Apply {
+        #[command(flatten)]
+        apply: HubReviewedApplyArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
 }
 
@@ -638,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_mutations_allow_plan_and_apply_recovery() {
+    fn reviewed_mutations_expose_sealed_plan_and_apply_subcommands() {
         Cli::try_parse_from([
             "aos",
             "hub",
@@ -646,6 +714,7 @@ mod tests {
             "container",
             "tag",
             "set",
+            "plan",
             "andyl/main",
             "aos",
             "stable",
@@ -653,7 +722,8 @@ mod tests {
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "--if-version",
             "7",
-            "--plan",
+            "--idempotency-key",
+            "tag-set-plan-1",
         ])
         .expect("manual tag plan command");
 
@@ -665,12 +735,14 @@ mod tests {
                 "container",
                 "tag",
                 "unset",
+                "plan",
                 "andyl/main",
                 "aos",
                 "manual",
                 "--if-version",
                 "7",
-                "--plan",
+                "--idempotency-key",
+                "tag-unset-plan-1",
             ])
             .is_err()
         );
@@ -681,6 +753,7 @@ mod tests {
             "container",
             "tag",
             "unset",
+            "plan",
             "andyl/main",
             "aos",
             "manual",
@@ -688,7 +761,8 @@ mod tests {
             "7",
             "--if-digest",
             "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            "--plan",
+            "--idempotency-key",
+            "tag-unset-plan-1",
         ])
         .expect("manual tag unset binds the exact prior digest");
 
@@ -699,13 +773,38 @@ mod tests {
             "container",
             "retention",
             "set",
+            "apply",
             "--plan-id",
             "plan-1",
             "--confirm-hash",
             "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "--idempotency-key",
+            "retention-apply-1",
             "--yes",
         ])
         .expect("retention apply command");
+
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "hub",
+                "registry",
+                "container",
+                "retention",
+                "set",
+                "apply",
+                "--plan-id",
+                "plan-1",
+                "--confirm-hash",
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "--idempotency-key",
+                "retention-apply-1",
+                "--untagged-grace",
+                "7d",
+            ])
+            .is_err(),
+            "apply must reject planning flags"
+        );
     }
 
     #[test]
@@ -732,8 +831,10 @@ mod tests {
             "andyl/main",
             "--if-version",
             "7",
+            "--idempotency-key",
+            "gc-plan-1",
         ])
-        .expect("GC plan requires the retention policy CAS version");
+        .expect("GC plan requires the retention policy CAS version and idempotency key");
         let retiring = Cli::try_parse_from([
             "aos",
             "hub",
@@ -744,6 +845,8 @@ mod tests {
             "andyl/main",
             "--if-version",
             "7",
+            "--idempotency-key",
+            "gc-retire-plan-1",
             "--retire-registry",
         ])
         .expect("GC plan accepts catalog retirement");
@@ -914,6 +1017,7 @@ mod tests {
             "gc",
             "untracked",
             "repair",
+            "plan",
             "andyl/main",
             "--placement-id",
             "4",
@@ -923,7 +1027,8 @@ mod tests {
             "oci/blobs/sha256/deadbeef",
             "--if-version",
             "12",
-            "--plan",
+            "--idempotency-key",
+            "repair-plan-1",
         ])
         .expect("untracked repair plan binds head, object, placement, and epoch");
         Cli::try_parse_from([
@@ -934,6 +1039,7 @@ mod tests {
             "gc",
             "untracked",
             "repair",
+            "apply",
             "--plan-id",
             "repair-1",
             "--confirm-hash",
@@ -969,6 +1075,8 @@ mod tests {
             "begin",
             "--if-version",
             "9",
+            "--idempotency-key",
+            "purge-plan-key",
         ])
         .expect("purge-fence begin plan binds the registry CAS");
         Cli::try_parse_from([

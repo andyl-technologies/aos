@@ -345,7 +345,7 @@ the `aos-experimental` variant and is exercised on staging through a cache overr
 
 ```sh
 aos-dev --release build container aos-experimental-staging:oci --no-out-link
-aos-dev --release build build aos-experimental-staging:unsignedImageAssembly --no-out-link
+aos-dev --release build output aos-experimental-staging:unsignedImageAssembly --no-out-link
 ```
 
 ### Configure the direct staging CDN

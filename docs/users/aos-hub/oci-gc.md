@@ -119,14 +119,14 @@ Create and review an actor-bound repair plan, then apply only its matching
 confirmation hash:
 
 ```sh
-aos hub registry container gc untracked repair REGISTRY \
+aos hub registry container gc untracked repair plan REGISTRY \
   --placement-id PLACEMENT_ID \
   --inventory-generation-id INVENTORY_GENERATION_ID \
   --object-key OBJECT_KEY \
   --if-version INVENTORY_EPOCH \
   --idempotency-key REPAIR_ID
 
-aos hub registry container gc untracked repair \
+aos hub registry container gc untracked repair apply \
   --plan-id REPAIR_PLAN_ID \
   --confirm-hash SHA256_CONFIRMATION \
   --if-version PLAN_RESOURCE_VERSION \
@@ -170,8 +170,8 @@ client can still resolve is deleted. That includes the registry's OCI namespace
 on instance-owned OCI routes and any enabled instance route that names the
 registry as its default; the plan reports them as the `oci_route_enabled`
 blocker. Disable or remove every OCI-capable route, disable the namespace with
-`aos hub registry container namespace disable REGISTRY`, clear or change the
-default with `aos hub instance oci-route update ROUTE --clear-default-registry`,
+`aos hub registry container namespace disable plan REGISTRY` (and `apply`), clear or change the
+default with `aos hub instance oci-route update plan ROUTE --clear-default-registry` (and `apply`),
 and then run rounds of retiring plans:
 
 ```sh
@@ -211,12 +211,14 @@ Registry deletion is one reviewed, self-driving operation. Plan it, read the
 readiness the plan reports, and apply it once:
 
 ```sh
-aos hub registry delete REGISTRY --if-version REGISTRY_RESOURCE_VERSION
+aos hub registry delete plan REGISTRY \
+  --if-version REGISTRY_RESOURCE_VERSION \
+  --idempotency-key DELETE_PLAN_IDEMPOTENCY_KEY
 
-aos hub registry delete REGISTRY \
+aos hub registry delete apply \
   --plan-id DELETE_PLAN_ID \
   --confirm-hash SHA256_CONFIRMATION \
-  --idempotency-key DELETE_PLAN_IDEMPOTENCY_KEY \
+  --idempotency-key DELETE_APPLY_IDEMPOTENCY_KEY \
   --yes --wait
 ```
 

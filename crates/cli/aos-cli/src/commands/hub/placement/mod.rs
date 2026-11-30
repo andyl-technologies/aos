@@ -1,15 +1,18 @@
 //! Handles hub placement commands and their domain-specific request validation.
 
+pub(super) mod equivalence;
+pub(super) mod policy;
+
 use crate::cli::{
-    HubPlacementCmd, HubPlacementDrainCmd, HubPlacementEvictionCmd, HubPlacementPromotionCmd,
+    HubPlacementAddCmd, HubPlacementCmd, HubPlacementDrainCancelCmd, HubPlacementDrainCmd,
+    HubPlacementEvictionCmd, HubPlacementPromoteCmd, HubPlacementPromotionCancelCmd,
+    HubPlacementPromotionCmd, HubPlacementRemoveCmd, HubPlacementRepairCmd,
+    HubPlacementReplicateCmd, HubPlacementScanCmd, HubPlacementUpdateCmd,
 };
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::apply_topology_plan;
 use crate::commands::hub::mutation::{
-    confirm_destructive, new_idempotency_key, required_plan_version, topology_mutation,
-    topology_operation_mutation, topology_read,
+    apply_topology_plan, topology_apply, topology_operation_apply, topology_plan, topology_read,
 };
-use crate::commands::hub::operation::print_or_wait_operation;
 use crate::commands::hub::output::print_hub_json;
 use crate::commands::hub::route::surface_message;
 use anyhow::{Context as _, Result};
@@ -234,409 +237,387 @@ pub(in crate::commands::hub) async fn placement(
             )
             .await
         }
-        HubPlacementCmd::Add {
-            access,
-            surface,
-            name,
-            binding,
-            prefix,
-            kind,
-            desired_state,
-            read,
-            read_order,
-            hash_range,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if mutation.plan_id.is_some() {
-                return topology_mutation(
+        HubPlacementCmd::Add { command } => match command {
+            HubPlacementAddCmd::Plan {
+                request,
+                surface,
+                name,
+                binding,
+                prefix,
+                kind,
+                desired_state,
+                read,
+                read_order,
+                hash_range,
+                if_version,
+            } => {
+                let surface: HubSurfaceRef = surface.parse()?;
+                let hash_range = hash_range
+                    .as_deref()
+                    .map(|raw| {
+                        let (start, end) = raw
+                            .split_once('-')
+                            .context("--hash-range must be <start>-<end>")?;
+                        let start: u32 = start.parse()?;
+                        let end: u32 = end.parse()?;
+                        if start >= end || end > 65_536 {
+                            anyhow::bail!("hash range must satisfy 0 <= start < end <= 65536");
+                        }
+                        Ok(hub_types::HashRangeV1 { start, end })
+                    })
+                    .transpose()?;
+                if kind == "shard" && hash_range.is_none() {
+                    anyhow::bail!("shard placements require a hash range");
+                }
+                if kind != "shard" && hash_range.is_some() {
+                    anyhow::bail!("only shard placements accept a hash range");
+                }
+                if kind == "archive" && read.as_deref() == Some("enabled") {
+                    anyhow::bail!("archive placements cannot enable reads");
+                }
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanCreatePlacement,
+                    &hub_types::PlanCreatePlacementRequest {
+                        surface: Some(surface.to_message()),
+                        name: name.clone(),
+                        binding_id: binding.clone(),
+                        prefix: prefix.clone(),
+                        kind: kind.clone(),
+                        desired_state: desired_state.clone(),
+                        desired_read_enabled: Some(
+                            read.as_deref()
+                                .map(|value| value == "enabled")
+                                .unwrap_or(kind != "archive"),
+                        ),
+                        read_order: Some(*read_order),
+                        hash_range,
+                        requires_conditional_writes: false,
+                        idempotency_key: request.idempotency_key.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubPlacementAddCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::PlacementResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::CreatePlacement,
-                    &hub_types::PlanCreatePlacementRequest::default(),
-                    mutation,
+                    apply,
                     apply_topology_plan,
                 )
-                .await;
+                .await
             }
-            let surface: HubSurfaceRef = surface
-                .as_deref()
-                .context("placement add requires <surface> when creating a plan")?
-                .parse()?;
-            let name = name
-                .as_ref()
-                .context("placement add requires <name> when creating a plan")?;
-            let binding = binding
-                .as_ref()
-                .context("placement add requires --binding when creating a plan")?;
-            let prefix = prefix
-                .as_ref()
-                .context("placement add requires --prefix when creating a plan")?;
-            let kind = kind.as_deref().unwrap_or("complete");
-            let hash_range = hash_range
-                .as_deref()
-                .map(|raw| {
-                    let (start, end) = raw
-                        .split_once('-')
-                        .context("--hash-range must be <start>-<end>")?;
-                    let start: u32 = start.parse()?;
-                    let end: u32 = end.parse()?;
-                    if start >= end || end > 65_536 {
-                        anyhow::bail!("hash range must satisfy 0 <= start < end <= 65536");
-                    }
-                    Ok(hub_types::HashRangeV1 { start, end })
-                })
-                .transpose()?;
-            if kind == "shard" && hash_range.is_none() {
-                anyhow::bail!("shard placements require a hash range");
-            }
-            if kind != "shard" && hash_range.is_some() {
-                anyhow::bail!("only shard placements accept a hash range");
-            }
-            if kind == "archive" && read.as_deref() == Some("enabled") {
-                anyhow::bail!("archive placements cannot enable reads");
-            }
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::PlacementResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanCreatePlacement,
-                HubTopologyMethod::CreatePlacement,
-                &hub_types::PlanCreatePlacementRequest {
-                    surface: Some(surface.to_message()),
-                    name: name.clone(),
-                    binding_id: binding.to_string(),
-                    prefix: prefix.to_string(),
-                    kind: kind.into(),
-                    desired_state: desired_state.clone(),
-                    desired_read_enabled: Some(
-                        read.as_deref()
-                            .map(|value| value == "enabled")
-                            .unwrap_or(kind != "archive"),
-                    ),
-                    read_order: Some(*read_order),
-                    hash_range,
-                    requires_conditional_writes: false,
-                    idempotency_key: new_idempotency_key(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyTopologyPlanRequest {
-                    plan_id: plan_id.into(),
-                    confirmation_hash: confirmation_hash.into(),
-                    idempotency_key: idempotency_key.into(),
-                },
-            )
-            .await
-        }
-        HubPlacementCmd::Update {
-            access,
-            surface,
-            name,
-            desired_state,
-            read,
-            read_order,
-            mutation,
-        } => {
-            if mutation.plan_id.is_some() {
-                let client = hub_client(&access.hub, access.token.as_deref()).await?;
-                return topology_mutation(
+        },
+        HubPlacementCmd::Update { command } => match command {
+            HubPlacementUpdateCmd::Plan {
+                request,
+                surface,
+                name,
+                desired_state,
+                read,
+                read_order,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "placement update requires a non-empty --if-version"
+                );
+                let surface: HubSurfaceRef = surface.parse()?;
+                let mut update_mask = Vec::new();
+                if desired_state.is_some() {
+                    update_mask.push("desired_state".into());
+                }
+                if read.is_some() {
+                    update_mask.push("desired_read_enabled".into());
+                }
+                if read_order.is_some() {
+                    update_mask.push("read_order".into());
+                }
+                if update_mask.is_empty() {
+                    anyhow::bail!("placement update requires at least one changed field");
+                }
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanUpdatePlacement,
+                    &hub_types::PlanUpdatePlacementRequest {
+                        surface: Some(surface.to_message()),
+                        name: name.clone(),
+                        expected_resource_version: if_version.clone(),
+                        desired_state: desired_state.clone().unwrap_or_default(),
+                        desired_read_enabled: read.as_deref().map(|value| value == "enabled"),
+                        read_order: *read_order,
+                        update_mask,
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubPlacementUpdateCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::PlacementResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::UpdatePlacement,
-                    &hub_types::PlanUpdatePlacementRequest::default(),
-                    mutation,
+                    apply,
                     apply_topology_plan,
                 )
-                .await;
+                .await
             }
-            let surface: HubSurfaceRef = surface.parse()?;
-            required_plan_version(mutation, "placement update")?;
-            let mut update_mask = Vec::new();
-            if desired_state.is_some() {
-                update_mask.push("desired_state".into());
+        },
+        HubPlacementCmd::Scan { command } => match command {
+            HubPlacementScanCmd::Plan {
+                request,
+                surface,
+                name,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "placement scan requires a non-empty --if-version"
+                );
+                let surface: HubSurfaceRef = surface.parse()?;
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanScanPlacement,
+                    &hub_types::PlanScanPlacementRequest {
+                        surface: Some(surface.to_message()),
+                        placement_name: name.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        expected_resource_version: if_version.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
             }
-            if read.is_some() {
-                update_mask.push("desired_read_enabled".into());
+            HubPlacementScanCmd::Apply(apply) => {
+                let client =
+                    hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref())
+                        .await?;
+                topology_operation_apply(printer, &client, HubTopologyMethod::ScanPlacement, apply)
+                    .await
             }
-            if read_order.is_some() {
-                update_mask.push("read_order".into());
+        },
+        HubPlacementCmd::Replicate { command } => match command {
+            HubPlacementReplicateCmd::Plan {
+                request,
+                surface,
+                source,
+                destination,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "placement replication requires a non-empty --if-version"
+                );
+                let surface: HubSurfaceRef = surface.parse()?;
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanReplicatePlacement,
+                    &hub_types::PlanReplicatePlacementRequest {
+                        surface: Some(surface.to_message()),
+                        source_placement_name: source.clone(),
+                        destination_placement_name: destination.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        expected_resource_version: if_version.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
             }
-            if update_mask.is_empty() {
-                anyhow::bail!("placement update requires at least one changed field");
+            HubPlacementReplicateCmd::Apply(apply) => {
+                let client =
+                    hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref())
+                        .await?;
+                topology_operation_apply(
+                    printer,
+                    &client,
+                    HubTopologyMethod::ReplicatePlacement,
+                    apply,
+                )
+                .await
             }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::PlacementResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanUpdatePlacement,
-                HubTopologyMethod::UpdatePlacement,
-                &hub_types::PlanUpdatePlacementRequest {
-                    surface: Some(surface.to_message()),
-                    name: name.clone(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    desired_state: desired_state.clone().unwrap_or_default(),
-                    desired_read_enabled: read.as_deref().map(|value| value == "enabled"),
-                    read_order: *read_order,
-                    update_mask,
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyTopologyPlanRequest {
-                    plan_id: plan_id.into(),
-                    confirmation_hash: confirmation_hash.into(),
-                    idempotency_key: idempotency_key.into(),
-                },
-            )
-            .await
-        }
-        HubPlacementCmd::Scan {
-            access,
-            surface,
-            name,
-            mutation,
-            operation,
-        } => {
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "placement scan")?;
+        },
+        HubPlacementCmd::Repair { command } => match command {
+            HubPlacementRepairCmd::Plan {
+                request,
+                surface,
+                name,
+                source,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "placement repair requires a non-empty --if-version"
+                );
+                let surface: HubSurfaceRef = surface.parse()?;
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanRepairPlacement,
+                    &hub_types::PlanRepairPlacementRequest {
+                        surface: Some(surface.to_message()),
+                        placement_name: name.clone(),
+                        source_placement_name: source.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        expected_resource_version: if_version.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
             }
-            let surface: HubSurfaceRef = surface.parse()?;
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_operation_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanScanPlacement,
-                HubTopologyMethod::ScanPlacement,
-                &hub_types::PlanScanPlacementRequest {
-                    surface: Some(surface.to_message()),
-                    placement_name: name.clone(),
-                    idempotency_key: new_idempotency_key(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                },
-                mutation,
-                operation,
-            )
-            .await
-        }
-        HubPlacementCmd::Replicate {
-            access,
-            surface,
-            source,
-            destination,
-            mutation,
-            operation,
-        } => {
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "placement replication")?;
+            HubPlacementRepairCmd::Apply(apply) => {
+                let client =
+                    hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref())
+                        .await?;
+                topology_operation_apply(
+                    printer,
+                    &client,
+                    HubTopologyMethod::RepairPlacement,
+                    apply,
+                )
+                .await
             }
-            let surface: HubSurfaceRef = surface.parse()?;
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_operation_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanReplicatePlacement,
-                HubTopologyMethod::ReplicatePlacement,
-                &hub_types::PlanReplicatePlacementRequest {
-                    surface: Some(surface.to_message()),
-                    source_placement_name: source.clone(),
-                    destination_placement_name: destination.clone(),
-                    idempotency_key: new_idempotency_key(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                },
-                mutation,
-                operation,
-            )
-            .await
-        }
-        HubPlacementCmd::Repair {
-            access,
-            surface,
-            name,
-            source,
-            mutation,
-            operation,
-        } => {
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "placement repair")?;
+        },
+        HubPlacementCmd::Promote { command } => match command {
+            HubPlacementPromoteCmd::Plan {
+                request,
+                surface,
+                name,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "placement promotion requires a non-empty --if-version"
+                );
+                let surface: HubSurfaceRef = surface.parse()?;
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanPromotePlacement,
+                    &hub_types::PlacementMutationRequest {
+                        surface: Some(surface.to_message()),
+                        placement_name: name.clone(),
+                        expected_resource_version: Some(if_version.clone()),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
             }
-            let surface: HubSurfaceRef = surface.parse()?;
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_operation_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanRepairPlacement,
-                HubTopologyMethod::RepairPlacement,
-                &hub_types::PlanRepairPlacementRequest {
-                    surface: Some(surface.to_message()),
-                    placement_name: name.clone(),
-                    source_placement_name: source.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                },
-                mutation,
-                operation,
-            )
-            .await
-        }
-        HubPlacementCmd::Promote {
-            access,
-            surface,
-            name,
-            mutation,
-        } => {
-            let surface: HubSurfaceRef = surface.parse()?;
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "placement promotion")?;
+            HubPlacementPromoteCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::GetWriteAuthorityResponse, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PromotePlacement,
+                    apply,
+                    apply_topology_plan,
+                )
+                .await
             }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::GetWriteAuthorityResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanPromotePlacement,
-                HubTopologyMethod::PromotePlacement,
-                &hub_types::PlacementMutationRequest {
-                    surface: Some(surface.to_message()),
-                    placement_name: name.clone(),
-                    expected_resource_version: mutation.if_version.clone(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
+        },
         HubPlacementCmd::Promotion { command } => placement_promotion(printer, command).await,
-        HubPlacementCmd::Drain {
-            access,
-            surface,
-            name,
-            mutation,
-            operation,
-            command,
-        } => {
-            if let Some(command) = command {
-                return placement_drain(printer, command).await;
+        HubPlacementCmd::Drain { command } => placement_drain(printer, command).await,
+        HubPlacementCmd::Remove { command } => match command {
+            HubPlacementRemoveCmd::Plan {
+                request,
+                surface,
+                name,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "placement removal requires a non-empty --if-version"
+                );
+                let surface: HubSurfaceRef = surface.parse()?;
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanDeletePlacement,
+                    &hub_types::PlacementMutationRequest {
+                        surface: Some(surface.to_message()),
+                        placement_name: name.clone(),
+                        expected_resource_version: Some(if_version.clone()),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
             }
-            let hub = access
-                .hub
-                .as_deref()
-                .context("placement drain requires --hub")?;
-            let surface: HubSurfaceRef = surface
-                .as_deref()
-                .context("placement drain requires <surface-ref>")?
-                .parse()?;
-            let name = name
-                .as_ref()
-                .context("placement drain requires <placement>")?;
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "placement drain")?;
+            HubPlacementRemoveCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::DeleteTopologyResourceResponse, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::DeletePlacement,
+                    apply,
+                    apply_topology_plan,
+                )
+                .await
             }
-            let client = hub_client(hub, access.token.as_deref()).await?;
-            topology_operation_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanDrainPlacement,
-                HubTopologyMethod::DrainPlacement,
-                &hub_types::PlacementMutationRequest {
-                    surface: Some(surface.to_message()),
-                    placement_name: name.clone(),
-                    expected_resource_version: mutation.if_version.clone(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                operation,
-            )
-            .await
-        }
-        HubPlacementCmd::Remove {
-            access,
-            surface,
-            name,
-            mutation,
-        } => {
-            let surface: HubSurfaceRef = surface.parse()?;
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "placement promotion cancellation")?;
-            }
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "placement removal")?;
-            }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::DeleteTopologyResourceResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanDeletePlacement,
-                HubTopologyMethod::DeletePlacement,
-                &hub_types::PlacementMutationRequest {
-                    surface: Some(surface.to_message()),
-                    placement_name: name.clone(),
-                    expected_resource_version: mutation.if_version.clone(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyTopologyPlanRequest {
-                    plan_id: plan_id.into(),
-                    confirmation_hash: confirmation_hash.into(),
-                    idempotency_key: idempotency_key.into(),
-                },
-            )
-            .await
-        }
+        },
         HubPlacementCmd::Eviction { command } => placement_eviction(printer, command).await,
     }
 }
 
 async fn placement_promotion(printer: &Printer, command: &HubPlacementPromotionCmd) -> Result<()> {
+    let HubPlacementPromotionCmd::Cancel { command } = command;
     match command {
-        HubPlacementPromotionCmd::Cancel {
-            access,
+        HubPlacementPromotionCancelCmd::Plan {
+            request,
             surface,
-            mutation,
+            if_version,
         } => {
+            anyhow::ensure!(
+                !if_version.is_empty(),
+                "placement promotion cancellation requires a non-empty --if-version"
+            );
             let surface: HubSurfaceRef = surface.parse()?;
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::GetWriteAuthorityResponse,
-                _,
-            >(
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            topology_plan(
                 printer,
                 &client,
                 HubTopologyMethod::PlanCancelPlacementPromotion,
-                HubTopologyMethod::CancelPlacementPromotion,
                 &hub_types::SurfaceMutationRequest {
                     surface: Some(surface.to_message()),
-                    expected_resource_version: mutation.if_version.clone(),
-                    idempotency_key: new_idempotency_key(),
+                    expected_resource_version: Some(if_version.clone()),
+                    idempotency_key: request.idempotency_key.clone(),
                 },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyTopologyPlanRequest {
-                    plan_id: plan_id.into(),
-                    confirmation_hash: confirmation_hash.into(),
-                    idempotency_key: idempotency_key.into(),
-                },
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubPlacementPromotionCancelCmd::Apply(apply) => {
+            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+            topology_apply::<_, hub_types::GetWriteAuthorityResponse, _>(
+                printer,
+                &client,
+                HubTopologyMethod::CancelPlacementPromotion,
+                apply,
+                apply_topology_plan,
             )
             .await
         }
@@ -645,51 +626,90 @@ async fn placement_promotion(printer: &Printer, command: &HubPlacementPromotionC
 
 async fn placement_drain(printer: &Printer, command: &HubPlacementDrainCmd) -> Result<()> {
     match command {
-        HubPlacementDrainCmd::Cancel {
-            access,
+        HubPlacementDrainCmd::Plan {
+            request,
             surface,
             name,
-            mutation,
+            if_version,
         } => {
+            anyhow::ensure!(
+                !if_version.is_empty(),
+                "placement drain requires a non-empty --if-version"
+            );
             let surface: HubSurfaceRef = surface.parse()?;
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "placement drain cancellation")?;
-            }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::PlacementResponse,
-                _,
-            >(
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            topology_plan(
                 printer,
                 &client,
-                HubTopologyMethod::PlanCancelPlacementDrain,
-                HubTopologyMethod::CancelPlacementDrain,
+                HubTopologyMethod::PlanDrainPlacement,
                 &hub_types::PlacementMutationRequest {
                     surface: Some(surface.to_message()),
                     placement_name: name.clone(),
-                    expected_resource_version: mutation.if_version.clone(),
-                    idempotency_key: new_idempotency_key(),
+                    expected_resource_version: Some(if_version.clone()),
+                    idempotency_key: request.idempotency_key.clone(),
                 },
-                mutation,
-                apply_topology_plan,
+                &request.idempotency_key,
             )
             .await
         }
+        HubPlacementDrainCmd::Apply(apply) => {
+            let client =
+                hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref()).await?;
+            topology_operation_apply(printer, &client, HubTopologyMethod::DrainPlacement, apply)
+                .await
+        }
+        HubPlacementDrainCmd::Cancel { command } => match command {
+            HubPlacementDrainCancelCmd::Plan {
+                request,
+                surface,
+                name,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "placement drain cancellation requires a non-empty --if-version"
+                );
+                let surface: HubSurfaceRef = surface.parse()?;
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanCancelPlacementDrain,
+                    &hub_types::PlacementMutationRequest {
+                        surface: Some(surface.to_message()),
+                        placement_name: name.clone(),
+                        expected_resource_version: Some(if_version.clone()),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubPlacementDrainCancelCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::PlacementResponse, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::CancelPlacementDrain,
+                    apply,
+                    apply_topology_plan,
+                )
+                .await
+            }
+        },
     }
 }
 
 async fn placement_eviction(printer: &Printer, command: &HubPlacementEvictionCmd) -> Result<()> {
     match command {
         HubPlacementEvictionCmd::Plan {
-            access,
+            request,
             surface_ref,
             placement,
             if_version,
-            idempotency_key,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
             let surface: HubSurfaceRef = surface_ref.parse()?;
             topology_read::<_, hub_types::TopologyPlanResponse>(
                 printer,
@@ -699,35 +719,21 @@ async fn placement_eviction(printer: &Printer, command: &HubPlacementEvictionCmd
                     surface: Some(surface.to_message()),
                     placement_name: placement.clone(),
                     expected_resource_version: Some(if_version.clone()),
-                    idempotency_key: idempotency_key.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
                 },
             )
             .await
         }
-        HubPlacementEvictionCmd::Run {
-            access,
-            plan_id,
-            confirm_hash,
-            yes,
-            idempotency_key,
-            operation,
-        } => {
-            if !confirm_destructive(*yes, "placement eviction")? {
-                printer.info("placement eviction cancelled");
-                return Ok(());
-            }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            let response: hub_types::OperationResponse = client
-                .call_topology(
-                    HubTopologyMethod::RunPlacementEviction,
-                    &hub_types::ApplyTopologyPlanRequest {
-                        plan_id: plan_id.clone(),
-                        confirmation_hash: confirm_hash.clone(),
-                        idempotency_key: idempotency_key.clone(),
-                    },
-                )
-                .await?;
-            print_or_wait_operation(printer, &client, &response, operation).await
+        HubPlacementEvictionCmd::Apply(apply) => {
+            let client =
+                hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref()).await?;
+            topology_operation_apply(
+                printer,
+                &client,
+                HubTopologyMethod::RunPlacementEviction,
+                apply,
+            )
+            .await
         }
     }
 }
@@ -816,6 +822,3 @@ pub(super) mod tests {
         );
     }
 }
-
-pub(super) mod equivalence;
-pub(super) mod policy;

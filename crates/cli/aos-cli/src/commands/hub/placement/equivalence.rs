@@ -1,13 +1,15 @@
 //! Handles hub placement equivalence commands and their domain-specific request validation.
 
-use crate::cli::HubPlacementEquivalenceCmd;
+use crate::cli::{
+    HubPlacementEquivalenceCmd, HubPlacementEquivalenceConfirmCmd, HubPlacementEquivalenceRemoveCmd,
+};
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::apply_topology_plan;
 use crate::commands::hub::mutation::{
-    delete_topology_resource, new_idempotency_key, topology_mutation, topology_read,
+    apply_delete_topology_resource, apply_topology_plan, plan_delete_topology_resource,
+    topology_apply, topology_plan, topology_read,
 };
 use crate::commands::hub::route::surface_message;
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 
@@ -39,78 +41,82 @@ pub(in crate::commands::hub) async fn placement_equivalence(
             )
             .await
         }
-        HubPlacementEquivalenceCmd::Confirm {
-            access,
-            surface,
-            placement_a,
-            placement_b,
-            if_a_version,
-            if_b_version,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if mutation.plan_id.is_some() {
-                return topology_mutation(
+        HubPlacementEquivalenceCmd::Confirm { command } => match command {
+            HubPlacementEquivalenceConfirmCmd::Plan {
+                request,
+                surface,
+                placement_a,
+                placement_b,
+                if_a_version,
+                if_b_version,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_a_version.is_empty(),
+                    "placement equivalence confirmation requires a non-empty --if-a-version"
+                );
+                anyhow::ensure!(
+                    !if_b_version.is_empty(),
+                    "placement equivalence confirmation requires a non-empty --if-b-version"
+                );
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanConfirmPlacementEquivalence,
+                    &hub_types::PlanPlacementEquivalenceRequest {
+                        surface: Some(surface_message(surface)?),
+                        placement_a: placement_a.clone(),
+                        placement_b: placement_b.clone(),
+                        expected_a_resource_version: Some(if_a_version.clone()),
+                        expected_b_resource_version: Some(if_b_version.clone()),
+                        idempotency_key: request.idempotency_key.clone(),
+                        expected_resource_version: format!(
+                            "{}|{}",
+                            if_version.as_deref().unwrap_or_default(),
+                            if_b_version
+                        ),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubPlacementEquivalenceConfirmCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::PlacementEquivalenceResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::ConfirmPlacementEquivalence,
-                    &hub_types::PlanPlacementEquivalenceRequest::default(),
-                    mutation,
+                    apply,
                     apply_topology_plan,
                 )
-                .await;
+                .await
             }
-            let expected_a_resource_version = if_a_version
-                .clone()
-                .filter(|value| !value.is_empty())
-                .context("placement equivalence confirmation requires --if-a-version")?;
-            let expected_b_resource_version = if_b_version
-                .clone()
-                .filter(|value| !value.is_empty())
-                .context("placement equivalence confirmation requires --if-b-version")?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::PlacementEquivalenceResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanConfirmPlacementEquivalence,
-                HubTopologyMethod::ConfirmPlacementEquivalence,
-                &hub_types::PlanPlacementEquivalenceRequest {
-                    surface: Some(surface_message(surface)?),
-                    placement_a: placement_a.clone(),
-                    placement_b: placement_b.clone(),
-                    expected_a_resource_version: Some(expected_a_resource_version),
-                    expected_b_resource_version: Some(expected_b_resource_version),
-                    idempotency_key: new_idempotency_key(),
-                    expected_resource_version: format!(
-                        "{}|{}",
-                        mutation.if_version.as_deref().unwrap_or_default(),
-                        if_b_version.as_deref().unwrap_or_default()
-                    ),
-                },
-                mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
-        HubPlacementEquivalenceCmd::Remove {
-            access,
-            equivalence,
-            mutation,
-        } => {
-            delete_topology_resource(
-                printer,
-                access,
+        },
+        HubPlacementEquivalenceCmd::Remove { command } => match command {
+            HubPlacementEquivalenceRemoveCmd::Plan {
+                request,
                 equivalence,
-                mutation,
-                HubTopologyMethod::PlanDeletePlacementEquivalence,
-                HubTopologyMethod::DeletePlacementEquivalence,
-            )
-            .await
-        }
+                if_version,
+            } => {
+                plan_delete_topology_resource(
+                    printer,
+                    request,
+                    equivalence,
+                    if_version,
+                    HubTopologyMethod::PlanDeletePlacementEquivalence,
+                )
+                .await
+            }
+            HubPlacementEquivalenceRemoveCmd::Apply(apply) => {
+                apply_delete_topology_resource(
+                    printer,
+                    apply,
+                    HubTopologyMethod::DeletePlacementEquivalence,
+                )
+                .await
+            }
+        },
     }
 }

@@ -1,6 +1,7 @@
-//! Handles hub auth commands and their domain-specific request validation.
+//! Handles hub authentication and local profile management commands.
 
-use crate::commands::hub::output::print_hub_json;
+use crate::cli::HubProfileCmd;
+use crate::commands::hub::output::{format_aligned_table, print_hub_json};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 
@@ -68,4 +69,98 @@ pub(super) async fn login(
     }
     printer.success(&format!("signed in to {hub}"));
     Ok(())
+}
+
+/// Handles `aos hub profile {list, show, use, remove}`.
+///
+/// # Errors
+///
+/// Returns an error if the profile store cannot be read or written, or if the
+/// requested Hub origin is invalid or not stored locally.
+pub(super) fn profile(printer: &Printer, command: &HubProfileCmd) -> Result<()> {
+    match command {
+        HubProfileCmd::List => {
+            let inventory = crate::commands::hub_auth::list_profiles()?;
+            if print_hub_json(printer, "profile_list", serde_json::to_value(&inventory)?) {
+                return Ok(());
+            }
+            if inventory.profiles.is_empty() {
+                printer.info("no stored Hub profiles");
+                return Ok(());
+            }
+            let rows = inventory
+                .profiles
+                .iter()
+                .map(|profile| {
+                    vec![
+                        profile.origin.clone(),
+                        if profile.active { "yes" } else { "no" }.to_string(),
+                        profile.access_expires_at.to_string(),
+                        profile.refresh_expires_at.to_string(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            for line in format_aligned_table(
+                &[
+                    "ORIGIN",
+                    "ACTIVE",
+                    "ACCESS_EXPIRES_AT",
+                    "REFRESH_EXPIRES_AT",
+                ],
+                &rows,
+            ) {
+                printer.plain(&line);
+            }
+            Ok(())
+        }
+        HubProfileCmd::Show { origin } => {
+            let summary = crate::commands::hub_auth::show_profile(origin.as_deref())?;
+            if print_hub_json(
+                printer,
+                "profile_show",
+                serde_json::json!({ "profile": summary }),
+            ) {
+                return Ok(());
+            }
+            printer.header(&summary.origin);
+            printer.kv("active", if summary.active { "yes" } else { "no" });
+            printer.kv("access expires at", &summary.access_expires_at.to_string());
+            printer.kv(
+                "refresh expires at",
+                &summary.refresh_expires_at.to_string(),
+            );
+            Ok(())
+        }
+        HubProfileCmd::Use { origin } => {
+            let summary = crate::commands::hub_auth::use_profile(origin)?;
+            if print_hub_json(
+                printer,
+                "profile_use",
+                serde_json::json!({ "profile": summary }),
+            ) {
+                return Ok(());
+            }
+            printer.success(&format!("active Hub profile set to {}", summary.origin));
+            Ok(())
+        }
+        HubProfileCmd::Remove { origin } => {
+            let removed = crate::commands::hub_auth::remove_profile(origin)?;
+            if print_hub_json(
+                printer,
+                "profile_remove",
+                serde_json::json!({
+                    "origin": removed.origin,
+                    "removed": true,
+                    "active_origin": removed.active_origin,
+                }),
+            ) {
+                return Ok(());
+            }
+            printer.success(&format!("removed local Hub profile {}", removed.origin));
+            if let Some(active) = removed.active_origin.as_deref() {
+                printer.info(&format!("active Hub profile is now {active}"));
+            }
+            Ok(())
+        }
+    }
 }

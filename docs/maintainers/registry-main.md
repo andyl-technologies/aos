@@ -75,20 +75,20 @@ After the `andyl` organization exists in staging, create the Hub topology row
 there through a reviewed plan, using the separately backed-up main anchor:
 
 ```sh
-aos hub registry create \
+aos hub registry create plan \
   --hub https://aos.staging.andyl.org \
   --org andyl \
   --name main \
   --visibility public \
   --trust-key "$ANDYL_MAIN_TRUST_KEY" \
   --if-version "" \
-  --idempotency-key create-andyl-main-v1 \
-  --plan
+  --idempotency-key create-andyl-main-v1-plan
 
-aos hub registry create \
+aos hub registry create apply \
   --hub https://aos.staging.andyl.org \
   --plan-id <plan-id> \
   --confirm-hash <effect-manifest-hash> \
+  --idempotency-key create-andyl-main-v1-apply \
   --yes
 
 aos hub registry show --hub https://aos.staging.andyl.org andyl/main
@@ -170,9 +170,10 @@ out-of-band root is not disposable: an unplanned root replacement is a security
 incident and migration project, not an epoch shortcut.
 
 Mirror every intended Hub publication-trust change with `aos hub registry
-update`: supply the complete overlap key set, the exact resource version from
-`registry show`, an idempotency key, and `--plan`; apply only the returned
-`--plan-id` and `--confirm-hash` with `--yes`. Remove an old key in a separate
+update plan`: supply the complete overlap key set, the exact resource version from
+`registry show`, and an idempotency key; apply only the returned
+`--plan-id` and `--confirm-hash` with `aos hub registry update apply`, an
+idempotency key, and `--yes`. Remove an old key in a separate
 reviewed update only after clean clients have learned and accepted its survivor.
 
 Changes to visibility, crawl policy, or `llms.txt` use the same exact-version
@@ -194,18 +195,17 @@ exact version with `registry show`, plan deletion, and review its effect
 manifest:
 
 ```sh
-aos hub registry delete \
+aos hub registry delete plan \
   --hub https://aos.andyl.org \
   andyl/main \
   --if-version <exact-resource-version> \
-  --idempotency-key <reviewed-key> \
-  --plan
+  --idempotency-key <reviewed-plan-key>
 
-aos hub registry delete \
+aos hub registry delete apply \
   --hub https://aos.andyl.org \
-  andyl/main \
   --plan-id <plan-id> \
   --confirm-hash <effect-manifest-hash> \
+  --idempotency-key <reviewed-apply-key> \
   --yes
 ```
 

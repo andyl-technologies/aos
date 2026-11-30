@@ -1,10 +1,14 @@
 //! Handles hub cache integration commands and their domain-specific request validation.
 
-use crate::cli::{HubCacheIntegrationCmd, HubMutationArgs, HubRegistryCacheStackCmd};
+use crate::cli::{
+    HubCacheIntegrationCmd, HubRegistryCacheStackAddCmd, HubRegistryCacheStackCmd,
+    HubRegistryCacheStackMoveCmd, HubRegistryCacheStackRemoveCmd, HubReviewedApplyArgs,
+    HubReviewedPlanArgs,
+};
 use crate::commands::hub::cache::retention::retention_spec;
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    new_idempotency_key, topology_mutation, topology_read, topology_stable_id,
+    apply_topology_plan, topology_apply, topology_plan, topology_read, topology_stable_id,
 };
 use crate::commands::hub::output::print_topology_message;
 use anyhow::{Context as _, Result};
@@ -62,121 +66,140 @@ pub(in crate::commands::hub) async fn registry_cache_stack(
             )
             .await
         }
-        HubRegistryCacheStackCmd::Add {
-            access,
-            registry,
-            cache,
-            url,
-            before,
-            mirror_with,
-            mutation,
-        } => {
-            let source = match (cache, url) {
-                (Some(cache), None) => {
-                    hub_types::consumer_cache_stack_entry::Source::BinaryCacheId(cache.clone())
-                }
-                (None, Some(url)) => hub_types::consumer_cache_stack_entry::Source::External(
-                    external_consumer_cache(url)?,
-                ),
-                _ => anyhow::bail!("exactly one of --cache or --url is required"),
-            };
-            let entry_id = topology_stable_id(None, "cache-stack-entry");
-            registry_cache_stack_mutation(
-                printer,
-                access,
+        HubRegistryCacheStackCmd::Add { command } => match command {
+            HubRegistryCacheStackAddCmd::Plan {
+                request,
                 registry,
-                hub_types::ConsumerCacheChange {
-                    operation: "add".into(),
-                    entry_id: String::new(),
-                    desired: Some(hub_types::ConsumerCacheStackEntry {
-                        entry_id,
-                        source: Some(source),
-                        priority: 0,
-                        mirror_group_id: String::new(),
-                    }),
-                    before_entry_id: before.clone().unwrap_or_default(),
-                    mirror_with_entry_id: mirror_with.clone().unwrap_or_default(),
-                },
-                mutation,
-            )
-            .await
-        }
-        HubRegistryCacheStackCmd::Move {
-            access,
-            registry,
-            entry,
-            before,
-            mutation,
-        } => {
-            registry_cache_stack_mutation(
-                printer,
-                access,
+                cache,
+                url,
+                before,
+                mirror_with,
+                if_version,
+            } => {
+                let source = match (cache, url) {
+                    (Some(cache), None) => {
+                        hub_types::consumer_cache_stack_entry::Source::BinaryCacheId(cache.clone())
+                    }
+                    (None, Some(url)) => hub_types::consumer_cache_stack_entry::Source::External(
+                        external_consumer_cache(url)?,
+                    ),
+                    _ => anyhow::bail!("exactly one of --cache or --url is required"),
+                };
+                let entry_id = topology_stable_id(None, "cache-stack-entry");
+                plan_registry_cache_stack_mutation(
+                    printer,
+                    request,
+                    registry,
+                    hub_types::ConsumerCacheChange {
+                        operation: "add".into(),
+                        entry_id: String::new(),
+                        desired: Some(hub_types::ConsumerCacheStackEntry {
+                            entry_id,
+                            source: Some(source),
+                            priority: 0,
+                            mirror_group_id: String::new(),
+                        }),
+                        before_entry_id: before.clone().unwrap_or_default(),
+                        mirror_with_entry_id: mirror_with.clone().unwrap_or_default(),
+                    },
+                    if_version.as_deref(),
+                )
+                .await
+            }
+            HubRegistryCacheStackAddCmd::Apply(apply) => {
+                apply_registry_cache_stack_mutation(printer, apply).await
+            }
+        },
+        HubRegistryCacheStackCmd::Move { command } => match command {
+            HubRegistryCacheStackMoveCmd::Plan {
+                request,
                 registry,
-                hub_types::ConsumerCacheChange {
-                    operation: "move".into(),
-                    entry_id: entry.clone(),
-                    desired: None,
-                    before_entry_id: before.clone(),
-                    mirror_with_entry_id: String::new(),
-                },
-                mutation,
-            )
-            .await
-        }
-        HubRegistryCacheStackCmd::Remove {
-            access,
-            registry,
-            entry,
-            mutation,
-        } => {
-            registry_cache_stack_mutation(
-                printer,
-                access,
+                entry,
+                before,
+                if_version,
+            } => {
+                plan_registry_cache_stack_mutation(
+                    printer,
+                    request,
+                    registry,
+                    hub_types::ConsumerCacheChange {
+                        operation: "move".into(),
+                        entry_id: entry.clone(),
+                        desired: None,
+                        before_entry_id: before.clone(),
+                        mirror_with_entry_id: String::new(),
+                    },
+                    if_version.as_deref(),
+                )
+                .await
+            }
+            HubRegistryCacheStackMoveCmd::Apply(apply) => {
+                apply_registry_cache_stack_mutation(printer, apply).await
+            }
+        },
+        HubRegistryCacheStackCmd::Remove { command } => match command {
+            HubRegistryCacheStackRemoveCmd::Plan {
+                request,
                 registry,
-                hub_types::ConsumerCacheChange {
-                    operation: "remove".into(),
-                    entry_id: entry.clone(),
-                    desired: None,
-                    before_entry_id: String::new(),
-                    mirror_with_entry_id: String::new(),
-                },
-                mutation,
-            )
-            .await
-        }
+                entry,
+                if_version,
+            } => {
+                plan_registry_cache_stack_mutation(
+                    printer,
+                    request,
+                    registry,
+                    hub_types::ConsumerCacheChange {
+                        operation: "remove".into(),
+                        entry_id: entry.clone(),
+                        desired: None,
+                        before_entry_id: String::new(),
+                        mirror_with_entry_id: String::new(),
+                    },
+                    if_version.as_deref(),
+                )
+                .await
+            }
+            HubRegistryCacheStackRemoveCmd::Apply(apply) => {
+                apply_registry_cache_stack_mutation(printer, apply).await
+            }
+        },
     }
 }
 
-async fn registry_cache_stack_mutation(
+async fn plan_registry_cache_stack_mutation(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
+    request: &HubReviewedPlanArgs,
     registry: &str,
     change: hub_types::ConsumerCacheChange,
-    mutation: &HubMutationArgs,
+    if_version: Option<&str>,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_mutation::<
-        _,
-        hub_types::ApplyTopologyPlanRequest,
-        hub_types::ConsumerCacheChangesetResponse,
-        _,
-    >(
+    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    topology_plan(
         printer,
         &client,
         HubTopologyMethod::PlanCreateConsumerCacheChangeset,
-        HubTopologyMethod::CreateConsumerCacheChangeset,
         &hub_types::PlanCreateConsumerCacheChangesetRequest {
             registry_id: registry.into(),
             change: Some(change),
-            expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-            idempotency_key: new_idempotency_key(),
+            expected_resource_version: if_version.unwrap_or_default().into(),
+            idempotency_key: request.idempotency_key.clone(),
         },
-        mutation,
-        |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyTopologyPlanRequest {
-            plan_id: plan_id.into(),
-            confirmation_hash: confirmation_hash.into(),
-            idempotency_key: idempotency_key.into(),
-        },
+        &request.idempotency_key,
+    )
+    .await
+}
+
+async fn apply_registry_cache_stack_mutation(
+    printer: &Printer,
+    apply: &HubReviewedApplyArgs,
+) -> Result<()> {
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply::<_, hub_types::ConsumerCacheChangesetResponse, _>(
+        printer,
+        &client,
+        HubTopologyMethod::CreateConsumerCacheChangeset,
+        apply,
+        apply_topology_plan,
     )
     .await
 }

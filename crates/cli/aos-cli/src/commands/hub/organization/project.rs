@@ -1,9 +1,10 @@
 //! Handles hub project commands and their domain-specific request validation.
 
-use crate::cli::HubProjectCmd;
+use crate::cli::{HubProjectCmd, HubProjectCreateCmd, HubProjectDeleteCmd};
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::apply_project_plan;
-use crate::commands::hub::mutation::{new_idempotency_key, topology_mutation, topology_read};
+use crate::commands::hub::mutation::{
+    apply_project_plan, topology_apply, topology_plan, topology_read,
+};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -36,36 +37,43 @@ pub(in crate::commands::hub) async fn project(
             )
             .await
         }
-        HubProjectCmd::Create {
-            access,
-            org,
-            path,
-            name,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyProjectMutationRequest,
-                hub_types::ProjectResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanCreateProject,
-                HubTopologyMethod::CreateProject,
-                &hub_types::PlanCreateProjectRequest {
-                    org_slug: org.clone(),
-                    path: path.clone(),
-                    name: name.clone(),
-                    idempotency_key: new_idempotency_key(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                },
-                mutation,
-                apply_project_plan,
-            )
-            .await
-        }
+        HubProjectCmd::Create { command } => match command {
+            HubProjectCreateCmd::Plan {
+                request,
+                org,
+                path,
+                name,
+                if_version,
+            } => {
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanCreateProject,
+                    &hub_types::PlanCreateProjectRequest {
+                        org_slug: org.clone(),
+                        path: path.clone(),
+                        name: name.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubProjectCreateCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::ProjectResponse, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::CreateProject,
+                    apply,
+                    apply_project_plan,
+                )
+                .await
+            }
+        },
         HubProjectCmd::Show { access, org, path } => {
             let client = hub_client(&access.hub, access.token.as_deref()).await?;
             topology_read::<_, hub_types::ProjectResponse>(
@@ -79,33 +87,40 @@ pub(in crate::commands::hub) async fn project(
             )
             .await
         }
-        HubProjectCmd::Delete {
-            access,
-            org,
-            path,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyProjectMutationRequest,
-                hub_types::DeleteTopologyResourceResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanDeleteProject,
-                HubTopologyMethod::DeleteProject,
-                &hub_types::PlanDeleteProjectRequest {
-                    org_slug: org.clone(),
-                    path: path.clone(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                apply_project_plan,
-            )
-            .await
-        }
+        HubProjectCmd::Delete { command } => match command {
+            HubProjectDeleteCmd::Plan {
+                request,
+                org,
+                path,
+                if_version,
+            } => {
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanDeleteProject,
+                    &hub_types::PlanDeleteProjectRequest {
+                        org_slug: org.clone(),
+                        path: path.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubProjectDeleteCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::DeleteTopologyResourceResponse, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::DeleteProject,
+                    apply,
+                    apply_project_plan,
+                )
+                .await
+            }
+        },
     }
 }

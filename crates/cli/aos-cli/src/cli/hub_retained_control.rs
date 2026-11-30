@@ -9,7 +9,7 @@ use clap::{Args, Subcommand};
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 
-use super::{HubAccessArgs, HubPaginationArgs};
+use super::{HubAccessArgs, HubOperationArgs, HubPaginationArgs};
 
 /// One deployment-wide retained settings section.
 #[derive(Subcommand)]
@@ -45,6 +45,17 @@ pub struct HubReviewedApplyArgs {
     /// Confirm non-interactive application.
     #[arg(long)]
     pub yes: bool,
+}
+
+/// Arguments shared by reviewed apply commands that start a Hub operation.
+#[derive(Args, Debug, Clone)]
+pub struct HubReviewedOperationApplyArgs {
+    /// Sealed plan confirmation and retry identity.
+    #[command(flatten)]
+    pub apply: HubReviewedApplyArgs,
+    /// Optional operation watch behavior.
+    #[command(flatten)]
+    pub operation: HubOperationArgs,
 }
 
 /// Arguments shared by every retained-control planning command.

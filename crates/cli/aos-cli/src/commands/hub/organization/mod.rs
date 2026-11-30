@@ -1,12 +1,11 @@
 //! Handles hub organization commands and their domain-specific request validation.
 
-use crate::cli::HubOrgCmd;
+use crate::cli::{HubOrgCmd, HubOrgCreateCmd, HubOrgDeleteCmd, HubOrgUpdateCmd};
 use crate::commands::hub::audit::audit;
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::instance::organization_topology_defaults;
-use crate::commands::hub::mutation::apply_organization_plan;
 use crate::commands::hub::mutation::{
-    new_idempotency_key, required_plan_version, topology_mutation, topology_read,
+    apply_organization_plan, topology_apply, topology_plan, topology_read,
 };
 use crate::commands::hub::organization::domain::organization_domain;
 use crate::commands::hub::organization::identity_provider::identity_provider;
@@ -78,156 +77,117 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
             )
             .await
         }
-        HubOrgCmd::Create {
-            access,
-            slug,
-            display_name,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if mutation.plan_id.is_some() {
-                return topology_mutation(
+        HubOrgCmd::Create { command } => match command {
+            HubOrgCreateCmd::Plan {
+                request,
+                slug,
+                display_name,
+                if_version,
+            } => {
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanCreateOrganization,
+                    &hub_types::PlanCreateOrganizationRequest {
+                        slug: slug.clone(),
+                        display_name: display_name.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubOrgCreateCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::OrganizationResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::CreateOrganization,
-                    &hub_types::PlanCreateOrganizationRequest::default(),
-                    mutation,
+                    apply,
                     apply_organization_plan,
                 )
-                .await;
+                .await
             }
-            topology_mutation::<
-                _,
-                hub_types::ApplyOrganizationMutationRequest,
-                hub_types::OrganizationResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanCreateOrganization,
-                HubTopologyMethod::CreateOrganization,
-                &hub_types::PlanCreateOrganizationRequest {
-                    slug: slug
-                        .clone()
-                        .context("org create requires --slug when creating a plan")?,
-                    display_name: display_name
-                        .clone()
-                        .context("org create requires --display-name when creating a plan")?,
-                    idempotency_key: new_idempotency_key(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                },
-                mutation,
-                apply_organization_plan,
-            )
-            .await
-        }
-        HubOrgCmd::Update {
-            access,
-            org,
-            display_name,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if mutation.plan_id.is_some() {
-                return topology_mutation(
+        },
+        HubOrgCmd::Update { command } => match command {
+            HubOrgUpdateCmd::Plan {
+                request,
+                org,
+                display_name,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "organization update requires a non-empty --if-version"
+                );
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanUpdateOrganization,
-                    HubTopologyMethod::UpdateOrganization,
-                    &hub_types::PlanUpdateOrganizationRequest::default(),
-                    mutation,
-                    |plan_id, idempotency_key, confirmation_hash| {
-                        hub_types::ApplyOrganizationMutationRequest {
-                            plan_id: plan_id.into(),
-                            idempotency_key: idempotency_key.into(),
-                            confirmation_hash: confirmation_hash.into(),
-                        }
+                    &hub_types::PlanUpdateOrganizationRequest {
+                        slug: org.clone(),
+                        display_name: display_name.clone(),
+                        expected_resource_version: if_version.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
                     },
+                    &request.idempotency_key,
                 )
-                .await;
+                .await
             }
-            let org = org
-                .as_ref()
-                .context("org update requires <org> when creating a plan")?;
-            let display_name = display_name
-                .as_ref()
-                .context("org update requires --display-name when creating a plan")?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyOrganizationMutationRequest,
-                hub_types::OrganizationResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanUpdateOrganization,
-                HubTopologyMethod::UpdateOrganization,
-                &hub_types::PlanUpdateOrganizationRequest {
-                    slug: org.to_string(),
-                    display_name: display_name.clone(),
-                    expected_resource_version: required_plan_version(
-                        mutation,
-                        "organization update",
-                    )?
-                    .into(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyOrganizationMutationRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
-            )
-            .await
-        }
-        HubOrgCmd::Delete {
-            access,
-            org,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if mutation.plan_id.is_some() {
-                return topology_mutation(
+            HubOrgUpdateCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::OrganizationResponse, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::UpdateOrganization,
+                    apply,
+                    apply_organization_plan,
+                )
+                .await
+            }
+        },
+        HubOrgCmd::Delete { command } => match command {
+            HubOrgDeleteCmd::Plan {
+                request,
+                org,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "organization deletion requires a non-empty --if-version"
+                );
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanDeleteOrganization,
+                    &hub_types::PlanDeleteOrganizationRequest {
+                        slug: org.clone(),
+                        expected_resource_version: if_version.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubOrgDeleteCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::DeleteTopologyResourceResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::DeleteOrganization,
-                    &hub_types::PlanDeleteOrganizationRequest::default(),
-                    mutation,
+                    apply,
                     apply_organization_plan,
                 )
-                .await;
+                .await
             }
-            topology_mutation::<
-                _,
-                hub_types::ApplyOrganizationMutationRequest,
-                hub_types::DeleteTopologyResourceResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanDeleteOrganization,
-                HubTopologyMethod::DeleteOrganization,
-                &hub_types::PlanDeleteOrganizationRequest {
-                    slug: org
-                        .clone()
-                        .context("org delete requires <org> when creating a plan")?,
-                    expected_resource_version: required_plan_version(
-                        mutation,
-                        "organization deletion",
-                    )?
-                    .into(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                apply_organization_plan,
-            )
-            .await
-        }
+        },
         HubOrgCmd::TopologyDefaults { command } => {
             organization_topology_defaults(printer, command).await
         }

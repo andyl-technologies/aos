@@ -242,13 +242,14 @@ Subscribe a cache to the registry content it must retain. This example keeps
 the registry's current catalog closure:
 
 ```sh
-aos hub cache retention set acme/builds \
+aos hub cache retention set plan acme/builds \
   --registry acme/cdn \
   --current-catalog \
-  --plan --idempotency-key plan-builds-retention
+  --idempotency-key plan-builds-retention
 ```
 
-Apply the printed plan with `--plan-id`, `--confirm-hash`, and `--yes`. Other
+Apply the printed plan with `aos hub cache retention set apply`, `--plan-id`,
+`--confirm-hash`, `--idempotency-key`, and `--yes`. Other
 selectors retain channel targets (`--channel`, `--all-channel-targets`), recent
 releases (`--recent-releases`), or exact releases (`--release`).
 
@@ -259,20 +260,20 @@ unreferenced objects, soft size limits, and the schedule:
 aos hub cache gc policy show acme/builds
 ```
 
-`aos hub cache gc policy set` replaces the whole policy and requires every
+`aos hub cache gc policy set plan` replaces the whole policy and requires every
 field; run it with `--help` for the list.
 
-Garbage collection is a reviewed plan followed by a run. Create a plan, read
-what it would collect and what is still rooted, then run that exact plan:
+Garbage collection is a reviewed plan followed by apply. Create a plan, read
+what it would collect and what is still rooted, then apply that exact plan:
 
 ```sh
-aos hub cache gc plan create acme/builds
+aos hub cache gc plan acme/builds --idempotency-key plan-builds-gc-1
 aos hub cache gc plan show acme/builds '<plan-id>'
 aos hub cache retention roots acme/builds
 
-aos hub cache gc run acme/builds \
+aos hub cache gc apply \
   --plan-id '<plan-id>' --confirm-hash '<hash>' \
-  --idempotency-key run-builds-gc-1 --yes --wait
+  --idempotency-key apply-builds-gc-1 --yes --wait
 ```
 
 A cache's first destructive sweep has its own acknowledgement gate under
@@ -283,9 +284,9 @@ Pin release or incident artifacts that must survive normal retention with a
 manual root. Omit `--lease-until` for an indefinite root:
 
 ```sh
-aos hub cache root create acme/builds STORE_HASH \
+aos hub cache root create plan acme/builds STORE_HASH \
   --reason 'incident evidence' \
-  --plan --idempotency-key plan-pin-incident
+  --idempotency-key plan-pin-incident
 ```
 
 ## Monitor the service
