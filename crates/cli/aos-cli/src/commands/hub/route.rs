@@ -1,12 +1,15 @@
 //! Handles hub route commands and their domain-specific request validation.
 
-use crate::cli::{HubMutationArgs, HubRouteCmd, HubRouteSpecArgs};
+use crate::cli::{
+    HubReviewedApplyArgs, HubRouteAddCmd, HubRouteCanonicalCmd, HubRouteCmd, HubRouteDisableCmd,
+    HubRouteEnableCmd, HubRouteRemoveCmd, HubRouteReplaceCmd, HubRouteSpecArgs, HubRouteUpdateCmd,
+};
 use crate::commands::hub::access_policy::{access_policy_args_present, build_access_policy};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_generation_ref;
 use crate::commands::hub::mutation::{
-    delete_topology_resource, new_idempotency_key, topology_mutation, topology_read,
-    topology_stable_id, topology_state_mutation,
+    apply_delete_topology_resource, apply_topology_state_mutation, plan_delete_topology_resource,
+    plan_topology_state_mutation, topology_apply, topology_plan, topology_read, topology_stable_id,
 };
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
@@ -405,164 +408,127 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
             )
             .await
         }
-        HubRouteCmd::Add {
-            access,
-            surface_ref,
-            stable_id,
-            spec,
-            mutation,
-        } => {
-            if mutation.plan_id.is_some() {
-                return route_mutation(
+        HubRouteCmd::Add { command } => match command {
+            HubRouteAddCmd::Plan {
+                request,
+                surface_ref,
+                stable_id,
+                spec,
+            } => {
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
-                    access,
+                    &client,
                     HubTopologyMethod::PlanCreateRoute,
-                    HubTopologyMethod::CreateRoute,
-                    hub_types::PlanRouteMutationRequest::default(),
-                    mutation,
-                )
-                .await;
-            }
-            route_mutation(
-                printer,
-                access,
-                HubTopologyMethod::PlanCreateRoute,
-                HubTopologyMethod::CreateRoute,
-                hub_types::PlanRouteMutationRequest {
-                    stable_id: topology_stable_id(stable_id.as_deref(), "delivery-route"),
-                    spec: Some(route_spec(Some(surface_ref), spec, true)?),
-                    idempotency_key: new_idempotency_key(),
-                    ..Default::default()
-                },
-                mutation,
-            )
-            .await
-        }
-        HubRouteCmd::Update {
-            access,
-            route,
-            spec,
-            mutation,
-        } => {
-            if mutation.plan_id.is_some() {
-                return route_mutation(
-                    printer,
-                    access,
-                    HubTopologyMethod::PlanUpdateRoute,
-                    HubTopologyMethod::UpdateRoute,
-                    hub_types::PlanRouteMutationRequest::default(),
-                    mutation,
-                )
-                .await;
-            }
-            if spec.mode.is_none()
-                && spec.endpoint_generation.is_none()
-                && spec.placement.is_none()
-                && spec.placement_policy.is_none()
-                && spec.gateway.is_none()
-                && !access_policy_args_present(&spec.policy)
-                && spec.serves.is_empty()
-            {
-                anyhow::bail!("route update requires at least one changed field");
-            }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            let current: hub_types::RouteResponse = client
-                .call_topology(
-                    HubTopologyMethod::GetRoute,
-                    &hub_types::GetTopologyResourceRequest {
-                        stable_id: route.clone(),
+                    &hub_types::PlanRouteMutationRequest {
+                        stable_id: topology_stable_id(stable_id.as_deref(), "delivery-route"),
+                        spec: Some(route_spec(Some(surface_ref), spec, true)?),
+                        idempotency_key: request.idempotency_key.clone(),
+                        ..Default::default()
                     },
+                    &request.idempotency_key,
                 )
-                .await?;
-            let current_spec = current
-                .route
-                .and_then(|route| route.spec)
-                .context("the Hub returned a route without a specification")?;
-            route_mutation(
-                printer,
-                access,
-                HubTopologyMethod::PlanUpdateRoute,
-                HubTopologyMethod::UpdateRoute,
-                hub_types::PlanRouteMutationRequest {
-                    stable_id: route.clone(),
-                    spec: Some(merge_route_spec(current_spec, spec)?),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                    update_mask: route_update_mask(spec),
-                },
-                mutation,
-            )
-            .await
-        }
-        HubRouteCmd::Replace {
-            access,
-            route,
-            spec,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if mutation.plan_id.is_some() {
-                return topology_mutation(
+                .await
+            }
+            HubRouteAddCmd::Apply(apply) => {
+                apply_route_mutation(printer, apply, HubTopologyMethod::CreateRoute).await
+            }
+        },
+        HubRouteCmd::Update { command } => match command {
+            HubRouteUpdateCmd::Plan {
+                request,
+                route,
+                spec,
+                if_version,
+            } => {
+                if spec.mode.is_none()
+                    && spec.endpoint_generation.is_none()
+                    && spec.placement.is_none()
+                    && spec.placement_policy.is_none()
+                    && spec.gateway.is_none()
+                    && !access_policy_args_present(&spec.policy)
+                    && spec.serves.is_empty()
+                {
+                    anyhow::bail!("route update requires at least one changed field");
+                }
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let current: hub_types::RouteResponse = client
+                    .call_topology(
+                        HubTopologyMethod::GetRoute,
+                        &hub_types::GetTopologyResourceRequest {
+                            stable_id: route.clone(),
+                        },
+                    )
+                    .await?;
+                let current_spec = current
+                    .route
+                    .and_then(|route| route.spec)
+                    .context("the Hub returned a route without a specification")?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanUpdateRoute,
+                    &hub_types::PlanRouteMutationRequest {
+                        stable_id: route.clone(),
+                        spec: Some(merge_route_spec(current_spec, spec)?),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        update_mask: route_update_mask(spec),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubRouteUpdateCmd::Apply(apply) => {
+                apply_route_mutation(printer, apply, HubTopologyMethod::UpdateRoute).await
+            }
+        },
+        HubRouteCmd::Replace { command } => match command {
+            HubRouteReplaceCmd::Plan {
+                request,
+                route,
+                spec,
+                if_version,
+            } => {
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let predecessor: hub_types::RouteResponse = client
+                    .call_topology(
+                        HubTopologyMethod::GetRoute,
+                        &hub_types::GetTopologyResourceRequest {
+                            stable_id: route.clone(),
+                        },
+                    )
+                    .await?;
+                let surface = predecessor
+                    .route
+                    .and_then(|route| route.spec)
+                    .and_then(|spec| spec.surface)
+                    .context("the Hub returned a predecessor route without a surface")?;
+                let mut replacement_spec = route_spec(None, spec, true)?;
+                replacement_spec.surface = Some(surface);
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanReplaceRoute,
-                    HubTopologyMethod::ReplaceRoute,
-                    &hub_types::PlanReplaceRouteRequest::default(),
-                    mutation,
-                    |plan_id, idempotency_key, confirmation_hash| {
-                        hub_types::ApplyRouteMutationRequest {
-                            plan_id: plan_id.into(),
-                            idempotency_key: idempotency_key.into(),
-                            confirmation_hash: confirmation_hash.into(),
-                        }
+                    &hub_types::PlanReplaceRouteRequest {
+                        predecessor_route_id: route.clone(),
+                        stable_id: topology_stable_id(None, "delivery-route"),
+                        spec: Some(replacement_spec),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        ..Default::default()
                     },
+                    &request.idempotency_key,
                 )
-                .await;
+                .await
             }
-            let predecessor: hub_types::RouteResponse = client
-                .call_topology(
-                    HubTopologyMethod::GetRoute,
-                    &hub_types::GetTopologyResourceRequest {
-                        stable_id: route.clone(),
-                    },
-                )
-                .await?;
-            let surface = predecessor
-                .route
-                .and_then(|route| route.spec)
-                .and_then(|spec| spec.surface)
-                .context("the Hub returned a predecessor route without a surface")?;
-            let mut replacement_spec = route_spec(None, spec, true)?;
-            replacement_spec.surface = Some(surface);
-            topology_mutation::<
-                _,
-                hub_types::ApplyRouteMutationRequest,
-                hub_types::RouteResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanReplaceRoute,
-                HubTopologyMethod::ReplaceRoute,
-                &hub_types::PlanReplaceRouteRequest {
-                    predecessor_route_id: route.clone(),
-                    stable_id: topology_stable_id(None, "delivery-route"),
-                    spec: Some(replacement_spec),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                    ..Default::default()
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyRouteMutationRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
-            )
-            .await
-        }
+            HubRouteReplaceCmd::Apply(apply) => {
+                apply_route_mutation(printer, apply, HubTopologyMethod::ReplaceRoute).await
+            }
+        },
         HubRouteCmd::Explain {
             access,
             route,
@@ -583,113 +549,134 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
             )
             .await
         }
-        HubRouteCmd::Enable {
-            access,
-            route,
-            mutation,
-        } => {
-            topology_state_mutation::<hub_types::RouteResponse>(
-                printer,
-                access,
+        HubRouteCmd::Enable { command } => match command {
+            HubRouteEnableCmd::Plan {
+                request,
                 route,
-                mutation,
-                HubTopologyMethod::PlanEnableRoute,
-                HubTopologyMethod::EnableRoute,
-            )
-            .await
-        }
-        HubRouteCmd::Disable {
-            access,
-            route,
-            mutation,
-        } => {
-            topology_state_mutation::<hub_types::RouteResponse>(
-                printer,
-                access,
+                if_version,
+            } => {
+                plan_topology_state_mutation(
+                    printer,
+                    request,
+                    route,
+                    if_version,
+                    HubTopologyMethod::PlanEnableRoute,
+                )
+                .await
+            }
+            HubRouteEnableCmd::Apply(apply) => {
+                apply_topology_state_mutation::<hub_types::RouteResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::EnableRoute,
+                )
+                .await
+            }
+        },
+        HubRouteCmd::Disable { command } => match command {
+            HubRouteDisableCmd::Plan {
+                request,
                 route,
-                mutation,
-                HubTopologyMethod::PlanDisableRoute,
-                HubTopologyMethod::DisableRoute,
-            )
-            .await
-        }
-        HubRouteCmd::Remove {
-            access,
-            route,
-            mutation,
-        } => {
-            delete_topology_resource(
-                printer,
-                access,
+                if_version,
+            } => {
+                plan_topology_state_mutation(
+                    printer,
+                    request,
+                    route,
+                    if_version,
+                    HubTopologyMethod::PlanDisableRoute,
+                )
+                .await
+            }
+            HubRouteDisableCmd::Apply(apply) => {
+                apply_topology_state_mutation::<hub_types::RouteResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::DisableRoute,
+                )
+                .await
+            }
+        },
+        HubRouteCmd::Remove { command } => match command {
+            HubRouteRemoveCmd::Plan {
+                request,
                 route,
-                mutation,
-                HubTopologyMethod::PlanDeleteRoute,
-                HubTopologyMethod::DeleteRoute,
-            )
-            .await
-        }
-        HubRouteCmd::Canonical {
-            access,
-            surface_ref,
-            route,
-            audience,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyRouteAdvertisementRequest,
-                hub_types::RouteAdvertisementResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanSetRouteAdvertisement,
-                HubTopologyMethod::SetRouteAdvertisement,
-                &hub_types::PlanRouteAdvertisementRequest {
-                    surface: Some(surface_message(surface_ref)?),
-                    audience: audience.clone(),
-                    route_id: route.clone(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                    ..Default::default()
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyRouteAdvertisementRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
-            )
-            .await
-        }
+                if_version,
+            } => {
+                plan_delete_topology_resource(
+                    printer,
+                    request,
+                    route,
+                    if_version,
+                    HubTopologyMethod::PlanDeleteRoute,
+                )
+                .await
+            }
+            HubRouteRemoveCmd::Apply(apply) => {
+                apply_delete_topology_resource(printer, apply, HubTopologyMethod::DeleteRoute).await
+            }
+        },
+        HubRouteCmd::Canonical { command } => match command {
+            HubRouteCanonicalCmd::Plan {
+                request,
+                surface_ref,
+                route,
+                audience,
+                if_version,
+            } => {
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanSetRouteAdvertisement,
+                    &hub_types::PlanRouteAdvertisementRequest {
+                        surface: Some(surface_message(surface_ref)?),
+                        audience: audience.clone(),
+                        route_id: route.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        ..Default::default()
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubRouteCanonicalCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::RouteAdvertisementResponse, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::SetRouteAdvertisement,
+                    apply,
+                    |plan_id, idempotency_key, confirmation_hash| {
+                        hub_types::ApplyRouteAdvertisementRequest {
+                            plan_id: plan_id.into(),
+                            idempotency_key: idempotency_key.into(),
+                            confirmation_hash: confirmation_hash.into(),
+                        }
+                    },
+                )
+                .await
+            }
+        },
     }
 }
 
-async fn route_mutation(
+async fn apply_route_mutation(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
-    plan_method: impl HubRpc<
-        Request = hub_types::PlanRouteMutationRequest,
-        Response = hub_types::TopologyPlanResponse,
-    >,
+    apply: &HubReviewedApplyArgs,
     apply_method: impl HubRpc<
         Request = hub_types::ApplyRouteMutationRequest,
         Response = hub_types::RouteResponse,
-    > + Copy,
-    request: hub_types::PlanRouteMutationRequest,
-    mutation: &HubMutationArgs,
+    >,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_mutation::<_, hub_types::ApplyRouteMutationRequest, hub_types::RouteResponse, _>(
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply::<_, hub_types::RouteResponse, _>(
         printer,
         &client,
-        plan_method,
         apply_method,
-        &request,
-        mutation,
+        apply,
         |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyRouteMutationRequest {
             plan_id: plan_id.into(),
             idempotency_key: idempotency_key.into(),

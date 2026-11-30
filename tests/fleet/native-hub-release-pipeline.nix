@@ -231,20 +231,23 @@ in {
           )
 
 
-      def reviewed(url, label, subcommand, token, timeout=120):
+      def reviewed(url, label, action_path, plan_args, token, apply_args="", timeout=120):
           planned = json.loads(publisher.succeed(hub_command(
-              url, subcommand, token,
-              f"--plan --idempotency-key {shlex.quote(label + '-plan')}",
+              url, f"{action_path} plan {plan_args}", token,
+              f"--idempotency-key {shlex.quote(label + '-plan')}",
           ), timeout=timeout))
           plan = planned["data"]["plan"]
           assert plan["effects"], plan
+          apply_flags = [
+              "--plan-id", shlex.quote(plan["plan_id"]),
+              "--confirm-hash", shlex.quote(plan["confirmation_hash"]),
+              "--yes --idempotency-key", shlex.quote(label + "-apply"),
+          ]
+          if apply_args:
+              apply_flags.append(apply_args)
           return json.loads(publisher.succeed(hub_command(
-              url, subcommand, token,
-              " ".join([
-                  "--plan-id", shlex.quote(plan["plan_id"]),
-                  "--confirm-hash", shlex.quote(plan["confirmation_hash"]),
-                  "--yes --idempotency-key", shlex.quote(label + "-apply"),
-              ]),
+              url, f"{action_path} apply", token,
+              " ".join(apply_flags),
           ), timeout=timeout))
 
 
@@ -346,11 +349,11 @@ in {
 
 
       def configure_registry(url, token, suffix, trust):
-          reviewed(url, f"{suffix}-org", "org create --slug andyl --display-name 'Andyl release fleet'", token)
+          reviewed(url, f"{suffix}-org", "org create", "--slug andyl --display-name 'Andyl release fleet'", token)
           org = json.loads(publisher.succeed(hub_command(url, "org show andyl", token)))["data"]["organization"]
           scope = org["stable_id"]
-          reviewed(url, f"{suffix}-network", f"network-policy grant instance:public --consumer-scope {shlex.quote(scope)}", token)
-          reviewed(url, f"{suffix}-binding", f"binding grant instance:default --consumer-scope {shlex.quote(scope)}", token)
+          reviewed(url, f"{suffix}-network", "network-policy grant", f"instance:public --consumer-scope {shlex.quote(scope)}", token)
+          reviewed(url, f"{suffix}-binding", "binding grant", f"instance:default --consumer-scope {shlex.quote(scope)}", token)
           reviewed_control(url, f"{suffix}-controller-account", "org service-account create plan andyl fleet-controller", "org service-account create apply", token)
           reviewed_control(
               url, f"{suffix}-controller-role",
@@ -369,18 +372,18 @@ in {
               f"'grant_type=urn:aos:params:oauth:grant-type:provisioning-token' {url}/oauth2/token"
           ))
           controller_token = grant["access_token"]
-          reviewed(url, f"{suffix}-registry", f"registry create --org andyl --name main --visibility public --trust-key {shlex.quote(trust)}", token)
-          reviewed(url, f"{suffix}-placement", "placement add registry:andyl/main primary --binding instance-default --prefix registries/main --kind complete --desired-state active --read enabled", token)
+          reviewed(url, f"{suffix}-registry", "registry create", f"--org andyl --name main --visibility public --trust-key {shlex.quote(trust)}", token)
+          reviewed(url, f"{suffix}-placement", "placement add", "registry:andyl/main primary --binding instance-default --prefix registries/main --kind complete --desired-state active --read enabled", token)
           placement = json.loads(publisher.succeed(hub_command(url, "placement show registry:andyl/main primary", token)))["data"]["placement"]
-          reviewed(url, f"{suffix}-scan", f"placement scan registry:andyl/main primary --wait --timeout 2m --if-version {shlex.quote(placement['resource_version'])}", token, timeout=180)
+          reviewed(url, f"{suffix}-scan", "placement scan", f"registry:andyl/main primary --if-version {shlex.quote(placement['resource_version'])}", token, apply_args="--wait --timeout 2m", timeout=180)
           placement = json.loads(publisher.succeed(hub_command(url, "placement show registry:andyl/main primary", token)))["data"]["placement"]
-          reviewed(url, f"{suffix}-promote-placement", f"placement promote registry:andyl/main primary --if-version {shlex.quote(placement['resource_version'])}", token)
+          reviewed(url, f"{suffix}-promote-placement", "placement promote", f"registry:andyl/main primary --if-version {shlex.quote(placement['resource_version'])}", token)
           hostname = url.removeprefix("https://")
-          reviewed(url, f"{suffix}-domain", f"domain add {hostname} --org andyl", token)
+          reviewed(url, f"{suffix}-domain", "domain add", f"{hostname} --org andyl", token)
           endpoint_id = f"fleet-{suffix}-endpoint"
           reviewed(
-              url, f"{suffix}-endpoint",
-              f"endpoint add {url} --stable-id {endpoint_id} --org andyl --network-policy instance:public@1 --ingress hub --listener-provider hub-native --listener-resource-id aos-hub.service --tls-provider hub-managed --certificate-ref credential:release-fleet-tls-certificate --probe-provider native-file --probe-signer-secret-ref fleet-probe-v1 --probe-public-key {PROBE_KEY}",
+              url, f"{suffix}-endpoint", "endpoint add",
+              f"{url} --stable-id {endpoint_id} --org andyl --network-policy instance:public@1 --ingress hub --listener-provider hub-native --listener-resource-id aos-hub.service --tls-provider hub-managed --certificate-ref credential:release-fleet-tls-certificate --probe-provider native-file --probe-signer-secret-ref fleet-probe-v1 --probe-public-key {PROBE_KEY}",
               token,
           )
           endpoint = json.loads(publisher.succeed(hub_command(url, f"endpoint show {endpoint_id}", token)))["data"]["endpoint"]
@@ -401,12 +404,12 @@ in {
               f"-H 'Authorization: Bearer {controller_token}' --data {shlex.quote(json.dumps(observation))} "
               f"{url}/aos.hub.v1.DeliveryControllerService/ReportEndpoint"
           )
-          reviewed(url, f"{suffix}-route", f"route add registry:andyl/main --stable-id fleet-{suffix}-route --endpoint {endpoint_id}@{generation} --base-path /andyl/main --mode hub-proxy --placement primary --serves git --serves cache --serves web --access public", token)
+          reviewed(url, f"{suffix}-route", "route add", f"registry:andyl/main --stable-id fleet-{suffix}-route --endpoint {endpoint_id}@{generation} --base-path /andyl/main --mode hub-proxy --placement primary --serves git --serves cache --serves web --access public", token)
           routes = json.loads(publisher.succeed(hub_command(url, "route list registry:andyl/main", token)))["data"]["routes"]
           route = next(item for item in routes if item["stable_id"] == f"fleet-{suffix}-route")
-          reviewed(url, f"{suffix}-enable-route", f"route enable fleet-{suffix}-route --if-version {shlex.quote(route['resource_version'])}", token)
+          reviewed(url, f"{suffix}-enable-route", "route enable", f"fleet-{suffix}-route --if-version {shlex.quote(route['resource_version'])}", token)
           for audience in ("git", "nix_cache", "web"):
-              reviewed(url, f"{suffix}-canonical-{audience}", f"route canonical registry:andyl/main fleet-{suffix}-route --audience {audience}", token)
+              reviewed(url, f"{suffix}-canonical-{audience}", "route canonical", f"registry:andyl/main fleet-{suffix}-route --audience {audience}", token)
 
 
       staging_token = initialize_hub(staging, STAGING, "staging")
