@@ -15,7 +15,7 @@
 //!   `nix-store --export`; [`streaming_import`] reconstructs it from a
 //!   downloaded NAR plus narinfo metadata.
 
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
@@ -173,6 +173,32 @@ pub fn streaming_import(
     references: &[String],
     deriver: Option<&str>,
 ) -> Result<Vec<String>> {
+    streaming_import_with_buffer_size(
+        _nix,
+        compressed_nar,
+        compression,
+        store_path,
+        references,
+        deriver,
+        None,
+    )
+}
+
+/// Like [`streaming_import`], but allows configuring the pipe write buffer size.
+///
+/// # Errors
+///
+/// Returns an error if decompression, spawning `nix-store --import`, writing
+/// the export stream, or the import itself fails.
+pub fn streaming_import_with_buffer_size(
+    _nix: &NixCli,
+    compressed_nar: &[u8],
+    compression: &str,
+    store_path: &str,
+    references: &[String],
+    deriver: Option<&str>,
+    buffer_size: Option<usize>,
+) -> Result<Vec<String>> {
     // Decompress NAR.
     let nar_data = decompress_nar(compressed_nar, compression)?;
 
@@ -214,12 +240,17 @@ pub fn streaming_import(
             .stdin
             .as_mut()
             .context("no stdin for nix-store --import")?;
+        let capacity = buffer_size.filter(|size| *size > 0).unwrap_or(256 * 1024);
+        let mut writer = BufWriter::with_capacity(capacity, stdin);
         // Write NAR data.
-        stdin
+        writer
             .write_all(&nar_data)
             .context("writing NAR to import")?;
         // Write export trailer.
-        trailer.write_to(stdin).context("writing export trailer")?;
+        trailer
+            .write_to(&mut writer)
+            .context("writing export trailer")?;
+        writer.flush().context("flushing nix-store --import")?;
     }
 
     let output = child

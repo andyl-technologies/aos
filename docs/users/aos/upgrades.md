@@ -24,10 +24,11 @@ are distinct but connected verification steps.
 
 The system registry must contain one package with the same name as the running
 sysroot, normally `aos`, with `sysroot = true`. Its signed metadata must publish
-the raw OTA payload, both slot-specific UKIs, module ABI, and the root-hash,
-expected-measurement, and Secure Boot facts required by the target policy.
-Recovery-enabled images additionally publish both recovery UKIs, their fixed
-loader entries, recovery ABI, and the exact authenticated bundle manifest.
+the raw OTA payload, both slot-specific UKIs, the base module library identity,
+and the root-hash, expected-measurement, and Secure Boot facts required by the
+target policy. Recovery-enabled images additionally publish both recovery UKIs,
+their fixed loader entries, recovery metadata, and the exact authenticated
+bundle manifest.
 
 Registry and channel policy establishes rollout direction. The upgrade
 resolver selects the first enabled same-name sysroot whose version differs
@@ -143,7 +144,7 @@ to the other slot. A candidate is blessed, meaning accepted as the durable
 default, only after it:
 
 1. boots;
-2. re-evaluates the host configuration against its own ABI-pinned base
+2. re-evaluates the host configuration against its own retained base module
    library;
 3. commits a matching configuration generation;
 4. reaches the TPM ready phase; and
@@ -198,7 +199,7 @@ journalctl -b -p warning
 ```
 
 Confirm that `running` names the expected image, `pending` has been cleared,
-and the current configuration's `image_gen_parent` matches it.
+and the active system generation reports the expected configuration state.
 `systemctl is-system-running` prints `running` when no unit has failed. Verify
 application health in addition to systemd state.
 
@@ -212,7 +213,8 @@ apm config rollback --generation N --dry-run
 ```
 
 Both `--list` and `--dry-run` authenticate retained manifests, current policy,
-provider routes, credential references, artifacts, and the running module ABI.
+provider routes, credential references, artifacts, and the running image's
+module library identity.
 The JSON form emits `aos.retained-activatability/v1` reports with stable reason
 codes. A blocked dry run exits without activating or repairing state.
 
@@ -223,12 +225,9 @@ apm config rollback --generation N
 ```
 
 Without `--generation`, APM chooses the most recent earlier configuration.
-When its module ABI matches the running image, rollback validates the retained
-manifest and switches directly. Across an ABI boundary, direct activation is
-refused: APM re-evaluates the retained `host.nix`, instance facts, and exact
-authenticated package module inputs against the running image, then commits a
-new compatible configuration generation. This replay requires no registry
-round trip because each generation retains its `cfgsrc` inputs.
+Rollback validates the retained manifest and reconciled evaluation inputs
+against the running image and commits the target configuration generation
+without requiring a registry round trip.
 
 ## Roll back the image
 
@@ -302,6 +301,6 @@ package rollback does not replace the running kernel or root slot.
 Add `--system` to prune both ordinary machine-wide package generations and
 configuration generations, keeping the latest `N` of each plus each profile's
 current generation. Configuration pruning is serialized with activation and
-releases its `cfg/` and `cfgsrc/` roots; a later `apm gc --system` can reclaim the now
+releases old generation roots; a later `apm gc --system` can reclaim the now
 unreachable store paths. A/B image-generation pruning remains unavailable.
-`aos gc --list-generations` refers to an unrelated Nix profile.
+`aos gc generations` refers to an unrelated Nix profile.

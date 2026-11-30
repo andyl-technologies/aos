@@ -25,6 +25,9 @@ pub struct ImageSelectionArgs {
     /// Configured APM registry name, or registry slug with --hub.
     #[arg(long)]
     pub registry: String,
+    /// Read machine-wide registries instead of personal registries.
+    #[arg(long, conflicts_with = "hub")]
+    pub system: bool,
     /// Select a sysroot package when a registry publishes more than one.
     #[arg(long)]
     pub package: Option<String>,

@@ -27,7 +27,7 @@ use super::conditional::{
 };
 use super::{
     CacheBackend, ConditionalOutcome, Expectation, IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL,
-    ObjectVersion, add_static_metadata_headers,
+    ObjectVersion, TransferOptions, add_static_metadata_headers,
 };
 
 /// S3 cache backend.
@@ -38,6 +38,7 @@ pub struct S3Backend {
     engine: Arc<TransferEngine>,
     bucket: String,
     prefix: String,
+    transfer: TransferOptions,
 }
 
 impl S3Backend {
@@ -49,7 +50,15 @@ impl S3Backend {
             engine: Arc::clone(engine),
             bucket: bucket.to_string(),
             prefix: prefix.trim_matches('/').to_string(),
+            transfer: TransferOptions::default(),
         }
+    }
+
+    /// Attaches transport and streaming tuning options to this backend.
+    #[must_use]
+    pub fn with_transfer_options(mut self, transfer: TransferOptions) -> Self {
+        self.transfer = transfer;
+        self
     }
 
     /// Builds an `s3://bucket[/prefix]/path` URL for a cache-relative
@@ -85,6 +94,10 @@ impl S3Backend {
 impl CacheBackend for S3Backend {
     fn transfer_manager(&self) -> Option<&TransferEngine> {
         Some(self.engine.as_ref())
+    }
+
+    fn transfer_options(&self) -> TransferOptions {
+        self.transfer.clone()
     }
 
     async fn exists(&self, relative_path: &str) -> Result<bool> {

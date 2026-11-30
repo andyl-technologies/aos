@@ -35,6 +35,8 @@ mod vm;
 pub use ability::*;
 pub use cache::*;
 pub use container::*;
+pub use doc::*;
+pub use gc::*;
 pub use hub::*;
 pub use hub_container::*;
 pub use hub_delivery::*;
@@ -111,6 +113,28 @@ pub struct Cli {
     pub color: ColorChoice,
 }
 
+#[derive(Subcommand)]
+pub enum ApmCommand {
+    #[command(flatten)]
+    Package(aos_package_manager::PackageCommand),
+    /// Generate shell completions
+    Completions {
+        /// Shell to generate completions for
+        shell: clap_complete::Shell,
+    },
+}
+
+impl ApmCommand {
+    /// Returns whether the command belongs to the private on-host runtime.
+    #[allow(dead_code)]
+    pub fn is_runtime_internal(&self) -> bool {
+        match self {
+            Self::Package(command) => command.is_runtime_internal(),
+            Self::Completions { .. } => false,
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "apm",
@@ -121,7 +145,7 @@ pub struct Cli {
 )]
 pub struct ApmCli {
     #[command(subcommand)]
-    pub command: aos_package_manager::PackageCommand,
+    pub command: ApmCommand,
 
     /// Show what would be done without doing it
     #[arg(long, global = true)]
@@ -216,19 +240,15 @@ pub enum Commands {
         /// View on the remote server
         #[arg(long, env = "AOS_VIEW", default_value = "default")]
         view: String,
-        /// Provisioning token for the remote server
-        #[arg(long, env = "AOS_TOKEN")]
+        /// Provisioning token for the remote server (AOS_BUILD_TOKEN or AOS_TOKEN env)
+        #[arg(long, env = "AOS_BUILD_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
-    /// System operations (build, image, eval)
-    System {
-        #[command(subcommand)]
-        command: SystemCmd,
-    },
-    /// Show package metadata
+    /// Show repository summary or package metadata
+    #[command(visible_alias = "describe")]
     Show {
-        /// Package name
-        package: String,
+        /// Package name (omit to show repository summary)
+        package: Option<String>,
     },
     /// Show dependency graph
     Graph {
@@ -257,32 +277,10 @@ pub enum Commands {
     },
     /// Interactive Nix REPL
     Repl,
-    /// Garbage collection
+    /// Garbage collection (host store, system generations, server views, or remote)
     Gc {
-        /// List system generations instead of collecting garbage
-        #[arg(long)]
-        list_generations: bool,
-        /// Remote server URL (enables remote GC mode)
-        #[arg(long, env = "AOS_REMOTE")]
-        remote: Option<String>,
-        /// View on the remote server
-        #[arg(long, env = "AOS_VIEW")]
-        view: Option<String>,
-        /// Provisioning token for the remote server
-        #[arg(long, env = "AOS_TOKEN")]
-        token: Option<String>,
-        /// Also run nix-store --gc after removing roots
-        #[arg(long)]
-        collect: bool,
-        /// Show what would be removed without acting
-        #[arg(long)]
-        dry_run: bool,
-        /// Remove all roots for a view (decommission)
-        #[arg(long)]
-        all: bool,
-        /// Pin a store path permanently (no TTL expiry); requires --view
-        #[arg(long)]
-        pin: Option<String>,
+        #[command(subcommand)]
+        command: GcCmd,
     },
     /// Debug dependency chains
     WhyDepends {
@@ -290,11 +288,6 @@ pub enum Commands {
         package: String,
         /// Dependency to trace
         dependency: String,
-    },
-    /// Show repository or package info
-    Describe {
-        /// Package name
-        package: Option<String>,
     },
     /// Prefetch source hashes (parallel downloads with mirror failover)
     Prefetch {
@@ -317,12 +310,21 @@ pub enum Commands {
         #[arg(long, default_value_t = 10240)]
         min_speed: u64,
     },
-    /// Format Nix files with nixfmt
+    /// Format repository Nix (alejandra) and Rust files
     Fmt {
         /// Check formatting without modifying files
         #[arg(long)]
         check: bool,
-        /// Specific files to format (default: all .nix files)
+        /// Format Nix files with embedded alejandra (default when no scope flag is given)
+        #[arg(long)]
+        nix: bool,
+        /// Format Rust workspace files with cargo fmt
+        #[arg(long)]
+        rust: bool,
+        /// Format both Nix and Rust files
+        #[arg(long)]
+        all: bool,
+        /// Specific .nix files to format (default: all .nix files)
         files: Vec<String>,
     },
     /// Generate shell completions
@@ -339,12 +341,15 @@ pub enum Commands {
         #[arg(long, default_value = "/etc/aos/serve.toml")]
         config: std::path::PathBuf,
     },
-    /// Manage provisioning tokens
-    Token {
-        #[command(subcommand)]
-        command: TokenCmd,
-    },
+    /// Manage local aos-serve provisioning tokens
+    #[command(
+        after_help = "Related commands:\n  aos hub access-token  Manage personal access tokens on an AOS Hub"
+    )]
+    Token(TokenArgs),
     /// Binary cache client (push, pull, prefetch, list)
+    #[command(
+        after_help = "Related commands:\n  apr cache      Generate or garbage-collect static caches from a registry checkout\n  aos hub cache  Inspect or administer Hub-hosted cache entries and origins"
+    )]
     Cache {
         #[command(subcommand)]
         command: CacheCmd,
@@ -376,49 +381,14 @@ pub enum Commands {
         #[command(subcommand)]
         command: ProfileCmd,
     },
-    /// Browse documentation
+    /// Browse repository, package, Hub, and native runtime documentation
     #[command(
         visible_alias = "docs",
-        after_help = "Examples:\n  aos docs runtime options.json\n  aos docs runtime transaction.json --format html --output execution.html\n  aos doc . --search services\n  aos doc package nginx\n  aos doc package --search listener\n  aos doc hub listener --hub https://hub.example --registry org/main"
+        after_help = "Examples:\n  aos doc repo . --search services\n  aos doc package nginx\n  aos doc package --search listener\n  aos doc hub listener --hub https://hub.example --registry org/main\n  aos docs runtime options.json --format html --output execution.html"
     )]
     Doc {
-        /// Repository path/flake URI, package, hub, or runtime (default: current directory)
-        source: Option<String>,
-        /// Look up a doc path, or read a native JSON file in runtime mode
-        path: Option<String>,
-        /// Render a native runtime document as text, JSON, or HTML
-        #[arg(long, value_parser = ["text", "json", "html"])]
-        format: Option<String>,
-        /// Write a rendered runtime document to this file
-        #[arg(long)]
-        output: Option<std::path::PathBuf>,
-        /// Search all entries
-        #[arg(long)]
-        search: Option<String>,
-        /// List entries under a prefix
-        #[arg(long)]
-        list: Option<String>,
-        /// Force rebuild index
-        #[arg(long)]
-        rebuild: bool,
-        /// Select the system installed-package profile in package mode
-        #[arg(long)]
-        system: bool,
-        /// Hub origin for hub mode (or AOS_HUB)
-        #[arg(long)]
-        hub: Option<String>,
-        /// Organization/registry slug for hub mode
-        #[arg(long)]
-        registry: Option<String>,
-        /// Hub access token for hub mode (or AOS_TOKEN)
-        #[arg(long)]
-        token: Option<String>,
-        /// Exact installed package version (package mode)
-        #[arg(long)]
-        version: Option<String>,
-        /// Exact installed package platform (package mode)
-        #[arg(long)]
-        platform: Option<String>,
+        #[command(subcommand)]
+        command: DocCmd,
     },
     /// Serve canonical package option hints over Language Server Protocol stdio
     LanguageServer {
@@ -455,14 +425,4 @@ pub enum ProfileCmd {
         /// Referenced dependency to justify
         dependency: String,
     },
-}
-
-#[derive(Subcommand)]
-pub enum SystemCmd {
-    /// Build the system configuration
-    Build,
-    /// Build the disk image
-    Image,
-    /// Evaluate the system configuration
-    Eval,
 }

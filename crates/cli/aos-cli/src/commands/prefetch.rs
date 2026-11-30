@@ -23,6 +23,7 @@ use regex::Regex;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
+use crate::error::CliError;
 use aos_cli_ui::output::{OutputMode, Printer, TransferProgress};
 use aos_nix::NixRunner;
 use aos_transfer::{
@@ -201,7 +202,8 @@ fn update_package_hash(
         // the wrong field in files with multiple hashes (e.g. per-arch).
         let new_content = if let Some(old) = old_hash {
             let old_pattern = format!(r#"hash\s*=\s*"{}""#, regex::escape(old));
-            let re = Regex::new(&old_pattern).expect("valid regex");
+            let re = Regex::new(&old_pattern)
+                .with_context(|| format!("compiling hash regex for '{name}'"))?;
             if re.is_match(&content) {
                 let replacement = format!(r#"hash = "{new_hash}""#);
                 re.replace(&content, replacement.as_str()).to_string()
@@ -209,7 +211,8 @@ fn update_package_hash(
                 continue;
             }
         } else {
-            let re = Regex::new(r#"hash\s*=\s*"[^"]*""#).expect("valid regex");
+            let re = Regex::new(r#"hash\s*=\s*"[^"]*""#)
+                .context("compiling default hash update regex")?;
             if re.is_match(&content) {
                 let replacement = format!(r#"hash = "{new_hash}""#);
                 re.replace(&content, replacement.as_str()).to_string()
@@ -295,6 +298,15 @@ pub fn run(
     }
 
     if sources.is_empty() {
+        if printer.json_if_active(&serde_json::json!({
+            "prefetched": BTreeMap::<String, String>::new(),
+            "failed": Vec::<String>::new(),
+            "updated": 0usize,
+            "total_bytes": 0u64,
+            "elapsed_secs": 0.0f64,
+        })) {
+            return Ok(());
+        }
         printer.success("All hashes are already populated.");
         return Ok(());
     }
@@ -395,8 +407,42 @@ pub fn run(
                 hashes.insert(name.clone(), ok.hash.clone());
             }
             Err(err) => {
-                printer.error(&format!("{name}: {err:#}"));
+                if printer.mode() != OutputMode::Json {
+                    printer.error(&format!("{name}: {err:#}"));
+                }
                 failures.push(name.clone());
+            }
+        }
+    }
+
+    // ---- update individual package .nix files ----------------------------
+    // Apply file updates before emitting JSON so `--json --update` writes
+    // computed hashes rather than returning early.
+
+    let mut update_count = 0usize;
+    let mut update_errors: Vec<String> = Vec::new();
+    if update && !hashes.is_empty() {
+        // Build map of old hashes for precise matching in multi-hash files.
+        let old_hashes: BTreeMap<&str, &str> = entries
+            .iter()
+            .map(|(name, info)| (name.as_str(), info.hash.as_str()))
+            .collect();
+
+        for (name, hash) in &hashes {
+            let old_hash = old_hashes.get(name.as_str()).copied();
+            match update_package_hash(nix, name, old_hash, hash) {
+                Ok(true) => update_count += 1,
+                Ok(false) => {
+                    printer.warning(&format!(
+                        "could not find .nix file for '{name}' under pkgs/"
+                    ));
+                }
+                Err(err) => {
+                    if printer.mode() != OutputMode::Json {
+                        printer.error(&format!("failed to update '{name}': {err:#}"));
+                    }
+                    update_errors.push(format!("{name}: {err:#}"));
+                }
             }
         }
     }
@@ -404,11 +450,13 @@ pub fn run(
     if printer.json_if_active(&serde_json::json!({
         "prefetched": hashes,
         "failed": failures,
+        "updated": update_count,
+        "update_errors": update_errors,
         "total_bytes": total_bytes,
         "elapsed_secs": wall_elapsed.as_secs_f64(),
     })) {
-        if !failures.is_empty() {
-            anyhow::bail!("{} source(s) failed to prefetch", failures.len());
+        if !failures.is_empty() || !update_errors.is_empty() {
+            return Err(CliError::AlreadyReported { exit_code: 1 }.into());
         }
         return Ok(());
     }
@@ -421,30 +469,7 @@ pub fn run(
         wall_elapsed.as_secs_f64(),
     ));
 
-    // ---- update individual package .nix files ----------------------------
-
     if update && !hashes.is_empty() {
-        // Build map of old hashes for precise matching in multi-hash files.
-        let old_hashes: BTreeMap<&str, &str> = entries
-            .iter()
-            .map(|(name, info)| (name.as_str(), info.hash.as_str()))
-            .collect();
-
-        let mut update_count = 0;
-        for (name, hash) in &hashes {
-            let old_hash = old_hashes.get(name.as_str()).copied();
-            match update_package_hash(nix, name, old_hash, hash) {
-                Ok(true) => update_count += 1,
-                Ok(false) => {
-                    printer.warning(&format!(
-                        "could not find .nix file for '{name}' under pkgs/"
-                    ));
-                }
-                Err(err) => {
-                    printer.error(&format!("failed to update '{name}': {err:#}"));
-                }
-            }
-        }
         printer.success(&format!(
             "Updated {} hash{} in package .nix files",
             update_count,
@@ -456,6 +481,9 @@ pub fn run(
 
     if !failures.is_empty() {
         anyhow::bail!("{} source(s) failed to prefetch", failures.len());
+    }
+    if !update_errors.is_empty() {
+        anyhow::bail!("{} package file(s) failed to update", update_errors.len());
     }
 
     Ok(())

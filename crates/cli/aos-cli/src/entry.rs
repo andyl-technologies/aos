@@ -7,9 +7,11 @@ use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser};
 
 use crate::cli::{
-    AbilityCommand, ApmCli, AprCli, Cli, ColorChoice, Commands, MaintainCommand, ProgressChoice,
+    AbilityCommand, ApmCli, ApmCommand, AprCli, Cli, ColorChoice, Commands, CompletionCommand,
+    DocCmd, GcCmd, MaintainCommand, ProgressChoice,
 };
 use crate::commands;
+use crate::error::CliError;
 use aos_cli_ui::output::{Printer, ProgressMode};
 use aos_nix::NixRunner;
 
@@ -132,9 +134,16 @@ pub async fn apm_main() {
     if cli.command.is_runtime_internal() {
         exit_surface_error("apm", "internal package runtime command");
     }
+    if let ApmCommand::Completions { shell } = &cli.command {
+        commands::completions::run(*shell, CompletionCommand::Apm);
+        return;
+    }
+    let ApmCommand::Package(command) = &cli.command else {
+        unreachable!();
+    };
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
     exit_with_result(
-        aos_package_manager::run(&cli.command, cli.dry_run, cli.yes, &printer).await,
+        aos_package_manager::run(command, cli.dry_run, cli.yes, &printer).await,
         &printer,
     );
 }
@@ -154,9 +163,12 @@ pub async fn package_runtime_main() {
     if !cli.command.is_runtime_internal() {
         exit_surface_error("aos-package-runtime", "public package-consumer command");
     }
+    let ApmCommand::Package(command) = &cli.command else {
+        exit_surface_error("aos-package-runtime", "public package-consumer command");
+    };
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
     exit_with_result(
-        aos_package_manager::run(&cli.command, cli.dry_run, cli.yes, &printer).await,
+        aos_package_manager::run(command, cli.dry_run, cli.yes, &printer).await,
         &printer,
     );
 }
@@ -296,10 +308,48 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
         return commands::serve::run(printer, config).await;
     }
 
+    // Formatting uses embedded alejandra / cargo fmt and needs no nix-build on PATH.
+    if let Commands::Fmt {
+        check,
+        nix,
+        rust,
+        all,
+        files,
+    } = &cli.command
+    {
+        return commands::fmt::run(printer, *check, *nix, *rust, *all, files);
+    }
+
     // Token management connects to the bootstrap socket -- no NixRunner needed.
-    if let Commands::Token { command } = &cli.command {
-        let socket_path = aos_build_server::aos_root().join("run/bootstrap.sock");
-        return commands::token::run(printer, command, &socket_path).await;
+    if let Commands::Token(args) = &cli.command {
+        let socket_path =
+            commands::token::resolve_socket_path(args.socket.as_deref(), args.config.as_deref())?;
+        return commands::token::run(printer, &args.command, &socket_path).await;
+    }
+
+    // Remote GC talks directly to a build server -- no local repository or Nix needed.
+    if let Commands::Gc {
+        command:
+            GcCmd::Remote {
+                remote,
+                view,
+                token,
+                collect,
+                dry_run,
+                max_size,
+            },
+    } = &cli.command
+    {
+        return commands::gc::run_remote(
+            printer,
+            remote,
+            view,
+            token.as_deref(),
+            *collect,
+            *dry_run,
+            max_size.as_deref(),
+        )
+        .await;
     }
 
     if let Commands::LanguageServer { system, documents } = &cli.command {
@@ -328,22 +378,15 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
     }
 
     if let Commands::Doc {
-        source,
-        path,
-        format,
-        output,
-        ..
+        command:
+            DocCmd::Runtime {
+                path,
+                format,
+                output,
+            },
     } = &cli.command
     {
-        if source.as_deref() == Some("runtime") {
-            return commands::runtime_docs::run(
-                path.as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("runtime document path is absent"))?,
-                format.as_deref(),
-                output.as_deref(),
-                printer,
-            );
-        }
+        return commands::runtime_docs::run(path, *format, output.as_deref(), printer);
     }
 
     // Cache commands use NixCli (classic nix commands), not NixRunner.
@@ -364,7 +407,7 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
     // Container transfers and local inspection are daemon-free. The handler
     // constructs Nix lazily only for definition list/show/build operations.
     if let Commands::Container { command } = &cli.command {
-        return commands::container::run(command, printer).await;
+        return commands::container::run(command, cli.verbose, printer).await;
     }
 
     // Local VM runs use downloaded artifacts and host-side QEMU tools.
@@ -397,48 +440,23 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
             }
             commands::build::run(&nix, printer, package.as_deref(), *all, target.as_deref())
         }
-        Commands::System { command } => commands::system::run(&nix, printer, command),
-        Commands::Show { package } => commands::show::run(&nix, printer, package),
+        Commands::Show { package } => {
+            if let Some(package) = package {
+                commands::show::run(&nix, printer, package)
+            } else {
+                commands::show::run_repo_summary(&nix, printer)
+            }
+        }
         Commands::Graph { package, dot } => commands::graph::run(&nix, printer, package, *dot),
         Commands::Lint { package } => commands::lint::run(&nix, printer, package.as_deref()),
         Commands::Test { command, jobs } => commands::test::run(&nix, printer, command, *jobs),
         Commands::Repl => commands::repl::run(&nix, printer),
-        Commands::Gc {
-            list_generations,
-            remote,
-            view,
-            token,
-            collect,
-            dry_run,
-            all,
-            pin,
-        } => {
-            commands::gc::run(
-                &nix,
-                printer,
-                *list_generations,
-                remote.as_deref(),
-                view.as_deref(),
-                token.as_deref(),
-                *collect,
-                *dry_run,
-                *all,
-                pin.as_deref(),
-            )
-            .await
-        }
+        Commands::Gc { command } => commands::gc::run_local(&nix, printer, command).await,
         Commands::WhyDepends {
             package,
             dependency,
         } => commands::why_depends::run(&nix, printer, package, dependency),
         Commands::Profile { command } => commands::profile::run(&nix, printer, command),
-        Commands::Describe { package } => {
-            if let Some(package) = package {
-                commands::show::run(&nix, printer, package)
-            } else {
-                commands::describe::run(&nix, printer)
-            }
-        }
         Commands::Prefetch {
             package,
             all,
@@ -456,19 +474,22 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
             *connect_timeout,
             *min_speed,
         ),
-        Commands::Fmt { check, files } => commands::fmt::run(&nix, printer, *check, files),
         Commands::Maintain(_) => unreachable!(),
         Commands::Doc {
-            source,
-            path,
-            search,
-            list,
-            rebuild,
-            ..
+            command:
+                DocCmd::Repo {
+                    source,
+                    path,
+                    search,
+                    list,
+                    rebuild,
+                },
         } => aos_nix_docs::run(&nix, printer, source, path, search, list, *rebuild).await,
+        Commands::Doc { .. } => unreachable!(),
         // These commands are handled in the early-return block above (before
         // NixRunner construction) and will never reach this match arm. The
         // arms exist only to satisfy exhaustiveness checking.
+        Commands::Fmt { .. } => unreachable!(),
         Commands::Completions { .. } => unreachable!(),
         Commands::Serve { .. } => unreachable!(),
         Commands::Token { .. } => unreachable!(),
@@ -518,8 +539,12 @@ fn validate_runtime(command: &Commands, runtime: Option<&OsStr>) -> Result<()> {
 /// Maps an `anyhow::Error` to an appropriate exit code while printing a
 /// user-facing message.
 fn handle_error(printer: &Printer, err: anyhow::Error) -> i32 {
-    // The compatibility report already contains the failure diagnostics. Keep
-    // JSON stdout as one checked report instead of appending a second object.
+    // Commands that already emitted a checked JSON report on stdout return
+    // AlreadyReported or CompatibilityFailure so we never append a second JSON
+    // object.
+    if let Some(CliError::AlreadyReported { exit_code }) = err.downcast_ref::<CliError>() {
+        return *exit_code;
+    }
     if err
         .downcast_ref::<commands::ability::CompatibilityFailure>()
         .is_some()
@@ -630,7 +655,10 @@ mod tests {
         assert!(current.command.is_runtime_internal());
         assert!(matches!(
             result.command,
-            aos_package_manager::PackageCommand::DeploymentResult { generation: 7, .. }
+            ApmCommand::Package(aos_package_manager::PackageCommand::DeploymentResult {
+                generation: 7,
+                ..
+            })
         ));
         assert!(
             ApmCli::try_parse_from([
@@ -660,7 +688,7 @@ mod tests {
         for args in [
             ["aos", "image", "list", "--registry", "core"].as_slice(),
             ["aos", "build", "bash"].as_slice(),
-            ["aos", "system", "image"].as_slice(),
+            ["aos", "show", "bash"].as_slice(),
         ] {
             let cli = parse(args);
             assert!(

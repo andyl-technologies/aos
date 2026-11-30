@@ -72,7 +72,7 @@ pub async fn run(command: &ImageCommand, printer: &Printer) -> Result<()> {
             if printer.json_if_active(&serde_json::to_value(&images)?) {
                 return Ok(());
             }
-            print_image_table(&images);
+            print_image_table(&images, printer);
             Ok(())
         }
         ImageCommand::Show(args) => {
@@ -92,7 +92,7 @@ pub async fn run(command: &ImageCommand, printer: &Printer) -> Result<()> {
             .await?;
             activity.finish();
             if !printer.json_if_active(&serde_json::to_value(&image)?) {
-                print_image_details(&image);
+                print_image_details(&image, printer);
             }
             Ok(())
         }
@@ -680,14 +680,14 @@ fn print_download_result(
     Ok(())
 }
 
-fn print_image_table(images: &[SystemImage]) {
-    println!(
-        "{:<20} {:<8} {:<7} {:<24} {:>10}  {:<9} {:<10}",
-        "RELEASE", "ARCH", "FORMAT", "TARGETS", "SIZE", "RELEASE", "BOOT"
-    );
+fn print_image_table(images: &[SystemImage], printer: &Printer) {
+    printer.header(&format!(
+        "{:<20} {:<8} {:<7} {:<24} {:>10}  {:<12} {:<10}",
+        "RELEASE", "ARCH", "FORMAT", "TARGETS", "SIZE", "VERIFICATION", "BOOT"
+    ));
     for image in images {
-        println!(
-            "{:<20} {:<8} {:<7} {:<24} {:>10}  {:<9} {:<10}",
+        printer.plain(&format!(
+            "{:<20} {:<8} {:<7} {:<24} {:>10}  {:<12} {:<10}",
             image.release,
             image.architecture,
             image.format,
@@ -695,31 +695,28 @@ fn print_image_table(images: &[SystemImage]) {
             human_bytes(image.byte_size),
             image.release_verification,
             image.boot_verification,
-        );
+        ));
     }
 }
 
-fn print_image_details(image: &SystemImage) {
-    println!("{} {}", image.package, image.release);
-    println!("  Architecture       {}", image.architecture);
-    println!("  Format             {}", image.format);
-    println!(
-        "  Targets            {}",
-        image.compatible_targets.join(", ")
-    );
-    println!("  Download size      {}", human_bytes(image.byte_size));
-    println!("  Release signature  {}", image.release_verification);
-    println!("  Boot payload       {}", image.boot_verification);
-    println!("  SHA-256            {}", image.sha256);
+fn print_image_details(image: &SystemImage, printer: &Printer) {
+    printer.header(&format!("{} {}", image.package, image.release));
+    printer.kv("Architecture", &image.architecture);
+    printer.kv("Format", &image.format);
+    printer.kv("Targets", &image.compatible_targets.join(", "));
+    printer.kv("Download size", &human_bytes(image.byte_size));
+    printer.kv("Release signature", &image.release_verification);
+    printer.kv("Boot payload", &image.boot_verification);
+    printer.kv("SHA-256", &image.sha256);
     if !image.store_path.is_empty() {
-        println!("  Store path         {}", image.store_path);
-        println!("  NAR hash           {}", image.nar_hash);
-        println!("  NAR size           {}", human_bytes(image.nar_size));
+        printer.kv("Store path", &image.store_path);
+        printer.kv("NAR hash", &image.nar_hash);
+        printer.kv("NAR size", &human_bytes(image.nar_size));
         if let Some(cache) = image.cache_urls.first() {
-            println!("  Cache              {cache}");
+            printer.kv("Cache", cache);
         }
     }
-    println!("  Filename           {}", image.filename);
+    printer.kv("Filename", &image.filename);
 }
 
 fn partial_path(output: &Path) -> Result<PathBuf> {

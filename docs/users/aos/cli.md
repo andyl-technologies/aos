@@ -32,7 +32,7 @@ registry-authoring tools are host-side programs. From a repository checkout,
 run `aos` through the flake:
 
 ```sh
-nix run . -- describe
+nix run . -- show
 nix run . -- test eval
 ```
 
@@ -48,12 +48,13 @@ The current repository CLI and bootable-image workflow is supported on
 | Registry search, inspection, and user configuration | Supported | Supported | Supported |
 | Registry authoring and publication | Supported when required local tools are present | Supported for Darwin package artifacts | Supported |
 | User-profile package operations | Supported for matching platform artifacts and a compatible local store | Supported for Darwin package artifacts and a compatible local store | Supported |
-| `apm ... --system` or `apr --system ...` | Only with an explicit validated `AOS_ROOT` | Only with an explicit validated `AOS_ROOT` | Supported |
+| `apm ... --system` or `apr --system ...` | Only with an explicit validated `AOS_TARGET_ROOT` (or legacy `AOS_ROOT`) | Only with an explicit validated `AOS_TARGET_ROOT` (or legacy `AOS_ROOT`) | Supported |
 | Live activation, evaluation, and boot transitions | Unsupported | Unsupported | Private `aos-package-runtime` only |
 
 System scope fails closed before loading package state. The selected root must
-identify `ID=aos` and provide a numeric `AOS_MODULE_ABI`; live runtime commands
-also require the immutable `/usr/lib/aos/toplevel/os-release` identity.
+identify `ID=aos` and declare a valid Nix store path in
+`AOS_PACKAGE_MODULE_LIBRARY`; live runtime commands also require the immutable
+`/usr/lib/aos/toplevel/os-release` identity.
 
 ## Discover and download system images
 
@@ -74,6 +75,7 @@ aos image download --registry andyl --channel stable \
 Use `--release` instead of `--channel` for an exact signed release, or add
 `--format raw|qcow2|vmdk|vhd` when the target permits several encodings.
 `--package` disambiguates registries that publish more than one sysroot package.
+Add `--system` to read machine-wide registries instead of personal registries.
 Channel resolution uses the client's persisted partition and rollback floor.
 An explicit historical release does not change package tracking or lower that
 floor. Signature verification cannot be disabled for image discovery.
@@ -173,6 +175,19 @@ changing state by adding `--dry-run`. VM state lives under
 image hash, architecture, and requested capacity so a reused name cannot
 silently boot the wrong disk.
 
+Manage local VM state directories with `list`, `stop`, and `rm`:
+
+```sh
+aos vm list
+aos vm stop <name>
+aos vm rm <name>
+```
+
+`aos vm list` reports each VM's state directory, running status, PID,
+architecture, disk size, and base image (add `--json` for structured output).
+`aos vm stop` signals the recorded QEMU process (`--force` sends `SIGKILL`),
+and `aos vm rm` deletes a stopped VM's persistent disk and firmware state.
+
 ## Choose output for people or automation
 
 Global output modes are explicit:
@@ -217,19 +232,27 @@ aos completions zsh > _aos
 aos completions fish > aos.fish
 ```
 
-The generated script covers the `aos` command tree by default. `apm` and `apr`
-have no `completions` subcommand of their own; generate their scripts with
-`--command`:
+The generated script covers the `aos` command tree by default. Generate `apm`
+completions directly with `apm completions`, or generate scripts for any
+installed binary via `aos completions --command`:
 
 ```sh
+apm completions bash > apm.bash
 aos completions bash --command apm > apm.bash
 aos completions bash --command apr > apr.bash
 ```
 
-## Inspect native runtime documentation
+## Inspect documentation
 
-`aos docs` is an alias for `aos doc`. Native artifact inspection works without
-Nix, a checkout, or a network connection:
+`aos docs` is an alias for `aos doc` and exposes four explicit subcommands:
+
+- `aos doc repo [SOURCE] [PATH]` — browse or search Nix repository documentation
+- `aos doc package <NAME|--search QUERY>` — inspect or search installed package documentation
+- `aos doc hub <QUERY> --hub URL --registry SLUG` — search Hub-hosted package documentation
+- `aos doc runtime <FILE>` — render a native runtime documentation or transaction JSON file
+
+Native artifact inspection works without Nix, a checkout, or a network
+connection:
 
 ```sh
 aos docs runtime options.json
@@ -239,12 +262,11 @@ aos docs runtime transaction.json --format html --output execution.html
 
 The input must be an `aos.module.documentation` reference or an
 `aos.package.transaction`. Output defaults to text; global `--json` selects JSON
-unless `--format` is explicit. `--output` writes a file. Runtime mode does not
-accept installed-package, registry, search, or Hub selectors.
+unless `--format` is explicit. `--output` writes a file. `aos doc runtime` and
+`aos ability inspect` share the same text, JSON, and standalone HTML renderers.
 
 See [runtime abilities](runtime-abilities.md) for artifact generation and example
-execution paths. Existing `doc package`, `doc hub`, and `ability` consumers have
-not yet migrated to these native formats.
+execution paths.
 
 ## Verify runtime attestation evidence
 

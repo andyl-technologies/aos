@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::cli::TestCmd;
-use aos_cli_ui::output::Printer;
+use crate::error::CliError;
+use aos_cli_ui::output::{OutputMode, Printer};
 use aos_nix::NixRunner;
 
 const EVAL_SUITE_LIMIT: Duration = Duration::from_secs(120);
@@ -219,8 +220,10 @@ fn run_all(nix: &NixRunner, printer: &Printer, jobs: usize) -> Result<()> {
                 passed += 1;
             }
             Err(err) => {
-                printer.error(&format!("  {label}: FAILED"));
-                if printer.mode() == aos_cli_ui::output::OutputMode::Verbose {
+                if printer.mode() != OutputMode::Json {
+                    printer.error(&format!("  {label}: FAILED"));
+                }
+                if printer.mode() == OutputMode::Verbose {
                     printer.plain(&format!("    {err:#}"));
                 }
                 failures.push(label.to_string());
@@ -241,7 +244,7 @@ fn run_all(nix: &NixRunner, printer: &Printer, jobs: usize) -> Result<()> {
         "failures": failures,
     })) {
         if failed > 0 {
-            anyhow::bail!("{failed} test layer(s) failed");
+            return Err(CliError::AlreadyReported { exit_code: 1 }.into());
         }
         return Ok(());
     }
@@ -391,7 +394,10 @@ fn run_eval_layer(nix: &NixRunner, printer: &Printer, jobs: usize) -> Result<()>
                 "status": "fail",
                 "error": format!("{error:#}"),
             })) {
-                return Err(error);
+                return Err(CliError::AlreadyReported {
+                    exit_code: crate::error::exit_code(&error),
+                }
+                .into());
             }
 
             printer.error("Eval layer FAILED");
@@ -506,7 +512,10 @@ fn run_layer(
                 "status": "fail",
                 "error": format!("{err:#}"),
             })) {
-                return Err(err);
+                return Err(CliError::AlreadyReported {
+                    exit_code: crate::error::exit_code(&err),
+                }
+                .into());
             }
 
             printer.error(&format!("Test layer '{label}' FAILED"));

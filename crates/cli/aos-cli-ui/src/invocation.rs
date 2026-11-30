@@ -1,11 +1,10 @@
 //! Command-prefix helpers shared by the independent CLI entry points.
 //!
 //! Hint messages derive package-manager and registry prefixes from `argv[0]`.
-//! Normalization recognizes `apm` and `apr` through installed wrapper names.
-//!
-//! Unrecognized names retain the legacy `aos package` and `aos package registry`
-//! fallback strings. These values describe the helper's existing behavior;
-//! the independent `aos` parser does not expose those command paths.
+//! Normalization recognizes `apm` and `apr` through installed wrapper names,
+//! and unrecognized binary names default to `apm` / `apm registry` since
+//! package management and registry commands live on the independent `apm` and
+//! `apr` entry points.
 
 use std::path::Path;
 
@@ -40,12 +39,10 @@ fn normalize(raw: &str) -> String {
 }
 
 /// Returns the command users should type to reach package-manager subcommands
-/// (`update`, `remove`, `install`, …), matching how the tool was invoked.
+/// (`update`, `remove`, `install`, ...).
 ///
-/// - invoked as `apm` → `"apm"`
-/// - invoked as `apr` → `"apm"` (the registry-only `apr` cannot run
-///   package-manager commands, so its sibling `apm` is suggested instead)
-/// - anything else (e.g. `aos`) → `"aos package"`
+/// Always returns `"apm"` because package-manager operations live on the
+/// dedicated `apm` entry point.
 ///
 /// Use this for hints that point at package-manager commands. For commands
 /// under the `registry` subtree, use [`package_registry_command`] instead.
@@ -61,19 +58,15 @@ pub fn package_manager_command() -> &'static str {
 }
 
 /// Maps a normalised binary name to its package-manager command prefix.
-fn package_manager_command_for(name: &str) -> &'static str {
-    match name {
-        "apm" | "apr" => "apm",
-        _ => "aos package",
-    }
+fn package_manager_command_for(_name: &str) -> &'static str {
+    "apm"
 }
 
 /// Returns the command users should type to reach `registry` subcommands,
 /// matching how the tool was invoked.
 ///
-/// - invoked as `apr` → `"apr"`
-/// - invoked as `apm` → `"apm registry"`
-/// - anything else (e.g. `aos`) → `"aos package registry"`
+/// - invoked as `apr` -> `"apr"`
+/// - anything else (`apm`, `aos`, wrapper names) -> `"apm registry"`
 ///
 /// Use this when building hint messages so the suggested command echoes the
 /// name the user actually ran. For package-manager commands outside the
@@ -93,8 +86,7 @@ pub fn package_registry_command() -> &'static str {
 fn package_registry_command_for(name: &str) -> &'static str {
     match name {
         "apr" => "apr",
-        "apm" => "apm registry",
-        _ => "aos package registry",
+        _ => "apm registry",
     }
 }
 
@@ -128,15 +120,14 @@ mod tests {
     #[test]
     fn package_manager_command_matches_invocation() {
         assert_eq!(package_manager_command_for("apm"), "apm");
-        // `apr` is registry-only, so package-manager hints fall back to `apm`.
         assert_eq!(package_manager_command_for("apr"), "apm");
-        assert_eq!(package_manager_command_for("aos"), "aos package");
+        assert_eq!(package_manager_command_for("aos"), "apm");
     }
 
     #[test]
     fn package_registry_command_matches_invocation() {
         assert_eq!(package_registry_command_for("apr"), "apr");
         assert_eq!(package_registry_command_for("apm"), "apm registry");
-        assert_eq!(package_registry_command_for("aos"), "aos package registry");
+        assert_eq!(package_registry_command_for("aos"), "apm registry");
     }
 }

@@ -20,7 +20,7 @@ use super::conditional::{
 };
 use super::{
     CacheBackend, ConditionalOutcome, Expectation, ObjectVersion, StaticFileIdentity,
-    add_static_metadata_headers,
+    TransferOptions, add_static_metadata_headers,
 };
 
 /// Filesystem cache backend.
@@ -31,13 +31,25 @@ use super::{
 pub struct FsBackend {
     engine: Arc<TransferEngine>,
     root: PathBuf,
+    transfer: TransferOptions,
 }
 
 impl FsBackend {
     /// Creates a backend rooted at `root`. The directory is created
     /// lazily on first write.
     pub fn new(root: PathBuf, engine: Arc<TransferEngine>) -> Self {
-        Self { engine, root }
+        Self {
+            engine,
+            root,
+            transfer: TransferOptions::default(),
+        }
+    }
+
+    /// Attaches transport and streaming tuning options to this backend.
+    #[must_use]
+    pub fn with_transfer_options(mut self, transfer: TransferOptions) -> Self {
+        self.transfer = transfer;
+        self
     }
 
     /// Builds a `file://` URL for a path relative to the cache root.
@@ -59,6 +71,10 @@ impl FsBackend {
 impl CacheBackend for FsBackend {
     fn transfer_manager(&self) -> Option<&TransferEngine> {
         Some(self.engine.as_ref())
+    }
+
+    fn transfer_options(&self) -> TransferOptions {
+        self.transfer.clone()
     }
 
     async fn exists(&self, relative_path: &str) -> Result<bool> {

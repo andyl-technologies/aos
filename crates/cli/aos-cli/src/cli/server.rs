@@ -1,14 +1,28 @@
 //! Arguments for `aos token` — server-side provisioning-token management.
 //!
-//! `TokenCmd` defines the lifecycle operations on provisioning tokens
-//! (`create`, `list`, `revoke`, `rotate`). These run against a local
-//! `aos serve` instance over its trusted bootstrap Unix socket, so no
-//! authentication flags are needed.
+//! `TokenArgs` and `TokenCmd` define the lifecycle operations on local
+//! `aos serve` provisioning tokens (`create`, `list`, `revoke`, `rotate`)
+//! over the daemon's trusted bootstrap Unix socket. For Hub API personal
+//! access tokens, use `aos hub access-token`.
 //!
 //! Doc comments here are clap `--help` text; the implementation lives in
 //! `commands::token`.
 
-use clap::Subcommand;
+use std::path::PathBuf;
+
+use clap::{Args, Subcommand};
+
+#[derive(Args)]
+pub struct TokenArgs {
+    /// Path to the aos-serve bootstrap Unix socket (overrides --config)
+    #[arg(long, env = "AOS_BOOTSTRAP_SOCKET", global = true)]
+    pub socket: Option<PathBuf>,
+    /// Path to serve.toml to read [bootstrap].socket from
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: TokenCmd,
+}
 
 #[derive(Subcommand)]
 pub enum TokenCmd {

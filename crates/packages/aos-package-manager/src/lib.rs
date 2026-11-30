@@ -22,6 +22,7 @@ pub mod boot_configuration;
 mod cancellation;
 pub use cancellation::AbilityCancellationGuard;
 pub mod clean;
+pub(crate) mod confirm;
 use aos_registry_client::config;
 pub mod config_eval;
 pub mod config_trust;
@@ -115,9 +116,10 @@ pub const ENVIRONMENT_HELP: &str = "Environment:
                          the user and system profile scopes. Must be an
                          absolute path; intended for development on non-AOS
                          hosts.
-  AOS_ROOT               Override the AOS root filesystem. System-scope APM
-                         state is written under <AOS_ROOT>/var/lib/apm, and
-                         Nix commands use the AOS_ROOT-relative store.";
+  AOS_TARGET_ROOT        Override the AOS target root filesystem (legacy
+                         fallback: AOS_ROOT). System-scope APM state is written
+                         under <AOS_TARGET_ROOT>/var/lib/apm, and Nix commands
+                         use the target-relative store.";
 
 /// Package-consumer operations implemented for `apm`.
 #[derive(Subcommand)]
@@ -333,7 +335,7 @@ pub enum PackageCommand {
         #[arg(long)]
         platform: Option<String>,
         /// Hub access token
-        #[arg(long, env = "AOS_TOKEN", requires = "hub")]
+        #[arg(long, env = "AOS_TOKEN", hide_env_values = true, requires = "hub")]
         token: Option<String>,
         /// Read the system package profile instead of the user profile
         #[arg(long)]
@@ -514,7 +516,7 @@ pub enum DocumentationCommand {
         #[arg(long, requires = "hub")]
         registry: Option<String>,
         /// Hub access token for private registries
-        #[arg(long, env = "AOS_TOKEN", requires = "hub")]
+        #[arg(long, env = "AOS_TOKEN", hide_env_values = true, requires = "hub")]
         token: Option<String>,
         /// Search the system package profile instead of the user profile
         #[arg(long)]
@@ -543,7 +545,7 @@ pub enum DocumentationCommand {
         #[arg(long, requires = "hub")]
         registry: Option<String>,
         /// Hub access token for private registries
-        #[arg(long, env = "AOS_TOKEN", requires = "hub")]
+        #[arg(long, env = "AOS_TOKEN", hide_env_values = true, requires = "hub")]
         token: Option<String>,
         /// Read the system package profile instead of the user profile
         #[arg(long)]
@@ -555,7 +557,7 @@ pub enum DocumentationCommand {
         #[arg(long)]
         hub: Option<String>,
         /// Hub access token
-        #[arg(long, env = "AOS_TOKEN", requires = "hub")]
+        #[arg(long, env = "AOS_TOKEN", hide_env_values = true, requires = "hub")]
         token: Option<String>,
     },
     /// Render or install an offline package manpage
@@ -618,7 +620,7 @@ pub enum OptionsCommand {
         #[arg(long, requires = "hub")]
         registry: Option<String>,
         /// Hub access token
-        #[arg(long, env = "AOS_TOKEN", requires = "hub")]
+        #[arg(long, env = "AOS_TOKEN", hide_env_values = true, requires = "hub")]
         token: Option<String>,
         /// Search the system profile
         #[arg(long)]
@@ -638,7 +640,7 @@ pub enum OptionsCommand {
         #[arg(long, requires = "hub")]
         registry: Option<String>,
         /// Hub access token
-        #[arg(long, env = "AOS_TOKEN", requires = "hub")]
+        #[arg(long, env = "AOS_TOKEN", hide_env_values = true, requires = "hub")]
         token: Option<String>,
         /// Search the system profile
         #[arg(long)]
@@ -664,7 +666,7 @@ pub enum OptionsCommand {
         #[arg(long)]
         registry: String,
         /// Hub access token
-        #[arg(long, env = "AOS_TOKEN")]
+        #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
     /// Emit exact option paths for shell and editor completion
@@ -1405,7 +1407,7 @@ async fn run_runtime_config_command(
             Ok(())
         }
         RuntimeConfigCommand::Apply {
-            dry_run,
+            dry_run: apply_dry_run,
             worktree,
             eval_root,
             allow_unprivileged_worktree,
@@ -1414,7 +1416,7 @@ async fn run_runtime_config_command(
                 worktree,
                 eval_root,
                 *allow_unprivileged_worktree,
-                *dry_run,
+                dry_run || *apply_dry_run,
                 printer,
             )
             .await
@@ -1756,6 +1758,7 @@ pub async fn run(
                 sysroot::upgrade_system(
                     &config,
                     dry_run,
+                    yes,
                     parse_system_transition_mode(transition.reboot),
                     transition.drain,
                     printer,
