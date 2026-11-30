@@ -4,14 +4,15 @@
 //! freezes the retention policy, mutation epoch, root set, topology, and
 //! placement inventory before the destructive apply control is rendered.
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::app::refresh;
 use crate::components::{InlineError, ReviewedPlanCard, StatusBadge};
+use crate::formatting::format_utc_timestamp;
 use crate::mutation::{
     container_gc_plan_is_applicable, effective_container_retention_version, idempotency_key,
-    reviewed_plan_resource_version, PendingPlan,
+    reviewed_plan_resource_version, watch_draft, PendingPlan,
 };
 use crate::transport::ApiClient;
 
@@ -104,12 +105,19 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
     let action = RwSignal::new("begin".to_string());
     let expected_version = RwSignal::new(String::new());
     let status_plan_id = RwSignal::new(String::new());
-    let pending = RwSignal::new(None::<PendingPlan>);
-    let apply_version = RwSignal::new(None::<String>);
+    let pending = RwSignal::new(None::<(PendingPlan, String)>);
     let status = RwSignal::new(None::<aos_hub_api::ContainerRegistryPurgeFence>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let can_manage = client.allows("registry.configure");
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = action.get();
+            let _ = expected_version.get();
+        },
+        pending,
+        error,
+    );
 
     let plan_client = client.clone();
     let plan_registry = registry.clone();
@@ -130,6 +138,7 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
                 return;
             }
         };
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let key = idempotency_key("container-registry-purge-fence");
         let request = aos_hub_api::PlanContainerRegistryPurgeFenceRequest {
@@ -139,7 +148,6 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
             idempotency_key: key.clone(),
         };
         pending.set(None);
-        apply_version.set(None);
         error.set(None);
         busy.set(true);
         spawn_local(async move {
@@ -148,11 +156,11 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
                     match reviewed_plan_resource_version(&response).and_then(|version| {
                         PendingPlan::from_response(response, key).map(|plan| (version, plan))
                     }) {
-                        Ok((version, reviewed)) => {
+                        Ok((version, reviewed)) if draft_epoch.get_untracked() == planned_epoch => {
                             status_plan_id.set(reviewed.plan.plan_id.clone());
-                            apply_version.set(Some(version));
-                            pending.set(Some(reviewed));
+                            pending.set(Some((reviewed, version)));
                         }
+                        Ok(_) => {}
                         Err(detail) => error.set(Some(detail)),
                     }
                 }
@@ -164,9 +172,7 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
 
     let apply_client = client.clone();
     let on_apply = Callback::new(move |()| {
-        let (Some(reviewed), Some(expected_resource_version)) =
-            (pending.get_untracked(), apply_version.get_untracked())
-        else {
+        let Some((reviewed, expected_resource_version)) = pending.get_untracked() else {
             return;
         };
         let client = apply_client.clone();
@@ -185,7 +191,6 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
                         status_plan_id.set(fence.plan_id.clone());
                         status.set(Some(fence));
                         pending.set(None);
-                        apply_version.set(None);
                     }
                     None => error.set(Some("The Hub omitted the purge-fence status.".to_string())),
                 },
@@ -228,7 +233,7 @@ fn ContainerRegistryPurgeFencePanel(client: ApiClient, registry: String) -> impl
                 <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Create purge-fence plan"</button>
             })}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| { pending.set(None); apply_version.set(None); })/> })}
+            {move || pending.get().map(|(reviewed, _)| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
             <div class="compact-list-row"><input prop:value=move || status_plan_id.get() on:input=move |event| status_plan_id.set(event_target_value(&event)) placeholder="Purge-fence plan ID"/><button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_status>"Load status"</button></div>
             {move || status.get().map(|fence| {
                 let blockers = fence.blockers.unwrap_or_default();
@@ -571,7 +576,7 @@ fn ContainerGcPlanDetail(response: aos_hub_api::ContainerGcPlanResponse) -> impl
                 <div><span>"Planned bytes"</span><strong>{format_bytes(run.reclaimable_byte_size)}</strong></div>
                 <div><span>"Placement actions"</span><strong>{run.placement_action_count}</strong></div>
                 <div><span>"Mutation epoch"</span><code>{run.mutation_epoch}</code></div>
-                <div><span>"Expires"</span><strong>{run.expires_at}</strong></div>
+                <div><span>"Expires"</span><strong>{format_utc_timestamp(run.expires_at, "no expiry")}</strong></div>
             </div>
             <code class="digest-block">{run.plan_digest}</code>
             {(!response.blockers.is_empty()).then(|| view! {

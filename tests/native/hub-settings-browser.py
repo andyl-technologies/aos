@@ -1237,8 +1237,24 @@ class HubSettingsSmoke:
         self.check(organization_path is not None, "organization fixture is discoverable")
         self.navigate(organization_path)
         self.assert_settings_page("organization overview")
+        self.check(
+            self.chrome.evaluate(
+                "Array.from(document.querySelectorAll('a'))"
+                ".some(link => link.textContent.includes('New Registry & Frontend Wizard'))"
+            ),
+            "organization overview exposes New Registry & Frontend Wizard CTA",
+        )
         self.toggle_details("details.editor-panel", "organization advanced profile")
         self.screenshot_pair("organization-overview")
+
+        setup_path = organization_path + "/setup"
+        self.navigate(setup_path)
+        self.assert_settings_page("organization setup wizard")
+        self.check(
+            self.chrome.evaluate("document.querySelectorAll('.wizard-stepper .wizard-step').length === 4"),
+            "setup wizard renders all 4 guided steps",
+        )
+        self.screenshot_pair("organization-setup-wizard")
 
         registries_path = organization_path + "/registries"
         self.navigate(registries_path)

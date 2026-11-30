@@ -114,7 +114,7 @@ pub const CONSOLE_ROUTES: &[RouteSpec] = &[
     route("/-/auth/session-token", RouteMethods::Post),
     route("/-/account", RouteMethods::Get),
     route("/-/account/password", RouteMethods::Post),
-    route("/-/reauth", RouteMethods::Post),
+    route("/-/reauth", RouteMethods::GetAndPost),
     route("/-/account/sessions/revoke-all", RouteMethods::Post),
     route("/-/account/passkeys", RouteMethods::Get),
     route("/-/account/passkeys/remove", RouteMethods::Post),
@@ -131,6 +131,8 @@ pub const CONSOLE_ROUTES: &[RouteSpec] = &[
     route("/-/instance/endpoints/new", RouteMethods::Get),
     route("/-/instance/gateways/new", RouteMethods::Get),
     route("/-/caches", RouteMethods::Get),
+    route("/-/caches/{cache}", RouteMethods::Get),
+    route("/-/caches/{cache}/{page}", RouteMethods::Get),
     route("/-/orgs", RouteMethods::Get),
     route("/-/orgs/new", RouteMethods::Get),
     route("/-/org/{org}", RouteMethods::Get),
@@ -193,6 +195,8 @@ fn is_management_shell_template(path: &str) -> bool {
             | "/-/instance/endpoints/new"
             | "/-/instance/gateways/new"
             | "/-/caches"
+            | "/-/caches/{cache}"
+            | "/-/caches/{cache}/{page}"
             | "/-/orgs"
             | "/-/orgs/new"
             | "/-/org/{org}"

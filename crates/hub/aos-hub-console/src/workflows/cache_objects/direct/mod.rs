@@ -5,6 +5,6 @@ mod driver;
 pub(crate) mod lifecycle;
 mod source;
 
-pub(crate) use driver::{upload, upload_target};
+pub(crate) use driver::{upload, upload_target, UploadProgress};
 
 pub(crate) use crate::transport::direct_browser_now as browser_now;
