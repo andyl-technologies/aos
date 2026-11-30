@@ -7,6 +7,7 @@
 //! registry epoch and exact placement/binding topology around the read-only
 //! provider walk.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ use aos_hub_db::db::CompleteOciProviderInventory;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::OciProviderInventoryEntryInput;
 use aos_hub_db::db::OciProviderInventoryGenerationRecord;
+use aos_hub_db::db::ReusableOciInventoryEntry;
 use aos_hub_db::db::OCI_GC_INVENTORY_BATCH_SIZE;
 use aos_hub_db::db::OCI_GC_MAX_INVENTORY_KEY_BYTES;
 use aos_hub_db::db::OCI_GC_MAX_INVENTORY_OBJECTS;
@@ -43,13 +45,11 @@ const MAX_OCI_INVENTORY_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_PLACEMENTS_PER_PASS: usize = 100;
 const INVENTORY_CLAIM_LEASE_SECONDS: i64 = 60 * 60;
 
-// One listing page is one provider object. An `InventoryObjectContinuation`
-// binds to the page's requested cursor and the object key, and a page's
-// entries are appended only once every object on it is hashed, so a larger
-// page would force a dispatch that stops mid-object either to rehash its
-// finished siblings or to skip them. The listing is scoped to the blob
-// namespace, so every page is a blob rather than a binary-cache or git key.
-const INVENTORY_PAGE_SIZE: usize = 1;
+// Provider listing page size for blob-scoped inventories. Using 16 objects per
+// page amortizes provider listing and DB checkpoint overhead across batches
+// while keeping each page small enough for bounded Worker dispatches and
+// partial-object resumption.
+const INVENTORY_PAGE_SIZE: usize = 16;
 
 // A durable provider cursor is meaningful only for the listing prefix that
 // produced it. The tag records that the cursor came from a blob-scoped
@@ -67,8 +67,8 @@ const MAX_STORED_PROVIDER_CURSOR_BYTES: usize = 512;
 pub const NATIVE_OCI_INVENTORY_DISPATCH_BUDGET: OciInventoryDispatchBudget =
     OciInventoryDispatchBudget {
         max_pages: 16,
-        max_objects: 16,
-        max_chunks: 16,
+        max_objects: 256,
+        max_chunks: 64,
         max_chunk_bytes: 16 * 1024 * 1024,
         max_bytes: 256 * 1024 * 1024,
         max_duration: Duration::from_secs(60),
@@ -78,8 +78,8 @@ pub const NATIVE_OCI_INVENTORY_DISPATCH_BUDGET: OciInventoryDispatchBudget =
 pub const WORKER_OCI_INVENTORY_DISPATCH_BUDGET: OciInventoryDispatchBudget =
     OciInventoryDispatchBudget {
         max_pages: 4,
-        max_objects: 4,
-        max_chunks: 8,
+        max_objects: 64,
+        max_chunks: 16,
         max_chunk_bytes: 8 * 1024 * 1024,
         max_bytes: 64 * 1024 * 1024,
         max_duration: Duration::from_secs(30),
@@ -108,7 +108,7 @@ impl OciInventoryDispatchBudget {
             self.max_pages > 0
                 && self.max_pages <= OCI_GC_MAX_INVENTORY_OBJECTS
                 && self.max_objects > 0
-                && self.max_objects <= self.max_pages
+                && self.max_objects <= OCI_GC_MAX_INVENTORY_OBJECTS
                 && self.max_chunks > 0
                 && self.max_chunk_bytes > 0
                 && self.max_chunk_bytes <= self.max_bytes
@@ -166,7 +166,13 @@ impl InventoryDispatchTracker {
     }
 
     fn can_list_page(&self) -> bool {
-        self.pages < self.limits.max_pages && self.remaining_duration().is_some()
+        self.pages < self.limits.max_pages
+            && self.objects < self.limits.max_objects
+            && self.remaining_duration().is_some()
+    }
+
+    fn remaining_objects(&self) -> usize {
+        self.limits.max_objects.saturating_sub(self.objects)
     }
 
     fn record_page(&mut self) {
@@ -837,8 +843,26 @@ impl OciProviderInventoryController {
         // a fresh generation.
         provider_cursor_for_listing(generation.provider_cursor.as_deref())?;
 
-        let page_limit = INVENTORY_PAGE_SIZE.min(OCI_GC_INVENTORY_BATCH_SIZE);
-        let page_bound = listing_page_bound(page_limit);
+        // Look up the placement's latest completed inventory head once so
+        // unchanged blobs on the same binding/write-spec/write-revision can
+        // reuse their previously verified SHA-256 digests instead of being
+        // re-hashed on every periodic inventory cycle.
+        let prior_head_id = self
+            .db
+            .oci_provider_inventory_head(generation.placement_id)
+            .await?
+            .filter(|head| {
+                head.id != generation.id
+                    && head.binding_id == generation.binding_id
+                    && head.binding_write_revision == generation.binding_write_revision
+                    && head.placement_write_spec_version == generation.placement_write_spec_version
+            })
+            .map(|head| head.id);
+
+        let max_page_limit = INVENTORY_PAGE_SIZE
+            .min(OCI_GC_INVENTORY_BATCH_SIZE)
+            .min(dispatch.limits.max_objects);
+        let page_bound = listing_page_bound(max_page_limit);
         let mut cursor = generation.provider_cursor.clone();
         let mut checkpoint_ordinal = generation.checkpoint_ordinal;
         let mut pages = usize::try_from(checkpoint_ordinal)
@@ -870,6 +894,11 @@ impl OciProviderInventoryController {
                     INVENTORY_CLAIM_LEASE_SECONDS,
                 )
                 .await?;
+            let page_limit = if active_generation.object_progress.is_some() {
+                max_page_limit
+            } else {
+                max_page_limit.min(dispatch.remaining_objects())
+            };
             // The durable checkpoint and the object continuation both carry
             // the tagged cursor; only the provider call sees the raw one.
             let requested_cursor = cursor.clone();
@@ -892,13 +921,28 @@ impl OciProviderInventoryController {
             if let Some(saved) = &active_generation.object_progress {
                 saved.validate_for(&active_generation)?;
                 anyhow::ensure!(
-                    page.paths.as_slice() == [saved.object.object_key.as_str()]
+                    page.paths
+                        .iter()
+                        .any(|path| path == &saved.object.object_key)
                         && next_cursor == saved.next_provider_cursor,
-                    "OCI inventory sole provider page changed during continuation"
+                    "OCI inventory provider page changed during continuation"
                 );
                 object = Some(saved.object.clone());
             }
-            let mut page_entries = Vec::new();
+
+            let reusable_entries = match prior_head_id.as_deref() {
+                Some(head_id) if !page.paths.is_empty() => self
+                    .db
+                    .list_reusable_oci_provider_inventory_entries(head_id, &page.paths)
+                    .await?
+                    .into_iter()
+                    .map(|entry| (entry.object_key.clone(), entry))
+                    .collect::<BTreeMap<_, _>>(),
+                _ => BTreeMap::new(),
+            };
+
+            let single_object_page = page.paths.len() == 1;
+            let mut page_entries = Vec::with_capacity(page.paths.len());
             for path in &page.paths {
                 budget.record(path)?;
                 anyhow::ensure!(
@@ -909,52 +953,91 @@ impl OciProviderInventoryController {
                 let object_digest = canonical_oci_blob_digest(path)?
                     .context("provider listing returned a key outside the OCI blob namespace")?;
                 inventory_budget.record(path)?;
-                let progress = match object.take() {
-                    Some(progress) => {
-                        progress.validate_for(&active_generation, requested_cursor.as_deref())?;
-                        anyhow::ensure!(
-                            progress.object_key == *path
-                                && progress.object_digest == object_digest.to_string(),
-                            "OCI inventory continuation object identity changed"
-                        );
-                        progress
-                    }
-                    None => {
-                        let Some(head) =
-                            before_dispatch_deadline(dispatch, fetch.inventory_head(path)).await?
-                        else {
-                            return Ok(InventoryEnumerationProgress::Continue(None));
-                        };
-                        let head = head
-                            .context("listed OCI provider object disappeared during inventory")?;
-                        let declared_size = u64::try_from(head.size)
-                            .context("OCI provider object size is negative")?;
-                        dispatch.validate_object_size(declared_size)?;
-                        let strong_etag = aos_hub_model::delivery_http::strong_if_match_etag(
-                            &head
-                                .strong_etag
-                                .context("listed OCI provider object has no strong entity tag")?,
-                        )?;
-                        require_inventory_version(
-                            require_provider_version,
-                            head.provider_version.as_deref(),
-                        )?;
-                        let mut selected = InventoryObjectContinuation::initial(
-                            generation.placement_id,
-                            checkpoint_ordinal,
-                            requested_cursor.clone(),
+
+                let resumed_this_path = object
+                    .as_ref()
+                    .is_some_and(|progress| progress.object_key == *path);
+                let progress = if resumed_this_path {
+                    let progress = object
+                        .take()
+                        .context("resumed OCI inventory object progress disappeared")?;
+                    progress.validate_for(&active_generation, requested_cursor.as_deref())?;
+                    anyhow::ensure!(
+                        progress.object_key == *path
+                            && progress.object_digest == object_digest.to_string(),
+                        "OCI inventory continuation object identity changed"
+                    );
+                    progress
+                } else {
+                    // Fast path 1: reuse verified SHA-256 directly from listing
+                    // evidence when `(object_key, provider_version, etag, size)`
+                    // match the latest completed inventory head.
+                    if let Some(listed) = page.evidence.get(path) {
+                        if let Some(reused) = try_reuse_from_listed_evidence(
                             path,
                             object_digest,
-                            declared_size,
-                            strong_etag,
-                            head.provider_version,
-                        )?;
-                        selected.guarded_source = head.guarded_source;
-                        selected.validate()?;
-                        selected
+                            listed,
+                            require_provider_version,
+                            reusable_entries.get(path),
+                            dispatch,
+                        )? {
+                            dispatch.record_object()?;
+                            page_entries.push(reused);
+                            continue;
+                        }
                     }
+
+                    let Some(head) =
+                        before_dispatch_deadline(dispatch, fetch.inventory_head(path)).await?
+                    else {
+                        return Ok(InventoryEnumerationProgress::Continue(object));
+                    };
+                    let head =
+                        head.context("listed OCI provider object disappeared during inventory")?;
+                    let declared_size =
+                        u64::try_from(head.size).context("OCI provider object size is negative")?;
+                    dispatch.validate_object_size(declared_size)?;
+                    let strong_etag = aos_hub_model::delivery_http::strong_if_match_etag(
+                        &head
+                            .strong_etag
+                            .context("listed OCI provider object has no strong entity tag")?,
+                    )?;
+                    require_inventory_version(
+                        require_provider_version,
+                        head.provider_version.as_deref(),
+                    )?;
+
+                    // Fast path 2: reuse verified SHA-256 from HEAD metadata
+                    // when the listing did not carry per-object evidence.
+                    if let Some(reused) = try_reuse_from_identity(
+                        path,
+                        object_digest,
+                        declared_size,
+                        &strong_etag,
+                        head.provider_version.as_deref(),
+                        reusable_entries.get(path),
+                    )? {
+                        dispatch.record_object()?;
+                        page_entries.push(reused);
+                        continue;
+                    }
+
+                    let mut selected = InventoryObjectContinuation::initial(
+                        generation.placement_id,
+                        checkpoint_ordinal,
+                        requested_cursor.clone(),
+                        path,
+                        object_digest,
+                        declared_size,
+                        strong_etag,
+                        head.provider_version,
+                    )?;
+                    selected.guarded_source = head.guarded_source;
+                    selected.validate()?;
+                    selected
                 };
-                if active_generation.object_progress.is_none() {
+
+                if single_object_page && active_generation.object_progress.is_none() {
                     active_generation = self
                         .db
                         .persist_oci_inventory_progress(
@@ -979,6 +1062,7 @@ impl OciProviderInventoryController {
                         dispatch,
                         next_cursor.clone(),
                         progress,
+                        single_object_page,
                     )
                     .await?
                 {
@@ -1014,6 +1098,7 @@ impl OciProviderInventoryController {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn resume_inventory_object(
         &self,
         fetch: &dyn SurfaceFetch,
@@ -1024,6 +1109,7 @@ impl OciProviderInventoryController {
         dispatch: &mut InventoryDispatchTracker,
         next_provider_cursor: Option<String>,
         mut progress: InventoryObjectContinuation,
+        always_persist_progress: bool,
     ) -> Result<InventoryObjectProgress> {
         require_inventory_version(
             require_provider_version,
@@ -1031,21 +1117,45 @@ impl OciProviderInventoryController {
         )?;
         let object_digest = Sha256Digest::parse(&progress.object_digest)?;
         let mut sha_state = progress.sha_state()?;
+        let initial_progress = progress.clone();
+        let resumed_from_continuation = progress.next_offset > 0;
+        // Fresh objects were just HEADed at selection time, and every range
+        // chunk response verifies exact `(total, strong_etag, provider_version,
+        // guarded_source)`. Only a resumed partial continuation needs a single
+        // pre-HEAD before reading its next chunk so mid-dispatch replacements
+        // fail closed before reading replacement bytes.
+        let mut need_resume_pre_head = resumed_from_continuation;
+        let mut chunks_read = 0_usize;
+
         while progress.next_offset < progress.expected_size {
             let remaining = progress
                 .expected_size
                 .checked_sub(progress.next_offset)
                 .context("OCI inventory continuation offset exceeded object size")?;
             let Some(chunk_limit) = dispatch.next_chunk_bytes(remaining) else {
+                if !always_persist_progress && progress.next_offset == 0 {
+                    *generation = self
+                        .persist_progress_for_object(
+                            generation,
+                            &next_provider_cursor,
+                            &initial_progress,
+                            &progress,
+                            inventory_now(started_at),
+                        )
+                        .await?;
+                }
                 return Ok(InventoryObjectProgress::Continue(progress));
             };
-            let Some(head) =
-                before_dispatch_deadline(dispatch, fetch.inventory_head(&progress.object_key))
-                    .await?
-            else {
-                return Ok(InventoryObjectProgress::Continue(progress));
-            };
-            ensure_inventory_identity(head.as_ref(), &progress, "between inventory chunks")?;
+            if need_resume_pre_head {
+                let Some(head) =
+                    before_dispatch_deadline(dispatch, fetch.inventory_head(&progress.object_key))
+                        .await?
+                else {
+                    return Ok(InventoryObjectProgress::Continue(progress));
+                };
+                ensure_inventory_identity(head.as_ref(), &progress, "between inventory chunks")?;
+                need_resume_pre_head = false;
+            }
 
             let heartbeat = inventory_now(started_at);
             *generation = self
@@ -1109,28 +1219,41 @@ impl OciProviderInventoryController {
             sha_state = chunk.sha256_state;
             progress.next_offset = expected_next;
             progress.set_sha_state(&sha_state)?;
-            *generation = self
-                .db
-                .persist_oci_inventory_progress(
-                    generation,
-                    &aos_hub_db::db::OciInventoryProgress {
-                        version: 1,
-                        generation_id: generation.id.clone(),
-                        next_provider_cursor: next_provider_cursor.clone(),
-                        object: progress.clone(),
-                    },
-                    inventory_now(started_at),
-                )
-                .await?;
+            chunks_read = chunks_read.saturating_add(1);
+
+            let tracking_this_object = generation
+                .object_progress
+                .as_ref()
+                .is_some_and(|saved| saved.object.object_key == progress.object_key);
+            if always_persist_progress
+                || tracking_this_object
+                || progress.next_offset < progress.expected_size
+            {
+                *generation = self
+                    .persist_progress_for_object(
+                        generation,
+                        &next_provider_cursor,
+                        &initial_progress,
+                        &progress,
+                        inventory_now(started_at),
+                    )
+                    .await?;
+            }
             dispatch.record_chunk(chunk_len)?;
         }
 
-        let Some(head) =
-            before_dispatch_deadline(dispatch, fetch.inventory_head(&progress.object_key)).await?
-        else {
-            return Ok(InventoryObjectProgress::Continue(progress));
-        };
-        ensure_inventory_identity(head.as_ref(), &progress, "after inventory hashing")?;
+        // Only confirm with a post-hash HEAD when no range chunk response was
+        // observed in this dispatch (for example, a resumed continuation that
+        // was already at EOF).
+        if chunks_read == 0 && resumed_from_continuation {
+            let Some(head) =
+                before_dispatch_deadline(dispatch, fetch.inventory_head(&progress.object_key))
+                    .await?
+            else {
+                return Ok(InventoryObjectProgress::Continue(progress));
+            };
+            ensure_inventory_identity(head.as_ref(), &progress, "after inventory hashing")?;
+        }
         let observed_hash = sha_state.final_digest()?;
         anyhow::ensure!(
             sha_state.total_bytes == progress.expected_size && observed_hash == object_digest,
@@ -1147,6 +1270,113 @@ impl OciProviderInventoryController {
             },
         ))
     }
+
+    async fn persist_progress_for_object(
+        &self,
+        generation: &OciProviderInventoryGenerationRecord,
+        next_provider_cursor: &Option<String>,
+        initial_progress: &InventoryObjectContinuation,
+        current_progress: &InventoryObjectContinuation,
+        now: i64,
+    ) -> Result<OciProviderInventoryGenerationRecord> {
+        let mut active = generation.clone();
+        let needs_initial = match &active.object_progress {
+            None => current_progress.next_offset > 0,
+            Some(saved) => saved.object.object_key != current_progress.object_key,
+        };
+        if needs_initial {
+            active = self
+                .db
+                .persist_oci_inventory_progress(
+                    &active,
+                    &aos_hub_db::db::OciInventoryProgress {
+                        version: 1,
+                        generation_id: active.id.clone(),
+                        next_provider_cursor: next_provider_cursor.clone(),
+                        object: initial_progress.clone(),
+                    },
+                    now,
+                )
+                .await?;
+            if current_progress.next_offset == 0 {
+                return Ok(active);
+            }
+        }
+        self.db
+            .persist_oci_inventory_progress(
+                &active,
+                &aos_hub_db::db::OciInventoryProgress {
+                    version: 1,
+                    generation_id: active.id.clone(),
+                    next_provider_cursor: next_provider_cursor.clone(),
+                    object: current_progress.clone(),
+                },
+                now,
+            )
+            .await
+    }
+}
+
+fn try_reuse_from_listed_evidence(
+    path: &str,
+    object_digest: Sha256Digest,
+    listed: &crate::fetch::SurfaceListedEvidence,
+    require_provider_version: bool,
+    prior: Option<&ReusableOciInventoryEntry>,
+    dispatch: &InventoryDispatchTracker,
+) -> Result<Option<OciProviderInventoryEntryInput>> {
+    let Ok(declared_size) = u64::try_from(listed.size) else {
+        return Ok(None);
+    };
+    dispatch.validate_object_size(declared_size)?;
+    let Ok(strong_etag) = aos_hub_model::delivery_http::strong_if_match_etag(&listed.strong_etag)
+    else {
+        return Ok(None);
+    };
+    if require_inventory_version(require_provider_version, listed.provider_version.as_deref())
+        .is_err()
+    {
+        return Ok(None);
+    }
+    try_reuse_from_identity(
+        path,
+        object_digest,
+        declared_size,
+        &strong_etag,
+        listed.provider_version.as_deref(),
+        prior,
+    )
+}
+
+fn try_reuse_from_identity(
+    path: &str,
+    object_digest: Sha256Digest,
+    declared_size: u64,
+    strong_etag: &str,
+    provider_version: Option<&str>,
+    prior: Option<&ReusableOciInventoryEntry>,
+) -> Result<Option<OciProviderInventoryEntryInput>> {
+    let Some(prior) = prior else {
+        return Ok(None);
+    };
+    let prior_etag = aos_hub_model::delivery_http::strong_if_match_etag(&prior.strong_etag)?;
+    if prior.object_key != path
+        || prior.object_digest != object_digest
+        || prior.observed_hash != object_digest
+        || prior.byte_size != declared_size
+        || prior_etag != strong_etag
+        || prior.provider_version.as_deref() != provider_version
+    {
+        return Ok(None);
+    }
+    Ok(Some(OciProviderInventoryEntryInput {
+        object_key: path.to_string(),
+        object_digest,
+        observed_hash: prior.observed_hash,
+        byte_size: declared_size,
+        strong_etag: strong_etag.to_string(),
+        provider_version: provider_version.map(str::to_string),
+    }))
 }
 
 fn require_inventory_version(required: bool, version: Option<&str>) -> Result<()> {
@@ -1673,6 +1903,8 @@ mod tests {
         requested_ranges: Arc<Mutex<Vec<(u64, u64)>>>,
         evidence_delay_ms: Arc<AtomicU64>,
         evidence_calls: Arc<AtomicUsize>,
+        head_calls: Arc<AtomicUsize>,
+        include_listed_evidence: Arc<std::sync::atomic::AtomicBool>,
         provider_version: Arc<Mutex<Option<String>>>,
         evidence_started: Arc<tokio::sync::Notify>,
     }
@@ -1724,9 +1956,29 @@ mod tests {
                 paths.truncate(limit);
                 paths.last().cloned().unwrap()
             });
+            let mut evidence = BTreeMap::new();
+            if self
+                .include_listed_evidence
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let objects = self.objects.lock().unwrap();
+                let provider_version = self.provider_version.lock().unwrap().clone();
+                for key in &paths {
+                    if let Some(bytes) = objects.get(key) {
+                        evidence.insert(
+                            key.clone(),
+                            crate::fetch::SurfaceListedEvidence {
+                                size: bytes.len() as i64,
+                                strong_etag: format!("\"{}\"", hex::encode(Sha256::digest(bytes))),
+                                provider_version: provider_version.clone(),
+                            },
+                        );
+                    }
+                }
+            }
             Ok(SurfaceListPage {
                 paths,
-                evidence: BTreeMap::new(),
+                evidence,
                 next_cursor,
             })
         }
@@ -1753,6 +2005,7 @@ mod tests {
             &self,
             path: &str,
         ) -> Result<Option<crate::fetch::SurfaceInventoryHead>> {
+            self.head_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.objects.lock().unwrap().get(path).map(|bytes| {
                 crate::fetch::SurfaceInventoryHead {
                     size: bytes.len() as i64,
@@ -1970,6 +2223,8 @@ mod tests {
                 requested_ranges: Arc::new(Mutex::new(Vec::new())),
                 evidence_delay_ms: Arc::new(AtomicU64::new(0)),
                 evidence_calls: Arc::new(AtomicUsize::new(0)),
+                head_calls: Arc::new(AtomicUsize::new(0)),
+                include_listed_evidence: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 provider_version: Arc::new(Mutex::new(None)),
                 evidence_started: Arc::new(tokio::sync::Notify::new()),
             },
@@ -2930,11 +3185,11 @@ mod tests {
         assert!(finished.continuation.is_none());
 
         let prefixes = provider.fetch.requested_prefixes.lock().unwrap().clone();
-        assert_eq!(prefixes.len(), blobs.len());
+        assert_eq!(prefixes.len(), 2);
         assert!(prefixes.iter().all(|prefix| prefix == OCI_BLOB_KEY_PREFIX));
         assert_eq!(
             *provider.fetch.requested_cursors.lock().unwrap(),
-            vec![None, Some(keys[0].clone()), Some(keys[1].clone())]
+            vec![None, Some(keys[0].clone())]
         );
         let generation = db
             .oci_provider_inventory_generation(&active.id)
@@ -2943,7 +3198,7 @@ mod tests {
             .unwrap();
         assert_eq!(generation.state, "complete");
         assert_eq!(generation.object_count, 3);
-        assert_eq!(generation.checkpoint_ordinal, 3);
+        assert_eq!(generation.checkpoint_ordinal, 2);
     }
 
     #[tokio::test]
@@ -3071,6 +3326,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(continuation.provider_cursor, Some(tagged));
+    }
+
+    #[tokio::test]
+    async fn unchanged_blobs_reuse_verified_digests_across_generations_and_skip_pre_heads() {
+        let mut objects = BTreeMap::new();
+        for index in 0..20 {
+            let bytes = format!("reusable-oci-blob-payload-{index:03}").into_bytes();
+            let digest = hex::encode(Sha256::digest(&bytes));
+            objects.insert(format!("{OCI_BLOB_KEY_PREFIX}{digest}"), bytes);
+        }
+        let (db, registry_id, placement, provider) = inventory_fixture(Vec::new(), objects).await;
+        provider
+            .fetch
+            .include_listed_evidence
+            .store(true, Ordering::SeqCst);
+        *provider.fetch.provider_version.lock().unwrap() = Some("upload-v1".into());
+        let controller = OciProviderInventoryController::new(db.clone(), provider.clone());
+        let now = aos_hub_model::clock::now_unix_secs();
+
+        // Generation 1 (cold): 20 blobs listed in 2 pages (16 + 4), each blob
+        // gets 1 initial HEAD + 1 chunk GET (zero redundant per-chunk/post HEADs).
+        let first = controller
+            .run_due("worker", "reuse-gen-1", now, 1)
+            .await
+            .unwrap();
+        assert_eq!((first.attempted, first.completed, first.failed), (1, 1, 0));
+        assert_eq!(provider.fetch.requested_cursors.lock().unwrap().len(), 2);
+        assert_eq!(provider.fetch.head_calls.load(Ordering::SeqCst), 20);
+        assert_eq!(provider.fetch.evidence_calls.load(Ordering::SeqCst), 20);
+
+        // Advance registry epoch so a new inventory generation is due.
+        db.ensure_oci_repository(
+            registry_id,
+            &RepositoryName::parse("epoch-bump-1").unwrap(),
+            now + 10,
+        )
+        .await
+        .unwrap();
+
+        // Generation 2 (warm, identical blobs): all 20 blobs reuse verified
+        // SHA-256 digests directly from listing evidence with 0 new HEADs and
+        // 0 new chunk reads!
+        let second = controller
+            .run_due("worker", "reuse-gen-2", now + 10, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            (second.attempted, second.completed, second.failed),
+            (1, 1, 0)
+        );
+        assert_eq!(provider.fetch.head_calls.load(Ordering::SeqCst), 20);
+        assert_eq!(provider.fetch.evidence_calls.load(Ordering::SeqCst), 20);
+        let head = db
+            .oci_provider_inventory_head(placement.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.object_count, 20);
+
+        // Add 1 brand-new blob and advance epoch: only the 1 new blob is HEADed
+        // and hashed while all 20 unchanged blobs are reused.
+        let new_bytes = b"brand-new-oci-blob-21".to_vec();
+        let new_digest = hex::encode(Sha256::digest(&new_bytes));
+        provider
+            .fetch
+            .objects
+            .lock()
+            .unwrap()
+            .insert(format!("{OCI_BLOB_KEY_PREFIX}{new_digest}"), new_bytes);
+        db.ensure_oci_repository(
+            registry_id,
+            &RepositoryName::parse("epoch-bump-2").unwrap(),
+            now + 20,
+        )
+        .await
+        .unwrap();
+
+        let third = controller
+            .run_due("worker", "reuse-gen-3", now + 20, 1)
+            .await
+            .unwrap();
+        assert_eq!((third.attempted, third.completed, third.failed), (1, 1, 0));
+        assert_eq!(provider.fetch.head_calls.load(Ordering::SeqCst), 21);
+        assert_eq!(provider.fetch.evidence_calls.load(Ordering::SeqCst), 21);
+        let head = db
+            .oci_provider_inventory_head(placement.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.object_count, 21);
     }
 
     mod durable_progress;
