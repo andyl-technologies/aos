@@ -104,6 +104,21 @@ impl OciInventoryProgress {
     pub(super) fn validate_successor(&self, next: &Self) -> Result<()> {
         self.validate()?;
         next.validate()?;
+        if self.object.next_offset == self.object.expected_size
+            && next.object.next_offset == 0
+            && next.object.object_key > self.object.object_key
+        {
+            ensure!(
+                self.version == next.version
+                    && self.generation_id == next.generation_id
+                    && self.next_provider_cursor == next.next_provider_cursor
+                    && self.object.placement_id == next.object.placement_id
+                    && self.object.checkpoint_ordinal == next.object.checkpoint_ordinal
+                    && self.object.provider_cursor == next.object.provider_cursor,
+                "OCI inventory progress changed page identity between objects"
+            );
+            return Ok(());
+        }
         let mut previous = self.clone();
         previous.object.next_offset = next.object.next_offset;
         previous.object.sha_version = next.object.sha_version;
