@@ -84,6 +84,19 @@ impl Default for ProfileStore {
     }
 }
 
+/// Public non-secret summary of one stored Hub profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StoredHubProfileSummary {
+    /// Canonical normalized Hub origin URL.
+    pub origin: String,
+    /// Whether this profile is currently the active default origin.
+    pub active: bool,
+    /// Unix timestamp (seconds) when the cached access JWT expires.
+    pub access_expires_at: i64,
+    /// Unix timestamp (seconds) when the rotating refresh token expires.
+    pub refresh_expires_at: i64,
+}
+
 #[derive(Clone, Debug)]
 struct ResolvedProfile {
     origin: String,
@@ -94,6 +107,70 @@ static ACTIVE_PROFILE: OnceLock<Mutex<Option<ResolvedProfile>>> = OnceLock::new(
 
 fn active_slot() -> &'static Mutex<Option<ResolvedProfile>> {
     ACTIVE_PROFILE.get_or_init(|| Mutex::new(None))
+}
+
+/// Exclusive cross-process advisory file lock guarding `hub-profiles.json`.
+///
+/// Releasing the file descriptor automatically drops the `flock` lock even if
+/// the process exits abnormally.
+struct ProfileFileLock {
+    _file: fs::File,
+}
+
+impl ProfileFileLock {
+    fn lock_for(profile_path: &Path) -> Result<Self> {
+        let parent = profile_path
+            .parent()
+            .context("Hub profile path has no parent")?;
+        create_private_dir(parent)?;
+        let lock_path = parent.join("hub-profiles.lock");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&lock_path)
+            .with_context(|| format!("opening {}", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            set_private_file_permissions(&lock_path)?;
+            rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+                .with_context(|| format!("locking {}", lock_path.display()))?;
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+async fn acquire_profile_lock(profile_path: &Path) -> Result<ProfileFileLock> {
+    let path = profile_path.to_path_buf();
+    tokio::task::spawn_blocking(move || ProfileFileLock::lock_for(&path))
+        .await
+        .context("joining Hub profile lock task")?
+}
+
+/// Refreshes one stored profile under a cross-process advisory lock if its
+/// cached access token is still near expiry after re-reading from disk.
+async fn refresh_profile_if_needed(path: &Path, origin: &str) -> Result<StoredProfile> {
+    let _lock = acquire_profile_lock(path).await?;
+    let mut store = load_store(path)?;
+    let mut profile = store
+        .profiles
+        .get(origin)
+        .cloned()
+        .with_context(|| format!("stored Hub profile '{origin}' is missing"))?;
+    let now = now_secs();
+    if profile.access_expires_at <= now.saturating_add(REFRESH_SKEW_SECS) {
+        let grant = aos_hub_client::refresh_token(origin, &profile.refresh_token)
+            .await
+            .with_context(|| format!("refreshing Hub profile {origin}"))?;
+        update_profile_from_grant(&mut profile, grant, now)?;
+        store.profiles.insert(origin.to_owned(), profile.clone());
+        save_store(path, &store)?;
+    }
+    Ok(profile)
 }
 
 /// Loads the active profile and refreshes it when its access JWT is near expiry.
@@ -107,7 +184,7 @@ pub async fn prepare_active_profile() -> Result<()> {
         replace_active(None)?;
         return Ok(());
     };
-    let mut store = load_store(&path)?;
+    let store = load_store(&path)?;
     let Some(origin) = store.active_origin.clone() else {
         replace_active(None)?;
         return Ok(());
@@ -117,12 +194,7 @@ pub async fn prepare_active_profile() -> Result<()> {
     };
     let now = now_secs();
     if profile.access_expires_at <= now.saturating_add(REFRESH_SKEW_SECS) {
-        let grant = aos_hub_client::refresh_token(&origin, &profile.refresh_token)
-            .await
-            .with_context(|| format!("refreshing Hub profile {origin}"))?;
-        update_profile_from_grant(&mut profile, grant, now)?;
-        store.profiles.insert(origin.clone(), profile.clone());
-        save_store(&path, &store)?;
+        profile = refresh_profile_if_needed(&path, &origin).await?;
     }
     replace_active(Some(ResolvedProfile {
         origin,
@@ -159,10 +231,12 @@ pub async fn prepare_hub_access(hub: Option<&str>, token: Option<&str>) -> Resul
     }
 }
 
-/// Loads and refreshes the active profile only when it matches a registry origin.
+/// Loads and refreshes any stored profile matching `origin`, regardless of
+/// whether `origin` is currently the active default profile.
 ///
-/// An unrelated active profile is deliberately ignored, so a stale AOS Hub
-/// login cannot block anonymous access to a public OCI registry.
+/// When no stored profile exists for `origin`, the in-process active profile is
+/// cleared so anonymous access to public registries is never blocked by an
+/// unrelated login.
 ///
 /// # Errors
 ///
@@ -173,26 +247,92 @@ pub async fn prepare_registry_profile(origin: &str) -> Result<()> {
     let Some(path) = profile_path()? else {
         return replace_active(None);
     };
-    let mut store = load_store(&path)?;
-    if store.active_origin.as_deref() != Some(origin.as_str()) {
-        return replace_active(None);
-    }
+    let store = load_store(&path)?;
     let Some(mut profile) = store.profiles.get(&origin).cloned() else {
-        anyhow::bail!("active Hub profile '{origin}' is missing");
+        return replace_active(None);
     };
     let now = now_secs();
     if profile.access_expires_at <= now.saturating_add(REFRESH_SKEW_SECS) {
-        let grant = aos_hub_client::refresh_token(&origin, &profile.refresh_token)
-            .await
-            .with_context(|| format!("refreshing Hub profile {origin}"))?;
-        update_profile_from_grant(&mut profile, grant, now)?;
-        store.profiles.insert(origin.clone(), profile.clone());
-        save_store(&path, &store)?;
+        profile = refresh_profile_if_needed(&path, &origin).await?;
     }
     replace_active(Some(ResolvedProfile {
         origin,
         access_token: profile.access_token,
     }))
+}
+
+/// Lists all stored Hub profiles without exposing bearer or refresh secrets.
+///
+/// # Errors
+///
+/// Returns an error when the profile store cannot be read or decoded.
+pub fn list_profiles() -> Result<Vec<StoredHubProfileSummary>> {
+    let Some(path) = profile_path()? else {
+        return Ok(Vec::new());
+    };
+    let store = load_store(&path)?;
+    Ok(store
+        .profiles
+        .into_iter()
+        .map(|(origin, profile)| StoredHubProfileSummary {
+            active: store.active_origin.as_deref() == Some(origin.as_str()),
+            origin,
+            access_expires_at: profile.access_expires_at,
+            refresh_expires_at: profile.refresh_expires_at,
+        })
+        .collect())
+}
+
+/// Selects one already-stored Hub profile as the active default origin.
+///
+/// # Errors
+///
+/// Returns an error when `origin` is invalid, no stored profile exists for it,
+/// or the updated profile store cannot be locked and persisted.
+pub fn use_profile(origin: &str) -> Result<String> {
+    let origin = normalize_origin(origin)?;
+    let path = required_profile_path()?;
+    let _lock = ProfileFileLock::lock_for(&path)?;
+    let mut store = load_store(&path)?;
+    let profile = store
+        .profiles
+        .get(&origin)
+        .cloned()
+        .with_context(|| format!("no stored Hub profile for {origin}"))?;
+    store.active_origin = Some(origin.clone());
+    save_store(&path, &store)?;
+    replace_active(Some(ResolvedProfile {
+        origin: origin.clone(),
+        access_token: profile.access_token,
+    }))?;
+    Ok(origin)
+}
+
+/// Removes one stored Hub profile locally without contacting the remote server.
+///
+/// # Errors
+///
+/// Returns an error when `origin` is invalid, no stored profile exists for it,
+/// or the updated profile store cannot be locked and persisted.
+pub fn remove_profile(origin: &str) -> Result<String> {
+    let origin = normalize_origin(origin)?;
+    let path = required_profile_path()?;
+    let _lock = ProfileFileLock::lock_for(&path)?;
+    let mut store = load_store(&path)?;
+    if store.profiles.remove(&origin).is_none() {
+        anyhow::bail!("no stored Hub profile for {origin}");
+    }
+    if store.active_origin.as_deref() == Some(origin.as_str()) {
+        store.active_origin = store.profiles.keys().next().cloned();
+    }
+    save_store(&path, &store)?;
+    replace_active(store.active_origin.as_ref().and_then(|active| {
+        store.profiles.get(active).map(|profile| ResolvedProfile {
+            origin: active.clone(),
+            access_token: profile.access_token.clone(),
+        })
+    }))?;
+    Ok(origin)
 }
 
 /// Persists an interactive device grant and makes its origin active.
@@ -204,6 +344,7 @@ pub async fn prepare_registry_profile(origin: &str) -> Result<()> {
 pub fn install_device_grant(origin: &str, grant: aos_hub_client::TokenGrant) -> Result<i64> {
     let origin = normalize_origin(origin)?;
     let path = required_profile_path()?;
+    let _lock = ProfileFileLock::lock_for(&path)?;
     let mut store = load_store(&path)?;
     let now = now_secs();
     let mut profile = StoredProfile {
@@ -231,7 +372,24 @@ pub fn install_device_grant(origin: &str, grant: aos_hub_client::TokenGrant) -> 
 /// Returns an error when no selected profile exists, revocation fails, or the
 /// updated profile store cannot be persisted.
 pub async fn logout(origin: Option<&str>) -> Result<String> {
+    let (selected, _) = logout_with_options(origin, false).await?;
+    Ok(selected)
+}
+
+/// Removes one stored profile, optionally skipping remote OAuth revocation.
+///
+/// When `local_only` is `true`, the local profile entry is removed even if the
+/// remote Hub is unreachable or retired, returning `(origin, false)`. Otherwise
+/// the refresh credential is revoked remotely first and `(origin, true)` is
+/// returned on success.
+///
+/// # Errors
+///
+/// Returns an error when no selected profile exists, remote revocation fails
+/// while `local_only` is `false`, or the updated store cannot be persisted.
+pub async fn logout_with_options(origin: Option<&str>, local_only: bool) -> Result<(String, bool)> {
     let path = required_profile_path()?;
+    let _lock = acquire_profile_lock(&path).await?;
     let mut store = load_store(&path)?;
     let selected = match origin {
         Some(origin) => normalize_origin(origin)?,
@@ -245,9 +403,14 @@ pub async fn logout(origin: Option<&str>) -> Result<String> {
         .get(&selected)
         .cloned()
         .with_context(|| format!("no stored Hub profile for {selected}"))?;
-    aos_hub_client::revoke_refresh_token(&selected, &profile.refresh_token)
-        .await
-        .with_context(|| format!("revoking Hub profile {selected}"))?;
+    let revoked = if local_only {
+        false
+    } else {
+        aos_hub_client::revoke_refresh_token(&selected, &profile.refresh_token)
+            .await
+            .with_context(|| format!("revoking Hub profile {selected}"))?;
+        true
+    };
 
     store.profiles.remove(&selected);
     if store.active_origin.as_deref() == Some(selected.as_str()) {
@@ -260,7 +423,7 @@ pub async fn logout(origin: Option<&str>) -> Result<String> {
             access_token: profile.access_token.clone(),
         })
     }))?;
-    Ok(selected)
+    Ok((selected, revoked))
 }
 
 /// Resolves explicit connection flags against the prepared active profile.
@@ -427,7 +590,11 @@ fn save_store(path: &Path, store: &ProfileStore) -> Result<()> {
     let parent = path.parent().context("Hub profile path has no parent")?;
     create_private_dir(parent)?;
     let bytes = serde_json::to_vec_pretty(store)?;
-    let temp = parent.join(format!(".hub-profiles.{}.tmp", std::process::id()));
+    let temp = parent.join(format!(
+        ".hub-profiles.{}.{:016x}.tmp",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -530,5 +697,85 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[tokio::test]
+    async fn prepare_registry_profile_uses_non_active_stored_profile_and_profile_lifecycle() {
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _env_guard = ENV_LOCK.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("AOS_CONFIG_HOME");
+        // SAFETY: Serialized by ENV_LOCK within this unit test.
+        unsafe { std::env::set_var("AOS_CONFIG_HOME", temp.path()) };
+
+        let result = async {
+            let now = now_secs();
+            let mut store = ProfileStore::default();
+            store.active_origin = Some("https://hub-a.example".to_string());
+            store.profiles.insert(
+                "https://hub-a.example".to_string(),
+                StoredProfile {
+                    access_token: "token-a".to_string(),
+                    access_expires_at: now + 3600,
+                    refresh_token: "refresh-a".to_string(),
+                    refresh_expires_at: now + 86_400,
+                },
+            );
+            store.profiles.insert(
+                "https://hub-b.example".to_string(),
+                StoredProfile {
+                    access_token: "token-b".to_string(),
+                    access_expires_at: now + 3600,
+                    refresh_token: "refresh-b".to_string(),
+                    refresh_expires_at: now + 86_400,
+                },
+            );
+            save_store(&required_profile_path()?, &store)?;
+
+            // Non-active origin must resolve to its stored token when selected explicitly.
+            prepare_registry_profile("https://hub-b.example/").await?;
+            let (origin, token) = resolve_access(Some("https://hub-b.example"), None)?;
+            assert_eq!(origin, "https://hub-b.example");
+            assert_eq!(token.as_deref(), Some("token-b"));
+
+            // Unstored origin stays anonymous.
+            prepare_registry_profile("https://public.example").await?;
+            let (origin, token) = resolve_access(Some("https://public.example"), None)?;
+            assert_eq!(origin, "https://public.example");
+            assert_eq!(token, None);
+
+            // Profile listing, switching, local logout, and removal.
+            let profiles = list_profiles()?;
+            assert_eq!(profiles.len(), 2);
+            assert!(profiles.iter().any(|p| p.origin == "https://hub-a.example" && p.active));
+
+            use_profile("https://hub-b.example")?;
+            let profiles = list_profiles()?;
+            assert!(profiles.iter().any(|p| p.origin == "https://hub-b.example" && p.active));
+
+            let (logged_out, revoked) =
+                logout_with_options(Some("https://hub-b.example"), true).await?;
+            assert_eq!(logged_out, "https://hub-b.example");
+            assert!(!revoked);
+
+            let remaining = list_profiles()?;
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].origin, "https://hub-a.example");
+            assert!(remaining[0].active);
+
+            remove_profile("https://hub-a.example")?;
+            assert!(list_profiles()?.is_empty());
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+
+        // SAFETY: Serialized by ENV_LOCK within this unit test.
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("AOS_CONFIG_HOME", v),
+                None => std::env::remove_var("AOS_CONFIG_HOME"),
+            }
+        }
+        result.unwrap();
     }
 }

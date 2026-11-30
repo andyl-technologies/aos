@@ -177,9 +177,12 @@ pub(super) async fn binding(printer: &Printer, command: &HubBindingCmd) -> Resul
                 )
                 .await;
             }
+            let name = name
+                .as_deref()
+                .context("binding create requires --name when creating a plan")?;
             let kind = kind
                 .as_deref()
-                .context("storage-binding create requires --kind when creating a plan")?;
+                .context("binding create requires --kind when creating a plan")?;
             match kind {
                 "local-fs" => {
                     if root.is_none() {
@@ -259,7 +262,7 @@ pub(super) async fn binding(printer: &Printer, command: &HubBindingCmd) -> Resul
                 other => anyhow::bail!("unsupported binding kind '{other}'"),
             };
             let spec = hub_types::BindingSpec {
-                name: name.clone(),
+                name: name.to_string(),
                 provider: Some(provider),
             };
             topology_mutation::<

@@ -181,6 +181,55 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
             probe_public_key,
             mutation,
         } => {
+            let client = hub_client(&access.hub, access.token.as_deref()).await?;
+            if mutation.plan_id.is_some() {
+                return topology_mutation::<
+                    _,
+                    hub_types::ApplyEndpointMutationRequest,
+                    hub_types::EndpointResponse,
+                    _,
+                >(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanCreateEndpoint,
+                    HubTopologyMethod::CreateEndpoint,
+                    &hub_types::PlanEndpointMutationRequest::default(),
+                    mutation,
+                    |plan_id, idempotency_key, confirmation_hash| {
+                        hub_types::ApplyEndpointMutationRequest {
+                            plan_id: plan_id.into(),
+                            idempotency_key: idempotency_key.into(),
+                            confirmation_hash: confirmation_hash.into(),
+                        }
+                    },
+                )
+                .await;
+            }
+            let origin = origin
+                .as_deref()
+                .context("endpoint add requires an origin URL when creating a plan")?;
+            let network_policy = network_policy
+                .as_deref()
+                .context("endpoint add requires --network-policy when creating a plan")?;
+            let ingress = ingress
+                .as_deref()
+                .context("endpoint add requires --ingress when creating a plan")?;
+            let listener_provider = listener_provider
+                .as_deref()
+                .context("endpoint add requires --listener-provider when creating a plan")?;
+            let listener_resource_id = listener_resource_id
+                .as_deref()
+                .context("endpoint add requires --listener-resource-id when creating a plan")?;
+            let probe_provider = probe_provider
+                .as_deref()
+                .context("endpoint add requires --probe-provider when creating a plan")?;
+            let probe_signer_secret_ref = probe_signer_secret_ref
+                .as_deref()
+                .context("endpoint add requires --probe-signer-secret-ref when creating a plan")?;
+            let probe_public_key = probe_public_key
+                .as_deref()
+                .context("endpoint add requires --probe-public-key when creating a plan")?;
+
             let (scheme, mut host, effective_port) = parse_delivery_origin(origin)?;
             if scheme == "http" && !acknowledge_cleartext {
                 anyhow::bail!("http endpoints require --acknowledge-cleartext");
@@ -216,8 +265,7 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
                     Ok::<_, anyhow::Error>((id.to_string(), revision.parse::<i64>()?))
                 })
                 .transpose()?
-                .unwrap_or_else(|| (network_policy.clone(), 0));
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                .unwrap_or_else(|| (network_policy.to_string(), 0));
             if let Some(hub_types::endpoint_host::Host::DomainId(hostname)) = host.host.as_mut() {
                 let response: hub_types::DomainResponse = client
                     .call_topology(

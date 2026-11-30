@@ -46,6 +46,37 @@ async fn cache_gc_policy(printer: &Printer, command: &HubCacheGcPolicyCmd) -> Re
             tombstone_retention,
             mutation,
         } => {
+            if mutation.plan_id.is_some() {
+                return cache_plan_mutation::<_, hub_types::GetCacheGcPolicyResponse>(
+                    printer,
+                    access,
+                    cache,
+                    HubTopologyMethod::PlanSetCacheGcPolicy,
+                    HubTopologyMethod::SetCacheGcPolicy,
+                    &hub_types::PlanSetCacheGcPolicyRequest::default(),
+                    mutation,
+                )
+                .await;
+            }
+            let unreferenced_grace = unreferenced_grace
+                .as_deref()
+                .context("cache gc policy set requires --unreferenced-grace when creating a plan")?;
+            let schedule = schedule
+                .as_deref()
+                .context("cache gc policy set requires --schedule when creating a plan")?;
+            let deletion_concurrency = deletion_concurrency
+                .context("cache gc policy set requires --deletion-concurrency when creating a plan")?;
+            let retry_initial = retry_initial
+                .as_deref()
+                .context("cache gc policy set requires --retry-initial when creating a plan")?;
+            let retry_max = retry_max
+                .as_deref()
+                .context("cache gc policy set requires --retry-max when creating a plan")?;
+            let retry_max_attempts = retry_max_attempts
+                .context("cache gc policy set requires --retry-max-attempts when creating a plan")?;
+            let tombstone_retention = tombstone_retention
+                .as_deref()
+                .context("cache gc policy set requires --tombstone-retention when creating a plan")?;
             let mut update_mask = vec![
                 "unreferenced_grace_seconds".into(),
                 "schedule".into(),
@@ -76,11 +107,11 @@ async fn cache_gc_policy(printer: &Printer, command: &HubCacheGcPolicyCmd) -> Re
                 } else {
                     *soft_max_objects
                 },
-                schedule: schedule.clone(),
-                deletion_concurrency: *deletion_concurrency,
+                schedule: schedule.to_string(),
+                deletion_concurrency,
                 retry_initial_seconds: parse_duration_seconds(retry_initial, "--retry-initial")?,
                 retry_max_seconds: parse_duration_seconds(retry_max, "--retry-max")?,
-                retry_max_attempts: *retry_max_attempts,
+                retry_max_attempts,
                 tombstone_retention_seconds: parse_duration_seconds(
                     tombstone_retention,
                     "--tombstone-retention",

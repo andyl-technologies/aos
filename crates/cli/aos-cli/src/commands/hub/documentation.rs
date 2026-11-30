@@ -2,13 +2,15 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::cli::{HubAccessArgs, HubDocumentationCmd};
+use crate::cli::{HubAccessArgs, HubDocumentationCmd, HubDocumentationReporterCmd};
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::topology_read;
+use crate::commands::hub::mutation::{
+    apply_topology_plan, new_idempotency_key, topology_mutation, topology_read,
+};
 use crate::commands::hub::output::print_hub_json;
 use crate::commands::input::read_bounded_file;
 use anyhow::{Context as _, Result};
-use aos_cli_ui::output::{OutputMode, Printer};
+use aos_cli_ui::output::Printer;
 use aos_core::Sha256Digest;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 use aos_module_docs::runtime::deployment::{
@@ -46,8 +48,10 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
                 .identity
                 .as_ref()
                 .context("Hub omitted release ability graph identity")?;
-            if printer.mode() == OutputMode::Json {
-                printer.json(&serde_json::json!({
+            if print_hub_json(
+                printer,
+                "release_ability_graph",
+                serde_json::json!({
                     "identity": {
                         "registry_commit": identity.registry_commit,
                         "release": identity.release,
@@ -55,10 +59,11 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
                         "graph_sha256": identity.graph_sha256,
                     },
                     "graph": graph,
-                }));
-            } else {
-                print_ability_graph(&graph, identity)?;
+                }),
+            ) {
+                return Ok(());
             }
+            print_ability_graph(&graph, identity)?;
             Ok(())
         }
         HubDocumentationCmd::Report {
@@ -173,7 +178,20 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
                 accepted.canonical_json == canonical_json,
                 "Hub changed native reporter assertion bytes"
             );
-            printer.json(&serde_json::json!({"report":report,"authority":accepted.authority,"receivedAt":accepted.received_at,"expiresAt":accepted.expires_at,"liveStateVerified":false}));
+            let payload = serde_json::json!({
+                "report": report,
+                "authority": accepted.authority,
+                "received_at": accepted.received_at,
+                "expires_at": accepted.expires_at,
+                "live_state_verified": false,
+            });
+            if print_hub_json(printer, "ability_deployment_report", payload.clone()) {
+                return Ok(());
+            }
+            printer.success(&format!(
+                "reported deployment overlay for {deployment} (authority={}, expires_at={})",
+                accepted.authority, accepted.expires_at
+            ));
             Ok(())
         }
         HubDocumentationCmd::Search {
@@ -355,6 +373,108 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             println!("{url}");
             Ok(())
         }
+        HubDocumentationCmd::Reporter { command } => match command {
+            HubDocumentationReporterCmd::Configure {
+                access,
+                registry,
+                deployment,
+                principal_kind,
+                principal,
+                enabled,
+                disabled,
+                mutation,
+            } => {
+                let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                if mutation.plan_id.is_some() {
+                    return topology_mutation::<
+                        _,
+                        hub_types::ApplyTopologyPlanRequest,
+                        hub_types::AbilityDeploymentReporter,
+                        _,
+                    >(
+                        printer,
+                        &client,
+                        HubTopologyMethod::PlanConfigureAbilityDeploymentReporter,
+                        HubTopologyMethod::ConfigureAbilityDeploymentReporter,
+                        &hub_types::PlanConfigureAbilityDeploymentReporterRequest::default(),
+                        mutation,
+                        apply_topology_plan,
+                    )
+                    .await;
+                }
+                let registry = registry
+                    .as_deref()
+                    .context("docs reporter configure requires --registry when creating a plan")?;
+                let deployment = deployment
+                    .as_deref()
+                    .context("docs reporter configure requires --deployment when creating a plan")?;
+                let principal_kind = principal_kind.as_deref().context(
+                    "docs reporter configure requires --principal-kind when creating a plan",
+                )?;
+                let principal = principal
+                    .as_deref()
+                    .context("docs reporter configure requires --principal when creating a plan")?;
+                let expected_resource_version = mutation
+                    .if_version
+                    .as_deref()
+                    .filter(|v| !v.is_empty() && *v != "absent")
+                    .map(|v| {
+                        v.parse::<u64>()
+                            .context("--if-version must be an unsigned integer")
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let effective_enabled = if *disabled { false } else { *enabled };
+                topology_mutation::<
+                    _,
+                    hub_types::ApplyTopologyPlanRequest,
+                    hub_types::AbilityDeploymentReporter,
+                    _,
+                >(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanConfigureAbilityDeploymentReporter,
+                    HubTopologyMethod::ConfigureAbilityDeploymentReporter,
+                    &hub_types::PlanConfigureAbilityDeploymentReporterRequest {
+                        registry: registry.to_string(),
+                        deployment: deployment.to_string(),
+                        principal_kind: principal_kind.to_string(),
+                        principal_ref: principal.to_string(),
+                        enabled: effective_enabled,
+                        expected_resource_version,
+                        idempotency_key: new_idempotency_key(),
+                    },
+                    mutation,
+                    apply_topology_plan,
+                )
+                .await
+            }
+            HubDocumentationReporterCmd::Overlay {
+                access,
+                registry,
+                deployment,
+                registry_commit,
+                package,
+                version,
+                platform,
+            } => {
+                let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                topology_read::<_, hub_types::PackageAbilityDeploymentResponse>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::GetPackageAbilityDeployment,
+                    &hub_types::GetPackageAbilityDeploymentRequest {
+                        registry: registry.clone(),
+                        deployment: deployment.clone(),
+                        registry_commit: registry_commit.clone(),
+                        package: package.clone(),
+                        version: version.clone(),
+                        platform: platform.clone(),
+                    },
+                )
+                .await
+            }
+        },
     }
 }
 
@@ -496,11 +616,11 @@ fn print_documentation_response(
     response: &hub_types::GetPackageDocumentationResponse,
 ) -> Result<()> {
     let projection = verify_documentation_response(response)?;
-    if printer.mode() == OutputMode::Json {
-        printer.json(&serde_json::from_slice(&response.canonical_json)?);
-    } else {
-        print!("{}", projection.render_plain());
+    let document: serde_json::Value = serde_json::from_slice(&response.canonical_json)?;
+    if print_hub_json(printer, "package_documentation", document) {
+        return Ok(());
     }
+    print!("{}", projection.render_plain());
     Ok(())
 }
 

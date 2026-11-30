@@ -390,6 +390,8 @@ pub enum HubContainerGcCmd {
         idempotency_key: String,
         #[arg(long)]
         yes: bool,
+        #[command(flatten)]
+        operation: super::HubOperationArgs,
     },
     /// Cancel one unapplied plan so it stops blocking registry deletion
     Cancel {

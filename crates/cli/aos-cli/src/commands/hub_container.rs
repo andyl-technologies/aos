@@ -18,8 +18,8 @@ use crate::cli::{
 };
 
 use super::hub::{
-    container_hub_client, new_idempotency_key, parse_duration_seconds, print_topology_message,
-    topology_mutation, topology_read,
+    confirm_destructive, container_hub_client, new_idempotency_key, parse_duration_seconds,
+    print_or_wait_operation, print_topology_message, topology_mutation, topology_read,
 };
 
 /// Runs one Hub container-administration command.
@@ -926,11 +926,13 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
             confirm_hash,
             idempotency_key,
             yes,
+            operation,
         } => {
-            let client = client(access).await?;
-            if !*yes {
-                anyhow::bail!("--yes is required to apply a reviewed garbage-collection plan");
+            if !confirm_destructive(*yes, "reviewed container garbage-collection plan")? {
+                printer.info("garbage-collection plan application cancelled");
+                return Ok(());
             }
+            let client = client(access).await?;
             let response: hub_types::OperationResponse = client
                 .call_topology(
                     Method::RunContainerGc,
@@ -941,7 +943,7 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
                     },
                 )
                 .await?;
-            print_topology_message(printer, &response)
+            print_or_wait_operation(printer, &client, &response, operation).await
         }
         HubContainerGcCmd::Cancel {
             access,
@@ -973,10 +975,11 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
             idempotency_key,
             yes,
         } => {
-            let client = client(access).await?;
-            if !*yes {
-                anyhow::bail!("--yes is required to requeue a failed garbage-collection action");
+            if !confirm_destructive(*yes, "failed container garbage-collection action requeue")? {
+                printer.info("garbage-collection action requeue cancelled");
+                return Ok(());
             }
+            let client = client(access).await?;
             let response: hub_types::ContainerGcPlacementActionResponse = client
                 .call_topology(
                     Method::RequeueContainerGcPlacementAction,
@@ -1111,8 +1114,9 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
                 idempotency_key,
                 yes,
             } => {
-                if !*yes {
-                    anyhow::bail!("--yes is required to apply a registry purge fence plan");
+                if !confirm_destructive(*yes, "registry purge fence plan application")? {
+                    printer.info("registry purge fence plan application cancelled");
+                    return Ok(());
                 }
                 let client = client(access).await?;
                 topology_read::<_, hub_types::ContainerRegistryPurgeFenceResponse>(
@@ -1205,11 +1209,8 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
                 }
                 "blockers" => {
                     let run_id = run_id.as_deref().context("--run-id is required")?;
-                    if state.is_some()
-                        || pagination.page_size.is_some()
-                        || pagination.page_token.is_some()
-                    {
-                        anyhow::bail!("blocker lists do not accept state or pagination filters");
+                    if state.is_some() {
+                        anyhow::bail!("blocker lists do not accept --state filters");
                     }
                     topology_read::<_, hub_types::ListContainerGcBlockersResponse>(
                         printer,
@@ -1218,6 +1219,8 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
                         &hub_types::ListContainerGcBlockersRequest {
                             registry: registry.clone(),
                             run_id: run_id.to_string(),
+                            page_size: pagination.page_size.unwrap_or_default(),
+                            page_token: pagination.page_token.clone().unwrap_or_default(),
                         },
                     )
                     .await

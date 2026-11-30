@@ -311,7 +311,7 @@ pub(super) fn required_plan_version<'a>(
 /// # Errors
 ///
 /// Returns an error if confirmation requires a terminal or terminal I/O fails.
-pub(super) fn confirm_destructive(yes: bool, action: &str) -> Result<bool> {
+pub(in crate::commands) fn confirm_destructive(yes: bool, action: &str) -> Result<bool> {
     use std::io::{IsTerminal as _, Write as _};
 
     if yes {

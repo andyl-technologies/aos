@@ -1,6 +1,6 @@
 //! Handles hub cache commands and their domain-specific request validation.
 
-use crate::cli::HubCacheCmd;
+use crate::cli::{HubCacheCmd, HubCacheObjectsCmd};
 use crate::commands::hub::cache::gc::cache_gc;
 use crate::commands::hub::cache::integration::{cache_integration, preview_cache_integration};
 use crate::commands::hub::cache::population::{cache_coverage, cache_population};
@@ -250,6 +250,62 @@ pub(in crate::commands::hub) async fn cache(
         }
         HubCacheCmd::Retention { command } => cache_retention(printer, command).await,
         HubCacheCmd::Root { command } => cache_root(printer, command).await,
+        HubCacheCmd::Objects { command } => match command {
+            HubCacheObjectsCmd::Search {
+                access,
+                cache,
+                query,
+                pagination,
+            } => {
+                let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                topology_read::<_, hub_types::SearchCacheResponse>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::SearchCache,
+                    &hub_types::SearchCacheRequest {
+                        cache_id: cache.clone(),
+                        query: query.clone(),
+                        page_size: pagination.page_size.unwrap_or_default(),
+                        page_token: pagination.page_token.clone().unwrap_or_default(),
+                    },
+                )
+                .await
+            }
+            HubCacheObjectsCmd::Show {
+                access,
+                cache,
+                store_hash,
+            } => {
+                let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                topology_read::<_, hub_types::GetCacheObjectResponse>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::GetCacheObject,
+                    &hub_types::GetCacheObjectRequest {
+                        cache_id: cache.clone(),
+                        store_hash: store_hash.clone(),
+                    },
+                )
+                .await
+            }
+            HubCacheObjectsCmd::Closure {
+                access,
+                cache,
+                store_hash,
+            } => {
+                let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                topology_read::<_, hub_types::CacheClosureResponse>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::CacheClosure,
+                    &hub_types::CacheClosureRequest {
+                        cache_id: cache.clone(),
+                        store_hash: store_hash.clone(),
+                    },
+                )
+                .await
+            }
+        },
         HubCacheCmd::Lease { command } => cache_lease(printer, command).await,
         HubCacheCmd::Population { command } => cache_population(printer, command).await,
         HubCacheCmd::Coverage { command } => cache_coverage(printer, command).await,

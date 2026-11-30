@@ -64,6 +64,23 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
             policy,
             mutation,
         } => {
+            if mutation.plan_id.is_some() {
+                return gateway_mutation(
+                    printer,
+                    access,
+                    HubTopologyMethod::PlanCreateGateway,
+                    HubTopologyMethod::CreateGateway,
+                    hub_types::PlanGatewayMutationRequest::default(),
+                    mutation,
+                )
+                .await;
+            }
+            let binding = binding
+                .as_deref()
+                .context("gateway add requires --binding when creating a plan")?;
+            let endpoint = endpoint
+                .as_deref()
+                .context("gateway add requires --endpoint when creating a plan")?;
             if policy.access.is_none() {
                 anyhow::bail!("gateway add requires --access");
             }
@@ -87,7 +104,7 @@ pub(super) async fn gateway(printer: &Printer, command: &HubGatewayCmd) -> Resul
                     Ok::<_, anyhow::Error>((id.to_string(), generation.parse::<i64>()?))
                 })
                 .transpose()?
-                .unwrap_or_else(|| (endpoint.clone(), 0));
+                .unwrap_or_else(|| (endpoint.to_string(), 0));
             gateway_mutation(
                 printer,
                 access,

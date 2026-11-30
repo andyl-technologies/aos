@@ -130,13 +130,13 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
             }
             let kind = kind
                 .as_deref()
-                .context("network-boundary add requires --kind when creating a plan")?;
+                .context("network-policy add requires --kind when creating a plan")?;
             let protected_transport = protected_transport.as_deref().context(
-                "network-boundary add requires --protected-transport when creating a plan",
+                "network-policy add requires --protected-transport when creating a plan",
             )?;
             let probe_location = probe_location
                 .as_deref()
-                .context("network-boundary add requires --probe-location when creating a plan")?;
+                .context("network-policy add requires --probe-location when creating a plan")?;
             match kind {
                 "vpn" | "vpc" | "tunnel" if allowlist_id.is_some() || listener_id.is_some() => {
                     anyhow::bail!("provider network policies reject allowlist/listener options");
@@ -296,7 +296,7 @@ pub(super) async fn network_policy(printer: &Printer, command: &HubNetworkPolicy
                 && probe_location.is_none()
                 && !clear_probe_location
             {
-                anyhow::bail!("network-boundary revise requires at least one changed field");
+                anyhow::bail!("network-policy revise requires at least one changed field");
             }
             if (!client_sans.is_empty() || *clear_client_sans)
                 && trusted_ingress.as_deref() != Some("mtls")
