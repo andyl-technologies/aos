@@ -316,6 +316,57 @@ def exercise(hub, require_assets, serve_only=False):
     hub.check(after.get("routeAdvertisements", []) == before,
               "failed setup and activation leave advertised destinations unchanged")
 
+    def local_cli(command, *arguments):
+        env = {k: v for k, v in hub.environment.items() if k != "AOS_TOKEN"}
+        result = subprocess.run(
+            [hub.client, "--json", "hub", *command.split(), *arguments],
+            capture_output=True, text=True, timeout=60, env=env,
+        )
+        if result.returncode != 0:
+            raise AssertionError(f"{command}: {result.stdout} {result.stderr}")
+        return json.loads(result.stdout)["data"]
+
+    delivery_template = local_cli("delivery template")
+    hub.check(isinstance(delivery_template, dict) and "surface" in delivery_template,
+              "delivery template emits starter intent JSON")
+    pin_template = local_cli("pin-resolution template")
+    hub.check(isinstance(pin_template, dict) and "resolutions" in pin_template,
+              "pin-resolution template emits starter pin-resolution JSON")
+
+    # Multi-Hub profile management: storing a live profile alongside a
+    # different active origin must still authenticate explicit --hub calls.
+    store = {
+        "schema_version": "aos.hub.profiles/v1",
+        "active_origin": "http://127.0.0.1:9",
+        "profiles": {
+            "http://127.0.0.1:9": {
+                "access_token": "expired-other-token",
+                "access_expires_at": 1,
+                "refresh_token": "expired-other-refresh",
+                "refresh_expires_at": 1,
+            },
+            hub.url: {
+                "access_token": hub.token,
+                "access_expires_at": int(time.time()) + 3600,
+                "refresh_token": "unused-refresh-token",
+                "refresh_expires_at": int(time.time()) + 7200,
+            },
+        },
+    }
+    profile.write_text(json.dumps(store))
+    profiles_list = local_cli("profile list")
+    hub.check(len(profiles_list.get("profiles", [])) == 2,
+              "profile list reports all stored Hub profiles")
+    resolved_workflow = local_cli("delivery show", workflow_id, "--hub", hub.url)["workflow"]
+    hub.check(resolved_workflow["workflow_id"] == workflow_id,
+              "explicit --hub resolves its stored profile even when another origin is active")
+    switched = local_cli("profile use", hub.url)
+    hub.check(switched["profile"]["origin"] == hub.url,
+              "profile use switches active Hub origin")
+    shown = local_cli("profile show")
+    hub.check(shown["profile"]["origin"] == hub.url,
+              "profile show reports the active Hub profile")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
