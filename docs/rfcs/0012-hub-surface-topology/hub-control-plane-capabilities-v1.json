@@ -802,22 +802,6 @@
       ],
       "web_method_exceptions": [
         {
-          "method": "PlanCreateContainerRepository",
-          "reason": "Repository creation remains reviewed CLI administration; Distribution push can also create a repository without a browser upload flow."
-        },
-        {
-          "method": "CreateContainerRepository",
-          "reason": "Repository creation remains reviewed CLI administration; Distribution push can also create a repository without a browser upload flow."
-        },
-        {
-          "method": "PlanDeleteContainerRepository",
-          "reason": "Empty-repository deletion remains a reviewed CLI-only administration action in the first console release."
-        },
-        {
-          "method": "DeleteContainerRepository",
-          "reason": "Empty-repository deletion remains a reviewed CLI-only administration action in the first console release."
-        },
-        {
           "method": "GetContainerTag",
           "reason": "ListContainerTags and ResolveContainerTag return the complete tag models used by the browser workflow."
         },
@@ -1241,10 +1225,6 @@
         {
           "method": "GetOrganizationDomain",
           "reason": "ListOrganizationDomains returns the complete claim and verification state rendered by the SSO workflow."
-        },
-        {
-          "method": "ListMemberships",
-          "reason": "Direct scope membership listing is consumed by the CLI and API automation; browser adoption is tracked separately."
         }
       ],
       "methods": [
