@@ -161,16 +161,18 @@ Plan the organization and the binding, review the printed effects, then apply
 each plan:
 
 ```sh
-aos hub org create --slug acme --display-name "Acme" \
-  --plan --idempotency-key plan-org-acme
-aos hub org create \
-  --plan-id '<plan-id>' --confirm-hash '<hash>' --yes
+aos hub org create plan --slug acme --display-name "Acme" \
+  --idempotency-key plan-org-acme
+aos hub org create apply \
+  --plan-id '<plan-id>' --confirm-hash '<hash>' \
+  --idempotency-key apply-org-acme --yes
 
-aos hub binding create --org acme --name primary \
+aos hub binding create plan --org acme --name primary \
   --kind local-fs --root /var/lib/aos-hub/storage \
-  --plan --idempotency-key plan-binding-primary
-aos hub binding create --name primary \
-  --plan-id '<plan-id>' --confirm-hash '<hash>' --yes
+  --idempotency-key plan-binding-primary
+aos hub binding create apply \
+  --plan-id '<plan-id>' --confirm-hash '<hash>' \
+  --idempotency-key apply-binding-primary --yes
 ```
 
 The AOS service sandbox can write under `/var/lib/aos-hub`. A binding elsewhere

@@ -92,7 +92,7 @@ bearer credentials, and no others:
 
 | Credential | Holder | Shape and lifetime |
 |---|---|---|
-| Access token | User or service account | `aos_` plus 40 hex characters; shown once at creation or rotation. A rotated token's old secret remains valid for a one-hour grace period. |
+| Access token | User or service account | `aos_` plus 40 hex characters; shown once at creation. Tokens are retired and replaced by issuing a new token rather than rotated in place. |
 | Access JWT | Client | HS256 JWT minted at `POST /oauth2/token` from a device approval, a refresh credential, or an access token; it lasts one hour. The browser console receives a five-minute one from `POST /-/auth/session-token`. It carries the owner, stable scope, and explicit permission verbs, so request gates decide without a database read. |
 | Refresh credential | CLI login | `aosr_` plus 64 hex characters, returned with the access JWT by the device and refresh grants. It has a 30-day idle and 90-day absolute lifetime, rotates on every refresh, and belongs to a family: reuse of a consumed refresh credential revokes the family. |
 | Session cookie | Browser user | 256-bit opaque secret in `__Host-aos_session` (`Secure; HttpOnly; SameSite=Lax; Path=/`); 7-day idle and 30-day absolute lifetime. A session is sudo-capable for 15 minutes after re-authentication, which destructive operations require. |
