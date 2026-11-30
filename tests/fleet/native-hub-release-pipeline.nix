@@ -766,5 +766,32 @@ in {
       assert rollout_report["phase"] == "rollout", rollout_report
       assert [item["policy_id"] for item in rollout_report["evidence"]] == ["rollout-health"], rollout_report
       publisher.succeed(f"{CURL} -fsS {PRODUCTION}/andyl/main/channels/candidate/00 >/dev/null")
+
+      # Exercise the new release operational porcelain and bundle-bound
+      # journal verification against the live workdir and published artifacts.
+      listed = json.loads(publisher.succeed(
+          f"{AOS} --json maintain release list --config {CONFIG}"
+      ))
+      assert listed["work_root"] == "/var/tmp/release-work-root", listed
+      assert isinstance(listed["releases"], list), listed
+
+      images_template = json.loads(publisher.succeed(
+          f"{AOS} maintain release template images"
+      ))
+      assert isinstance(images_template, list) and images_template, images_template
+
+      publisher.succeed(
+          f"{AOS} maintain release step verify {BUNDLE} {TRUSTED} "
+          "--journal /var/tmp/production-rollout/release-journal.jsonl"
+      )
+      publisher.succeed(textwrap.dedent("""
+          sed 's/"plan_digest":"[^"]*"/"plan_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"/' \
+            /var/tmp/production-rollout/release-journal.jsonl \
+            > /var/tmp/foreign-journal.jsonl
+      """))
+      publisher.fail(
+          f"{AOS} maintain release step verify {BUNDLE} {TRUSTED} "
+          "--journal /var/tmp/foreign-journal.jsonl"
+      )
     '';
 }
