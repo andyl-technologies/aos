@@ -53,6 +53,9 @@ Development builds enable these options by default:
   --[no-]image-cache        Reuse locally materialized development test images
   --[no-]go-cache           Share Go compilation artifacts
   --[no-]bazel-cache        Share Bazel disk action artifacts
+  --[no-]bazel-remote       Inject a running local Bazel REAPI Unix socket (default: auto)
+  --bazel-remote-socket PATH Host Unix socket for local Bazel cache/worker backend
+  --[no-]bazel-remote-exec  Use the local Bazel Unix socket as a remote executor
   --[no-]rust-target-cache  Persist Cargo's target directory
   --[no-]rust-incremental   Enable rustc incremental compilation
   --[no-]accache            Share compiler action artifacts (default on)
@@ -133,9 +136,14 @@ aos_dev_nix_build() {
   local -a command=(nix-build "$aos_dev_root/default.nix")
 
   if [[ $aos_dev_mode == development ]]; then
-    # Only directory caches need a sandbox mount. The Rust incremental flag
-    # also works with Cargo's ordinary per-build target directory.
+    local bazel_remote_active=false
+    if aos_dev_bazel_remote_active; then
+      bazel_remote_active=true
+    fi
+    # Only directory caches and active Unix sockets need a sandbox mount. The
+    # Rust incremental flag also works with Cargo's ordinary per-build target directory.
     if [[ $aos_dev_go_cache == true || $aos_dev_bazel_cache == true || \
+          $bazel_remote_active == true || \
           $aos_dev_rust_target_cache == true || ${aos_dev_accache:-false} == true || ${aos_dev_image_cache:-false} == true ]]; then
       if [[ ${aos_dev_cache_ready:-0} != 1 ]]; then
         aos_dev_cache_check_nix
@@ -153,6 +161,11 @@ aos_dev_nix_build() {
       command+=(--argstr sharedGoCacheDir "$aos_dev_go_cache_path")
     [[ $aos_dev_bazel_cache == true ]] && \
       command+=(--argstr sharedBazelCacheDir "$aos_dev_bazel_cache_path")
+    if [[ $bazel_remote_active == true ]]; then
+      command+=(--argstr sharedBazelRemoteSocket "$aos_dev_bazel_remote_socket_path")
+      [[ ${aos_dev_bazel_remote_exec:-false} == true ]] && \
+        command+=(--arg sharedBazelRemoteExec true)
+    fi
     [[ $aos_dev_rust_target_cache == true ]] && \
       command+=(--argstr sharedRustTargetDir "$aos_dev_rust_cache_path")
     [[ $aos_dev_rust_incremental == true ]] && \

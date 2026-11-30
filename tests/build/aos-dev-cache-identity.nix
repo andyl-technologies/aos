@@ -31,6 +31,15 @@
     inherit system crossSystem;
     sharedBazelCacheDir = "/custom/bazel-cache";
   };
+  bazelRemoteOnly = import ../.. {
+    inherit system crossSystem;
+    sharedBazelRemoteSocket = "/aos-build-cache/bazel-remote.sock";
+  };
+  bazelRemoteExec = import ../.. {
+    inherit system crossSystem;
+    sharedBazelRemoteSocket = "/custom/bazel-remote.sock";
+    sharedBazelRemoteExec = true;
+  };
   rustTargetOnly = import ../.. {
     inherit system crossSystem;
     sharedRustTargetDir = "/custom/rust-cache";
@@ -101,7 +110,22 @@ in
   assert goOnly.pkgs.gopls.GOCACHE == "/custom/go-cache";
   assert !(goOnly.pkgs.envoy ? AOS_BAZEL_DISK_CACHE);
   assert bazelOnly.pkgs.envoy.AOS_BAZEL_DISK_CACHE == "/custom/bazel-cache";
+  assert !(bazelOnly.pkgs.envoy ? AOS_BAZEL_REMOTE_SOCKET);
   assert !(bazelOnly.pkgs.gopls ? GOCACHE);
+  assert !(plain.pkgs.envoy ? AOS_BAZEL_REMOTE_SOCKET);
+  assert !(plain.pkgs.envoy ? AOS_BAZEL_REMOTE_EXEC);
+  assert bazelRemoteOnly.pkgs.envoy.AOS_BAZEL_REMOTE_SOCKET == "/aos-build-cache/bazel-remote.sock";
+  assert !(bazelRemoteOnly.pkgs.envoy ? AOS_BAZEL_REMOTE_EXEC);
+  assert !(bazelRemoteOnly.pkgs.envoy ? AOS_BAZEL_DISK_CACHE);
+  assert !(bazelRemoteOnly.pkgs.gopls ? GOCACHE);
+  assert bazelRemoteExec.pkgs.envoy.AOS_BAZEL_REMOTE_SOCKET == "/custom/bazel-remote.sock";
+  assert bazelRemoteExec.pkgs.envoy.AOS_BAZEL_REMOTE_EXEC == "1";
+  assert builtins.all (name: plain.pkgs.${name}.drvPath == bazelRemoteOnly.pkgs.${name}.drvPath)
+  ["accache" "rust" "go" "llvm" "gcc-libs" "openjdk" "bazel"];
+  assert builtins.all (name: plain.pkgs.${name}.drvPath == bazelRemoteExec.pkgs.${name}.drvPath)
+  ["accache" "rust" "go" "llvm" "gcc-libs" "openjdk" "bazel"];
+  assert !(bazelRemoteOnly.pkgs.bazel ? AOS_BAZEL_REMOTE_SOCKET);
+  assert !(bazelRemoteExec.pkgs.bazel ? AOS_BAZEL_REMOTE_SOCKET);
   assert builtins.match "/custom/rust-cache/aos-[0-9a-f]+" rustTargetOnly.pkgs.aos.CARGO_TARGET_DIR != null;
   assert !(rustTargetOnly.pkgs.aos ? CARGO_INCREMENTAL);
   assert plain.pkgs.rust.drvPath == rustShared.pkgs.rust.drvPath;
