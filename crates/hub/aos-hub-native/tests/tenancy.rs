@@ -54,6 +54,8 @@ async fn app_state(db: Arc<Database>) -> Arc<AppState> {
         route_reservation_keyring: None,
         container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
         release_evidence: None,
+        supervisor: None,
+        maintenance_jobs: None,
     })
 }
 
@@ -338,7 +340,7 @@ async fn static_routes_still_resolve_alongside_catch_all() {
     // healthz, assets, and the RPC method paths win over the catch-all.
     let (status, body) = get(&app, "/healthz", None, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("registries"), "{body}");
+    assert!(body.starts_with("ok"), "{body}");
 
     let (status, _) = get(&app, "/_assets/style.css", None, None).await;
     assert_eq!(status, StatusCode::OK);

@@ -1,12 +1,19 @@
-//! Private per-authority file coordinates and rollback-journal namespace checks.
+//! Private per-authority file coordinates and SQLite WAL/sidecar namespace checks.
 
 use std::fs::{self, Metadata, OpenOptions};
+use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{ensure, Context as _, Result};
 
 use super::HubDataBoundary;
+
+/// Suffix of the single-use clean-shutdown attestation sidecar.
+pub(super) const CLEAN_SHUTDOWN_SUFFIX: &str = ".clean-shutdown";
+
+/// Suffix of the explicit operator journal-rebind sidecar.
+pub(super) const REBIND_SUFFIX: &str = ".rebind";
 
 /// Pinned open-file identity; no journal contents or current head are cached.
 #[derive(Debug, Clone)]
@@ -112,6 +119,93 @@ impl PrivateFile {
         validate_sidecars(&self.path, false)
     }
 
+    pub(super) fn sidecar_path(&self, suffix: &str) -> PathBuf {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    pub(super) fn read_private_sidecar(
+        &self,
+        suffix: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let path = self.sidecar_path(suffix);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                private_regular_file(&metadata)?;
+                ensure!(
+                    metadata.len() <= max_bytes as u64,
+                    "issuer sidecar exceeds size bound"
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)?;
+        let metadata = file.metadata()?;
+        private_regular_file(&metadata)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        ensure!(
+            bytes.len() <= max_bytes,
+            "issuer sidecar exceeds size bound"
+        );
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn write_private_sidecar(&self, suffix: &str, bytes: &[u8]) -> Result<()> {
+        self.validate_current()?;
+        let path = self.sidecar_path(suffix);
+        let parent = self
+            .path
+            .parent()
+            .context("issuer journal requires parent")?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)?;
+        let metadata = file.metadata()?;
+        private_regular_file(&metadata)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY).bits() as i32,
+            )
+            .open(parent)?
+            .sync_all()?;
+        Ok(())
+    }
+
+    pub(super) fn remove_private_sidecar(&self, suffix: &str) -> Result<()> {
+        let path = self.sidecar_path(suffix);
+        let parent = self
+            .path
+            .parent()
+            .context("issuer journal requires parent")?;
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY).bits() as i32,
+            )
+            .open(parent)?
+            .sync_all()?;
+        Ok(())
+    }
+
     pub(super) fn sync_installation(&self) -> Result<()> {
         self.validate_current()?;
         OpenOptions::new()
@@ -213,16 +307,19 @@ fn private_regular_file(metadata: &Metadata) -> Result<()> {
 }
 
 fn validate_sidecars(path: &Path, initializing: bool) -> Result<()> {
-    for suffix in ["-journal", "-wal", "-shm"] {
+    for suffix in [
+        "-journal",
+        "-wal",
+        "-shm",
+        CLEAN_SHUTDOWN_SUFFIX,
+        REBIND_SUFFIX,
+    ] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         let sidecar = PathBuf::from(name);
         match fs::symlink_metadata(&sidecar) {
             Ok(metadata) => {
-                ensure!(
-                    !initializing && suffix == "-journal",
-                    "unexpected issuer journal sidecar"
-                );
+                ensure!(!initializing, "unexpected issuer journal sidecar");
                 private_regular_file(&metadata)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -233,18 +330,31 @@ fn validate_sidecars(path: &Path, initializing: bool) -> Result<()> {
 }
 
 // One authority owns the entire parent directory. This prevents a second
-// installation from using another authority's reserved SQLite sidecar name.
+// installation from using another authority's reserved SQLite or control sidecars.
 fn validate_namespace(path: &Path, initializing: bool) -> Result<()> {
     let parent = path.parent().context("issuer journal requires parent")?;
     let filename = path
         .file_name()
         .context("issuer journal requires filename")?;
-    let mut rollback = filename.to_owned();
-    rollback.push("-journal");
+    let allowed: Vec<std::ffi::OsString> = [
+        "",
+        "-journal",
+        "-wal",
+        "-shm",
+        CLEAN_SHUTDOWN_SUFFIX,
+        REBIND_SUFFIX,
+    ]
+    .into_iter()
+    .map(|suffix| {
+        let mut name = filename.to_owned();
+        name.push(suffix);
+        name
+    })
+    .collect();
     for entry in fs::read_dir(parent)? {
         let name = entry?.file_name();
         ensure!(
-            !initializing && (name == filename || name == rollback),
+            !initializing && allowed.iter().any(|candidate| candidate == &name),
             "issuer journal requires a dedicated private directory"
         );
     }

@@ -270,8 +270,16 @@ fn private_installation_reopens_exact_state_without_hub_sql_or_default_bindings(
         0o600
     );
     assert_eq!(fs::read_dir(&fixture.boundary.hub_root).unwrap().count(), 0);
-    assert!(!PathBuf::from(format!("{}-wal", fixture.path.display())).exists());
-    assert!(!PathBuf::from(format!("{}-shm", fixture.path.display())).exists());
+    // WAL mode keeps sidecar files owner-private when present.
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", fixture.path.display()));
+        if sidecar.exists() {
+            assert_eq!(
+                fs::metadata(&sidecar).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -537,10 +545,14 @@ fn insecure_file_parent_links_sidecars_and_hub_paths_are_refused() {
                 .unwrap();
             }
             5 => {
-                fs::write(PathBuf::from(format!("{}-wal", fixture.path.display())), []).unwrap();
+                let wal = PathBuf::from(format!("{}-wal", fixture.path.display()));
+                fs::write(&wal, []).unwrap();
+                fs::set_permissions(&wal, fs::Permissions::from_mode(0o644)).unwrap();
             }
             _ => {
-                fs::write(PathBuf::from(format!("{}-shm", fixture.path.display())), []).unwrap();
+                let shm = PathBuf::from(format!("{}-shm", fixture.path.display()));
+                let _ = fs::remove_file(&shm);
+                symlink(&fixture.path, &shm).unwrap();
             }
         }
         assert!(fixture.reopen().is_err());

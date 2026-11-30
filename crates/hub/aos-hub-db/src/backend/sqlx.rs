@@ -135,6 +135,7 @@ impl SqlxBackend {
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
         }
+        .busy_timeout(SQLITE_LOCK_RETRY_LIMIT)
         .foreign_keys(true);
 
         let mut pool_options = SqlitePoolOptions::new();
@@ -396,7 +397,9 @@ mod sqlite {
     use super::super::super::dialect::Dialect;
     use super::super::super::value::{Row, Value};
     use super::super::{prepare, CheckedStatement, Statement};
-    use super::begin_sqlite_write;
+    use super::{
+        begin_sqlite_write, sqlite_lock_error, SQLITE_LOCK_RETRY_INTERVAL, SQLITE_LOCK_RETRY_LIMIT,
+    };
 
     /// Binds `params` onto a sqlite query, encoding each [`Value`] in its
     /// native type.
@@ -441,27 +444,49 @@ mod sqlite {
     }
 
     /// Runs a non-`SELECT` statement, returning rows affected.
+    ///
+    /// Retries transient `SQLITE_BUSY` / `SQLITE_LOCKED` rejections before the
+    /// statement can acquire the writer lock.
     pub(super) async fn execute(pool: &SqlitePool, sql: &str, params: &[Value]) -> Result<u64> {
         let (sql, params) = prepare(Dialect::Sqlite, sql, params)?;
-        let result = bind(sqlx::query(&sql), &params)
-            .execute(pool)
-            .await
-            .with_context(|| format!("executing {sql}"))?;
-        Ok(result.rows_affected())
+        let retry_deadline = tokio::time::Instant::now() + SQLITE_LOCK_RETRY_LIMIT;
+        loop {
+            match bind(sqlx::query(&sql), &params).execute(pool).await {
+                Ok(result) => return Ok(result.rows_affected()),
+                Err(error)
+                    if sqlite_lock_error(&error)
+                        && tokio::time::Instant::now() < retry_deadline =>
+                {
+                    tokio::time::sleep(SQLITE_LOCK_RETRY_INTERVAL).await;
+                }
+                Err(error) => return Err(error).with_context(|| format!("executing {sql}")),
+            }
+        }
     }
 
     /// Runs an `INSERT` and returns `last_insert_rowid()` from its result.
+    ///
+    /// Retries transient `SQLITE_BUSY` / `SQLITE_LOCKED` rejections before the
+    /// insert can acquire the writer lock.
     pub(super) async fn execute_insert(
         pool: &SqlitePool,
         sql: &str,
         params: &[Value],
     ) -> Result<i64> {
         let (sql, params) = prepare(Dialect::Sqlite, sql, params)?;
-        let result = bind(sqlx::query(&sql), &params)
-            .execute(pool)
-            .await
-            .with_context(|| format!("executing {sql}"))?;
-        Ok(result.last_insert_rowid())
+        let retry_deadline = tokio::time::Instant::now() + SQLITE_LOCK_RETRY_LIMIT;
+        loop {
+            match bind(sqlx::query(&sql), &params).execute(pool).await {
+                Ok(result) => return Ok(result.last_insert_rowid()),
+                Err(error)
+                    if sqlite_lock_error(&error)
+                        && tokio::time::Instant::now() < retry_deadline =>
+                {
+                    tokio::time::sleep(SQLITE_LOCK_RETRY_INTERVAL).await;
+                }
+                Err(error) => return Err(error).with_context(|| format!("executing {sql}")),
+            }
+        }
     }
 
     /// Runs a `SELECT`/`RETURNING` statement, returning all rows.
@@ -474,9 +499,10 @@ mod sqlite {
         rows.iter().map(decode).collect()
     }
 
-    /// Runs `stmts` inside one sqlite transaction, committing on success.
+    /// Runs `stmts` inside one `BEGIN IMMEDIATE` sqlite transaction, retrying
+    /// writer-lock contention before any statement takes effect.
     pub(super) async fn batch(pool: &SqlitePool, stmts: &[Statement]) -> Result<()> {
-        let mut tx = pool.begin().await.context("beginning sqlite transaction")?;
+        let mut tx = begin_sqlite_write(pool).await?;
         for stmt in stmts {
             let (sql, params) = prepare(Dialect::Sqlite, &stmt.sql, &stmt.params)?;
             bind(sqlx::query(&sql), &params)

@@ -12,7 +12,7 @@ use clap::Parser;
 mod provider_readback;
 
 #[derive(Parser)]
-#[command(name = "aos-hub-provider-readback")]
+#[command(name = "aos-hub-provider-readback", version)]
 struct Cli {
     /// Read the closed selection from an inherited private regular-file descriptor.
     #[arg(long)]
@@ -37,10 +37,10 @@ async fn main() -> std::process::ExitCode {
     {
         Ok(()) => {
             println!("Read-only observations retained; permission and writer closure remain unqualified.");
-            std::process::ExitCode::from(2)
+            std::process::ExitCode::SUCCESS
         }
-        Err(_) => {
-            eprintln!("Read-only provider observation failed or is unknown; retained originals are not retried.");
+        Err(error) => {
+            eprintln!("Read-only provider observation failed: {error:#}");
             std::process::ExitCode::FAILURE
         }
     }

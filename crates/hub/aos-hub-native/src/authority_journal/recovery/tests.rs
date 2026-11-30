@@ -229,3 +229,68 @@ fn copied_format_three_file_refuses_inspection_before_any_review() {
     assert_eq!(std::fs::read(&file.path).unwrap(), before);
     journal.inspect_clock_session(&policy()).unwrap();
 }
+
+#[test]
+fn clean_shutdown_marker_resumes_automatically_once_and_crash_still_fails_closed() {
+    let file = Fixture::new();
+    let journal = initialize(&file);
+    let session = journal.begin_clock_observation_session().unwrap();
+    session.retain_ceiling(clock(110)).unwrap();
+    // Clean shutdown writes the single-use marker and checkpoints WAL.
+    session.mark_clean_shutdown().unwrap();
+    drop(session);
+    drop(journal);
+
+    // Routine clean restart succeeds without offline signed recovery ceremony.
+    let restarted = file.reopen().unwrap();
+    let resumed = restarted.begin_clock_observation_session().unwrap();
+    resumed.retain_ceiling(clock(115)).unwrap();
+
+    // Unclean crash (drop without mark_clean_shutdown) MUST still fail closed!
+    drop(resumed);
+    assert!(restarted.begin_clock_observation_session().is_err());
+}
+
+#[test]
+fn explicit_operator_rebind_admits_migrated_journal_by_uuid() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let file = Fixture::new();
+    let journal = initialize(&file);
+    let session = journal.begin_clock_observation_session().unwrap();
+    session.retain_ceiling(clock(110)).unwrap();
+    session.mark_clean_shutdown().unwrap();
+    drop(session);
+    drop(journal);
+
+    // Simulate disk/host migration: copy the checkpointed journal to a new inode.
+    let migrated = Fixture::new();
+    std::fs::copy(&file.path, &migrated.path).unwrap();
+    std::fs::set_permissions(&migrated.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Without explicit operator rebind, opening fails closed.
+    assert!(migrated.reopen().is_err());
+
+    // Wrong UUID is refused.
+    assert!(AuthorityJournal::rebind_journal(
+        &migrated.path,
+        &migrated.boundary,
+        migrated.marker.clone(),
+        "00000000-0000-5000-8000-000000000000",
+    )
+    .is_err());
+
+    // Matching deterministic UUID rebinds cleanly and permits opening.
+    let expected_uuid = journal_uuid(&migrated.marker).unwrap();
+    let record = AuthorityJournal::rebind_journal(
+        &migrated.path,
+        &migrated.boundary,
+        migrated.marker.clone(),
+        &expected_uuid,
+    )
+    .unwrap();
+    assert_eq!(record.journal_uuid, expected_uuid);
+
+    let reopened = migrated.reopen().unwrap();
+    assert_eq!(reopened.load().unwrap().installation, migrated.marker);
+}
