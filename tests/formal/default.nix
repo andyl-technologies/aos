@@ -2,8 +2,8 @@
 ##!
 ##! Building a model checks every proof, fails on any warning (an unfinished
 ##! proof is one), and runs the model's axiom audit. The sandbox model's
-##! executable then replays its conformance vectors, which an implementation
-##! of the store helper must reproduce. See
+##! executable then replays its conformance vectors, which the runtime's
+##! implementation of each part must reproduce. See
 ##! `docs/engineering/sandbox/formal-model.md`.
 {pkgs}: let
   # Lake's build directory is local state, never model source.
@@ -42,16 +42,28 @@ in {
           grep -E '^info: .*audited [0-9]+ Sandbox declarations$' build.log
 
           mkdir -p "$out"
-          for input in vectors/*.input.json; do
+          # Each directory of vectors is named after the command that replays it.
+          for input in vectors/*/*.input.json; do
+            command=$(basename "$(dirname "$input")")
             name=$(basename "$input" .input.json)
-            .lake/build/bin/sandbox-model update "$input" | jq -S . > actual.json
-            jq -S . "vectors/$name.expected.json" > expected.json
+            expected="vectors/$command/$name.expected.json"
+
+            .lake/build/bin/sandbox-model "$command" "$input" | jq -S . > actual.json
+            jq -S . "$expected" > expected.json
             if ! cmp -s actual.json expected.json; then
-              echo "sandbox model vector $name differs from its expected output" >&2
+              echo "sandbox model vector $command/$name differs from its expected output" >&2
               diff -u expected.json actual.json >&2 || true
               exit 1
             fi
-            echo "$name" >> "$out/vectors"
+            echo "$command/$name" >> "$out/vectors"
+          done
+
+          # An expected file with no input would never be replayed.
+          for expected in vectors/*/*.expected.json; do
+            if [ ! -f "''${expected%.expected.json}.input.json" ]; then
+              echo "sandbox model vector $expected has no input" >&2
+              exit 1
+            fi
           done
 
           grep -E 'audited [0-9]+ Sandbox declarations' build.log > "$out/audit"

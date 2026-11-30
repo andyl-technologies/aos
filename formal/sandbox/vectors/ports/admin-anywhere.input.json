@@ -1,0 +1,20 @@
+{
+  "requests": [
+    {
+      "do": "publish",
+      "admin": true,
+      "id": 1,
+      "loopback": false,
+      "address": 7,
+      "port": 443
+    },
+    {
+      "do": "publish",
+      "admin": true,
+      "id": 1,
+      "loopback": true,
+      "address": 1,
+      "port": 80
+    }
+  ]
+}

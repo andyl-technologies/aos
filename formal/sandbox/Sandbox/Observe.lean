@@ -47,6 +47,8 @@ inductive Sender where
 inductive Body where
   /-- A request, its client, and its outcome. -/
   | request (uid : Nat) (cmd : Command) (response : Response)
+  /-- A change to a sandbox's grants, its client, and its outcome. -/
+  | share (uid : Nat) (id : Nat) (grants : List Grant) (response : Response)
   /-- Anything else: console output, a unit's exit, a reboot. -/
   | text (about : Nat)
 
@@ -74,6 +76,15 @@ def step (pol : Policy) (capacity : Nat) (available : Bool) (peer : Peer) (st : 
        journal := st.journal ++ [⟨.daemon, .request peer.uid cmd result.2⟩] }, result.2)
   else (st, .unavailable)
 
+/-- Changes a sandbox's grants and records the request, under the same rule. -/
+def grant (pol : Policy) (available : Bool) (peer : Peer) (st : State) (id : Nat)
+    (grants : List Grant) : State × Response :=
+  if available then
+    let result := share pol peer st.sys.registry id grants
+    ({ sys := { st.sys with registry := result.1 },
+       journal := st.journal ++ [⟨.daemon, .share peer.uid id grants result.2⟩] }, result.2)
+  else (st, .unavailable)
+
 /-- Anyone else appending an entry. -/
 def emit (st : State) (entry : Entry) : State :=
   { st with journal := st.journal ++ [entry] }
@@ -97,6 +108,15 @@ theorem decision_ignores_journal (sys : System.State) (journal journal' : List E
 
 /-- Without an audit journal no request changes anything. -/
 theorem unavailable_inert : step pol capacity false peer st cmd = (st, .unavailable) := rfl
+
+/-- A change to grants is recorded like any request, moves no slot, and does
+nothing without an audit journal. -/
+theorem grant_records {id : Nat} {grants : List Grant} :
+    (grant pol true peer st id grants).1.journal =
+        st.journal ++ [⟨.daemon, .share peer.uid id grants (grant pol true peer st id grants).2⟩] ∧
+      (grant pol true peer st id grants).1.sys.slots = st.sys.slots ∧
+      grant pol false peer st id grants = (st, .unavailable) :=
+  ⟨rfl, rfl, rfl⟩
 
 /-- An entry from anyone but the daemon is not an audit record, whatever it
 says, and changes no state. -/

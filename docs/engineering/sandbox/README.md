@@ -8,8 +8,8 @@ one CLI.
 
 The design is specified first as a Lean model, which
 [Formal model](formal-model.md) describes. The runtime binaries below are not
-implemented yet; their behavior must match the model's definitions, and the
-store helper must reproduce the model's conformance vectors.
+implemented yet; their behavior must match the model's definitions, and each
+must reproduce the model's conformance vectors for its part.
 
 ## Scope
 

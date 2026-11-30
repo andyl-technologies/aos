@@ -1,0 +1,16 @@
+{"uidLast": 1065535,
+ "uidFirst": 1000000,
+ "projectId": 5000,
+ "gateway": 167772161,
+ "args":
+ ["settingsOff",
+  "keepUnit",
+  {"privateUsers": 1000000},
+  "noNewPrivileges",
+  "dropCapabilities",
+  "denySyscalls",
+  "restrictFamilies",
+  "devicesClosed",
+  {"hostNetns": 1},
+  "initFromStore"],
+ "address": 167772162}

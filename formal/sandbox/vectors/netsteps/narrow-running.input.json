@@ -1,0 +1,40 @@
+{
+  "host": {
+    "chain": [
+      {
+        "to": "external",
+        "address": 900,
+        "port": 443
+      },
+      {
+        "to": "external",
+        "address": 901
+      }
+    ],
+    "link": true,
+    "flows": true,
+    "spec": [
+      {
+        "to": "external",
+        "address": 900,
+        "port": 443
+      },
+      {
+        "to": "external",
+        "address": 901
+      }
+    ]
+  },
+  "steps": [
+    {
+      "step": "narrow",
+      "rules": [
+        {
+          "to": "external",
+          "address": 900,
+          "port": 443
+        }
+      ]
+    }
+  ]
+}

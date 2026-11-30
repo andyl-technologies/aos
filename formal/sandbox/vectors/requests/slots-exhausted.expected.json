@@ -1,0 +1,7 @@
+{"sandboxes":
+ [{"slot": null, "phase": "removed", "owner": 1000, "id": 1, "access": []},
+  {"slot": 1, "phase": "stopped", "owner": 1000, "id": 2, "access": []},
+  {"slot": 0, "phase": "stopped", "owner": 1000, "id": 3, "access": []}],
+ "responses":
+ ["ok", "ok", "exhausted", "exhausted", "ok", "ok", "conflict", "exhausted"],
+ "audit": 8}

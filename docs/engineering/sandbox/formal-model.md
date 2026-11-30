@@ -123,6 +123,7 @@ lists the rest.
 | Theorem | Statement |
 | --- | --- |
 | `step_records`, `step_audit` | Every handled request appends exactly one record naming the kernel-reported client and the outcome, and alters nothing earlier in the trail. |
+| `grant_records` | A change to a sandbox's grants is recorded the same way and moves no slot. |
 | `decision_ignores_journal`, `unavailable_inert` | No decision depends on the journal's contents, and with the audit journal unavailable nothing changes. |
 | `audit_unforgeable` | An entry from anyone but the daemon is not an audit record, whatever it says. |
 
@@ -162,7 +163,7 @@ runtime implementation must check each with a VM test.
 ## Limits
 
 - The theorems are about the model's definitions. The vectors, not a proof,
-  connect them to the implementation.
+  connect them to the implementation, and only on the inputs they list.
 - Kernel, systemd, and Nix behavior is outside the model; it enters only
   through the assumptions above. The kernel's enforcement of the confinement
   profile is one of them: the model fixes which arguments the daemon passes,
@@ -177,26 +178,42 @@ runtime implementation must check each with a VM test.
 
 ## Conformance vectors
 
-`formal/sandbox/vectors/` holds update requests and the model's answers. Each
-`NAME.input.json` lists a store graph and a sandbox's current roots, current
-mounts, and desired roots; `NAME.expected.json` is what
-`sandbox-model update` prints for it:
+`sandbox-model COMMAND INPUT` reads one JSON input and prints the model's
+answer, computed by the definitions the theorems are about.
+`formal/sandbox/vectors/COMMAND/` holds inputs and the model's answers for
+that command: `NAME.input.json` and `NAME.expected.json`.
 
-```text
-input:    {"graph": [{"path": P, "refs": [P, ...]}, ...],
-           "roots": [P, ...], "mounted": [P, ...], "desired": [P, ...]}
-expected: {"target": [P, ...],
-           "actions": [{"op": "addRoot" | "mount" | "unmount" | "dropRoot", "path": P}, ...]}
-       or {"error": "closure" | "plan"}
-```
+| Command | Runtime part that must reproduce it | What a vector fixes |
+| --- | --- | --- |
+| `update` | `aos-sbx-store` | The target closure and the ordered root and mount actions of a store update. |
+| `requests` | `aos-sandboxd` | The response to each of a sequence of requests, and the resulting owners, phases, grants, slots, and audit record count. |
+| `profile` | `aos-sandboxd` | The confinement arguments and the user ID range, project ID, and address of a slot. |
+| `network` | `aos-sbx-net` | The chain a spec renders to and the verdict on each packet. |
+| `netsteps` | `aos-sbx-net` | Which orders of chain, interface, flow, and spec changes are accepted. |
+| `ports` | `aos-sandboxd` | Which publish requests are allowed, denied, or in conflict. |
+| `activation` | `aos-sandboxd` | Which orders of resource creation and teardown are accepted, and what recovery makes of a leftover state. |
+| `attach` | `aos-sbx-bind` | The mount steps that bring one attachment to its wanted state from any state. |
+| `commands` | `aos-sbx-init` | Command numbering, capture accounting, and which records survive each event. |
+| `quota` | `aos-sandboxd` | Which sandboxes are admitted against the disk pool. |
 
-An implementation of the store helper must replay every vector through its
-planner and produce the same actions in the same order. A new vector's expected file is
-generated with `sandbox-model update` and reviewed before it is committed.
+The comment above each command in
+[`Main.lean`](../../../formal/sandbox/Main.lean) gives its input and output
+format. `Main.lean` only translates JSON; every answer comes from a model
+definition.
 
-The confinement profile and the network chain are also pure functions of a
-spec (`Confine.render`, `Net.render`). They have no vectors yet; add them
-when the daemon that must reproduce them is written.
+An implementation replays every vector for its part and must produce the
+same output; where the output is a list of actions or steps, in the same
+order. A vector that expects `{"error": "refused", "step": N}` fixes an order
+the implementation must never perform.
+
+To add a vector, write the input, generate the expected file with
+`sandbox-model COMMAND`, and review it before committing. The vectors cover
+the cases the design depends on; they are examples, and the theorems, not
+the vectors, cover all inputs.
+
+Secrets, exports, and caches have no vectors: their definitions take the
+host's files and trees as parameters, so a vector would only restate its
+input.
 
 ## Building and checking
 
@@ -210,7 +227,7 @@ To iterate, build the Lean package once and run Lake in the project:
 lean=$(nix-build -A pkgs.lean4 --no-out-link)
 cd formal/sandbox
 PATH="$lean/bin:$PATH" lake build
-.lake/build/bin/sandbox-model update vectors/advance-environment.input.json
+.lake/build/bin/sandbox-model update vectors/update/advance-environment.input.json
 ```
 
 ## Changing the model

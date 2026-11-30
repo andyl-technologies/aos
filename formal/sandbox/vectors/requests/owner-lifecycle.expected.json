@@ -1,0 +1,5 @@
+{"sandboxes":
+ [{"slot": null, "phase": "removed", "owner": 1000, "id": 1, "access": []}],
+ "responses":
+ ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "rejected", "conflict"],
+ "audit": 10}

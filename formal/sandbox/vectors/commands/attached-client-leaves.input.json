@@ -1,0 +1,26 @@
+{
+  "events": [
+    {
+      "event": "op",
+      "op": "start"
+    },
+    {
+      "event": "spawn",
+      "detached": false,
+      "limit": 0
+    },
+    {
+      "event": "spawn",
+      "detached": true,
+      "limit": 100
+    },
+    {
+      "event": "drop",
+      "id": 0
+    },
+    {
+      "event": "drop",
+      "id": 1
+    }
+  ]
+}

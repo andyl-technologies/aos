@@ -1,0 +1,10 @@
+{
+  "uidBase": 1000000,
+  "projectBase": 5000,
+  "netBase": 167772160,
+  "slot": 3,
+  "id": 42,
+  "grants": [
+    "fuse"
+  ]
+}
