@@ -8,6 +8,44 @@ use clap::{Args, Subcommand, ValueEnum};
 pub enum VmCommand {
     /// Prepare and run an AOS image with QEMU.
     Run(VmRunArgs),
+    /// List local VM state directories and running status.
+    List(VmListArgs),
+    /// Stop a running local VM by name.
+    Stop(VmStopArgs),
+    /// Remove a stopped local VM's persistent disk and firmware state.
+    #[command(visible_alias = "remove")]
+    Rm(VmRmArgs),
+}
+
+#[derive(Args)]
+pub struct VmListArgs {
+    /// Override the parent directory containing local VM state directories.
+    #[arg(long)]
+    pub state_root: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct VmStopArgs {
+    /// Name of the local VM to stop.
+    pub name: String,
+    /// Explicit VM state directory (overrides default state root lookup).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Send SIGKILL instead of SIGTERM.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Args)]
+pub struct VmRmArgs {
+    /// Name of the local VM to remove.
+    pub name: String,
+    /// Explicit VM state directory (overrides default state root lookup).
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Remove even if the directory is missing expected VM metadata files.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]

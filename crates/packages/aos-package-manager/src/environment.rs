@@ -3,8 +3,8 @@
 //! Portable package and registry operations deliberately work on non-AOS
 //! hosts. Commands that select the system profile or manipulate live runtime
 //! state must first establish the target they are authorized to interpret as
-//! AOS. An explicit `AOS_ROOT` selects an offline root; otherwise the running
-//! root must expose the immutable AOS identity at
+//! AOS. An explicit `AOS_TARGET_ROOT` (or legacy `AOS_ROOT`) selects an offline
+//! root; otherwise the running root must expose the immutable AOS identity at
 //! `/usr/lib/aos/toplevel/os-release`.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -32,15 +32,15 @@ impl RuntimeRequirement {
     /// # Errors
     ///
     /// Returns an error when an AOS-root command has no valid AOS identity,
-    /// when `AOS_ROOT` is empty or relative, or when a live-runtime command is
-    /// redirected to an offline root.
+    /// when `AOS_TARGET_ROOT` / `AOS_ROOT` is empty or relative, or when a
+    /// live-runtime command is redirected to an offline root.
     pub fn validate(self) -> Result<()> {
         match self {
             Self::Portable => Ok(()),
             Self::AosRoot => validate_aos_root(&selected_root()?, false),
             Self::LiveAos => {
-                if env::var_os("AOS_ROOT").is_some() {
-                    bail!("live AOS runtime commands do not accept AOS_ROOT");
+                if let Some((var, _)) = target_root_env() {
+                    bail!("live AOS runtime commands do not accept {var}");
                 }
                 validate_aos_root(Path::new("/"), true)
             }
@@ -57,7 +57,7 @@ impl RuntimeRequirement {
 /// Returns an error for an invalid root override, unreadable identity, malformed
 /// release entries, or paths that cannot be resolved inside the selected root.
 pub(crate) fn os_release() -> Result<Option<aos_module_docs::runtime::OsRelease>> {
-    os_release_in(&selected_root()?, env::var_os("AOS_ROOT").is_some())
+    os_release_in(&selected_root()?, target_root_env().is_some())
 }
 
 fn os_release_in(
@@ -88,18 +88,37 @@ fn os_release_in(
     Ok(None)
 }
 
+/// Reads `AOS_TARGET_ROOT` first, falling back to legacy `AOS_ROOT`.
+fn target_root_env() -> Option<(&'static str, OsString)> {
+    select_target_root_env(env::var_os("AOS_TARGET_ROOT"), env::var_os("AOS_ROOT"))
+}
+
+fn select_target_root_env(
+    target_root: Option<OsString>,
+    legacy_root: Option<OsString>,
+) -> Option<(&'static str, OsString)> {
+    if let Some(value) = target_root {
+        return Some(("AOS_TARGET_ROOT", value));
+    }
+    legacy_root.map(|value| ("AOS_ROOT", value))
+}
+
 /// Resolves the command's AOS root without silently accepting bad overrides.
 fn selected_root() -> Result<PathBuf> {
-    let Some(value) = env::var_os("AOS_ROOT") else {
+    resolve_selected_root(target_root_env())
+}
+
+fn resolve_selected_root(override_var: Option<(&'static str, OsString)>) -> Result<PathBuf> {
+    let Some((var, value)) = override_var else {
         return Ok(PathBuf::from("/"));
     };
     if value.is_empty() {
-        bail!("AOS_ROOT must not be empty");
+        bail!("{var} must not be empty");
     }
 
     let root = PathBuf::from(value);
     if !root.is_absolute() {
-        bail!("AOS_ROOT must be an absolute path: {}", root.display());
+        bail!("{var} must be an absolute path: {}", root.display());
     }
     Ok(root)
 }
@@ -399,5 +418,36 @@ mod tests {
         let release = os_release_in(root.path(), true).unwrap().unwrap();
         assert_eq!(release.name, "Offline OS");
         assert_eq!(release.version, "1.0.0");
+    }
+
+    #[test]
+    fn target_root_env_takes_precedence_over_legacy_aos_root() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+
+        let chosen = super::select_target_root_env(
+            Some(OsString::from("/mnt/target")),
+            Some(OsString::from("/mnt/legacy")),
+        );
+        assert_eq!(
+            super::resolve_selected_root(chosen).unwrap(),
+            PathBuf::from("/mnt/target")
+        );
+
+        let fallback = super::select_target_root_env(None, Some(OsString::from("/mnt/legacy")));
+        assert_eq!(
+            super::resolve_selected_root(fallback).unwrap(),
+            PathBuf::from("/mnt/legacy")
+        );
+
+        let default = super::select_target_root_env(None, None);
+        assert_eq!(
+            super::resolve_selected_root(default).unwrap(),
+            PathBuf::from("/")
+        );
+
+        let relative = super::select_target_root_env(Some(OsString::from("relative/root")), None);
+        let err = super::resolve_selected_root(relative).unwrap_err();
+        assert!(err.to_string().contains("AOS_TARGET_ROOT"));
     }
 }

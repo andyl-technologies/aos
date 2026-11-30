@@ -30,7 +30,7 @@ use tokio::sync::Semaphore;
 use aos_transfer::{TransferEngine, TransferRequest};
 
 use super::{
-    AuthOptions, CacheBackend, IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL,
+    AuthOptions, CacheBackend, IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL, TransferOptions,
     add_static_metadata_headers,
 };
 
@@ -78,6 +78,8 @@ pub struct HttpBackend {
     multipart_v1: AtomicBool,
     /// Aggregate in-flight multipart body budget for this Hub origin.
     multipart_part_permits: Semaphore,
+    /// Configured transport and streaming tuning options.
+    transfer: TransferOptions,
 }
 
 /// OAuth2 token-endpoint response, including explicitly negotiated features.
@@ -139,6 +141,7 @@ impl HttpBackend {
             is_hub: AtomicBool::new(false),
             multipart_v1: AtomicBool::new(false),
             multipart_part_permits: Semaphore::new(HUB_MULTIPART_PART_CONCURRENCY),
+            transfer: TransferOptions::default(),
         };
 
         // If we have an AOS token, authenticate to get a JWT.
@@ -147,6 +150,13 @@ impl HttpBackend {
         }
 
         Ok(backend)
+    }
+
+    /// Attaches transport and streaming tuning options to this backend.
+    #[must_use]
+    pub fn with_transfer_options(mut self, transfer: TransferOptions) -> Self {
+        self.transfer = transfer;
+        self
     }
 
     /// Exchanges an AOS provisioning token for a JWT and stores it as
@@ -251,6 +261,10 @@ impl HttpBackend {
 impl CacheBackend for HttpBackend {
     fn transfer_manager(&self) -> Option<&TransferEngine> {
         Some(self.engine.as_ref())
+    }
+
+    fn transfer_options(&self) -> TransferOptions {
+        self.transfer.clone()
     }
 
     async fn exists(&self, relative_path: &str) -> Result<bool> {

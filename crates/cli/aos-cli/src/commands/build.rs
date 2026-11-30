@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::error::CliError;
 use aos_build_client::AosClient;
-use aos_cli_ui::output::Printer;
+use aos_cli_ui::output::{OutputMode, Printer};
 use aos_nix::NixRunner;
 use aos_registry_format::consumer::validate_platform_name;
 
@@ -78,10 +78,10 @@ pub fn run(
 ///
 /// # Errors
 ///
-/// Returns an error if `package` or `token` is missing, or if any
-/// pipeline step (local evaluation, authentication, closure export and
-/// upload, or the build RPC stream) fails. A build that fails on the
-/// server side is reported via its `error` event and does not error here.
+/// Returns an error if `package` or `token` is missing, if any pipeline step
+/// (local evaluation, authentication, closure export and upload, or the build
+/// RPC stream) fails, or if the remote build terminates with a server `"error"`
+/// event.
 pub async fn run_remote(
     nix: &NixRunner,
     printer: &Printer,
@@ -99,10 +99,35 @@ pub async fn run_remote(
         message: "provide a package name for remote builds".to_string(),
     })?;
     let attr = format!("pkgs.{package}");
-    run_remote_attr(
+    let result = run_remote_attr(
         nix, printer, &attr, package, target, remote_url, view, token,
     )
     .await?;
+
+    if printer.json_if_active(&serde_json::json!({
+        "package": package,
+        "target": target,
+        "remote": remote_url,
+        "view": view,
+        "derivation": result.derivation,
+        "success": result.success,
+        "message": result.message,
+    })) {
+        if !result.success {
+            return Err(CliError::AlreadyReported { exit_code: 1 }.into());
+        }
+        return Ok(());
+    }
+
+    if !result.success {
+        let detail = result
+            .message
+            .as_deref()
+            .filter(|msg| !msg.is_empty())
+            .unwrap_or("remote build failed");
+        bail!("remote build failed for '{package}': {detail}");
+    }
+
     Ok(())
 }
 
@@ -137,9 +162,15 @@ pub async fn run_remote_attr(
     view: &str,
     token: Option<&str>,
 ) -> Result<RemoteBuildResult> {
-    let token = token.ok_or_else(|| CliError::InvalidArgument {
-        message: "provide --token or set AOS_TOKEN for remote builds".to_string(),
-    })?;
+    let resolved_token = token
+        .map(str::to_owned)
+        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+    let token = resolved_token
+        .as_deref()
+        .ok_or_else(|| CliError::InvalidArgument {
+            message: "provide --token or set AOS_BUILD_TOKEN (or AOS_TOKEN) for remote builds"
+                .to_string(),
+        })?;
 
     let target_label = target.map_or_else(String::new, |target| format!(", target: {target}"));
     printer.info(&format!(
@@ -268,7 +299,9 @@ pub async fn run_remote_attr(
                     return false;
                 }
                 "error" => {
-                    printer.error(&format!("Build error: {}", event.message));
+                    if printer.mode() != OutputMode::Json {
+                        printer.error(&format!("Build error: {}", event.message));
+                    }
                     message = Some(event.message.clone());
                     return false;
                 }

@@ -345,7 +345,7 @@ pub async fn install_system(
         return Ok(());
     }
     if !yes && !config.settings.assume_yes {
-        crate::install::confirm(printer)?;
+        crate::confirm::confirm()?;
     }
 
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
@@ -378,6 +378,7 @@ pub async fn install_system(
 pub async fn upgrade_system(
     config: &ApmConfig,
     dry_run: bool,
+    yes: bool,
     transition_mode: SystemTransitionMode,
     drain: bool,
     printer: &Printer,
@@ -430,7 +431,7 @@ pub async fn upgrade_system(
         None,
         None,
         false,
-        true, // auto-yes for upgrade flow
+        yes,
         transition_mode,
         drain,
         printer,
