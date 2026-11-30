@@ -116,9 +116,81 @@ impl StateStore {
         Ok(Self { root, repository })
     }
 
-    /// Writes the latest repository-bound inventory projection atomically.
+    /// Writes the latest repository-bound inventory projection atomically and
+    /// retains an immutable content-addressed copy by envelope digest.
     pub(super) fn write_inventory(&self, inventory: &InventoryEnvelopeV1) -> Result<()> {
+        inventory.validate()?;
+        let digest = Sha256Digest::of_canonical(
+            aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
+            inventory,
+        )?;
+        let inventories = self.repository.join("inventories");
+        secure_directory(&inventories)?;
+        write_immutable(&inventories, &format!("{}.json", digest.hex()), inventory)?;
         atomic_write(&self.repository, "inventory.json", inventory)
+    }
+
+    /// Reads an immutable inventory envelope matching `plan`, preferring the
+    /// per-run copy, then the content-addressed store, and finally the latest
+    /// repository projection.
+    pub(super) fn read_plan_inventory(
+        &self,
+        run_id: Option<&str>,
+        plan: &PackageUpdatePlanV1,
+    ) -> Result<Option<InventoryEnvelopeV1>> {
+        if let Some(run_id) = run_id
+            && let Some(envelope) = self.read_run_inventory_raw(run_id)?
+        {
+            let digest = Sha256Digest::of_canonical(
+                aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
+                &envelope,
+            )?;
+            if digest != plan.inventory_envelope_digest {
+                bail!("per-run inventory snapshot disagrees with the immutable plan");
+            }
+            return Ok(Some(envelope));
+        }
+
+        let by_digest_path = self
+            .repository
+            .join("inventories")
+            .join(format!("{}.json", plan.inventory_envelope_digest.hex()));
+        if let Some(envelope) =
+            read_optional::<InventoryEnvelopeV1>(&by_digest_path, "plan inventory snapshot")?
+        {
+            envelope.validate()?;
+            let digest = Sha256Digest::of_canonical(
+                aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
+                &envelope,
+            )?;
+            if digest != plan.inventory_envelope_digest {
+                bail!("content-addressed inventory snapshot disagrees with its digest");
+            }
+            return Ok(Some(envelope));
+        }
+
+        if let Some(envelope) = self.read_inventory()? {
+            let digest = Sha256Digest::of_canonical(
+                aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
+                &envelope,
+            )?;
+            if digest == plan.inventory_envelope_digest {
+                return Ok(Some(envelope));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn read_run_inventory_raw(&self, run_id: &str) -> Result<Option<InventoryEnvelopeV1>> {
+        let path = self.run_directory(run_id)?.join("inventory.json");
+        let Some(envelope): Option<InventoryEnvelopeV1> =
+            read_optional(&path, "run inventory snapshot")?
+        else {
+            return Ok(None);
+        };
+        envelope.validate()?;
+        Ok(Some(envelope))
     }
 
     /// Reads and validates the latest repository-bound inventory projection.
@@ -202,16 +274,26 @@ impl StateStore {
         Ok(worktrees.join(run_id))
     }
 
-    /// Creates protected run directories and stores their immutable plan copy.
+    /// Creates protected run directories and stores immutable plan and
+    /// inventory copies.
     pub(super) fn initialize_run(
         &self,
         run: &PackageUpdateRunV1,
         plan: &PackageUpdatePlanV1,
+        inventory: &InventoryEnvelopeV1,
     ) -> Result<()> {
         run.validate()?;
         plan.validate()?;
+        inventory.validate()?;
         if run.plan_id != plan.plan_id {
             bail!("run and immutable plan identities disagree");
+        }
+        let inventory_digest = Sha256Digest::of_canonical(
+            aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
+            inventory,
+        )?;
+        if inventory_digest != plan.inventory_envelope_digest {
+            bail!("run inventory snapshot disagrees with the immutable plan");
         }
         let runs = self.repository.join("runs");
         secure_directory(&runs)?;
@@ -219,6 +301,7 @@ impl StateStore {
         secure_directory(&directory)?;
         secure_directory(&directory.join("attempts"))?;
         write_immutable(&directory, "plan.json", plan)?;
+        write_immutable(&directory, "inventory.json", inventory)?;
         atomic_write(&directory, "run.json", run)
     }
 
@@ -234,6 +317,7 @@ impl StateStore {
         &self,
         run: &PackageUpdateRunV1,
         plan: &PackageUpdatePlanV1,
+        inventory: &InventoryEnvelopeV1,
     ) -> Result<bool> {
         self.with_repository_lock(|| {
             if let Some(existing) = self.read_run(run.run_id.as_str())? {
@@ -277,7 +361,7 @@ impl StateStore {
                     );
                 }
             }
-            self.initialize_run(run, plan)?;
+            self.initialize_run(run, plan, inventory)?;
             Ok(true)
         })
     }
@@ -1607,7 +1691,18 @@ mod tests {
 
         drop(other);
         drop(lease);
-        rustix::fs::flock(&same, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
+        // Parallel tests spawning subprocesses can briefly inherit the open
+        // file descriptor between `fork()` and `O_CLOEXEC` `execve()`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match rustix::fs::flock(&same, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::AGAIN) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         Ok(())
     }
 
@@ -1725,6 +1820,147 @@ mod tests {
         assert!(
             format!("{error:#}").contains("aos.package-update-pr-publication/v1"),
             "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn per_run_inventory_snapshot_survives_subsequent_inventory_updates() -> Result<()> {
+        use aos_package_maintenance::envelope::{
+            ControllerIdentity, RepositoryContent, TargetEvaluation,
+        };
+        use aos_package_maintenance::identity::{ComponentId, UnitId};
+        use aos_package_maintenance::inventory::{
+            ComponentVersion, MaintenanceInventoryV1, RiskLevel,
+        };
+        use aos_package_maintenance::plan::{GateKind, GateSpec, PackageUpdateUnitPlan};
+
+        let temporary = tempfile::tempdir()?;
+        let store = StateStore::open_fixture(temporary.path())?;
+
+        let make_envelope = |commit_char: char| -> Result<InventoryEnvelopeV1> {
+            let inventory = MaintenanceInventoryV1 {
+                schema: aos_package_maintenance::MAINTENANCE_INVENTORY_V1.to_string(),
+                units: Vec::new(),
+            };
+            let inv_digest = Sha256Digest::of_canonical(
+                aos_package_maintenance::MAINTENANCE_INVENTORY_V1,
+                &inventory,
+            )?;
+            Ok(InventoryEnvelopeV1 {
+                schema: aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1.to_string(),
+                canonical_remote: "https://github.com/andyl-technologies/aos".to_string(),
+                repository_root: "/tmp/aos".to_string(),
+                git_common_dir: "/tmp/aos/.git".to_string(),
+                content: RepositoryContent::Clean {
+                    commit: GitObjectId {
+                        algorithm: GitObjectFormat::Sha1,
+                        value: commit_char.to_string().repeat(40),
+                    },
+                    tree: GitObjectId {
+                        algorithm: GitObjectFormat::Sha1,
+                        value: "b".repeat(40),
+                    },
+                },
+                target_evaluations: vec![TargetEvaluation {
+                    target: "x86_64-linux".to_string(),
+                    inventory_digest: inv_digest,
+                }],
+                inventory_digest: inv_digest,
+                inventory,
+                controller: ControllerIdentity {
+                    version: "0.1.0".to_string(),
+                    executable_digest: Sha256Digest::of_bytes(b"exe"),
+                    policy_digest: Sha256Digest::of_bytes(b"policy"),
+                },
+            })
+        };
+
+        let initial_envelope = make_envelope('a')?;
+        let initial_digest = Sha256Digest::of_canonical(
+            aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
+            &initial_envelope,
+        )?;
+        store.write_inventory(&initial_envelope)?;
+
+        let gate = GateSpec {
+            id: "checks-eval".to_string(),
+            kind: GateKind::Eval,
+            argv: vec!["aos".to_string(), "test".to_string(), "eval".to_string()],
+            target: None,
+        };
+        let plan = PackageUpdatePlanV1 {
+            schema: aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1.to_string(),
+            plan_id: PlanId::parse("plan-fixture")?,
+            cohort: None,
+            units: vec![PackageUpdateUnitPlan {
+                unit_id: UnitId::parse("zlib-1")?,
+                current_package_version: "1.3.1".to_string(),
+                target_package_version: "1.3.2".to_string(),
+                component_targets: BTreeMap::from([(
+                    ComponentId::parse("main")?,
+                    ComponentVersion {
+                        upstream_id: "v1.3.2".to_string(),
+                        comparison_version: "1.3.2".to_string(),
+                    },
+                )]),
+                semantic_mutations: Vec::new(),
+                sources: Vec::new(),
+                artifacts: Vec::new(),
+                repair_scope: Vec::new(),
+            }],
+            base_commit: GitObjectId {
+                algorithm: GitObjectFormat::Sha1,
+                value: "a".repeat(40),
+            },
+            base_tree: GitObjectId {
+                algorithm: GitObjectFormat::Sha1,
+                value: "b".repeat(40),
+            },
+            inventory_envelope_digest: initial_digest,
+            discovery_snapshot_digest: Sha256Digest::of_bytes(b"snap"),
+            quick_gates: vec![gate.clone()],
+            final_gates: vec![gate],
+            risk: RiskLevel::Low,
+            expedite_reason: None,
+            controller: initial_envelope.controller.clone(),
+            created_at_unix: 10,
+            expires_at_unix: 100,
+        };
+        let plan_digest =
+            Sha256Digest::of_canonical(aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1, &plan)?;
+        let run = PackageUpdateRunV1 {
+            schema: aos_package_maintenance::PACKAGE_UPDATE_RUN_V1.to_string(),
+            run_id: RunId::parse("run-fixture")?,
+            plan_id: plan.plan_id.clone(),
+            plan_digest,
+            state: RunState::Observed,
+            branch: "alice/upgrade-zlib-1-3-2".to_string(),
+            worktree: "/tmp/worktree-fixture".to_string(),
+            worktree_cleaned: false,
+            accepted_candidate: None,
+            candidate_commit: None,
+            base_commit: plan.base_commit.clone(),
+            attempt: 0,
+            created_at_unix: 10,
+            updated_at_unix: 10,
+        };
+        store.initialize_run(&run, &plan, &initial_envelope)?;
+
+        // Overwrite latest repository inventory as a later `scan` would.
+        let newer_envelope = make_envelope('c')?;
+        store.write_inventory(&newer_envelope)?;
+        assert_eq!(store.read_inventory()?, Some(newer_envelope));
+
+        // The in-flight run still resolves its own immutable inventory snapshot.
+        assert_eq!(
+            store.read_plan_inventory(Some(run.run_id.as_str()), &plan)?,
+            Some(initial_envelope.clone())
+        );
+        // Content-addressed lookup also resolves the original envelope for planning/resume.
+        assert_eq!(
+            store.read_plan_inventory(None, &plan)?,
+            Some(initial_envelope)
         );
         Ok(())
     }

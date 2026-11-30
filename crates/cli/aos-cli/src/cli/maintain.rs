@@ -20,6 +20,10 @@ pub struct MaintainArgs {
     /// Override the repository-bound durable maintenance state root
     #[arg(long, value_name = "PATH")]
     pub state_dir: Option<PathBuf>,
+
+    /// Branch namespace prefix for managed update branches (e.g. `alice/`)
+    #[arg(long, env = "AOS_BRANCH_PREFIX", value_name = "PREFIX", global = true)]
+    pub branch_prefix: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -182,6 +186,14 @@ pub struct MaintainPlanArgs {
         requires = "unit"
     )]
     pub component: Vec<String>,
+
+    /// Bypass `minimumAgeDays` stabilization for urgent security or CVE updates
+    #[arg(long, requires = "reason")]
+    pub expedite: bool,
+
+    /// Recorded security or CVE justification for `--expedite`
+    #[arg(long, value_name = "TEXT", requires = "expedite")]
+    pub reason: Option<String>,
 }
 
 #[derive(Args)]
@@ -313,9 +325,9 @@ pub struct MaintainObservePrArgs {
     /// Exact or unambiguous local run identity
     pub run: String,
 
-    /// Exact required contributor-authorization check context
+    /// Required contributor-authorization check context (defaults to git config `aos.authorizationCheck` or `contributor-authorization`)
     #[arg(long, value_name = "NAME")]
-    pub authorization_check: String,
+    pub authorization_check: Option<String>,
 
     /// Environment variable holding a least-privilege GitHub read token
     #[arg(long, default_value = "AOS_GITHUB_READ_TOKEN", value_name = "NAME")]
@@ -627,6 +639,46 @@ mod tests {
                 "contributor-authorization"
             ])
             .is_ok()
+        );
+        assert!(Cli::try_parse_from(["aos", "maintain", "observe-pr", "run-fixture"]).is_ok());
+    }
+
+    #[test]
+    fn branch_prefix_and_expedite_plan_options_parse_and_validate_pairs() {
+        let cli = Cli::try_parse_from([
+            "aos",
+            "maintain",
+            "--branch-prefix",
+            "alice/",
+            "plan",
+            "zlib-1",
+            "--expedite",
+            "--reason",
+            "CVE-2026-0001 remote DoS",
+        ])
+        .expect("branch prefix and expedited plan should parse");
+        let Commands::Maintain(args) = cli.command else {
+            panic!("expected maintain command");
+        };
+        assert_eq!(args.branch_prefix.as_deref(), Some("alice/"));
+        let Some(MaintainCommand::Plan(plan)) = args.command else {
+            panic!("expected plan command");
+        };
+        assert!(plan.expedite);
+        assert_eq!(plan.reason.as_deref(), Some("CVE-2026-0001 remote DoS"));
+
+        // `--expedite` and `--reason` must be paired.
+        assert!(Cli::try_parse_from(["aos", "maintain", "plan", "zlib-1", "--expedite"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "plan",
+                "zlib-1",
+                "--reason",
+                "CVE-2026-0001"
+            ])
+            .is_err()
         );
     }
 }

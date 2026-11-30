@@ -16,13 +16,14 @@ mod validation;
 mod worktree;
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
 use aos_core::Sha256Digest;
 use aos_nix::NixRunner;
-use aos_package_maintenance::identity::OperationId;
+use aos_package_maintenance::identity::{OperationId, RunId};
 use aos_package_maintenance::inventory::Classification;
 use aos_package_maintenance::presentation::{
     CommandCompletion, CommandData, CommandDisposition, Diagnostic, DiagnosticSeverity,
@@ -32,10 +33,66 @@ use aos_package_maintenance::presentation::{
 use aos_package_maintenance::workflow::{ActorClass, DiscoveryDecision, ProgressEvent, TaskStatus};
 use aos_package_maintenance::{MAINTENANCE_CLI_V2, MAINTENANCE_PROGRESS_EVENT_V1};
 use serde::Serialize;
+use tokio::time::Instant;
 
 use crate::cli::{Cli, ColorChoice, MaintainArgs, MaintainCommand, ProgressChoice};
 
 const MAX_SCAN_DIAGNOSTICS: usize = 128;
+
+static LAST_STREAM_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Emits typed per-phase [`ProgressEvent`] lines when `--jsonl` is active.
+pub(super) struct JsonlStream {
+    enabled: bool,
+    started: Instant,
+    sequence: AtomicU64,
+}
+
+impl JsonlStream {
+    fn new(enabled: bool) -> Self {
+        LAST_STREAM_SEQUENCE.store(0, Ordering::SeqCst);
+        Self {
+            enabled,
+            started: Instant::now(),
+            sequence: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn emit(
+        &self,
+        operation: &str,
+        run_id: Option<&RunId>,
+        status: TaskStatus,
+        message: &str,
+        completed: Option<u64>,
+        total: Option<u64>,
+    ) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let seq = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        LAST_STREAM_SEQUENCE.store(seq, Ordering::SeqCst);
+        let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let event = ProgressEvent {
+            schema: MAINTENANCE_PROGRESS_EVENT_V1.to_string(),
+            stream_sequence: seq,
+            operation: OperationId::parse(operation)?,
+            run_id: run_id.cloned(),
+            status,
+            message: message.to_string(),
+            completed,
+            total,
+            elapsed_ms,
+        };
+        event.validate()?;
+        write_json(&ProgressStreamEnvelope {
+            schema_version: "aos.maintain.stream/v1",
+            stream_sequence: seq,
+            event_type: "progress",
+            event: &event,
+        })
+    }
+}
 
 /// Dispatches one recognized maintenance command to a typed completion.
 ///
@@ -63,27 +120,25 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
         );
     }
 
-    if args.jsonl {
-        let event = ProgressEvent {
-            schema: MAINTENANCE_PROGRESS_EVENT_V1.to_string(),
-            stream_sequence: 1,
-            operation: OperationId::parse(command_name(args))?,
-            run_id: None,
-            status: TaskStatus::Running,
-            message: activity_label(args)
-                .unwrap_or("Resolving local maintenance state")
-                .to_string(),
-            completed: None,
-            total: None,
-            elapsed_ms: 0,
-        };
-        event.validate()?;
-        write_json(&ProgressStreamEnvelope {
-            schema_version: "aos.maintain.stream/v1",
-            stream_sequence: 1,
-            event_type: "progress",
-            event: &event,
-        })?;
+    let stream = JsonlStream::new(args.jsonl);
+    if !matches!(
+        &args.command,
+        Some(
+            MaintainCommand::Inventory(_)
+                | MaintainCommand::Scan(_)
+                | MaintainCommand::Run(_)
+                | MaintainCommand::Resume(_)
+                | MaintainCommand::Test(_)
+        )
+    ) {
+        stream.emit(
+            command_name(args),
+            None,
+            TaskStatus::Running,
+            activity_label(args).unwrap_or("Resolving local maintenance state"),
+            None,
+            None,
+        )?;
     }
 
     let _activity = activity_label(args).map(|label| printer.activity(label));
@@ -94,9 +149,25 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
         }
         None => cached_completion("home", args, None),
         Some(MaintainCommand::Inventory(command)) => {
+            stream.emit(
+                "inventory",
+                None,
+                TaskStatus::Running,
+                "Evaluating package maintenance inventory",
+                None,
+                None,
+            )?;
             let evaluated = NixRunner::new(cli.verbose, cli.quiet).and_then(|nix| {
                 let envelope = inventory::evaluate(&nix, command.target.as_deref())?;
                 let audited = if command.check {
+                    stream.emit(
+                        "inventory",
+                        None,
+                        TaskStatus::Running,
+                        "Auditing fixed-output derivation associations",
+                        None,
+                        None,
+                    )?;
                     inventory::audit_fixed_outputs(&nix, &envelope, command.target.as_deref())?
                 } else {
                     0
@@ -108,6 +179,17 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
             });
             match evaluated {
                 Ok((envelope, audited)) => {
+                    stream.emit(
+                        "inventory",
+                        None,
+                        TaskStatus::Completed,
+                        &format!(
+                            "Evaluated {} maintenance units",
+                            envelope.inventory.units.len()
+                        ),
+                        None,
+                        None,
+                    )?;
                     let mut values = BTreeMap::new();
                     values.insert(
                         "unitCount".to_string(),
@@ -171,10 +253,31 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
             }
         }
         Some(MaintainCommand::Scan(command)) => {
+            stream.emit(
+                "inventory",
+                None,
+                TaskStatus::Running,
+                "Evaluating package maintenance inventory",
+                None,
+                None,
+            )?;
             let evaluated = NixRunner::new(cli.verbose, cli.quiet)
                 .and_then(|nix| inventory::evaluate(&nix, command.target.as_deref()));
             let envelope = match evaluated {
-                Ok(envelope) => envelope,
+                Ok(envelope) => {
+                    stream.emit(
+                        "inventory",
+                        None,
+                        TaskStatus::Completed,
+                        &format!(
+                            "Evaluated {} maintenance units",
+                            envelope.inventory.units.len()
+                        ),
+                        None,
+                        None,
+                    )?;
+                    envelope
+                }
                 Err(error) => {
                     return completion(
                         "scan",
@@ -199,6 +302,7 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
                 &command.token_env,
                 command.repology_fallback,
                 command.repology_limit,
+                &stream,
             )
             .await
             {
@@ -225,22 +329,30 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
         Some(MaintainCommand::Ui(command)) => ui_command(args, command).await,
         Some(MaintainCommand::Plan(command)) => plan_command(args, command),
         Some(MaintainCommand::RefreshHashes(command)) => {
-            refresh_hashes_command(cli, command, printer)
+            refresh_hashes_command(cli, command, printer).await
         }
-        Some(MaintainCommand::Run(command)) => run_command(cli, args, command, printer).await,
-        Some(MaintainCommand::Resume(command)) => resume_command(cli, args, command, printer).await,
+        Some(MaintainCommand::Run(command)) => {
+            run_command(cli, args, command, printer, &stream).await
+        }
+        Some(MaintainCommand::Resume(command)) => {
+            resume_command(cli, args, command, printer, &stream).await
+        }
         Some(MaintainCommand::Inspect(command)) => inspect_command(args, command),
         Some(MaintainCommand::Diff(command)) => diff_command(args, command),
         Some(MaintainCommand::Abandon(command)) => abandon_command(args, command),
-        Some(MaintainCommand::Clean(command)) => clean_command(args, command),
-        Some(MaintainCommand::Accept(command)) => accept_command(args, command),
-        Some(MaintainCommand::Commit(command)) => commit_command(args, command),
-        Some(MaintainCommand::Test(command)) => test_command(args, command, printer),
-        Some(MaintainCommand::Repair(command)) => repair_command(cli, args, command, printer).await,
+        Some(MaintainCommand::Clean(command)) => clean_command(cli, args, command, printer),
+        Some(MaintainCommand::Accept(command)) => accept_command(cli, args, command, printer),
+        Some(MaintainCommand::Commit(command)) => commit_command(cli, args, command, printer),
+        Some(MaintainCommand::Test(command)) => test_command(args, command, printer, &stream),
+        Some(MaintainCommand::Repair(command)) => {
+            repair_command(cli, args, command, printer, &stream).await
+        }
         Some(MaintainCommand::PreparePr(command)) => prepare_pr_command(args, command),
-        Some(MaintainCommand::PublishPr(command)) => publish_pr_command(args, command).await,
+        Some(MaintainCommand::PublishPr(command)) => {
+            publish_pr_command(cli, args, command, printer).await
+        }
         Some(MaintainCommand::ObservePr(command)) => observe_pr_command(args, command).await,
-        Some(MaintainCommand::Handoff(command)) => handoff_command(args, command),
+        Some(MaintainCommand::Handoff(command)) => handoff_command(cli, args, command, printer),
     }
 }
 
@@ -276,25 +388,31 @@ pub fn interrupted(command: &str) -> Result<CommandCompletion> {
     )
 }
 
-fn refresh_hashes_command(
+async fn refresh_hashes_command(
     cli: &Cli,
     command: &crate::cli::MaintainRefreshHashesArgs,
     printer: &Printer,
 ) -> Result<CommandCompletion> {
     let activity = printer.activity(&format!("Refresh fixed-output hashes: {}", command.unit));
-    let refreshed = NixRunner::new(cli.verbose, cli.quiet).and_then(|nix| {
+    let evaluated = NixRunner::new(cli.verbose, cli.quiet).and_then(|nix| {
         // Unit ownership is repository-wide. Evaluate the native inventory so
         // a cross target cannot introduce target-package recursion before the
         // selected member is instantiated for that target below.
-        let envelope = inventory::evaluate(&nix, None)?;
-        hash_refresh::execute(
-            &envelope,
-            &command.unit,
-            command.target.as_deref(),
-            command.check,
-            cli.verbose,
-        )
+        inventory::evaluate(&nix, None)
     });
+    let refreshed = match evaluated {
+        Ok(envelope) => {
+            hash_refresh::execute(
+                &envelope,
+                &command.unit,
+                command.target.as_deref(),
+                command.check,
+                cli.verbose,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
     activity.finish();
 
     match refreshed {
@@ -345,15 +463,21 @@ fn refresh_hashes_command(
                 );
             }
 
+            let (status, no_change) = if changed == 0 {
+                values.insert("status".to_string(), "no_change".to_string());
+                values.insert("noChange".to_string(), "true".to_string());
+                (Some("no_change".to_string()), Some(true))
+            } else {
+                (None, None)
+            };
+
             completion(
                 "refresh-hashes",
-                if changed == 0 {
-                    CommandDisposition::NoChange
-                } else {
-                    CommandDisposition::Success
-                },
+                CommandDisposition::Success,
                 CommandData {
                     values,
+                    status,
+                    no_change,
                     ..CommandData::default()
                 },
                 Vec::new(),
@@ -376,9 +500,66 @@ fn refresh_hashes_command(
     }
 }
 
+fn interactive_confirmation_allowed(cli: &Cli, args: &MaintainArgs) -> bool {
+    !cli.json && !args.jsonl && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+fn parse_confirmation_response(input: &str) -> bool {
+    matches!(input.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Checks whether a guarded effect is confirmed via `--confirm*` or interactive TTY prompt.
+///
+/// Automation and non-TTY invocations always fail closed when `provided` does
+/// not match `expected`. On an interactive human TTY when `provided` is
+/// omitted, renders the preview and prompts `[y/N]` on stderr/stdin.
+fn confirm_or_preview(
+    cli: &Cli,
+    args: &MaintainArgs,
+    printer: &Printer,
+    provided: Option<&str>,
+    expected: &str,
+    action_label: &str,
+    preview: CommandCompletion,
+) -> Result<Option<CommandCompletion>> {
+    if provided == Some(expected) {
+        return Ok(None);
+    }
+    if provided.is_some() || !interactive_confirmation_allowed(cli, args) {
+        return Ok(Some(preview));
+    }
+
+    render_human(&preview.result, args.screen_reader, printer);
+    let mut stderr = std::io::stderr().lock();
+    write!(stderr, "\nConfirm {action_label} ({expected})? [y/N] ")?;
+    stderr.flush()?;
+    drop(stderr);
+
+    let mut line = String::new();
+    let bytes = std::io::stdin()
+        .read_line(&mut line)
+        .context("reading interactive confirmation response")?;
+    if bytes > 0 && parse_confirmation_response(&line) {
+        return Ok(None);
+    }
+
+    let mut declined = preview.result;
+    declined.diagnostics = vec![diagnostic(
+        "maintain.confirmation-declined",
+        DiagnosticSeverity::Warning,
+        "Confirmation declined; no state was modified",
+    )];
+    // Avoid re-rendering bulky preview bodies after we already displayed them.
+    declined.data.pull_request = None;
+    declined.data.patch = None;
+    Ok(Some(CommandCompletion::new(declined)?))
+}
+
 fn accept_command(
+    cli: &Cli,
     args: &MaintainArgs,
     command: &crate::cli::MaintainAcceptArgs,
+    printer: &Printer,
 ) -> Result<CommandCompletion> {
     let (store, _) = current_store(args)?;
     let mut run = resolve_run(&store, &command.run)?;
@@ -388,7 +569,7 @@ fn accept_command(
     require_frozen_controller(&plan)?;
     let _operation_lease = store.acquire_operation_lease(plan.plan_id.as_str())?;
     if command.adopt_worktree {
-        return adopt_worktree(args, &store, run, command.confirm.as_deref());
+        return adopt_worktree(cli, args, &store, run, command.confirm.as_deref(), printer);
     }
     if run.state == aos_package_maintenance::workflow::RunState::CandidateAccepted {
         return run_view_completion("accept", &store, run, None);
@@ -407,7 +588,7 @@ fn accept_command(
     let digest = git::candidate_digest(&store, &run)?;
     let digest_text = digest.to_string();
     if command.confirm.as_deref() != Some(digest_text.as_str()) {
-        let mut completion = run_view_completion(
+        let mut preview = run_view_completion(
             "accept",
             &store,
             run.clone(),
@@ -416,7 +597,7 @@ fn accept_command(
                 "Review the candidate diff and confirm its exact patch digest",
             )),
         )?;
-        completion.result.next_actions = vec![NextAction {
+        preview.result.next_actions = vec![NextAction {
             label: "Accept this exact candidate".to_string(),
             argv: vec![
                 "aos".to_string(),
@@ -431,7 +612,18 @@ fn accept_command(
             effect_class: EffectClass::HumanDecision,
             bound_context: Some(digest.to_string()),
         }];
-        return CommandCompletion::new(completion.result);
+        let preview = CommandCompletion::new(preview.result)?;
+        if let Some(stopped) = confirm_or_preview(
+            cli,
+            args,
+            printer,
+            command.confirm.as_deref(),
+            &digest_text,
+            "candidate acceptance",
+            preview,
+        )? {
+            return Ok(stopped);
+        }
     }
     run.accepted_candidate = Some(digest);
     run.updated_at_unix = state::now_unix()?;
@@ -446,22 +638,27 @@ fn accept_command(
 }
 
 fn adopt_worktree(
-    _args: &MaintainArgs,
+    cli: &Cli,
+    args: &MaintainArgs,
     store: &state::StateStore,
     mut run: aos_package_maintenance::run::PackageUpdateRunV1,
     confirmation: Option<&str>,
+    printer: &Printer,
 ) -> Result<CommandCompletion> {
     use aos_package_maintenance::run::{AttemptOrigin, RepairAttemptV1};
     use aos_package_maintenance::workflow::{ActorClass, RunState};
 
-    if run.state != RunState::QuickGated {
+    if !matches!(
+        run.state,
+        RunState::PolicyValid | RunState::Repairing | RunState::QuickGated
+    ) {
         return run_view_completion(
             "accept",
             store,
             run,
             Some((
                 CommandDisposition::ActionRequired,
-                "Worktree adoption requires a previously quick-gated candidate",
+                "Worktree adoption requires a policy-valid, repairing, or quick-gated candidate",
             )),
         );
     }
@@ -469,8 +666,12 @@ fn adopt_worktree(
         .read_plan(run.plan_id.as_str())?
         .ok_or_else(|| anyhow::anyhow!("run plan is unavailable"))?;
     require_frozen_controller(&plan)?;
-    let (patch, changed_paths) =
-        materialize::adopt_candidate(std::path::Path::new(&run.worktree), &plan, 0, false)?;
+    let (patch, changed_paths) = materialize::adopt_candidate(
+        std::path::Path::new(&run.worktree),
+        &plan,
+        cli.verbose,
+        cli.quiet,
+    )?;
     let retained = store
         .read_patch(run.run_id.as_str())?
         .ok_or_else(|| anyhow::anyhow!("run has no retained candidate"))?;
@@ -488,7 +689,7 @@ fn adopt_worktree(
     let candidate_digest = aos_core::Sha256Digest::separated("aos.package-update-patch/v1", &patch);
     let candidate_digest_text = candidate_digest.to_string();
     if confirmation != Some(candidate_digest_text.as_str()) {
-        let mut completion = run_view_completion(
+        let mut preview = run_view_completion(
             "accept",
             store,
             run.clone(),
@@ -497,7 +698,7 @@ fn adopt_worktree(
                 "Review the changed worktree and confirm its exact candidate digest",
             )),
         )?;
-        completion.result.next_actions = vec![NextAction {
+        preview.result.next_actions = vec![NextAction {
             label: "Adopt these maintainer edits".to_string(),
             argv: vec![
                 "aos".to_string(),
@@ -513,7 +714,18 @@ fn adopt_worktree(
             effect_class: EffectClass::HumanDecision,
             bound_context: Some(candidate_digest.to_string()),
         }];
-        return CommandCompletion::new(completion.result);
+        let preview = CommandCompletion::new(preview.result)?;
+        if let Some(stopped) = confirm_or_preview(
+            cli,
+            args,
+            printer,
+            confirmation,
+            &candidate_digest_text,
+            "worktree adoption",
+            preview,
+        )? {
+            return Ok(stopped);
+        }
     }
     let attempt = run
         .attempt
@@ -535,12 +747,14 @@ fn adopt_worktree(
     };
     record.validate()?;
     store.write_repair_attempt(&run, &record, &patch)?;
-    store.transition(
-        &mut run,
-        RunState::Repairing,
-        ActorClass::Maintainer,
-        state::now_unix()?,
-    )?;
+    if run.state != RunState::Repairing {
+        store.transition(
+            &mut run,
+            RunState::Repairing,
+            ActorClass::Maintainer,
+            state::now_unix()?,
+        )?;
+    }
     run.attempt = attempt;
     run.accepted_candidate = None;
     run.candidate_commit = None;
@@ -558,8 +772,10 @@ fn adopt_worktree(
 }
 
 fn commit_command(
+    cli: &Cli,
     args: &MaintainArgs,
     command: &crate::cli::MaintainCommitArgs,
+    printer: &Printer,
 ) -> Result<CommandCompletion> {
     let (store, _) = current_store(args)?;
     let mut run = resolve_run(&store, &command.run)?;
@@ -578,7 +794,7 @@ fn commit_command(
         );
     }
     if command.confirm.as_deref() != Some(run.run_id.as_str()) {
-        let mut completion = run_view_completion(
+        let mut preview = run_view_completion(
             "commit",
             &store,
             run.clone(),
@@ -587,7 +803,7 @@ fn commit_command(
                 "Review the commit effect and repeat the run ID with --confirm",
             )),
         )?;
-        completion.result.next_actions = vec![NextAction {
+        preview.result.next_actions = vec![NextAction {
             label: "Commit with maintainer Git identity".to_string(),
             argv: vec![
                 "aos".to_string(),
@@ -603,7 +819,18 @@ fn commit_command(
             effect_class: EffectClass::HumanDecision,
             bound_context: run.accepted_candidate.map(|digest| digest.to_string()),
         }];
-        return CommandCompletion::new(completion.result);
+        let preview = CommandCompletion::new(preview.result)?;
+        if let Some(stopped) = confirm_or_preview(
+            cli,
+            args,
+            printer,
+            command.confirm.as_deref(),
+            run.run_id.as_str(),
+            "creating local Git commit",
+            preview,
+        )? {
+            return Ok(stopped);
+        }
     }
     let plan = store
         .read_plan(run.plan_id.as_str())?
@@ -649,7 +876,7 @@ fn commit_command(
             "commit",
             CommandDisposition::ActionRequired,
             store
-                .read_inventory()?
+                .read_plan_inventory(Some(run.run_id.as_str()), &plan)?
                 .ok_or_else(|| anyhow::anyhow!("run inventory is unavailable"))?,
             plan,
             run,
@@ -664,6 +891,7 @@ fn execute_gates_with_journal(
     plan: &aos_package_maintenance::plan::PackageUpdatePlanV1,
     run: &mut aos_package_maintenance::run::PackageUpdateRunV1,
     printer: &Printer,
+    stream: &JsonlStream,
     final_phase: bool,
 ) -> Result<aos_package_maintenance::run::GateResultsV1> {
     let operation = if final_phase {
@@ -675,9 +903,9 @@ fn execute_gates_with_journal(
         Sha256Digest::of_canonical(aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1, plan)?;
     let intent = store.effect_intent(run, operation, ActorClass::Controller, request)?;
     let result = if final_phase {
-        validation::final_gates(store, plan, run, printer)
+        validation::final_gates(store, plan, run, printer, stream)
     } else {
-        validation::quick(store, plan, run, printer)
+        validation::quick(store, plan, run, printer, stream)
     };
     let (outcome, output) = match &result {
         Ok(record) => (
@@ -711,6 +939,7 @@ fn test_command(
     args: &MaintainArgs,
     command: &crate::cli::MaintainTestArgs,
     printer: &Printer,
+    stream: &JsonlStream,
 ) -> Result<CommandCompletion> {
     let (store, _) = current_store(args)?;
     let mut run = resolve_run(&store, &command.run)?;
@@ -724,7 +953,7 @@ fn test_command(
     } else {
         command.final_gate
     };
-    let results = execute_gates_with_journal(&store, &plan, &mut run, printer, final_phase);
+    let results = execute_gates_with_journal(&store, &plan, &mut run, printer, stream, final_phase);
     match results {
         Ok(results) if results.all_succeeded() => run_view_completion("test", &store, run, None),
         Ok(_) => run_view_completion(
@@ -750,6 +979,7 @@ async fn repair_command(
     args: &MaintainArgs,
     command: &crate::cli::MaintainRepairArgs,
     printer: &Printer,
+    stream: &JsonlStream,
 ) -> Result<CommandCompletion> {
     use crate::cli::MaintainAgentMode;
     use aos_package_maintenance::agent::AgentResultDisposition;
@@ -820,7 +1050,7 @@ async fn repair_command(
                 );
             }
         };
-        let gates = execute_gates_with_journal(&store, &plan, &mut run, printer, false);
+        let gates = execute_gates_with_journal(&store, &plan, &mut run, printer, stream, false);
         let failure = match gates {
             Ok(results) if results.all_succeeded() => None,
             Ok(_) => Some((
@@ -1071,8 +1301,13 @@ fn pull_request_draft(
                 .ok_or_else(|| anyhow::anyhow!("campaign has no cohort identity"))?
         )
     };
+    let expedite_line = plan
+        .expedite_reason
+        .as_deref()
+        .map(|reason| format!("- Expedited (`minimumAgeDays` bypassed): {reason}\n"))
+        .unwrap_or_default();
     let body = format!(
-        "## Package update\n\n{changes}\n\n- Units: {}\n- Components: {}\n- Risk: `{}`\n- Sources: {} resolved and hashed\n- Deterministic attempts: 1\n- Accepted repair attempts: {}\n- Quick gates: {}/{} passed\n- Final gates: {}/{} passed\n- Candidate commit: `{}`\n- Final gate results: `{}`\n\n## Review\n\n- [ ] Review the package and source changes\n- [ ] Confirm required package-owner or specialist review\n- [ ] Confirm remote contributor authorization and protected checks\n",
+        "## Package update\n\n{changes}\n\n- Units: {}\n- Components: {}\n- Risk: `{}`\n{expedite_line}- Sources: {} resolved and hashed\n- Deterministic attempts: 1\n- Accepted repair attempts: {}\n- Quick gates: {}/{} passed\n- Final gates: {}/{} passed\n- Candidate commit: `{}`\n- Final gate results: `{}`\n\n## Review\n\n- [ ] Review the package and source changes\n- [ ] Confirm required package-owner or specialist review\n- [ ] Confirm remote contributor authorization and protected checks\n",
         plan.units.len(),
         plan.units
             .iter()
@@ -1114,8 +1349,10 @@ fn parse_expected_remote_head(
 }
 
 async fn publish_pr_command(
+    cli: &Cli,
     args: &MaintainArgs,
     command: &crate::cli::MaintainPublishPrArgs,
+    printer: &Printer,
 ) -> Result<CommandCompletion> {
     let (store, coordinates) = current_store(args)?;
     let mut run = resolve_run(&store, &command.run)?;
@@ -1168,8 +1405,9 @@ async fn publish_pr_command(
         expected.as_deref(),
         &command.token_env,
     )?;
-    if command.confirm.as_deref() != Some(request_digest.to_string().as_str()) {
-        let mut completion = run_view_completion(
+    let request_digest_text = request_digest.to_string();
+    if command.confirm.as_deref() != Some(request_digest_text.as_str()) {
+        let mut preview = run_view_completion(
             "publish-pr",
             &store,
             run.clone(),
@@ -1178,12 +1416,12 @@ async fn publish_pr_command(
                 "Review and confirm the exact remote branch and pull-request effect",
             )),
         )?;
-        completion.result.data.pull_request = Some(draft);
-        completion.result.primary_values.push(PrimaryValue {
+        preview.result.data.pull_request = Some(draft.clone());
+        preview.result.primary_values.push(PrimaryValue {
             name: "publicationRequestDigest".to_string(),
-            value: request_digest.to_string(),
+            value: request_digest_text.clone(),
         });
-        completion.result.next_actions = vec![NextAction {
+        preview.result.next_actions = vec![NextAction {
             label: "Publish this exact branch and pull request".to_string(),
             argv: vec![
                 "aos".to_string(),
@@ -1195,7 +1433,7 @@ async fn publish_pr_command(
                 "--token-env".to_string(),
                 command.token_env.clone(),
                 "--confirm".to_string(),
-                request_digest.to_string(),
+                request_digest_text.clone(),
             ],
             reason: "the confirmation binds the remote, ref, expected prior head, candidate, evidence, and PR text".to_string(),
             prerequisites: vec![
@@ -1205,9 +1443,20 @@ async fn publish_pr_command(
                 ),
             ],
             effect_class: EffectClass::RemoteMutation,
-            bound_context: Some(request_digest.to_string()),
+            bound_context: Some(request_digest_text.clone()),
         }];
-        return CommandCompletion::new(completion.result);
+        let preview = CommandCompletion::new(preview.result)?;
+        if let Some(stopped) = confirm_or_preview(
+            cli,
+            args,
+            printer,
+            command.confirm.as_deref(),
+            &request_digest_text,
+            "publishing branch and pull request",
+            preview,
+        )? {
+            return Ok(stopped);
+        }
     }
 
     let intent = store.effect_intent(
@@ -1297,7 +1546,7 @@ async fn observe_pr_command(
     args: &MaintainArgs,
     command: &crate::cli::MaintainObservePrArgs,
 ) -> Result<CommandCompletion> {
-    let (store, _) = current_store(args)?;
+    let (store, coordinates) = current_store(args)?;
     let mut run = resolve_run(&store, &command.run)?;
     let plan = store
         .read_plan(run.plan_id.as_str())?
@@ -1324,23 +1573,22 @@ async fn observe_pr_command(
     let publication = store
         .read_publication(run.run_id.as_str())?
         .ok_or_else(|| anyhow::anyhow!("run publication is unavailable"))?;
-    let observation = match remote::observe(
-        &publication,
-        &command.authorization_check,
-        &command.token_env,
-    )
-    .await
-    {
-        Ok(observation) => observation,
-        Err(error) => {
-            return run_view_completion(
-                "observe-pr",
-                &store,
-                run,
-                Some((CommandDisposition::OperationFailed, &format!("{error:#}"))),
-            );
-        }
-    };
+    let authorization_check = remote::resolve_authorization_check(
+        &coordinates.root,
+        command.authorization_check.as_deref(),
+    )?;
+    let observation =
+        match remote::observe(&publication, &authorization_check, &command.token_env).await {
+            Ok(observation) => observation,
+            Err(error) => {
+                return run_view_completion(
+                    "observe-pr",
+                    &store,
+                    run,
+                    Some((CommandDisposition::OperationFailed, &format!("{error:#}"))),
+                );
+            }
+        };
     store.write_remote_observation(&observation)?;
     if run.state == aos_package_maintenance::workflow::RunState::AwaitingRemoteAuthorization
         && observation.is_qualified_merge()
@@ -1371,23 +1619,43 @@ async fn observe_pr_command(
             state::now_unix()?,
         )?;
     }
+    let waiting_message = if observation.mergeable_computing {
+        format!(
+            "GitHub is still computing pull-request mergeability (`mergeable: null`); re-run `aos maintain observe-pr {}` shortly",
+            run.run_id
+        )
+    } else if !observation.mergeable && !observation.merged {
+        "Pull request is currently reported not mergeable by GitHub; check conflicts or base branch state"
+            .to_string()
+    } else {
+        "The exact head is still waiting for authorization, successful checks, and approval"
+            .to_string()
+    };
     let disposition = if observation.is_merge_eligible() || observation.is_qualified_merge() {
         None
     } else {
-        Some((
-            CommandDisposition::ActionRequired,
-            "The exact head is still waiting for authorization, successful checks, and approval",
-        ))
+        Some((CommandDisposition::ActionRequired, waiting_message.as_str()))
     };
     let mut completion = run_view_completion("observe-pr", &store, run, disposition)?;
+    completion.result.data.values.insert(
+        "mergeable".to_string(),
+        observation.mergeability_status().to_string(),
+    );
+    completion
+        .result
+        .data
+        .values
+        .insert("authorizationCheck".to_string(), authorization_check);
     completion.result.data.publication = Some(publication);
     completion.result.data.remote_observation = Some(observation);
     CommandCompletion::new(completion.result)
 }
 
 fn handoff_command(
+    cli: &Cli,
     args: &MaintainArgs,
     command: &crate::cli::MaintainHandoffArgs,
+    printer: &Printer,
 ) -> Result<CommandCompletion> {
     let (store, _) = current_store(args)?;
     let mut run = resolve_run(&store, &command.run)?;
@@ -1420,7 +1688,7 @@ fn handoff_command(
         .value
         .clone();
     if command.confirm.as_deref() != Some(merge_commit.as_str()) {
-        let mut completion = run_view_completion(
+        let mut preview = run_view_completion(
             "handoff",
             &store,
             run.clone(),
@@ -1429,8 +1697,8 @@ fn handoff_command(
                 "Confirm the exact observed protected merge commit for release handoff",
             )),
         )?;
-        completion.result.data.remote_observation = Some(observation);
-        completion.result.next_actions = vec![NextAction {
+        preview.result.data.remote_observation = Some(observation);
+        preview.result.next_actions = vec![NextAction {
             label: "Record release identity handoff".to_string(),
             argv: vec![
                 "aos".to_string(),
@@ -1443,9 +1711,20 @@ fn handoff_command(
             reason: "this records identity for the independent release workflow; it does not publish artifacts".to_string(),
             prerequisites: vec!["review the exact protected merge identity".to_string()],
             effect_class: EffectClass::HumanDecision,
-            bound_context: Some(merge_commit),
+            bound_context: Some(merge_commit.clone()),
         }];
-        return CommandCompletion::new(completion.result);
+        let preview = CommandCompletion::new(preview.result)?;
+        if let Some(stopped) = confirm_or_preview(
+            cli,
+            args,
+            printer,
+            command.confirm.as_deref(),
+            &merge_commit,
+            "recording release handoff",
+            preview,
+        )? {
+            return Ok(stopped);
+        }
     }
     store.transition(
         &mut run,
@@ -1503,8 +1782,11 @@ async fn ui_command(
         .as_deref()
         .map(|query| resolve_run(&store, query).map(|run| run.run_id))
         .transpose()?;
+    let inventory = store.read_inventory()?;
     let discovery = store.read_discovery()?;
-    tui::run(runs.clone(), discovery, selected.as_ref()).await?;
+    let now = state::now_unix()?;
+    let warning = snapshot_warning_banner(inventory.as_ref(), discovery.as_ref(), now)?;
+    tui::run(runs.clone(), discovery, selected.as_ref(), warning).await?;
     completion(
         "ui",
         CommandDisposition::Success,
@@ -1519,11 +1801,49 @@ async fn ui_command(
     )
 }
 
+fn snapshot_warning_banner(
+    inventory: Option<&aos_package_maintenance::envelope::InventoryEnvelopeV1>,
+    discovery: Option<&aos_package_maintenance::discovery::DiscoverySnapshotV1>,
+    now_unix: u64,
+) -> Result<Option<String>> {
+    let Some(inventory) = inventory else {
+        return Ok(Some(
+            "No cached inventory found. Run `aos maintain inventory` and `aos maintain scan`."
+                .to_string(),
+        ));
+    };
+    let Some(snapshot) = discovery else {
+        return Ok(Some(
+            "No cached discovery snapshot found. Run `aos maintain scan`.".to_string(),
+        ));
+    };
+    let inventory_digest = Sha256Digest::of_canonical(
+        aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
+        inventory,
+    )?;
+    if snapshot.inventory_envelope_digest != inventory_digest {
+        return Ok(Some(
+            "Discovery snapshot does not match the current cached inventory digest. Run `aos maintain scan` to refresh."
+                .to_string(),
+        ));
+    }
+    if now_unix < snapshot.evaluated_at_unix
+        || now_unix.saturating_sub(snapshot.evaluated_at_unix) > 24 * 60 * 60
+    {
+        return Ok(Some(
+            "Discovery snapshot is stale (>24h old). Run `aos maintain scan` to refresh."
+                .to_string(),
+        ));
+    }
+    Ok(None)
+}
+
 async fn resume_command(
     cli: &Cli,
     args: &MaintainArgs,
     command: &crate::cli::MaintainResumeArgs,
     printer: &Printer,
+    stream: &JsonlStream,
 ) -> Result<CommandCompletion> {
     let (store, _) = current_store(args)?;
     let run = resolve_run(&store, &command.run)?;
@@ -1552,6 +1872,7 @@ async fn resume_command(
             worktree: Some(std::path::PathBuf::from(run.worktree)),
         },
         printer,
+        stream,
     )
     .await?;
     completion.result.command = "resume".to_string();
@@ -1730,9 +2051,24 @@ fn abandon_command(
     run_view_completion("abandon", &store, run, None)
 }
 
+fn can_clean_run_state(state: aos_package_maintenance::workflow::RunState) -> bool {
+    use aos_package_maintenance::workflow::RunState;
+
+    state.is_terminal()
+        || matches!(
+            state,
+            RunState::PrPublished
+                | RunState::AwaitingRemoteAuthorization
+                | RunState::MergeEligibleObserved
+                | RunState::MergedObserved
+        )
+}
+
 fn clean_command(
+    cli: &Cli,
     args: &MaintainArgs,
     command: &crate::cli::MaintainCleanArgs,
+    printer: &Printer,
 ) -> Result<CommandCompletion> {
     let (store, coordinates) = current_store(args)?;
     let mut run = resolve_run(&store, &command.run)?;
@@ -1740,28 +2076,21 @@ fn clean_command(
     if run.worktree_cleaned {
         return run_view_completion("clean", &store, run, None);
     }
-    if !run.state.is_terminal()
-        && !matches!(
-            run.state,
-            aos_package_maintenance::workflow::RunState::ReadyForPr
-                | aos_package_maintenance::workflow::RunState::PrPublished
-                | aos_package_maintenance::workflow::RunState::AwaitingRemoteAuthorization
-                | aos_package_maintenance::workflow::RunState::MergeEligibleObserved
-                | aos_package_maintenance::workflow::RunState::MergedObserved
-        )
-    {
+    if !can_clean_run_state(run.state) {
+        let message = if run.state == aos_package_maintenance::workflow::RunState::ReadyForPr {
+            "A ready-for-pr run cannot be cleaned before publishing; run `publish-pr` or `abandon` first"
+        } else {
+            "Only published, merged, or terminal runs can be cleaned"
+        };
         return run_view_completion(
             "clean",
             &store,
             run,
-            Some((
-                CommandDisposition::ActionRequired,
-                "Only completed or abandoned runs can be cleaned",
-            )),
+            Some((CommandDisposition::ActionRequired, message)),
         );
     }
     if command.confirm.as_deref() != Some(run.run_id.as_str()) {
-        let mut result = run_view_completion(
+        let mut preview = run_view_completion(
             "clean",
             &store,
             run.clone(),
@@ -1770,7 +2099,7 @@ fn clean_command(
                 "Review the exact target and repeat its run ID with --confirm",
             )),
         )?;
-        result.result.next_actions = vec![NextAction {
+        preview.result.next_actions = vec![NextAction {
             label: "Remove the clean managed worktree".to_string(),
             argv: vec![
                 "aos".to_string(),
@@ -1785,7 +2114,18 @@ fn clean_command(
             effect_class: EffectClass::HumanDecision,
             bound_context: Some(run.plan_digest.to_string()),
         }];
-        return CommandCompletion::new(result.result);
+        let preview = CommandCompletion::new(preview.result)?;
+        if let Some(stopped) = confirm_or_preview(
+            cli,
+            args,
+            printer,
+            command.confirm.as_deref(),
+            run.run_id.as_str(),
+            "removing managed worktree",
+            preview,
+        )? {
+            return Ok(stopped);
+        }
     }
     let status = std::process::Command::new("git")
         .arg("-C")
@@ -1813,10 +2153,14 @@ fn clean_command(
         .arg(&run.worktree)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .status()
+        .output()
         .context("removing managed maintenance worktree")?;
-    if !removed.success() {
-        anyhow::bail!("Git refused to remove the managed worktree");
+    if !removed.status.success() {
+        let stderr = String::from_utf8_lossy(&removed.stderr);
+        anyhow::bail!(
+            "Git refused to remove the managed worktree: {}",
+            stderr.trim().chars().take(2048).collect::<String>()
+        );
     }
     run.worktree_cleaned = true;
     run.updated_at_unix = state::now_unix()?;
@@ -2086,16 +2430,16 @@ fn scan_completion(
                 }
             }
         });
-    let disposition = if required.1 > 0 {
-        CommandDisposition::Quarantined
+    let (disposition, clean_no_change) = if required.1 > 0 {
+        (CommandDisposition::Quarantined, false)
     } else if required.0 > 0 {
-        CommandDisposition::UpstreamUnknown
+        (CommandDisposition::UpstreamUnknown, false)
     } else if counts["updateAvailable"] == 0 {
-        CommandDisposition::NoChange
+        (CommandDisposition::Success, true)
     } else {
-        CommandDisposition::Success
+        (CommandDisposition::Success, false)
     };
-    let values = counts
+    let mut values: BTreeMap<String, String> = counts
         .into_iter()
         .map(|(key, value)| (key, value.to_string()))
         .chain([
@@ -2128,12 +2472,21 @@ fn scan_completion(
             ),
         ])
         .collect();
+    let (status, no_change) = if clean_no_change {
+        values.insert("status".to_string(), "no_change".to_string());
+        values.insert("noChange".to_string(), "true".to_string());
+        (Some("no_change".to_string()), Some(true))
+    } else {
+        (None, None)
+    };
     let diagnostics = scan_diagnostics(&outcome.warnings);
     completion(
         "scan",
         disposition,
         CommandData {
             values,
+            status,
+            no_change,
             inventory: Some(envelope),
             discovery: Some(outcome.snapshot),
             ..CommandData::default()
@@ -2255,9 +2608,34 @@ fn plan_command(
                 .ok_or_else(|| anyhow::anyhow!("plan requires a unit or campaign"))?,
         ]
     };
+    let expedite_reason = if command.expedite {
+        let Some(reason) = command.reason.as_deref() else {
+            return invalid_plan_selection(
+                "maintain.invalid-expedite-reason",
+                &anyhow::anyhow!("--expedite requires --reason TEXT"),
+            );
+        };
+        let trimmed = reason.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 1024
+            || trimmed
+                .bytes()
+                .any(|byte| byte == 0 || byte.is_ascii_control())
+        {
+            return invalid_plan_selection(
+                "maintain.invalid-expedite-reason",
+                &anyhow::anyhow!(
+                    "--reason must be non-empty text (<= 1024 bytes) without control characters"
+                ),
+            );
+        }
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
     let now = state::now_unix()?;
-    if let Some(target) = &command.target
-        && let Err(error) = select_explicit_target(
+    if let Some(target) = &command.target {
+        if let Err(error) = select_explicit_target(
             &envelope,
             &mut snapshot,
             unit_id
@@ -2265,22 +2643,22 @@ fn plan_command(
                 .ok_or_else(|| anyhow::anyhow!("target requires a unit"))?,
             target,
             now,
-        )
-    {
-        return completion(
-            "plan",
-            CommandDisposition::InvalidInvocation,
-            CommandData::default(),
-            vec![diagnostic(
-                "maintain.invalid-target",
-                DiagnosticSeverity::Error,
-                &error.to_string(),
-            )],
-            Vec::new(),
-            Vec::new(),
-        );
-    }
-    if !command.component.is_empty() {
+            command.expedite,
+        ) {
+            return completion(
+                "plan",
+                CommandDisposition::InvalidInvocation,
+                CommandData::default(),
+                vec![diagnostic(
+                    "maintain.invalid-target",
+                    DiagnosticSeverity::Error,
+                    &error.to_string(),
+                )],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    } else if !command.component.is_empty() {
         let selections = match parse_component_selections(&command.component) {
             Ok(selections) => selections,
             Err(error) => {
@@ -2306,6 +2684,7 @@ fn plan_command(
                 .ok_or_else(|| anyhow::anyhow!("components require a unit"))?,
             &selections,
             now,
+            command.expedite,
         ) {
             return completion(
                 "plan",
@@ -2319,6 +2698,23 @@ fn plan_command(
                 Vec::new(),
                 Vec::new(),
             );
+        }
+    } else if command.expedite {
+        for selected in &unit_ids {
+            if let Err(error) = select_expedited_unit(&envelope, &mut snapshot, selected, now) {
+                return completion(
+                    "plan",
+                    CommandDisposition::InvalidInvocation,
+                    CommandData::default(),
+                    vec![diagnostic(
+                        "maintain.expedite-selection-failed",
+                        DiagnosticSeverity::Error,
+                        &error.to_string(),
+                    )],
+                    Vec::new(),
+                    Vec::new(),
+                );
+            }
         }
     }
     for selected in &unit_ids {
@@ -2355,12 +2751,13 @@ fn plan_command(
             DiscoveryDecision::UpdateAvailable => {}
         }
     }
-    let mut plan = match aos_package_maintenance::plan::create_campaign_plan(
+    let mut plan = match aos_package_maintenance::plan::create_campaign_plan_with_expedite(
         &envelope,
         &snapshot,
         cohort.as_ref(),
         &unit_ids,
         now,
+        expedite_reason.as_deref(),
     ) {
         Ok(plan) => plan,
         Err(error) => {
@@ -2390,11 +2787,15 @@ fn plan_command(
     } else {
         store.write_plan(&plan)?
     };
+    let mut values = BTreeMap::from([("repositoryState".to_string(), "clean".to_string())]);
+    if let Some(reason) = &plan.expedite_reason {
+        values.insert("expediteReason".to_string(), reason.clone());
+    }
     completion(
         "plan",
         CommandDisposition::Success,
         CommandData {
-            values: BTreeMap::from([("repositoryState".to_string(), "clean".to_string())]),
+            values,
             plan: Some(plan.clone()),
             ..CommandData::default()
         },
@@ -2404,7 +2805,7 @@ fn plan_command(
             value: plan.plan_id.to_string(),
         }],
         vec![NextAction {
-            label: "Create the isolated update worktree".to_string(),
+            label: "Run the update through quick gates".to_string(),
             argv: vec![
                 "aos".to_string(),
                 "maintain".to_string(),
@@ -2414,9 +2815,10 @@ fn plan_command(
                 "--confirm-plan".to_string(),
                 digest.to_string(),
                 "--until".to_string(),
-                "worktree-ready".to_string(),
+                "quick-gated".to_string(),
             ],
-            reason: "the immutable plan is ready for local execution".to_string(),
+            reason: "creates the isolated worktree, materializes sources, and runs quick gates"
+                .to_string(),
             prerequisites: Vec::new(),
             effect_class: EffectClass::LocalMutation,
             bound_context: Some(digest.to_string()),
@@ -2429,6 +2831,7 @@ async fn run_command(
     args: &MaintainArgs,
     command: &crate::cli::MaintainRunArgs,
     printer: &Printer,
+    stream: &JsonlStream,
 ) -> Result<CommandCompletion> {
     use aos_core::Sha256Digest;
     use aos_package_maintenance::presentation::MaintainCommandResult;
@@ -2462,6 +2865,8 @@ async fn run_command(
                 campaign: command.campaign.clone(),
                 target: None,
                 component: Vec::new(),
+                expedite: false,
+                reason: None,
             },
         )?;
         let Some(plan) = planned.result.data.plan.clone() else {
@@ -2474,15 +2879,16 @@ async fn run_command(
     let _operation_lease = store.acquire_operation_lease(plan.plan_id.as_str())?;
 
     let now = state::now_unix()?;
-    let plan_has_run = store
+    let existing_run = store
         .list_runs()?
-        .iter()
-        .any(|run| run.plan_id == plan.plan_id);
+        .into_iter()
+        .find(|run| run.plan_id == plan.plan_id);
+    let plan_has_run = existing_run.is_some();
     let plan_digest =
         Sha256Digest::of_canonical(aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1, &plan)?;
     let plan_digest_text = plan_digest.to_string();
     if !plan_has_run && command.confirm_plan.as_deref() != Some(plan_digest_text.as_str()) {
-        return completion(
+        let preview = completion(
             "run",
             CommandDisposition::ActionRequired,
             CommandData {
@@ -2514,7 +2920,18 @@ async fn run_command(
                 effect_class: EffectClass::HumanDecision,
                 bound_context: Some(plan_digest.to_string()),
             }],
-        );
+        )?;
+        if let Some(stopped) = confirm_or_preview(
+            cli,
+            args,
+            printer,
+            command.confirm_plan.as_deref(),
+            &plan_digest_text,
+            "executing immutable update plan",
+            preview,
+        )? {
+            return Ok(stopped);
+        }
     }
     if now >= plan.expires_at_unix && !plan_has_run {
         let mut argv = vec![
@@ -2547,16 +2964,19 @@ async fn run_command(
             }],
         );
     }
-    let Some(envelope) = store.read_inventory()? else {
+    let Some(envelope) =
+        store.read_plan_inventory(existing_run.as_ref().map(|run| run.run_id.as_str()), &plan)?
+    else {
         return missing_plan_input("inventory", CommandDisposition::Stale);
     };
     let envelope_digest = Sha256Digest::of_canonical(
         aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
         &envelope,
     )?;
+    let current_controller = inventory::controller_identity()?;
     if envelope_digest != plan.inventory_envelope_digest
-        || envelope.controller != plan.controller
-        || inventory::controller_identity()? != plan.controller
+        || !envelope.controller.is_compatible_with(&plan.controller)
+        || !current_controller.is_compatible_with(&plan.controller)
     {
         return completion(
             "run",
@@ -2565,19 +2985,39 @@ async fn run_command(
             vec![diagnostic(
                 "maintain.plan-controller-mismatch",
                 DiagnosticSeverity::Error,
-                "Cached inventory or controller identity no longer matches the immutable plan",
+                "Cached inventory or controller contract version no longer matches the immutable plan",
             )],
             Vec::new(),
             Vec::new(),
         );
     }
+    stream.emit(
+        "worktree",
+        existing_run.as_ref().map(|run| &run.run_id),
+        TaskStatus::Running,
+        "Preparing isolated maintenance worktree",
+        None,
+        None,
+    )?;
     let mut run = match worktree::ensure(
         &store,
         &coordinates.root,
         &plan,
+        &envelope,
         command.worktree.as_deref(),
+        args.branch_prefix.as_deref(),
     ) {
-        Ok(run) => run,
+        Ok(run) => {
+            stream.emit(
+                "worktree",
+                Some(&run.run_id),
+                TaskStatus::Completed,
+                &format!("Worktree ready on branch {}", run.branch),
+                None,
+                None,
+            )?;
+            run
+        }
         Err(error) => {
             return completion(
                 "run",
@@ -2608,8 +3048,16 @@ async fn run_command(
             ActorClass::Controller,
             request,
         )?;
-        let materialized =
-            materialize::execute(&store, &plan, &mut run, cli.verbose, cli.quiet, printer).await;
+        let materialized = materialize::execute(
+            &store,
+            &plan,
+            &mut run,
+            cli.verbose,
+            cli.quiet,
+            printer,
+            stream,
+        )
+        .await;
         let (outcome, output) = match &materialized {
             Ok(record) => (
                 aos_package_maintenance::workflow::GateOutcome::Success,
@@ -2660,20 +3108,21 @@ async fn run_command(
         );
     }
     if command.until == crate::cli::MaintainRunUntil::QuickGated {
-        let gates = match execute_gates_with_journal(&store, &plan, &mut run, printer, false) {
-            Ok(gates) => gates,
-            Err(error) => {
-                return stopped_run_completion(
-                    "run",
-                    CommandDisposition::ActionRequired,
-                    envelope,
-                    plan,
-                    run,
-                    "maintain.quick-gates-blocked",
-                    &format!("{error:#}"),
-                );
-            }
-        };
+        let gates =
+            match execute_gates_with_journal(&store, &plan, &mut run, printer, stream, false) {
+                Ok(gates) => gates,
+                Err(error) => {
+                    return stopped_run_completion(
+                        "run",
+                        CommandDisposition::ActionRequired,
+                        envelope,
+                        plan,
+                        run,
+                        "maintain.quick-gates-blocked",
+                        &format!("{error:#}"),
+                    );
+                }
+            };
         let passed = gates
             .results
             .iter()
@@ -2814,9 +3263,12 @@ fn current_store(
 fn require_frozen_controller(
     plan: &aos_package_maintenance::plan::PackageUpdatePlanV1,
 ) -> Result<()> {
-    if inventory::controller_identity()? != plan.controller {
+    let current = inventory::controller_identity()?;
+    if !current.is_compatible_with(&plan.controller) {
         anyhow::bail!(
-            "the running AOS executable does not match the immutable plan's frozen controller"
+            "the running AOS controller contract ({}) is incompatible with the immutable plan's controller ({})",
+            current.version,
+            plan.controller.version
         );
     }
     Ok(())
@@ -2963,9 +3415,22 @@ fn next_actions_for_run(run: &aos_package_maintenance::run::PackageUpdateRunV1) 
             EffectClass::LocalMutation,
         ),
         RunState::ReadyForPr => (
-            "Prepare the pull request offline",
-            vec!["prepare-pr", run.run_id.as_str()],
-            "review title, body, branch, head, and evidence before publication",
+            "Publish the verified branch and pull request",
+            vec![
+                "publish-pr",
+                run.run_id.as_str(),
+                "--expected-remote-head",
+                "absent",
+            ],
+            "preview and confirm pushing the exact final-gated branch and opening its PR",
+            EffectClass::RemoteMutation,
+        ),
+        RunState::PrPublished
+        | RunState::AwaitingRemoteAuthorization
+        | RunState::MergeEligibleObserved => (
+            "Observe pull-request checks, reviews, and merge state",
+            vec!["observe-pr", run.run_id.as_str()],
+            "refresh exact-head remote checks, contributor authorization, approvals, and merge state",
             EffectClass::ReadOnly,
         ),
         RunState::MergedObserved => (
@@ -3039,6 +3504,7 @@ fn select_explicit_target(
     unit_id: &aos_package_maintenance::identity::UnitId,
     target: &str,
     now_unix: u64,
+    expedite: bool,
 ) -> Result<()> {
     let unit = envelope
         .inventory
@@ -3059,7 +3525,44 @@ fn select_explicit_target(
         unit_id,
         &BTreeMap::from([(component_id.to_string(), target.to_string())]),
         now_unix,
+        expedite,
     )
+}
+
+fn select_expedited_unit(
+    envelope: &aos_package_maintenance::envelope::InventoryEnvelopeV1,
+    snapshot: &mut aos_package_maintenance::discovery::DiscoverySnapshotV1,
+    unit_id: &aos_package_maintenance::identity::UnitId,
+    now_unix: u64,
+) -> Result<()> {
+    let unit = envelope
+        .inventory
+        .units
+        .iter()
+        .find(|unit| &unit.unit_id == unit_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown update unit {unit_id}"))?;
+    let mut observations = BTreeMap::new();
+    for component in unit.components.keys() {
+        let key = format!("{unit_id}/{component}/primary");
+        if let Some(observation) = snapshot.observations.get(&key) {
+            observations.insert(component.to_string(), observation.clone());
+        }
+    }
+    let mut selected = aos_package_maintenance::discovery::select_unit_expedited(
+        unit,
+        &observations,
+        now_unix,
+        24 * 60 * 60,
+        true,
+    )?;
+    let discovery = snapshot
+        .units
+        .iter_mut()
+        .find(|candidate| candidate.unit_id == unit_id.as_str())
+        .ok_or_else(|| anyhow::anyhow!("unit discovery is unavailable"))?;
+    selected.advisories = discovery.advisories.clone();
+    *discovery = selected;
+    Ok(())
 }
 
 fn parse_component_selections(values: &[String]) -> Result<BTreeMap<String, String>> {
@@ -3086,6 +3589,7 @@ fn select_explicit_components(
     unit_id: &aos_package_maintenance::identity::UnitId,
     selections: &BTreeMap<String, String>,
     now_unix: u64,
+    expedite: bool,
 ) -> Result<()> {
     use aos_package_maintenance::workflow::DiscoveryDecision;
 
@@ -3132,11 +3636,12 @@ fn select_explicit_components(
             .retain(|candidate| candidate.raw_id == matched.raw_id);
         observations.insert(component.clone(), exact);
     }
-    let selected = aos_package_maintenance::discovery::select_unit(
+    let selected = aos_package_maintenance::discovery::select_unit_expedited(
         unit,
         &observations,
         now_unix,
         24 * 60 * 60,
+        expedite,
     )?;
     if selected.decision != DiscoveryDecision::UpdateAvailable {
         anyhow::bail!("explicit target is not selectable under current unit policy");
@@ -3183,9 +3688,10 @@ pub fn render(
         return Ok(());
     }
     if args.jsonl {
+        let stream_sequence = LAST_STREAM_SEQUENCE.load(Ordering::SeqCst) + 1;
         write_json(&StreamEnvelope {
             schema_version: "aos.maintain.stream/v1",
-            stream_sequence: 2,
+            stream_sequence,
             event_type: "result",
             result: &completion.result,
         })?;
@@ -3266,14 +3772,15 @@ fn activity_label(args: &MaintainArgs) -> Option<&'static str> {
         MaintainCommand::Inventory(_) => Some("Evaluating package maintenance inventory"),
         MaintainCommand::Scan(_) => Some("Checking direct upstreams and advisory evidence"),
         MaintainCommand::RefreshHashes(_) => Some("Refreshing fixed-output package hashes"),
-        MaintainCommand::Run(_) | MaintainCommand::Resume(_) => {
-            Some("Advancing the isolated package update")
-        }
         MaintainCommand::Test(_) => Some("Running the immutable package gate plan"),
-        MaintainCommand::Repair(_) => Some("Running the confined repair workflow"),
-        MaintainCommand::PublishPr(_) => Some("Publishing the exact candidate branch and PR"),
         MaintainCommand::ObservePr(_) => Some("Refreshing exact-head pull-request evidence"),
-        MaintainCommand::Ui(_)
+        // Interactive confirmation commands manage per-step spinners so TTY
+        // `[y/N]` prompts are never overwritten by a background spinner.
+        MaintainCommand::Run(_)
+        | MaintainCommand::Resume(_)
+        | MaintainCommand::Repair(_)
+        | MaintainCommand::PublishPr(_)
+        | MaintainCommand::Ui(_)
         | MaintainCommand::Report(_)
         | MaintainCommand::Status(_)
         | MaintainCommand::Plan(_)
@@ -3498,6 +4005,9 @@ fn render_human(result: &MaintainCommandResult, screen_reader: bool, printer: &P
                 discovery_name(unit.decision),
                 advisory_suffix,
             ));
+            for finding in &unit.advisories {
+                printer.plain(&format_advisory_detail_line(finding));
+            }
         }
     }
 
@@ -3538,6 +4048,9 @@ fn render_human(result: &MaintainCommandResult, screen_reader: bool, printer: &P
         printer.kv("Quick gates", &plan.quick_gates.len().to_string());
         printer.kv("Final gates", &plan.final_gates.len().to_string());
         printer.kv("Risk", risk_name(plan.risk));
+        if let Some(reason) = &plan.expedite_reason {
+            printer.kv("Expedited", &escape_terminal(reason, 512));
+        }
     }
 
     if let Some(run) = &result.data.run {
@@ -3763,6 +4276,10 @@ fn render_human(result: &MaintainCommandResult, screen_reader: bool, printer: &P
             "Mergeability",
             if observation.is_merge_eligible() {
                 "eligible"
+            } else if observation.mergeable_computing {
+                "computing (GitHub has not finished computing mergeability; re-run `aos maintain observe-pr`)"
+            } else if !observation.mergeable && !observation.merged {
+                "not mergeable"
             } else {
                 "not yet proven"
             },
@@ -3903,6 +4420,54 @@ fn advisory_name(kind: aos_package_maintenance::discovery::AdvisoryKind) -> &'st
     }
 }
 
+fn format_advisory_detail_line(
+    finding: &aos_package_maintenance::discovery::AdvisoryFinding,
+) -> String {
+    let mut parts = vec![format!(
+        "  advisory={}  provider={}  project={}  current={}",
+        advisory_name(finding.kind),
+        escape_terminal(&finding.provider, 64),
+        escape_terminal(&finding.project, 128),
+        escape_terminal(&finding.current_version, 128),
+    )];
+    if !finding.candidate_versions.is_empty() {
+        let versions = finding
+            .candidate_versions
+            .iter()
+            .map(|value| escape_terminal(value, 64))
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("candidates={versions}"));
+    }
+    if finding.kind == aos_package_maintenance::discovery::AdvisoryKind::LicenseChange
+        || !finding.current_licenses.is_empty()
+        || !finding.candidate_licenses.is_empty()
+    {
+        let from = if finding.current_licenses.is_empty() {
+            "-".to_string()
+        } else {
+            finding
+                .current_licenses
+                .iter()
+                .map(|value| escape_terminal(value, 64))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let to = if finding.candidate_licenses.is_empty() {
+            "-".to_string()
+        } else {
+            finding
+                .candidate_licenses
+                .iter()
+                .map(|value| escape_terminal(value, 64))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        parts.push(format!("licenses={from}->{to}"));
+    }
+    parts.join("  ")
+}
+
 fn gate_outcome_name(outcome: aos_package_maintenance::workflow::GateOutcome) -> &'static str {
     match outcome {
         aos_package_maintenance::workflow::GateOutcome::Success => "success",
@@ -4006,6 +4571,277 @@ mod tests {
                 .is_some_and(|item| item.summary.contains("73 additional"))
         );
     }
+
+    #[test]
+    fn clean_state_policy_blocks_ready_for_pr_and_permits_post_publish_and_terminal() {
+        use aos_package_maintenance::workflow::RunState;
+
+        assert!(!can_clean_run_state(RunState::ReadyForPr));
+        assert!(!can_clean_run_state(RunState::FinalGated));
+        assert!(!can_clean_run_state(RunState::Committed));
+        assert!(!can_clean_run_state(RunState::QuickGated));
+
+        assert!(can_clean_run_state(RunState::PrPublished));
+        assert!(can_clean_run_state(RunState::AwaitingRemoteAuthorization));
+        assert!(can_clean_run_state(RunState::MergeEligibleObserved));
+        assert!(can_clean_run_state(RunState::MergedObserved));
+        assert!(can_clean_run_state(RunState::ReleaseHandoff));
+        assert!(can_clean_run_state(RunState::Abandoned));
+    }
+
+    #[test]
+    fn next_actions_guide_ready_and_published_runs_without_loops() -> Result<()> {
+        use aos_package_maintenance::envelope::{GitObjectFormat, GitObjectId};
+        use aos_package_maintenance::identity::PlanId;
+        use aos_package_maintenance::run::PackageUpdateRunV1;
+        use aos_package_maintenance::workflow::RunState;
+
+        let make_run = |state: RunState| -> Result<PackageUpdateRunV1> {
+            Ok(PackageUpdateRunV1 {
+                schema: aos_package_maintenance::PACKAGE_UPDATE_RUN_V1.to_string(),
+                run_id: RunId::parse("run-fixture")?,
+                plan_id: PlanId::parse("plan-fixture")?,
+                plan_digest: Sha256Digest::of_bytes(b"plan"),
+                state,
+                branch: "alice/upgrade-zlib-1-3-2".to_string(),
+                worktree: "/tmp/worktree".to_string(),
+                worktree_cleaned: false,
+                accepted_candidate: None,
+                candidate_commit: None,
+                base_commit: GitObjectId {
+                    algorithm: GitObjectFormat::Sha1,
+                    value: "0".repeat(40),
+                },
+                attempt: 0,
+                created_at_unix: 1,
+                updated_at_unix: 1,
+            })
+        };
+
+        let ready = next_actions_for_run(&make_run(RunState::ReadyForPr)?);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(
+            ready[0].argv,
+            vec![
+                "aos",
+                "maintain",
+                "publish-pr",
+                "run-fixture",
+                "--expected-remote-head",
+                "absent"
+            ]
+        );
+
+        for state in [
+            RunState::PrPublished,
+            RunState::AwaitingRemoteAuthorization,
+            RunState::MergeEligibleObserved,
+        ] {
+            let actions = next_actions_for_run(&make_run(state)?);
+            assert_eq!(actions.len(), 1);
+            assert_eq!(
+                actions[0].argv,
+                vec!["aos", "maintain", "observe-pr", "run-fixture"]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_response_parser_fails_closed_on_default_and_non_yes() {
+        assert!(parse_confirmation_response("y"));
+        assert!(parse_confirmation_response("Y\n"));
+        assert!(parse_confirmation_response(" yes \n"));
+        assert!(!parse_confirmation_response(""));
+        assert!(!parse_confirmation_response("n"));
+        assert!(!parse_confirmation_response("no"));
+        assert!(!parse_confirmation_response("maybe"));
+    }
+
+    #[test]
+    fn advisory_detail_line_includes_project_candidates_and_license_changes() {
+        use aos_package_maintenance::discovery::{AdvisoryFinding, AdvisoryKind};
+
+        let finding = AdvisoryFinding {
+            component: "main".to_string(),
+            provider: "repology".to_string(),
+            project: "openssl".to_string(),
+            kind: AdvisoryKind::LicenseChange,
+            current_version: "3.4.0".to_string(),
+            candidate_versions: vec!["3.4.1".to_string(), "3.5.0".to_string()],
+            current_licenses: vec!["Apache-2.0".to_string()],
+            candidate_licenses: vec!["GPL-3.0-only".to_string()],
+        };
+        let line = format_advisory_detail_line(&finding);
+        assert!(line.contains("project=openssl"));
+        assert!(line.contains("candidates=3.4.1,3.5.0"));
+        assert!(line.contains("licenses=Apache-2.0->GPL-3.0-only"));
+    }
+
+    #[test]
+    fn snapshot_warning_banner_detects_mismatch_and_staleness() -> Result<()> {
+        use aos_package_maintenance::envelope::{
+            ControllerIdentity, GitObjectFormat, GitObjectId, InventoryEnvelopeV1,
+            RepositoryContent, TargetEvaluation,
+        };
+        use aos_package_maintenance::inventory::MaintenanceInventoryV1;
+
+        let inventory = MaintenanceInventoryV1 {
+            schema: aos_package_maintenance::MAINTENANCE_INVENTORY_V1.to_string(),
+            units: Vec::new(),
+        };
+        let inv_digest = Sha256Digest::of_canonical(
+            aos_package_maintenance::MAINTENANCE_INVENTORY_V1,
+            &inventory,
+        )?;
+        let envelope = InventoryEnvelopeV1 {
+            schema: aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1.to_string(),
+            canonical_remote: "https://github.com/andyl-technologies/aos".to_string(),
+            repository_root: "/tmp/aos".to_string(),
+            git_common_dir: "/tmp/aos/.git".to_string(),
+            content: RepositoryContent::Clean {
+                commit: GitObjectId {
+                    algorithm: GitObjectFormat::Sha1,
+                    value: "a".repeat(40),
+                },
+                tree: GitObjectId {
+                    algorithm: GitObjectFormat::Sha1,
+                    value: "b".repeat(40),
+                },
+            },
+            target_evaluations: vec![TargetEvaluation {
+                target: "x86_64-linux".to_string(),
+                inventory_digest: inv_digest,
+            }],
+            inventory_digest: inv_digest,
+            inventory,
+            controller: ControllerIdentity {
+                version: "0.1.0".to_string(),
+                executable_digest: Sha256Digest::of_bytes(b"exe"),
+                policy_digest: Sha256Digest::of_bytes(b"policy"),
+            },
+        };
+        let env_digest = Sha256Digest::of_canonical(
+            aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
+            &envelope,
+        )?;
+        let mut snapshot = aos_package_maintenance::discovery::DiscoverySnapshotV1 {
+            schema: aos_package_maintenance::DISCOVERY_SNAPSHOT_V1.to_string(),
+            inventory_envelope_digest: env_digest,
+            observations: BTreeMap::new(),
+            units: Vec::new(),
+            evaluated_at_unix: 1000,
+        };
+
+        assert!(snapshot_warning_banner(None, None, 1000)?.is_some());
+        assert!(snapshot_warning_banner(Some(&envelope), None, 1000)?.is_some());
+        assert!(snapshot_warning_banner(Some(&envelope), Some(&snapshot), 1100)?.is_none());
+        assert!(
+            snapshot_warning_banner(Some(&envelope), Some(&snapshot), 1000 + 25 * 60 * 60)?
+                .is_some_and(|warning| warning.contains("stale"))
+        );
+
+        snapshot.inventory_envelope_digest = Sha256Digest::of_bytes(b"other");
+        assert!(
+            snapshot_warning_banner(Some(&envelope), Some(&snapshot), 1100)?
+                .is_some_and(|warning| warning.contains("does not match"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clean_scan_with_no_updates_returns_exit_zero_and_no_change_metadata() -> Result<()> {
+        use aos_package_maintenance::envelope::{
+            ControllerIdentity, GitObjectFormat, GitObjectId, InventoryEnvelopeV1,
+            RepositoryContent, TargetEvaluation,
+        };
+        use aos_package_maintenance::inventory::MaintenanceInventoryV1;
+
+        let inventory = MaintenanceInventoryV1 {
+            schema: aos_package_maintenance::MAINTENANCE_INVENTORY_V1.to_string(),
+            units: Vec::new(),
+        };
+        let inv_digest = Sha256Digest::of_canonical(
+            aos_package_maintenance::MAINTENANCE_INVENTORY_V1,
+            &inventory,
+        )?;
+        let envelope = InventoryEnvelopeV1 {
+            schema: aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1.to_string(),
+            canonical_remote: "https://github.com/andyl-technologies/aos".to_string(),
+            repository_root: "/tmp/aos".to_string(),
+            git_common_dir: "/tmp/aos/.git".to_string(),
+            content: RepositoryContent::Clean {
+                commit: GitObjectId {
+                    algorithm: GitObjectFormat::Sha1,
+                    value: "a".repeat(40),
+                },
+                tree: GitObjectId {
+                    algorithm: GitObjectFormat::Sha1,
+                    value: "b".repeat(40),
+                },
+            },
+            target_evaluations: vec![TargetEvaluation {
+                target: "x86_64-linux".to_string(),
+                inventory_digest: inv_digest,
+            }],
+            inventory_digest: inv_digest,
+            inventory,
+            controller: ControllerIdentity {
+                version: "0.1.0".to_string(),
+                executable_digest: Sha256Digest::of_bytes(b"exe"),
+                policy_digest: Sha256Digest::of_bytes(b"policy"),
+            },
+        };
+        let env_digest = Sha256Digest::of_canonical(
+            aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
+            &envelope,
+        )?;
+        let snapshot = aos_package_maintenance::discovery::DiscoverySnapshotV1 {
+            schema: aos_package_maintenance::DISCOVERY_SNAPSHOT_V1.to_string(),
+            inventory_envelope_digest: env_digest,
+            observations: BTreeMap::new(),
+            units: Vec::new(),
+            evaluated_at_unix: 1000,
+        };
+        let outcome = discovery::ScanOutcome {
+            snapshot,
+            warnings: Vec::new(),
+            advisory_newer: 0,
+            advisory_vulnerable: 0,
+            advisory_license_change: 0,
+            repology_fallbacks: 0,
+        };
+
+        let completed = scan_completion(envelope, outcome, Sha256Digest::of_bytes(b"snap"))?;
+        assert_eq!(completed.exit_code(), 0);
+        assert_eq!(completed.result.disposition, CommandDisposition::Success);
+        assert_eq!(completed.result.data.status.as_deref(), Some("no_change"));
+        assert_eq!(completed.result.data.no_change, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn jsonl_stream_disabled_is_a_clean_noop() -> Result<()> {
+        let stream = JsonlStream::new(false);
+        stream.emit(
+            "inventory",
+            None,
+            TaskStatus::Running,
+            "starting",
+            None,
+            None,
+        )?;
+        stream.emit(
+            "discovery",
+            None,
+            TaskStatus::Completed,
+            "done",
+            Some(5),
+            Some(5),
+        )?;
+        assert_eq!(stream.sequence.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
 }
 
 fn write_json<T>(value: &T) -> Result<()>
@@ -4016,6 +4852,7 @@ where
     let mut lock = stdout.lock();
     serde_json::to_writer(&mut lock, value).context("serializing maintenance output")?;
     lock.write_all(b"\n")?;
+    lock.flush()?;
     Ok(())
 }
 
