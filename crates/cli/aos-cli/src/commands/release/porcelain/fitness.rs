@@ -47,11 +47,36 @@ use super::super::config::{MaintainerConfig, RoleKey};
 use super::evidence::{self, EvidenceScope};
 use super::keys;
 use super::workdir::{self, WorkDir};
-use crate::cli::{ReleaseFitnessRunArgs, ReleaseFitnessStatusArgs};
+use crate::cli::{ReleaseFitnessCommand, ReleaseFitnessRunArgs, ReleaseFitnessStatusArgs};
 use aos_release_coordinator::readback;
 
 /// Bound on an exercise report read from a file or standard input.
 const MAX_REPORT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Returns whether a `fitness` command needs a Nix environment to export the contract.
+///
+/// When a frozen plan or exported `contract.json` already exists under the
+/// configured `work_root`, no Nix evaluation is performed. If the configuration
+/// itself cannot be loaded, returns `false` so the offline path reports the
+/// configuration error directly without requiring an AOS checkout.
+pub(super) fn requires_nix(command: &ReleaseFitnessCommand) -> bool {
+    let config_path = match command {
+        ReleaseFitnessCommand::Run(args) => args.config.as_deref(),
+        ReleaseFitnessCommand::Status(args) => args.config.as_deref(),
+    };
+    let Ok((_, config)) = MaintainerConfig::load(config_path) else {
+        return false;
+    };
+    !has_cached_contract(&config)
+}
+
+/// Reports whether `work_root` already holds a plan or `contract.json`.
+fn has_cached_contract(config: &MaintainerConfig) -> bool {
+    let Some(work) = newest_work(config) else {
+        return false;
+    };
+    work.plan().is_file() || work.contract().is_file()
+}
 
 /// Records one signed fitness attestation from an exercise report.
 ///
@@ -59,9 +84,13 @@ const MAX_REPORT_BYTES: u64 = 4 * 1024 * 1024;
 /// Returns an error for an unknown kind, a malformed or failing report, a
 /// live identity that cannot be determined, a signer failure, or an
 /// attestation that already exists for the same kind and time.
-pub(super) async fn run(args: &ReleaseFitnessRunArgs, printer: &Printer) -> Result<()> {
+pub(super) async fn run(
+    args: &ReleaseFitnessRunArgs,
+    nix: Option<&NixRunner>,
+    printer: &Printer,
+) -> Result<()> {
     let (_, config) = MaintainerConfig::load(args.config.as_deref())?;
-    let context = FitnessContext::load(&config)?;
+    let context = FitnessContext::load(&config, nix)?;
     let kind = context.contract.fitness_kind(&args.kind)?;
     let report_bytes = read_report(args.report.as_deref())?;
     let report: FitnessReport = canonical::from_slice(&report_bytes, "fitness report")?;
@@ -125,9 +154,13 @@ pub(super) async fn run(args: &ReleaseFitnessRunArgs, printer: &Printer) -> Resu
 /// # Errors
 /// Returns an error for an unreadable configuration, contract, or fitness
 /// root.
-pub(super) fn status(args: &ReleaseFitnessStatusArgs, printer: &Printer) -> Result<()> {
+pub(super) fn status(
+    args: &ReleaseFitnessStatusArgs,
+    nix: Option<&NixRunner>,
+    printer: &Printer,
+) -> Result<()> {
     let (_, config) = MaintainerConfig::load(args.config.as_deref())?;
-    let context = FitnessContext::load(&config)?;
+    let context = FitnessContext::load(&config, nix)?;
     let live = live_bindings(
         &config,
         SurfaceRole::Production,
@@ -430,7 +463,7 @@ impl FitnessContext {
     /// failed Nix export when neither a plan nor `contract.json` exists, or
     /// when neither the configuration nor a plan names a release-evidence
     /// roster.
-    fn load(config: &MaintainerConfig) -> Result<Self> {
+    fn load(config: &MaintainerConfig, nix: Option<&NixRunner>) -> Result<Self> {
         let work = newest_work(config);
         let plan = work.as_ref().map(read_plan).transpose()?.flatten();
         if let Some(plan) = &plan
@@ -443,11 +476,11 @@ impl FitnessContext {
             (Some(plan), _) => plan.qualification.clone(),
             (None, Some(work)) if work.contract().is_file() => read_contract(&work.contract())?,
             (None, _) => {
-                let nix = NixRunner::new(0, true).context(
+                let nix = nix.context(
                     "no release plan or contract.json exists under work_root, so the \
                      contract comes from the Nix export; run from the AOS checkout",
                 )?;
-                super::super::contract::export(&nix)?
+                super::super::contract::export(nix)?
             }
         };
 
@@ -474,7 +507,7 @@ impl FitnessContext {
 /// A missing or empty `work_root` is the normal state before the first
 /// `aos maintain release new`; the contract then comes from the Nix export.
 fn newest_work(config: &MaintainerConfig) -> Option<WorkDir> {
-    WorkDir::select(config, None).ok()
+    WorkDir::newest_any(config).ok()
 }
 
 /// Reads a work directory's frozen plan; `None` before `new` froze it.

@@ -10,12 +10,18 @@ release work directory. It is part of the
 ## Porcelain commands
 
 ```text
-aos maintain release new --registry R --version V --images PATH [--release-id ID] [--override DIR] [--first-release --source-registry DIR] [--request-only] [--work DIR] [--config PATH]
+aos maintain release new --registry R --version V --images PATH [--release-id ID] [--branch-prefix PREFIX] [--override DIR] [--first-release --source-registry DIR] [--request-only] [--work DIR] [--config PATH]
 aos maintain release advance --to <destination> [--ring N] [--override DIR] [--stop-after-upload [--stage-revision N]] [--accept-transaction] [--work DIR] [--config PATH]
 aos maintain release publish --to <destination> [--stage-revision N] [--work DIR] [--config PATH]
 aos maintain release status [--work DIR] [--config PATH]
+aos maintain release list [--config PATH]
 aos maintain release explain --to <destination> [--work DIR] [--config PATH]
-aos maintain release review [--reject --reason TEXT] [--work DIR] [--config PATH]
+aos maintain release review [--to <destination>] [--phase <phase>] [--dry-run] [--yes] [--reject --reason TEXT] [--work DIR] [--config PATH]
+aos maintain release abort --reason TEXT [--yes] [--work DIR] [--config PATH]
+aos maintain release discard --to <destination> [--stage-revision N] [--yes] [--work DIR] [--config PATH]
+aos maintain release retire --target <image|registry|qualification|timestamp> [--to <destination>] [--phase <phase>] [--yes] [--work DIR] [--config PATH]
+aos maintain release template images [--registry R]
+aos maintain release template override --kind <soak|rings|soak-and-rings> --reason TEXT --release-id ID --authority-id KEY [--registry R] [--destination D] [--soak-seconds N] [--ring P:S]
 aos maintain release fitness run <kind> [--report PATH] [--config PATH]
 aos maintain release fitness status [--config PATH]
 ```
@@ -23,9 +29,15 @@ aos maintain release fitness status [--config PATH]
 A destination is `<surface role>/<channel>`, for example `staging/edge`,
 `production/candidate`, or `production/stable`; the registry comes from the
 plan. Every porcelain command accepts `--config PATH` to select the
-[maintainer configuration](release-maintainer-machine.md#maintainer-configuration). Without `--work`,
-commands that act on a release select the most recently created release under
-the configuration's `work_root`; `new` defaults to `<work_root>/<release_id>`.
+[maintainer configuration](release-maintainer-machine.md#maintainer-configuration)
+and supports global `aos --json` machine output (`new`, `status`, `list`,
+`explain`, `review`, `abort`, `discard`, `retire`, and `fitness`). Without
+`--work`, commands select the sole active (non-complete, non-failed) release
+under the configuration's `work_root` and fail closed listing every active work
+directory when more than one active release exists. Read-only inspection
+(`status`, `explain`, and `review --dry-run`) falls back to the newest
+completed release when no active release exists; `new` defaults to
+`<work_root>/<release_id>`.
 
 ### Start a release
 
@@ -194,9 +206,15 @@ the cause is fixed, following the release checklist's
 ### Inspect progress
 
 ```sh
+aos maintain release list
 aos maintain release status
 aos maintain release explain --to production/stable
 ```
+
+`list` scans every release under `work_root` and prints an aligned table (or
+JSON with `aos --json`) showing release ID, version, registry, global state,
+destination states and ring progress, creation time, and pending action or
+wait instruction.
 
 `status` reconciles the release's journal offline. It prints a `State:` line
 with the global state, one `<destination>: <state>` line per planned
@@ -208,23 +226,27 @@ instruction, or `Complete:` once every destination is complete.
 
 - the profile, profile digest, and the soak and rings in force, marking values
   set by an accepted override;
-- the change scope and the cases it selects, with each case's current result;
+- the change scope and every applicable qualification case expanded from the
+  frozen plan and manifest across phases, with each case's current result;
 - reviews collected against the number required;
 - each required fitness kind with its latest attestation, age, maximum age, and
   binding comparison; and
 - the first unmet condition blocking the next step.
 
-Neither command writes anything.
+None of these commands writes anything.
 
 ### Review pending decisions
 
 ```sh
-aos maintain release review
+aos maintain release review --dry-run
+aos maintain release review --to production/stable --phase staging
 aos maintain release review --reject --reason "container lifecycle log shows a retried stop"
 ```
 
-`review` finds the single decision the release is waiting on and signs it with
-the configuration's `[reviewer]` key through the configured signer:
+`review` finds the pending decision awaiting the configuration's `[reviewer]`
+key (optionally narrowed with `--to <destination>` and `--phase
+<staging|rollout-N|complete>`) and inspects or signs it through the configured
+signer:
 
 - a prepared qualification report for a destination and phase: the command
   prints the plan digest, report digest, destination, phase, ring, and case
@@ -238,6 +260,11 @@ the configuration's `[reviewer]` key through the configured signer:
   decision bytes after the command checks that they still describe the
   current rollout.
 
+`--dry-run` prints the pending summary (or JSON with `aos --json`) without
+prompting or invoking the signer. Without `--dry-run`, `review` displays the
+summary and asks `[y/N]` on an interactive terminal unless `--yes` is passed;
+on a non-interactive terminal without `--yes`, it fails closed.
+
 `--reject --reason TEXT` signs a report review with `accepted: false` and
 stores the reason beside it as `review-<key_id>.reason.txt`. A rejected report
 cannot be admitted; `advance` moves it aside and recollects it. Completion
@@ -246,6 +273,35 @@ approval and record the reason in the operator log instead. Run `review` as
 the reviewer, not as the operator who collected the report. Where a threshold
 needs several reviewers, each runs `review` with their own configuration and
 key.
+
+### Lifecycle recovery and templates
+
+```sh
+aos maintain release abort --reason "superseded by security hotfix"
+aos maintain release discard --to staging/edge --stage-revision 1
+aos maintain release retire --target qualification --to production/stable --phase staging
+aos maintain release template images --registry andyl/experimental > images.json
+aos maintain release template override --kind soak-and-rings --reason INC-2026-0914 \
+  --release-id release-2026.9.1 --authority-id release-evidence-v1 > override.json
+```
+
+- `abort --reason TEXT` records a durable `abort/abort-reason.json` and appends
+  a terminal `failed` entry to `abort/release-journal.jsonl`, closing an active
+  release cleanly. It refuses releases that are already failed or complete on
+  all planned destinations, and prompts `[y/N]` unless `--yes` is given
+  (failing closed on non-TTY without `--yes`).
+- `discard --to <destination> [--stage-revision N]` marks an unpublished
+  `--stop-after-upload` candidate under `publish/<slug>/uploaded/stage.json` as
+  `discarded` under the candidate lock (with confirmation or `--yes`). Once
+  discarded, `advance` is no longer held by that candidate.
+- `retire --target <image|registry|qualification|timestamp>` atomically moves a
+  stale or failed work directory aside to `<name>.retired-<n>` with
+  no-clobber semantics instead of manual filesystem surgery. It refuses to
+  retire finalized build/image/registry outputs, completed qualification
+  evidence, or already-published timestamps.
+- `template images` emits a valid starter `--images` JSON array for `new`.
+- `template override` emits exact canonical `aos.release.profile-override/v1`
+  JSON ready to pass directly to `aos-release-signer sign-evidence`.
 
 ### Plan an emergency override
 
@@ -362,6 +418,8 @@ publish/<slug>/timestamp/         one timestamp attempt: previous-timestamp.json
                                   uploads), published/ (step timestamp publish)
 publish/<slug>/timestamp.retired-<n>/
                                   expired timestamp attempts moved aside
+publish/<slug>/uploaded/          --stop-after-upload candidate (stage.json,
+                                  staged-upload.json, release-journal.jsonl)
 publish/<slug>/published/         receipt.json, release-journal.jsonl
 qualification/<slug>/<phase>/     prepared/, review-<key_id>.json, signed/
 qualification/<slug>/<phase>.retired-<n>/
@@ -370,6 +428,8 @@ channels/<slug>/ring-<n>/         channel-receipt.json, release-journal.jsonl
 channels/<slug>/completion-<key_id>.json
                                   completion approvals (soak destinations)
 channels/<slug>/complete/         completion evidence and journal
+abort/                            abort-reason.json, release-journal.jsonl
+                                  (terminal failure recorded by abort)
 journal.jsonl                     symbolic link to the latest journal
 ```
 
@@ -404,14 +464,17 @@ aos maintain release explain --to staging/edge \
 ```
 
 After reviewing the retained inventory and destination obligations, publish the
-exact candidate:
+exact candidate (or discard it with `aos maintain release discard --to <dest>`):
 
 ```sh
-aos maintain release publish --to staging/edge \
+aos maintain release publish --to staging/edge --stage-revision 1 \
   --work "$WORK" --config "$CONFIG"
 ```
 
-Use `--stage-revision N` on `publish` to bind the inspected revision explicitly.
+While `publish/<slug>/uploaded/` holds an active unreleased candidate, invoking
+`advance` without `--stop-after-upload` will not silently publish it; it stops
+with a `Waiting:` instruction directing you to run `publish --stage-revision N`
+or `discard`. Use `--stage-revision N` on `publish` to bind the inspected revision explicitly.
 An identical upload resume preserves its revision. If recomposition changes the
 candidate inventory, such as renewing its timestamp, repeat `advance
 --stop-after-upload --stage-revision N` with the observed current revision;

@@ -84,6 +84,7 @@ pub(super) async fn run(
         let options = Options {
             accept_transaction: args.accept_transaction,
             ring_limit: args.ring,
+            allow_uploaded_candidate: args.stop_after_upload,
             now: SystemTime::now(),
         };
         match planner::next(&observation.release, &facts, &options)? {
@@ -212,6 +213,10 @@ fn refreeze_with_override(
     }
     let superseded = superseded_path(work)?;
     workdir::rename_noreplace(&work.plan(), &superseded)?;
+    let branch_prefix = std::env::var(plan::BRANCH_PREFIX_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| session.config.branch_prefix.clone());
     let result = plan::run(
         &ReleasePlanArgs {
             request: work.request(),
@@ -219,6 +224,7 @@ fn refreeze_with_override(
             predecessor_manifest: super::new::predecessor_manifest(&session.config),
             overrides: vec![directory.to_path_buf()],
             override_keys: keys::role_specs(&session.config, SignerRole::ReleaseEvidence)?,
+            branch_prefix,
             output: work.plan(),
         },
         nix,
@@ -266,20 +272,32 @@ pub(super) async fn publish(args: &ReleaseDestinationArgs, printer: &Printer) ->
             destination.name
         );
     }
-    if let Some(expected) = args.stage_revision {
-        let stage: aos_registry_format::staging::StageRecord =
-            serde_json::from_slice(&capture::control_file(
-                &session
-                    .work
-                    .staged_upload(&destination.name)
-                    .join("stage.json"),
-                "candidate stage record",
-            )?)?;
+    let stage_path = session
+        .work
+        .staged_upload(&destination.name)
+        .join("stage.json");
+    if stage_path.is_file() {
+        let stage: aos_registry_format::staging::StageRecord = serde_json::from_slice(
+            &capture::control_file(&stage_path, "candidate stage record")?,
+        )?;
         stage.revision.validate()?;
         ensure!(
-            expected == stage.revision.revision,
-            "candidate revision changed: selected {expected}, current {}",
+            stage.state != aos_registry_format::staging::StageState::Discarded,
+            "{} candidate revision {} was discarded and cannot be published",
+            destination.name,
             stage.revision.revision
+        );
+        if let Some(expected) = args.stage_revision {
+            ensure!(
+                expected == stage.revision.revision,
+                "candidate revision changed: selected {expected}, current {}",
+                stage.revision.revision
+            );
+        }
+    } else if args.stage_revision.is_some() {
+        bail!(
+            "{} candidate upload lacks stage.json; cannot check --stage-revision",
+            destination.name
         );
     }
 
@@ -307,6 +325,7 @@ pub(super) async fn publish(args: &ReleaseDestinationArgs, printer: &Printer) ->
         let options = Options {
             accept_transaction: false,
             ring_limit: None,
+            allow_uploaded_candidate: true,
             now: SystemTime::now(),
         };
         match planner::next(&observation.release, &facts, &options)? {

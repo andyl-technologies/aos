@@ -46,8 +46,8 @@ defined in [Maintain the AOS trust model](trust-model.md).
 
 The command surface has two layers:
 
-- **Porcelain.** `aos maintain release new`, `advance`, `publish`, `status`, `explain`, `review`,
-  and `fitness` operate a release from the
+- **Porcelain.** `aos maintain release new`, `advance`, `publish`, `status`, `list`, `explain`,
+  `review`, `abort`, `discard`, `retire`, `template`, and `fitness` operate a release from the
   [maintainer configuration](release-maintainer-machine.md#maintainer-configuration) and a
   [work directory](release-commands.md#work-directory-layout). They are the normal interface.
 - **Steps.** `aos maintain release step ...` exposes each fail-closed operation with
@@ -77,7 +77,7 @@ construction and an enforcing boot qualification gate.
 
 | Page | Contents |
 | --- | --- |
-| [Release commands](release-commands.md) | The `aos maintain release` porcelain: `new`, `advance`, `publish`, `status`, `explain`, `review`, and `fitness`, emergency overrides, and the work directory layout |
+| [Release commands](release-commands.md) | The `aos maintain release` porcelain: `new`, `advance`, `publish`, `status`, `list`, `explain`, `review`, `abort`, `discard`, `retire`, `template`, and `fitness`, emergency overrides, and the work directory layout |
 | [Release maintainer machine and configuration](release-maintainer-machine.md) | The coordinator services, the release tooling closure, the maintainer configuration file, and Hub credentials |
 | [Release step commands](release-step-commands.md) | Every `aos maintain release step` operation with its inputs, outputs, and checks |
 | [Static release surfaces](release-static-surfaces.md) | Origin schemes, supported surface pairs, surface identity, layout, channels, and receipts without a Hub |
