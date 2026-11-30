@@ -2,11 +2,12 @@
 //!
 //! The hub stores OIDC client secrets and the isolated instance draft-signing
 //! seed **sealed**, unsealing them only when used. Live signing-key generations
-//! keep private material in explicit external secret-provider custody. This module owns the pure,
-//! runtime-agnostic sealing crypto shared by the native hub and the Cloudflare
-//! Worker (RFC-0004 Phase 5): the [`SecretSealer`] trait, the production
-//! [`AesGcmSealer`], the dev/test placeholder [`XorSealer`], and the
-//! [`parse_key`] instance-key decoder.
+//! keep private material in explicit external secret-provider custody. This
+//! module owns the pure, runtime-agnostic sealing crypto shared by the native
+//! hub and the Cloudflare Worker: the [`SecretSealer`] trait, the production
+//! [`AesGcmSealer`] (supporting single keys and multi-key rotation keyrings),
+//! the dev/test placeholder [`XorSealer`], and the [`parse_key`] /
+//! [`parse_keyring_or_single_key`] decoders.
 //!
 //! The IO-bound key *loading* (read/create `secret.key` on disk, or honor the
 //! `AOS_HUB_SECRET_KEY_FILE` env var) stays in the native hub's `auth::seal`
@@ -15,26 +16,42 @@
 //!
 //! # Sealed wire format
 //!
-//! A sealed value is base64url (no padding) over the concatenation of a fresh
-//! 96-bit random nonce and the AES-256-GCM ciphertext (which carries the
-//! 128-bit authentication tag as its suffix):
+//! New seals emitted by [`AesGcmSealer`] use versioned key-ID framing so keys
+//! can be rotated cleanly without guessing which key encrypted a row:
 //!
 //! ```text
-//! sealed = base64url( nonce[12] || ciphertext || tag[16] )
+//! sealed = "v1:" || key_id || ":" || base64url( nonce[12] || ciphertext || tag[16] )
 //! ```
 //!
-//! A fresh nonce is drawn per seal, so two seals of the same plaintext differ.
-//! Unsealing splits off the nonce, then AES-256-GCM decrypts and verifies the
-//! tag; any tampering with the ciphertext, tag, or nonce makes unsealing fail.
+//! Legacy unversioned ciphertexts (`base64url(nonce[12] || ciphertext || tag[16])`)
+//! remain readable by [`AesGcmSealer::unseal`] (trying the active key first and
+//! then retained keyring entries) for seamless upgrades and online re-sealing.
+//!
+//! A fresh 96-bit random nonce is drawn per seal, so two seals of the same
+//! plaintext differ. Unsealing splits off the nonce, then AES-256-GCM decrypts
+//! and verifies the 128-bit authentication tag; any tampering with the version,
+//! key ID, ciphertext, tag, or nonce makes unsealing fail.
+
+use std::collections::BTreeMap;
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::Engine as _;
 use rand::Rng as _;
+use serde::Deserialize;
 
 /// Size of the AES-256 instance key, in bytes.
 pub const KEY_LEN: usize = 32;
+
+/// Default key identifier assigned when constructing a single-key sealer.
+pub const DEFAULT_KEY_ID: &str = "default";
+
+/// Prefix for version 1 key-ID-framed sealed ciphertexts.
+const SEAL_FORMAT_V1: &str = "v1";
+
+/// Maximum length of a sealing key identifier.
+const MAX_KEY_ID_LEN: usize = 64;
 
 /// Size of the AES-GCM nonce, in bytes (96 bits).
 const NONCE_LEN: usize = 12;
@@ -60,67 +77,237 @@ pub trait SecretSealer: Send + Sync {
     /// Returns an error if the sealed value is malformed or cannot be
     /// unsealed.
     fn unseal(&self, sealed: &str) -> Result<String>;
+
+    /// Returns the active sealing key identifier when the sealer uses
+    /// versioned key-ID framing.
+    fn active_key_id(&self) -> Option<&str> {
+        None
+    }
 }
 
-/// A production [`SecretSealer`] using AES-256-GCM with a per-instance key.
+/// Validates a sealing key identifier (`[A-Za-z0-9._-]`, 1..=64 bytes).
 ///
-/// Each seal draws a fresh 96-bit nonce, so the scheme is randomized and
-/// integrity-protected: unsealing a tampered or truncated value fails rather
-/// than returning corrupt plaintext. See the [module docs](self) for the
-/// on-disk wire format.
+/// # Errors
+///
+/// Returns an error if `key_id` is empty, exceeds 64 bytes, or contains
+/// characters outside `[A-Za-z0-9._-]`.
+pub fn validate_key_id(key_id: &str) -> Result<()> {
+    ensure!(
+        !key_id.is_empty() && key_id.len() <= MAX_KEY_ID_LEN,
+        "sealing key id must be 1..={MAX_KEY_ID_LEN} bytes"
+    );
+    ensure!(
+        key_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')),
+        "sealing key id contains unsupported characters"
+    );
+    Ok(())
+}
+
+/// Extracts the key identifier from a versioned (`v1:<kid>:<payload>`) sealed
+/// ciphertext, or returns `None` for legacy unversioned values.
+#[must_use]
+pub fn sealed_key_id(sealed: &str) -> Option<&str> {
+    let rest = sealed.strip_prefix("v1:")?;
+    let (kid, payload) = rest.split_once(':')?;
+    if !kid.is_empty() && !payload.is_empty() && !payload.contains(':') {
+        Some(kid)
+    } else {
+        None
+    }
+}
+
+/// A production [`SecretSealer`] using AES-256-GCM with an active sealing key
+/// and optional retained decryption keys for zero-downtime rotation.
+///
+/// Each seal draws a fresh 96-bit nonce and frames the output as
+/// `v1:<kid>:<base64url>`. Unsealing dispatches versioned ciphertexts by `<kid>`
+/// and retains backward compatibility with legacy unversioned base64url
+/// ciphertexts. See the [module docs](self) for the on-disk wire format.
 pub struct AesGcmSealer {
-    cipher: Aes256Gcm,
+    active_key_id: String,
+    keys: BTreeMap<String, Aes256Gcm>,
 }
 
 impl AesGcmSealer {
-    /// Builds a sealer from a 256-bit instance key.
+    /// Builds a single-key sealer from a 256-bit instance key using
+    /// [`DEFAULT_KEY_ID`].
     ///
     /// # Errors
     ///
     /// Returns an error if `key` is not exactly 32 bytes.
     pub fn new(key: &[u8]) -> Result<AesGcmSealer> {
-        if key.len() != KEY_LEN {
-            bail!(
-                "AES-256 instance key must be {KEY_LEN} bytes, got {}",
-                key.len()
-            );
+        Self::with_key_id(DEFAULT_KEY_ID, key)
+    }
+
+    /// Builds a single-key sealer with an explicit key identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `key_id` is invalid or `key` is not exactly 32 bytes.
+    pub fn with_key_id(key_id: impl Into<String>, key: &[u8]) -> Result<AesGcmSealer> {
+        let key_id = key_id.into();
+        let mut keys = BTreeMap::new();
+        keys.insert(key_id.clone(), key.to_vec());
+        Self::with_keyring(key_id, keys)
+    }
+
+    /// Builds a multi-key sealer that encrypts under `active_key_id` and can
+    /// decrypt ciphertexts sealed by any key in `keys`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `active_key_id` or any entry's key identifier is
+    /// invalid, if `active_key_id` is absent from `keys`, or if any key is not
+    /// exactly 32 bytes.
+    pub fn with_keyring(
+        active_key_id: impl Into<String>,
+        keys: BTreeMap<String, Vec<u8>>,
+    ) -> Result<AesGcmSealer> {
+        let active_key_id = active_key_id.into();
+        validate_key_id(&active_key_id)?;
+        ensure!(
+            keys.contains_key(&active_key_id),
+            "active sealing key id '{active_key_id}' is not present in keyring"
+        );
+        let mut ciphers = BTreeMap::new();
+        for (kid, raw) in keys {
+            validate_key_id(&kid)?;
+            if raw.len() != KEY_LEN {
+                bail!(
+                    "AES-256 instance key '{kid}' must be {KEY_LEN} bytes, got {}",
+                    raw.len()
+                );
+            }
+            let key = Key::<Aes256Gcm>::from_slice(&raw);
+            ciphers.insert(kid, Aes256Gcm::new(key));
         }
-        let key = Key::<Aes256Gcm>::from_slice(key);
         Ok(AesGcmSealer {
-            cipher: Aes256Gcm::new(key),
+            active_key_id,
+            keys: ciphers,
         })
     }
-}
 
-impl SecretSealer for AesGcmSealer {
-    fn seal(&self, plaintext: &str) -> Result<String> {
-        let nonce_bytes: [u8; NONCE_LEN] = rand::rng().random();
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = self
-            .cipher
-            .encrypt(nonce, plaintext.as_bytes())
-            .map_err(|e| anyhow::anyhow!("AES-GCM seal failed: {e}"))?;
-        let mut framed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        framed.extend_from_slice(&nonce_bytes);
-        framed.extend_from_slice(&ciphertext);
-        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(framed))
+    /// Returns the number of decryption keys loaded in this keyring.
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
     }
 
-    fn unseal(&self, sealed: &str) -> Result<String> {
+    fn decrypt_payload(cipher: &Aes256Gcm, encoded: &str) -> Result<String> {
         let framed = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(sealed)
+            .decode(encoded)
             .context("decoding sealed secret")?;
         if framed.len() < NONCE_LEN {
             bail!("sealed secret is too short to contain a nonce");
         }
         let (nonce_bytes, ciphertext) = framed.split_at(NONCE_LEN);
         let nonce = Nonce::from_slice(nonce_bytes);
-        let plaintext = self
-            .cipher
+        let plaintext = cipher
             .decrypt(nonce, ciphertext)
             .map_err(|_| anyhow::anyhow!("AES-GCM unseal failed: authentication tag mismatch"))?;
         String::from_utf8(plaintext).context("unsealed secret is not valid UTF-8")
     }
+}
+
+impl SecretSealer for AesGcmSealer {
+    fn seal(&self, plaintext: &str) -> Result<String> {
+        let cipher = self
+            .keys
+            .get(&self.active_key_id)
+            .context("active sealing key is missing from keyring")?;
+        let nonce_bytes: [u8; NONCE_LEN] = rand::rng().random();
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(nonce, plaintext.as_bytes())
+            .map_err(|e| anyhow::anyhow!("AES-GCM seal failed: {e}"))?;
+        let mut framed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        framed.extend_from_slice(&nonce_bytes);
+        framed.extend_from_slice(&ciphertext);
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(framed);
+        Ok(format!("{SEAL_FORMAT_V1}:{}:{encoded}", self.active_key_id))
+    }
+
+    fn unseal(&self, sealed: &str) -> Result<String> {
+        if sealed.contains(':') {
+            let mut parts = sealed.splitn(3, ':');
+            let version = parts.next().unwrap_or_default();
+            let kid = parts.next().unwrap_or_default();
+            let encoded = parts.next().unwrap_or_default();
+            ensure!(
+                version == SEAL_FORMAT_V1 && !kid.is_empty() && !encoded.is_empty(),
+                "malformed versioned sealed secret"
+            );
+            let cipher = self
+                .keys
+                .get(kid)
+                .ok_or_else(|| anyhow::anyhow!("unknown sealing key id '{kid}'"))?;
+            return Self::decrypt_payload(cipher, encoded);
+        }
+
+        // Legacy unversioned base64url ciphertext: try the active key first,
+        // then fall back across retained keys in the keyring.
+        if let Some(active) = self.keys.get(&self.active_key_id) {
+            if let Ok(plaintext) = Self::decrypt_payload(active, sealed) {
+                return Ok(plaintext);
+            }
+        }
+        for (kid, cipher) in &self.keys {
+            if kid == &self.active_key_id {
+                continue;
+            }
+            if let Ok(plaintext) = Self::decrypt_payload(cipher, sealed) {
+                return Ok(plaintext);
+            }
+        }
+        bail!("AES-GCM unseal failed: authentication tag mismatch")
+    }
+
+    fn active_key_id(&self) -> Option<&str> {
+        Some(&self.active_key_id)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeyringFile {
+    active_key_id: String,
+    keys: BTreeMap<String, String>,
+}
+
+/// Parses either a JSON keyring or a legacy single instance key into an
+/// [`AesGcmSealer`].
+///
+/// Supported formats:
+/// - A JSON object:
+///   ```json
+///   {"activeKeyId": "k2", "keys": {"k1": "<64-hex>", "k2": "<64-hex>"}}
+///   ```
+/// - A legacy single key: 32 raw bytes or 64 ASCII hex characters (loaded
+///   under [`DEFAULT_KEY_ID`]).
+///
+/// # Errors
+///
+/// Returns an error if the input is neither a valid keyring JSON document nor
+/// a valid single 256-bit key.
+pub fn parse_keyring_or_single_key(raw: &[u8]) -> Result<AesGcmSealer> {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        let trimmed = text.trim();
+        if trimmed.starts_with('{') {
+            let parsed: KeyringFile =
+                serde_json::from_str(trimmed).context("parsing sealing keyring JSON")?;
+            let mut decoded = BTreeMap::new();
+            for (kid, key_hex) in parsed.keys {
+                let bytes = parse_key(key_hex.as_bytes())
+                    .with_context(|| format!("parsing sealing key '{kid}'"))?;
+                decoded.insert(kid, bytes);
+            }
+            return AesGcmSealer::with_keyring(parsed.active_key_id, decoded);
+        }
+    }
+    let key = parse_key(raw)?;
+    AesGcmSealer::new(&key)
 }
 
 /// A **placeholder** [`SecretSealer`]: XOR with an instance key, base64url.
@@ -227,6 +414,9 @@ mod tests {
     fn seal_unseal_roundtrip() {
         let sealer = AesGcmSealer::new(&KEY).unwrap();
         let sealed = sealer.seal("super-secret").unwrap();
+        assert!(sealed.starts_with("v1:default:"));
+        assert_eq!(sealed_key_id(&sealed), Some("default"));
+        assert_eq!(sealer.active_key_id(), Some("default"));
         assert_eq!(sealer.unseal(&sealed).unwrap(), "super-secret");
     }
 
@@ -244,14 +434,78 @@ mod tests {
     fn tampering_is_detected() {
         let sealer = AesGcmSealer::new(&KEY).unwrap();
         let sealed = sealer.seal("integrity").unwrap();
+        let payload = sealed.strip_prefix("v1:default:").unwrap();
         let mut bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(&sealed)
+            .decode(payload)
             .unwrap();
         // Flip a byte in the ciphertext region (past the 12-byte nonce).
         let idx = bytes.len() - 1;
         bytes[idx] ^= 0x01;
-        let tampered = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
+        let tampered = format!(
+            "v1:default:{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes)
+        );
         assert!(sealer.unseal(&tampered).is_err());
+        assert!(sealer.unseal("v2:default:abc").is_err());
+        assert!(sealer.unseal("v1:unknown:abc").is_err());
+    }
+
+    #[test]
+    fn legacy_unversioned_ciphertext_unseals_and_rotates_with_keyring() {
+        let old_key = [7u8; KEY_LEN];
+        let new_key = [11u8; KEY_LEN];
+
+        // Synthesize a legacy unversioned ciphertext: base64url(nonce || ct || tag).
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&old_key));
+        let nonce_bytes = [42u8; NONCE_LEN];
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), b"legacy-secret".as_ref())
+            .unwrap();
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&nonce_bytes);
+        framed.extend_from_slice(&ct);
+        let legacy_sealed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(framed);
+        assert_eq!(sealed_key_id(&legacy_sealed), None);
+
+        // Single-key sealer decrypts legacy unversioned ciphertext.
+        let single = AesGcmSealer::new(&old_key).unwrap();
+        assert_eq!(single.unseal(&legacy_sealed).unwrap(), "legacy-secret");
+
+        // Multi-key keyring encrypts with k2 and decrypts both legacy and k1.
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".to_string(), old_key.to_vec());
+        keys.insert("k2".to_string(), new_key.to_vec());
+        let keyring = AesGcmSealer::with_keyring("k2", keys).unwrap();
+        assert_eq!(keyring.active_key_id(), Some("k2"));
+        assert_eq!(keyring.key_count(), 2);
+        assert_eq!(keyring.unseal(&legacy_sealed).unwrap(), "legacy-secret");
+
+        let k1_sealer = AesGcmSealer::with_key_id("k1", &old_key).unwrap();
+        let sealed_k1 = k1_sealer.seal("rotated-secret").unwrap();
+        assert_eq!(sealed_key_id(&sealed_k1), Some("k1"));
+        assert_eq!(keyring.unseal(&sealed_k1).unwrap(), "rotated-secret");
+
+        let sealed_k2 = keyring.seal("fresh-secret").unwrap();
+        assert_eq!(sealed_key_id(&sealed_k2), Some("k2"));
+        assert_eq!(keyring.unseal(&sealed_k2).unwrap(), "fresh-secret");
+        assert!(k1_sealer.unseal(&sealed_k2).is_err());
+    }
+
+    #[test]
+    fn parse_keyring_or_single_key_supports_json_and_legacy() {
+        let k1 = hex::encode([1u8; KEY_LEN]);
+        let k2 = hex::encode([2u8; KEY_LEN]);
+        let json = format!(r#"{{"activeKeyId":"k2","keys":{{"k1":"{k1}","k2":"{k2}"}}}}"#);
+        let sealer = parse_keyring_or_single_key(json.as_bytes()).unwrap();
+        assert_eq!(sealer.active_key_id(), Some("k2"));
+        assert_eq!(sealer.key_count(), 2);
+
+        let single = parse_keyring_or_single_key(k1.as_bytes()).unwrap();
+        assert_eq!(single.active_key_id(), Some("default"));
+        assert_eq!(single.key_count(), 1);
+
+        let bad = format!(r#"{{"activeKeyId":"missing","keys":{{"k1":"{k1}"}}}}"#);
+        assert!(parse_keyring_or_single_key(bad.as_bytes()).is_err());
     }
 
     #[test]

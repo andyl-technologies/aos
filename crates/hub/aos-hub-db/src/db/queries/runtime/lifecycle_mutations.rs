@@ -157,4 +157,25 @@ impl Database {
     pub fn pool_stats(&self) -> Option<crate::backend::PoolStats> {
         self.backend.pool_stats()
     }
+
+    /// Executes a minimal `SELECT 1` liveness check against the database.
+    ///
+    /// Used by `/healthz` and `/-/health` so readiness probes verify SQL
+    /// connectivity without scanning application tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database connection cannot execute `SELECT 1`.
+    pub async fn ping(&self) -> Result<()> {
+        let rows = self
+            .backend
+            .query("SELECT 1", &[])
+            .await
+            .context("database health check failed")?;
+        anyhow::ensure!(
+            rows.len() == 1 && rows[0].get::<i64>(0)? == 1,
+            "database health check returned unexpected result"
+        );
+        Ok(())
+    }
 }

@@ -31,6 +31,7 @@ mod indexing;
 mod logging;
 mod mirror_live_install;
 mod password_input;
+mod serve_helpers;
 mod signing_input;
 mod snapshot_input;
 
@@ -264,6 +265,44 @@ enum Command {
             conflicts_with = "cloudflare_api_token"
         )]
         cloudflare_api_token_file: Option<PathBuf>,
+        /// Trust `X-Forwarded-For` from a fronting reverse proxy for client IP rate limiting.
+        #[arg(long, env = "HUB_TRUSTED_PROXY", default_value_t = false)]
+        trusted_proxy: bool,
+        /// HTTP email-relay endpoint for transactional emails (magic links, invitations).
+        #[arg(long, env = "HUB_EMAIL_API_URL")]
+        email_relay_url: Option<String>,
+        /// Bearer token for the HTTP email relay.
+        #[arg(
+            long,
+            env = "HUB_EMAIL_API_TOKEN",
+            hide_env_values = true,
+            conflicts_with = "email_api_token_file"
+        )]
+        email_api_token: Option<String>,
+        /// Owner-private file containing the bearer token for the HTTP email relay.
+        #[arg(
+            long,
+            env = "HUB_EMAIL_API_TOKEN_FILE",
+            conflicts_with = "email_api_token"
+        )]
+        email_api_token_file: Option<PathBuf>,
+        /// Sender email address included in HTTP email-relay requests.
+        #[arg(long, env = "HUB_EMAIL_FROM")]
+        email_from: Option<String>,
+    },
+    /// Re-encrypt sealed database secrets (such as OIDC client secrets) under
+    /// the active sealing key.
+    ReSeal {
+        /// Optional legacy single-key or keyring file used to unseal existing rows.
+        #[arg(long)]
+        old_key_file: Option<PathBuf>,
+        /// Optional target single-key or keyring file used to seal rotated rows
+        /// (defaults to AOS_HUB_SECRET_KEY_FILE or <root>/secret.key).
+        #[arg(long)]
+        new_key_file: Option<PathBuf>,
+        /// Re-encrypt rows even if they are already tagged with the active key ID.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Re-index one registry (or all) now.
     Index(indexing::IndexArgs),
@@ -1025,23 +1064,22 @@ async fn main() -> Result<()> {
             oci_administration_enabled,
             oci_gc_enabled,
             cloudflare_api_token_file,
+            trusted_proxy,
+            email_relay_url,
+            email_api_token,
+            email_api_token_file,
+            email_from,
         } => {
             aos_hub_native::outbound_inventory::initialize()?;
             let root = resolve_root(cli.root, dev)?;
-            let listener = tokio::net::TcpListener::bind(&listen)
-                .await
-                .with_context(|| format!("binding {listen}"))?;
-            let listen_addr = listener
-                .local_addr()
-                .context("reading bound listen address")?;
-            let external_url = external_url.unwrap_or_else(|| format!("http://{listen_addr}"));
+            let supervisor = Arc::new(aos_hub_native::supervisor::TaskSupervisor::new());
             let hybrid = topology == "hybrid";
             let hybrid_origin_host = if hybrid {
                 let origin_url = hybrid_origin_url
                     .as_ref()
                     .context("hybrid serving requires HUB_HYBRID_ORIGIN_URL")?;
                 let origin =
-                    url::Url::parse(&origin_url).context("parsing the hybrid Native origin URL")?;
+                    url::Url::parse(origin_url).context("parsing the hybrid Native origin URL")?;
                 anyhow::ensure!(
                     origin.scheme() == "https"
                         && origin.path() == "/"
@@ -1051,8 +1089,11 @@ async fn main() -> Result<()> {
                         && origin.password().is_none(),
                     "hybrid Native origin URL must be an HTTPS origin"
                 );
-                let public =
-                    url::Url::parse(&external_url).context("parsing the hybrid public URL")?;
+                let configured_external = external_url
+                    .as_deref()
+                    .context("hybrid serving requires an HTTPS external URL")?;
+                let public = url::Url::parse(configured_external)
+                    .context("parsing the hybrid public URL")?;
                 anyhow::ensure!(
                     origin.origin() != public.origin(),
                     "hybrid Native origin must differ from the public Worker origin"
@@ -1084,7 +1125,9 @@ async fn main() -> Result<()> {
                     "hybrid serving requires a PostgreSQL HUB_DATABASE_URL"
                 );
                 anyhow::ensure!(
-                    external_url.starts_with("https://"),
+                    external_url
+                        .as_deref()
+                        .is_some_and(|url| url.starts_with("https://")),
                     "hybrid serving requires an HTTPS external URL"
                 );
                 anyhow::ensure!(
@@ -1195,7 +1238,11 @@ async fn main() -> Result<()> {
                         "OCI emulator acceptance, reviewer and independent guard key files must be configured together"
                     ),
                 };
-                work.check_console_ready().await?;
+                serve_helpers::check_console_ready_with_retry(
+                    &work,
+                    serve_helpers::CONSOLE_READY_MAX_WAIT,
+                )
+                .await?;
                 Some((deployment_id, Arc::new(ingress_key), Arc::new(work)))
             } else {
                 anyhow::ensure!(
@@ -1219,6 +1266,85 @@ async fn main() -> Result<()> {
                 );
                 None
             };
+            let db = Arc::new(match cli.database_url.as_deref() {
+                Some(database_url) => Database::connect(database_url).await?,
+                None => Database::open(&root.join("hub.db")).await?,
+            });
+            if hybrid {
+                db.ensure_instance_default_binding(
+                    "deployment_r2",
+                    None,
+                    Some(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT),
+                )
+                .await
+                .context("provisioning hybrid Hub instance-default binding")?;
+            } else {
+                let storage_root = root.join("storage");
+                std::fs::create_dir_all(&storage_root).with_context(|| {
+                    format!(
+                        "creating native Hub storage root {}",
+                        storage_root.display()
+                    )
+                })?;
+                let storage_root_text = storage_root
+                    .to_str()
+                    .context("native Hub storage root is not valid UTF-8")?;
+                if !cli.database_url.as_deref().is_some_and(|database_url| {
+                    database_url.starts_with("postgres://")
+                        || database_url.starts_with("postgresql://")
+                        || database_url.starts_with("mysql://")
+                }) {
+                    db.ensure_instance_default_binding("local_fs", Some(storage_root_text), None)
+                        .await
+                        .context("provisioning native Hub instance-default binding")?;
+                }
+            }
+            let image_snapshots = if hybrid {
+                None
+            } else {
+                let snapshots = aos_hub_native::image_snapshot::ImageSnapshotStore::open(&root)?;
+                snapshots.load_tracked(&db).await?;
+                Some(snapshots)
+            };
+            let route_reservation_keys_path = match route_reservation_keys_file {
+                Some(path) => path,
+                None if dev => serve_helpers::ensure_dev_route_reservation_keys(&root)?,
+                None => anyhow::bail!(
+                    "HUB_ROUTE_RESERVATION_KEYS_FILE is required for route management"
+                ),
+            };
+            let route_reservation_keys = String::from_utf8(
+                aos_hub_native::auth::seal::read_secret_file(&route_reservation_keys_path)
+                    .with_context(|| {
+                        format!(
+                            "reading route reservation keyring at {}",
+                            route_reservation_keys_path.display()
+                        )
+                    })?,
+            )
+            .context("route reservation keyring is not UTF-8")?;
+            let route_reservation_keyring = Arc::new(
+                aos_hub_service::service::ConfiguredRouteReservationKeyring::from_json(
+                    &route_reservation_keys,
+                )
+                .context("invalid native route reservation keyring")?,
+            );
+            route_reservation_keyring
+                .validate_referenced_versions(&db)
+                .await
+                .context("route reservation keyring cannot open this database")?;
+            let seed_reservation_keys = route_reservation_keyring.snapshot()?;
+
+            // Bind the listening socket only after DB migration, Worker
+            // readiness, and keyring validation succeed so load balancers
+            // never observe an open port before the service is ready.
+            let listener = tokio::net::TcpListener::bind(&listen)
+                .await
+                .with_context(|| format!("binding {listen}"))?;
+            let listen_addr = listener
+                .local_addr()
+                .context("reading bound listen address")?;
+            let external_url = external_url.unwrap_or_else(|| format!("http://{listen_addr}"));
             let tls = match (tls_certificate_file, tls_private_key_file) {
                 (Some(certificate), Some(private_key)) => {
                     let public_url = url::Url::parse(&external_url)
@@ -1244,67 +1370,6 @@ async fn main() -> Result<()> {
                     "HUB_TLS_CERTIFICATE_FILE and HUB_TLS_PRIVATE_KEY_FILE must be configured together"
                 ),
             };
-            let db = Arc::new(match cli.database_url.as_deref() {
-                Some(database_url) => Database::connect(database_url).await?,
-                None => Database::open(&root.join("hub.db")).await?,
-            });
-            let storage_root = root.join("storage");
-            std::fs::create_dir_all(&storage_root).with_context(|| {
-                format!(
-                    "creating native Hub storage root {}",
-                    storage_root.display()
-                )
-            })?;
-            let storage_root_text = storage_root
-                .to_str()
-                .context("native Hub storage root is not valid UTF-8")?;
-            if hybrid {
-                db.ensure_instance_default_binding(
-                    "deployment_r2",
-                    None,
-                    Some(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT),
-                )
-                .await
-                .context("provisioning hybrid Hub instance-default binding")?;
-            } else if !cli.database_url.as_deref().is_some_and(|database_url| {
-                database_url.starts_with("postgres://")
-                    || database_url.starts_with("postgresql://")
-                    || database_url.starts_with("mysql://")
-            }) {
-                db.ensure_instance_default_binding("local_fs", Some(storage_root_text), None)
-                    .await
-                    .context("provisioning native Hub instance-default binding")?;
-            }
-            let image_snapshots = if hybrid {
-                None
-            } else {
-                let snapshots = aos_hub_native::image_snapshot::ImageSnapshotStore::open(&root)?;
-                snapshots.load_tracked(&db).await?;
-                Some(snapshots)
-            };
-            let route_reservation_keys_path = route_reservation_keys_file
-                .context("HUB_ROUTE_RESERVATION_KEYS_FILE is required for route management")?;
-            let route_reservation_keys = String::from_utf8(
-                aos_hub_native::auth::seal::read_secret_file(&route_reservation_keys_path)
-                    .with_context(|| {
-                        format!(
-                            "reading route reservation keyring at {}",
-                            route_reservation_keys_path.display()
-                        )
-                    })?,
-            )
-            .context("route reservation keyring is not UTF-8")?;
-            let route_reservation_keyring = Arc::new(
-                aos_hub_service::service::ConfiguredRouteReservationKeyring::from_json(
-                    &route_reservation_keys,
-                )
-                .context("invalid native route reservation keyring")?,
-            );
-            route_reservation_keyring
-                .validate_referenced_versions(&db)
-                .await
-                .context("route reservation keyring cannot open this database")?;
-            let seed_reservation_keys = route_reservation_keyring.snapshot()?;
             // Optional one-shot demo seed: populate an empty instance so the
             // server comes up with something to browse. seed_dev is idempotent
             // (it no-ops when the demo org already exists), so leaving --seed on
@@ -1336,22 +1401,27 @@ async fn main() -> Result<()> {
                 }
             }
             let mut app_state = AppState::new(db, external_url).await;
+            app_state.trusted_proxy = trusted_proxy;
             if hybrid {
                 let pool_db = Arc::clone(&app_state.db);
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-                    loop {
-                        tick.tick().await;
-                        if let Some(stats) = pool_db.pool_stats() {
-                            tracing::info!(
-                                open = stats.open,
-                                idle = stats.idle,
-                                maximum = stats.maximum,
-                                "hybrid SQL pool"
-                            );
+                supervisor.spawn_periodic(
+                    "hybrid-sql-pool-stats",
+                    std::time::Duration::from_secs(5),
+                    true,
+                    move || {
+                        let pool_db = Arc::clone(&pool_db);
+                        async move {
+                            if let Some(stats) = pool_db.pool_stats() {
+                                tracing::info!(
+                                    open = stats.open,
+                                    idle = stats.idle,
+                                    maximum = stats.maximum,
+                                    "hybrid SQL pool"
+                                );
+                            }
                         }
-                    }
-                });
+                    },
+                );
             }
             if cli.database_url.as_deref().is_some_and(|database_url| {
                 database_url.starts_with("postgres://") || database_url.starts_with("postgresql://")
@@ -1368,101 +1438,158 @@ async fn main() -> Result<()> {
                 garbage_collection: oci_gc_enabled,
             };
             app_state.deployment_id = deployment_id.clone();
-            match (
-                deployment_id,
-                release_receipt_key_id,
-                release_receipt_key_file,
-                channel_receipt_key_id,
-                channel_receipt_key_file,
-                release_publication_keys_file,
-                qualification_keys_file,
-            ) {
-                (
-                    Some(deployment_id),
-                    Some(key_id),
-                    Some(seed_path),
-                    Some(channel_key_id),
-                    Some(channel_seed_path),
-                    Some(publication_keys_path),
-                    Some(qualification_keys_path),
-                ) => {
-                    let seed =
-                        signing_input::read_signing_seed_file(&seed_path).with_context(|| {
-                            format!("reading release receipt key at {}", seed_path.display())
-                        })?;
-                    let channel_seed = signing_input::read_signing_seed_file(&channel_seed_path)
-                        .with_context(|| {
-                            format!(
-                                "reading channel receipt key at {}",
-                                channel_seed_path.display()
+            // Decouple HUB_DEPLOYMENT_ID from the 6 release-evidence keys:
+            // deployments may advertise a stable deployment identity without
+            // enabling release/channel receipt signing unless any of those 6
+            // receipt/key inputs are configured.
+            let any_release_evidence = release_receipt_key_id.is_some()
+                || release_receipt_key_file.is_some()
+                || channel_receipt_key_id.is_some()
+                || channel_receipt_key_file.is_some()
+                || release_publication_keys_file.is_some()
+                || qualification_keys_file.is_some();
+            if any_release_evidence {
+                match (
+                    deployment_id,
+                    release_receipt_key_id,
+                    release_receipt_key_file,
+                    channel_receipt_key_id,
+                    channel_receipt_key_file,
+                    release_publication_keys_file,
+                    qualification_keys_file,
+                ) {
+                    (
+                        Some(deployment_id),
+                        Some(key_id),
+                        Some(seed_path),
+                        Some(channel_key_id),
+                        Some(channel_seed_path),
+                        Some(publication_keys_path),
+                        Some(qualification_keys_path),
+                    ) => {
+                        let seed =
+                            signing_input::read_signing_seed_file(&seed_path).with_context(|| {
+                                format!("reading release receipt key at {}", seed_path.display())
+                            })?;
+                        let channel_seed =
+                            signing_input::read_signing_seed_file(&channel_seed_path)
+                                .with_context(|| {
+                                    format!(
+                                        "reading channel receipt key at {}",
+                                        channel_seed_path.display()
+                                    )
+                                })?;
+                        let publication_keys_source =
+                            std::fs::read_to_string(&publication_keys_path).with_context(|| {
+                                format!(
+                                    "reading publication keys at {}",
+                                    publication_keys_path.display()
+                                )
+                            })?;
+                        let publication_keys = serde_json::from_str(&publication_keys_source)
+                            .context("parsing publication public-key map")?;
+                        let qualification_keys_source =
+                            std::fs::read_to_string(&qualification_keys_path).with_context(
+                                || {
+                                    format!(
+                                        "reading qualification keys at {}",
+                                        qualification_keys_path.display()
+                                    )
+                                },
+                            )?;
+                        let qualification_keys = serde_json::from_str(&qualification_keys_source)
+                            .context("parsing qualification public-key map")?;
+                        app_state.release_evidence = Some(Arc::new(
+                            aos_hub_service::release_receipt_signer::Ed25519ReleaseEvidenceAuthority::from_base64(
+                                deployment_id,
+                                key_id,
+                                seed.trim(),
+                                channel_key_id,
+                                channel_seed.trim(),
+                                publication_keys,
+                                qualification_keys,
                             )
-                        })?;
-                    let publication_keys_source = std::fs::read_to_string(&publication_keys_path)
-                        .with_context(|| {
-                        format!(
-                            "reading publication keys at {}",
-                            publication_keys_path.display()
-                        )
-                    })?;
-                    let publication_keys = serde_json::from_str(&publication_keys_source)
-                        .context("parsing publication public-key map")?;
-                    let qualification_keys_source =
-                        std::fs::read_to_string(&qualification_keys_path).with_context(|| {
-                            format!(
-                                "reading qualification keys at {}",
-                                qualification_keys_path.display()
-                            )
-                        })?;
-                    let qualification_keys = serde_json::from_str(&qualification_keys_source)
-                        .context("parsing qualification public-key map")?;
-                    app_state.release_evidence = Some(Arc::new(
-                        aos_hub_service::release_receipt_signer::Ed25519ReleaseEvidenceAuthority::from_base64(
-                            deployment_id,
-                            key_id,
-                            seed.trim(),
-                            channel_key_id,
-                            channel_seed.trim(),
-                            publication_keys,
-                            qualification_keys,
-                        )
-                        .context("configuring release evidence authority")?,
-                    ));
+                            .context("configuring release evidence authority")?,
+                        ));
+                    }
+                    _ => anyhow::bail!(
+                        "HUB_DEPLOYMENT_ID, HUB_RELEASE_RECEIPT_KEY_ID, HUB_RELEASE_RECEIPT_KEY_FILE, HUB_CHANNEL_RECEIPT_KEY_ID, HUB_CHANNEL_RECEIPT_KEY_FILE, HUB_RELEASE_PUBLICATION_KEYS_FILE, and HUB_QUALIFICATION_KEYS_FILE must be configured together when release evidence is enabled"
+                    ),
                 }
-                (None, None, None, None, None, None, None) => {}
-                _ => anyhow::bail!(
-                    "HUB_DEPLOYMENT_ID, HUB_RELEASE_RECEIPT_KEY_ID, HUB_RELEASE_RECEIPT_KEY_FILE, HUB_CHANNEL_RECEIPT_KEY_ID, HUB_CHANNEL_RECEIPT_KEY_FILE, HUB_RELEASE_PUBLICATION_KEYS_FILE, and HUB_QUALIFICATION_KEYS_FILE must be configured together"
-                ),
             }
-            if let Some(path) = jwt_secret_file {
+            let jwt_keys = if let Some(path) = jwt_secret_file {
                 let secret = aos_hub_native::auth::seal::read_secret_file(&path)
                     .with_context(|| format!("reading JWT signing secret at {}", path.display()))?;
                 anyhow::ensure!(
                     secret.len() >= 32,
                     "JWT signing secret must contain at least 32 bytes"
                 );
-                app_state.auth = Arc::new(aos_hub_native::auth::extract::AuthState {
-                    db: Arc::clone(&app_state.db),
-                    jwt_keys: aos_hub_native::auth::jwt::JwtKeys::from_secret(&secret),
-                    access_token_ttl: app_state.auth.access_token_ttl,
-                    ratelimit: Arc::clone(&app_state.ratelimit),
-                    trusted_proxy: app_state.trusted_proxy,
-                });
+                aos_hub_native::auth::jwt::JwtKeys::from_secret(&secret)
+            } else if !dev {
+                let secret = aos_hub_native::auth::seal::load_or_create_jwt_secret(&root)?;
+                tracing::warn!(
+                    path = %root.join("jwt.key").display(),
+                    "HUB_JWT_SECRET_FILE / --jwt-secret-file was omitted in non-dev mode; using persisted auto-generated key under hub root (configure --jwt-secret-file explicitly for production)"
+                );
+                aos_hub_native::auth::jwt::JwtKeys::from_secret(&secret)
+            } else {
+                app_state.auth.jwt_keys.clone()
+            };
+            app_state.auth = Arc::new(aos_hub_native::auth::extract::AuthState {
+                db: Arc::clone(&app_state.db),
+                jwt_keys,
+                access_token_ttl: app_state.auth.access_token_ttl,
+                ratelimit: Arc::clone(&app_state.ratelimit),
+                trusted_proxy: app_state.trusted_proxy,
+            });
+            let email_api_token = match (email_api_token, email_api_token_file) {
+                (Some(token), None) => Some(token),
+                (None, Some(path)) => Some(
+                    String::from_utf8(
+                        aos_hub_native::auth::seal::read_secret_file(&path).with_context(|| {
+                            format!("reading email relay API token at {}", path.display())
+                        })?,
+                    )
+                    .context("email relay API token is not UTF-8")?
+                    .trim_end()
+                    .to_owned(),
+                ),
+                (None, None) => None,
+                (Some(_), Some(_)) => {
+                    anyhow::bail!("HUB_EMAIL_API_TOKEN and HUB_EMAIL_API_TOKEN_FILE conflict")
+                }
+            };
+            if let Some(relay_url) = email_relay_url {
+                app_state.mailer = Arc::new(
+                    aos_hub_native::coreports::HttpRelayMailer::new(
+                        app_state.http.clone(),
+                        relay_url,
+                        email_api_token,
+                        email_from,
+                    )
+                    .context("configuring HTTP email relay mailer")?,
+                );
             }
             app_state.image_snapshots = image_snapshots;
             if let Some(snapshots) = app_state.image_snapshots.clone() {
                 let snapshot_db = Arc::clone(&app_state.db);
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
-                    loop {
-                        tick.tick().await;
-                        if let Err(error) = snapshots.collect(&snapshot_db, 100).await {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "image snapshot collection failed"
-                            );
+                supervisor.spawn_periodic(
+                    "image-snapshot-gc",
+                    std::time::Duration::from_secs(60),
+                    true,
+                    move || {
+                        let snapshots = Arc::clone(&snapshots);
+                        let snapshot_db = Arc::clone(&snapshot_db);
+                        async move {
+                            if let Err(error) = snapshots.collect(&snapshot_db, 100).await {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "image snapshot collection failed"
+                                );
+                            }
                         }
-                    }
-                });
+                    },
+                );
             }
             app_state.route_reservation_keyring = Some(route_reservation_keyring);
             if let Some(path) = delivery_attestation_key_file {
@@ -1479,10 +1606,10 @@ async fn main() -> Result<()> {
             // inline (the default LogMailer logs rather than sends).
             app_state.dev = dev;
             // Seal at-rest secrets (OIDC client secrets and the isolated draft
-            // signing seed) with
-            // a real AES-256-GCM sealer keyed by the persisted instance key.
-            // `--dev` keeps the reproducible XOR placeholder so local testing
-            // does not depend on a generated key file.
+            // signing seed) with a real AES-256-GCM sealer (or multi-key
+            // keyring) keyed by the persisted instance key. `--dev` keeps the
+            // reproducible XOR placeholder so local testing does not depend on
+            // a generated key file.
             if !dev {
                 app_state.sealer = aos_hub_native::auth::seal::instance_sealer(&root)?.into();
             }
@@ -1511,60 +1638,81 @@ async fn main() -> Result<()> {
             prune_expired_invitation_secrets(&app_state.db).await;
             prune_expired_oidc_flows(&app_state.db).await;
 
+            // `--reindex-interval 0` disables ONLY periodic reindexing; mirror
+            // syncing, auth-artifact pruning, and expired-org purging continue
+            // on their own supervised housekeeping cadence.
             if reindex_interval > 0 {
                 let db = Arc::clone(&app_state.db);
-                let index_surfaces = Arc::clone(&index_surfaces);
+                let index_surfaces_loop = Arc::clone(&index_surfaces);
+                supervisor.spawn_periodic(
+                    "periodic-reindex",
+                    std::time::Duration::from_secs(reindex_interval),
+                    false,
+                    move || {
+                        let db = Arc::clone(&db);
+                        let index_surfaces = Arc::clone(&index_surfaces_loop);
+                        async move {
+                            index_all(&db, index_surfaces.as_ref()).await;
+                        }
+                    },
+                );
+            }
+            {
+                let db = Arc::clone(&app_state.db);
                 let mirror_work = hybrid_runtime.as_ref().map(|(_, _, work)| Arc::clone(work));
-                tokio::spawn(async move {
-                    let mut tick =
-                        tokio::time::interval(std::time::Duration::from_secs(reindex_interval));
-                    tick.tick().await;
-                    loop {
-                        tick.tick().await;
-                        index_all(&db, index_surfaces.as_ref()).await;
-                        aos_hub_native::mirror::scheduler::sync_due_mirrors(
-                            &db,
-                            mirror_work.as_ref(),
-                            now_secs(),
-                        )
-                        .await;
-                        prune_expired_invitation_secrets(&db).await;
-                        prune_expired_oidc_flows(&db).await;
-                        match aos_hub_native::export::purge_expired_orgs(&db, now_secs()).await {
-                            Ok(purged) => {
-                                for slug in &purged {
-                                    tracing::info!(org = %slug, "purged expired org");
+                supervisor.spawn_periodic(
+                    "periodic-housekeeping",
+                    std::time::Duration::from_secs(60),
+                    false,
+                    move || {
+                        let db = Arc::clone(&db);
+                        let mirror_work = mirror_work.clone();
+                        async move {
+                            aos_hub_native::mirror::scheduler::sync_due_mirrors(
+                                &db,
+                                mirror_work.as_ref(),
+                                now_secs(),
+                            )
+                            .await;
+                            prune_expired_invitation_secrets(&db).await;
+                            prune_expired_oidc_flows(&db).await;
+                            match aos_hub_native::export::purge_expired_orgs(&db, now_secs()).await
+                            {
+                                Ok(purged) => {
+                                    for slug in &purged {
+                                        tracing::info!(org = %slug, "purged expired org");
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %format!("{err:#}"),
+                                        "org purge failed"
+                                    );
                                 }
                             }
-                            Err(err) => {
-                                tracing::warn!(error = %format!("{err:#}"), "org purge failed");
-                            }
                         }
-                    }
-                });
-            }
-            prune_expired_invitation_secrets(&app_state.db).await;
-            let endpoint = std::env::var("HUB_DNS_JSON_ENDPOINT")
-                .context("HUB_DNS_JSON_ENDPOINT is required for domain verification")?;
-            let tls_verifier = aos_hub_service::topology_probe::DomainTlsProbeVerifier::new();
-            let signer_manifest_path = domain_probe_signer_manifest_file.context(
-                "HUB_DOMAIN_PROBE_SIGNER_MANIFEST_FILE is required for domain verification",
-            )?;
-            let signer_manifest = String::from_utf8(
-                aos_hub_native::auth::seal::read_secret_file(&signer_manifest_path).with_context(
-                    || {
-                        format!(
-                            "reading domain-probe signer manifest at {}",
-                            signer_manifest_path.display()
-                        )
                     },
-                )?,
-            )
-            .context("domain-probe signer manifest is not UTF-8")?;
+                );
+            }
+            let endpoint = match std::env::var("HUB_DNS_JSON_ENDPOINT") {
+                Ok(value) if !value.trim().is_empty() => value,
+                _ if dev => serve_helpers::spawn_dev_dns_json_stub(supervisor.token()).await?,
+                _ => anyhow::bail!("HUB_DNS_JSON_ENDPOINT is required for domain verification"),
+            };
+            let tls_verifier = aos_hub_service::topology_probe::DomainTlsProbeVerifier::new();
+            let signer_manifest_path = match domain_probe_signer_manifest_file {
+                Some(path) => path,
+                None if dev => serve_helpers::ensure_dev_domain_probe_signers(&root)?,
+                None => anyhow::bail!(
+                    "HUB_DOMAIN_PROBE_SIGNER_MANIFEST_FILE is required for domain verification"
+                ),
+            };
+            let signer_manifest_loader =
+                serve_helpers::make_reloadable_secret_file_loader(signer_manifest_path);
             app_state.domain_probe_terminator = Some(Arc::new(
-                aos_hub_service::topology_probe::ManifestDomainProbeTerminatorProvider::from_json(
-                    &signer_manifest,
+                aos_hub_service::topology_probe::ManifestDomainProbeTerminatorProvider::from_reloadable_loader(
                     "native_file",
+                    signer_manifest_loader,
                 )
                 .context("invalid native domain-probe signer manifest")?,
             ));
@@ -1610,17 +1758,12 @@ async fn main() -> Result<()> {
                 route_publication_public_key,
             ) {
                 (Some(path), Some(public_key)) => {
-                    let signed_manifest = String::from_utf8(
-                        aos_hub_native::auth::seal::read_secret_file(&path).with_context(|| {
-                            format!("reading route publication manifest at {}", path.display())
-                        })?,
-                    )
-                    .context("route publication manifest is not UTF-8")?;
+                    let loader = serve_helpers::make_reloadable_secret_file_loader(path);
                     let direct = Arc::new(
-                        aos_hub_service::topology_probe::SignedManifestRouteObservationProvider::from_signed_json(
-                            &signed_manifest,
-                            &public_key,
+                        aos_hub_service::topology_probe::SignedManifestRouteObservationProvider::from_reloadable_loader(
+                            public_key,
                             Arc::clone(&route_http),
+                            loader,
                         )
                         .context("invalid signed route publication manifest")?,
                     );
@@ -1667,370 +1810,341 @@ async fn main() -> Result<()> {
             if has_route_adapter {
                 controller = controller.with_route_observer(Arc::new(route_adapters));
             }
-            if !hybrid {
-                let placement_scans =
-                    aos_hub_service::placement_scan::PlacementScanController::new(
-                        Arc::clone(&app_state.db),
-                        Arc::new(
-                            aos_hub_native::coreports::HubSurfaceProvider::new(
-                                Arc::clone(&app_state.db),
-                                app_state.http.clone(),
-                                app_state.image_snapshots.clone(),
-                            )
-                            .with_credentials(Arc::clone(&app_state.secret_versions)),
-                        ),
-                    )
-                    .with_writes(Arc::new(
-                        aos_hub_native::coreports::HubSurfaceWriteProvider::new(
-                            Arc::clone(&app_state.db),
-                            app_state.http.clone(),
-                        )
-                        .with_credentials(Arc::clone(&app_state.secret_versions)),
-                    ));
+            let domain_controller = Arc::new(controller);
 
-                // Registry deletion can schedule a scan for this same tick.
-                let registry_deletions =
-                    aos_hub_service::registry_delete_controller::RegistryDeletionController::new(
-                        Arc::clone(&app_state.db),
-                        Arc::new(
-                            aos_hub_native::coreports::HubSurfaceProvider::new(
-                                Arc::clone(&app_state.db),
-                                app_state.http.clone(),
-                                app_state.image_snapshots.clone(),
-                            )
-                            .with_credentials(Arc::clone(&app_state.secret_versions)),
-                        ),
-                        "native-registry-delete",
-                        aos_hub_service::oci_inventory_controller::NATIVE_OCI_INVENTORY_DISPATCH_BUDGET,
-                    );
-
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-                    loop {
-                        tick.tick().await;
-                        if let Err(error) = registry_deletions.run_due(5).await {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "registry deletion controller pass failed"
-                            );
-                        }
-                        if let Err(error) = placement_scans.run_due(5).await {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "placement scan controller pass failed"
-                            );
-                        }
-                    }
-                });
-                let deletion_controller =
-                    aos_hub_service::gc_controller::CacheGcDeletionController::new(
-                        Arc::clone(&app_state.db),
-                        Arc::new(
-                            aos_hub_native::coreports::HubSurfaceWriteProvider::new(
-                                Arc::clone(&app_state.db),
-                                app_state.http.clone(),
-                            )
-                            .with_credentials(Arc::clone(&app_state.secret_versions)),
-                        ),
-                    );
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-                    loop {
-                        tick.tick().await;
-                        if let Err(error) = deletion_controller.run_due(now_secs(), 100).await {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "physical cache deletion controller pass failed"
-                            );
-                        }
-                    }
-                });
-                let inventory_db = Arc::clone(&app_state.db);
-                let inventory_surfaces = Arc::new(
-                    aos_hub_native::coreports::HubSurfaceProvider::new(
-                        Arc::clone(&inventory_db),
-                        app_state.http.clone(),
-                        app_state.image_snapshots.clone(),
-                    )
-                    .with_credentials(Arc::clone(&app_state.secret_versions)),
-                );
-                let inventory_writers = Arc::new(
-                    aos_hub_native::coreports::HubSurfaceWriteProvider::new(
-                        Arc::clone(&inventory_db),
-                        app_state.http.clone(),
-                    )
-                    .with_credentials(Arc::clone(&app_state.secret_versions)),
-                );
-                let oci_recovery_writers: Arc<
-                    dyn aos_hub_service::surface_write::SurfaceWriteProvider,
-                > = if let Some((_, _, work)) = &hybrid_runtime {
-                    Arc::new(aos_hub_native::storage_work::HybridSurfaceWrites::new(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(work),
-                    ))
-                } else {
-                    inventory_writers.clone()
-                };
-                let conditional_delete_probes =
-                    aos_hub_service::conditional_delete_probe::ConditionalDeleteProbeController::new(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(&inventory_surfaces)
-                            as Arc<dyn aos_hub_service::fetch::SurfaceProvider>,
-                        Arc::clone(&inventory_writers)
-                            as Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider>,
-                    );
-                if oci_gc_enabled {
-                    spawn_oci_provider_inventory(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(&inventory_surfaces)
-                            as Arc<dyn aos_hub_service::fetch::SurfaceProvider>,
-                        "native-oci-inventory",
-                        "native-inventory",
-                    );
-                }
-                let oci_gc_controller =
-                    aos_hub_service::oci_gc_controller::OciGcDeletionController::new(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(&inventory_surfaces)
-                            as Arc<dyn aos_hub_service::fetch::SurfaceProvider>,
-                        Arc::clone(&inventory_writers)
-                            as Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider>,
-                    );
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
-                    loop {
-                        tick.tick().await;
-                        if let Err(error) = aos_hub_service::oci::recover_expired_oci_work(
-                            &inventory_db,
-                            oci_recovery_writers.as_ref(),
-                            now_secs(),
-                            100,
-                        )
-                        .await
-                        {
-                            tracing::warn!(error = %format!("{error:#}"), "expired OCI work recovery failed");
-                        }
-                        if let Err(error) = aos_hub_service::cache_scan::reap_due_cache_tombstones(
-                            &inventory_db,
-                            now_secs(),
-                        )
-                        .await
-                        {
-                            tracing::warn!(error = %format!("{error:#}"), "cache tombstone reap failed");
-                        }
-                        if let Err(error) =
-                            aos_hub_service::cache_scan::recover_expired_cache_writes(
-                                &inventory_db,
-                                inventory_surfaces.as_ref(),
-                                inventory_writers.as_ref(),
-                                now_secs(),
-                                aos_hub_service::cache_scan::MAX_CLEANUP_ITEMS_PER_PASS,
-                            )
-                            .await
-                        {
-                            tracing::warn!(error = %format!("{error:#}"), "expired cache write recovery failed");
-                        }
-                        if oci_gc_enabled {
-                            if let Err(error) = oci_gc_controller
-                                .run_due("native-oci-gc", now_secs(), 100)
-                                .await
-                            {
-                                tracing::warn!(error = %format!("{error:#}"), "OCI GC deletion controller pass failed");
-                            }
-                            if let Err(error) =
-                                conditional_delete_probes.run_due(now_secs(), 10).await
-                            {
-                                tracing::warn!(error = %format!("{error:#}"), "conditional-delete capability probe failed");
-                            }
-                        }
-                        let caches = match inventory_db.list_binary_caches().await {
-                            Ok(caches) => caches,
-                            Err(error) => {
-                                tracing::warn!(error = %format!("{error:#}"), "listing cache inventories failed");
-                                continue;
-                            }
-                        };
-                        for cache in caches
-                            .into_iter()
-                            .filter(|cache| cache.deleted_at.is_none())
-                        {
-                            if let Err(error) = aos_hub_service::cache_scan::rescan_cache(
-                                &inventory_db,
-                                inventory_surfaces.as_ref(),
-                                &cache,
-                            )
-                            .await
-                            {
-                                tracing::warn!(cache = %cache.slug, error = %format!("{error:#}"), "cache inventory pass failed");
-                            }
-                        }
-                    }
-                });
-            }
-            if let Some((_, _, work)) = &hybrid_runtime {
-                let inventory_db = Arc::clone(&app_state.db);
-                let inventory_surfaces: Arc<dyn aos_hub_service::fetch::SurfaceProvider> =
+            let inventory_db = Arc::clone(&app_state.db);
+            let (inventory_surfaces, inventory_writers): (
+                Arc<dyn aos_hub_service::fetch::SurfaceProvider>,
+                Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider>,
+            ) = if let Some((_, _, work)) = &hybrid_runtime {
+                (
                     Arc::new(aos_hub_native::storage_work::HybridSurfaceProvider::new(
                         Arc::clone(&inventory_db),
                         Arc::clone(work),
-                    ));
-                let inventory_writers: Arc<
-                    dyn aos_hub_service::surface_write::SurfaceWriteProvider,
-                > = Arc::new(aos_hub_native::storage_work::HybridSurfaceWrites::new(
+                    )),
+                    Arc::new(aos_hub_native::storage_work::HybridSurfaceWrites::new(
+                        Arc::clone(&inventory_db),
+                        Arc::clone(work),
+                    )),
+                )
+            } else {
+                (
+                    Arc::new(
+                        aos_hub_native::coreports::HubSurfaceProvider::new(
+                            Arc::clone(&inventory_db),
+                            app_state.http.clone(),
+                            app_state.image_snapshots.clone(),
+                        )
+                        .with_credentials(Arc::clone(&app_state.secret_versions)),
+                    ),
+                    Arc::new(
+                        aos_hub_native::coreports::HubSurfaceWriteProvider::new(
+                            Arc::clone(&inventory_db),
+                            app_state.http.clone(),
+                        )
+                        .with_credentials(Arc::clone(&app_state.secret_versions)),
+                    ),
+                )
+            };
+
+            let placement_scans = Arc::new(
+                aos_hub_service::placement_scan::PlacementScanController::new(
                     Arc::clone(&inventory_db),
-                    Arc::clone(work),
-                ));
-                let placement_scans =
-                    aos_hub_service::placement_scan::PlacementScanController::new(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(&inventory_surfaces),
-                    )
-                    .with_writes(Arc::clone(&inventory_writers));
+                    Arc::clone(&inventory_surfaces),
+                )
+                .with_writes(Arc::clone(&inventory_writers)),
+            );
+            let registry_deletions = Arc::new(
+                aos_hub_service::registry_delete_controller::RegistryDeletionController::new(
+                    Arc::clone(&inventory_db),
+                    Arc::clone(&inventory_surfaces),
+                    if hybrid {
+                        "hybrid-registry-delete"
+                    } else {
+                        "native-registry-delete"
+                    },
+                    aos_hub_service::oci_inventory_controller::NATIVE_OCI_INVENTORY_DISPATCH_BUDGET,
+                ),
+            );
+            {
+                let registry_deletions = Arc::clone(&registry_deletions);
+                let placement_scans = Arc::clone(&placement_scans);
+                supervisor.spawn_periodic(
+                    "registry-delete-and-placement-scan",
+                    std::time::Duration::from_secs(2),
+                    true,
+                    move || {
+                        let registry_deletions = Arc::clone(&registry_deletions);
+                        let placement_scans = Arc::clone(&placement_scans);
+                        async move {
+                            if let Err(error) = registry_deletions.run_due(5).await {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "registry deletion controller pass failed"
+                                );
+                            }
+                            if let Err(error) = placement_scans.run_due(5).await {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "placement scan controller pass failed"
+                                );
+                            }
+                        }
+                    },
+                );
+            }
 
-                // Keep registry inspection on Worker storage plans in hybrid mode.
-                let registry_deletions =
-                    aos_hub_service::registry_delete_controller::RegistryDeletionController::new(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(&inventory_surfaces),
-                        "hybrid-registry-delete",
-                        aos_hub_service::oci_inventory_controller::NATIVE_OCI_INVENTORY_DISPATCH_BUDGET,
-                    );
+            let cache_gc = Arc::new(
+                aos_hub_service::gc_controller::CacheGcDeletionController::new(
+                    Arc::clone(&inventory_db),
+                    Arc::clone(&inventory_writers),
+                ),
+            );
+            {
+                let cache_gc = Arc::clone(&cache_gc);
+                supervisor.spawn_periodic(
+                    "cache-gc-deletion",
+                    std::time::Duration::from_secs(5),
+                    true,
+                    move || {
+                        let cache_gc = Arc::clone(&cache_gc);
+                        async move {
+                            if let Err(error) = cache_gc.run_due(now_secs(), 100).await {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "physical cache deletion controller pass failed"
+                                );
+                            }
+                        }
+                    },
+                );
+            }
 
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-                    loop {
-                        tick.tick().await;
-                        if let Err(error) = registry_deletions.run_due(5).await {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "hybrid registry deletion controller pass failed"
-                            );
-                        }
-                        if let Err(error) = placement_scans.run_due(5).await {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "hybrid placement scan controller pass failed"
-                            );
-                        }
-                    }
-                });
-
-                if oci_gc_enabled {
-                    spawn_oci_provider_inventory(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(&inventory_surfaces),
-                        "hybrid-oci-inventory",
-                        "hybrid-inventory",
-                    );
-                }
-                let deletion_controller =
-                    aos_hub_service::gc_controller::CacheGcDeletionController::new(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(&inventory_writers),
-                    );
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-                    loop {
-                        tick.tick().await;
-                        if let Err(error) = deletion_controller.run_due(now_secs(), 100).await {
-                            tracing::warn!(error = %format!("{error:#}"), "hybrid physical cache deletion pass failed");
-                        }
-                    }
-                });
-                let conditional_delete_probes =
-                    aos_hub_service::conditional_delete_probe::ConditionalDeleteProbeController::new(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(&inventory_surfaces),
-                        Arc::clone(&inventory_writers),
-                    );
-                let oci_gc_controller =
-                    aos_hub_service::oci_gc_controller::OciGcDeletionController::new(
-                        Arc::clone(&inventory_db),
-                        Arc::clone(&inventory_surfaces),
-                        Arc::clone(&inventory_writers),
-                    );
-                tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
-                    loop {
-                        tick.tick().await;
-                        if let Err(error) = aos_hub_service::oci::recover_expired_oci_work(
-                            &inventory_db,
-                            inventory_writers.as_ref(),
-                            now_secs(),
-                            100,
-                        )
-                        .await
-                        {
-                            tracing::warn!(error = %format!("{error:#}"), "expired hybrid OCI work recovery failed");
-                        }
-                        if let Err(error) = aos_hub_service::cache_scan::reap_due_cache_tombstones(
-                            &inventory_db,
-                            now_secs(),
-                        )
-                        .await
-                        {
-                            tracing::warn!(error = %format!("{error:#}"), "cache tombstone reap failed");
-                        }
-                        if let Err(error) =
-                            aos_hub_service::cache_scan::recover_expired_cache_writes(
+            let conditional_delete_probes = Arc::new(
+                aos_hub_service::conditional_delete_probe::ConditionalDeleteProbeController::new(
+                    Arc::clone(&inventory_db),
+                    Arc::clone(&inventory_surfaces),
+                    Arc::clone(&inventory_writers),
+                ),
+            );
+            let oci_gc_controller = Arc::new(
+                aos_hub_service::oci_gc_controller::OciGcDeletionController::new(
+                    Arc::clone(&inventory_db),
+                    Arc::clone(&inventory_surfaces),
+                    Arc::clone(&inventory_writers),
+                ),
+            );
+            let oci_inventory_controller = Arc::new(
+                aos_hub_service::oci_inventory_controller::OciProviderInventoryController::new(
+                    Arc::clone(&inventory_db),
+                    Arc::clone(&inventory_surfaces),
+                ),
+            );
+            if oci_gc_enabled {
+                spawn_oci_provider_inventory(
+                    &supervisor,
+                    Arc::clone(&oci_inventory_controller),
+                    if hybrid {
+                        "hybrid-oci-inventory"
+                    } else {
+                        "native-oci-inventory"
+                    },
+                    if hybrid {
+                        "hybrid-inventory"
+                    } else {
+                        "native-inventory"
+                    },
+                );
+            }
+            {
+                let inventory_db = Arc::clone(&inventory_db);
+                let inventory_surfaces = Arc::clone(&inventory_surfaces);
+                let inventory_writers = Arc::clone(&inventory_writers);
+                let oci_gc_controller = Arc::clone(&oci_gc_controller);
+                let conditional_delete_probes = Arc::clone(&conditional_delete_probes);
+                let gc_actor = if hybrid {
+                    "hybrid-oci-gc"
+                } else {
+                    "native-oci-gc"
+                };
+                supervisor.spawn_periodic(
+                    "storage-recovery-and-gc",
+                    std::time::Duration::from_secs(60),
+                    true,
+                    move || {
+                        let inventory_db = Arc::clone(&inventory_db);
+                        let inventory_surfaces = Arc::clone(&inventory_surfaces);
+                        let inventory_writers = Arc::clone(&inventory_writers);
+                        let oci_gc_controller = Arc::clone(&oci_gc_controller);
+                        let conditional_delete_probes = Arc::clone(&conditional_delete_probes);
+                        async move {
+                            if let Err(error) = aos_hub_service::oci::recover_expired_oci_work(
                                 &inventory_db,
-                                inventory_surfaces.as_ref(),
                                 inventory_writers.as_ref(),
                                 now_secs(),
-                                aos_hub_service::cache_scan::MAX_CLEANUP_ITEMS_PER_PASS,
+                                100,
                             )
                             .await
-                        {
-                            tracing::warn!(error = %format!("{error:#}"), "expired hybrid cache write recovery failed");
-                        }
-                        if oci_gc_enabled {
-                            if let Err(error) = oci_gc_controller
-                                .run_due("hybrid-oci-gc", now_secs(), 100)
+                            {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "expired OCI work recovery failed"
+                                );
+                            }
+                            if let Err(error) =
+                                aos_hub_service::cache_scan::reap_due_cache_tombstones(
+                                    &inventory_db,
+                                    now_secs(),
+                                )
                                 .await
                             {
-                                tracing::warn!(error = %format!("{error:#}"), "hybrid OCI GC deletion pass failed");
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "cache tombstone reap failed"
+                                );
                             }
-                        }
-                        if let Err(error) = conditional_delete_probes.run_due(now_secs(), 10).await
-                        {
-                            tracing::warn!(error = %format!("{error:#}"), "hybrid conditional-delete probe failed");
-                        }
-                        let caches = match inventory_db.list_binary_caches().await {
-                            Ok(caches) => caches,
-                            Err(error) => {
-                                tracing::warn!(error = %format!("{error:#}"), "listing hybrid cache inventories failed");
-                                continue;
-                            }
-                        };
-                        for cache in caches
-                            .into_iter()
-                            .filter(|cache| cache.deleted_at.is_none())
-                        {
-                            if let Err(error) = aos_hub_service::cache_scan::rescan_cache(
-                                &inventory_db,
-                                inventory_surfaces.as_ref(),
-                                &cache,
-                            )
-                            .await
+                            if let Err(error) =
+                                aos_hub_service::cache_scan::recover_expired_cache_writes(
+                                    &inventory_db,
+                                    inventory_surfaces.as_ref(),
+                                    inventory_writers.as_ref(),
+                                    now_secs(),
+                                    aos_hub_service::cache_scan::MAX_CLEANUP_ITEMS_PER_PASS,
+                                )
+                                .await
                             {
-                                tracing::warn!(cache = %cache.slug, error = %format!("{error:#}"), "hybrid cache inventory pass failed");
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "expired cache write recovery failed"
+                                );
+                            }
+                            if oci_gc_enabled {
+                                if let Err(error) =
+                                    oci_gc_controller.run_due(gc_actor, now_secs(), 100).await
+                                {
+                                    tracing::warn!(
+                                        error = %format!("{error:#}"),
+                                        "OCI GC deletion controller pass failed"
+                                    );
+                                }
+                                if let Err(error) =
+                                    conditional_delete_probes.run_due(now_secs(), 10).await
+                                {
+                                    tracing::warn!(
+                                        error = %format!("{error:#}"),
+                                        "conditional-delete capability probe failed"
+                                    );
+                                }
+                            } else if hybrid {
+                                if let Err(error) =
+                                    conditional_delete_probes.run_due(now_secs(), 10).await
+                                {
+                                    tracing::warn!(
+                                        error = %format!("{error:#}"),
+                                        "hybrid conditional-delete probe failed"
+                                    );
+                                }
+                            }
+                            let caches = match inventory_db.list_binary_caches().await {
+                                Ok(caches) => caches,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        error = %format!("{error:#}"),
+                                        "listing cache inventories failed"
+                                    );
+                                    return;
+                                }
+                            };
+                            for cache in caches
+                                .into_iter()
+                                .filter(|cache| cache.deleted_at.is_none())
+                            {
+                                if let Err(error) = aos_hub_service::cache_scan::rescan_cache(
+                                    &inventory_db,
+                                    inventory_surfaces.as_ref(),
+                                    &cache,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        cache = %cache.slug,
+                                        error = %format!("{error:#}"),
+                                        "cache inventory pass failed"
+                                    );
+                                }
                             }
                         }
-                    }
-                });
+                    },
+                );
             }
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
-                loop {
-                    tick.tick().await;
-                    if let Err(error) = controller.run_due(25).await {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "domain probe controller pass failed"
-                        );
+            {
+                let domain_controller = Arc::clone(&domain_controller);
+                supervisor.spawn_periodic(
+                    "domain-probe-controller",
+                    std::time::Duration::from_secs(2),
+                    true,
+                    move || {
+                        let domain_controller = Arc::clone(&domain_controller);
+                        async move {
+                            if let Err(error) = domain_controller.run_due(25).await {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "domain probe controller pass failed"
+                                );
+                            }
+                        }
+                    },
+                );
+            }
+            let (maintenance_queue, maintenance_rx) =
+                aos_hub_native::coreports::NativeMaintenanceQueue::bounded(64);
+            let maintenance_ctx = serve_helpers::MaintenanceContext {
+                db: Arc::clone(&app_state.db),
+                index_surfaces: Arc::clone(&index_surfaces),
+                surfaces: Arc::clone(&inventory_surfaces),
+                writers: Arc::clone(&inventory_writers),
+                domain_controller,
+                cache_gc,
+                oci_gc: oci_gc_controller,
+                oci_inventory: oci_inventory_controller,
+                conditional_delete_probes,
+                hybrid,
+                oci_gc_enabled,
+            };
+            let maintenance_rx = Arc::new(tokio::sync::Mutex::new(maintenance_rx));
+            supervisor.spawn_supervised("on-demand-maintenance", 60, move |ctx| {
+                let maintenance_ctx = maintenance_ctx.clone();
+                let maintenance_rx = Arc::clone(&maintenance_rx);
+                async move {
+                    let mut rx = maintenance_rx.lock().await;
+                    let mut heartbeat_tick =
+                        tokio::time::interval(std::time::Duration::from_secs(30));
+                    heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            () = ctx.token().cancelled() => break,
+                            _ = heartbeat_tick.tick() => {
+                                ctx.heartbeat();
+                            }
+                            maybe_job = rx.recv() => {
+                                let Some(job) = maybe_job else {
+                                    break;
+                                };
+                                ctx.heartbeat();
+                                serve_helpers::execute_maintenance_job(
+                                    &maintenance_ctx,
+                                    job,
+                                    now_secs(),
+                                )
+                                .await;
+                                ctx.heartbeat();
+                            }
+                        }
                     }
                 }
             });
+            app_state.maintenance_jobs = Some(Arc::new(maintenance_queue));
+            app_state.supervisor = Some(Arc::clone(&supervisor));
             // The console footer label is single-sourced in core; set it to this
             // binary's name + version so the footer reflects the serving hub.
             aos_hub_native::ui::render::set_app_version(concat!(
@@ -2040,16 +2154,30 @@ async fn main() -> Result<()> {
             let state = Arc::new(app_state);
             // Resolve webhook signing material only inside the delivery worker;
             // control-plane rows and replay records carry immutable references.
-            tokio::spawn(aos_hub_native::webhook::run_delivery_worker(
-                Arc::clone(&state.db),
-                state.http.clone(),
-                Arc::clone(&state.secret_versions),
-            ));
+            {
+                let db = Arc::clone(&state.db);
+                let http = state.http.clone();
+                let secrets = Arc::clone(&state.secret_versions);
+                supervisor.spawn_periodic(
+                    "webhook-delivery",
+                    std::time::Duration::from_secs(5),
+                    true,
+                    move || {
+                        let db = Arc::clone(&db);
+                        let http = http.clone();
+                        let secrets = Arc::clone(&secrets);
+                        async move {
+                            aos_hub_native::webhook::deliver_due_pass(&db, &http, secrets.as_ref())
+                                .await;
+                        }
+                    },
+                );
+            }
             tracing::info!(%listen, root = %root.display(), "aos-hub serving");
             // `into_make_service_with_connect_info` injects the TCP peer
             // address as `ConnectInfo<SocketAddr>` so the rate limiter keys on
             // the real client when no trusted proxy fronts the hub.
-            if let Some((certificate, private_key, server_name)) = tls {
+            let serve_result = if let Some((certificate, private_key, server_name)) = tls {
                 let tls_listener = aos_hub_native::native_tls::NativeTlsListener::new(
                     listener,
                     &certificate,
@@ -2082,7 +2210,8 @@ async fn main() -> Result<()> {
                     tls_listener,
                     app.into_make_service_with_connect_info::<aos_hub_native::native_tls::NativeTlsPeer>(),
                 )
-                .await?;
+                .with_graceful_shutdown(aos_hub_native::supervisor::shutdown_signal())
+                .await
             } else {
                 let app = match hybrid_runtime {
                     Some((deployment_id, key, work)) => {
@@ -2103,8 +2232,50 @@ async fn main() -> Result<()> {
                     listener,
                     app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
                 )
-                .await?;
-            }
+                .with_graceful_shutdown(aos_hub_native::supervisor::shutdown_signal())
+                .await
+            };
+            supervisor
+                .shutdown(std::time::Duration::from_secs(10))
+                .await;
+            serve_result?;
+        }
+        Command::ReSeal {
+            old_key_file,
+            new_key_file,
+            force,
+        } => {
+            let db = open_db(&cli.root, &cli.target, cli.database_url.as_deref()).await?;
+            let encrypt_sealer = match new_key_file {
+                Some(path) => aos_hub_native::auth::seal::sealer_from_file(&path)?,
+                None => {
+                    let root = match &cli.root {
+                        Some(root) => root.clone(),
+                        None if std::env::var_os("AOS_HUB_SECRET_KEY_FILE").is_some() => {
+                            PathBuf::from(".")
+                        }
+                        None => anyhow::bail!(
+                            "re-seal requires --new-key-file, AOS_HUB_SECRET_KEY_FILE, or --root"
+                        ),
+                    };
+                    aos_hub_native::auth::seal::instance_sealer(&root)?
+                }
+            };
+            let decrypt_sealer = match old_key_file {
+                Some(path) => Some(aos_hub_native::auth::seal::sealer_from_file(&path)?),
+                None => None,
+            };
+            let report = aos_hub_native::auth::seal::reseal_database_secrets(
+                &db,
+                decrypt_sealer.as_deref().unwrap_or(encrypt_sealer.as_ref()),
+                encrypt_sealer.as_ref(),
+                force,
+            )
+            .await?;
+            println!(
+                "re-seal complete: rotated={}, already_current={}, skipped_concurrent={}",
+                report.rotated, report.already_current, report.skipped_concurrent
+            );
         }
         Command::Index(arguments) => {
             indexing::run(
@@ -2572,48 +2743,75 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Drains bounded OCI inventory continuations without delaying each page batch for a minute.
+/// Drains bounded OCI inventory continuations under the task supervisor
+/// without delaying each page batch for a minute.
+///
+/// Transient errors (timeouts, network blips, lock contention, 5xx) retain the
+/// current continuation cursor for a 5-second retry; non-transient errors clear
+/// `continuation` so a corrupt or stale cursor cannot wedge inventory forever.
 fn spawn_oci_provider_inventory(
-    db: Arc<Database>,
-    surfaces: Arc<dyn aos_hub_service::fetch::SurfaceProvider>,
+    supervisor: &aos_hub_native::supervisor::TaskSupervisor,
+    controller: Arc<aos_hub_service::oci_inventory_controller::OciProviderInventoryController>,
     collector_id: &'static str,
     idempotency_prefix: &'static str,
 ) {
-    tokio::spawn(async move {
-        let controller =
-            aos_hub_service::oci_inventory_controller::OciProviderInventoryController::new(
-                db, surfaces,
-            );
-        let mut continuation: Option<String> = None;
+    supervisor.spawn_supervised("oci-provider-inventory", 60, move |ctx| {
+        let controller = Arc::clone(&controller);
+        async move {
+            let mut continuation: Option<String> = None;
 
-        loop {
-            let now = now_secs();
-            let delay_seconds = match controller
-                .run_due_bounded(
-                    collector_id,
-                    &format!("{idempotency_prefix}-{}", now / 60),
-                    now,
-                    100,
-                    continuation.as_deref(),
-                    aos_hub_service::oci_inventory_controller::NATIVE_OCI_INVENTORY_DISPATCH_BUDGET,
-                )
-                .await
-            {
-                Ok(stats) => {
-                    continuation = stats.continuation;
-                    if continuation.is_some() {
-                        1
-                    } else {
-                        60
+            loop {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                ctx.heartbeat();
+                let now = now_secs();
+                let delay_seconds = match controller
+                    .run_due_bounded(
+                        collector_id,
+                        &format!("{idempotency_prefix}-{}", now / 60),
+                        now,
+                        100,
+                        continuation.as_deref(),
+                        aos_hub_service::oci_inventory_controller::NATIVE_OCI_INVENTORY_DISPATCH_BUDGET,
+                    )
+                    .await
+                {
+                    Ok(stats) => {
+                        continuation = stats.continuation;
+                        if continuation.is_some() {
+                            1
+                        } else {
+                            60
+                        }
                     }
-                }
-                Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), "OCI provider inventory pass failed");
-                    5
-                }
-            };
+                    Err(error) => {
+                        let transient = serve_helpers::is_transient_inventory_error(&error);
+                        if !transient && continuation.is_some() {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "OCI provider inventory pass failed with non-transient error; clearing continuation cursor"
+                            );
+                            continuation = None;
+                        } else {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                transient,
+                                "OCI provider inventory pass failed"
+                            );
+                        }
+                        5
+                    }
+                };
+                ctx.heartbeat();
 
-            tokio::time::sleep(std::time::Duration::from_secs(delay_seconds)).await;
+                if !ctx
+                    .sleep(std::time::Duration::from_secs(delay_seconds))
+                    .await
+                {
+                    break;
+                }
+            }
         }
     });
 }
@@ -2972,10 +3170,20 @@ mod production_vm_coverage {
             operation: &'static str,
             fixture: &'static str,
         },
+        OfflineSealRotation {
+            dispatch_arm: &'static str,
+            operation: &'static str,
+            fixture: &'static str,
+        },
     }
 
     fn command_qualification(leaf: &str) -> NativeCommandQualification {
         match leaf {
+            "re-seal" => NativeCommandQualification::OfflineSealRotation {
+                dispatch_arm: "Command::ReSeal",
+                operation: "reseal_database_secrets",
+                fixture: "async fn reseal_rotates_legacy_and_old_key_rows_without_touching_current()",
+            },
             "snapshot capture-sqlite" => NativeCommandQualification::OfflineSnapshotCustody {
                 dispatch_arm: "SnapshotCommand::CaptureSqlite",
                 operation: "workflow::capture",
@@ -3042,6 +3250,12 @@ mod production_vm_coverage {
             )
             .expect("object requirements qualification must be readable")
         );
+        let main_source =
+            fs::read_to_string(repository.join("crates/hub/aos-hub-native/src/main.rs"))
+                .expect("main.rs must be readable");
+        let seal_source =
+            fs::read_to_string(repository.join("crates/hub/aos-hub-native/src/auth/seal.rs"))
+                .expect("seal.rs must be readable");
         let missing = leaves
             .into_iter()
             .filter(|leaf| match command_qualification(leaf) {
@@ -3058,6 +3272,16 @@ mod production_vm_coverage {
                         || !snapshot_dispatch.contains(operation)
                         || !snapshot_qualification.contains(fixture)
                         || !snapshot_qualification.contains(operation)
+                }
+                NativeCommandQualification::OfflineSealRotation {
+                    dispatch_arm,
+                    operation,
+                    fixture,
+                } => {
+                    !main_source.contains(dispatch_arm)
+                        || !main_source.contains(operation)
+                        || !seal_source.contains(fixture)
+                        || !seal_source.contains(operation)
                 }
             })
             .collect::<Vec<_>>();

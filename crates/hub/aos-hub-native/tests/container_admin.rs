@@ -322,6 +322,8 @@ async fn spawn_hub_with_rollout(
         route_reservation_keyring: None,
         container_rollout,
         release_evidence: None,
+        supervisor: None,
+        maintenance_jobs: None,
     });
     let app = router(state).await;
     let server = tokio::spawn(async move {

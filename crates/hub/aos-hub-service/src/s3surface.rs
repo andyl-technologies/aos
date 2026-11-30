@@ -365,6 +365,34 @@ impl S3Surface {
         }
     }
 
+    /// Mints a presigned `PUT` URL whose signature covers `If-None-Match: *`
+    /// for probing or enforcing conditional create-if-absent writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsafe path, public (read-only) binding, or
+    /// SigV4 signing failure.
+    pub fn conditional_create_url(&self, path: &str, now: i64) -> Result<String> {
+        let key = self.physical_key(path)?;
+        let object_path = format!("/{key}");
+        let creds = self
+            .creds
+            .as_ref()
+            .context("conditional write requires a private binding")?;
+        let params = crate::sigv4::PresignParams {
+            access_key: &creds.access_key,
+            secret_key: &creds.secret_key,
+            region: &creds.region,
+            service: "s3",
+            scheme: &self.scheme,
+            host: &self.host,
+            path: &object_path,
+            expires_secs: PRESIGN_TTL_SECS,
+            amz_date: &crate::sigv4::amz_date_from_unix(now),
+        };
+        crate::sigv4::presign_conditional_create_put_url(&params)
+    }
+
     /// Mints the four presigned URLs used by the S3 multipart protocol.
     ///
     /// `operation` is `create`, `part`, `complete`, or `abort`. Part requires
