@@ -7,6 +7,8 @@
 pub mod capture;
 #[cfg(target_os = "linux")]
 pub mod inventory;
+#[cfg(target_os = "linux")]
+pub mod restore;
 pub mod scratch;
 
 mod credentials;
@@ -16,6 +18,10 @@ mod filesystem;
 pub mod workflow;
 
 pub use credentials::{CaptureCredentials, VerifyCredentials, WrappingFiles};
+#[cfg(all(target_os = "linux", feature = "postgres"))]
+pub use restore::restore_postgres;
+#[cfg(target_os = "linux")]
+pub use restore::{restore_sqlite, RestoreReport};
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;

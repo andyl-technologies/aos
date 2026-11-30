@@ -900,6 +900,7 @@ dependencies = [
  "serde-wasm-bindgen",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tokio",
  "toml 0.8.23",
  "tower",

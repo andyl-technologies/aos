@@ -43,6 +43,7 @@ pub mod ratelimit;
 pub mod registry_delete_controller;
 pub mod reindex;
 pub mod release_receipt_signer;
+pub mod retention_prune;
 pub mod robots;
 pub mod s3surface;
 pub mod service;

@@ -23,9 +23,40 @@ use aos_hub_db::value::Row;
 use aos_hub_db::value::Value;
 
 use crate::handlers::bindings::HUB_DB;
-use crate::remoteprotocol::{RemoteSqlRequest, RemoteSqlResponse, RemoteStatement};
+use crate::remoteprotocol::{
+    RemoteSqlRequest, RemoteSqlResponse, RemoteStatement, HUB_INTERNAL_AUTH_TOKEN,
+};
 
 const HUB_SEAL_KEY: &str = "HUB_SEAL_KEY";
+
+/// Resolves the shared secret authenticating internal Worker-to-`HubDb` calls.
+///
+/// Prefers the dedicated `HUB_INTERNAL_AUTH_TOKEN` secret when configured and
+/// non-empty, falling back to `HUB_SEAL_KEY` for backward compatibility.
+///
+/// # Errors
+///
+/// Returns an error if neither secret is configured or the resolved value is
+/// empty.
+pub(crate) fn resolve_internal_auth_token(env: &Env) -> Result<String> {
+    if let Ok(token) = env.secret(HUB_INTERNAL_AUTH_TOKEN) {
+        let value = token.to_string();
+        if !value.is_empty() {
+            return Ok(value);
+        }
+    }
+    let seal = env
+        .secret(HUB_SEAL_KEY)
+        .map_err(|error| {
+            anyhow!("internal auth token ({HUB_INTERNAL_AUTH_TOKEN}/{HUB_SEAL_KEY}): {error}")
+        })?
+        .to_string();
+    anyhow::ensure!(
+        !seal.is_empty(),
+        "{HUB_INTERNAL_AUTH_TOKEN} and {HUB_SEAL_KEY} are empty"
+    );
+    Ok(seal)
+}
 
 /// Internal path serving the remote SQL protocol.
 pub(crate) const REMOTE_SQL_PATH: &str = "/_internal/sql";
@@ -103,11 +134,7 @@ impl RemoteHubBackend {
     }
 
     async fn call(&self, operation: &RemoteSqlRequest) -> Result<RemoteSqlResponse> {
-        let seal = self
-            .env
-            .secret(HUB_SEAL_KEY)
-            .map_err(|error| anyhow!("remote SQL seal: {error}"))?
-            .to_string();
+        let seal = resolve_internal_auth_token(&self.env)?;
         let database_instance = self
             .env
             .var("HUB_DATABASE_INSTANCE")

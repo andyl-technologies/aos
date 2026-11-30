@@ -1,0 +1,675 @@
+//! Verified snapshot restore into a fresh empty SQLite or PostgreSQL database.
+//!
+//! Restoration always runs the complete cryptographic, stream-framing, schema-
+//! identity, and retained-constraint verification before committing any restored
+//! state. Existing non-empty databases and existing SQLite target files fail
+//! closed without mutation.
+
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "postgres"))]
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{bail, ensure, Result};
+use aos_hub_db::backend::sqlite_snapshot::{
+    CompiledSqliteSnapshotCatalogue, CompiledSqliteSnapshotDisposition as Disposition,
+    CompiledSqliteSnapshotObjectKind as ObjectKind,
+};
+use aos_hub_db::db::{MIGRATIONS, SCHEMA_IDENTITY};
+use aos_hub_db::snapshot::SnapshotSchemaManifest;
+use aos_hub_db::value::{Row, Value};
+use rusqlite::types::{ToSqlOutput, ValueRef};
+use rusqlite::{Connection, ToSql};
+use serde::Serialize;
+
+use super::credentials::{load_exclusions, load_trust, load_wrapping};
+use super::filesystem::{self, Directory};
+use super::scratch::ScratchProjection;
+use super::workflow::{verify_directory_projecting, CancelOnDrop, SnapshotBudget, SnapshotError};
+use super::VerifyCredentials;
+
+/// Sanitized summary emitted after a verified snapshot restore commits.
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreReport {
+    /// Closed restore report schema identifier.
+    pub schema_version: &'static str,
+    /// Executed operation (`restore_sqlite` or `restore_postgres`).
+    pub operation: &'static str,
+    /// Total tables in the restored compiled schema.
+    pub tables: u64,
+    /// Total retained rows restored and verified.
+    pub restored_rows: u64,
+    /// Declared auth/transient rows intentionally omitted by archive policy.
+    pub omitted_rows: u64,
+    /// Verified production schema lineage identity stamped in the target.
+    pub schema_identity: &'static str,
+    /// Verified production migration version stamped in the target.
+    pub schema_version_number: usize,
+}
+
+/// Imports a verified snapshot archive into a fresh SQLite database file at
+/// `destination_sqlite`.
+///
+/// The destination file must not already exist. Rows are streamed into an
+/// owner-private staging SQLite file alongside the destination only while
+/// [`verify_directory_projecting`] validates archive signatures, framing,
+/// schema identity, and retained constraints. Full `PRAGMA integrity_check`,
+/// `PRAGMA foreign_key_check`, and exact row-count checks run before atomic
+/// publication via `hard_link` (which fails closed if `destination_sqlite`
+/// appears concurrently).
+///
+/// # Errors
+///
+/// Returns sanitized [`SnapshotError`] values for invalid custody/limits,
+/// existing destination, verification/constraint mismatch, cancellation, or I/O
+/// failure.
+pub async fn restore_sqlite(
+    archive: &Path,
+    destination_sqlite: &Path,
+    credentials: &VerifyCredentials,
+    budget: SnapshotBudget,
+) -> std::result::Result<RestoreReport, SnapshotError> {
+    let _cancellation = CancelOnDrop(budget.clone());
+    restore_sqlite_inner(archive, destination_sqlite, credentials, budget).await
+}
+
+async fn restore_sqlite_inner(
+    archive: &Path,
+    destination_sqlite: &Path,
+    credentials: &VerifyCredentials,
+    budget: SnapshotBudget,
+) -> std::result::Result<RestoreReport, SnapshotError> {
+    budget.check()?;
+
+    if destination_sqlite.exists() {
+        return Err(SnapshotError::Output);
+    }
+    let parent = destination_sqlite
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(SnapshotError::Output);
+    }
+
+    let directory = Directory::open(archive, true).map_err(|_| SnapshotError::Verification)?;
+    let root = filesystem::root(&directory).map_err(|_| SnapshotError::Verification)?;
+    let trust =
+        load_trust(&credentials.signer_trust_file).map_err(|_| SnapshotError::Credentials)?;
+    aos_hub_db::snapshot::archive::root::verify_declared_root(&root, &trust)
+        .map_err(|_| SnapshotError::Verification)?;
+    let wrapping = load_wrapping(&credentials.wrapping).map_err(|_| SnapshotError::Credentials)?;
+    let exclusions =
+        load_exclusions(&credentials.exclusion_files).map_err(|_| SnapshotError::Credentials)?;
+
+    let catalogue = CompiledSqliteSnapshotCatalogue::load()
+        .await
+        .map_err(|_| SnapshotError::Verification)?;
+
+    let staged_path = parent.join(format!(
+        ".aos-restore-{}.sqlite",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cleanup = RemoveOnDrop::new(staged_path.clone());
+    let shared_stage = Arc::new(Mutex::new(None::<StagedSqliteRestore>));
+    let projection = SqliteRestoreProjection {
+        staged_path: staged_path.clone(),
+        catalogue: Some(catalogue),
+        stage: Arc::clone(&shared_stage),
+    };
+
+    let verified = verify_directory_projecting(
+        directory,
+        root,
+        trust,
+        wrapping,
+        exclusions,
+        budget.clone(),
+        Some(Box::new(projection)),
+    )
+    .await?;
+
+    budget.check()?;
+    let counts = verified.records().counts().clone();
+    let expected_retained = counts.retained_rows;
+    let finalize_stage = Arc::clone(&shared_stage);
+    let destination = destination_sqlite.to_path_buf();
+    let staged_for_publish = staged_path.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut guard = finalize_stage
+            .lock()
+            .map_err(|_| anyhow::anyhow!("restore stage lock poisoned"))?;
+        let stage = guard
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("restore stage was not initialized"))?;
+        stage.verify_and_commit(expected_retained)?;
+
+        // Sync the staged SQLite file before atomic publication.
+        let file = std::fs::File::open(&staged_for_publish)?;
+        file.sync_all()?;
+        drop(file);
+
+        // `hard_link` fails atomically with EEXIST if `destination` already exists.
+        std::fs::hard_link(&staged_for_publish, &destination)?;
+        let _ = std::fs::remove_file(&staged_for_publish);
+        if let Some(parent_dir) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(parent_dir) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| SnapshotError::Output)?
+    .map_err(|_| SnapshotError::Output)?;
+
+    cleanup.disarm();
+
+    Ok(RestoreReport {
+        schema_version: "aos.hub.offline-database-restore-report/v1",
+        operation: "restore_sqlite",
+        tables: counts.tables,
+        restored_rows: counts.retained_rows,
+        omitted_rows: counts.omitted_rows,
+        schema_identity: SCHEMA_IDENTITY,
+        schema_version_number: MIGRATIONS.len(),
+    })
+}
+
+/// Imports a verified snapshot archive into a fresh empty PostgreSQL database
+/// (PostgreSQL 16 or newer) identified by `target_database_url_file`.
+///
+/// The archive is first verified and staged into an owner-private temporary
+/// SQLite database (checking cryptographic signatures, stream framing,
+/// `SCHEMA_IDENTITY`, `PRAGMA integrity_check`, and `PRAGMA foreign_key_check`).
+/// Only after that verification succeeds does this function open a single
+/// PostgreSQL transaction, assert that the target schema is completely empty,
+/// initialize the canonical PostgreSQL schema, stream every retained table in
+/// topological foreign-key order, synchronize PostgreSQL sequences, verify
+/// exact row counts, and commit atomically.
+///
+/// # Errors
+///
+/// Returns sanitized [`SnapshotError`] values for invalid custody/limits,
+/// unsupported PostgreSQL version, non-empty target schema, verification
+/// failure, cancellation, or SQL error.
+#[cfg(feature = "postgres")]
+pub async fn restore_postgres(
+    archive: &Path,
+    target_database_url_file: &Path,
+    credentials: &VerifyCredentials,
+    budget: SnapshotBudget,
+) -> std::result::Result<RestoreReport, SnapshotError> {
+    let _cancellation = CancelOnDrop(budget.clone());
+    budget.check()?;
+
+    let url = super::workflow::postgres::connection_string(target_database_url_file)
+        .map_err(|_| SnapshotError::PostgresSource)?;
+
+    // Stage and verify the full archive in an owner-private temporary SQLite DB first.
+    let temp_dir = tempfile::Builder::new()
+        .prefix("aos-hub-pg-restore-")
+        .tempdir()
+        .map_err(|_| SnapshotError::Output)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| SnapshotError::Output)?;
+    }
+    let staged_sqlite = temp_dir.path().join("verified.sqlite");
+    let sqlite_report =
+        restore_sqlite_inner(archive, &staged_sqlite, credentials, budget.clone()).await?;
+    budget.check()?;
+
+    let catalogue = CompiledSqliteSnapshotCatalogue::load()
+        .await
+        .map_err(|_| SnapshotError::Verification)?;
+
+    let staged_for_order = staged_sqlite.clone();
+    let retained_tables: Vec<(String, Vec<String>)> = catalogue
+        .schema()
+        .tables
+        .iter()
+        .filter(|table| catalogue.disposition(&table.name) == Some(Disposition::Retained))
+        .map(|table| (table.name.clone(), table.columns.clone()))
+        .collect();
+    let ordered_tables =
+        tokio::task::spawn_blocking(move || -> Result<Vec<(String, Vec<String>)>> {
+            let connection = Connection::open(&staged_for_order)?;
+            topological_table_order(&connection, &retained_tables)
+        })
+        .await
+        .map_err(|_| SnapshotError::Output)?
+        .map_err(|_| SnapshotError::Verification)?;
+
+    let restored_rows = tokio::select! {
+        result = aos_hub_db::backend::postgres_snapshot::restore_postgres_from_verified_sqlite(
+            &url,
+            &staged_sqlite,
+            &ordered_tables,
+        ) => result.map_err(|_| SnapshotError::Output)?,
+        _ = budget.stopped() => return Err(SnapshotError::Cancelled),
+    };
+    drop(url);
+    budget.check()?;
+
+    if restored_rows != sqlite_report.restored_rows {
+        return Err(SnapshotError::Verification);
+    }
+
+    Ok(RestoreReport {
+        schema_version: "aos.hub.offline-database-restore-report/v1",
+        operation: "restore_postgres",
+        tables: sqlite_report.tables,
+        restored_rows,
+        omitted_rows: sqlite_report.omitted_rows,
+        schema_identity: SCHEMA_IDENTITY,
+        schema_version_number: MIGRATIONS.len(),
+    })
+}
+
+/// Computes a deterministic topological parent-before-child ordering of `tables`
+/// from SQLite's `PRAGMA foreign_key_list` metadata.
+///
+/// Self-referential foreign keys are ignored for table ordering. If a cycle
+/// exists between distinct tables, remaining tables are appended in lexical
+/// order after all acyclic parents.
+#[cfg(any(test, feature = "postgres"))]
+pub(crate) fn topological_table_order(
+    connection: &Connection,
+    tables: &[(String, Vec<String>)],
+) -> Result<Vec<(String, Vec<String>)>> {
+    let by_name: BTreeMap<String, Vec<String>> = tables.iter().cloned().collect();
+    let mut in_degree: BTreeMap<String, usize> =
+        by_name.keys().map(|name| (name.clone(), 0)).collect();
+    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for name in by_name.keys() {
+        let mut stmt =
+            connection.prepare(&format!("PRAGMA foreign_key_list({})", quote_ident(name)))?;
+        let parents = stmt.query_map([], |row| row.get::<_, String>(2))?;
+        let mut unique_parents = BTreeSet::new();
+        for parent in parents {
+            let parent = parent?;
+            if parent != *name && by_name.contains_key(&parent) {
+                unique_parents.insert(parent);
+            }
+        }
+        for parent in unique_parents {
+            children.entry(parent).or_default().push(name.clone());
+            if let Some(deg) = in_degree.get_mut(name) {
+                *deg += 1;
+            }
+        }
+    }
+
+    let mut ready: VecDeque<String> = in_degree
+        .iter()
+        .filter(|(_, deg)| **deg == 0)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut ordered = Vec::with_capacity(by_name.len());
+    let mut visited = BTreeSet::new();
+
+    while let Some(name) = ready.pop_front() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some(cols) = by_name.get(&name) {
+            ordered.push((name.clone(), cols.clone()));
+        }
+        if let Some(deps) = children.get(&name) {
+            for child in deps {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.push_back(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Append any remaining cyclic tables deterministically.
+    for (name, cols) in &by_name {
+        if !visited.contains(name) {
+            ordered.push((name.clone(), cols.clone()));
+        }
+    }
+
+    Ok(ordered)
+}
+
+struct SqliteRestoreProjection {
+    staged_path: PathBuf,
+    catalogue: Option<CompiledSqliteSnapshotCatalogue>,
+    stage: Arc<Mutex<Option<StagedSqliteRestore>>>,
+}
+
+impl ScratchProjection for SqliteRestoreProjection {
+    fn schema(&mut self, manifest: &SnapshotSchemaManifest) -> Result<()> {
+        ensure!(
+            manifest.identity == SCHEMA_IDENTITY && manifest.version == MIGRATIONS.len(),
+            "snapshot archive schema identity or version does not match current production schema"
+        );
+        let catalogue = self
+            .catalogue
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("restore schema callback invoked twice"))?;
+        ensure!(
+            catalogue.schema_manifest() == manifest,
+            "snapshot archive schema manifest differs from compiled production catalogue"
+        );
+        let restored = StagedSqliteRestore::create(&self.staged_path, catalogue)?;
+        let mut guard = self
+            .stage
+            .lock()
+            .map_err(|_| anyhow::anyhow!("restore stage lock poisoned"))?;
+        *guard = Some(restored);
+        Ok(())
+    }
+
+    fn row(&mut self, table: &str, _sequence: u64, row: &Row) -> Result<()> {
+        let mut guard = self
+            .stage
+            .lock()
+            .map_err(|_| anyhow::anyhow!("restore stage lock poisoned"))?;
+        let stage = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("restore row received before schema"))?;
+        stage.insert(table, row)
+    }
+}
+
+struct StagedTable {
+    insert_sql: String,
+    column_count: usize,
+    rows: u64,
+}
+
+struct StagedSqliteRestore {
+    connection: Connection,
+    catalogue: CompiledSqliteSnapshotCatalogue,
+    tables: BTreeMap<String, StagedTable>,
+    inserted_rows: u64,
+}
+
+impl StagedSqliteRestore {
+    fn create(path: &Path, catalogue: CompiledSqliteSnapshotCatalogue) -> Result<Self> {
+        let connection = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        connection.execute_batch(
+            "PRAGMA page_size=4096;
+             PRAGMA foreign_keys=ON;
+             PRAGMA ignore_check_constraints=OFF;
+             PRAGMA journal_mode=DELETE;",
+        )?;
+
+        // Create the exact compiled production schema objects (no default seed rows).
+        for kind in [ObjectKind::Table, ObjectKind::Index, ObjectKind::View] {
+            for definition in catalogue.definitions() {
+                if definition.kind() == kind {
+                    if let Some(sql) = definition.sql() {
+                        connection.execute_batch(sql)?;
+                    }
+                }
+            }
+        }
+
+        // Seed canonical schema lineage markers.
+        connection.execute(
+            "INSERT INTO schema_version(version) VALUES (?1)",
+            [i64::try_from(MIGRATIONS.len())?],
+        )?;
+        connection.execute(
+            "INSERT INTO hub_schema_identity(identity) VALUES (?1)",
+            [SCHEMA_IDENTITY],
+        )?;
+
+        let mut tables = BTreeMap::new();
+        for table in &catalogue.schema().tables {
+            if catalogue.disposition(&table.name) == Some(Disposition::Retained) {
+                let columns = table
+                    .columns
+                    .iter()
+                    .map(|c| quote_ident(c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let placeholders = (1..=table.columns.len())
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tables.insert(
+                    table.name.clone(),
+                    StagedTable {
+                        insert_sql: format!(
+                            "INSERT INTO {} ({columns}) VALUES ({placeholders})",
+                            quote_ident(&table.name)
+                        ),
+                        column_count: table.columns.len(),
+                        rows: 0,
+                    },
+                );
+            }
+        }
+
+        connection.execute_batch("BEGIN; PRAGMA defer_foreign_keys=ON;")?;
+        Ok(Self {
+            connection,
+            catalogue,
+            tables,
+            inserted_rows: 0,
+        })
+    }
+
+    fn insert(&mut self, table_name: &str, row: &Row) -> Result<()> {
+        let table = self
+            .tables
+            .get_mut(table_name)
+            .ok_or_else(|| anyhow::anyhow!("unexpected table {table_name} in restore"))?;
+        ensure!(
+            row.len() == table.column_count,
+            "row width mismatch for table {table_name}"
+        );
+        let mut params = Vec::with_capacity(row.len());
+        for idx in 0..row.len() {
+            let value = row
+                .value(idx)
+                .ok_or_else(|| anyhow::anyhow!("missing row cell {idx}"))?;
+            params.push(SqlParam(value));
+        }
+        let mut stmt = self.connection.prepare_cached(&table.insert_sql)?;
+        let affected = stmt.execute(rusqlite::params_from_iter(params.iter()))?;
+        ensure!(affected == 1, "restore insert did not insert exactly 1 row");
+        table.rows += 1;
+        self.inserted_rows += 1;
+        Ok(())
+    }
+
+    fn verify_and_commit(self, expected_retained_rows: u64) -> Result<()> {
+        ensure!(
+            self.inserted_rows == expected_retained_rows,
+            "restored row count {} does not match verified archive count {}",
+            self.inserted_rows,
+            expected_retained_rows
+        );
+        let integrity: String = self
+            .connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        ensure!(integrity == "ok", "restored SQLite integrity_check failed");
+        let fk_violations: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_check",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            fk_violations == 0,
+            "restored SQLite database has {fk_violations} foreign key violations"
+        );
+        for table in &self.catalogue.schema().tables {
+            let actual: i64 = self.connection.query_row(
+                &format!("SELECT COUNT(*) FROM {}", quote_ident(&table.name)),
+                [],
+                |row| row.get(0),
+            )?;
+            let expected = match self.catalogue.disposition(&table.name) {
+                Some(Disposition::Retained) => {
+                    self.tables
+                        .get(&table.name)
+                        .ok_or_else(|| anyhow::anyhow!("missing staged table {}", table.name))?
+                        .rows
+                }
+                Some(Disposition::AuthTransient) => 0,
+                Some(Disposition::SourceMetadata) => 1,
+                None => bail!("unknown disposition for table {}", table.name),
+            };
+            ensure!(
+                u64::try_from(actual).ok() == Some(expected),
+                "table {} restored row count mismatch",
+                table.name
+            );
+        }
+        self.connection.execute_batch("COMMIT")?;
+        self.connection
+            .close()
+            .map_err(|(_, err)| anyhow::anyhow!("closing restored SQLite connection: {err}"))?;
+        Ok(())
+    }
+}
+
+struct SqlParam<'a>(&'a Value);
+
+impl ToSql for SqlParam<'_> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        let borrowed = match self.0 {
+            Value::Null => ValueRef::Null,
+            Value::Int(v) => ValueRef::Integer(*v),
+            Value::Real(v) => ValueRef::Real(*v),
+            Value::Text(v) => ValueRef::Text(v.as_bytes()),
+            Value::Bytes(v) => ValueRef::Blob(v),
+        };
+        Ok(ToSqlOutput::Borrowed(borrowed))
+    }
+}
+
+fn quote_ident(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+struct RemoveOnDrop {
+    path: Option<PathBuf>,
+}
+
+impl RemoveOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::snapshot::tests::{fixture, reader_credentials};
+    use crate::snapshot::workflow;
+    use aos_hub_db::db::Database;
+
+    #[tokio::test]
+    async fn capture_verify_and_restore_sqlite_roundtrip_preserves_data_and_refuses_overwrite() {
+        let f = fixture();
+        let source = f.directory.path().join("source.sqlite");
+        let archive = f.directory.path().join("archive");
+        let restored = f.directory.path().join("restored.sqlite");
+
+        // Populate a real Hub SQLite database.
+        let db = Database::open(&source).await.unwrap();
+        let org_id = db.create_org("restore-org", "Restore Org").await.unwrap();
+        let user_id = db
+            .create_user("restore@example.test", Some("Restored User"))
+            .await
+            .unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+        db.grant_membership("user", user_id, &org.stable_id, "owner")
+            .await
+            .unwrap();
+        let _reg_id = db
+            .create_managed_registry(org_id, "", "packages", "public", &[], false)
+            .await
+            .unwrap();
+        // Also create an ephemeral session to confirm auth-transient rows stay omitted.
+        let _cookie = db.create_session(user_id, 3600, 0).await.unwrap();
+        drop(db);
+
+        let mk_budget = || SnapshotBudget::new(Duration::from_secs(120), 64 * 1024 * 1024).unwrap();
+        let captured = workflow::capture(&source, &archive, &f.credentials, mk_budget())
+            .await
+            .unwrap();
+
+        let verify_creds = reader_credentials(&f);
+        let report = restore_sqlite(&archive, &restored, &verify_creds, mk_budget())
+            .await
+            .unwrap();
+        assert_eq!(report.operation, "restore_sqlite");
+        assert_eq!(report.schema_identity, SCHEMA_IDENTITY);
+        assert_eq!(report.schema_version_number, MIGRATIONS.len());
+        assert_eq!(report.restored_rows, captured.retained_rows);
+        assert!(report.omitted_rows >= 1);
+
+        // Restoring over an existing file fails closed without modifying it.
+        let err = restore_sqlite(&archive, &restored, &verify_creds, mk_budget())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SnapshotError::Output));
+
+        // Open the restored DB with the real Database::open serving initializer and verify data!
+        let opened = Database::open(&restored).await.unwrap();
+        let restored_org = opened.org_by_slug("restore-org").await.unwrap().unwrap();
+        assert_eq!(restored_org.name, "Restore Org");
+        assert!(opened
+            .user_by_email("restore@example.test")
+            .await
+            .unwrap()
+            .is_some());
+        let reg = opened
+            .registry_by_slug("restore-org/packages")
+            .await
+            .unwrap();
+        assert!(reg.is_some());
+
+        // Verify topological table ordering succeeds across all retained tables.
+        let catalogue = CompiledSqliteSnapshotCatalogue::load().await.unwrap();
+        let retained: Vec<(String, Vec<String>)> = catalogue
+            .schema()
+            .tables
+            .iter()
+            .filter(|t| catalogue.disposition(&t.name) == Some(Disposition::Retained))
+            .map(|t| (t.name.clone(), t.columns.clone()))
+            .collect();
+        let conn = Connection::open(&restored).unwrap();
+        let ordered = topological_table_order(&conn, &retained).unwrap();
+        assert_eq!(ordered.len(), retained.len());
+        let pos = |name: &str| ordered.iter().position(|(t, _)| t == name).unwrap();
+        assert!(pos("orgs") < pos("registries"));
+        assert!(pos("users") < pos("user_mailboxes"));
+    }
+}

@@ -560,5 +560,109 @@ fn decode_row(row: &SqliteRow) -> Result<Row> {
     Ok(Row::new(values))
 }
 
+/// Creates a consistent, online SQLite backup at `destination_path` using
+/// SQLite's `VACUUM INTO` statement.
+///
+/// Unlike a raw file copy, `VACUUM INTO` produces a self-contained,
+/// transactionally consistent, defragmented database file while concurrent WAL
+/// readers and writers remain active on `source_path`. Refuses to overwrite an
+/// existing `destination_path`.
+///
+/// # Errors
+///
+/// Returns an error if `source_path` is not an existing file,
+/// `destination_path` already exists or is not valid UTF-8, or SQLite rejects
+/// the `VACUUM INTO` operation.
+pub async fn backup_sqlite_online(source_path: &Path, destination_path: &Path) -> Result<()> {
+    ensure!(
+        std::fs::metadata(source_path)
+            .with_context(|| format!("inspecting backup source {}", source_path.display()))?
+            .is_file(),
+        "SQLite backup source must be an existing file"
+    );
+    ensure!(
+        !destination_path.exists(),
+        "SQLite backup destination already exists: {}",
+        destination_path.display()
+    );
+    let destination_str = destination_path
+        .to_str()
+        .context("SQLite backup destination path must be valid UTF-8")?;
+    ensure!(
+        !destination_str.is_empty() && !destination_str.contains('\0'),
+        "SQLite backup destination path is invalid"
+    );
+    if let Some(parent) = destination_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure!(
+                parent.is_dir(),
+                "SQLite backup destination parent directory does not exist: {}",
+                parent.display()
+            );
+        }
+    }
+
+    let options = SqliteConnectOptions::new()
+        .filename(source_path)
+        .create_if_missing(false);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .test_before_acquire(false)
+        .connect_with(options)
+        .await
+        .context("opening SQLite source for online backup")?;
+    let result = sqlx::query("VACUUM INTO ?1")
+        .bind(destination_str)
+        .execute(&pool)
+        .await
+        .context("executing SQLite VACUUM INTO backup");
+    pool.close().await;
+    result?;
+
+    ensure!(
+        std::fs::metadata(destination_path)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false),
+        "SQLite online backup did not produce a file at {}",
+        destination_path.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    use crate::db::Database;
+
+    #[tokio::test]
+    async fn online_vacuum_into_produces_snapshot_readable_backup_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.sqlite");
+        let backup = dir.path().join("backup.sqlite");
+
+        let db = Database::open(&source).await.unwrap();
+        db.create_user("backup-user@example.test", Some("Backup User"))
+            .await
+            .unwrap();
+
+        backup_sqlite_online(&source, &backup).await.unwrap();
+
+        // Refuses to overwrite an existing destination file.
+        assert!(backup_sqlite_online(&source, &backup).await.is_err());
+
+        // Backup passes full SqliteSnapshotReader validation and preserves data.
+        let reader = SqliteSnapshotReader::open(&backup).await.unwrap();
+        assert_eq!(reader.schema().identity, SCHEMA_IDENTITY);
+        reader.close().await.unwrap();
+
+        let restored_db = Database::open(&backup).await.unwrap();
+        assert!(restored_db
+            .user_by_email("backup-user@example.test")
+            .await
+            .unwrap()
+            .is_some());
+    }
+}

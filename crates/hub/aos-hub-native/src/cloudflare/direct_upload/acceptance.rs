@@ -27,6 +27,24 @@ impl HybridDirectUploadTrustConfig {
     /// # Errors
     /// Returns an error for I/O, nonregular files or an invalid public verifier.
     pub fn from_public_key_file(path: &Path, namespace_id: String) -> Result<Self> {
+        let trust = Self::from_public_key_file_auto_kv(path)?;
+        let trust = Self {
+            public_key: trust.public_key,
+            namespace_id,
+        };
+        trust.validate()?;
+        Ok(trust)
+    }
+
+    /// Reads a bounded public verifier file without a pre-supplied KV namespace ID.
+    ///
+    /// Leaving [`Self::namespace_id`] empty instructs
+    /// [`crate::cloudflare::deploy_hybrid`] to auto-provision the
+    /// `HUB_DIRECT_UPLOAD_ACCEPTANCE` KV namespace before rendering `wrangler.toml`.
+    ///
+    /// # Errors
+    /// Returns an error for I/O, nonregular files or an invalid public verifier.
+    pub fn from_public_key_file_auto_kv(path: &Path) -> Result<Self> {
         let bytes = super::read_config_bytes_with_limit(path, 256)?;
         let key = std::str::from_utf8(&bytes)
             .map_err(|_| anyhow::anyhow!("direct acceptance verifier malformed"))?
@@ -34,21 +52,16 @@ impl HybridDirectUploadTrustConfig {
             .to_owned();
         let trust = Self {
             public_key: key,
-            namespace_id,
+            namespace_id: String::new(),
         };
-        trust.validate()?;
+        trust.validate_public_key()?;
         Ok(trust)
     }
 
-    pub(in crate::cloudflare) fn validate(&self) -> Result<()> {
+    pub(in crate::cloudflare) fn validate_public_key(&self) -> Result<()> {
         ensure!(
-            aos_hub_db::direct_upload::valid_direct_digest(&self.public_key)
-                && (1..=128).contains(&self.namespace_id.len())
-                && self
-                    .namespace_id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
-            "direct acceptance verifier or namespace invalid"
+            aos_hub_db::direct_upload::valid_direct_digest(&self.public_key),
+            "direct acceptance verifier invalid"
         );
         let public: [u8; 32] = hex::decode(&self.public_key)
             .ok()
@@ -56,6 +69,19 @@ impl HybridDirectUploadTrustConfig {
             .ok_or_else(|| anyhow::anyhow!("direct acceptance verifier malformed"))?;
         ed25519_dalek::VerifyingKey::from_bytes(&public)
             .map_err(|_| anyhow::anyhow!("direct acceptance verifier malformed"))?;
+        Ok(())
+    }
+
+    pub(in crate::cloudflare) fn validate(&self) -> Result<()> {
+        self.validate_public_key()?;
+        ensure!(
+            (1..=128).contains(&self.namespace_id.len())
+                && self
+                    .namespace_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
+            "direct acceptance verifier or namespace invalid"
+        );
         Ok(())
     }
 }
@@ -209,12 +235,14 @@ impl HybridDirectUploadQueueConfig {
                 &self.metadata_delivery_policy,
             ),
         ] {
+            let dlq = crate::cloudflare::queue_dlq_name(name);
             rendered.push_str(&format!(
-                "\n[[queues.producers]]\nbinding = {}\nqueue = {}\n\n[[queues.consumers]]\nqueue = {}\nmax_batch_size = {}\nmax_batch_timeout = 1\nmax_concurrency = {}\nmax_retries = 3\n",
+                "\n[[queues.producers]]\nbinding = {}\nqueue = {}\n\n[[queues.consumers]]\nqueue = {}\nmax_batch_size = {}\nmax_batch_timeout = 1\nmax_concurrency = {}\nmax_retries = 3\ndead_letter_queue = {}\n",
                 crate::cloudflare::toml_string(binding), crate::cloudflare::toml_string(name),
                 crate::cloudflare::toml_string(name), policy.maximum_batch_size.get(),
                 policy.maximum_concurrent_invocations.as_ref()
                     .ok_or_else(|| anyhow::anyhow!("hosted queue invocation bound absent"))?.get(),
+                crate::cloudflare::toml_string(&dlq),
             ));
         }
         Ok(rendered)
