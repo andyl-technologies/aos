@@ -11,22 +11,81 @@ Methods are mounted at:
 POST /aos.hub.v1.<Service>/<Method>
 ```
 
-For example:
+Every unary Connect JSON request must send `Content-Type: application/json` and
+`Connect-Protocol-Version: 1`. For example:
 
 ```sh
 curl -fsS \
   -H 'Content-Type: application/json' \
+  -H 'Connect-Protocol-Version: 1' \
   -d '{"slug":"acme/cdn"}' \
   https://hub.example.com/aos.hub.v1.RegistryService/GetRegistry
 ```
 
-An empty request may be sent as `{}`. API errors use a JSON envelope with a
-machine-readable `code` and a human-readable `message`.
+An empty request may be sent as `{}`. Request and response JSON use standard
+ProtoJSON encoding: **lowerCamelCase** field names (for example `pageSize`,
+`pageToken`, `nextPageToken`, `expectedResourceVersion`, `planId`,
+`confirmationHash`, `idempotencyKey`), decimal strings for 64-bit integers,
+symbolic names for enums, and base64 strings for `bytes` fields.
 
-The service families cover registries, organizations, projects, storage,
-packages, channels, audits, instance settings, identity and access, webhooks,
-publishing, Git surfaces, and binary caches. The complete request and response
-schema is in
+### Errors and retry semantics
+
+API errors return a Connect-JSON envelope with a machine-readable `code`, a
+human-readable `message`, and—when a structured failure reason or backoff hint
+applies—a standard `details` array carrying `aos.hub.v1.ErrorDetail`:
+
+```json
+{
+  "code": "failed_precondition",
+  "message": "membership resource version is stale",
+  "details": [
+    {
+      "type": "aos.hub.v1.ErrorDetail",
+      "value": "<unpadded-base64-protobuf>",
+      "debug": {
+        "reason": "STALE_RESOURCE_VERSION"
+      }
+    }
+  ]
+}
+```
+
+Well-known `reason` values include `STALE_RESOURCE_VERSION`, `PLAN_EXPIRED`,
+`CONFIRMATION_HASH_MISMATCH`, `BLOCKED`, `IDEMPOTENCY_CONFLICT`, and
+`RATE_LIMITED`. On `429` (`resource_exhausted`) and `503` (`unavailable`)
+responses with a backoff hint, the server also emits an HTTP `Retry-After`
+header (in seconds) alongside `retryAfterSeconds` in `ErrorDetail`.
+
+### Plan/Apply mutation contract
+
+Control-plane mutations use an explicit two-step reviewed protocol:
+
+1. **Plan** (`PlanCreate*`, `PlanUpdate*`, `PlanSet*`, `PlanDelete*`, etc.):
+   validates intent against current state and persists an immutable plan
+   returning `planId`, `confirmationHash`, `actions`, `warnings`, `blockers`,
+   and `expiresAt`. Creation plans accept either `""` or `"absent"` for
+   `expectedResourceVersion`; updates and deletes require the exact current
+   `resourceVersion`.
+2. **Apply**: submits `planId`, `confirmationHash`, and a caller-chosen
+   `idempotencyKey` to execute the reviewed plan exactly once. Reusing an
+   idempotency key with identical input replays the prior result; reusing it
+   with different input fails with `IDEMPOTENCY_CONFLICT`.
+
+The service families cover registries (`RegistryService`), organizations
+(`OrganizationService`), projects (`ProjectService`), signing keys
+(`SigningKeyService`), storage bindings and defaults (`BindingService`),
+physical storage authority (`StorageAuthorityService`), placements and topology
+(`TopologyService`), domains and network policies (`DomainService`,
+`NetworkPolicyService`), coordinated delivery (`DeliveryService`,
+`RouteService`), operations (`OperationService`), packages, channels,
+documentation, and ability deployments (`PackageService`, `ChannelService`,
+`DocumentationService`, `AbilityDeploymentService`), system images and OCI
+containers (`ImageService`, `ContainerService`), webhooks (`WebhookService`),
+publishing and direct uploads (`PublishService`, `DirectUploadService`), Git
+surfaces (`GitService`), binary caches and integrations (`BinaryCacheService`,
+`CacheIntegrationService`), instance settings and OCI routes
+(`InstanceService`), audits (`AuditService`), and identity/access
+(`IdentityService`). The complete request and response schema is in
 [`hub.proto`](../../../api/proto/aos/hub/v1/hub.proto).
 
 ## Authentication
@@ -38,10 +97,13 @@ require a bearer access token with the necessary permission:
 Authorization: Bearer <access-token>
 ```
 
-The simple `/<flat-slug>/-/api/...` routes documented in the web guide are
-always public-only: they do not use a browser session or bearer token, and the
-current router accepts only single-segment slugs. Use the unary service routes
-for canonical organization/registry paths and authenticated visibility.
+The `/{org}/{registry}/-/api/v1/...` (and `/-/api/...`) routes support
+canonical multi-segment registry paths. Documentation, ability-graph, and
+option reads under `/{org}/{registry}/-/api/v1/` accept bearer authentication
+for private registries (browser session cookies do not authenticate `/-/api/`
+routes); legacy convenience summary endpoints (`registry`, `packages`,
+`channels`, `releases`) remain public-only. Use the Connect RPC routes for full
+authenticated visibility and all write operations.
 
 Interactive clients start an RFC 8628 device grant with
 `POST /oauth2/device_authorization`, show the returned verification URL and
@@ -86,6 +148,7 @@ Inspect a bearer without exposing its secret through
 ```sh
 curl -fsS \
   -H 'Content-Type: application/json' \
+  -H 'Connect-Protocol-Version: 1' \
   -H 'Authorization: Bearer <access-token>' \
   -d '{}' \
   https://hub.example.com/aos.hub.v1.IdentityService/WhoAmI
@@ -93,6 +156,12 @@ curl -fsS \
 
 The response identifies the live user or service account, lists current role
 grants, and separately reports this token's scope, permissions, and expiry.
+
+Direct scope memberships can be listed with `IdentityService/ListMemberships`
+(accepting `scope`, optional `principalKind` of `"user"` or
+`"service_account"`, `pageSize`, and `pageToken`, returning `memberships` and
+`nextPageToken`; requires `members.manage` at the target scope), inspected with
+`GetMembership`, and modified through `PlanSetMembership`/`SetMembership`.
 
 `IdentityService` manages generic access tokens with
 `ListAccessTokens`, `PlanIssueAccessToken`/`IssueAccessToken`, and
@@ -158,7 +227,7 @@ arrays containing at most 256 unique objects. The batch response preserves
 input order and exact retries return the same live tickets. A non-empty
 `uploadUrl` accepts the exact bytes with `PUT`; direct-origin URLs are
 capabilities and must not receive the Hub bearer, while
-`/BinaryCacheService/UploadObject/...` is a typed authenticated Hub proxy. An
+`/aos.hub.v1.BinaryCacheService/UploadObject/...` is a typed authenticated Hub proxy. An
 empty URL requires
 `BeginCacheMultipartUpload`, numbered `PUT` requests to the returned
 `partUploadUrl`, and `CompleteCacheMultipartUpload`; clients abort failed
@@ -170,7 +239,7 @@ The remote client covers common calls and provides stable JSON output:
 
 ```sh
 aos --json hub registry list --hub https://hub.example.com
-aos --json hub registry get acme/cdn --hub https://hub.example.com
+aos --json hub registry show acme/cdn --hub https://hub.example.com
 ```
 
 Pass `--token '<access-token>'` to commands that require authentication. Use
@@ -201,7 +270,9 @@ no-store caching even when the document digest identifies immutable bytes.
 For a pinned document read:
 
 ```sh
-curl -fsS -H 'Content-Type: application/json' \
+curl -fsS \
+  -H 'Content-Type: application/json' \
+  -H 'Connect-Protocol-Version: 1' \
   -H 'Authorization: Bearer <access-token>' \
   -d '{"registry":"acme/packages","package":"sample","version":"1.0","platform":"x86_64-linux","release":"1.0.0"}' \
   https://hub.example.com/aos.hub.v1.DocumentationService/GetPackageDocumentation
@@ -244,9 +315,12 @@ returns `aos.module.release-graph`: an authenticated release and platform pin
 with exact package references. It aggregates declarations; it does not infer
 executed effects or handler edges.
 
-`ReportPackageAbilityDeployment` accepts `aos.module.deployment-report`, binding
+`AbilityDeploymentService/ReportPackageOverlay` accepts `aos.module.deployment-report`, binding
 one enrolled deployment slot and strictly increasing sequence to an exact native
-package reference. Hub checks the desired transaction graph, declaration input
+package reference. Configure enrolled slots with
+`AbilityDeploymentService/PlanConfigureReporter`/`ConfigureReporter` and read
+reported overlays with `AbilityDeploymentService/GetPackageOverlay`. Hub checks
+the desired transaction graph, declaration input
 and result contracts, and any reported result values. The active enrolled
 principal and current enrollment resource version must match. Reports expire
 within 300 seconds; reads require `audit.read` and recheck enrollment liveness.
@@ -292,28 +366,41 @@ including inventory reads, requires the registry's Publish permission.
 | --- | --- |
 | `UpsertStagedRelease` | Save or attach one portable candidate revision with compare-and-swap |
 | `GetStagedRelease` | Read its exact signed commit, withheld pointer bytes, and inventory |
-| `ListStagedReleases` | List permissioned candidates with `page_size`, `page_token`, and `next_page_token` |
+| `ListStagedReleases` | List permissioned candidates with `pageSize`, `pageToken`, and `nextPageToken` |
 | `FinalizeStagedRelease` | Publish the frozen revision and reserved signed release identity |
 | `DiscardStagedRelease` | Relinquish a candidate after an exact revision check |
 
-Each method is a POST to `/aos.hub.v1.PublishService/<method>`.
-`UpsertStagedRelease` takes `registry`, exactly one of canonical `revision_json`
-or gzip `revision_gzip` bytes in the shared `aos.registry-stage/v1` schema,
-`expected_revision` (`0` for creation; the observed revision for an edit or
-attachment), and an optional `publication_id` that may initially be empty.
-The Connect envelope is capped at 8 MiB, decoded revision JSON at 32 MiB, and
-compressed bytes at 6 MiB minus 4 KiB. A revision has at most 50,000 objects.
-Protobuf JSON encodes gzip bytes as base64; pointer bytes within the revision
-also use base64 strings. Detail reads return `revision_gzip`; list summaries
-leave both payload fields empty. These limits cover metadata, not artifacts;
-bulk object admission uses the existing chunked publication-manifest protocol.
+Each method is a POST to `/aos.hub.v1.PublishService/<method>` with
+`Connect-Protocol-Version: 1`. `UpsertStagedRelease` takes `registry`, exactly
+one of canonical `revisionJson` or gzip `revisionGzip` bytes in the shared
+`aos.registry-stage/v1` schema, `expectedRevision` (`0` for creation; the
+observed revision for an edit or attachment), and an optional `publicationId`
+that may initially be empty. The Connect envelope is capped at 8 MiB, decoded
+revision JSON at 32 MiB, and compressed bytes at 6 MiB minus 4 KiB. A revision
+has at most 50,000 objects. Protobuf JSON encodes gzip bytes as base64; pointer
+bytes within the revision also use base64 strings. Detail reads return
+`revisionGzip`; list summaries leave both payload fields empty. These limits
+cover metadata, not artifacts; bulk object admission uses the existing chunked
+publication-manifest protocol.
 
-`FinalizeStagedRelease` takes `registry`, `stage_id`, `expected_revision`, and
-`release_id` matching the version declared by that revision. Releasing freezes
+`FinalizeStagedRelease` takes `registry`, `stageId`, `expectedRevision`, and
+`releaseId` matching the version declared by that revision. Releasing freezes
 the revision; retries continue the exact signed tag, commit, and release/OCI
 bindings after public verification. Discarded or superseded candidate roots
 retain a 24-hour grace period, while released and shared roots remain retained.
 Default public catalogs and channel pointers never discover unfinished stages.
+
+## Additional core service families
+
+| Service | Key RPCs | Purpose |
+| --- | --- | --- |
+| `OperationService` | `GetOperation`, `ListOperations`, `WatchOperation`, `CancelOperation`, `RetryOperation` | Inspect, poll, cancel, and retry long-running asynchronous Hub operations |
+| `ContainerService` | `ListContainerRepositories`, `PlanSetContainerTag`/`SetContainerTag`, `PlanRunContainerGc`/`RunContainerGc`, `ListContainerGcBlockers`, `PlanContainerRegistryPurgeFence`/`ApplyContainerRegistryPurgeFence`, `BeginContainerPublication`/`CommitContainerPublication` | OCI repository, tag, provenance, retention, GC, and verified container publication administration |
+| `DeliveryService` | `PlanDeliveryDestination`/`ApplyDeliveryDestination`, `GetDeliveryWorkflow`, `ListDeliveryWorkflows`, `ResumeDeliveryDestination`, `PlanActivateDeliveryDestination`/`ActivateDeliveryDestination`, endpoint and gateway lifecycle | Coordinated multi-step delivery destination setup, verification, and activation |
+| `DirectUploadService` | `GetCapabilities`, `BeginBatch`, `StatusBatch`, `GrantPartsBatch`, `ReportPartsBatch`, `CompleteBatch`, `Abort` | Authenticated bounded direct-to-provider multipart staging without routing object bodies through the Hub control plane |
+| `StorageAuthorityService` | `GetAuthority`, `PlanStorageAuthorityDecision`, `StorageAuthorityDecision` | Permanent physical storage-authority equivalence, binding association, exclusivity attestation, and admission governance |
+| `SigningKeyService` | `ListSigningKeys`, `GetSigningKey`, `GetSigningKeyUsage`, `PlanEnrollSigningKey`/`EnrollSigningKey`, `PlanRotateSigningKey`/`RotateSigningKey`, `PlanRetireSigningKey`/`RetireSigningKey`, `PlanSetSigningKeyUsage`/`SetSigningKeyUsage` | External-custody signing-key enrollment, rotation, retirement, and typed usage assignment |
+| `WebhookService` | `ListWebhooks`, `PlanCreateWebhook`/`CreateWebhook`, `PlanDeleteWebhook`/`DeleteWebhook` | Organization webhook subscriptions backed by immutable secret-version references |
 
 For an AOS distribution timestamp, admission binds the exact prepared envelope
 to its immutable metadata inventory and applies the existing publication and

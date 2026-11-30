@@ -172,7 +172,7 @@ on instance-owned OCI routes and any enabled instance route that names the
 registry as its default; the plan reports them as the `oci_route_enabled`
 blocker. Disable or remove every OCI-capable route, disable the namespace with
 `aos hub registry container namespace disable REGISTRY`, clear or change the
-default with `aos hub instance oci-route update ROUTE --clear-default-registry`,
+default with `aos hub instance oci-route update ROUTE --clear-default-registry --if-version <RESOURCE_VERSION>`,
 and then run rounds of retiring plans:
 
 ```sh

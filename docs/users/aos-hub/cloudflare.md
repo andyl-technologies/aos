@@ -18,11 +18,29 @@ For a Worker paired with a Native Hub, follow
 commands preserve Native SQL authority and use separate protected direct upload
 qualification and verification bindings.
 
-## Install the Worker
+## Choose Workers-Only vs Hybrid mode
+
+The packaged `aos-hub-cloudflare` installer supports two Cloudflare operating modes:
+
+- **Workers-Only** (`aos-hub worker install` / `aos-hub worker deploy`): the
+  Worker owns the complete control plane and stores relational state in SQLite
+  inside the `HubDb` Durable Object, with R2 for objects, KV for hot state, and
+  a Cloudflare Queue for deferred jobs. No external VM or database is required.
+- **Native + Workers Hybrid** (`aos-hub worker install-hybrid` /
+  `aos-hub worker deploy-hybrid`): a Native Hub (typically backed by PostgreSQL
+  on GCP or self-hosted infrastructure) remains the authoritative SQL control
+  plane, while the Worker terminates edge delivery, proxies signed control
+  requests to `--native-origin-url`, and grants bounded direct R2 uploads. See
+  [Qualify and activate hybrid direct uploads](direct-upload.md) for the
+  complete hybrid deployment and qualification workflow.
+
+## Install the Worker (Workers-Only)
 
 Build the installer:
 
 ```sh
+aos-dev build package aos-hub-cloudflare --no-out-link
+# or:
 nix build .#pkg-aos-hub-cloudflare
 ```
 
@@ -38,26 +56,31 @@ The token must be able to deploy Workers and manage R2 and KV resources in the
 account. A custom domain also requires access to its DNS zone.
 
 The Worker needs a separate scoped token at runtime to observe route-control
-state. Set it before the first install even when Wrangler uses browser login:
+state, plus a route-reservation keyring JSON file (`--route-reservation-keys-file`).
+Set the runtime token before the first install even when Wrangler uses browser login:
 
 ```sh
 export HUB_CLOUDFLARE_API_TOKEN='scoped-runtime-token'
 ```
 
-For a first deployment with a custom domain:
+For a first Workers-Only deployment with a custom domain:
 
 ```sh
 printf '%s\n' "$ROOT_PASSWORD" | \
   ./result/bin/aos-hub worker install \
     --name aos-hub \
     --domain hub.example.com \
+    --external-url https://hub.example.com \
+    --route-reservation-keys-file /run/credentials/hub-route-reservation-keys.json \
     --root-email ops@example.com \
     --root-password-stdin
 ```
 
-The domain's DNS zone must already belong to the same Cloudflare account. The
-installer provisions resources, deploys the Worker, applies secrets, binds the
-domain, and bootstraps the instance owner.
+Always pass both `--domain` (the Cloudflare custom domain binding) and
+`--external-url` (the canonical public origin written into `[vars]` as
+`HUB_EXTERNAL_URL`). The domain's DNS zone must already belong to the same
+Cloudflare account. The installer provisions resources, deploys the Worker,
+applies secrets, binds the domain, and bootstraps the instance owner.
 
 Without `--domain`, the Worker remains available at its `workers.dev` address.
 The installer prints a follow-up `worker bootstrap-root` command template.
@@ -121,9 +144,20 @@ supply them. They are printed once. Record both in your secret store.
 - `HUB_SEAL_KEY` protects stored credentials and signing material. Replacing
   it without migrating sealed data can make that data unreadable. It is also
   needed for an out-of-band root bootstrap or reset.
+- `--route-reservation-keys-file <PATH>` uploads `HUB_ROUTE_RESERVATION_KEYRING`
+  (required for delivery route reservation and verification).
+- `--release-evidence-config-file <PATH>` uploads `HUB_RELEASE_EVIDENCE_CONFIG`
+  for signed release publication and channel advance receipts.
+- `--domain-probe-signer-manifest-file <PATH>` uploads Ed25519 endpoint-probe
+  signers before verifying public endpoint generations.
 
-An ordinary redeploy without secret flags preserves the deployed values. Do
-not pass newly generated values to routine updates.
+Generated `[vars]` in `wrangler.toml` include `HUB_EXTERNAL_URL`,
+`HUB_DATABASE_INSTANCE`, `HUB_REQUEST_SHARDING`, `HUB_DEPLOYMENT_ID` (when
+`--deployment-id` is set), and explicit OCI rollout flags
+(`HUB_OCI_PULL_ENABLED`, `HUB_OCI_PUSH_ENABLED`,
+`HUB_OCI_VERIFIED_PUBLICATION_ENABLED`, `HUB_OCI_ADMINISTRATION_ENABLED`,
+`HUB_OCI_GC_ENABLED`). An ordinary redeploy without secret flags preserves the
+deployed secret values. Do not pass newly generated values to routine updates.
 
 Provider credentials should come from `CLOUDFLARE_API_TOKEN` or `worker login`;
 do not put an API token on the command line. The Worker also requires its own

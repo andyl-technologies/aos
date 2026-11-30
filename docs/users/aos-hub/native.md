@@ -1,8 +1,10 @@
 # Deploy AOS Hub as a native service
 
-The native server keeps its system of record in SQLite and serves registry and
-cache bytes from local or S3-compatible storage. Put it behind a TLS reverse
-proxy for internet-facing use.
+The native server keeps its system of record in local SQLite or an external
+PostgreSQL database (`--database-url-file`) and serves registry and cache bytes
+from local or S3-compatible storage. Put it behind a TLS reverse proxy for
+internet-facing use, or front it with the Cloudflare Worker in
+[hybrid mode](direct-upload.md).
 
 Before choosing where keys and credentials live, read [Trust an internal AOS
 Hub deployment](trust.md).
@@ -43,7 +45,7 @@ cannot modify. Trailing CR/LF terminators are removed; other whitespace is
 preserved. Choose exactly one password source. Native recovery also accepts
 `reset-root --email ops@example.com --password-file PATH`.
 
-Start the server:
+Start the server with local SQLite:
 
 ```sh
 ./result/bin/aos-hub --root ./hub-state serve \
@@ -51,8 +53,23 @@ Start the server:
   --external-url https://hub.example.com
 ```
 
-Keep the listener on localhost when a reverse proxy owns the public address.
-`--external-url` must be the URL that users and API clients open.
+Or connect to PostgreSQL by passing an owner-private (`0400`/`0600`) file
+containing the `postgres://` connection URL:
+
+```sh
+./result/bin/aos-hub --root ./hub-state --database-url-file /run/credentials/hub-database-url init \
+  --root-email ops@example.com \
+  --root-password-file /run/credentials/hub-root-password
+
+./result/bin/aos-hub --root ./hub-state --database-url-file /run/credentials/hub-database-url serve \
+  --listen 127.0.0.1:8420 \
+  --external-url https://hub.example.com
+```
+
+Never pass database credentials directly on the command line; always supply
+them via `--database-url-file`. Keep the listener on localhost when a reverse
+proxy owns the public address. `--external-url` must be the URL that users and
+API clients open.
 
 ## Configure the AOS service module
 
@@ -153,39 +170,51 @@ working after a restart; exchange the durable provisioning token again. When
 the AOS service supplies `credentials.jwtSecret`, preserve that runtime
 credential with the deployment's secret state.
 
-## Add registry storage
+## Add organizations, storage bindings, and registries
 
-Managed registries use named bindings. The simplest native binding is
-a directory writable by the service account:
+Control-plane mutations go through the authenticated public Connect API, the
+Web console, or the `aos hub` CLI using the reviewed plan/apply workflow:
 
 ```sh
-./result/bin/aos-hub --root /var/lib/aos-hub \
-  org add acme "Acme"
-./result/bin/aos-hub --root /var/lib/aos-hub \
-  binding add acme primary --path /var/lib/aos-hub/storage
+aos hub login --hub https://hub.example.com
+
+# 1. Create an organization (plan, review, then apply)
+aos hub org create acme --display-name "Acme" \
+  --plan --idempotency-key plan-org-acme
+aos hub org create acme --display-name "Acme" \
+  --plan-id <PLAN_ID> --confirm-hash <CONFIRM_HASH> \
+  --idempotency-key apply-org-acme --yes
+
+# 2. Create a local-filesystem storage binding
+aos hub binding create --org acme --name primary \
+  --kind local-fs --root /var/lib/aos-hub/storage \
+  --plan --idempotency-key plan-binding-primary
+aos hub binding create \
+  --plan-id <PLAN_ID> --confirm-hash <CONFIRM_HASH> \
+  --idempotency-key apply-binding-primary --yes
+
+# 3. Create a registry and attach a placement (or use `aos hub setup`)
+aos hub registry create --org acme --name cdn --visibility public \
+  --trust-key 'maintainer:Ed25519:<base64-public-key>' \
+  --plan --idempotency-key plan-registry-cdn
+aos hub registry create \
+  --plan-id <PLAN_ID> --confirm-hash <CONFIRM_HASH> \
+  --idempotency-key apply-registry-cdn --yes
 ```
 
 The AOS service sandbox can write under `/var/lib/aos-hub`. A binding elsewhere
 needs a matching systemd write-path override as well as filesystem ownership.
 
-For S3-compatible storage, create the binding from the organization's storage
-page in the web console. Supply the bucket and optional prefix, endpoint,
-signing region, access mode, and credentials. Private credentials are sealed
-with the instance key; include that key in the backup described above.
+For S3-compatible storage, create the binding with `--kind s3` (or `--kind r2`)
+or from the organization's storage page in the web console. Supply the bucket
+and optional prefix, endpoint, signing region, access mode, and purpose-scoped
+credentials. Private credentials are sealed with the instance key; include that
+key in the backup described above.
 
-You can also index an existing, externally managed registry surface without
-changing the producer that created it:
-
-```sh
-./result/bin/aos-hub --root /var/lib/aos-hub \
-  registry add acme-cdn file:///var/lib/aos-hub/storage/registry-surface \
-  --trust-key 'maintainer:Ed25519:<base64-public-key>'
-```
-
-The Hub verifies signed registry data and fails closed by default. Avoid
-`--no-verify` outside deliberate inspection of untrusted data. For same-host
-surfaces, use `file://`; production outbound HTTP rejects loopback, private,
-link-local, and metadata addresses.
+For repeatable setup combining binding, registry, placement, and delivery, use
+`aos hub setup plan -f setup.toml` and `aos hub setup apply -f setup.toml`.
+The Hub verifies signed registry data and fails closed by default. Production
+outbound HTTP rejects loopback, private, link-local, and metadata addresses.
 
 ## Monitor and update
 
