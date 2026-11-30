@@ -158,8 +158,16 @@ async fn sign_narinfos(
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.retain(|path| path.extension().and_then(|value| value.to_str()) == Some("narinfo"));
     paths.sort();
+
+    struct PendingNarInfo {
+        path: PathBuf,
+        body: Vec<u8>,
+        fingerprint: String,
+        request: SigningRequest,
+    }
+
     let mut nonces = BTreeSet::new();
-    let mut operations = Vec::with_capacity(paths.len());
+    let mut pending = Vec::with_capacity(paths.len());
     for path in paths {
         let body = capture::control_file(&path, "unsigned narinfo")?;
         let text = std::str::from_utf8(&body).context("narinfo is not UTF-8")?;
@@ -202,22 +210,40 @@ async fn sign_narinfos(
             payload_digest: Sha256Digest::of_bytes(fingerprint.as_bytes()),
             approval_policy_digest: plan.restricted_operator_policy_digest,
         };
-        let response = external
-            .sign_ed25519_payload(&request, fingerprint.as_bytes(), key, verification_identity)
-            .await?;
+        pending.push(PendingNarInfo {
+            path,
+            body,
+            fingerprint,
+            request,
+        });
+    }
+
+    let batch_items: Vec<(&SigningRequest, &[u8])> = pending
+        .iter()
+        .map(|item| (&item.request, item.fingerprint.as_bytes()))
+        .collect();
+    let responses = external
+        .sign_ed25519_payload_batch(&batch_items, key, verification_identity)
+        .await?;
+    if responses.len() != pending.len() {
+        bail!("cache signer batch response count differs from narinfo count");
+    }
+
+    let mut operations = Vec::with_capacity(pending.len());
+    for (item, response) in pending.into_iter().zip(responses) {
         let signature =
             base64::engine::general_purpose::STANDARD.decode(&response.signature_base64)?;
         if signature.len() != 64 {
             bail!("cache provider returned a non-Ed25519 signature length");
         }
-        let mut signed = body;
+        let mut signed = item.body;
         if !signed.ends_with(b"\n") {
             signed.push(b'\n');
         }
         signed.extend_from_slice(
             format!("Sig: {}:{}\n", key.key_id, response.signature_base64).as_bytes(),
         );
-        fs::write(&path, signed)?;
+        fs::write(&item.path, signed)?;
         operations.push(response.provider_operation_id);
     }
     Ok(operations)

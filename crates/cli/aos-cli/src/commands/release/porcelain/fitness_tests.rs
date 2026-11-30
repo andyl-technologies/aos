@@ -178,6 +178,13 @@ fn context_needs_no_plan_when_a_contract_export_exists() -> anyhow::Result<()> {
     use super::super::workdir::{ReleaseIndex, WORK_INDEX};
 
     let fixture = config_fixture()?;
+    // Before any release exists under work_root, fitness needs Nix to export the contract.
+    assert!(requires_nix(&ReleaseFitnessCommand::Status(
+        ReleaseFitnessStatusArgs {
+            config: Some(fixture.path.clone()),
+        }
+    )));
+
     let work = WorkDir::new(&fixture.config.work_root.join("release-1"))?;
     std::fs::create_dir_all(work.root())?;
     work.create_index(&ReleaseIndex {
@@ -192,8 +199,15 @@ fn context_needs_no_plan_when_a_contract_export_exists() -> anyhow::Result<()> {
     let exported = contract()?;
     std::fs::write(work.contract(), canonical::to_vec(&exported)?)?;
 
+    // Once contract.json exists, fitness runs completely offline without Nix.
+    assert!(!requires_nix(&ReleaseFitnessCommand::Status(
+        ReleaseFitnessStatusArgs {
+            config: Some(fixture.path.clone()),
+        }
+    )));
+
     // Without a frozen plan, the exported contract and configured roster apply.
-    let context = FitnessContext::load(&fixture.config)?;
+    let context = FitnessContext::load(&fixture.config, None)?;
     assert_eq!(context.contract, exported);
     assert!(context.destinations.is_empty());
     assert_eq!(context.evidence_keys, ["evidence-1", "evidence-2"]);
@@ -201,7 +215,7 @@ fn context_needs_no_plan_when_a_contract_export_exists() -> anyhow::Result<()> {
     // Without a configured roster, only a plan could supply one.
     let mut unrostered = fixture.config.clone();
     unrostered.signer.roles.remove("release-evidence");
-    let Err(error) = FitnessContext::load(&unrostered) else {
+    let Err(error) = FitnessContext::load(&unrostered, None) else {
         panic!("a plan-less context without a configured roster must fail");
     };
     assert!(error.to_string().contains("release-evidence roster"));

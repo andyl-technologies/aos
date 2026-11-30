@@ -6,6 +6,8 @@
 //! from the request algorithm and the configured key material; every other
 //! combination is refused.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context as _, Result, bail};
 use aos_oci_types::CONTAINER_DSSE_SIGNATURE_NAMESPACE;
 use aos_release_format::canonical;
@@ -91,6 +93,94 @@ pub fn sign_exchange(
     // malformed response from ever reaching standard output.
     verify_response_binding(&request, &response)?;
     Ok(SignedExchange { response, output })
+}
+
+/// Authorizes and signs a batch of detached Ed25519 requests atomically.
+///
+/// Each referenced key is loaded once for the batch. Every item must authorize
+/// against `config`, reproduce its declared payload digest, and select a
+/// detached Ed25519 payload-signing algorithm (`ed25519` or `ed25519-payload`).
+/// If any item fails, an error is returned before any response is emitted.
+///
+/// # Errors
+///
+/// Returns an error for an empty batch, a noncanonical or invalid request, a
+/// non-Ed25519 or transforming operation, a payload digest mismatch, an
+/// unauthorized registry/role/key, or a key-loading failure.
+pub fn sign_ed25519_batch(
+    config: &SignerConfigV1,
+    exchanges: &[ExchangeRequest],
+) -> Result<Vec<SignatureResponse>> {
+    if exchanges.is_empty() {
+        bail!("batch signing request is empty");
+    }
+
+    let mut loaded_keys: BTreeMap<String, (&crate::config::KeyEntry, LoadedKey)> = BTreeMap::new();
+    let mut responses = Vec::with_capacity(exchanges.len());
+
+    for (index, exchange) in exchanges.iter().enumerate() {
+        let request: SigningRequest =
+            canonical::from_slice(&exchange.request, "signing request")
+                .with_context(|| format!("decoding batch signing request {index}"))?;
+        request
+            .validate()
+            .with_context(|| format!("validating batch signing request {index}"))?;
+        if canonical::to_vec(&request)? != exchange.request {
+            bail!("batch signing request {index} is not canonical JSON");
+        }
+        request
+            .verify_payload_bytes(&exchange.payload)
+            .with_context(|| format!("verifying batch signing payload {index}"))?;
+        authorize(config, &request)
+            .with_context(|| format!("authorizing batch signing request {index}"))?;
+
+        if request.operation != SigningOperation::SignPayload
+            || !matches!(
+                request.algorithm,
+                SignatureAlgorithm::Ed25519 | SignatureAlgorithm::Ed25519Payload
+            )
+        {
+            bail!(
+                "batch signing request {index} must use detached Ed25519 payload signing, got {:?}/{:?}",
+                request.operation,
+                request.algorithm
+            );
+        }
+
+        if !loaded_keys.contains_key(&request.key_id) {
+            let entry = config
+                .key(&request.key_id)
+                .context("signing request names an unconfigured key")?;
+            let key = LoadedKey::load(&entry.material)?;
+            loaded_keys.insert(request.key_id.clone(), (entry, key));
+        }
+        let (entry, key) = loaded_keys
+            .get(&request.key_id)
+            .context("loaded signing key disappeared from batch cache")?;
+
+        let (signature_base64, output) = produce(config, &request, key, &exchange.payload)?;
+        if !output.is_empty() {
+            bail!("detached batch signing request {index} produced transformed output");
+        }
+
+        let response = SignatureResponse {
+            schema_version: RESPONSE_SCHEMA_V1.to_owned(),
+            request_digest: request.digest()?,
+            role: request.role,
+            key_id: request.key_id.clone(),
+            provider_revision: request.provider_revision.clone(),
+            algorithm: request.algorithm,
+            provider_operation_id: format!("file-signer-{}", request.request_id.replace('/', "-")),
+            verification_identity: entry.verification_identity.clone(),
+            verification_material_digest: key.verification_material_digest()?,
+            output_digest: None,
+            signature_base64,
+        };
+        verify_response_binding(&request, &response)?;
+        responses.push(response);
+    }
+
+    Ok(responses)
 }
 
 /// Rejects requests outside the configured provider, registry, and role policy.
@@ -580,5 +670,65 @@ mod tests {
 
         let request = request(SignerRole::ReleaseEvidence, "evidence-v1", payload);
         assert!(sign_exchange(&config, &exchange(&request, b"changed")).is_err());
+    }
+
+    #[test]
+    fn batch_signing_signs_multiple_ed25519_payloads_and_rejects_bad_items() {
+        use ed25519_dalek::Verifier as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.keys[0].roles.push(SignerRole::Cache);
+        let p1 = b"1;/nix/store/aaa-one;sha256:111;10;";
+        let p2 = b"1;/nix/store/bbb-two;sha256:222;20;";
+
+        let mut r1 = request(SignerRole::Cache, "evidence-v1", p1);
+        r1.request_id = "narinfo-1".into();
+        r1.algorithm = SignatureAlgorithm::Ed25519Payload;
+        r1.context = SigningContext::Payload {
+            artifact_kind: "narinfo-fingerprint".into(),
+        };
+
+        let mut r2 = request(SignerRole::Cache, "evidence-v1", p2);
+        r2.request_id = "narinfo-2".into();
+        r2.nonce = "cd".repeat(32);
+        r2.algorithm = SignatureAlgorithm::Ed25519Payload;
+        r2.context = SigningContext::Payload {
+            artifact_kind: "narinfo-fingerprint".into(),
+        };
+
+        let responses =
+            sign_ed25519_batch(&config, &[exchange(&r1, p1), exchange(&r2, p2)]).unwrap();
+        assert_eq!(responses.len(), 2);
+
+        let verifying_key = SigningKey::from_bytes(&SEED).verifying_key();
+        for ((req, payload), resp) in [(&r1, p1.as_slice()), (&r2, p2.as_slice())]
+            .into_iter()
+            .zip(&responses)
+        {
+            verify_response_binding(req, resp).unwrap();
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(&resp.signature_base64)
+                .unwrap();
+            let sig = ed25519_dalek::Signature::from_slice(&raw).unwrap();
+            verifying_key.verify(payload, &sig).unwrap();
+        }
+
+        // Empty batch fails closed.
+        assert!(sign_ed25519_batch(&config, &[]).is_err());
+
+        // One tampered payload fails the entire batch atomically.
+        assert!(
+            sign_ed25519_batch(&config, &[exchange(&r1, p1), exchange(&r2, b"wrong")]).is_err()
+        );
+
+        // Non-Ed25519 algorithm is rejected in batch mode.
+        let mut ssh_req = request(SignerRole::Registry, "registry-v1", p1);
+        ssh_req.algorithm = SignatureAlgorithm::SshsigEd25519;
+        ssh_req.operation = SigningOperation::SignGitObject;
+        ssh_req.context = SigningContext::Git {
+            object_kind: "commit".into(),
+        };
+        assert!(sign_ed25519_batch(&config, &[exchange(&ssh_req, p1)]).is_err());
     }
 }
