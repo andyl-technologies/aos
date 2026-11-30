@@ -99,6 +99,7 @@ fn GcPolicyEditor(
     cache_id: String,
     policy: aos_hub_api::CacheGcPolicy,
 ) -> impl IntoView {
+    let can_manage = client.allows("cache.retention.manage");
     let summary = policy.clone();
     let grace = RwSignal::new(policy.unreferenced_grace_seconds.to_string());
     let max_bytes = RwSignal::new(
@@ -243,22 +244,28 @@ fn GcPolicyEditor(
                 <div><span>"Soft byte limit"</span><strong>{summary.soft_max_bytes.map(|value| format!("{value} bytes")).unwrap_or_else(|| "No limit".to_string())}</strong></div>
                 <div><span>"Soft object limit"</span><strong>{summary.soft_max_objects.map(|value| value.to_string()).unwrap_or_else(|| "No limit".to_string())}</strong></div>
             </div>
-            <details class="advanced-controls"><summary>"Edit garbage-collection policy"</summary>
-            <form class="editor-form" on:submit=on_plan>
-                <label><span>"Unreferenced grace (seconds)"</span><input type="number" min="1" required prop:value=move || grace.get() on:input=move |event| grace.set(event_target_value(&event))/></label>
-                <label><span>"Soft maximum bytes (optional)"</span><input type="number" min="1" prop:value=move || max_bytes.get() on:input=move |event| max_bytes.set(event_target_value(&event))/></label>
-                <label><span>"Soft maximum objects (optional)"</span><input type="number" min="1" prop:value=move || max_objects.get() on:input=move |event| max_objects.set(event_target_value(&event))/></label>
-                <label><span>"Sweep interval (seconds)"</span><input type="number" min="1" prop:value=move || schedule.get() on:input=move |event| schedule.set(event_target_value(&event))/><small>"Leave empty to run sweeps manually."</small></label>
-                <label><span>"Deletion concurrency"</span><input type="number" min="1" required prop:value=move || concurrency.get() on:input=move |event| concurrency.set(event_target_value(&event))/></label>
-                <label><span>"Initial retry delay (seconds)"</span><input type="number" min="1" required prop:value=move || retry_initial.get() on:input=move |event| retry_initial.set(event_target_value(&event))/></label>
-                <label><span>"Maximum retry delay (seconds)"</span><input type="number" min="1" required prop:value=move || retry_max.get() on:input=move |event| retry_max.set(event_target_value(&event))/></label>
-                <label><span>"Maximum retry attempts"</span><input type="number" min="1" required prop:value=move || retry_attempts.get() on:input=move |event| retry_attempts.set(event_target_value(&event))/></label>
-                <label><span>"Tombstone retention (seconds)"</span><input type="number" min="1" required prop:value=move || tombstone_retention.get() on:input=move |event| tombstone_retention.set(event_target_value(&event))/></label>
-                <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review GC policy"</button></div>
-            </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
-            </details>
+            {if can_manage {
+                view! {
+                    <details class="advanced-controls"><summary>"Edit garbage-collection policy"</summary>
+                    <form class="editor-form" on:submit=on_plan>
+                        <label><span>"Unreferenced grace (seconds)"</span><input type="number" min="1" required prop:value=move || grace.get() on:input=move |event| grace.set(event_target_value(&event))/></label>
+                        <label><span>"Soft maximum bytes (optional)"</span><input type="number" min="1" prop:value=move || max_bytes.get() on:input=move |event| max_bytes.set(event_target_value(&event))/></label>
+                        <label><span>"Soft maximum objects (optional)"</span><input type="number" min="1" prop:value=move || max_objects.get() on:input=move |event| max_objects.set(event_target_value(&event))/></label>
+                        <label><span>"Sweep interval (seconds)"</span><input type="number" min="1" prop:value=move || schedule.get() on:input=move |event| schedule.set(event_target_value(&event))/><small>"Leave empty to run sweeps manually."</small></label>
+                        <label><span>"Deletion concurrency"</span><input type="number" min="1" required prop:value=move || concurrency.get() on:input=move |event| concurrency.set(event_target_value(&event))/></label>
+                        <label><span>"Initial retry delay (seconds)"</span><input type="number" min="1" required prop:value=move || retry_initial.get() on:input=move |event| retry_initial.set(event_target_value(&event))/></label>
+                        <label><span>"Maximum retry delay (seconds)"</span><input type="number" min="1" required prop:value=move || retry_max.get() on:input=move |event| retry_max.set(event_target_value(&event))/></label>
+                        <label><span>"Maximum retry attempts"</span><input type="number" min="1" required prop:value=move || retry_attempts.get() on:input=move |event| retry_attempts.set(event_target_value(&event))/></label>
+                        <label><span>"Tombstone retention (seconds)"</span><input type="number" min="1" required prop:value=move || tombstone_retention.get() on:input=move |event| tombstone_retention.set(event_target_value(&event))/></label>
+                        <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review GC policy"</button></div>
+                    </form>
+                    {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+                    {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+                    </details>
+                }.into_any()
+            } else {
+                view! { <p class="muted">"Read only: cache retention management permission is required to edit GC policy."</p> }.into_any()
+            }}
         </section>
     }
 }
@@ -270,6 +277,8 @@ fn GcPlanner(
     version: String,
     exact_plan: RwSignal<Option<aos_hub_api::CacheGcPlan>>,
 ) -> impl IntoView {
+    let can_plan = client.allows("cache.gc.plan");
+    let can_execute = client.allows("cache.gc.execute");
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -355,10 +364,28 @@ fn GcPlanner(
                 </div>
             </div>
             <div class="compact-list-row"><span>"Bound GC resource version"</span><code>{version}</code></div>
-            <div class="form-actions"><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Create candidate plan"</button></div>
+            {if can_plan {
+                view! {
+                    <div class="form-actions"><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Create candidate plan"</button></div>
+                }.into_any()
+            } else {
+                view! {
+                    <p class="muted">"Read only: GC planning permission (cache.gc.plan) is required to create candidate sweep plans."</p>
+                }.into_any()
+            }}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || exact_plan.get().map(|plan| view! { <GcPlanDetail plan=plan/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            {move || pending.get().map(|reviewed| {
+                if can_execute {
+                    view! {
+                        <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                    }.into_any()
+                } else {
+                    view! {
+                        <p class="muted">"Candidate plan created for inspection. GC execution permission (cache.gc.execute) is required to run this sweep."</p>
+                    }.into_any()
+                }
+            })}
         </section>
     }
 }

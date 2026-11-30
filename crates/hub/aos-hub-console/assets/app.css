@@ -894,6 +894,104 @@
   overflow-wrap: anywhere;
 }
 
+.copy-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  max-width: 100%;
+}
+
+.copy-row code {
+  overflow-wrap: anywhere;
+}
+
+.upload-progress {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.6rem 0;
+}
+
+.upload-progress progress {
+  width: 100%;
+  max-width: 28rem;
+  height: 0.7rem;
+}
+
+.checkbox-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+  gap: 0.45rem 1rem;
+  margin-top: 0.35rem;
+}
+
+.wizard-stepper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 1rem 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wizard-step {
+  flex: 1 1 11rem;
+}
+
+.wizard-step-button {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--rule);
+  background: var(--paper);
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.wizard-step-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.wizard-step-active .wizard-step-button {
+  border-color: var(--ink);
+  font-weight: 700;
+}
+
+.wizard-step-done .wizard-step-button {
+  border-color: var(--ok);
+}
+
+.wizard-step-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.4rem;
+  height: 1.4rem;
+  border: 1px solid var(--rule-strong);
+  font-size: 0.8rem;
+  flex: none;
+}
+
+.wizard-step-done .wizard-step-index {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.resource-card-selected {
+  border-color: var(--ink);
+}
+
+.wizard-footer {
+  justify-content: space-between;
+  margin-left: 0 !important;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--rule-faint);
+}
+
 @media (max-width: 48rem) {
   .gc-generation-status {
     flex-direction: column;

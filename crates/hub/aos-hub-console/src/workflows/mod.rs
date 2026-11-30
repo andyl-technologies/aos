@@ -39,6 +39,7 @@ mod registry_staging;
 mod resource_access;
 mod resources;
 mod routes;
+mod setup_wizard;
 mod signing_keys;
 
 pub(crate) use resources::ResourceWorkflow;

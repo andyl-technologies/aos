@@ -9,7 +9,7 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::route::{ConsoleRoute, ConsoleScope};
 use crate::transport::ApiClient;
 
@@ -133,6 +133,19 @@ fn NetworkPolicyCreate(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = name.get();
+            let _ = kind.get();
+            let _ = provider.get();
+            let _ = account.get();
+            let _ = resource_id.get();
+            let _ = listener_id.get();
+            let _ = allowlist_id.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
@@ -164,6 +177,7 @@ fn NetworkPolicyCreate(
             idempotency_key: idempotency_key.clone(),
             expected_resource_version: String::new(),
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -175,18 +189,22 @@ fn NetworkPolicyCreate(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };
+    let apply_return_path = return_path.clone();
     let on_apply = Callback::new(move |()| {
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
         let client = client.clone();
+        let destination = apply_return_path.clone();
         busy.set(true);
         spawn_local(async move {
             match client
@@ -196,7 +214,7 @@ fn NetworkPolicyCreate(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::navigate(&destination),
                 Err(failure) => error.set(Some(failure.to_string())),
             };
             busy.set(false);
@@ -266,6 +284,14 @@ fn BoundaryRevisionRow(
     let pending = RwSignal::new(None::<(PendingPlan, BoundaryLifecycleAction)>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = mode.get();
+            let _ = make_default.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let request_revision = revision.clone();
     let lifecycle_version = lifecycle.resource_version.clone();
@@ -297,6 +323,7 @@ fn BoundaryRevisionRow(
                 aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_RETIRE_NETWORK_POLICY_REVISION_PATH
             }
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -305,10 +332,12 @@ fn BoundaryRevisionRow(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some((reviewed, action))),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some((reviewed, action))),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     });
@@ -360,6 +389,21 @@ fn BoundaryRevisionCreate(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = protected.get();
+            let _ = trusted.get();
+            let _ = ca_ref.get();
+            let _ = sans.get();
+            let _ = issuer.get();
+            let _ = audience.get();
+            let _ = verification_ref.get();
+            let _ = cidrs.get();
+            let _ = probe_ref.get();
+        },
+        pending,
+        error,
+    );
     let boundary_id = boundary.stable_id;
     let version = boundary.resource_version;
     let plan_client = client.clone();
@@ -398,6 +442,7 @@ fn BoundaryRevisionCreate(
                 "probe_location_configuration_ref".into(),
             ],
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -409,10 +454,12 @@ fn BoundaryRevisionCreate(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };
@@ -449,6 +496,13 @@ fn BoundaryGrants(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = scope.get();
+        },
+        pending,
+        error,
+    );
     let boundary_id = boundary.stable_id.clone();
     let version = boundary.resource_version.clone();
     let plan_client = client.clone();
@@ -465,6 +519,7 @@ fn BoundaryGrants(
             &version,
             idempotency_key.clone(),
         );
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -476,10 +531,12 @@ fn BoundaryGrants(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                };
+            }
             busy.set(false);
         });
     };

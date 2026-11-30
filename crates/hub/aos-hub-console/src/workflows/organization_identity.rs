@@ -8,8 +8,10 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::components::{
+    format_timestamp, CopyButton, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge,
+};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::route::{ConsoleRoute, ConsoleScope};
 use crate::transport::ApiClient;
 
@@ -87,6 +89,13 @@ fn ServiceAccountCreate(client: ApiClient, organization: String) -> impl IntoVie
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = name.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
@@ -106,6 +115,7 @@ fn ServiceAccountCreate(client: ApiClient, organization: String) -> impl IntoVie
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let on_apply = apply_topology::<aos_hub_api::ServiceAccountResponse>(
@@ -133,6 +143,13 @@ fn ServiceAccountCard(
     let delete_pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let update_epoch = watch_draft(
+        move || {
+            let _ = new_name.get();
+        },
+        update_pending,
+        error,
+    );
     let update_client = client.clone();
     let update_account = account.clone();
     let on_update = move |event: SubmitEvent| {
@@ -153,6 +170,7 @@ fn ServiceAccountCard(
             update_pending,
             error,
             busy,
+            Some(update_epoch),
         );
     };
     let delete_client = client.clone();
@@ -173,6 +191,7 @@ fn ServiceAccountCard(
             delete_pending,
             error,
             busy,
+            None,
         );
     };
     let update_apply = apply_topology::<aos_hub_api::ServiceAccountResponse>(
@@ -261,6 +280,13 @@ fn MembershipEditor(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = role.get();
+        },
+        pending,
+        error,
+    );
     let set_client = client.clone();
     let set_membership = membership.clone();
     let on_set = move |event: SubmitEvent| {
@@ -273,6 +299,7 @@ fn MembershipEditor(
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let remove_client = client.clone();
@@ -286,6 +313,7 @@ fn MembershipEditor(
             pending,
             error,
             busy,
+            None,
         );
     };
     let on_apply = apply_topology::<aos_hub_api::MembershipResponse>(
@@ -304,11 +332,13 @@ fn MembershipEditor(
 
 #[component]
 fn Invitations(client: ApiClient, organization: String, can_manage: bool) -> impl IntoView {
+    let refresh_tick = RwSignal::new(0_u64);
     let list_client = client.clone();
     let list_org = organization.clone();
     let invitations = LocalResource::new(move || {
         let client = list_client.clone();
         let org_slug = list_org.clone();
+        let _tick = refresh_tick.get();
         async move {
             client
                 .collect_pages::<_, aos_hub_api::ListInvitationsResponse, _, _, _>(
@@ -341,13 +371,17 @@ fn Invitations(client: ApiClient, organization: String, can_manage: bool) -> imp
                     })
                 }}
             </Suspense>
-            {if can_manage { view! { <details class="advanced-controls"><summary>"Invite a member"</summary><InvitationCreate client=client organization=create_org/></details> }.into_any() } else { view! { <p class="muted">"You can inspect invitations but cannot create or cancel them."</p> }.into_any() }}
+            {if can_manage { view! { <details class="advanced-controls"><summary>"Invite a member"</summary><InvitationCreate client=client organization=create_org refresh_tick=refresh_tick/></details> }.into_any() } else { view! { <p class="muted">"You can inspect invitations but cannot create or cancel them."</p> }.into_any() }}
         </section>
     }
 }
 
 #[component]
-fn InvitationCreate(client: ApiClient, organization: String) -> impl IntoView {
+fn InvitationCreate(
+    client: ApiClient,
+    organization: String,
+    refresh_tick: RwSignal<u64>,
+) -> impl IntoView {
     let email = RwSignal::new(String::new());
     let scope = RwSignal::new(organization.clone());
     let role = RwSignal::new("viewer".to_string());
@@ -356,7 +390,18 @@ fn InvitationCreate(client: ApiClient, organization: String) -> impl IntoView {
     let secret = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = email.get();
+            let _ = scope.get();
+            let _ = role.get();
+            let _ = ttl.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
+    let plan_org = organization.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
         let ttl_secs = match ttl.get_untracked().parse::<i64>() {
@@ -370,7 +415,7 @@ fn InvitationCreate(client: ApiClient, organization: String) -> impl IntoView {
         };
         let idempotency_key = idempotency_key("invitation-create");
         let request = aos_hub_api::PlanCreateInvitationRequest {
-            org_slug: organization.clone(),
+            org_slug: plan_org.clone(),
             email: email.get_untracked().trim().to_lowercase(),
             scope: scope.get_untracked().trim().to_string(),
             role: role.get_untracked(),
@@ -386,6 +431,7 @@ fn InvitationCreate(client: ApiClient, organization: String) -> impl IntoView {
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let on_apply = Callback::new(move |()| {
@@ -405,15 +451,48 @@ fn InvitationCreate(client: ApiClient, organization: String) -> impl IntoView {
                 Ok(response) => {
                     secret.set(Some(response.secret));
                     pending.set(None);
+                    refresh_tick.update(|tick| *tick = tick.wrapping_add(1));
                 }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
         });
     });
+    let link_org = organization;
 
     view! {
-        <section class="subworkflow"><h4>"Create invitation"</h4><form class="editor-form" on:submit=on_plan><label><span>"Email"</span><input required type="email" prop:value=move || email.get() on:input=move |event| email.set(event_target_value(&event))/></label><label><span>"Granted scope"</span><input prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/></label><label><span>"Role"</span><select prop:value=move || role.get() on:change=move |event| role.set(event_target_value(&event))><option value="owner">"Owner"</option><option value="admin">"Admin"</option><option value="maintainer">"Maintainer"</option><option value="developer">"Developer"</option><option value="viewer">"Viewer"</option></select></label><label><span>"Lifetime seconds (0 uses default)"</span><input type="number" min="0" prop:value=move || ttl.get() on:input=move |event| ttl.set(event_target_value(&event))/></label><div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review invitation"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/>{move || secret.get().map(|value| view! { <div class="credential-reveal"><strong>"Invitation secret — copy it now"</strong><code>{value}</code><p>"This secret cannot be retrieved again."</p></div> })}</section>
+        <section class="subworkflow">
+            <h4>"Create invitation"</h4>
+            <form class="editor-form" on:submit=on_plan>
+                <label><span>"Email"</span><input required type="email" prop:value=move || email.get() on:input=move |event| email.set(event_target_value(&event))/></label>
+                <label><span>"Granted scope"</span><input prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/></label>
+                <label><span>"Role"</span><select prop:value=move || role.get() on:change=move |event| role.set(event_target_value(&event))><option value="owner">"Owner"</option><option value="admin">"Admin"</option><option value="maintainer">"Maintainer"</option><option value="developer">"Developer"</option><option value="viewer">"Viewer"</option></select></label>
+                <label><span>"Lifetime seconds (0 uses default)"</span><input type="number" min="0" prop:value=move || ttl.get() on:input=move |event| ttl.set(event_target_value(&event))/></label>
+                <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review invitation"</button></div>
+            </form>
+            <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+            {move || secret.get().map(|value| {
+                let origin = leptos::web_sys::window()
+                    .and_then(|window| window.location().origin().ok())
+                    .unwrap_or_default();
+                let accept_url = format!("{origin}/-/org/{link_org}/invitations/accept?token={value}");
+                view! {
+                    <div class="credential-reveal">
+                        <strong>"Invitation created — share this one-time link now"</strong>
+                        <div class="copy-row">
+                            <code>{accept_url.clone()}</code>
+                            <CopyButton value=accept_url label="Copy invite link" aria_label="Copy invitation acceptance URL"/>
+                        </div>
+                        <div class="copy-row">
+                            <span>"Secret"</span>
+                            <code>{value.clone()}</code>
+                            <CopyButton value=value label="Copy secret" aria_label="Copy invitation secret"/>
+                        </div>
+                        <p>"This secret cannot be retrieved again after leaving the page."</p>
+                    </div>
+                }
+            })}
+        </section>
     }
 }
 
@@ -445,6 +524,7 @@ fn InvitationRow(
             pending,
             error,
             busy,
+            None,
         );
     };
     let on_apply = apply_topology::<aos_hub_api::InvitationResponse>(
@@ -457,7 +537,7 @@ fn InvitationRow(
     );
 
     view! {
-        <div class="revision-card"><div class="compact-list-row"><div><strong>{invitation.email}</strong><span>{format!("{} on {} · expires {}", invitation.role, invitation.scope, invitation.expires_at)}</span><code>{format!("invitation {}", invitation.invitation_id)}</code></div><StatusBadge state=invitation.state.clone() positive=invitation.state == "accepted"/>{cancellable.then(|| view! { <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review cancel"</button> })}</div><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></div>
+        <div class="revision-card"><div class="compact-list-row"><div><strong>{invitation.email}</strong><span>{format!("{} on {} · expires {}", invitation.role, invitation.scope, format_timestamp(invitation.expires_at, "never"))}</span><code>{format!("invitation {}", invitation.invitation_id)}</code></div><StatusBadge state=invitation.state.clone() positive=invitation.state == "accepted"/>{cancellable.then(|| view! { <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review cancel"</button> })}</div><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></div>
     }
 }
 
@@ -474,6 +554,7 @@ fn PlanReview(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_membership(
     client: ApiClient,
     membership: &aos_hub_api::MembershipResponse,
@@ -482,6 +563,7 @@ fn plan_membership(
     pending: RwSignal<Option<PendingPlan>>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    draft_epoch: Option<RwSignal<u64>>,
 ) {
     let idempotency_key = idempotency_key(action);
     let request = aos_hub_api::PlanSetMembershipRequest {
@@ -500,9 +582,11 @@ fn plan_membership(
         pending,
         error,
         busy,
+        draft_epoch,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_identity<Req>(
     client: ApiClient,
     path: &'static str,
@@ -511,9 +595,11 @@ fn plan_identity<Req>(
     pending: RwSignal<Option<PendingPlan>>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    draft_epoch: Option<RwSignal<u64>>,
 ) where
     Req: serde::Serialize + 'static,
 {
+    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
     busy.set(true);
     error.set(None);
     spawn_local(async move {
@@ -522,9 +608,14 @@ fn plan_identity<Req>(
             .await
             .map_err(|failure| failure.to_string())
             .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-        match result {
-            Ok(reviewed) => pending.set(Some(reviewed)),
-            Err(detail) => error.set(Some(detail)),
+        let is_current = draft_epoch
+            .zip(planned_epoch)
+            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
+        if is_current {
+            match result {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
         }
         busy.set(false);
     });

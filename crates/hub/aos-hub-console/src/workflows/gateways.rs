@@ -9,7 +9,7 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::route::{owner_controls_visible, ConsoleRoute, ConsoleScope};
 use crate::transport::ApiClient;
 
@@ -359,6 +359,19 @@ fn GatewayCreateForm(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = stable_id.get();
+            let _ = binding_id.get();
+            let _ = endpoint_id.get();
+            let _ = endpoint_generation.get();
+            let _ = client_base_path.get();
+            let _ = origin_prefix.get();
+            let _ = access.draft_key();
+        },
+        pending,
+        error,
+    );
     let binding_choices = choices.bindings;
     let endpoint_choices = choices.endpoints.clone();
     let selected_endpoints = choices.endpoints;
@@ -402,6 +415,7 @@ fn GatewayCreateForm(
             idempotency_key: idempotency_key.clone(),
             update_mask: Vec::new(),
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -413,18 +427,22 @@ fn GatewayCreateForm(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                }
             }
             busy.set(false);
         });
     };
+    let apply_return_path = return_path.clone();
     let on_apply = Callback::new(move |()| {
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
         let client = client.clone();
+        let destination = apply_return_path.clone();
         busy.set(true);
         spawn_local(async move {
             match client
@@ -434,7 +452,7 @@ fn GatewayCreateForm(
                 )
                 .await
             {
-                Ok(_) => reload(),
+                Ok(_) => crate::app::navigate(&destination),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -652,6 +670,16 @@ fn GatewayUpdate(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = endpoint_generation.get();
+            let _ = client_base_path.get();
+            let _ = origin_prefix.get();
+            let _ = access.draft_key();
+        },
+        pending,
+        error,
+    );
     let stable_id = gateway.stable_id;
     let version = gateway.resource_version;
     let binding_id = desired.binding_id;
@@ -689,6 +717,7 @@ fn GatewayUpdate(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
                 "revision.access_policy".to_string(),
             ],
         };
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -700,9 +729,11 @@ fn GatewayUpdate(client: ApiClient, gateway: aos_hub_api::Gateway) -> impl IntoV
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                }
             }
             busy.set(false);
         });
@@ -754,6 +785,13 @@ fn GatewayGrants(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = consumer_scope.get();
+        },
+        pending,
+        error,
+    );
     let gateway_id = gateway.stable_id.clone();
     let generation = gateway.desired_generation;
     let version = gateway.resource_version;
@@ -770,6 +808,7 @@ fn GatewayGrants(
             &version,
             idempotency_key.clone(),
         );
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -781,9 +820,11 @@ fn GatewayGrants(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                }
             }
             busy.set(false);
         });
