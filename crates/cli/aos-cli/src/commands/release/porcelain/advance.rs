@@ -45,6 +45,7 @@ pub(super) async fn run(
     // development build may inspect a release but never drive one.
     ToolingEnvironment::require()?;
     let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+    session.direct_upload = args.direct_upload.clone();
     let destination = session.destination(&args.to)?.clone();
     if let Some(ring) = args.ring
         && (ring == 0 || usize::from(ring) > destination.rings.len())
@@ -67,6 +68,7 @@ pub(super) async fn run(
     if let Some(directory) = &args.override_dir {
         refreeze_with_override(&session, directory, nix, printer)?;
         session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+        session.direct_upload = args.direct_upload.clone();
     }
 
     let driver = Driver {
@@ -253,7 +255,8 @@ fn superseded_path(work: &WorkDir) -> Result<std::path::PathBuf> {
 /// Returns an error for missing candidate evidence, failed publication or timestamp
 /// verification, or a planner state requiring preparation before publication.
 pub(super) async fn publish(args: &ReleaseDestinationArgs, printer: &Printer) -> Result<()> {
-    let session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+    let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+    session.direct_upload = args.direct_upload.clone();
     let destination = session.destination(&args.to)?.clone();
     if !session
         .work

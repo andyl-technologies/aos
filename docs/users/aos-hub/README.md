@@ -4,17 +4,20 @@ AOS Hub hosts AOS package registries and binary caches. It provides a web
 console for people, an HTTP API for automation, and the Git- and Nix-compatible
 surfaces consumed by AOS tools.
 
-The same application is available in two forms:
+The same application is available in three deployment modes:
 
-| Deployment | State | Storage | Best fit |
+| Deployment mode | State | Storage | Best fit |
 | --- | --- | --- | --- |
-| [Native server](native.md) | Local SQLite | Local filesystem or S3-compatible storage | AOS systems, private infrastructure, and deployments where you operate the host |
-| [Cloudflare Worker](cloudflare.md) | SQLite in a Durable Object | R2, with KV as a session/hot-state cache | Cloudflare-operated deployment with edge-cached assets and public facade reads |
+| [Native-Only](native.md) | SQLite or PostgreSQL (`--database-url-file`) | Local filesystem or S3-compatible storage | AOS systems, private infrastructure, and self-hosted deployments where you operate the host |
+| [Native + Workers Hybrid](direct-upload.md) | Native PostgreSQL/SQLite authoritative control plane | Cloudflare R2 / S3 with Worker-fronted direct uploads & edge delivery | Production deployments combining Native SQL authority with global Cloudflare edge delivery and bounded direct uploads |
+| [Workers-Only](cloudflare.md) | SQLite in a `HubDb` Durable Object | Cloudflare R2, with KV as a session/hot-state cache and Queue for deferred jobs | Fully Cloudflare-operated deployments requiring no VM or metal host |
 
-Both forms serve the web interface, HTTP API, registry facade, and managed
-publish path. Native deployments also expose direct database
-administration through `aos-hub`. Worker deployments are administered through
-the web/API surface and the `aos-hub worker` deployment commands.
+All three modes serve the web interface, Connect-JSON HTTP API, registry facade,
+OCI Distribution surface, and managed publish path. Administration of
+organizations, registries, bindings, topology, and IAM uses the shared
+`aos hub` CLI, Connect API, and web console across every mode; local `aos-hub`
+handles server startup, database initialization/recovery, and `aos-hub worker`
+Cloudflare deployment commands.
 
 The Worker does not make every Hub request edge-local. Static assets and
 cacheable public facade reads can be served at the edge. Other requests run in
@@ -45,10 +48,18 @@ resources.
 - [Operate AOS Hub in production](production.md) covers topology, TLS,
   identity, recovery, storage retention, monitoring, upgrades, and incidents.
 - [Deploy to Cloudflare](cloudflare.md) covers the packaged installer,
-  resources, secrets, updates, domains, email, and observability.
+  Workers-Only vs Hybrid topology, resources, secrets, updates, domains, email,
+  and observability.
+- [Qualify and activate hybrid direct uploads](direct-upload.md) covers the
+  Native + Workers Hybrid deployment, direct-upload qualification, and
+  activation.
+- [Review direct-upload qualification evidence](direct-upload-review.md) covers
+  preparing and signing independent direct-upload qualification artifacts.
 - [Bootstrap external authority qualification](authority-bootstrap.md) exports
   reviewed SQL metadata and hydrates current binding credentials through the
   protected Worker control interface.
+- [OCI container registry compatibility](oci-containers.md) covers Docker,
+  Podman, nerdctl, and ORAS workflows and server rollout gates.
 
 ## Native runtime ability documents
 

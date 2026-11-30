@@ -1,8 +1,65 @@
-//! Handles hub auth commands and their domain-specific request validation.
+//! Handles hub auth and local profile management commands.
 
+use crate::cli::HubProfileCmd;
 use crate::commands::hub::output::print_hub_json;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
+
+/// Handles `aos hub profile {list, use, remove}`.
+///
+/// # Errors
+///
+/// Returns an error if the profile store cannot be read, locked, or updated, or
+/// if the requested origin is invalid or not stored.
+pub(super) fn profile(printer: &Printer, command: &HubProfileCmd) -> Result<()> {
+    match command {
+        HubProfileCmd::List => {
+            let profiles = crate::commands::hub_auth::list_profiles()?;
+            if print_hub_json(
+                printer,
+                "profile_list",
+                serde_json::json!({ "profiles": profiles }),
+            ) {
+                return Ok(());
+            }
+            if profiles.is_empty() {
+                printer.info("no stored Hub profiles; run `aos hub login --hub URL`");
+                return Ok(());
+            }
+            printer.plain("ACTIVE  ORIGIN  ACCESS_EXPIRES_AT  REFRESH_EXPIRES_AT");
+            for item in &profiles {
+                let marker = if item.active { "*" } else { " " };
+                printer.plain(&format!(
+                    "{marker}       {}  {}  {}",
+                    item.origin, item.access_expires_at, item.refresh_expires_at
+                ));
+            }
+            Ok(())
+        }
+        HubProfileCmd::Use { origin } => {
+            let active = crate::commands::hub_auth::use_profile(origin)?;
+            if !print_hub_json(
+                printer,
+                "profile_use",
+                serde_json::json!({ "active_origin": active }),
+            ) {
+                printer.success(&format!("active Hub profile set to {active}"));
+            }
+            Ok(())
+        }
+        HubProfileCmd::Remove { origin } => {
+            let removed = crate::commands::hub_auth::remove_profile(origin)?;
+            if !print_hub_json(
+                printer,
+                "profile_remove",
+                serde_json::json!({ "removed_origin": removed }),
+            ) {
+                printer.success(&format!("removed local Hub profile {removed}"));
+            }
+            Ok(())
+        }
+    }
+}
 
 /// Handles `aos hub login` through device authorization or explicit bootstrap.
 ///

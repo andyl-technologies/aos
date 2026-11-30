@@ -4,7 +4,7 @@ use crate::cli::HubWebhookCmd;
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::apply_webhook_plan;
 use crate::commands::hub::mutation::{new_idempotency_key, topology_mutation, topology_read};
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 
@@ -43,6 +43,35 @@ pub(super) async fn webhook(printer: &Printer, command: &HubWebhookCmd) -> Resul
             mutation,
         } => {
             let client = hub_client(&access.hub, access.token.as_deref()).await?;
+            if mutation.plan_id.is_some() {
+                return topology_mutation::<
+                    _,
+                    hub_types::ApplyWebhookMutationRequest,
+                    hub_types::CreateWebhookResponse,
+                    _,
+                >(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanCreateWebhook,
+                    HubTopologyMethod::CreateWebhook,
+                    &hub_types::PlanCreateWebhookRequest::default(),
+                    mutation,
+                    apply_webhook_plan,
+                )
+                .await;
+            }
+            let org = org
+                .as_deref()
+                .context("webhook create requires <org> when creating a plan")?;
+            let url = url
+                .as_deref()
+                .context("webhook create requires --url when creating a plan")?;
+            let secret_version_ref = secret_version_ref
+                .as_deref()
+                .context("webhook create requires --secret-version-ref when creating a plan")?;
+            let credential_fingerprint = credential_fingerprint
+                .as_deref()
+                .context("webhook create requires --credential-fingerprint when creating a plan")?;
             topology_mutation::<
                 _,
                 hub_types::ApplyWebhookMutationRequest,
@@ -54,12 +83,12 @@ pub(super) async fn webhook(printer: &Printer, command: &HubWebhookCmd) -> Resul
                 HubTopologyMethod::PlanCreateWebhook,
                 HubTopologyMethod::CreateWebhook,
                 &hub_types::PlanCreateWebhookRequest {
-                    org_slug: org.clone(),
-                    url: url.clone(),
+                    org_slug: org.to_string(),
+                    url: url.to_string(),
                     events: events.clone(),
                     idempotency_key: new_idempotency_key(),
-                    secret_version_ref: secret_version_ref.clone(),
-                    credential_fingerprint: credential_fingerprint.clone(),
+                    secret_version_ref: secret_version_ref.to_string(),
+                    credential_fingerprint: credential_fingerprint.to_string(),
                     expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
                 },
                 mutation,

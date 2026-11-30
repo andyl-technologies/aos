@@ -1,31 +1,39 @@
 # Operate AOS Hub in production
 
-AOS Hub has two deployment models:
+AOS Hub supports three deployment modes:
 
-- the native server is one process with a SQLite system of record and local or
-  S3-compatible storage;
-- the Cloudflare Worker uses Durable Object SQLite, R2, KV, provider rate
-  limits, and scheduled maintenance.
+- **Native-Only** — a single native `aos-hub` process backed by SQLite or
+  PostgreSQL (`--database-url-file`) and local or S3-compatible object storage;
+- **Native + Cloudflare Workers Hybrid** — a Native Hub (typically backed by
+  PostgreSQL) behind a Cloudflare Worker public edge and R2 delivery surface;
+- **Workers-Only** — a standalone Cloudflare Worker using Durable Object
+  SQLite, R2, KV, provider rate limits, and scheduled maintenance.
 
-Choose the model before provisioning data. The local `aos-hub` operator CLI
-cannot administer a Worker's Durable Object database, and the native state
-directory is not a Worker backup format.
+Choose the mode before provisioning data. The local `aos-hub` bootstrap/serve
+binary cannot administer a Workers-Only Durable Object database, and a native
+SQLite state directory is not a Worker backup format.
 
 Use [Trust an internal AOS Hub deployment](trust.md) to assign signing,
 administrative, storage, and client-bootstrap authority before deployment.
 
 ## Choose a topology
 
-Use the native server when the organization wants direct control of the
-database, storage, service lifecycle, and network. It is a single-instance
-SQLite service today. Do not place two native Hub processes over the same state
-directory or shared SQLite file, and do not describe it as active-active.
+Use **Native-Only** when the organization wants direct control of the database,
+storage, service lifecycle, and network. With SQLite, run a single native
+process per state directory (do not place two processes over one SQLite file).
+With PostgreSQL (`--database-url-file`), configure your PostgreSQL primary and
+backup topology separately from the Hub process.
 
-Use the Worker when provider-managed edge deployment, R2 storage, and Durable
-Object serialization fit the operating model. Recovery, logs, domains, and
-resource limits then depend on the Cloudflare account and its retention.
+Use **Native + Cloudflare Workers Hybrid** when you want PostgreSQL and native
+control-plane authority paired with Cloudflare Workers edge caching and R2
+artifact delivery; see the
+[hybrid deployment runbook](../../maintainers/aos-hub-hybrid-deployment.md).
 
-For either model, separate the Hub system of record, object storage, public DNS
+Use **Workers-Only** when provider-managed edge deployment, R2 storage, and
+Durable Object serialization fit the operating model. Recovery, logs, domains,
+and resource limits then depend on the Cloudflare account and its retention.
+
+For every mode, separate the Hub system of record, object storage, public DNS
 and TLS, authentication material, backups, and observability.
 
 ## Put the native server behind TLS
@@ -92,30 +100,36 @@ For the Worker, use the installer bootstrap flow in
 [Deploy AOS Hub to Cloudflare](cloudflare.md). Record `HUB_JWT_SECRET` and
 `HUB_SEAL_KEY` when the first deployment generates them.
 
-Set the signup policy explicitly. `invite_only` is the normal starting point
-for an organizational Hub:
+Set the signup policy explicitly over the authenticated control plane.
+`invite_only` is the normal starting point for an organizational Hub:
 
 ```sh
-aos-hub --root /var/lib/aos-hub \
-  instance set-signup-policy invite_only
-aos-hub --root /var/lib/aos-hub \
-  instance show-signup-policy
+aos hub login --hub https://hub.example.com
+aos hub instance show --hub https://hub.example.com
+aos hub instance settings update \
+  --hub https://hub.example.com \
+  --signup-policy invite_only \
+  --if-version "<RESOURCE_VERSION>"
 ```
 
-Local operator commands bypass public HTTP authorization. Limit shell and
-state-directory access accordingly.
+Apply the reviewed plan with `--plan-id`, `--confirm-hash`, and `--idempotency-key`.
+Local `aos-hub` commands are restricted to `init`, `serve`, and `worker`
+deployment lifecycle; day-two administration runs through `aos hub` or the Web
+console.
 
 ## Configure identities and automation
 
-Use narrowly scoped provisioning tokens. The secret is printed once and the
-Hub stores only its hash:
+Create narrowly scoped provisioning tokens through `aos hub token create` or
+the Web console. The secret is printed once and the Hub stores only its hash:
 
 ```sh
-aos-hub --root /var/lib/aos-hub \
-  token mint acme/platform/cdn \
-    --permission publish \
-    --owner release-bot \
-    --expires-days 30
+aos hub token create \
+  --hub https://hub.example.com \
+  --org acme \
+  --name release-bot \
+  --scope registry:acme/platform/cdn \
+  --role publisher \
+  --expires-in 30d
 ```
 
 Store the token immediately. Automation may exchange it through the explicit
@@ -146,15 +160,16 @@ behavior when the identity provider is unavailable.
 
 The recovery set consists of:
 
-- `hub.db` and any SQLite WAL files;
+- the SQLite database (`hub.db` and any WAL files) **or** a consistent
+  PostgreSQL dump/snapshot when running with `--database-url-file`;
 - `secret.key`, or the file named by `AOS_HUB_SECRET_KEY_FILE`;
 - local registry and cache bindings;
 - externally stored S3-compatible objects at a consistent point;
 - reverse-proxy and AOS service configuration;
 - external domains, IdP settings, and recovery identities.
 
-The safest simple backup stops the service and snapshots the complete state
-root and bound storage together:
+For a SQLite-backed native Hub, the safest simple backup stops the service and
+snapshots the complete state root and bound storage together:
 
 ```sh
 systemctl stop aos-hub.service
@@ -167,18 +182,22 @@ systemctl start aos-hub.service
 curl -fsS http://127.0.0.1:8420/-/health
 ```
 
-If the service cannot stop, use SQLite's online-backup mechanism and a storage
-snapshot procedure with defined object/database ordering. Copying a live
-`hub.db` while ignoring its WAL files is not a backup.
+For a PostgreSQL-backed native Hub (including Hybrid mode), take a consistent
+`pg_dump --format=custom` or physical PITR basebackup plus WAL archive
+alongside `secret.key` and object storage inventory. If a SQLite service cannot
+stop, use SQLite's online-backup mechanism and a storage snapshot procedure with
+defined object/database ordering. Copying a live `hub.db` while ignoring its
+WAL files is not a backup.
 
 Test restoration on an isolated listener. Restore service-account ownership,
-start a compatible Hub build, and verify:
+start a compatible Hub build, and verify over the remote CLI:
 
 ```sh
 curl -fsS http://127.0.0.1:8420/-/health
-aos-hub --root /var/lib/aos-hub org list
-aos-hub --root /var/lib/aos-hub registry list
-aos-hub --root /var/lib/aos-hub cache list
+aos hub doctor --hub http://127.0.0.1:8420
+aos hub org list --hub http://127.0.0.1:8420
+aos hub registry list --hub http://127.0.0.1:8420
+aos hub cache list --hub http://127.0.0.1:8420
 ```
 
 Then exercise sign-in, a private read, package publication, registry indexing,
@@ -209,51 +228,57 @@ invalidates issued access tokens.
 
 ## Control storage growth
 
-Set organizational quotas before onboarding publishers:
+Set organizational quotas before onboarding publishers using the reviewed
+plan/apply CLI:
 
 ```sh
-aos-hub --root /var/lib/aos-hub \
-  org set-quota acme \
-    --max-bytes 536870912000 \
-    --max-objects 5000000 \
-    --max-registries 20 \
-    --max-tokens 100
+aos hub org quota update acme \
+  --hub https://hub.example.com \
+  --max-bytes 536870912000 \
+  --max-objects 5000000 \
+  --max-registries 20 \
+  --max-tokens 100 \
+  --if-version "<RESOURCE_VERSION>"
 ```
 
 For a managed cache, link registry roots and set an explicit retention policy:
 
 ```sh
-aos-hub --root /var/lib/aos-hub \
-  cache link acme-cache acme-cdn \
-    --roots-packages --advertise
+aos hub cache link create acme/acme-cache \
+  --hub https://hub.example.com \
+  --registry acme/acme-cdn \
+  --roots-packages \
+  --advertise
 
-aos-hub --root /var/lib/aos-hub \
-  cache gc-policy acme-cache \
-    --max-bytes 214748364800 \
-    --ttl 14d \
-    --keep-versions 3 \
-    --schedule 6h
+aos hub cache gc policy set acme/acme-cache \
+  --hub https://hub.example.com \
+  --max-bytes 214748364800 \
+  --ttl 14d \
+  --keep-versions 3 \
+  --schedule 6h \
+  --if-version "<RESOURCE_VERSION>"
 ```
 
-Preview a native sweep before deletion:
+Preview a sweep before deletion and inspect retained roots:
 
 ```sh
-aos-hub --root /var/lib/aos-hub \
-  cache gc acme-cache --dry-run
-aos-hub --root /var/lib/aos-hub \
-  cache roots acme-cache
+aos hub cache gc run acme/acme-cache --hub https://hub.example.com --dry-run
+aos hub cache root list acme/acme-cache --hub https://hub.example.com
 ```
 
 The native server records a schedule in policy but does not currently run
-scheduled cache GC from its background loop. Invoke `cache gc` from a reviewed
-timer or runbook after the dry run. The Worker cron path evaluates scheduled
-cache GC policies.
+scheduled cache GC from its background loop. Invoke `aos hub cache gc run` from
+a reviewed timer or runbook after the dry run. The Worker cron path evaluates
+scheduled cache GC policies.
 
 Pin release or incident artifacts that must survive normal retention:
 
 ```sh
-aos-hub --root /var/lib/aos-hub \
-  cache pin acme-cache STORE_HASH --ttl 30d
+aos hub cache root create acme/acme-cache \
+  --hub https://hub.example.com \
+  --store-hash STORE_HASH \
+  --reason "release pin" \
+  --ttl 30d
 ```
 
 ## Monitor the service

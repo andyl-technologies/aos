@@ -2,6 +2,7 @@
 
 use crate::cli::{
     HubPlacementCmd, HubPlacementDrainCmd, HubPlacementEvictionCmd, HubPlacementPromotionCmd,
+    HubPlacementWriteAuthorityCmd,
 };
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::apply_topology_plan;
@@ -572,9 +573,6 @@ pub(in crate::commands::hub) async fn placement(
         } => {
             let surface: HubSurfaceRef = surface.parse()?;
             if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "placement promotion cancellation")?;
-            }
-            if mutation.plan_id.is_none() {
                 required_plan_version(mutation, "placement removal")?;
             }
             let client = hub_client(&access.hub, access.token.as_deref()).await?;
@@ -603,6 +601,69 @@ pub(in crate::commands::hub) async fn placement(
             )
             .await
         }
+        HubPlacementCmd::WriteAuthority { command } => match command {
+            HubPlacementWriteAuthorityCmd::Show { access, surface } => {
+                let surface: HubSurfaceRef = surface.parse()?;
+                let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                topology_read::<_, hub_types::GetWriteAuthorityResponse>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::GetWriteAuthority,
+                    &hub_types::GetWriteAuthorityRequest {
+                        surface: Some(surface.to_message()),
+                    },
+                )
+                .await
+            }
+            HubPlacementWriteAuthorityCmd::Remove {
+                access,
+                surface,
+                mutation,
+            } => {
+                let client = hub_client(&access.hub, access.token.as_deref()).await?;
+                if mutation.plan_id.is_some() {
+                    return topology_mutation::<
+                        _,
+                        hub_types::ApplyTopologyPlanRequest,
+                        hub_types::RemoveWriteAuthorityResponse,
+                        _,
+                    >(
+                        printer,
+                        &client,
+                        HubTopologyMethod::PlanRemoveWriteAuthority,
+                        HubTopologyMethod::RemoveWriteAuthority,
+                        &hub_types::SurfaceMutationRequest::default(),
+                        mutation,
+                        apply_topology_plan,
+                    )
+                    .await;
+                }
+                let surface: HubSurfaceRef = surface
+                    .as_deref()
+                    .context("placement write-authority remove requires <surface> when creating a plan")?
+                    .parse()?;
+                required_plan_version(mutation, "write-authority removal")?;
+                topology_mutation::<
+                    _,
+                    hub_types::ApplyTopologyPlanRequest,
+                    hub_types::RemoveWriteAuthorityResponse,
+                    _,
+                >(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanRemoveWriteAuthority,
+                    HubTopologyMethod::RemoveWriteAuthority,
+                    &hub_types::SurfaceMutationRequest {
+                        surface: Some(surface.to_message()),
+                        expected_resource_version: mutation.if_version.clone(),
+                        idempotency_key: new_idempotency_key(),
+                    },
+                    mutation,
+                    apply_topology_plan,
+                )
+                .await
+            }
+        },
         HubPlacementCmd::Eviction { command } => placement_eviction(printer, command).await,
     }
 }

@@ -50,6 +50,26 @@ pub(super) async fn connect(
     config_path: Option<&Path>,
     need: SignerNeed,
 ) -> Result<Box<dyn SurfaceClient>> {
+    connect_with_direct_upload(
+        plan,
+        role,
+        token,
+        config_path,
+        need,
+        crate::cli::HubDirectUploadArgs::default(),
+    )
+    .await
+}
+
+/// Connects to `role`'s planned surface with optional Hub direct-upload overrides.
+pub(super) async fn connect_with_direct_upload(
+    plan: &ReleasePlan,
+    role: SurfaceRole,
+    token: Option<&str>,
+    config_path: Option<&Path>,
+    need: SignerNeed,
+    direct_upload: crate::cli::HubDirectUploadArgs,
+) -> Result<Box<dyn SurfaceClient>> {
     let planned = plan.surface(role)?;
     let config = match (planned.kind, need, config_path) {
         (
@@ -73,14 +93,17 @@ pub(super) async fn connect(
                 Some(token) => Some(token.to_owned()),
                 None => config.surface(role).token()?,
             },
+            direct_upload,
             ..SurfaceCredentials::default()
         },
         (Some(config), SurfaceKind::Static) => SurfaceCredentials {
             token: None,
             auth: config.surface(role).auth_options()?,
+            direct_upload,
         },
         (None, _) => SurfaceCredentials {
             token: token.map(str::to_owned),
+            direct_upload,
             ..SurfaceCredentials::default()
         },
     };

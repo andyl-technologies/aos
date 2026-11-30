@@ -106,7 +106,7 @@ fn terminal_operation_status(response: &hub_types::WatchOperationResponse) -> Re
 /// # Errors
 ///
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(super) async fn print_or_wait_operation(
+pub(in crate::commands) async fn print_or_wait_operation(
     printer: &Printer,
     client: &HubClient,
     response: &hub_types::OperationResponse,

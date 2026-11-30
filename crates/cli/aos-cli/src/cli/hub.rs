@@ -20,7 +20,7 @@ use super::{
     HubSigningKeyCmd,
 };
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct HubAccessArgs {
     /// Hub base URL; defaults to the active profile
     #[arg(long, env = "AOS_HUB")]
@@ -28,6 +28,10 @@ pub struct HubAccessArgs {
     /// Hub access JWT; defaults to AOS_TOKEN or the matching active profile
     #[arg(long, env = "AOS_TOKEN")]
     pub token: Option<String>,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct HubDirectUploadArgs {
     /// Read an explicit direct-provider origin/CIDR/public-CA policy
     #[arg(long, value_name = "FILE")]
     pub direct_provider_policy: Option<PathBuf>,
@@ -159,11 +163,34 @@ pub enum HubCmd {
         /// Hub base URL; defaults to the active profile
         #[arg(long, env = "AOS_HUB")]
         hub: Option<String>,
+        /// Remove the local profile without calling the remote revocation endpoint
+        #[arg(long)]
+        local: bool,
+    },
+    /// List, switch, or remove locally stored Hub profiles
+    Profile {
+        #[command(subcommand)]
+        command: HubProfileCmd,
     },
     /// Show the authenticated principal, live grants, and token authority
     Whoami {
         #[command(flatten)]
         access: HubAccessArgs,
+    },
+    /// Diagnose Hub connectivity, credentials, server capabilities, and active operations
+    Doctor {
+        #[command(flatten)]
+        access: HubAccessArgs,
+    },
+    /// Declaratively plan or apply a Hub registry, storage, placement, and delivery workflow
+    Setup {
+        #[command(subcommand)]
+        command: HubSetupCmd,
+    },
+    /// Inspect and govern physical storage-authority decisions
+    StorageAuthority {
+        #[command(subcommand)]
+        command: HubStorageAuthorityCmd,
     },
     /// Manage scoped access-token generations
     AccessToken {
@@ -402,6 +429,128 @@ pub enum HubDocumentationCmd {
         #[arg(long)]
         platform: Option<String>,
     },
+    /// Configure ability deployment reporters and inspect reported overlays
+    Reporter {
+        #[command(subcommand)]
+        command: HubDocumentationReporterCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubProfileCmd {
+    /// List locally stored Hub profiles
+    List,
+    /// Select a stored Hub origin as the active default profile
+    Use {
+        /// Stored Hub origin URL (http:// or https://)
+        origin: String,
+    },
+    /// Remove a stored Hub profile locally without contacting the server
+    Remove {
+        /// Stored Hub origin URL (http:// or https://)
+        origin: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubSetupCmd {
+    /// Preview the reviewed plans required by a declarative setup TOML file
+    Plan {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Path to the declarative Hub setup TOML file
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: PathBuf,
+    },
+    /// Execute the reviewed plan/apply workflow described by a declarative setup TOML file
+    Apply {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Path to the declarative Hub setup TOML file
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: PathBuf,
+        /// Confirm non-interactive application of each generated plan
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubStorageAuthorityCmd {
+    /// Show a physical storage authority and its desired admission state
+    Show {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Stable storage-authority identifier
+        authority_id: String,
+    },
+    /// Create a reviewed plan for a JSON-encoded StorageAuthorityDecision
+    Plan {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Path to a JSON file containing a StorageAuthorityDecision object
+        #[arg(short = 'f', long = "decision-file", value_name = "FILE")]
+        decision_file: PathBuf,
+        /// Expected authority/binding/admission version (empty or "absent" for creation)
+        #[arg(long, default_value = "")]
+        if_version: String,
+        /// Stable idempotency key for retrying this plan request
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Apply a reviewed storage-authority decision plan
+    Apply {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        #[arg(long)]
+        plan_id: String,
+        #[arg(long)]
+        confirm_hash: String,
+        #[arg(long)]
+        idempotency_key: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubDocumentationReporterCmd {
+    /// Configure an ability deployment reporter slot (plan or apply)
+    Configure {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        #[arg(long, required_unless_present = "plan_id")]
+        registry: Option<String>,
+        #[arg(long, required_unless_present = "plan_id")]
+        deployment: Option<String>,
+        #[arg(long, value_parser = ["user", "service_account"], required_unless_present = "plan_id")]
+        principal_kind: Option<String>,
+        #[arg(long, required_unless_present = "plan_id")]
+        principal: Option<String>,
+        #[arg(long, default_value_t = true)]
+        enabled: bool,
+        #[arg(long)]
+        disabled: bool,
+        #[command(flatten)]
+        mutation: HubMutationArgs,
+    },
+    /// Fetch one reported package ability deployment overlay
+    Overlay {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        deployment: String,
+        #[arg(long)]
+        registry_commit: String,
+        #[arg(long)]
+        package: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        platform: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -532,8 +681,11 @@ pub enum HubAuditCmd {
     List {
         #[command(flatten)]
         access: HubAccessArgs,
-        #[arg(long, default_value = "instance")]
-        scope: String,
+        /// Optional organization slug (resolves to that organization's canonical scope)
+        org: Option<String>,
+        /// Explicit canonical scope key (defaults to "instance" when org is omitted)
+        #[arg(long)]
+        scope: Option<String>,
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
@@ -551,18 +703,18 @@ pub enum HubWebhookCmd {
     Create {
         #[command(flatten)]
         access: HubAccessArgs,
-        org: String,
+        org: Option<String>,
         #[arg(long)]
-        url: String,
+        url: Option<String>,
         /// Subscribe to one supported event; repeat, or omit to receive all.
         #[arg(long = "event")]
         events: Vec<String>,
         /// Use this immutable operator-managed secret-provider version.
         #[arg(long)]
-        secret_version_ref: String,
+        secret_version_ref: Option<String>,
         /// Require the resolved signing secret to have this SHA-256 digest.
         #[arg(long)]
-        credential_fingerprint: String,
+        credential_fingerprint: Option<String>,
         #[command(flatten)]
         mutation: HubMutationArgs,
     },
@@ -626,6 +778,8 @@ pub enum HubPublishCmd {
     Upload {
         #[command(flatten)]
         access: HubAccessArgs,
+        #[command(flatten)]
+        direct_upload: HubDirectUploadArgs,
         registry: String,
         /// Read a reviewed publication manifest instead of deriving one from --root.
         #[arg(long)]
@@ -1105,7 +1259,7 @@ pub enum HubBindingCmd {
         org: Option<String>,
         /// Binding name
         #[arg(long)]
-        name: String,
+        name: Option<String>,
         /// Stable resource identity (generated when omitted)
         #[arg(long)]
         stable_id: Option<String>,
@@ -1588,7 +1742,7 @@ pub enum HubEndpointCmd {
     Add {
         #[command(flatten)]
         access: HubAccessArgs,
-        origin: String,
+        origin: Option<String>,
         /// Use this stable identity instead of generating one
         #[arg(long)]
         stable_id: Option<String>,
@@ -1597,13 +1751,13 @@ pub enum HubEndpointCmd {
         #[arg(long)]
         acknowledge_cleartext: bool,
         #[arg(long)]
-        network_policy: String,
+        network_policy: Option<String>,
         #[arg(long, value_parser = ["hub", "external", "layer7"])]
-        ingress: String,
+        ingress: Option<String>,
         #[arg(long, value_parser = ["hub-native", "hub-worker", "external", "layer7"])]
-        listener_provider: String,
+        listener_provider: Option<String>,
         #[arg(long)]
-        listener_resource_id: String,
+        listener_resource_id: Option<String>,
         /// Record the HTTPS termination provider
         #[arg(long, value_parser = ["hub-managed", "external"])]
         tls_provider: Option<String>,
@@ -1611,12 +1765,12 @@ pub enum HubEndpointCmd {
         #[arg(long)]
         certificate_ref: Option<String>,
         #[arg(long, value_parser = ["native-file", "worker-secret", "external"])]
-        probe_provider: String,
+        probe_provider: Option<String>,
         #[arg(long)]
-        probe_signer_secret_ref: String,
+        probe_signer_secret_ref: Option<String>,
         /// Pin the base64url-no-padding Ed25519 probe public key
         #[arg(long)]
-        probe_public_key: String,
+        probe_public_key: Option<String>,
         #[command(flatten)]
         mutation: HubMutationArgs,
     },
@@ -1724,9 +1878,9 @@ pub enum HubGatewayCmd {
         #[arg(long)]
         stable_id: Option<String>,
         #[arg(long)]
-        binding: String,
+        binding: Option<String>,
         #[arg(long)]
-        endpoint: String,
+        endpoint: Option<String>,
         #[arg(long, default_value = "/")]
         client_base_path: String,
         #[arg(long, default_value = "/")]
@@ -2011,6 +2165,11 @@ pub enum HubCacheCmd {
         #[command(subcommand)]
         command: HubCacheRootCmd,
     },
+    /// Search and inspect cached store objects and closures
+    Objects {
+        #[command(subcommand)]
+        command: HubCacheObjectsCmd,
+    },
     /// Manage manual-root leases
     Lease {
         #[command(subcommand)]
@@ -2184,9 +2343,9 @@ pub enum HubCacheRootCmd {
         #[command(flatten)]
         access: HubAccessArgs,
         cache: String,
-        store_hash: String,
+        store_hash: Option<String>,
         #[arg(long)]
-        reason: String,
+        reason: Option<String>,
         #[arg(long)]
         lease_until: Option<String>,
         #[command(flatten)]
@@ -2387,7 +2546,7 @@ pub enum HubCacheGcPolicyCmd {
         access: HubAccessArgs,
         cache: String,
         #[arg(long)]
-        unreferenced_grace: String,
+        unreferenced_grace: Option<String>,
         #[arg(long, conflicts_with = "clear_soft_max_bytes")]
         soft_max_bytes: Option<u64>,
         #[arg(long, conflicts_with = "soft_max_bytes")]
@@ -2397,19 +2556,53 @@ pub enum HubCacheGcPolicyCmd {
         #[arg(long, conflicts_with = "soft_max_objects")]
         clear_soft_max_objects: bool,
         #[arg(long)]
-        schedule: String,
+        schedule: Option<String>,
         #[arg(long)]
-        deletion_concurrency: u32,
+        deletion_concurrency: Option<u32>,
         #[arg(long)]
-        retry_initial: String,
+        retry_initial: Option<String>,
         #[arg(long)]
-        retry_max: String,
+        retry_max: Option<String>,
         #[arg(long)]
-        retry_max_attempts: u32,
+        retry_max_attempts: Option<u32>,
         #[arg(long)]
-        tombstone_retention: String,
+        tombstone_retention: Option<String>,
         #[command(flatten)]
         mutation: HubMutationArgs,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheObjectsCmd {
+    /// Search cached store objects by hash or store-path substring
+    Search {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Qualified cache ref (`<org>/<cache>`) or stable id
+        cache: String,
+        /// Optional search substring
+        #[arg(long, default_value = "")]
+        query: String,
+        #[command(flatten)]
+        pagination: HubPaginationArgs,
+    },
+    /// Show metadata for one cached store object
+    Show {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Qualified cache ref (`<org>/<cache>`) or stable id
+        cache: String,
+        /// Nix store hash (32-char nixbase32)
+        store_hash: String,
+    },
+    /// Inspect the transitive reference closure of one cached store object
+    Closure {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Qualified cache ref (`<org>/<cache>`) or stable id
+        cache: String,
+        /// Nix store hash (32-char nixbase32)
+        store_hash: String,
     },
 }
 
@@ -2682,6 +2875,11 @@ pub enum HubPlacementCmd {
     Promotion {
         #[command(subcommand)]
         command: HubPlacementPromotionCmd,
+    },
+    /// Inspect or explicitly clear a surface's write authority
+    WriteAuthority {
+        #[command(subcommand)]
+        command: HubPlacementWriteAuthorityCmd,
     },
     /// Plan a safe drain or apply a previously reviewed plan
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
@@ -3020,10 +3218,63 @@ pub enum HubRegistryCmd {
         #[command(subcommand)]
         command: HubConfigCmd,
     },
+    /// Show or draft committed registry metadata (name, description, README, support)
+    Metadata {
+        #[command(subcommand)]
+        command: HubRegistryMetadataCmd,
+    },
     /// Inspect and administer OCI container repositories
     Container {
         #[command(subcommand)]
         command: HubContainerCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementWriteAuthorityCmd {
+    /// Show a surface's desired and observed write authority
+    Show {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Typed surface: registry:<slug> or cache:<slug>
+        surface: String,
+    },
+    /// Plan or apply explicit removal of write authority (read-only surface)
+    Remove {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Typed surface: registry:<slug> or cache:<slug>
+        surface: Option<String>,
+        #[command(flatten)]
+        mutation: HubMutationArgs,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryMetadataCmd {
+    /// Show committed registry metadata and its Git commit resource version
+    Show {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        registry: String,
+    },
+    /// Plan or apply a metadata draft changeset for a registry
+    Update {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        registry: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        readme: Option<String>,
+        #[arg(long)]
+        default_release: Option<String>,
+        #[arg(long)]
+        support_toml: Option<String>,
+        #[command(flatten)]
+        mutation: HubMutationArgs,
     },
 }
 
@@ -4083,5 +4334,257 @@ mod tests {
             "andyl/main",
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn direct_upload_flags_are_scoped_to_upload_and_release_commands() {
+        assert!(
+            parse_cli([
+                "aos",
+                "hub",
+                "whoami",
+                "--hub",
+                "https://aos.example",
+                "--direct-provider-policy",
+                "preferred",
+            ])
+            .is_err(),
+            "direct-upload flags must not leak onto non-upload commands"
+        );
+
+        parse_cli([
+            "aos",
+            "hub",
+            "registry",
+            "publish",
+            "upload",
+            "--hub",
+            "https://aos.example",
+            "--root",
+            "/tmp/surface",
+            "andyl/main",
+            "--direct-provider-policy",
+            "preferred",
+            "--new-direct-upload-run",
+        ])
+        .unwrap();
+
+        parse_cli([
+            "aos",
+            "maintain",
+            "release",
+            "advance",
+            "--to",
+            "staging",
+            "--direct-provider-policy",
+            "required",
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn plan_id_apply_short_circuits_creation_flags_on_overloaded_mutations() {
+        for argv in [
+            vec![
+                "aos",
+                "hub",
+                "endpoint",
+                "add",
+                "--hub",
+                "https://aos.example",
+                "--plan-id",
+                "plan-1",
+                "--confirm-hash",
+                "hash",
+                "--idempotency-key",
+                "key-1",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "gateway",
+                "add",
+                "--hub",
+                "https://aos.example",
+                "--plan-id",
+                "plan-2",
+                "--confirm-hash",
+                "hash",
+                "--idempotency-key",
+                "key-2",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "binding",
+                "create",
+                "--hub",
+                "https://aos.example",
+                "--plan-id",
+                "plan-3",
+                "--confirm-hash",
+                "hash",
+                "--idempotency-key",
+                "key-3",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "cache",
+                "gc",
+                "policy",
+                "set",
+                "--hub",
+                "https://aos.example",
+                "andyl/cache",
+                "--plan-id",
+                "plan-4",
+                "--confirm-hash",
+                "hash",
+                "--idempotency-key",
+                "key-4",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "org",
+                "webhook",
+                "create",
+                "--hub",
+                "https://aos.example",
+                "andyl",
+                "--plan-id",
+                "plan-5",
+                "--confirm-hash",
+                "hash",
+                "--idempotency-key",
+                "key-5",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "cache",
+                "root",
+                "create",
+                "--hub",
+                "https://aos.example",
+                "andyl/cache",
+                "--plan-id",
+                "plan-6",
+                "--confirm-hash",
+                "hash",
+                "--idempotency-key",
+                "key-6",
+            ],
+        ] {
+            parse_cli(argv.clone()).unwrap_or_else(|err| {
+                panic!("failed to parse plan-id apply command {argv:?}: {err}")
+            });
+        }
+    }
+
+    #[test]
+    fn parity_profile_setup_and_doctor_commands_parse() {
+        for argv in [
+            vec!["aos", "hub", "profile", "list"],
+            vec!["aos", "hub", "profile", "use", "https://hub.example"],
+            vec!["aos", "hub", "profile", "remove", "https://hub.example"],
+            vec!["aos", "hub", "logout", "--local"],
+            vec!["aos", "hub", "doctor", "--hub", "https://hub.example"],
+            vec![
+                "aos",
+                "hub",
+                "setup",
+                "plan",
+                "-f",
+                "hub.toml",
+                "--hub",
+                "https://hub.example",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "setup",
+                "apply",
+                "-f",
+                "hub.toml",
+                "--hub",
+                "https://hub.example",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "org",
+                "member",
+                "list",
+                "--scope",
+                "org:andyl",
+                "--principal-kind",
+                "user",
+            ],
+            vec!["aos", "hub", "org", "audit", "list"],
+            vec!["aos", "hub", "org", "audit", "list", "andyl"],
+            vec!["aos", "hub", "storage-authority", "show", "primary"],
+            vec![
+                "aos",
+                "hub",
+                "registry",
+                "metadata",
+                "show",
+                "andyl/main",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "cache",
+                "objects",
+                "search",
+                "andyl/cache",
+                "--query",
+                "glibc",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "placement",
+                "write-authority",
+                "show",
+                "registry:andyl/main",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "docs",
+                "reporter",
+                "configure",
+                "--plan-id",
+                "p1",
+                "--confirm-hash",
+                "h1",
+                "--idempotency-key",
+                "k1",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "registry",
+                "container",
+                "gc",
+                "apply",
+                "--plan-id",
+                "p1",
+                "--confirm-hash",
+                "h1",
+                "--idempotency-key",
+                "k1",
+                "--wait",
+                "--timeout",
+                "2m",
+            ],
+        ] {
+            parse_cli(argv.clone()).unwrap_or_else(|err| {
+                panic!("failed to parse parity command {argv:?}: {err}")
+            });
+        }
     }
 }

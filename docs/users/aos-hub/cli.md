@@ -4,8 +4,8 @@ The repository ships two Hub command surfaces with different trust boundaries.
 
 | Command | Talks to | Use it for |
 | --- | --- | --- |
-| `aos-hub` | A native Hub's local SQLite database, local storage, or the deployment provider | Starting and initializing a native server, trusted local administration, indexing, validation, and Worker deployment |
-| `aos hub` | A running Hub's public HTTP API | Public reads, token-authorized workflows, integrations, and JSON output |
+| `aos-hub` | A native Hub's local SQLite/PostgreSQL database or the Cloudflare deployment provider | Starting and initializing a native server (`serve`, `init`, `reset-root`, `schema`, `token`), and deploying Cloudflare Workers (`worker`) |
+| `aos hub` | A running Hub's public HTTP API | Public reads, authenticated administration, multi-hub profiles, declarative setup, diagnostics, and stable JSON output |
 
 ## Local operator command: `aos-hub`
 
@@ -15,27 +15,23 @@ Build it with:
 nix build .#pkg-aos-hub
 ```
 
-Most native administration starts with the state root:
+`aos-hub` owns server startup (`serve`), database initialization and recovery
+(`init`, `reset-root`, `schema`), local bootstrap token minting (`token`), and
+Cloudflare deployment (`worker`). All organization, registry, binding, cache,
+topology, and identity mutations across Native-Only, Hybrid, and Workers-Only
+deployments go through the remote `aos hub` CLI, Connect API, or Web console.
+Run `aos-hub --help` and `aos-hub <group> --help` for the exact local command
+surface in your build.
 
-```sh
-./result/bin/aos-hub --root /var/lib/aos-hub registry list
-./result/bin/aos-hub --root /var/lib/aos-hub org list
-```
+Local state commands act directly on local files or `--database-url-file`
+without going through HTTP authorization. They do not open a Worker's Durable
+Object database. Use the web console, API, or `aos hub` for remote
+administration of any running Hub.
 
-The command groups cover registries, organizations, projects, storage
-bindings, caches, indexing, tokens, members, identity providers, domains,
-hosted keys, channels, webhooks, validation, mirrors, and instance settings.
-Run `aos-hub --help` and `aos-hub <group> --help` for the exact command surface
-in your build.
-
-These commands are trusted, out-of-band operations: they act directly on local
-state rather than going through HTTP authorization. They do not open a Worker's
-Durable Object database. Use the web console, API, or `aos hub` for remote
-administration of a Worker deployment.
-
-The `aos-hub worker` group is the exception: it authenticates to Cloudflare and
-installs or updates the Worker application. See the
-[Cloudflare deployment guide](cloudflare.md).
+The `aos-hub worker` group authenticates to Cloudflare and installs or updates
+Workers-Only and Hybrid Worker deployments. See the
+[Cloudflare deployment guide](cloudflare.md) and
+[hybrid direct-upload guide](direct-upload.md).
 
 ## Remote client: `aos hub`
 
@@ -53,7 +49,7 @@ Public reads work without a token:
 
 ```sh
 ./result/bin/aos hub registry list --hub https://hub.example.com
-./result/bin/aos hub registry get acme/cdn --hub https://hub.example.com
+./result/bin/aos hub registry show acme/cdn --hub https://hub.example.com
 ```
 
 Sign in interactively:
@@ -65,9 +61,12 @@ Sign in interactively:
 
 The CLI prints a browser URL and short approval code. After approval it stores
 an access token and rotating refresh credential in
-`$XDG_CONFIG_HOME/aos/hub-profiles.json` (or
-`$HOME/.config/aos/hub-profiles.json`) with user-only permissions. The selected
-Hub becomes the active profile, so authenticated commands need no repeated
+`$AOS_CONFIG_HOME/hub-profiles.json` (falling back to
+`$XDG_CONFIG_HOME/aos/hub-profiles.json` or
+`$HOME/.config/aos/hub-profiles.json`) with user-only (`0600`) permissions.
+Refresh-token rotation uses a cross-process advisory file lock so concurrent
+`aos` invocations never race and revoke a refresh family. The selected Hub
+becomes the active profile, so authenticated commands need no repeated
 connection flags:
 
 ```sh
@@ -75,18 +74,48 @@ connection flags:
 ./result/bin/aos hub org list
 ```
 
+Manage multiple stored Hub profiles without re-authenticating:
+
+```sh
+aos hub profile list
+aos hub profile use https://staging.hub.example.com
+aos hub profile remove https://old.hub.example.com
+```
+
+Passing `--hub <origin>` automatically uses the stored profile for `<origin>`
+even when it is not the active default.
+
 `whoami` reports the principal reference, current live role grants, and the
 scope, permissions, and expiry carried by the access token. This makes a
 server-side role and a deliberately narrower token easy to distinguish.
 
 The access token lasts one hour. The CLI refreshes it automatically before
 expiry and rotates the stored refresh credential. Sign out and revoke the
-complete refresh-token family with `aos hub logout`; pass `--hub` to remove a
-specific stored origin instead of the active one.
+complete refresh-token family with `aos hub logout`; pass `--hub` to target a
+specific stored origin, or `--local` to clear the local profile even if the
+remote Hub is unreachable.
 
 Explicit `--hub` and `--token` values take precedence over `AOS_HUB` and
-`AOS_TOKEN`, which take precedence over the active profile. Public reads may
-still select a Hub explicitly and run without a token.
+`AOS_TOKEN`, which take precedence over the matching stored profile. Public
+reads may still select a Hub explicitly and run without a token.
+
+### Diagnostics and declarative setup
+
+Verify local profiles, authentication, server control-plane health, and active
+or failed operations with `aos hub doctor`:
+
+```sh
+aos hub doctor
+aos --json hub doctor
+```
+
+Orchestrate a declarative binding, registry, placement, and delivery workflow
+from a TOML specification with `aos hub setup`:
+
+```sh
+aos hub setup plan -f hub-setup.toml
+aos hub setup apply -f hub-setup.toml --yes
+```
 
 For non-interactive bootstrap automation, exchange an administrator-issued
 provisioning secret explicitly. This prints a one-hour access token but does
@@ -98,7 +127,10 @@ not persist a profile:
   --provisioning-token '<aos_...>'
 ```
 
-Use the global `--json` flag for scripts:
+Use the global `--json` flag for scripts. Every `aos --json hub ...` command
+emits the versioned `aos.hub.cli/v1` envelope (`{"schema_version":"aos.hub.cli/v1","kind":"...","data":{...}}`)
+with snake_case keys, while interactive terminal runs render concise tables and
+key-value summaries:
 
 ```sh
 ./result/bin/aos --json hub org list \
@@ -187,24 +219,35 @@ claim, verify, and release operation uses the same explicit `plan` then `apply`
 flow.
 
 Manage storage as a named binding rather than embedding provider credentials in
-a registry or cache. A Worker deployment can refer directly to one of its R2
-bindings; no S3 endpoint or R2 API token is needed for that provider kind:
+a registry or cache. A Worker deployment can refer directly to its
+`REGISTRY_BUCKET` R2 binding; no S3 endpoint or R2 API token is needed for that
+provider kind:
 
 ```sh
-aos hub storage-binding create \
+aos hub binding create \
   --org acme \
   --name worker-objects \
   --kind deployment-r2 \
-  --bucket-binding STORAGE \
+  --bucket-binding REGISTRY_BUCKET \
   --plan \
   --idempotency-key plan-worker-objects
 ```
 
-Review the returned effects and apply the exact plan with `--plan-id`,
-`--confirm-hash`, and `--yes`. Use `--kind s3` or `--kind r2` with `--bucket`,
-`--endpoint`, `--region`, and `--access` when the Hub reaches storage through
-an HTTP object API. Credentials are separate purpose-scoped secret-version
-references and can be rotated or validated without replacing the binding.
+Review the returned effects and apply the exact plan without repeating creation
+flags:
+
+```sh
+aos hub binding create \
+  --plan-id <PLAN_ID> \
+  --confirm-hash <CONFIRM_HASH> \
+  --idempotency-key apply-worker-objects \
+  --yes
+```
+
+Use `--kind s3` or `--kind r2` with `--bucket`, `--endpoint`, `--region`, and
+`--access` when the Hub reaches storage through an HTTP object API. Credentials
+are separate purpose-scoped secret-version references and can be rotated or
+validated without replacing the binding.
 
 Delivery resources also use reviewed plans. Creation commands generate an
 opaque stable identity and print it in the plan; pass `--stable-id` when an
@@ -213,7 +256,7 @@ complete initial revision at creation time, including its transport policy and
 the controller location that will verify it:
 
 ```sh
-aos hub network-boundary add packages-edge \
+aos hub network-policy add packages-edge \
   --kind trusted-ingress \
   --org acme \
   --provider cloudflare \
@@ -221,7 +264,7 @@ aos hub network-boundary add packages-edge \
   --listener-id packages-worker \
   --protected-transport required \
   --probe-location cloudflare-worker \
-  --idempotency-key plan-packages-boundary \
+  --idempotency-key plan-packages-policy \
   --plan
 ```
 
@@ -230,7 +273,7 @@ HTTPS endpoints require an explicit record of where TLS terminates:
 ```sh
 aos hub endpoint add https://packages.example.com \
   --org acme \
-  --network-boundary instance:public@1 \
+  --network-policy instance:public@1 \
   --ingress hub \
   --listener-provider hub-worker \
   --listener-resource-id packages-edge \
@@ -282,10 +325,23 @@ aos hub route canonical registry:acme/packages route:packages-public \
   --plan
 ```
 
-The remote client includes registry, cache, organization, project, binding,
-webhook, instance, audit, changeset, and upload operations. Authorization is
-checked against current server-side grants for every request; approval never
-preserves authority the approving user could not grant.
+### Major `aos hub` command families
+
+| Command family | Highlights |
+| --- | --- |
+| `login`, `logout`, `profile`, `whoami`, `doctor` | OAuth device flow, multi-hub profiles, local logout, identity inspection, diagnostics |
+| `setup` | Declarative `plan` / `apply -f <file.toml>` workflow orchestrator |
+| `org` | Organizations, `project`, `member {list, show, set-role, remove}`, `invitation`, `service-account`, `identity-provider`, `domain`, `webhook`, `audit list [org]` |
+| `access-token`, `signing-key` | Scoped bearer tokens and external-custody signing-key lifecycle |
+| `registry` | Registries, `metadata {show, update}`, `mirror`, `cache-stack`, `package`, `channel`, `publish`, `configuration`, `container` (OCI repos, tags, retention, GC with `--wait`/`--timeout`) |
+| `cache` | Binary caches, `objects {search, show, closure}`, `retention`, `root`, `lease`, `population`, `coverage`, `gc`, `integration` |
+| `binding`, `storage-authority` | Storage bindings, credentials, scope grants, and physical storage-authority decisions |
+| `surface`, `placement`, `placement-policy`, `placement-equivalence` | Surface topology, placement lifecycle, `write-authority {show, remove}`, presence, and eviction |
+| `domain`, `network-policy`, `endpoint`, `gateway`, `route`, `delivery` | Delivery domains, network policies, endpoints, gateways, routes, and coordinated delivery workflows |
+| `operation`, `instance`, `docs` | Long-running operations, instance settings and OCI routes, native documentation, and `docs reporter {configure, overlay}` |
+
+Authorization is checked against current server-side grants for every request;
+approval never preserves authority the approving user could not grant.
 
 Inspect the physical topology without internal storage identifiers:
 

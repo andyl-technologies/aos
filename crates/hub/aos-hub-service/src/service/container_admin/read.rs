@@ -674,14 +674,20 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("container GC run"))?;
-        let blockers = self
+        let blockers: Vec<_> = self
             .db
             .list_oci_gc_blockers(&run.id)
             .await
-            .map_err(RpcError::internal)?;
+            .map_err(RpcError::internal)?
+            .iter()
+            .map(gc_blocker_message)
+            .collect();
+        let (blockers, next_page_token) =
+            super::super::paginate(blockers, req.page_size, &req.page_token)?;
         Ok(pb::ListContainerGcBlockersResponse {
-            blockers: blockers.iter().map(gc_blocker_message).collect(),
+            blockers,
             mutation_epoch: run.captured_mutation_epoch.to_string(),
+            next_page_token,
         })
     }
 

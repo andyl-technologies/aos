@@ -40,9 +40,9 @@ impl RpcService {
         if !self.container_rollout.administration {
             return Err(container_administration_unavailable());
         }
-        if !req.expected_resource_version.is_empty() {
+        if !super::super::is_absent_resource_version(&req.expected_resource_version) {
             return Err(RpcError::invalid(
-                "expectedResourceVersion must be empty when creating a repository",
+                "expectedResourceVersion must be empty or \"absent\" when creating a repository",
             ));
         }
         let repository = repository_name(&req.repository)?;

@@ -62,7 +62,7 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
                 printer,
                 &client,
                 HubTopologyMethod::ListInstanceOciRoutes,
-                &hub_types::ListInstanceOciRoutesRequest {},
+                &hub_types::ListInstanceOciRoutesRequest::default(),
             )
             .await
         }
