@@ -138,14 +138,14 @@
       {
         # The canonical release publisher exercises the complete AOS CLI and
         # APR surface. Keep the closure audit enforced with narrow headroom
-        # above the measured 1050 MiB closure with qualification adapters and
+        # above the measured ~1110 MiB closure with qualification adapters and
         # full Git's Python and Perl runtime helpers.
         aos.image.budgets = {
-          maxRuntimeClosureMiB = lib.mkForce 1088;
-          # The same publishing tools produce a measured 782 MiB root image.
-          maxRootMiB = lib.mkForce 816;
-          # The complete compressed raw disk reaches 865 MiB.
-          maxDownloadMiB = lib.mkForce 896;
+          maxRuntimeClosureMiB = lib.mkForce 1152;
+          # The same publishing tools produce a measured ~810 MiB root image.
+          maxRootMiB = lib.mkForce 864;
+          # The complete compressed raw disk reaches ~890 MiB.
+          maxDownloadMiB = lib.mkForce 944;
         };
         aos.security.pki.certificates = [caCertificate];
       }
@@ -763,5 +763,32 @@ in {
       assert rollout_report["phase"] == "rollout", rollout_report
       assert [item["policy_id"] for item in rollout_report["evidence"]] == ["rollout-health"], rollout_report
       publisher.succeed(f"{CURL} -fsS {PRODUCTION}/andyl/main/channels/candidate/00 >/dev/null")
+
+      # Exercise the new release operational porcelain and bundle-bound
+      # journal verification against the live workdir and published artifacts.
+      listed = json.loads(publisher.succeed(
+          f"{AOS} --json maintain release list --config {CONFIG}"
+      ))
+      assert listed["work_root"] == "/var/tmp/release-work-root", listed
+      assert isinstance(listed["releases"], list), listed
+
+      images_template = json.loads(publisher.succeed(
+          f"{AOS} maintain release template images"
+      ))
+      assert isinstance(images_template, list) and images_template, images_template
+
+      publisher.succeed(
+          f"{AOS} maintain release step verify {BUNDLE} {TRUSTED} "
+          "--journal /var/tmp/production-rollout/release-journal.jsonl"
+      )
+      publisher.succeed(textwrap.dedent("""
+          sed 's/"plan_digest":"[^"]*"/"plan_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"/' \
+            /var/tmp/production-rollout/release-journal.jsonl \
+            > /var/tmp/foreign-journal.jsonl
+      """))
+      publisher.fail(
+          f"{AOS} maintain release step verify {BUNDLE} {TRUSTED} "
+          "--journal /var/tmp/foreign-journal.jsonl"
+      )
     '';
 }

@@ -105,7 +105,7 @@
     aos.image.budgets = {
       maxRuntimeClosureMiB = 3072;
       maxDownloadMiB = 1024;
-      maxRootMiB = 768;
+      maxRootMiB = 896;
     };
     # Fleet assertions and the publisher runbook use the same small Unix
     # inspection toolkit an operator image carries. These are AOS-built tools;
