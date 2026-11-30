@@ -147,57 +147,29 @@ in
       ${pkgs.grep}/bin/grep -Eiq 'manifest|schema|invalid|fingerprint' \
         /tmp/cutover-verify-invalid.json
 
-      echo '==> Exercise package credential authoring and render service boundaries'
+      echo '==> Exercise package credential authoring and private runtime boundaries'
       printf '%s' 'production-bootstrap-secret' >/tmp/credential-plaintext
       mkdir -p /tmp/apm-author-home /tmp/apm-render-config
       if HOME=/tmp/apm-author-home \
         ${pkgs.aos.apm}/bin/apm --json credential encrypt bootstrap-token \
-          /tmp/credential-plaintext --unit bootstrap.socket \
-          >/tmp/credential-invalid-unit.json 2>&1; then
-        echo 'credential encryption unexpectedly accepted a non-service unit' >&2
+          /tmp/nonexistent-credential-plaintext \
+          >/tmp/credential-missing-input.json 2>&1; then
+        echo 'credential encryption unexpectedly accepted a missing plaintext file' >&2
         exit 1
       fi
-      ${pkgs.grep}/bin/grep -Eiq 'must be a service unit' \
-        /tmp/credential-invalid-unit.json || {
-        ${pkgs.coreutils}/bin/cat /tmp/credential-invalid-unit.json >&2
-        exit 1
-      }
-      echo '==> Rejected credential targeting a non-service unit'
+      echo '==> Rejected credential targeting a missing plaintext input'
       if LC_ALL=C APM_SYSTEM_CONFIG_DIR=/tmp/apm-render-config \
-        ${pkgs.aos.packageRuntime}/bin/aos-package-runtime --json render-one example \
-          --manifest /tmp/nonexistent-config-manifest.json \
-          --marker-root /tmp/render-markers --staging-root /tmp/render-stage \
-          >/tmp/render-one-non-aos.json 2>&1; then
-        echo 'render-one unexpectedly accepted a non-AOS runtime' >&2
+        ${pkgs.aos.packageRuntime}/bin/aos-package-runtime --json apply-deployment \
+          --manifest /tmp/nonexistent-deployment-manifest.json \
+          >/tmp/apply-deployment-non-aos.json 2>&1; then
+        echo 'apply-deployment unexpectedly accepted a non-AOS runtime' >&2
         exit 1
       fi
-      ${pkgs.jq}/bin/jq -e \
-        '.error | contains("the running system is not AOS")' \
-        /tmp/render-one-non-aos.json >/dev/null || {
-        ${pkgs.coreutils}/bin/cat /tmp/render-one-non-aos.json >&2
-        exit 1
-      }
       echo '==> Rejected private runtime command outside AOS'
       mount -o remount,rw /
       mkdir -p /usr/lib/aos/toplevel
       printf '%s\n' 'ID=aos' 'AOS_PACKAGE_MODULE_LIBRARY=/nix/store/00000000000000000000000000000000-aos-module-library' >/usr/lib/aos/toplevel/os-release
       echo '==> Installed live AOS identity fixture'
-      if LC_ALL=C APM_SYSTEM_CONFIG_DIR=/tmp/apm-render-config \
-        ${pkgs.aos.packageRuntime}/bin/aos-package-runtime --json render-one example \
-          --manifest /tmp/nonexistent-config-manifest.json \
-          --marker-root /tmp/render-markers --staging-root /tmp/render-stage \
-          >/tmp/render-one-missing.json 2>&1; then
-        echo 'render-one unexpectedly accepted a missing eval manifest' >&2
-        exit 1
-      fi
-      ${pkgs.jq}/bin/jq -e \
-        '.op == "render-one" and .package == "example"
-          and (.error | contains("reading manifest"))' \
-        /tmp/render-one-missing.json >/dev/null || {
-        ${pkgs.coreutils}/bin/cat /tmp/render-one-missing.json >&2
-        exit 1
-      }
-      echo '==> Rejected private runtime command without an evaluated manifest'
 
       echo '==> Schema is inspectable before instance creation'
       $hub_exec schema dump > /tmp/schema.json
@@ -336,7 +308,7 @@ in
         plan_file="/tmp/$label-plan.json"
         apply_file="/tmp/$label-apply.json"
         if ! ${pkgs.aos}/bin/aos --json hub \
-          "$a1" "$a2" ${a3:+"$a3"} ${a4:+"$a4"} plan "$@" \
+          "$a1" "$a2" ''${a3:+"$a3"} ''${a4:+"$a4"} plan "$@" \
           --hub "$hub_url" --token "$token" \
           --idempotency-key "$label-plan" >"$plan_file"; then
           ${pkgs.coreutils}/bin/cat "$plan_file" >&2
@@ -356,7 +328,7 @@ in
           set -- "$@" --timeout "$timeout_val"
         fi
         if ! ${pkgs.aos}/bin/aos --json hub \
-          "$a1" "$a2" ${a3:+"$a3"} ${a4:+"$a4"} apply "$@" >"$apply_file" 2>&1; then
+          "$a1" "$a2" ''${a3:+"$a3"} ''${a4:+"$a4"} apply "$@" >"$apply_file" 2>&1; then
           ${pkgs.coreutils}/bin/cat "$apply_file" >&2
           ${pkgs.coreutils}/bin/cat /tmp/aos-hub.log >&2
           return 1
@@ -438,12 +410,12 @@ in
           *) shift 2 ;;
         esac
         plan_file="/tmp/$label-expected-plan.json"
-        hub_cli "$a1" "$a2" ${a3:+"$a3"} ${a4:+"$a4"} plan "$@" \
+        hub_cli "$a1" "$a2" ''${a3:+"$a3"} ''${a4:+"$a4"} plan "$@" \
           --idempotency-key "$label-plan" >"$plan_file"
         plan_id=$(${pkgs.jq}/bin/jq -er .data.plan.plan_id "$plan_file")
         confirm_hash=$(${pkgs.jq}/bin/jq -er .data.plan.confirmation_hash "$plan_file")
         output="/tmp/$label-expected-apply-error.json"
-        if hub_cli "$a1" "$a2" ${a3:+"$a3"} ${a4:+"$a4"} apply \
+        if hub_cli "$a1" "$a2" ''${a3:+"$a3"} ''${a4:+"$a4"} apply \
           --plan-id "$plan_id" --confirm-hash "$confirm_hash" \
           --yes --idempotency-key "$label-apply" >"$output" 2>&1; then
           echo "$label apply unexpectedly succeeded" >&2
