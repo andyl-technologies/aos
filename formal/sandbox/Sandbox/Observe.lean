@@ -1,0 +1,115 @@
+import Sandbox.System
+
+/-!
+# Status, events, and audit
+
+What a user sees of a sandbox must not become a second record that has to
+agree with systemd and the sandbox directory.
+
+* **Status is computed.** Each query reads the sandbox directory, the unit,
+  its cgroup, and the quota. Nothing is stored for it.
+* **History is the journal.** Payload output, the unit's own records, and the
+  daemon's audit records are journal entries. No decision reads them
+  (`decision_ignores_journal`): deleting every journal file changes no phase,
+  no authorization, and no recovery; it only empties the history.
+* **One audit record per request.** Before it replies, the daemon appends one
+  record naming the kernel-reported client, the request, and the outcome,
+  for denied and failed requests too (`step_records`). If the audit journal
+  cannot be written, nothing changes (`unavailable_inert`).
+* **Audit records cannot be forged.** A reader takes as audit only what the
+  journal itself attributes to the daemon, a field the journal sets from the
+  sender's credentials and no sender can supply. Whatever a payload or a host
+  user writes leaves the audit trail as it was (`audit_unforgeable`), and the
+  trail only grows (`step_audit`).
+
+`wait` holds no events either: it reads the state again whenever systemd
+signals a change to the unit.
+-/
+
+namespace Sandbox.Observe
+
+open Authz
+
+/-- Who the journal says wrote an entry. The journal sets this from the
+sender's credentials; a sender cannot choose it. -/
+inductive Sender where
+  /-- `aos-sandboxd`. -/
+  | daemon
+  /-- The host's service manager. -/
+  | manager
+  /-- A process of a sandbox. -/
+  | payload (id : Nat)
+  /-- Any other host user. -/
+  | user (uid : Nat)
+  deriving Repr, DecidableEq
+
+/-- What an entry says. Any sender may write any body. -/
+inductive Body where
+  /-- A request, its client, and its outcome. -/
+  | request (uid : Nat) (cmd : Command) (response : Response)
+  /-- Anything else: console output, a unit's exit, a reboot. -/
+  | text (about : Nat)
+
+/-- One journal entry. -/
+structure Entry where
+  sender : Sender
+  body : Body
+
+/-- The daemon's state and the journal beside it. -/
+structure State where
+  sys : System.State
+  journal : List Entry
+
+/-- The audit trail: the entries the journal attributes to the daemon. -/
+def audit (journal : List Entry) : List Entry :=
+  journal.filter fun entry => entry.sender == .daemon
+
+/-- Handles one request and records it. With the audit journal unavailable
+the request fails and nothing changes. -/
+def step (pol : Policy) (capacity : Nat) (available : Bool) (peer : Peer) (st : State)
+    (cmd : Command) : State × Response :=
+  if available then
+    let result := System.step pol capacity peer st.sys cmd
+    ({ sys := result.1,
+       journal := st.journal ++ [⟨.daemon, .request peer.uid cmd result.2⟩] }, result.2)
+  else (st, .unavailable)
+
+/-- Anyone else appending an entry. -/
+def emit (st : State) (entry : Entry) : State :=
+  { st with journal := st.journal ++ [entry] }
+
+variable {pol : Policy} {capacity : Nat} {peer : Peer} {st : State} {cmd : Command}
+
+/-- Every handled request appends exactly one record, naming the client the
+kernel reported and the outcome, whatever the outcome was. -/
+theorem step_records :
+    (step pol capacity true peer st cmd).1.journal =
+      st.journal ++ [⟨.daemon, .request peer.uid cmd (step pol capacity true peer st cmd).2⟩] :=
+  rfl
+
+/-- The decision and its effect are the daemon's own, whatever the journal
+holds. -/
+theorem decision_ignores_journal (sys : System.State) (journal journal' : List Entry) :
+    (step pol capacity true peer ⟨sys, journal⟩ cmd).1.sys = (System.step pol capacity peer sys cmd).1 ∧
+      (step pol capacity true peer ⟨sys, journal⟩ cmd).2 =
+        (step pol capacity true peer ⟨sys, journal'⟩ cmd).2 :=
+  ⟨rfl, rfl⟩
+
+/-- Without an audit journal no request changes anything. -/
+theorem unavailable_inert : step pol capacity false peer st cmd = (st, .unavailable) := rfl
+
+/-- An entry from anyone but the daemon is not an audit record, whatever it
+says, and changes no state. -/
+theorem audit_unforgeable {entry : Entry} (foreign : entry.sender ≠ .daemon) :
+    audit (emit st entry).journal = audit st.journal ∧ (emit st entry).sys = st.sys := by
+  simp [audit, emit, List.filter_append, foreign]
+
+/-- A request extends the audit trail by its own record and alters nothing
+earlier in it. -/
+theorem step_audit :
+    audit (step pol capacity true peer st cmd).1.journal =
+      audit st.journal ++
+        [⟨.daemon, .request peer.uid cmd (step pol capacity true peer st cmd).2⟩] := by
+  simp [audit, step, List.filter_append]
+
+end Sandbox.Observe

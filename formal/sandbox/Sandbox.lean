@@ -11,5 +11,11 @@ import Sandbox.Alloc
 import Sandbox.Net
 import Sandbox.Limits
 import Sandbox.Exec
-import Sandbox.Binds
 import Sandbox.System
+import Sandbox.Confine
+import Sandbox.Attach
+import Sandbox.Secrets
+import Sandbox.Observe
+import Sandbox.Exports
+import Sandbox.Caches
+import Sandbox.Policy

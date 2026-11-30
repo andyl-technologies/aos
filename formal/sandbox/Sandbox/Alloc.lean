@@ -154,9 +154,14 @@ def hostUid (base slot uid : Nat) : Nat :=
 def projectId (base slot : Nat) : Nat :=
   base + slot
 
+/-- The host's address in the sandbox subnet, the gateway of every sandbox
+and the address of its DNS stub. -/
+def gateway (base : Nat) : Nat :=
+  base + 1
+
 /-- A sandbox's network address, as an offset into the sandbox subnet. -/
 def address (base slot : Nat) : Nat :=
-  base + slot
+  base + 2 + slot
 
 /-- Two sandboxes never map to the same host user ID. -/
 theorem hostUid_disjoint {base slot slot' uid uid' : Nat} (inSpan : uid < uidSpan)
@@ -170,6 +175,11 @@ theorem projectId_injective {base slot slot' : Nat} :
     (projectId base slot = projectId base slot' → slot = slot') ∧
       (address base slot = address base slot' → slot = slot') := by
   simp only [projectId, address]
+  omega
+
+/-- No sandbox is given the host's gateway address. -/
+theorem gateway_distinct (base slot : Nat) : address base slot ≠ gateway base := by
+  simp only [address, gateway]
   omega
 
 end Sandbox.Alloc

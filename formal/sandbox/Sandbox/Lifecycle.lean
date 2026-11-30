@@ -17,7 +17,10 @@ rejected. The theorems state the rules the table must keep:
 * commands run only in a running sandbox (`exec_running`);
 * only a stopped sandbox is removed, and removal is final
   (`remove_stopped`, `removed_final`); and
-* after a host reboot no sandbox is active (`boot_inactive`).
+* the spec's limits and base image change only while stopped
+  (`configure_stopped`); and
+* after a host reboot, or after the payload exits on its own, no sandbox is
+  active (`boot_inactive`, `exit_inactive`).
 -/
 
 namespace Sandbox.Lifecycle
@@ -44,13 +47,29 @@ inductive Op where
   | restore
   /-- Changes the sandbox's store roots. -/
   | update
+  /-- Reads status, logs, or events. -/
+  | view
+  /-- Adds or replaces a host directory or export under `/mnt`. -/
+  | attach
+  /-- Removes an attachment. -/
+  | detach
+  /-- Publishes an immutable copy of a workspace subtree. -/
+  | export
+  /-- Changes the spec: limits, base image, network rules, secrets, grants. -/
+  | configure
+  /-- Empties the sandbox's private cache layers. -/
+  | cacheClear
+  /-- Connects a forwarded port to the sandbox's loopback. -/
+  | dial
+  /-- Queries, signals, or reads the output of a detached command. -/
+  | job
   | remove
   deriving Repr, DecidableEq
 
 /-- The phase after an operation, or `none` when the daemon rejects it. A
-snapshot or fork leaves the sandbox in its phase; the fork's child starts
-`stopped`. Stopping a frozen sandbox is allowed because systemd thaws a unit
-before it stops it. A restore needs a stopped sandbox, not merely a frozen
+snapshot, fork, or export leaves the sandbox in its phase; the fork's child
+starts `stopped`. To stop a frozen sandbox the daemon thaws the unit and then
+stops it, as one request. A restore needs a stopped sandbox, not merely a frozen
 one: frozen processes still hold open files and mapped pages of the layer a
 restore would replace. -/
 def next : Phase → Op → Option Phase
@@ -68,6 +87,21 @@ def next : Phase → Op → Option Phase
   | .stopped, .update => some .stopped
   | .running, .update => some .running
   | .frozen, .update => some .frozen
+  | .stopped, .view => some .stopped
+  | .running, .view => some .running
+  | .frozen, .view => some .frozen
+  | .stopped, .attach => some .stopped
+  | .running, .attach => some .running
+  | .frozen, .attach => some .frozen
+  | .stopped, .detach => some .stopped
+  | .running, .detach => some .running
+  | .frozen, .detach => some .frozen
+  | .stopped, .export => some .stopped
+  | .frozen, .export => some .frozen
+  | .stopped, .configure => some .stopped
+  | .stopped, .cacheClear => some .stopped
+  | .running, .dial => some .running
+  | .running, .job => some .running
   | .stopped, .remove => some .removed
   | _, _ => none
 
@@ -80,6 +114,7 @@ def writable : Phase → Bool
 def Op.copies : Op → Bool
   | .snapshot => true
   | .fork _ => true
+  | .export => true
   | _ => false
 
 /-- Whether an operation replaces the writable layer. -/
@@ -92,6 +127,14 @@ def active : Phase → Bool
   | .running => true
   | .frozen => true
   | _ => false
+
+/-- The phase after the sandbox's processes end on their own: PID 1 exits or
+the kernel kills the unit for exceeding its memory limit. No request causes
+this, and the unit is gone afterwards. -/
+def exit : Phase → Phase
+  | .running => .stopped
+  | .frozen => .stopped
+  | ph => ph
 
 /-- The phase after a host reboot: no transient unit survives one. -/
 def boot : Phase → Phase
@@ -114,6 +157,25 @@ theorem restore_stopped {ph ph' : Phase} {op : Op} (replaces : op.replaces = tru
 phase. -/
 theorem update_any_phase (ph : Phase) :
     next ph .update = if ph = .removed then none else some ph := by
+  cases ph <;> rfl
+
+/-- A view never changes the phase. -/
+theorem view_keeps {ph ph' : Phase} (h : next ph .view = some ph') : ph' = ph := by
+  cases ph <;> simp_all [next]
+
+/-- The spec's limits and base image change, and caches are emptied, only
+while the sandbox is stopped. -/
+theorem configure_stopped {ph ph' : Phase} {op : Op} (h : next ph op = some ph')
+    (is : op = .configure ∨ op = .cacheClear) : ph = .stopped ∧ ph' = .stopped := by
+  rcases is with rfl | rfl <;> cases ph <;> simp_all [next]
+
+/-- A port forward and a job query reach only a running sandbox. -/
+theorem dial_running {ph ph' : Phase} {op : Op} (h : next ph op = some ph')
+    (is : op = .dial ∨ op = .job) : ph = .running ∧ ph' = .running := by
+  rcases is with rfl | rfl <;> cases ph <;> simp_all [next]
+
+/-- After the payload exits no unit exists. -/
+theorem exit_inactive (ph : Phase) : active (exit ph) = false := by
   cases ph <;> rfl
 
 /-- Commands run only in a running sandbox. -/

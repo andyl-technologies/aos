@@ -1,10 +1,10 @@
 /-!
 # Disk quotas
 
-Every sandbox's upper layer and snapshots live under one XFS project with a
-block quota, and all sandboxes share one pool. The kernel keeps each sandbox
-within its quota. What the daemon must decide is whether to hand out more
-quota than the pool holds.
+Every sandbox's upper layer, workspace, snapshots, exports, and private cache
+layers live under one XFS project with a block quota, and all sandboxes share
+one pool. The kernel keeps each sandbox within its quota. What the daemon
+must decide is whether to hand out more quota than the pool holds.
 
 It does not: a sandbox is created, or forked, only if its quota fits in what
 the pool has left (`admit`). Reflink copies make real use far lower than the

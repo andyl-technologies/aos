@@ -17,6 +17,11 @@ mounted path references it (`CanUnmount`). Mounts therefore go in dependency
 order and unmounts in reverse, and doing all mounts before any unmount is
 necessary but not sufficient.
 
+The sets here are the host's staging directory, which is what a sandbox sees
+unless it hides part of it from itself: the kernel lets a payload unmount a
+propagated mount in its own namespace or keep a copy of one the host removed
+(`Attach.held_granted`). That can break only the payload's own view.
+
 `plan` orders the changes greedily and fails rather than emit an unsafe
 order:
 

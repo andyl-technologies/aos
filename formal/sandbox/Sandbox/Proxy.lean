@@ -10,7 +10,10 @@ Nix daemon. When a request makes paths valid (a build, a substitution, an
 addition, or `EnsurePath`), the proxy adds them to the sandbox's desired
 roots and runs the store update procedure before it answers, so `./result`
 never points at a path the sandbox cannot see. Requests that change
-daemon-wide state are refused without being forwarded.
+daemon-wide state are refused without being forwarded, and so are requests
+that carry a trusted build setting: the proxy connects to the host daemon as
+an untrusted user, so a sandbox can never have a build run with extra host
+paths, such as a host build cache, exposed to it.
 
 The theorems state the proxy's contract:
 
@@ -48,6 +51,9 @@ inductive Request (α : Type) where
   verification, a GC root outside the sandbox's directory, or a trusted
   setting. -/
   | administer
+  /-- Carries a client-chosen build setting the daemon honors only from
+  trusted users, such as extra paths to expose in the build sandbox. -/
+  | override
 
 /-- The proxy's answer to a request. -/
 inductive Reply where
@@ -80,6 +86,7 @@ variable {α : Type} [DecidableEq α] {g : Graph α}
 /-- Whether the proxy sends a request to the host's daemon. -/
 def forwards : Request α → Bool
   | .administer => false
+  | .override => false
   | _ => true
 
 /-- Handles one request. `fuel` bounds the closure computation. Every realized
@@ -89,6 +96,7 @@ unchanged. -/
 def handle (g : Graph α) (fuel : Nat) (s : Session α) : Request α → Reply × Session α
   | .query _ => (.ok, s)
   | .administer => (.refused, s)
+  | .override => (.refused, s)
   | .realize outputs =>
     let desired := s.desired ++ diff outputs s.desired
     match s.mode with
@@ -165,6 +173,7 @@ theorem handle_unchanged {fuel : Nat} {s : Session α} {req : Request α}
   cases req with
   | query _ => simp [handle] at h
   | administer => rfl
+  | override => rfl
   | realize outputs =>
     simp only [handle] at h ⊢
     repeat' split
@@ -176,6 +185,7 @@ theorem refused_iff_not_forwarded {fuel : Nat} {s : Session α} {req : Request �
   cases req with
   | query _ => simp [handle, forwards]
   | administer => simp [handle, forwards]
+  | override => simp [handle, forwards]
   | realize outputs =>
     simp only [handle, forwards]
     repeat' split
@@ -189,6 +199,7 @@ theorem handle_monotone {fuel : Nat} {s : Session α} {req : Request α} :
   · cases req with
     | query _ => simpa [handle] using hd
     | administer => simp [handle] at hok
+    | override => simp [handle] at hok
     | realize outputs =>
       have h : handle g fuel s (.realize outputs) =
           (.ok, (handle g fuel s (.realize outputs)).2) := by
@@ -205,6 +216,7 @@ theorem handle_consistent {fuel : Nat} {s : Session α} {req : Request α}
   · cases req with
     | query _ => simpa [handle] using consistent
     | administer => simp [handle] at hok
+    | override => simp [handle] at hok
     | realize outputs =>
       have h : handle g fuel s (.realize outputs) =
           (.ok, (handle g fuel s (.realize outputs)).2) := by

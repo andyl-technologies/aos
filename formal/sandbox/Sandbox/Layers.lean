@@ -2,8 +2,9 @@
 # Writable layers, snapshots, and forks
 
 A sandbox's root filesystem is a read-only base image under an overlay. What
-the sandbox owns is its *image*: the overlay's upper layer and the store roots
-that layer was written against. A snapshot keeps a copy of the image, a
+the sandbox owns is its *image*: the overlay's upper layer together with the
+workspace directory mounted at `/work`, and the store roots they were written
+against. Secrets, cache layers, and attachments are not part of the image. A snapshot keeps a copy of the image, a
 restore puts a snapshot's image back, and a fork starts a new sandbox from a
 copy of the image. `Lifecycle` decides when each is allowed; this module says
 what each does.
@@ -20,7 +21,7 @@ long as it exists. The base image is a store path and is rooted the same way.
 * a restore's roots are already pinned, so it needs no realization and cannot
   lose a path to the garbage collector (`restore_pinned`);
 * only a store update pins a path that was not pinned before
-  (`pinned_step`); and
+  (`pinned_step`), and a workspace seed pins nothing (`create_pinned`); and
 * a fork's image and pins come from its parent (`fork_pinned`), so the child's
   roots are registered while the parent's still hold the same paths.
 -/
@@ -87,6 +88,13 @@ def run (b : Box κ α) : List (Op κ α) → Option (Box κ α)
 /-- The child of a fork: the parent's base and image, and no snapshots. -/
 def fork (b : Box κ α) : Box κ α :=
   { base := b.base, image := b.image, snapshots := fun _ => none }
+
+/-- A new sandbox: a base image and a writable layer holding the workspace
+seed, with no store roots yet. The seed is copied in once at creation from a
+tree the client streams to the daemon; nothing refers to its source
+afterwards. -/
+def create (base : α) (seeded : κ) : Box κ α :=
+  { base := base, image := { upper := seeded, roots := [] }, snapshots := fun _ => none }
 
 /-- A path one of the sandbox's GC-root directories holds: the base image, a
 current root, or a snapshot's root. -/
@@ -233,6 +241,10 @@ theorem pinned_step {b b' : Box κ α} {op : Op κ α} {r : α} (h : step b op =
         · simp [same] at taken
         · simp only [same, ite_false] at taken
           exact .inl (.inr (.inr ⟨m, image, taken, hr⟩))
+
+/-- A seed pins nothing: a new sandbox holds only its base image. -/
+theorem create_pinned {base r : α} {seeded : κ} : Pinned (create base seeded) r ↔ r = base := by
+  simp [Pinned, create]
 
 /-- A fork starts from its parent's image. -/
 theorem fork_image (b : Box κ α) : (fork b).image = b.image ∧ (fork b).base = b.base :=
