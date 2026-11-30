@@ -1,13 +1,14 @@
 //! Handles hub cache retention commands and their domain-specific request validation.
 
-use crate::cli::HubCacheRetentionCmd;
-use crate::commands::hub::cache::mutation::cache_plan_mutation;
+use crate::cli::{
+    HubCacheRetentionCmd, HubCacheRetentionRefreshAllCmd, HubCacheRetentionRefreshCmd,
+    HubCacheRetentionRemoveCmd, HubCacheRetentionSetCmd,
+};
+use crate::commands::hub::cache::mutation::{apply_cache_mutation, plan_cache_mutation};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::{parse_duration_seconds, sorted_unique};
-use crate::commands::hub::mutation::{
-    new_idempotency_key, required_plan_version, topology_operation_mutation, topology_read,
-};
-use anyhow::{Context as _, Result};
+use crate::commands::hub::mutation::{topology_operation_apply, topology_plan, topology_read};
+use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 
@@ -16,6 +17,7 @@ use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 /// # Errors
 ///
 /// Returns an error if no selector is supplied or the removal-grace duration is invalid.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn retention_spec(
     current_catalog: bool,
     channels: &[String],
@@ -96,141 +98,165 @@ pub(super) async fn cache_retention(
             )
             .await
         }
-        HubCacheRetentionCmd::Set {
-            access,
-            cache,
-            registry,
-            current_catalog,
-            channels,
-            all_channel_targets,
-            recent_releases,
-            recent_include_prereleases,
-            releases,
-            semver,
-            semver_include_prereleases,
-            all_releases,
-            removal_grace,
-            mutation,
-        } => {
-            if mutation.plan_id.is_some() {
-                return cache_plan_mutation::<_, hub_types::RetentionSubscriptionResponse>(
-                    printer,
-                    access,
-                    cache,
-                    HubTopologyMethod::PlanSetRetentionSubscription,
-                    HubTopologyMethod::SetRetentionSubscription,
-                    &hub_types::PlanRetentionSubscriptionRequest::default(),
-                    mutation,
-                )
-                .await;
-            }
-            let registry = registry
-                .as_ref()
-                .context("retention set requires --registry when creating a plan")?;
-            let desired = retention_spec(
-                *current_catalog,
+        HubCacheRetentionCmd::Set { command } => match command {
+            HubCacheRetentionSetCmd::Plan {
+                request,
+                cache,
+                registry,
+                current_catalog,
                 channels,
-                *all_channel_targets,
-                *recent_releases,
-                *recent_include_prereleases,
+                all_channel_targets,
+                recent_releases,
+                recent_include_prereleases,
                 releases,
-                semver.as_deref(),
-                *semver_include_prereleases,
-                *all_releases,
-                removal_grace.as_deref(),
-            )?;
-            cache_plan_mutation::<_, hub_types::RetentionSubscriptionResponse>(
-                printer,
-                access,
-                cache,
-                HubTopologyMethod::PlanSetRetentionSubscription,
-                HubTopologyMethod::SetRetentionSubscription,
-                &hub_types::PlanRetentionSubscriptionRequest {
-                    cache_id: cache.clone(),
-                    registry_id: registry.clone(),
-                    desired: Some(desired),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-            )
-            .await
-        }
-        HubCacheRetentionCmd::Remove {
-            access,
-            cache,
-            registry,
-            mutation,
-        } => {
-            cache_plan_mutation::<_, hub_types::DeleteTopologyResourceResponse>(
-                printer,
-                access,
-                cache,
-                HubTopologyMethod::PlanDeleteRetentionSubscription,
-                HubTopologyMethod::DeleteRetentionSubscription,
-                &hub_types::PlanDeleteRetentionSubscriptionRequest {
-                    cache_id: cache.clone(),
-                    registry_id: registry.clone(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-            )
-            .await
-        }
-        HubCacheRetentionCmd::Refresh {
-            access,
-            cache,
-            registry,
-            mutation,
-            operation,
-        } => {
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "retention refresh")?;
+                semver,
+                semver_include_prereleases,
+                all_releases,
+                removal_grace,
+                if_version,
+            } => {
+                let desired = retention_spec(
+                    *current_catalog,
+                    channels,
+                    *all_channel_targets,
+                    *recent_releases,
+                    *recent_include_prereleases,
+                    releases,
+                    semver.as_deref(),
+                    *semver_include_prereleases,
+                    *all_releases,
+                    removal_grace.as_deref(),
+                )?;
+                plan_cache_mutation(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanSetRetentionSubscription,
+                    &hub_types::PlanRetentionSubscriptionRequest {
+                        cache_id: cache.clone(),
+                        registry_id: registry.clone(),
+                        desired: Some(desired),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
             }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            match registry {
-                Some(registry) => {
-                    topology_operation_mutation(
-                        printer,
-                        &client,
-                        HubTopologyMethod::PlanRefreshRetentionSubscription,
-                        HubTopologyMethod::RefreshRetentionSubscription,
-                        &hub_types::PlanRefreshRetentionSubscriptionRequest {
-                            cache_id: cache.clone(),
-                            registry_id: registry.clone(),
-                            expected_resource_version: mutation
-                                .if_version
-                                .clone()
-                                .unwrap_or_default(),
-                            idempotency_key: new_idempotency_key(),
-                        },
-                        mutation,
-                        operation,
-                    )
-                    .await
-                }
-                None => {
-                    topology_operation_mutation(
-                        printer,
-                        &client,
-                        HubTopologyMethod::PlanRefreshAllRetention,
-                        HubTopologyMethod::RefreshAllRetention,
-                        &hub_types::PlanRefreshAllRetentionRequest {
-                            cache_id: cache.clone(),
-                            expected_resource_version: mutation
-                                .if_version
-                                .clone()
-                                .unwrap_or_default(),
-                            idempotency_key: new_idempotency_key(),
-                        },
-                        mutation,
-                        operation,
-                    )
-                    .await
-                }
+            HubCacheRetentionSetCmd::Apply(apply) => {
+                apply_cache_mutation::<hub_types::RetentionSubscriptionResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::SetRetentionSubscription,
+                )
+                .await
             }
-        }
+        },
+        HubCacheRetentionCmd::Remove { command } => match command {
+            HubCacheRetentionRemoveCmd::Plan {
+                request,
+                cache,
+                registry,
+                if_version,
+            } => {
+                plan_cache_mutation(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanDeleteRetentionSubscription,
+                    &hub_types::PlanDeleteRetentionSubscriptionRequest {
+                        cache_id: cache.clone(),
+                        registry_id: registry.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
+            }
+            HubCacheRetentionRemoveCmd::Apply(apply) => {
+                apply_cache_mutation::<hub_types::DeleteTopologyResourceResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::DeleteRetentionSubscription,
+                )
+                .await
+            }
+        },
+        HubCacheRetentionCmd::Refresh { command } => match command {
+            HubCacheRetentionRefreshCmd::Plan {
+                request,
+                cache,
+                registry,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "retention refresh requires a non-empty --if-version"
+                );
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanRefreshRetentionSubscription,
+                    &hub_types::PlanRefreshRetentionSubscriptionRequest {
+                        cache_id: cache.clone(),
+                        registry_id: registry.clone(),
+                        expected_resource_version: if_version.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubCacheRetentionRefreshCmd::Apply(apply) => {
+                let client =
+                    hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref())
+                        .await?;
+                topology_operation_apply(
+                    printer,
+                    &client,
+                    HubTopologyMethod::RefreshRetentionSubscription,
+                    apply,
+                )
+                .await
+            }
+        },
+        HubCacheRetentionCmd::RefreshAll { command } => match command {
+            HubCacheRetentionRefreshAllCmd::Plan {
+                request,
+                cache,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "retention refresh-all requires a non-empty --if-version"
+                );
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanRefreshAllRetention,
+                    &hub_types::PlanRefreshAllRetentionRequest {
+                        cache_id: cache.clone(),
+                        expected_resource_version: if_version.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubCacheRetentionRefreshAllCmd::Apply(apply) => {
+                let client =
+                    hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref())
+                        .await?;
+                topology_operation_apply(
+                    printer,
+                    &client,
+                    HubTopologyMethod::RefreshAllRetention,
+                    apply,
+                )
+                .await
+            }
+        },
         HubCacheRetentionCmd::Explain {
             access,
             cache,

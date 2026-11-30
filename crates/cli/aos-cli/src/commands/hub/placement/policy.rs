@@ -1,17 +1,17 @@
 //! Handles hub placement policy commands and their domain-specific request validation.
 
-use crate::cli::HubPlacementPolicyCmd;
+use crate::cli::{HubPlacementPolicyCmd, HubPlacementPolicyMutationCmd};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_generation_ref;
-use crate::commands::hub::mutation::apply_topology_plan;
 use crate::commands::hub::mutation::{
-    new_idempotency_key, required_plan_version, topology_mutation, topology_read,
+    apply_topology_plan, topology_apply, topology_plan, topology_read,
 };
 use crate::commands::hub::route::surface_message;
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 
+#[allow(clippy::too_many_arguments)]
 fn placement_policy_spec(
     kind: &str,
     members: &[String],
@@ -218,138 +218,126 @@ pub(in crate::commands::hub) async fn placement_policy(
             )
             .await
         }
-        HubPlacementPolicyCmd::Create {
-            access,
-            surface,
-            policy,
-            kind,
-            members,
-            local_boundary,
-            local,
-            remote,
-            ranges,
-            complete_fallback,
-            allow_remote_fallback,
-            retry_on,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if mutation.plan_id.is_some() {
-                return topology_mutation(
+        HubPlacementPolicyCmd::Create { command } => match command {
+            HubPlacementPolicyMutationCmd::Plan {
+                request,
+                surface,
+                policy,
+                kind,
+                members,
+                local_boundary,
+                local,
+                remote,
+                ranges,
+                complete_fallback,
+                allow_remote_fallback,
+                retry_on,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "placement-policy creation requires a non-empty --if-version"
+                );
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanCreatePlacementPolicy,
+                    &hub_types::PlanPlacementPolicyMutationRequest {
+                        surface: Some(surface_message(surface)?),
+                        policy_id: policy.clone(),
+                        name: policy.clone(),
+                        desired: Some(placement_policy_spec(
+                            kind,
+                            members,
+                            local_boundary.as_ref(),
+                            local,
+                            remote,
+                            ranges,
+                            complete_fallback,
+                            *allow_remote_fallback,
+                            retry_on,
+                        )?),
+                        expected_resource_version: Some(if_version.clone()),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubPlacementPolicyMutationCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::PlacementPolicyResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::CreatePlacementPolicy,
-                    &hub_types::PlanPlacementPolicyMutationRequest::default(),
-                    mutation,
+                    apply,
                     apply_topology_plan,
                 )
-                .await;
+                .await
             }
-            let kind = kind
-                .as_deref()
-                .context("placement-policy create requires --kind when creating a plan")?;
-            let expected_resource_version =
-                required_plan_version(mutation, "placement-policy creation")?.to_string();
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::PlacementPolicyResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanCreatePlacementPolicy,
-                HubTopologyMethod::CreatePlacementPolicy,
-                &hub_types::PlanPlacementPolicyMutationRequest {
-                    surface: Some(surface_message(surface)?),
-                    policy_id: policy.clone(),
-                    name: policy.clone(),
-                    desired: Some(placement_policy_spec(
-                        kind,
-                        members,
-                        local_boundary.as_ref(),
-                        local,
-                        remote,
-                        ranges,
-                        complete_fallback,
-                        *allow_remote_fallback,
-                        retry_on,
-                    )?),
-                    expected_resource_version: Some(expected_resource_version),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
-        HubPlacementPolicyCmd::Revise {
-            access,
-            surface,
-            policy,
-            kind,
-            members,
-            local_boundary,
-            local,
-            remote,
-            ranges,
-            complete_fallback,
-            allow_remote_fallback,
-            retry_on,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if mutation.plan_id.is_some() {
-                return topology_mutation(
+        },
+        HubPlacementPolicyCmd::Revise { command } => match command {
+            HubPlacementPolicyMutationCmd::Plan {
+                request,
+                surface,
+                policy,
+                kind,
+                members,
+                local_boundary,
+                local,
+                remote,
+                ranges,
+                complete_fallback,
+                allow_remote_fallback,
+                retry_on,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "placement-policy revision requires a non-empty --if-version"
+                );
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanRevisePlacementPolicy,
+                    &hub_types::PlanPlacementPolicyMutationRequest {
+                        surface: Some(surface_message(surface)?),
+                        policy_id: policy.clone(),
+                        name: String::new(),
+                        desired: Some(placement_policy_spec(
+                            kind,
+                            members,
+                            local_boundary.as_ref(),
+                            local,
+                            remote,
+                            ranges,
+                            complete_fallback,
+                            *allow_remote_fallback,
+                            retry_on,
+                        )?),
+                        expected_resource_version: Some(if_version.clone()),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubPlacementPolicyMutationCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::PlacementPolicyRevisionResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::RevisePlacementPolicy,
-                    &hub_types::PlanPlacementPolicyMutationRequest::default(),
-                    mutation,
+                    apply,
                     apply_topology_plan,
                 )
-                .await;
+                .await
             }
-            let kind = kind
-                .as_deref()
-                .context("placement-policy revise requires --kind when creating a plan")?;
-            let expected_resource_version =
-                required_plan_version(mutation, "placement-policy revision")?.to_string();
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::PlacementPolicyRevisionResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanRevisePlacementPolicy,
-                HubTopologyMethod::RevisePlacementPolicy,
-                &hub_types::PlanPlacementPolicyMutationRequest {
-                    surface: Some(surface_message(surface)?),
-                    policy_id: policy.clone(),
-                    name: String::new(),
-                    desired: Some(placement_policy_spec(
-                        kind,
-                        members,
-                        local_boundary.as_ref(),
-                        local,
-                        remote,
-                        ranges,
-                        complete_fallback,
-                        *allow_remote_fallback,
-                        retry_on,
-                    )?),
-                    expected_resource_version: Some(expected_resource_version),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
+        },
         HubPlacementPolicyCmd::Test {
             access,
             surface,
