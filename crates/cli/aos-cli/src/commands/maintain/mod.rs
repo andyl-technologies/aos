@@ -1,5 +1,6 @@
 //! Local foreground package-maintenance controller and process-boundary renderer.
 
+mod advisory;
 mod confinement;
 mod discovery;
 mod git;
@@ -353,6 +354,7 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
         }
         Some(MaintainCommand::ObservePr(command)) => observe_pr_command(args, command).await,
         Some(MaintainCommand::Handoff(command)) => handoff_command(cli, args, command, printer),
+        Some(MaintainCommand::Advisory(command)) => advisory::run(cli, args, command, printer),
     }
 }
 
@@ -3763,6 +3765,7 @@ fn command_name(args: &MaintainArgs) -> &'static str {
         Some(MaintainCommand::PublishPr(_)) => "publish-pr",
         Some(MaintainCommand::ObservePr(_)) => "observe-pr",
         Some(MaintainCommand::Handoff(_)) => "handoff",
+        Some(MaintainCommand::Advisory(command)) => advisory::command_name(command),
     }
 }
 
@@ -3792,6 +3795,7 @@ fn activity_label(args: &MaintainArgs) -> Option<&'static str> {
         | MaintainCommand::Commit(_)
         | MaintainCommand::PreparePr(_)
         | MaintainCommand::Handoff(_) => None,
+        MaintainCommand::Advisory(command) => advisory::activity_label(command),
     }
 }
 

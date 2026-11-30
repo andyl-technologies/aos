@@ -75,6 +75,8 @@ pub enum MaintainCommand {
     ObservePr(MaintainObservePrArgs),
     /// Record the observed protected merge as ready for release consumption
     Handoff(MaintainHandoffArgs),
+    /// Inspect and verify dependency advisories, native inventory, and release dispositions
+    Advisory(MaintainAdvisoryArgs),
 }
 
 #[derive(Args)]
@@ -423,6 +425,97 @@ pub enum MaintainAgentMode {
     Local,
 }
 
+#[derive(Args)]
+pub struct MaintainAdvisoryArgs {
+    #[command(subcommand)]
+    pub command: MaintainAdvisoryCommand,
+}
+
+#[derive(Subcommand)]
+pub enum MaintainAdvisoryCommand {
+    /// Summarize advisory snapshot freshness, native inventory, exceptions, and cached findings
+    Status(MaintainAdvisoryStatusArgs),
+    /// Run live advisory freshness, exception, native-inventory, and gate verification
+    Check(MaintainAdvisoryCheckArgs),
+    /// Recompute native inventory versions and patch SHA-256 digests from repository files
+    RefreshInventory(MaintainAdvisoryRefreshInventoryArgs),
+    /// Generate a canonical release advisory-disposition.json bound to a plan and SBOM
+    GenerateDisposition(MaintainAdvisoryGenerateDispositionArgs),
+    /// Verify an existing advisory-disposition.json offline against a plan and SBOM
+    VerifyDisposition(MaintainAdvisoryVerifyDispositionArgs),
+}
+
+#[derive(Args)]
+pub struct MaintainAdvisoryStatusArgs {
+    /// Override the evaluation UTC calendar date (YYYY-MM-DD)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub today: Option<String>,
+}
+
+#[derive(Args)]
+pub struct MaintainAdvisoryCheckArgs {
+    /// Override the evaluation UTC calendar date (YYYY-MM-DD)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub today: Option<String>,
+
+    /// Run offline checks only without invoking `nix-build -A checks.advisories`
+    #[arg(long)]
+    pub offline: bool,
+}
+
+#[derive(Args)]
+pub struct MaintainAdvisoryRefreshInventoryArgs {
+    /// Report native inventory drift and fail without modifying files
+    #[arg(long)]
+    pub check: bool,
+}
+
+#[derive(Args)]
+pub struct MaintainAdvisoryGenerateDispositionArgs {
+    /// Path to the canonical release plan JSON
+    #[arg(long, value_name = "PLAN_JSON")]
+    pub plan: PathBuf,
+
+    /// Path to the canonical SPDX release SBOM JSON
+    #[arg(long, value_name = "SBOM_SPDX_JSON")]
+    pub sbom: PathBuf,
+
+    /// Destination path for the canonical advisory-disposition.json
+    #[arg(long, value_name = "PATH")]
+    pub output: PathBuf,
+
+    /// Override the evaluation UTC calendar date (YYYY-MM-DD)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub today: Option<String>,
+
+    /// Optional external OSV scan report JSON to merge into the disposition
+    #[arg(long, value_name = "PATH")]
+    pub osv_report: Option<PathBuf>,
+
+    /// Allow writing a draft disposition even when unresolved advisories remain
+    #[arg(long)]
+    pub allow_unresolved: bool,
+
+    /// Authority identifier recorded in the generated disposition
+    #[arg(long, default_value = "release-security-review", value_name = "ID")]
+    pub authority: String,
+}
+
+#[derive(Args)]
+pub struct MaintainAdvisoryVerifyDispositionArgs {
+    /// Path to the canonical release plan JSON
+    #[arg(long, value_name = "PLAN_JSON")]
+    pub plan: PathBuf,
+
+    /// Path to the canonical SPDX release SBOM JSON
+    #[arg(long, value_name = "SBOM_SPDX_JSON")]
+    pub sbom: PathBuf,
+
+    /// Path to the advisory-disposition.json to verify
+    #[arg(long, value_name = "PATH")]
+    pub disposition: PathBuf,
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser as _;
@@ -679,6 +772,76 @@ mod tests {
                 "CVE-2026-0001"
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn advisory_subcommands_parse_cleanly() {
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "advisory",
+                "status",
+                "--today",
+                "2026-10-22"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "advisory",
+                "check",
+                "--offline",
+                "--today",
+                "2026-10-22"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "advisory",
+                "refresh-inventory",
+                "--check"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "advisory",
+                "generate-disposition",
+                "--plan",
+                "plan.json",
+                "--sbom",
+                "sbom.spdx.json",
+                "--output",
+                "advisory-disposition.json",
+                "--osv-report",
+                "osv.json",
+                "--allow-unresolved"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "advisory",
+                "verify-disposition",
+                "--plan",
+                "plan.json",
+                "--sbom",
+                "sbom.spdx.json",
+                "--disposition",
+                "advisory-disposition.json"
+            ])
+            .is_ok()
         );
     }
 }
