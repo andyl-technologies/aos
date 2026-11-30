@@ -52,6 +52,130 @@ def provider_timings(root):
     print(json.dumps({"controlledProviderTimings": result}), flush=True)
 
 
+OVERLOAD_DEFAULTS = {
+    # Fleet-shaped load against the hybrid fleet's eight-slot pool. A stages
+    # small objects; B joins with 16 MiB four-part Content. Two chains per
+    # publisher stand for the background completion page and final barrier.
+    "AOS_DIRECT_QUEUE_CAPACITY": "8",
+    "AOS_DIRECT_OVERLOAD_SECONDS": "240",
+    "AOS_DIRECT_OVERLOAD_B_START_SECONDS": "60",
+    "AOS_DIRECT_OVERLOAD_A_PIPELINES": "24",
+    "AOS_DIRECT_OVERLOAD_A_CONTENT_PERCENT": "5",
+    "AOS_DIRECT_OVERLOAD_B_PIPELINES": "16",
+    # Three objects per chain pass six foreground acquisitions in one window,
+    # about as many as a Complete's reserve, promote copies and closure.
+    "AOS_DIRECT_OVERLOAD_CHAIN_OBJECTS": "3",
+    # Fleet foreground slots turned over about every 300-400 ms although its
+    # S3 answered in about 50 ms; this latency reproduces that slot service
+    # time. The shared link makes a 16 MiB verification read take tens of
+    # seconds under B's uploads, as the fleet's whole-object reads did.
+    "AOS_DIRECT_QUEUE_PROVIDER_MILLIS": "300",
+    "AOS_DIRECT_OVERLOAD_LINK_BYTES_PER_SECOND": str(16 * 1024 * 1024),
+}
+
+# Waits and holds of the shared provider pool, plus work done under a slot.
+OVERLOAD_PHASES = (
+    "provider_foreground_capacity", "provider_metadata_capacity", "provider_bulk_capacity",
+    "provider_foreground_hold", "provider_metadata_hold", "provider_bulk_hold",
+    "slot_preparation", "stage_manifest", "stage_begin", "provider_response_headers",
+)
+
+# Refusal reasons that mean a fixed request window ran out while waiting.
+EXPIRY_REASONS = ("permission_expired", "invocation_expired", "logical_expired", "lease_window")
+
+
+def percentiles(values):
+    """Summarizes one sample list as count, median and p95 milliseconds."""
+    if not values:
+        return None
+    values = sorted(values)
+    return {"n": len(values), "p50": values[len(values) // 2], "p95": values[int(.95 * (len(values) - 1))]}
+
+
+def overload_report(root, window_seconds=15):
+    """Buckets Worker timings, refusals and client controls into time windows.
+
+    The Worker log has no clock; the driver's one-second ticks anchor each line.
+    Returns True when no fixed request window expired during the run.
+    """
+    log = root / "queue/runtime.private.log"
+    summary = json.loads((root / "queue/overload-summary.json").read_text())
+    windows = {}
+    refusals = {}
+    now = 0
+
+    def window(at_millis):
+        return windows.setdefault(at_millis // (window_seconds * 1000), {
+            "timings": {phase: [] for phase in OVERLOAD_PHASES}, "failedTimings": {}, "refusals": {},
+            "controls": {}, "closes": 0, "controlFailures": {}})
+
+    for line in log.read_text(errors="replace").splitlines():
+        tick = re.match(r"direct_overload_tick elapsed_millis=(\d+)", line)
+        if tick:
+            now = int(tick.group(1))
+            continue
+        timing = re.match(r"direct_stage_timing phase=(\w+) elapsed_millis=(\d+) success=(\w+)", line)
+        if timing:
+            phase, elapsed, success = timing.groups()
+            if success != "true":
+                failed = window(now)["failedTimings"]
+                failed[phase] = failed.get(phase, 0) + 1
+            elif phase in OVERLOAD_PHASES:
+                window(now)["timings"][phase].append(int(elapsed))
+            continue
+        refused = re.match(r"(\w+_refused)((?: (?:phase|reason)=\w+)*)", line)
+        if refused:
+            key = refused.group(1) + refused.group(2)
+            for counts in (window(now)["refusals"], refusals):
+                counts[key] = counts.get(key, 0) + 1
+
+    for row in summary["rows"]:
+        current = window(row["at"] + row["millis"])
+        key = f'{row["publisher"]}.{row["action"]}'
+        if not row["ok"]:
+            current["controlFailures"][key] = current["controlFailures"].get(key, 0) + 1
+            continue
+        current["controls"].setdefault(key, []).append(row["millis"])
+        if row["action"] == "close":
+            current["closes"] += 1
+
+    print(f"Overload profile: {json.dumps({key: value for key, value in summary.items() if key not in ('rows',)})}",
+          flush=True)
+    report = []
+    for index in sorted(windows):
+        current = windows[index]
+        row = {"t": index * window_seconds, "closesPerSecond": round(current["closes"] / window_seconds, 2)}
+        row.update({phase: stats for phase, values in current["timings"].items()
+                    if (stats := percentiles(values))})
+        for action in ("A.begin", "A.close", "A.chain", "B.begin", "B.close", "B.chain"):
+            if stats := percentiles(current["controls"].get(action, [])):
+                row["control." + action] = stats
+        for name in ("failedTimings", "refusals", "controlFailures"):
+            if current[name]:
+                row[name] = current[name]
+        report.append(row)
+        print(json.dumps(row), flush=True)
+
+    rows = summary["rows"]
+    expired = {key: count for key, count in refusals.items() if any(reason in key for reason in EXPIRY_REASONS)}
+    totals = {
+        "closes": sum(row["ok"] and row["action"] == "close" for row in rows),
+        "controlFailures": sum(not row["ok"] for row in rows),
+        "chains": sum(row["action"] == "chain" for row in rows),
+        "chainFailures": sum(row["action"] == "chain" and not row["ok"] for row in rows),
+        "refusals": refusals, "expiryRefusals": sum(expired.values()),
+        "foregroundWait": percentiles([value for current in windows.values()
+                                       for value in current["timings"]["provider_foreground_capacity"]]),
+    }
+    passed = totals["expiryRefusals"] == 0 and totals["controlFailures"] == 0
+    totals["verdict"] = "pass" if passed else (
+        "fail: fixed request windows expired under load" if totals["expiryRefusals"] or totals["chainFailures"]
+        else "fail: controls refused")
+    (root / "overload-report.json").write_text(json.dumps({"windows": report, "totals": totals}, indent=2) + "\n")
+    print(json.dumps({"overloadTotals": totals}), flush=True)
+    return passed
+
+
 def run_phase(label, arguments, root, results, *, environment=None, timeout=180):
     """Bounds a process group and reports only elapsed time and test counts."""
     log = root / (label + ".log")
@@ -94,7 +218,8 @@ def run_phase(label, arguments, root, results, *, environment=None, timeout=180)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scope", nargs="?", choices=("all", "unit", "runtime", "paired", "queue", "stress"), default="all")
+    parser.add_argument("scope", nargs="?", choices=("all", "unit", "runtime", "paired", "queue", "stress", "overload"),
+                        default="all")
     parser.add_argument("--timeout", type=int, default=180,
                         help="deadline in seconds for each test phase (default: 180)")
     parser.add_argument("--keep", action="store_true", help="retain private logs on success too")
@@ -128,7 +253,7 @@ def main():
             if any(sum(row["passed"] for row in phase["tests"]) == 0 for phase in results):
                 raise CheckFailure("a unit test filter selected no tests")
 
-        if args.scope in ("all", "runtime", "paired", "queue", "stress"):
+        if args.scope in ("all", "runtime", "paired", "queue", "stress", "overload"):
             environment = dict(os.environ)
             # This cheap profile preserves the code and feature set but avoids
             # whole-program release LTO on every edit. Cold dependencies compile
@@ -164,13 +289,21 @@ def main():
                     # the queue scope keeps the minimal three-slot pool.
                     AOS_DIRECT_QUEUE_CAPACITY=os.environ.get("AOS_DIRECT_QUEUE_CAPACITY", "8"),
                 )
-            if args.scope not in ("queue", "stress"):
+            overload_seconds = 0
+            if args.scope == "overload":
+                # Explicit environment values override each fleet-shaped default.
+                runtime_environment.update({name: os.environ.get(name, value)
+                                            for name, value in OVERLOAD_DEFAULTS.items()})
+                runtime_environment["AOS_DIRECT_QUEUE_PROFILE"] = "overload"
+                overload_seconds = int(runtime_environment["AOS_DIRECT_OVERLOAD_SECONDS"])
+                runtime_environment["AOS_DIRECT_QUEUE_DEADLINE_SECONDS"] = str(overload_seconds + 120)
+            if args.scope not in ("queue", "stress", "overload"):
                 run_phase("guard-restarts", ["node", "pkgs/tools/aos-hub-direct-guard-e2e.mjs", str(root / "guards")],
                           root, results, environment=runtime_environment, timeout=args.timeout)
             connected = ("actual_cross_binding_copy_and_cold_terminal_replay" if args.scope == "paired"
                          else "actual_native_copy_guard_issuer_and_cold_terminal_replay")
             connected_cargo = cargo
-            if args.scope in ("queue", "stress"):
+            if args.scope in ("queue", "stress", "overload"):
                 connected = "actual_signed_uploads_drain_verification_queues"
                 connected_cargo = [argument for argument in cargo if argument != "--lib"]
                 connected_cargo += ["--bin", "aos-hub-authority-bootstrap"]
@@ -178,11 +311,14 @@ def main():
                           root, results, environment=runtime_environment, timeout=600)
             run_phase("native-worker-provider", connected_cargo + ["-p", "aos-hub-native",
                       connected, "--", "--ignored", "--test-threads=1"],
-                      root, results, environment=runtime_environment, timeout=args.timeout)
+                      root, results, environment=runtime_environment,
+                      timeout=max(args.timeout, overload_seconds + 180))
             # An ignored/misspelled filter must never silently produce a pass.
             if sum(row["passed"] for row in results[-1]["tests"]) != 1:
                 raise CheckFailure("connected integration test did not run exactly once")
             provider_timings(root)
+            if args.scope == "overload" and not overload_report(root):
+                raise CheckFailure("overload: fixed request windows expired")
             queue_summary = root / "queue/queue-summary.json"
             if queue_summary.exists():
                 summary = json.loads(queue_summary.read_text())

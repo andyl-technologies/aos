@@ -418,7 +418,7 @@ async fn execute_stage_observed_inner(
             | Action::CompleteDestination { .. }
             | Action::VerifyClosedStage { .. }
     ) {
-        load_manifest(env, &turn)
+        timed(TimingPhase::StageManifest, load_manifest(env, &turn))
             .await
             .map_err(|error| diagnostics::at(Phase::Manifest, error))?
     } else {

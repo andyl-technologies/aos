@@ -131,7 +131,10 @@ async fn actual_signed_uploads_drain_verification_queues() {
     assert!(receipt.binding_hydrated);
     private_file(&root.join("hydrated"), b"ready");
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(150);
+    // The development overload profile runs a timed load longer than the drain.
+    let runtime_seconds = std::env::var("AOS_DIRECT_QUEUE_DEADLINE_SECONDS")
+        .map_or(150, |value| value.parse().unwrap());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(runtime_seconds);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;

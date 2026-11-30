@@ -149,6 +149,7 @@ pub(crate) fn split(mut permit: Permit) -> Result<(Permit, Permit)> {
         pool: Rc::clone(&permit.pool),
         count: 1,
         class: Class::Bulk,
+        acquired_millis: permit.acquired_millis,
     };
     Ok((permit, source))
 }

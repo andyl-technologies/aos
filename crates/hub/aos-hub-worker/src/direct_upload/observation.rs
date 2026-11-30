@@ -203,6 +203,8 @@ pub(crate) enum TimingPhase {
     ProviderResponseHeaders,
     ProviderResponseBody,
     StageTerminal,
+    SlotPreparation,
+    StageManifest,
 }
 
 /// Observes a boundary without changing its result or dispatch eligibility.
@@ -237,6 +239,8 @@ pub(crate) async fn timed<T, E>(
             TimingPhase::ProviderResponseHeaders => "provider_response_headers",
             TimingPhase::ProviderResponseBody => "provider_response_body",
             TimingPhase::StageTerminal => "stage_terminal",
+            TimingPhase::SlotPreparation => "slot_preparation",
+            TimingPhase::StageManifest => "stage_manifest",
         };
         worker::console_log!(
             "direct_stage_timing phase={} elapsed_millis={} success={}",

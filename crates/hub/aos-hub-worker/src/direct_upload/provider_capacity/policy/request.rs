@@ -49,6 +49,13 @@ where
     };
 
     fresh()?;
+    #[cfg(target_arch = "wasm32")]
+    let prepared = crate::direct_upload::observation::timed(
+        crate::direct_upload::observation::TimingPhase::SlotPreparation,
+        prepare(),
+    )
+    .await?;
+    #[cfg(not(target_arch = "wasm32"))]
     let prepared = prepare().await?;
     fresh()?;
     Ok((permit, prepared))

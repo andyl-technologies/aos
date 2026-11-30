@@ -39,6 +39,32 @@ const xml = body => new Response(body, { headers: { "content-type": "application
 const uploads = new Map(), objects = new Map();
 const counters = { signatures: 0, creates: 0, parts: 0, completes: 0, reads: 0 };
 
+// The overload profile replaces the drain checks with a timed two-publisher
+// load, so it also accepts a slower provider than the drain profile does.
+const overloadProfile = process.env.AOS_DIRECT_QUEUE_PROFILE === "overload";
+
+function integerEnvironment(name, fallback, minimum, maximum) {
+  const value = Number(process.env[name] ?? fallback);
+  assert(Number.isInteger(value) && value >= minimum && value <= maximum, `${name} out of range`);
+  return value;
+}
+
+// Object bodies share one emulated provider link. Each transfer is charged its
+// bytes at the link rate divided among the transfers active when it starts,
+// which approximates a slower shared S3 endpoint than the in-memory fixture.
+const linkBytesPerSecond = integerEnvironment("AOS_DIRECT_OVERLOAD_LINK_BYTES_PER_SECOND", 0, 0, 2 ** 40);
+let linkTransfers = 0;
+
+async function chargeLink(bytes) {
+  if (!linkBytesPerSecond || bytes === 0) return;
+  linkTransfers++;
+  try {
+    await pause(Math.ceil(bytes * linkTransfers / linkBytesPerSecond * 1000));
+  } finally {
+    linkTransfers--;
+  }
+}
+
 function authenticate(request, url, body) {
   const signature = url.searchParams.get("X-Amz-Signature");
   const credential = url.searchParams.get("X-Amz-Credential")?.split("/");
@@ -72,8 +98,9 @@ async function provider(request) {
   assert(body.length <= 16 * 1024 * 1024);
   authenticate(request, url, body);
   const latency = Number(process.env.AOS_DIRECT_QUEUE_PROVIDER_MILLIS ?? 0);
-  assert(Number.isInteger(latency) && latency >= 0 && latency <= 250);
+  assert(Number.isInteger(latency) && latency >= 0 && latency <= (overloadProfile ? 5000 : 250));
   if (latency) await pause(latency);
+  await chargeLink(body.length);
   const key = decodeURIComponent(url.pathname.replace(/^\/fixture-bucket\//, ""));
   assert(key.startsWith(b.staging_prefix + "/"), "provider escaped private fixture namespace");
   if (request.method === "POST" && url.searchParams.has("uploads")) {
@@ -115,13 +142,19 @@ async function provider(request) {
     if (!object) return new Response(null, { status: 404 });
     assert.equal(request.headers.get("if-match"), object.etag);
     counters.reads++;
+    if (request.method === "GET") await chargeLink(object.bytes.length);
     return new Response(request.method === "HEAD" ? null : object.bytes,
       { headers: { etag: object.etag, "content-length": String(object.bytes.length) } });
   }
   throw new Error("unexpected provider operation");
 }
 
+// The fleet issuer is Native with PostgreSQL, whose replies slow under load;
+// the in-process fixture issuer answers in about a millisecond.
+const issuerMillis = integerEnvironment("AOS_DIRECT_OVERLOAD_ISSUER_MILLIS", 0, 0, 5000);
+
 async function forwardIssuer(request) {
+  if (issuerMillis) await pause(issuerMillis);
   try {
     // Node computes transport framing for the exact forwarded bytes.
     const headers = Object.fromEntries([...request.headers].filter(([name]) =>
@@ -228,9 +261,11 @@ const runtime = new Miniflare({
 
 let runId;
 const mac = (domain, body) => createHmac("sha256", controlKey).update("aos-storage-work-v1\0").update(domain).update(body).digest("hex");
-async function control(action, selectedRun = runId) {
+// Each control normally opens its own 30-second foreground window. A caller
+// may instead pass one shared window end, as a multi-phase Complete does.
+async function control(action, selectedRun = runId, expiresAt = Math.floor(Date.now() / 1000) + 30) {
   const request = { version: 1, runId: selectedRun, nonce: nonce(), sourceDigest: source, scriptVersion: version,
-    expiresAt: String(Math.floor(Date.now() / 1000) + 30), action };
+    expiresAt: String(expiresAt), action };
   const body = JSON.stringify(request);
   const response = await runtime.dispatchFetch(origin + "/_internal/storage/direct-upload-qualification", {
     method: "POST", body, headers: { "x-aos-direct-qualification-signature": mac("aos.direct-upload.qualification-request.v1\0", body) },
@@ -350,6 +385,146 @@ async function run() {
     "original integrity or metadata semantic source reads absent");
 }
 
+// Two concurrent publishers against one isolate, shaped like the hybrid fleet.
+//
+// Publisher A runs many pipelines of small metadata objects with occasional
+// single-part Content; publisher B joins later with multipart Content whose
+// parts upload in parallel. Every object is its own run, so each control is a
+// separate request with its own fixed foreground window, as public batches
+// are. Each pipeline stages begin -> grant -> provider PUTs -> report -> close
+// (Complete of the private stage) and enqueues verification. Failures are
+// recorded rather than thrown so the report can show where waits expire.
+async function overload() {
+  const seconds = integerEnvironment("AOS_DIRECT_OVERLOAD_SECONDS", 240, 10, 1800);
+  const secondStart = integerEnvironment("AOS_DIRECT_OVERLOAD_B_START_SECONDS", 60, 0, 1800);
+  const aPipelines = integerEnvironment("AOS_DIRECT_OVERLOAD_A_PIPELINES", 64, 0, 256);
+  const aContentPercent = integerEnvironment("AOS_DIRECT_OVERLOAD_A_CONTENT_PERCENT", 5, 0, 100);
+  const aContentBytes = integerEnvironment("AOS_DIRECT_OVERLOAD_A_CONTENT_BYTES", 4 * 1024 * 1024, 1, 5 * 1024 * 1024);
+  const aChains = integerEnvironment("AOS_DIRECT_OVERLOAD_A_CHAINS", 2, 0, 64);
+  const bChains = integerEnvironment("AOS_DIRECT_OVERLOAD_B_CHAINS", 2, 0, 64);
+  const chainObjects = integerEnvironment("AOS_DIRECT_OVERLOAD_CHAIN_OBJECTS", 2, 1, 16);
+  const bPipelines = integerEnvironment("AOS_DIRECT_OVERLOAD_B_PIPELINES", 8, 0, 64);
+  const bContentBytes = integerEnvironment("AOS_DIRECT_OVERLOAD_B_CONTENT_BYTES", 16 * 1024 * 1024, 1, 16 * 1024 * 1024);
+  const partBytes = 5 * 1024 * 1024;
+  const started = Date.now();
+  const elapsed = () => Date.now() - started;
+
+  // Bodies are shared per kind; every object still has its own identity and key.
+  const narinfo = Buffer.from(`StorePath: /nix/store/${"0".repeat(32)}-overload\nURL: nar/overload.nar\nCompression: none\nFileHash: sha256:${"0".repeat(52)}\nFileSize: 1\nNarHash: sha256:${"0".repeat(52)}\nNarSize: 1\nReferences: \n`);
+  const kinds = Object.fromEntries([
+    ["metadata", narinfo, true], ["smallContent", randomBytes(aContentBytes), false],
+    ["largeContent", randomBytes(bContentBytes), false],
+  ].map(([name, body, metadata]) => {
+    const parts = [];
+    for (let offset = 0; offset < body.length; offset += partBytes) {
+      const bytes = body.subarray(offset, Math.min(body.length, offset + partBytes));
+      parts.push({ bytes, wire: { partNumber: parts.length + 1, offset: String(offset), byteSize: String(bytes.length),
+        sha256: sha(bytes), checksum: { algorithm: "md5", value: createHash("md5").update(bytes).digest("base64") } } });
+    }
+    return [name, { body, metadata, parts, expectedSha256: sha(body) }];
+  }));
+
+  const rows = [];
+  async function timedControl(publisher, kind, action, selectedRun, expiresAt) {
+    const at = elapsed();
+    try {
+      const result = await control(action, selectedRun, expiresAt);
+      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: true });
+      return result;
+    } catch (error) {
+      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: false });
+      throw error;
+    }
+  }
+
+  // A missing window end gives every control its own fresh window.
+  async function stageObject(publisher, kind, expiresAt) {
+    const { body, metadata, parts, expectedSha256 } = kinds[kind];
+    const selectedRun = nonce();
+    const objectId = nonce();
+    const plan = { objectId, byteSize: String(body.length), expectedSha256, partSize: String(partBytes), metadata };
+    await timedControl(publisher, kind, { kind: "start", provider: { kind: "external", selector }, objects: [plan] }, selectedRun, expiresAt);
+    await timedControl(publisher, kind, { kind: "begin", objectId }, selectedRun, expiresAt);
+    const { grants } = await timedControl(publisher, kind,
+      { kind: "grant", objectId, parts: parts.map(part => part.wire) }, selectedRun, expiresAt);
+    assert.equal(grants.length, parts.length);
+
+    // The client uploads every part of one object concurrently, as B does.
+    const uploaded = await Promise.all(grants.map(async (grant, index) => {
+      const response = await provider(new Request(grant.url, { method: "PUT", body: parts[index].bytes,
+        headers: Object.fromEntries(grant.requiredHeaders.map(({ name, value }) => [name, value])) }));
+      assert.equal(response.status, 200);
+      return response.headers.get("etag");
+    }));
+    const fields = ["placementId", "placementFingerprint", "placementResourceVersion", "writeSpecVersion", "bindingId",
+      "bindingResourceVersion", "bindingWriteRevision", "profileFingerprint", "privatePolicyDigest", "checksumAlgorithm"];
+    await timedControl(publisher, kind, { kind: "report", objectId, reports: grants.map((grant, index) => ({
+      session: { sessionId: grant.sessionId, logicalFingerprint: grant.logicalFingerprint },
+      placement: Object.fromEntries(fields.map(field => [field, grant.placement[field]])),
+      operationId: digest([objectId, "report", index + 1]), grantId: grant.grantId, grantRevision: grant.grantRevision,
+      observed: { part: parts[index].wire, etag: uploaded[index] },
+    })) }, selectedRun, expiresAt);
+    // Canonical controls spell every field, including the default.
+    await timedControl(publisher, kind, { kind: "close", objectId, deferEnqueue: false }, selectedRun, expiresAt);
+  }
+
+  // A completion chain passes several foreground provider acquisitions and
+  // journal turns inside one fixed window, like Complete's reserve, promote
+  // copies and commit. Its expiry is the analogue of a refused Complete.
+  async function chain(publisher) {
+    const at = elapsed();
+    const expiresAt = Math.floor(Date.now() / 1000) + 30;
+    try {
+      for (let index = 0; index < chainObjects; index++) await stageObject(publisher, "metadata", expiresAt);
+      rows.push({ at, publisher, kind: "metadata", action: "chain", millis: elapsed() - at, ok: true });
+    } catch {
+      rows.push({ at, publisher, kind: "metadata", action: "chain", millis: elapsed() - at, ok: false });
+      throw new Error("completion chain window expired");
+    }
+  }
+
+  async function pipeline(publisher, choose) {
+    while (elapsed() < seconds * 1000) {
+      try {
+        const kind = choose();
+        await (kind === "chain" ? chain(publisher) : stageObject(publisher, kind));
+      } catch {
+        // The failed control is already recorded; back off as a client retry would.
+        await pause(1000);
+      }
+    }
+  }
+
+  // Worker log lines carry no clock. These anchors let the report bucket them.
+  const ticker = setInterval(() => console.log(`direct_overload_tick elapsed_millis=${elapsed()}`), 1000);
+  try {
+    // Chains stand for the background completion page and final barrier.
+    const a = [
+      ...Array.from({ length: aPipelines }, () => pipeline("A",
+        () => Math.random() * 100 < aContentPercent ? "smallContent" : "metadata")),
+      ...Array.from({ length: aChains }, () => pipeline("A", () => "chain")),
+    ];
+    const b = (async () => {
+      await pause(secondStart * 1000);
+      await Promise.all([
+        ...Array.from({ length: bPipelines }, () => pipeline("B", () => "largeContent")),
+        ...Array.from({ length: bChains }, () => pipeline("B", () => "chain")),
+      ]);
+    })();
+    await Promise.all([...a, b]);
+  } finally {
+    clearInterval(ticker);
+  }
+  console.log(`direct_overload_tick elapsed_millis=${elapsed()}`);
+  await writeFile(join(root, "overload-summary.json"), JSON.stringify({
+    capacity, bulkCapacity, seconds, secondStart, aPipelines, aContentPercent, aContentBytes, aChains,
+    bPipelines, bContentBytes, bChains, chainObjects,
+    providerMillis: Number(process.env.AOS_DIRECT_QUEUE_PROVIDER_MILLIS ?? 0), linkBytesPerSecond, issuerMillis,
+    counters, rows,
+    scope: "controlled-provider-overload-development-only",
+  }), { mode: 0o600 });
+}
+
 try {
   await runtime.ready;
   await writeFile(join(root, "ready.json"), JSON.stringify({ origin }), { mode: 0o600 });
@@ -357,7 +532,7 @@ try {
     try { await access(join(root, "hydrated")); break; } catch (error) { if (error.code !== "ENOENT") throw error; }
     await pause(25);
   }
-  await run();
+  await (overloadProfile ? overload() : run());
 } finally {
   await runtime.dispose();
 }

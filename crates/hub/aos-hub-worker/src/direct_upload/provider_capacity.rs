@@ -302,6 +302,9 @@ pub(crate) struct Permit {
     pool: Rc<Pool>,
     count: u32,
     class: Class,
+    // Emulated-fleet builds report how long each reservation stays occupied,
+    // including work done under the slot before and after the provider Fetch.
+    acquired_millis: u64,
 }
 
 pub(crate) fn configure(maximum: u32) -> Result<()> {
@@ -401,6 +404,7 @@ pub(crate) async fn acquire_class_checked<F: Fn() -> Result<()>>(
                 pool: Rc::clone(&pool),
                 count,
                 class,
+                acquired_millis: super::observation::now_millis(),
             }));
         }
 
@@ -495,6 +499,16 @@ impl Drop for Registration {
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        #[cfg(all(feature = "do-e2e", target_arch = "wasm32"))]
+        worker::console_log!(
+            "direct_stage_timing phase=provider_{}_hold elapsed_millis={} success=true",
+            match self.class {
+                Class::Foreground => "foreground",
+                Class::Bulk => "bulk",
+                Class::Metadata => "metadata",
+            },
+            super::observation::now_millis().saturating_sub(self.acquired_millis)
+        );
         self.pool.release(self.class, self.count);
     }
 }
