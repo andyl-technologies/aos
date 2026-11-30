@@ -2775,6 +2775,52 @@ impl Database {
         ])
     }
 
+    /// Builds quota and slot release statements for background reaping of an
+    /// abandoned direct cache upload, including tickets left in `completing`.
+    ///
+    /// The caller must fence the owning `direct_upload_sessions` or
+    /// `native_direct_uploads` row in the same checked batch.
+    pub(crate) fn reap_cache_write_ticket_statements(
+        ticket_id: &str,
+        expected_version: i64,
+        now: i64,
+    ) -> Vec<CheckedStatement> {
+        vec![
+            Statement::new(
+                "UPDATE org_usage
+                     SET used_bytes = CASE
+                           WHEN used_bytes - (SELECT quota_delta_bytes
+                             FROM cache_write_tickets WHERE ticket_id = ?1) < 0
+                           THEN 0 ELSE used_bytes - (SELECT quota_delta_bytes
+                             FROM cache_write_tickets WHERE ticket_id = ?1) END,
+                         object_count = CASE
+                           WHEN object_count - (SELECT quota_delta_objects
+                             FROM cache_write_tickets WHERE ticket_id = ?1) < 0
+                           THEN 0 ELSE object_count - (SELECT quota_delta_objects
+                             FROM cache_write_tickets WHERE ticket_id = ?1) END,
+                         updated_at = ?3
+                     WHERE org_id = (SELECT quota_org_id FROM cache_write_tickets
+                       WHERE ticket_id = ?1 AND resource_version = ?2
+                         AND state IN ('observing', 'active', 'completing')
+                         AND quota_state = 'reserved')",
+                vals![ticket_id, expected_version, now],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE cache_write_tickets SET state = 'aborted',
+                   quota_state = CASE WHEN quota_state IN ('pending', 'reserved')
+                     THEN 'released' ELSE quota_state END,
+                   active_cache_slot = NULL, finished_at = ?3,
+                   resource_version = resource_version + 1
+                 WHERE ticket_id = ?1 AND resource_version = ?2
+                   AND state IN ('observing', 'active', 'completing')
+                   AND active_cache_slot = 1",
+                vals![ticket_id, expected_version, now],
+            )
+            .expecting(1),
+        ]
+    }
+
     async fn cache_gc_generation_topology_digest(
         &self,
         cache_id: i64,

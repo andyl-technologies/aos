@@ -596,7 +596,10 @@ impl DirectUploadService {
         actor: &DirectActorSlot,
         verified: Vec<(&'a DirectCompletionEvidence, Result<FinalCommit>)>,
         now: i64,
-    ) -> Vec<(&'a DirectCompletionEvidence, Result<DirectUploadSessionRecord>)> {
+    ) -> Vec<(
+        &'a DirectCompletionEvidence,
+        Result<DirectUploadSessionRecord>,
+    )> {
         let commits: Vec<_> = verified
             .iter()
             .filter_map(|(item, result)| match result {
@@ -617,7 +620,10 @@ impl DirectUploadService {
         let mut outcomes = if commits.is_empty() {
             Vec::new()
         } else {
-            match self.commit_before_deadline(claims, context, &commits, now).await {
+            match self
+                .commit_before_deadline(claims, context, &commits, now)
+                .await
+            {
                 Ok(outcomes) => outcomes,
                 Err(error) => commits
                     .iter()
@@ -632,7 +638,10 @@ impl DirectUploadService {
             let result = match result {
                 Ok(FinalCommit::Retained(record)) => Ok(record),
                 Ok(FinalCommit::Verified { session, .. }) => match outcomes.next() {
-                    Some(Ok(())) => self.reload_committed(claims, context, &session, actor, now).await,
+                    Some(Ok(())) => {
+                        self.reload_committed(claims, context, &session, actor, now)
+                            .await
+                    }
                     Some(Err(error)) => Err(error),
                     None => Err(anyhow::anyhow!("direct final SQL outcome absent")),
                 },

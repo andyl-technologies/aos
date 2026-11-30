@@ -694,6 +694,16 @@ impl Database {
                 "active consumer grants",
                 "SELECT COUNT(*) FROM binding_consumer_scopes WHERE binding_id = ?1 AND state = 'active' AND grant_kind <> 'owner'",
             ),
+            (
+                "active direct upload sessions",
+                "SELECT (SELECT COUNT(*) FROM direct_upload_session_placements p
+                   JOIN direct_upload_sessions s
+                     ON s.session_id = p.session_id AND s.deployment_id = p.deployment_id
+                   WHERE p.binding_id = ?1 AND s.state NOT IN ('committed', 'aborted'))
+                 + (SELECT COUNT(*) FROM native_direct_uploads n
+                   WHERE n.materialization_binding_id = ?1
+                     AND n.state NOT IN ('committed', 'aborted'))",
+            ),
         ];
         let mut blockers = Vec::new();
         for (label, sql) in checks {
@@ -774,11 +784,13 @@ impl Database {
         // Credential heads and write-state rows use restrictive composite foreign keys so
         // deleting the binding cannot rely on cascades alone. Keep the blocker CAS and the
         // dependent-row teardown in one transaction to avoid partially deleting live state.
-        let deletion = self
-            .backend
-            .checked_batch(&[
-                Statement::new(
-                    "UPDATE bindings SET resource_version = resource_version
+        use crate::db::direct_upload::cleanup;
+
+        let no_active_direct =
+            cleanup::no_active_direct_sessions_guard(cleanup::BINDING_SESSION_FILTER);
+        let mut statements = vec![Statement::new(
+            format!(
+                "UPDATE bindings SET resource_version = resource_version
                      WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
                        AND resource_version = ?4 AND is_instance_default = 0
                        AND EXISTS (SELECT 1 FROM binding_identity_reservations identity
@@ -787,88 +799,106 @@ impl Database {
                        AND NOT EXISTS (SELECT 1 FROM gateway_revisions WHERE binding_id = ?1)
                        AND NOT EXISTS (SELECT 1 FROM topology_defaults WHERE binding_id = ?1)
                        AND NOT EXISTS (SELECT 1 FROM binding_consumer_scopes
-                         WHERE binding_id = ?1 AND state = 'active' AND grant_kind <> 'owner')",
-                    vals![
-                        id,
-                        stable_id,
-                        owner_scope_key,
-                        expected_resource_version,
-                        reservation_id
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO binding_id_tombstones
-                     (id, stable_id, owner_scope_key, deleted_at)
-                     SELECT id, stable_id, owner_scope_key, ?5 FROM bindings
+                         WHERE binding_id = ?1 AND state = 'active' AND grant_kind <> 'owner')
+                       AND {no_active_direct}
+                       AND NOT EXISTS (SELECT 1 FROM native_direct_uploads n
+                         WHERE n.materialization_binding_id = ?1
+                           AND n.state NOT IN ('committed', 'aborted'))"
+            ),
+            vals![
+                id,
+                stable_id,
+                owner_scope_key,
+                expected_resource_version,
+                reservation_id
+            ],
+        )
+        .expecting(1)];
+        statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
+            cleanup::BINDING_SESSION_FILTER,
+            None,
+            &vals![id],
+        ));
+        statements.extend([
+            Statement::new(
+                "DELETE FROM native_direct_uploads
+                 WHERE state IN ('committed', 'aborted')
+                   AND materialization_binding_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO binding_id_tombstones
+                 (id, stable_id, owner_scope_key, deleted_at)
+                 SELECT id, stable_id, owner_scope_key, ?5 FROM bindings
+                 WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
+                   AND resource_version = ?4 AND is_instance_default = 0",
+                vals![
+                    id,
+                    stable_id,
+                    owner_scope_key,
+                    expected_resource_version,
+                    unix_now()
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "DELETE FROM binding_write_state WHERE binding_id = ?1
+                   AND EXISTS (SELECT 1 FROM bindings
                      WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
-                       AND resource_version = ?4 AND is_instance_default = 0",
-                    vals![
-                        id,
-                        stable_id,
-                        owner_scope_key,
-                        expected_resource_version,
-                        unix_now()
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "DELETE FROM binding_write_state WHERE binding_id = ?1
-                       AND EXISTS (SELECT 1 FROM bindings
-                         WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
-                           AND resource_version = ?4)",
-                    vals![id, stable_id, owner_scope_key, expected_resource_version],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM binding_write_revisions WHERE binding_id = ?1
-                       AND EXISTS (SELECT 1 FROM bindings
-                         WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
-                           AND resource_version = ?4)",
-                    vals![id, stable_id, owner_scope_key, expected_resource_version],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM binding_credential_heads WHERE binding_id = ?1
-                       AND EXISTS (SELECT 1 FROM bindings
-                         WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
-                           AND resource_version = ?4)",
-                    vals![id, stable_id, owner_scope_key, expected_resource_version],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM binding_credential_revisions WHERE binding_id = ?1
-                       AND EXISTS (SELECT 1 FROM bindings
-                         WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
-                           AND resource_version = ?4)",
-                    vals![id, stable_id, owner_scope_key, expected_resource_version],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM binding_scope_grant_pins WHERE binding_id = ?1
-                       AND EXISTS (SELECT 1 FROM bindings
-                         WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
-                           AND resource_version = ?4)",
-                    vals![id, stable_id, owner_scope_key, expected_resource_version],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM binding_consumer_scopes WHERE binding_id = ?1
-                       AND EXISTS (SELECT 1 FROM bindings
-                         WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
-                           AND resource_version = ?4)",
-                    vals![id, stable_id, owner_scope_key, expected_resource_version],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM bindings
+                       AND resource_version = ?4)",
+                vals![id, stable_id, owner_scope_key, expected_resource_version],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM binding_write_revisions WHERE binding_id = ?1
+                   AND EXISTS (SELECT 1 FROM bindings
                      WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
-                       AND resource_version = ?4 AND is_instance_default = 0",
-                    vals![id, stable_id, owner_scope_key, expected_resource_version],
-                )
-                .expecting(1),
-            ])
-            .await;
+                       AND resource_version = ?4)",
+                vals![id, stable_id, owner_scope_key, expected_resource_version],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM binding_credential_heads WHERE binding_id = ?1
+                   AND EXISTS (SELECT 1 FROM bindings
+                     WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
+                       AND resource_version = ?4)",
+                vals![id, stable_id, owner_scope_key, expected_resource_version],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM binding_credential_revisions WHERE binding_id = ?1
+                   AND EXISTS (SELECT 1 FROM bindings
+                     WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
+                       AND resource_version = ?4)",
+                vals![id, stable_id, owner_scope_key, expected_resource_version],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM binding_scope_grant_pins WHERE binding_id = ?1
+                   AND EXISTS (SELECT 1 FROM bindings
+                     WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
+                       AND resource_version = ?4)",
+                vals![id, stable_id, owner_scope_key, expected_resource_version],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM binding_consumer_scopes WHERE binding_id = ?1
+                   AND EXISTS (SELECT 1 FROM bindings
+                     WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
+                       AND resource_version = ?4)",
+                vals![id, stable_id, owner_scope_key, expected_resource_version],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM bindings
+                 WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
+                   AND resource_version = ?4 AND is_instance_default = 0",
+                vals![id, stable_id, owner_scope_key, expected_resource_version],
+            )
+            .expecting(1),
+        ]);
+        let deletion = self.backend.checked_batch(&statements).await;
         if let Err(error) = deletion {
             let reviewed_binding_remains = self
                 .backend

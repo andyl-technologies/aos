@@ -60,3 +60,4 @@ pub mod webhook;
 mod oci_recovery_tests;
 
 pub mod direct_upload;
+pub mod direct_upload_reaper;

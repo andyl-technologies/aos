@@ -23,16 +23,22 @@ use crate::direct_upload::*;
 use crate::value::Row;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "direct_upload/lifecycle_tests.rs"]
+mod lifecycle_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "direct_upload/tests.rs"]
 mod tests;
 
 mod abort;
 mod baseline;
+pub(crate) mod cleanup;
 mod commit;
 mod load;
+mod reaper;
 
-pub use commit::DirectCommit;
 use commit::validate_final_guards;
+pub use commit::DirectCommit;
+pub use reaper::{ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE};
 
 /// Canonical SQL owner resolved by current target authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
