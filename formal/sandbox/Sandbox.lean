@@ -5,3 +5,7 @@ import Sandbox.Store.Update
 import Sandbox.Lifecycle
 import Sandbox.Authz
 import Sandbox.Proxy
+import Sandbox.Layers
+import Sandbox.Activation
+import Sandbox.Alloc
+import Sandbox.Net

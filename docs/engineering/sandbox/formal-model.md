@@ -1,8 +1,9 @@
 # Formal model
 
 The Lean project in `formal/sandbox/` is the specification of the local
-sandbox's store updates, Nix daemon proxy, lifecycle, and request
-authorization. It states each component's state and operations as
+sandbox: its store updates, Nix daemon proxy, lifecycle, request
+authorization, snapshots and forks, start and stop order, host identities,
+and network filter. It states each component's state and operations as
 definitions, states the properties those components must keep as theorems,
 and proves them. The proofs are checked whenever the project builds.
 
@@ -17,10 +18,14 @@ dependencies, so building it never reaches the network.
 | `Sandbox.Relation` | Reflexive transitive closure of a step relation and its invariant principle. |
 | `Sandbox.Store.Closure` | The store reference graph, the closure of a root list, closed mount sets, and the executable `closure?`. |
 | `Sandbox.Store.Reconcile` | Mount changes, their safety guards, the dependency-ordered planner `plan`, and its soundness, completeness, and crash-restart theorems. |
-| `Sandbox.Store.Update` | GC roots, the host state with a concurrent garbage collector, and the full update `procedure`. |
-| `Sandbox.Proxy` | The closure-mode Nix daemon proxy. |
+| `Sandbox.Store.Update` | GC roots, the host state with a concurrent garbage collector, the full update `procedure`, and its use at start and stop. |
+| `Sandbox.Proxy` | The Nix daemon proxy in closure and open mode. |
 | `Sandbox.Lifecycle` | The sandbox phase table. |
-| `Sandbox.Authz` | Request dispatch in `aos-sandboxd`. |
+| `Sandbox.Authz` | Request dispatch in `aos-sandboxd`, including the ownership of forks. |
+| `Sandbox.Layers` | The writable layer and roots a snapshot captures, restores, and forks. |
+| `Sandbox.Activation` | The order host resources are created and destroyed in, and crash recovery. |
+| `Sandbox.Alloc` | The slot table and the project ID, user ID range, and address derived from a slot. |
+| `Sandbox.Net` | The host's packet filter for sandbox traffic. |
 | `SandboxAudit` | Fails the build when a model declaration depends on a nonstandard axiom. |
 | `Main` | `sandbox-model`, the executable reference model. |
 
@@ -37,11 +42,20 @@ The theorems an implementation relies on:
 | `plan_restart` | A plan interrupted after any change leaves a closed mount set from which a new plan exists. |
 | `procedure_exec` | Executing the update with any interleaving of garbage collection and builds keeps every mounted path valid and the mount set closed, and ends with exactly the desired roots and their closure. |
 | `procedure_crash` | An update interrupted after any action, with any concurrent host steps, leaves a safe host from which a new update exists. |
-| `realize_visible` | After the proxy acknowledges a build, every output's closure is mounted. |
+| `start_only_mounts` | Starting a sandbox mounts and does nothing else: it registers no root and realizes nothing. |
+| `realize_rooted` | After the proxy acknowledges a build, every output is a registered root, in closure and open mode. |
+| `realize_visible` | In closure mode, every output's closure is also mounted before the acknowledgement. |
 | `handle_monotone` | The proxy never removes a desired root. |
-| `copy_quiescent` | A snapshot or fork copies the writable layer only while no process can write it. |
+| `copy_quiescent`, `restore_stopped` | A snapshot or fork copies the writable layer only while no process can write it, and a restore replaces it only while no process exists. |
 | `dispatch_authorized` | A successful request was made by an authorized client. |
 | `owner_stable`, `removed_permanent` | A sandbox's owner never changes, and a removed identifier is never reused. |
+| `fork_owner` | A fork's child is a new sandbox owned by the client that asked for it. |
+| `snapshot_restore` | A restore returns exactly the layer and roots the snapshot captured, whatever changed in between. |
+| `restore_pinned`, `pinned_step` | A restore's roots are already registered, and only a store update registers a path that was not. |
+| `unit_complete` | Whenever the unit exists, so do the root filesystem, network, and complete store, at every point a crash can occur. |
+| `stop_from_any`, `recover_settled` | Teardown works from every state a crash can leave, and recovery ends fully up or fully down. |
+| `allocate_wf`, `hostUid_disjoint` | No two sandboxes share a slot, and distinct slots have disjoint host user ID ranges. |
+| `verdict_source`, `verdict_rule` | A packet passes only with its sender's own address and a matching rule of its sender. |
 
 The module comments list each module's remaining theorems.
 
@@ -60,6 +74,11 @@ runtime implementation must check each with a VM test.
 | Registering a root through the daemon's realization holds a temporary root until the permanent one exists. | `Effect.addRoot`. |
 | The daemon serializes requests and updates for one sandbox with a lock. | `dispatch` and `procedure` are single atomic steps. |
 | `SO_PEERCRED` reports the connecting process's user ID. | `Peer.uid`. |
+| A reflink copy shares no later write with its source. | `Layers.Image` values are independent. |
+| An ID-mapped mount presents stored user IDs shifted into the sandbox's range, and overlayfs supports it for the upper layer. | `Alloc.hostUid`; snapshots and forks copy no ownership. |
+| The kernel reports the interface a packet arrived on, and a sandbox cannot move or rename the host end of its interface. | `Packet.sender`. |
+| Each helper either completes its step or leaves it not done as far as the next helper can tell. | One `Activation.Step` is one change. |
+| cgroup limits and XFS project quotas confine a sandbox to its spec. | Not modeled; nothing in the model depends on resource use. |
 | systemd thaws a frozen unit before stopping it, and no transient unit survives a reboot. | `next` and `boot`. |
 
 Lazily unmounting a path keeps already open files and running executables
@@ -76,6 +95,13 @@ see.
   connect them to the implementation.
 - Kernel, systemd, and Nix behavior is outside the model; it enters only
   through the assumptions above.
+- Resource limits are not modeled. A cgroup limit or a disk quota is enforced
+  by the kernel in one step, with no ordering for a proof to check. Whether
+  the sum of sandbox quotas may exceed the pool is an open policy decision.
+- `aos-sbx-exec` is modeled only as far as who may run a command and in which
+  phase. Passing file descriptors and joining namespaces are not.
+- A sandbox spec's contents are not modeled beyond its roots, store mode,
+  base image, and network rules.
 
 ## Conformance vectors
 

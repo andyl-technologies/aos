@@ -415,4 +415,41 @@ theorem procedure_crash {rank : α → Nat} (ranked : Ranked g rank) {h h' : Hos
     Safe g h' ∧ ∃ acts', procedure g h'.roots h'.mounted desired target = some acts' :=
   ⟨(exec.safe ((procedure_correct spec hproc).1.take k) safe).1, procedure_complete ranked spec⟩
 
+/-! ## Starting and stopping
+
+The staging directory exists only while a sandbox runs. A stop or a host
+reboot discards every mount at once, with no process left to observe it, and
+keeps the roots. A start mounts the closure of those roots from nothing. -/
+
+omit [DecidableEq α] in
+/-- A stop or reboot leaves the host safe: the roots still hold every path
+the next start will mount. -/
+theorem Safe.unmounted {h : Host α} (safe : Safe g h) : Safe g { h with mounted := [] } where
+  rooted_valid := safe.rooted_valid
+  mounted_rooted _ hp := by simp at hp
+  mounted_closed _ hp := by simp at hp
+
+/-- A start only mounts. It registers no root and so asks the Nix daemon for
+nothing, which keeps a start as fast as its mounts. -/
+theorem start_only_mounts {roots target : List α} {acts : List (Action α)}
+    (hproc : procedure g roots [] roots target = some acts) : ∀ a ∈ acts, ∃ p, a = .mount p := by
+  unfold procedure at hproc
+  cases hplan : plan g [] target with
+  | none => simp [hplan] at hproc
+  | some changes =>
+    obtain ⟨mounts, unmounts, hm, hu, rfl⟩ := plan_eq_some hplan
+    have noRootChange : diff roots roots = [] :=
+      List.eq_nil_iff_forall_not_mem.mpr fun p hp => (mem_diff.mp hp).2 (mem_diff.mp hp).1
+    have noUnmount : diff ([] : List α) target = [] := rfl
+    rw [noUnmount] at hu
+    simp only [planUnmounts, Option.some.injEq] at hu
+    subst hu
+    simp only [hplan, Option.map_some, Option.some.injEq, noRootChange, List.map_nil,
+      List.nil_append, List.append_nil] at hproc
+    subst hproc
+    intro a ha
+    obtain ⟨c, hc, rfl⟩ := List.mem_map.mp ha
+    obtain ⟨p, _, rfl⟩ := planMounts_changes hm c hc
+    exact ⟨p, rfl⟩
+
 end Sandbox.Store

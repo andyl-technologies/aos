@@ -10,7 +10,10 @@ tombstone that keeps the identifier from being reused.
 rejected. The theorems state the rules the table must keep:
 
 * the writable layer is copied, for a snapshot or a fork, only while no
-  process can write it (`copy_quiescent`);
+  process can write it (`copy_quiescent`), and replaced, for a restore, only
+  while no process exists (`restore_stopped`);
+* a store update is accepted in every phase but `removed` and never changes
+  the phase (`update_any_phase`);
 * commands run only in a running sandbox (`exec_running`);
 * only a stopped sandbox is removed, and removal is final
   (`remove_stopped`, `removed_final`); and
@@ -35,14 +38,21 @@ inductive Op where
   | thaw
   | exec
   | snapshot
-  | fork
+  /-- Copies the sandbox into a new sandbox with the identifier `child`. -/
+  | fork (child : Nat)
+  /-- Replaces the writable layer and roots with a snapshot's. -/
+  | restore
+  /-- Changes the sandbox's store roots. -/
+  | update
   | remove
   deriving Repr, DecidableEq
 
 /-- The phase after an operation, or `none` when the daemon rejects it. A
 snapshot or fork leaves the sandbox in its phase; the fork's child starts
 `stopped`. Stopping a frozen sandbox is allowed because systemd thaws a unit
-before it stops it. -/
+before it stops it. A restore needs a stopped sandbox, not merely a frozen
+one: frozen processes still hold open files and mapped pages of the layer a
+restore would replace. -/
 def next : Phase → Op → Option Phase
   | .stopped, .start => some .running
   | .running, .stop => some .stopped
@@ -52,8 +62,12 @@ def next : Phase → Op → Option Phase
   | .running, .exec => some .running
   | .stopped, .snapshot => some .stopped
   | .frozen, .snapshot => some .frozen
-  | .stopped, .fork => some .stopped
-  | .frozen, .fork => some .frozen
+  | .stopped, .fork _ => some .stopped
+  | .frozen, .fork _ => some .frozen
+  | .stopped, .restore => some .stopped
+  | .stopped, .update => some .stopped
+  | .running, .update => some .running
+  | .frozen, .update => some .frozen
   | .stopped, .remove => some .removed
   | _, _ => none
 
@@ -65,7 +79,12 @@ def writable : Phase → Bool
 /-- Whether an operation copies the writable layer. -/
 def Op.copies : Op → Bool
   | .snapshot => true
-  | .fork => true
+  | .fork _ => true
+  | _ => false
+
+/-- Whether an operation replaces the writable layer. -/
+def Op.replaces : Op → Bool
+  | .restore => true
   | _ => false
 
 /-- Whether a sandbox has a systemd unit. -/
@@ -85,6 +104,17 @@ copy does not change the sandbox's phase. -/
 theorem copy_quiescent {ph ph' : Phase} {op : Op} (copies : op.copies = true)
     (h : next ph op = some ph') : writable ph = false ∧ ph' = ph := by
   cases ph <;> cases op <;> simp_all [next, Op.copies, writable]
+
+/-- The writable layer is replaced only while the sandbox has no process. -/
+theorem restore_stopped {ph ph' : Phase} {op : Op} (replaces : op.replaces = true)
+    (h : next ph op = some ph') : ph = .stopped ∧ ph' = .stopped := by
+  cases ph <;> cases op <;> simp_all [next, Op.replaces]
+
+/-- A store update is accepted in every phase but `removed` and keeps the
+phase. -/
+theorem update_any_phase (ph : Phase) :
+    next ph .update = if ph = .removed then none else some ph := by
+  cases ph <;> rfl
 
 /-- Commands run only in a running sandbox. -/
 theorem exec_running {ph ph' : Phase} (h : next ph .exec = some ph') : ph = .running := by
