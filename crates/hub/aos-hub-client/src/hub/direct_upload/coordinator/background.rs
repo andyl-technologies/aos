@@ -41,7 +41,7 @@ use super::*;
 ///
 /// Staging keeps up to eight batches in flight; this lower bound leaves most
 /// control capacity to staging while still outpacing typical verification.
-pub(super) const MAX_BACKGROUND_COMPLETION_PAGES: usize = 2;
+pub(super) const MAX_BACKGROUND_COMPLETION_PAGES: usize = 1;
 
 /// Originals the pump tracks at once; later ones are left to the barrier.
 ///

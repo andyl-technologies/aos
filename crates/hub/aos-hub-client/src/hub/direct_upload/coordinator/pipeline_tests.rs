@@ -281,8 +281,9 @@ async fn background_completion_commits_staged_content_before_the_final_barrier()
             DirectSessionState::StagedVerified,
             DirectSessionState::Committed,
         ] {
-            let requests: Vec<_> = (0..2).map(|_| request(&listener)).collect();
-            for (mut stream, batch) in requests {
+            // Pages may arrive one at a time, so answer each as it arrives.
+            for _ in 0..2 {
+                let (mut stream, batch) = request(&listener);
                 assert_eq!(batch.items.len(), 1);
                 let original = expected
                     .iter()
