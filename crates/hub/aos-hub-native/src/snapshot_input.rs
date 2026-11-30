@@ -33,7 +33,7 @@ enum SnapshotCommand {
         #[command(flatten)]
         custody: CustodyArgs,
     },
-    /// Capture an existing PostgreSQL 18 source into a private encrypted directory.
+    /// Capture an existing PostgreSQL 16+ source into a private encrypted directory.
     CapturePostgres {
         /// Read an explicit PostgreSQL URL from this existing private file (16KiB cap).
         #[arg(long)]
@@ -120,7 +120,7 @@ struct CustodyArgs {
     /// Bound plaintext bytes per encrypted stream (maximum 64GiB).
     #[arg(long, default_value_t = 1024 * 1024 * 1024)]
     max_stream_plaintext_bytes: u64,
-    /// Bound primary in-memory SQLite pages (4096 through 256MiB).
+    /// Bound primary temp-file-backed scratch SQLite pages (4096 through 64GiB).
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
     max_scratch_database_bytes: u64,
     /// Bound retained rows in private replay (maximum ten million).

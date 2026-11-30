@@ -43,8 +43,8 @@ pub use acceptance::{
 pub use aos_hub_db::direct_upload::DirectWorkerQualificationLimits as HybridDirectUploadQualificationConfig;
 pub use clock::HybridDirectUploadClockConfig;
 pub use deployment::{
-    activate_hybrid_direct_upload, deploy_hybrid, inspect_hybrid_direct_upload,
-    read_hybrid_direct_upload_selectors, HybridDeploySecretFiles,
+    activate_hybrid_direct_upload, deploy_hybrid, deploy_hybrid_with_extras,
+    inspect_hybrid_direct_upload, read_hybrid_direct_upload_selectors, HybridDeploySecretFiles,
 };
 
 /// Secret-free operator selection for the managed R2 direct upload broker.

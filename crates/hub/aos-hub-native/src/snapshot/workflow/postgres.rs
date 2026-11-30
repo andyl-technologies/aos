@@ -81,7 +81,7 @@ pub async fn capture_postgres(
     .await
 }
 
-fn connection_string(path: &Path) -> Result<Zeroizing<String>> {
+pub(in crate::snapshot) fn connection_string(path: &Path) -> Result<Zeroizing<String>> {
     let bytes = crate::auth::seal::read_secret_file_zeroizing_capped(path, 16 * 1024)?;
     let text = std::str::from_utf8(&bytes)?.trim();
     let parsed = url::Url::parse(text)?;

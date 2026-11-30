@@ -1,9 +1,11 @@
-//! Reset-only serving initialization, distinct from historical archive replay.
+//! Serving schema lineage admission for fresh initialization and forward upgrades.
 //!
-//! A serving database is either empty or bears the new exact current singleton.
-//! Historical integer versions do not authorize a live migration. This check
-//! does not attest arbitrary schema integrity; snapshot verification separately
-//! checks its generation-specific trusted catalogue.
+//! A serving database is admitted when it is empty (fresh initialization) or
+//! bears the exact current [`SCHEMA_IDENTITY`] with `1 <= version <= MIGRATIONS.len()`.
+//! Databases matching [`SCHEMA_IDENTITY`] with `version < MIGRATIONS.len()` are
+//! upgraded forward inside the driver's migration transaction/lock. Incompatible
+//! identities, uninitialized non-empty schemas, and downgrades
+//! (`version > MIGRATIONS.len()`) fail closed before any schema writes.
 
 use crate::db::MIGRATIONS;
 use crate::db::SCHEMA_IDENTITY;
@@ -43,20 +45,24 @@ pub enum SqliteMigrationLedger {
     Worker,
 }
 
-/// The only admitted serving initialization states.
+/// Admitted serving initialization states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaAdmission {
-    /// Zero for an empty schema; current migration count for a reopen.
+    /// Zero for an empty schema; `1..=MIGRATIONS.len()` for an existing
+    /// database bearing [`SCHEMA_IDENTITY`] (reopen or forward upgrade).
     pub applied: usize,
 }
 
-/// Checks empty initialization or exact current identity/version singleton.
+/// Admits empty initialization, exact-version reopen, or forward upgrade under
+/// the current [`SCHEMA_IDENTITY`].
 ///
 /// The caller holds the same connection's migration lock and reads these rows
-/// only after detecting the actual metadata tables. No prefix inference occurs.
+/// only after detecting the actual metadata tables. Databases bearing a
+/// different identity (such as historical baselines), missing/duplicate markers,
+/// version zero, or a version ahead of [`MIGRATIONS`] (downgrade) fail closed.
 ///
 /// # Errors
-/// Returns explicit reset/import guidance for any other nonempty state.
+/// Returns explicit reset/import guidance for any incompatible or downgraded state.
 pub fn admit_serving(empty: bool, version: &[i64], identity: &[String]) -> Result<SchemaAdmission> {
     if empty {
         ensure!(
@@ -66,12 +72,15 @@ pub fn admit_serving(empty: bool, version: &[i64], identity: &[String]) -> Resul
         return Ok(SchemaAdmission { applied: 0 });
     }
     ensure!(
-        version == [i64::try_from(MIGRATIONS.len())?] && identity == [SCHEMA_IDENTITY],
+        version.len() == 1 && identity == [SCHEMA_IDENTITY],
         "{RESET_REQUIRED}"
     );
-    Ok(SchemaAdmission {
-        applied: MIGRATIONS.len(),
-    })
+    let current = usize::try_from(version[0]).map_err(|_| anyhow::anyhow!(RESET_REQUIRED))?;
+    ensure!(
+        (1..=MIGRATIONS.len()).contains(&current),
+        "{RESET_REQUIRED}"
+    );
+    Ok(SchemaAdmission { applied: current })
 }
 
 /// Applies the reset-only admission rule to bounded SQLite metadata.
