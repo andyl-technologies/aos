@@ -13,6 +13,7 @@ use aos_package_maintenance::discovery::{
 };
 use aos_package_maintenance::envelope::InventoryEnvelopeV1;
 use aos_package_maintenance::inventory::{Component, DiscoveryProvider, VersionScheme};
+use aos_package_maintenance::workflow::TaskStatus;
 use futures_util::StreamExt as _;
 use reqwest::header::{ACCEPT, LINK, USER_AGENT};
 use serde_json::Value;
@@ -49,6 +50,7 @@ pub(super) async fn scan(
     token_env: &str,
     repology_fallback: bool,
     repology_limit: usize,
+    stream: &super::JsonlStream,
 ) -> Result<ScanOutcome> {
     if repology_limit > MAX_REPOLOGY_FALLBACK_REQUESTS {
         bail!("Repology fallback request limit exceeds {MAX_REPOLOGY_FALLBACK_REQUESTS}");
@@ -105,7 +107,19 @@ pub(super) async fn scan(
         .context("constructing upstream HTTP client")?;
 
     let mut units = Vec::with_capacity(envelope.inventory.units.len());
-    for unit in &envelope.inventory.units {
+    let total_units = u64::try_from(envelope.inventory.units.len()).unwrap_or(u64::MAX);
+    stream.emit(
+        "discovery",
+        None,
+        TaskStatus::Running,
+        &format!(
+            "Scanning {} maintenance units",
+            envelope.inventory.units.len()
+        ),
+        Some(0),
+        Some(total_units),
+    )?;
+    for (unit_index, unit) in envelope.inventory.units.iter().enumerate() {
         let mut primary = BTreeMap::new();
         for (component_id, component) in &unit.components {
             let key = observation_key(unit.unit_id.as_str(), component_id.as_str(), "primary");
@@ -322,7 +336,29 @@ pub(super) async fn scan(
             evaluated_at,
             OBSERVATION_MAX_AGE_SECONDS,
         )?);
+        if (unit_index + 1) % 25 == 0 || unit_index + 1 == envelope.inventory.units.len() {
+            stream.emit(
+                "discovery",
+                None,
+                TaskStatus::Running,
+                &format!(
+                    "Scanned {}/{} maintenance units",
+                    unit_index + 1,
+                    envelope.inventory.units.len()
+                ),
+                Some(u64::try_from(unit_index + 1).unwrap_or(total_units)),
+                Some(total_units),
+            )?;
+        }
     }
+    stream.emit(
+        "discovery",
+        None,
+        TaskStatus::Completed,
+        &format!("Completed discovery for {} units", units.len()),
+        Some(total_units),
+        Some(total_units),
+    )?;
     units.sort_by(|left, right| left.unit_id.cmp(&right.unit_id));
 
     let mut snapshot = DiscoverySnapshotV1 {

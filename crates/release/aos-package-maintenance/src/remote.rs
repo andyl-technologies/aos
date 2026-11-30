@@ -107,6 +107,9 @@ pub struct PullRequestObservationV1 {
     pub changes_requested: u32,
     /// GitHub's computed mergeability for the exact head.
     pub mergeable: bool,
+    /// Whether GitHub reported `mergeable: null` while still computing mergeability.
+    #[serde(default)]
+    pub mergeable_computing: bool,
     /// Whether every observed check is successful and at least one exists.
     pub checks_succeeded: bool,
     /// Whether GitHub reports the pull request merged.
@@ -149,6 +152,9 @@ impl PullRequestObservationV1 {
                 bail!("remote check observation is invalid or duplicated");
             }
         }
+        if self.mergeable && self.mergeable_computing {
+            bail!("mergeable cannot be true while mergeability is still computing");
+        }
         if self.merged != self.merge_commit.is_some() {
             bail!("merged observation and merge commit disagree");
         }
@@ -179,6 +185,18 @@ impl PullRequestObservationV1 {
             && self.checks_succeeded
             && self.approvals > 0
             && self.changes_requested == 0
+    }
+
+    /// Returns GitHub's mergeability state (`true`, `false`, or `computing`).
+    #[must_use]
+    pub const fn mergeability_status(&self) -> &'static str {
+        if self.mergeable {
+            "true"
+        } else if self.mergeable_computing {
+            "computing"
+        } else {
+            "false"
+        }
     }
 }
 
@@ -255,14 +273,28 @@ mod tests {
             approvals: 1,
             changes_requested: 0,
             mergeable: true,
+            mergeable_computing: false,
             checks_succeeded: true,
             merged: false,
             merge_commit: None,
             observed_at_unix: 1,
         };
         observation.validate().unwrap();
+        assert_eq!(observation.mergeability_status(), "true");
         assert!(observation.is_merge_eligible());
         assert!(!observation.is_qualified_merge());
+
+        observation.mergeable = false;
+        observation.mergeable_computing = true;
+        observation.validate().unwrap();
+        assert_eq!(observation.mergeability_status(), "computing");
+        assert!(!observation.is_merge_eligible());
+
+        observation.mergeable = true;
+        assert!(observation.validate().is_err());
+
+        observation.mergeable = true;
+        observation.mergeable_computing = false;
         observation.merged = true;
         observation.merge_commit = Some(object('b'));
         assert!(observation.is_qualified_merge());

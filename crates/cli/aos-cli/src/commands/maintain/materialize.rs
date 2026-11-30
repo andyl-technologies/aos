@@ -21,7 +21,7 @@ use aos_package_maintenance::run::{
     MaterializationRecordV1, MaterializedArtifact, MaterializedSource, PackageUpdateRunV1,
     SourceAssuranceOutcome,
 };
-use aos_package_maintenance::workflow::{ActorClass, RunState};
+use aos_package_maintenance::workflow::{ActorClass, RunState, TaskStatus};
 use base64::Engine as _;
 use futures_util::StreamExt as _;
 use sha2::{Digest as _, Sha256};
@@ -38,10 +38,17 @@ const FAKE_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 /// Validates and captures maintainer edits within an immutable plan's scope.
 ///
+/// Permits edits to planned owner files as well as adding, updating, or
+/// removing patch files (`.patch` / `.diff`) inside each planned unit's
+/// package owner directory, while blocking edits outside the unit's package
+/// directories.
+///
 /// # Errors
 ///
-/// Returns an error when the candidate escapes planned owners, changes file
-/// identity, exceeds bounds, or no longer evaluates to the planned versions.
+/// Returns an error when the candidate escapes planned package directories,
+/// alters non-patch files outside planned owners, introduces symlinks or
+/// binary files, exceeds bounds, or no longer evaluates to the planned
+/// versions.
 pub(super) fn adopt_candidate(
     root: &Path,
     plan: &PackageUpdatePlanV1,
@@ -51,7 +58,7 @@ pub(super) fn adopt_candidate(
     let backend = Backend::detect().context("verifying candidate evaluation confinement")?;
     let scratch = tempfile::tempdir().context("creating candidate evaluation scratch space")?;
     verify_post_inventory(root, plan, &backend, scratch.path(), verbose, quiet)?;
-    checked_patch(root, plan)
+    checked_adopted_patch(root, plan)
 }
 
 /// Returns the bounded current base-to-worktree patch for review.
@@ -82,6 +89,7 @@ pub(super) async fn execute(
     verbose: u8,
     quiet: bool,
     printer: &Printer,
+    stream: &super::JsonlStream,
 ) -> Result<MaterializationRecordV1> {
     if matches!(run.state, RunState::PolicyValid | RunState::QuickGated) {
         return verified_record(store, run);
@@ -133,10 +141,27 @@ pub(super) async fn execute(
 
     let mut sources = Vec::new();
     let mut unit_mutations = Vec::with_capacity(plan.units.len());
-    for unit in &plan.units {
+    let total_units = u64::try_from(plan.units.len()).unwrap_or(u64::MAX);
+    stream.emit(
+        "materialize",
+        Some(&run.run_id),
+        TaskStatus::Running,
+        "Resolving planned upstream sources and hashes",
+        Some(0),
+        Some(total_units),
+    )?;
+    for (unit_index, unit) in plan.units.iter().enumerate() {
         let activity = printer.activity(&format!("Resolve sources: {}", unit.unit_id));
         let resolved = resolve_sources(store, unit).await?;
         activity.finish();
+        stream.emit(
+            "materialize",
+            Some(&run.run_id),
+            TaskStatus::Running,
+            &format!("Resolved sources for {}", unit.unit_id),
+            Some(u64::try_from(unit_index + 1).unwrap_or(total_units)),
+            Some(total_units),
+        )?;
         let mut mutations = unit.semantic_mutations.clone();
         for source in &resolved {
             let intent = unit
@@ -195,6 +220,14 @@ pub(super) async fn execute(
             )?);
         }
         let verification = printer.activity("Verify candidate inventory and artifact closure");
+        stream.emit(
+            "policy",
+            Some(&run.run_id),
+            TaskStatus::Running,
+            "Verifying candidate inventory, artifact closure, and diff policy",
+            None,
+            None,
+        )?;
         verify_post_inventory(&root, plan, &backend, &scratch, verbose, quiet)?;
         verify_post_artifacts(&root, plan, &artifacts, &backend, &scratch, verbose, quiet)?;
         verification.finish();
@@ -208,6 +241,22 @@ pub(super) async fn execute(
         }
     };
     let (patch, changed_paths) = checked_patch(&root, plan)?;
+    stream.emit(
+        "policy",
+        Some(&run.run_id),
+        TaskStatus::Completed,
+        "Candidate inventory and diff policy verified",
+        None,
+        None,
+    )?;
+    stream.emit(
+        "materialize",
+        Some(&run.run_id),
+        TaskStatus::Completed,
+        "Deterministic source and artifact materialization completed",
+        Some(total_units),
+        Some(total_units),
+    )?;
     let record = MaterializationRecordV1 {
         schema: PACKAGE_UPDATE_MATERIALIZATION_V1.to_string(),
         run_id: run.run_id.clone(),
@@ -558,7 +607,7 @@ fn configure_nix_command(command: &mut Command, root: &Path, scratch: &Path) -> 
     Ok(())
 }
 
-fn resolve_executable(name: &str) -> Result<std::path::PathBuf> {
+pub(super) fn resolve_executable(name: &str) -> Result<std::path::PathBuf> {
     let search = std::env::var_os("PATH").ok_or_else(|| anyhow::anyhow!("PATH is not set"))?;
     for directory in std::env::split_paths(&search) {
         let candidate = directory.join(name);
@@ -974,6 +1023,179 @@ fn checked_patch(root: &Path, plan: &PackageUpdatePlanV1) -> Result<(Vec<u8>, Ve
     Ok((patch.stdout, changed_paths))
 }
 
+fn checked_adopted_patch(
+    root: &Path,
+    plan: &PackageUpdatePlanV1,
+) -> Result<(Vec<u8>, Vec<String>)> {
+    let owners = planned_owners(plan);
+    let owner_dirs = planned_owner_dirs(&owners);
+
+    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if !untracked.status.success() {
+        bail!("Git could not enumerate untracked worktree files");
+    }
+    let untracked_paths = untracked
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| String::from_utf8(entry.to_vec()).context("untracked path is not UTF-8"))
+        .collect::<Result<Vec<_>>>()?;
+    for path in &untracked_paths {
+        if !is_allowed_adopted_path(path, &owners, &owner_dirs) || owners.contains(path) {
+            bail!(
+                "worktree contains an untracked file outside the allowed package patch scope: {path}"
+            );
+        }
+        let full = root.join(path);
+        let metadata = full
+            .symlink_metadata()
+            .with_context(|| format!("inspecting untracked patch file {path}"))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            bail!("untracked patch file is not a regular non-symlink file: {path}");
+        }
+    }
+    if !untracked_paths.is_empty() {
+        let mut add = Command::new("git");
+        add.arg("-C")
+            .arg(root)
+            .args(["add", "-N", "--"])
+            .args(&untracked_paths)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        let output = add
+            .output()
+            .context("recording intent-to-add for new package patch files")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "Git could not register new package patch files: {}",
+                stderr.trim()
+            );
+        }
+    }
+
+    let names = git(root, &["diff", "--name-only", "-z", "HEAD", "--"])?;
+    if !names.status.success() {
+        bail!("Git could not enumerate the adopted worktree diff");
+    }
+    let changed_paths = names
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| String::from_utf8(entry.to_vec()).context("changed path is not UTF-8"))
+        .collect::<Result<Vec<_>>>()?;
+    if changed_paths.is_empty() {
+        bail!("worktree contains no changes to adopt");
+    }
+    for path in &changed_paths {
+        if !is_allowed_adopted_path(path, &owners, &owner_dirs) {
+            bail!("maintainer edits touch a path outside the unit's package directory: {path}");
+        }
+    }
+
+    let summary = git(root, &["diff", "--summary", "HEAD", "--"])?;
+    if !summary.status.success() {
+        bail!("Git could not summarize the adopted worktree diff");
+    }
+    validate_adopted_summary(&summary.stdout, &owners, &owner_dirs)?;
+
+    let numstat = git(root, &["diff", "--numstat", "HEAD", "--"])?;
+    if !numstat.status.success() || numstat.stdout.windows(2).any(|pair| pair == b"-\t") {
+        bail!("binary worktree diffs are forbidden");
+    }
+    let patch = git(
+        root,
+        &["diff", "--no-ext-diff", "--full-index", "HEAD", "--"],
+    )?;
+    if !patch.status.success() || patch.stdout.len() > MAX_PATCH_BYTES {
+        bail!("adopted worktree patch is unavailable or oversized");
+    }
+    Ok((patch.stdout, changed_paths))
+}
+
+fn planned_owners(plan: &PackageUpdatePlanV1) -> BTreeSet<String> {
+    plan.units
+        .iter()
+        .flat_map(|unit| unit.semantic_mutations.iter())
+        .map(|mutation| mutation.owner.clone())
+        .collect()
+}
+
+fn planned_owner_dirs(owners: &BTreeSet<String>) -> BTreeSet<String> {
+    owners
+        .iter()
+        .filter_map(|owner| {
+            Path::new(owner)
+                .parent()
+                .and_then(|parent| parent.to_str())
+                .filter(|dir| !dir.is_empty() && dir.starts_with("pkgs"))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn is_allowed_adopted_path(
+    relative: &str,
+    owners: &BTreeSet<String>,
+    owner_dirs: &BTreeSet<String>,
+) -> bool {
+    let path = Path::new(relative);
+    if relative.is_empty()
+        || !relative.starts_with("pkgs/")
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::CurDir
+                    | std::path::Component::RootDir
+            )
+        })
+    {
+        return false;
+    }
+
+    if owners.contains(relative) {
+        return true;
+    }
+
+    let is_patch = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext, "patch" | "diff"));
+    if !is_patch {
+        return false;
+    }
+
+    owner_dirs.iter().any(|dir| {
+        let prefix = format!("{dir}/");
+        relative.starts_with(&prefix)
+    })
+}
+
+fn validate_adopted_summary(
+    summary: &[u8],
+    owners: &BTreeSet<String>,
+    owner_dirs: &BTreeSet<String>,
+) -> Result<()> {
+    let text = std::str::from_utf8(summary).context("Git diff summary is not UTF-8")?;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let path = line
+            .strip_prefix("create mode 100644 ")
+            .or_else(|| line.strip_prefix("delete mode 100644 "));
+        match path {
+            Some(path)
+                if !owners.contains(path) && is_allowed_adopted_path(path, owners, owner_dirs) => {}
+            _ => {
+                bail!(
+                    "adopted worktree changed a file mode, kind, or disallowed path identity: {line}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ensure_clean_base(root: &Path, plan: &PackageUpdatePlanV1, branch: &str) -> Result<()> {
     let status = git(root, &["status", "--porcelain=v2", "-z"])?;
     let head = git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
@@ -1035,7 +1257,10 @@ fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {
 mod tests {
     use anyhow::Result;
 
-    use super::{FAKE_HASH, diagnostic_tail, parse_hash_mismatch, resolve_executable};
+    use super::{
+        BTreeSet, FAKE_HASH, diagnostic_tail, is_allowed_adopted_path, parse_hash_mismatch,
+        planned_owner_dirs, resolve_executable, validate_adopted_summary,
+    };
 
     #[test]
     fn redirect_allowlist_rejects_invalid_host_shapes() {
@@ -1093,6 +1318,201 @@ mod tests {
             executable.file_name().and_then(|name| name.to_str()),
             Some("nix-instantiate")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_worktree_allows_owner_and_package_dir_patches_only() -> Result<()> {
+        let owners = BTreeSet::from(["pkgs/compression/zlib.nix".to_string()]);
+        let owner_dirs = planned_owner_dirs(&owners);
+
+        assert!(is_allowed_adopted_path(
+            "pkgs/compression/zlib.nix",
+            &owners,
+            &owner_dirs
+        ));
+        assert!(is_allowed_adopted_path(
+            "pkgs/compression/zlib-fix.patch",
+            &owners,
+            &owner_dirs
+        ));
+        assert!(is_allowed_adopted_path(
+            "pkgs/compression/patches/0001-build.patch",
+            &owners,
+            &owner_dirs
+        ));
+        assert!(is_allowed_adopted_path(
+            "pkgs/compression/zlib-patches/fix.diff",
+            &owners,
+            &owner_dirs
+        ));
+
+        // Sibling package definitions and other package directories stay blocked.
+        assert!(!is_allowed_adopted_path(
+            "pkgs/compression/bzip2.nix",
+            &owners,
+            &owner_dirs
+        ));
+        assert!(!is_allowed_adopted_path(
+            "pkgs/networking/curl-fix.patch",
+            &owners,
+            &owner_dirs
+        ));
+        assert!(!is_allowed_adopted_path(
+            "pkgs/compression/../networking/fix.patch",
+            &owners,
+            &owner_dirs
+        ));
+        assert!(!is_allowed_adopted_path(
+            "modules/base/fix.patch",
+            &owners,
+            &owner_dirs
+        ));
+
+        validate_adopted_summary(
+            b" create mode 100644 pkgs/compression/patches/0001-build.patch\n",
+            &owners,
+            &owner_dirs,
+        )?;
+        assert!(
+            validate_adopted_summary(
+                b" create mode 100755 pkgs/compression/patches/0001-build.patch\n",
+                &owners,
+                &owner_dirs
+            )
+            .is_err()
+        );
+        assert!(
+            validate_adopted_summary(
+                b" delete mode 100644 pkgs/compression/zlib.nix\n",
+                &owners,
+                &owner_dirs
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checked_adopted_patch_captures_new_package_dir_patch_and_blocks_outside_edits() -> Result<()>
+    {
+        use std::collections::BTreeMap;
+
+        use aos_core::Sha256Digest;
+        use aos_package_maintenance::envelope::{ControllerIdentity, GitObjectFormat, GitObjectId};
+        use aos_package_maintenance::identity::{ComponentId, PlanId, UnitId};
+        use aos_package_maintenance::inventory::{ComponentVersion, RiskLevel};
+        use aos_package_maintenance::plan::{
+            GateKind, GateSpec, PackageUpdatePlanV1, PackageUpdateUnitPlan, SemanticMutation,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let run_git = |args: &[&str]| -> Result<()> {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()?;
+            assert!(output.status.success(), "git {args:?} failed: {output:?}");
+            Ok(())
+        };
+
+        run_git(&["init", "-q"])?;
+        run_git(&["config", "user.name", "Test"])?;
+        run_git(&["config", "user.email", "test@example.invalid"])?;
+        std::fs::create_dir_all(root.join("pkgs/compression/patches"))?;
+        std::fs::create_dir_all(root.join("pkgs/other"))?;
+        std::fs::write(
+            root.join("pkgs/compression/zlib.nix"),
+            "version = \"1.3.1\";\n",
+        )?;
+        std::fs::write(root.join("pkgs/other/curl.nix"), "version = \"8.10.0\";\n")?;
+        run_git(&["add", "--all"])?;
+        run_git(&["commit", "-q", "-m", "seed"])?;
+
+        let gate = GateSpec {
+            id: "checks-eval".to_string(),
+            kind: GateKind::Eval,
+            argv: vec!["aos".to_string(), "test".to_string(), "eval".to_string()],
+            target: None,
+        };
+        let plan = PackageUpdatePlanV1 {
+            schema: aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1.to_string(),
+            plan_id: PlanId::parse("plan-fixture")?,
+            cohort: None,
+            units: vec![PackageUpdateUnitPlan {
+                unit_id: UnitId::parse("zlib-1")?,
+                current_package_version: "1.3.1".to_string(),
+                target_package_version: "1.3.2".to_string(),
+                component_targets: BTreeMap::from([(
+                    ComponentId::parse("main")?,
+                    ComponentVersion {
+                        upstream_id: "v1.3.2".to_string(),
+                        comparison_version: "1.3.2".to_string(),
+                    },
+                )]),
+                semantic_mutations: vec![SemanticMutation {
+                    owner: "pkgs/compression/zlib.nix".to_string(),
+                    field_path: vec!["package".to_string(), "currentVersion".to_string()],
+                    expected: "1.3.1".to_string(),
+                    replacement: "1.3.2".to_string(),
+                }],
+                sources: Vec::new(),
+                artifacts: Vec::new(),
+                repair_scope: Vec::new(),
+            }],
+            base_commit: GitObjectId {
+                algorithm: GitObjectFormat::Sha1,
+                value: "a".repeat(40),
+            },
+            base_tree: GitObjectId {
+                algorithm: GitObjectFormat::Sha1,
+                value: "b".repeat(40),
+            },
+            inventory_envelope_digest: Sha256Digest::of_bytes(b"inv"),
+            discovery_snapshot_digest: Sha256Digest::of_bytes(b"snap"),
+            quick_gates: vec![gate.clone()],
+            final_gates: vec![gate],
+            risk: RiskLevel::Low,
+            expedite_reason: None,
+            controller: ControllerIdentity {
+                version: "0.1.0".to_string(),
+                executable_digest: Sha256Digest::of_bytes(b"exe"),
+                policy_digest: Sha256Digest::of_bytes(b"policy"),
+            },
+            created_at_unix: 10,
+            expires_at_unix: 100,
+        };
+
+        // Edit planned owner and add a new patch file inside pkgs/compression/patches/.
+        std::fs::write(
+            root.join("pkgs/compression/zlib.nix"),
+            "version = \"1.3.2\";\n",
+        )?;
+        std::fs::write(
+            root.join("pkgs/compression/patches/0001-fix.patch"),
+            "--- a/src.c\n+++ b/src.c\n@@ -1 +1 @@\n-old\n+new\n",
+        )?;
+
+        let (patch, changed_paths) = super::checked_adopted_patch(root, &plan)?;
+        let patch_text = String::from_utf8(patch)?;
+        assert!(patch_text.contains("pkgs/compression/zlib.nix"));
+        assert!(patch_text.contains("pkgs/compression/patches/0001-fix.patch"));
+        assert_eq!(
+            changed_paths,
+            vec![
+                "pkgs/compression/patches/0001-fix.patch".to_string(),
+                "pkgs/compression/zlib.nix".to_string(),
+            ]
+        );
+
+        // Editing an unrelated package file must fail closed.
+        std::fs::write(root.join("pkgs/other/curl.nix"), "version = \"8.11.0\";\n")?;
+        assert!(super::checked_adopted_patch(root, &plan).is_err());
         Ok(())
     }
 }

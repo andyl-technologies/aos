@@ -341,6 +341,7 @@ in {
           {GIT} -C {REPOSITORY} init -b main
           {GIT} -C {REPOSITORY} config user.name 'Fleet Maintainer'
           {GIT} -C {REPOSITORY} config user.email maintainer@example.test
+          {GIT} -C {REPOSITORY} config aos.branchPrefix maintainer/
           {GIT} -C {REPOSITORY} remote add origin \
             https://github.com/andyl-technologies/maintain-fixture
           {GIT} -C {REPOSITORY} add --all

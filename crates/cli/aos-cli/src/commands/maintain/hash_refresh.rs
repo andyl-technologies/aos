@@ -8,10 +8,13 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_nix::drv::parse_drv_for_fod;
@@ -68,15 +71,112 @@ struct HashLocation {
     value: String,
 }
 
-/// Refreshes every supported fixed-output hash in one update unit's owner.
+struct RestoreState {
+    path: PathBuf,
+    mode: u32,
+    original: Vec<u8>,
+    cancelled: bool,
+    finalized: bool,
+}
+
+/// RAII + cancellation-safe restore guard for live package owner files.
+///
+/// Both the blocking refresh worker and the enclosing async future hold a
+/// handle to the same mutex-protected state. Any error, panic, `--check`, or
+/// async cancellation (Ctrl-C) restores the original bytes atomically and
+/// blocks any subsequent worker write so `FAKE_HASH` is never left behind.
+struct OwnerRestoreGuard {
+    state: Arc<Mutex<RestoreState>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl OwnerRestoreGuard {
+    fn new(path: PathBuf, mode: u32, original: Vec<u8>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RestoreState {
+                path,
+                mode,
+                original,
+                cancelled: false,
+                finalized: false,
+            })),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            cancel: Arc::clone(&self.cancel),
+        }
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    fn write_candidate(&self, contents: &[u8]) -> Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("hash-refresh restore guard lock poisoned"))?;
+        if state.cancelled || self.cancel.load(Ordering::SeqCst) {
+            bail!("hash refresh was interrupted; original file restored");
+        }
+        replace_file(&state.path, state.mode, contents)
+    }
+
+    fn commit(&self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("hash-refresh restore guard lock poisoned"))?;
+        if state.cancelled || self.cancel.load(Ordering::SeqCst) {
+            bail!("hash refresh was interrupted; original file restored");
+        }
+        state.finalized = true;
+        Ok(())
+    }
+
+    fn restore_now(&self) -> Result<()> {
+        self.cancel.store(true, Ordering::SeqCst);
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("hash-refresh restore guard lock poisoned"))?;
+        state.cancelled = true;
+        if !state.finalized {
+            replace_file(&state.path, state.mode, &state.original)?;
+            state.finalized = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OwnerRestoreGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut state) = self.state.lock() {
+            state.cancelled = true;
+            if !state.finalized {
+                let _ = replace_file(&state.path, state.mode, &state.original);
+                state.finalized = true;
+            }
+        }
+    }
+}
+
+/// Refreshes every supported fixed-output hash in one update unit's owner
+/// inside a cancel-safe blocking task guarded by [`OwnerRestoreGuard`].
 ///
 /// # Errors
 ///
 /// Returns an error if the unit or owner is ambiguous, the Nix source is not a
 /// regular bounded file, a hash is dynamic, the unit's members and supported
-/// targets do not expose exactly one corresponding fixed-output derivation, or
-/// realization does not report one unambiguous SRI SHA-256 hash.
-pub(super) fn execute(
+/// targets do not expose exactly one corresponding fixed-output derivation,
+/// realization does not report one unambiguous SRI SHA-256 hash, or the
+/// operation is interrupted.
+pub(super) async fn execute(
     envelope: &InventoryEnvelopeV1,
     unit_id: &str,
     target: Option<&str>,
@@ -107,7 +207,7 @@ pub(super) fn execute(
         bail!("hash refresh requires an update unit with at least one package member");
     }
 
-    let root = Path::new(&envelope.repository_root);
+    let root = PathBuf::from(&envelope.repository_root);
     let owner = root.join(&unit.owner);
     let metadata = owner
         .symlink_metadata()
@@ -141,66 +241,112 @@ pub(super) fn execute(
         );
     }
 
-    let nix = NixCli::new(verbose);
     let evaluation_roots = evaluation_roots(&unit.members, &unit.platforms, target);
-    let mut candidate = original.clone();
-    let mut refreshed = Vec::with_capacity(locations.len());
-    let result = (|| {
-        for ordinal in 0..locations.len() {
-            let current_locations = hash_locations(&candidate)?;
-            let location = current_locations.get(ordinal).ok_or_else(|| {
-                anyhow::anyhow!("refreshable hash ordering changed during update")
-            })?;
-            let previous = location.value.clone();
-            candidate.replace_range(location.start..location.end, &format!("\"{FAKE_HASH}\""));
-            replace_file(&owner, metadata.permissions().mode(), candidate.as_bytes())?;
+    let owner_rel = unit.owner.clone();
+    let mode = metadata.permissions().mode();
+    let hash_count = locations.len();
 
-            let artifact_drvs =
-                fake_hash_derivations(&nix, &root.join("default.nix"), &evaluation_roots, verbose)?;
-            let hashes = artifact_drvs
-                .iter()
-                .map(|derivation| realize_hash_mismatch(derivation))
-                .collect::<Result<BTreeSet<_>>>()?;
-            if hashes.len() != 1 {
-                bail!("fixed-output derivations disagree on the refreshed hash");
-            }
-            let hash = hashes
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("refreshed hash disappeared"))?;
+    // Hold one guard on the async future so Ctrl-C cancellation restores the
+    // original file synchronously before process exit, and pass a shared
+    // handle into the blocking worker so errors/panics also restore safely.
+    let async_guard = OwnerRestoreGuard::new(owner, mode, original.as_bytes().to_vec());
+    let worker_guard = async_guard.clone_handle();
 
-            let fake_location = hash_locations(&candidate)?
-                .get(ordinal)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("temporary hash disappeared during update"))?;
-            if fake_location.value != FAKE_HASH {
-                bail!("temporary hash no longer identifies the selected materializer");
-            }
-            candidate.replace_range(
-                fake_location.start..fake_location.end,
-                &format!("\"{hash}\""),
-            );
-            replace_file(&owner, metadata.permissions().mode(), candidate.as_bytes())?;
+    let outcome = tokio::task::spawn_blocking(move || {
+        execute_blocking(
+            &root,
+            owner_rel,
+            original,
+            hash_count,
+            evaluation_roots,
+            check,
+            verbose,
+            worker_guard,
+        )
+    })
+    .await
+    .context("hash refresh worker panicked")??;
 
-            refreshed.push(RefreshedHash {
-                builder: location.builder.clone(),
-                previous,
-                refreshed: hash,
-            });
+    // `execute_blocking` already committed or restored under the shared guard.
+    drop(async_guard);
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_blocking(
+    root: &Path,
+    owner_rel: String,
+    original: String,
+    hash_count: usize,
+    evaluation_roots: Vec<EvaluationRoot>,
+    check: bool,
+    verbose: u8,
+    guard: OwnerRestoreGuard,
+) -> Result<HashRefreshOutcome> {
+    let nix = NixCli::new(verbose);
+    let cancel = guard.cancel_flag();
+    let mut candidate = original;
+    let mut refreshed = Vec::with_capacity(hash_count);
+
+    for ordinal in 0..hash_count {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("hash refresh was interrupted; original file restored");
         }
-        Ok(())
-    })();
+        let current_locations = hash_locations(&candidate)?;
+        let location = current_locations
+            .get(ordinal)
+            .ok_or_else(|| anyhow::anyhow!("refreshable hash ordering changed during update"))?;
+        let previous = location.value.clone();
+        candidate.replace_range(location.start..location.end, &format!("\"{FAKE_HASH}\""));
+        guard.write_candidate(candidate.as_bytes())?;
 
-    if let Err(error) = result {
-        replace_file(&owner, metadata.permissions().mode(), original.as_bytes())?;
-        return Err(error);
+        let artifact_drvs = fake_hash_derivations(
+            &nix,
+            &root.join("default.nix"),
+            &evaluation_roots,
+            verbose,
+            &cancel,
+        )?;
+        let hashes = artifact_drvs
+            .iter()
+            .map(|derivation| realize_hash_mismatch(derivation, &cancel))
+            .collect::<Result<BTreeSet<_>>>()?;
+        if hashes.len() != 1 {
+            bail!("fixed-output derivations disagree on the refreshed hash");
+        }
+        let hash = hashes
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("refreshed hash disappeared"))?;
+
+        let fake_location = hash_locations(&candidate)?
+            .get(ordinal)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("temporary hash disappeared during update"))?;
+        if fake_location.value != FAKE_HASH {
+            bail!("temporary hash no longer identifies the selected materializer");
+        }
+        candidate.replace_range(
+            fake_location.start..fake_location.end,
+            &format!("\"{hash}\""),
+        );
+        guard.write_candidate(candidate.as_bytes())?;
+
+        refreshed.push(RefreshedHash {
+            builder: location.builder.clone(),
+            previous,
+            refreshed: hash,
+        });
     }
+
     if check {
-        replace_file(&owner, metadata.permissions().mode(), original.as_bytes())?;
+        guard.restore_now()?;
+    } else {
+        guard.commit()?;
     }
 
     Ok(HashRefreshOutcome {
-        owner: unit.owner.clone(),
+        owner: owner_rel,
         hashes: refreshed,
         wrote: !check,
     })
@@ -317,15 +463,20 @@ fn fake_hash_derivations(
     default_nix: &Path,
     roots: &[EvaluationRoot],
     verbose: u8,
+    cancel: &AtomicBool,
 ) -> Result<Vec<PathBuf>> {
     let mut derivations = BTreeSet::new();
     for root in roots {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("hash refresh was interrupted; original file restored");
+        }
         let mut matches = BTreeSet::new();
         let package_drv = instantiate_package(
             default_nix,
             &root.attribute,
             root.target.as_deref(),
             verbose,
+            cancel,
         )?;
         let package_drv = package_drv
             .to_str()
@@ -359,6 +510,7 @@ fn instantiate_package(
     attribute: &str,
     target: Option<&str>,
     verbose: u8,
+    cancel: &AtomicBool,
 ) -> Result<PathBuf> {
     let mut command = Command::new("nix-instantiate");
     command
@@ -376,18 +528,17 @@ fn instantiate_package(
     if verbose > 0 {
         command.arg("--show-trace");
     }
-    let output = command
-        .stderr(Stdio::piped())
-        .output()
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (status, stdout, stderr) = run_cancellable_command(command, cancel)
         .context("running nix-instantiate for hash refresh")?;
-    if !output.status.success() {
+    if !status.success() {
         bail!(
             "Nix could not instantiate {attribute}: {}",
-            bounded_nix_diagnostic(&output.stderr)
+            bounded_nix_diagnostic(&stderr)
         );
     }
-    let derivation = String::from_utf8(output.stdout)
-        .context("nix-instantiate emitted a non-UTF-8 derivation path")?;
+    let derivation =
+        String::from_utf8(stdout).context("nix-instantiate emitted a non-UTF-8 derivation path")?;
     let derivation = derivation.trim();
     if !derivation.starts_with("/nix/store/") || !derivation.ends_with(".drv") {
         bail!("nix-instantiate emitted an invalid derivation path");
@@ -410,19 +561,64 @@ fn bounded_nix_diagnostic(stderr: &[u8]) -> String {
     )
 }
 
-fn realize_hash_mismatch(derivation: &Path) -> Result<String> {
-    let output = Command::new("nix-store")
+fn realize_hash_mismatch(derivation: &Path, cancel: &AtomicBool) -> Result<String> {
+    let mut command = Command::new("nix-store");
+    command
         .envs(aos_nix_env())
         .arg("--realise")
         .arg(derivation)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+    let (status, _stdout, stderr) = run_cancellable_command(command, cancel)
         .with_context(|| format!("realizing fixed-output derivation {}", derivation.display()))?;
-    if output.status.success() {
+    if status.success() {
         bail!("fixed-output derivation unexpectedly accepted the impossible hash");
     }
-    parse_hash_mismatch(&output.stderr)
+    parse_hash_mismatch(&stderr)
+}
+
+fn run_cancellable_command(
+    mut command: Command,
+    cancel: &AtomicBool,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut child = command.spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut reader| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = reader.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut reader| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = reader.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+
+    let status = wait_cancellable(&mut child, cancel)?;
+    let stdout = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok((status, stdout, stderr))
+}
+
+fn wait_cancellable(child: &mut Child, cancel: &AtomicBool) -> Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("hash refresh was interrupted; original file restored");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn replace_file(path: &Path, mode: u32, contents: &[u8]) -> Result<()> {
@@ -553,5 +749,50 @@ in mkGoPackage { inherit src goModules; }
         assert!(diagnostic.contains("bytes of Nix diagnostics"));
         assert!(diagnostic.ends_with("diagnostic end"));
         assert!(diagnostic.len() < stderr.len());
+    }
+
+    #[test]
+    fn restore_guard_restores_original_on_drop_and_blocks_post_cancel_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pkg.nix");
+        let original = b"hash = \"sha256-ORIGINAL\";\n";
+        fs::write(&path, original)?;
+
+        let async_guard = OwnerRestoreGuard::new(path.clone(), 0o644, original.to_vec());
+        let worker_guard = async_guard.clone_handle();
+
+        worker_guard.write_candidate(format!("hash = \"{FAKE_HASH}\";\n").as_bytes())?;
+        assert!(fs::read_to_string(&path)?.contains(FAKE_HASH));
+
+        // Simulating Ctrl-C dropping the async future restores the original
+        // file immediately and prevents any subsequent worker write.
+        drop(async_guard);
+        assert_eq!(fs::read(&path)?, original);
+        assert!(
+            worker_guard
+                .write_candidate(format!("hash = \"{FAKE_HASH}\";\n").as_bytes())
+                .is_err()
+        );
+        assert_eq!(fs::read(&path)?, original);
+        drop(worker_guard);
+        assert_eq!(fs::read(&path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_guard_retains_committed_refreshed_contents() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pkg.nix");
+        let original = b"hash = \"sha256-ORIGINAL\";\n";
+        let refreshed = b"hash = \"sha256-REFRESHED\";\n";
+        fs::write(&path, original)?;
+
+        let guard = OwnerRestoreGuard::new(path.clone(), 0o644, original.to_vec());
+        guard.write_candidate(refreshed)?;
+        guard.commit()?;
+        drop(guard);
+
+        assert_eq!(fs::read(&path)?, refreshed);
+        Ok(())
     }
 }

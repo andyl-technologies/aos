@@ -180,6 +180,12 @@ pub struct CommandData {
     /// Small command-specific scalar values.
     #[serde(default)]
     pub values: BTreeMap<String, String>,
+    /// Optional structured machine status (for example `no_change`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Marks a clean invocation that required no changes while exiting with `0`.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "no_change")]
+    pub no_change: Option<bool>,
     /// Repository-bound inventory returned by the inventory command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<InventoryEnvelopeV1>,
@@ -537,5 +543,30 @@ mod tests {
             "ok\\u{000A}\\u{001B}[31m\\u{202E}x"
         );
         assert_eq!(escape_terminal("éé", 3), "é...[truncated]");
+    }
+
+    #[test]
+    fn no_change_metadata_serializes_with_zero_exit_code() -> Result<()> {
+        let result = MaintainCommandResult {
+            schema_version: MAINTENANCE_CLI_V2.to_string(),
+            command: "scan".to_string(),
+            disposition: CommandDisposition::Success,
+            exit_code: 0,
+            run_id: None,
+            data: CommandData {
+                status: Some("no_change".to_string()),
+                no_change: Some(true),
+                ..CommandData::default()
+            },
+            primary_values: Vec::new(),
+            diagnostics: Vec::new(),
+            next_actions: Vec::new(),
+        };
+        let completion = CommandCompletion::new(result)?;
+        assert_eq!(completion.exit_code(), 0);
+        let value = serde_json::to_value(&completion.result)?;
+        assert_eq!(value["data"]["status"], "no_change");
+        assert_eq!(value["data"]["no_change"], true);
+        Ok(())
     }
 }
