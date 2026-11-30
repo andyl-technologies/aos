@@ -73,6 +73,8 @@ inductive Response where
   | notFound
   | conflict
   | rejected
+  /-- The host has no free slot for a new sandbox. -/
+  | exhausted
   deriving DecidableEq
 
 /-- Whether the client is an administrator. -/

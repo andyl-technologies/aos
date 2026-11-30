@@ -55,8 +55,9 @@ def Input.toGraph (input : Input) : Graph String :=
     input.graph.foldl (fun refs entry => refs.insert entry.path entry.refs) {}
   { refs := fun p => refs.getD p [] }
 
-/-- More expansion rounds than the input has distinct paths, which is always
-enough for the closure to finish. -/
+/-- More expansion rounds than the input names paths. Those paths form a
+closed store containing the desired roots, so `closure?_complete` shows the
+closure always finishes. -/
 def Input.fuel (input : Input) : Nat :=
   input.graph.foldl (fun n entry => n + 1 + entry.refs.length) (input.desired.length + 1)
 

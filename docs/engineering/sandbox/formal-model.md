@@ -3,7 +3,7 @@
 The Lean project in `formal/sandbox/` is the specification of the local
 sandbox: its store updates, Nix daemon proxy, lifecycle, request
 authorization, snapshots and forks, start and stop order, host identities,
-and network filter. It states each component's state and operations as
+network filter, disk quotas, commands, and host directory binds. It states each component's state and operations as
 definitions, states the properties those components must keep as theorems,
 and proves them. The proofs are checked whenever the project builds.
 
@@ -26,6 +26,10 @@ dependencies, so building it never reaches the network.
 | `Sandbox.Activation` | The order host resources are created and destroyed in, and crash recovery. |
 | `Sandbox.Alloc` | The slot table and the project ID, user ID range, and address derived from a slot. |
 | `Sandbox.Net` | The host's packet filter for sandbox traffic. |
+| `Sandbox.Limits` | Disk quota admission against the shared pool. |
+| `Sandbox.Exec` | The commands running in a sandbox and what ends them. |
+| `Sandbox.Binds` | Host directories bound into a sandbox, checked against its owner. |
+| `Sandbox.System` | The daemon's whole step: request dispatch joined with slot allocation. |
 | `SandboxAudit` | Fails the build when a model declaration depends on a nonstandard axiom. |
 | `Main` | `sandbox-model`, the executable reference model. |
 
@@ -36,6 +40,7 @@ The theorems an implementation relies on:
 | Theorem | Statement |
 | --- | --- |
 | `closure?_spec` | Any closure `closure?` returns is exactly the set of paths reachable from the roots. |
+| `closure?_complete` | `closure?` always answers when its budget exceeds the size of the store. |
 | `plan_safe` | Every mount set an applied plan passes through is closed under references. |
 | `plan_run` | An applied plan ends with exactly the target mounted. |
 | `plan_complete` | On a store with ranked references, a plan from any mount set to any closed target exists. |
@@ -55,6 +60,10 @@ The theorems an implementation relies on:
 | `unit_complete` | Whenever the unit exists, so do the root filesystem, network, and complete store, at every point a crash can occur. |
 | `stop_from_any`, `recover_settled` | Teardown works from every state a crash can leave, and recovery ends fully up or fully down. |
 | `allocate_wf`, `hostUid_disjoint` | No two sandboxes share a slot, and distinct slots have disjoint host user ID ranges. |
+| `step_inv` | Across every request, a sandbox holds a slot exactly while it exists and is not removed. |
+| `admit_within`, `used_within` | Quotas handed out never exceed the pool, so every sandbox can grow to its own quota. |
+| `sessions_active`, `stop_clears` | A command runs only in a sandbox with a unit, and a stop or reboot leaves none behind. |
+| `start_permitted` | Every host directory a started sandbox binds, its owner could open directly with the same access. |
 | `verdict_source`, `verdict_rule` | A packet passes only with its sender's own address and a matching rule of its sender. |
 
 The module comments list each module's remaining theorems.
@@ -78,7 +87,10 @@ runtime implementation must check each with a VM test.
 | An ID-mapped mount presents stored user IDs shifted into the sandbox's range, and overlayfs supports it for the upper layer. | `Alloc.hostUid`; snapshots and forks copy no ownership. |
 | The kernel reports the interface a packet arrived on, and a sandbox cannot move or rename the host end of its interface. | `Packet.sender`. |
 | Each helper either completes its step or leaves it not done as far as the next helper can tell. | One `Activation.Step` is one change. |
-| cgroup limits and XFS project quotas confine a sandbox to its spec. | Not modeled; nothing in the model depends on resource use. |
+| An XFS project quota keeps a sandbox's upper layer and snapshots within its quota, charging reflinked blocks to each copy. | The bound on each sandbox's use in `used_within`. |
+| A process `aos-sbx-exec` starts is in the sandbox's unit before the command runs, and stopping a unit kills every process in it. | `Exec.step` on `stop`. |
+| The daemon opens a bind's path with the owner's credentials and mounts the file it opened. | `Binds.Permissions`. |
+| cgroup memory and CPU limits confine a sandbox to its spec. | Not modeled; nothing in the model depends on them. |
 | systemd thaws a frozen unit before stopping it, and no transient unit survives a reboot. | `next` and `boot`. |
 
 Lazily unmounting a path keeps already open files and running executables
@@ -87,21 +99,17 @@ see.
 
 ## Limits
 
-- `closure?` stops after a fixed number of expansion rounds and then returns
-  `none`. The proofs show any answer it returns is exact; the bound that
-  always suffices, more rounds than distinct paths, is argued in its comment
-  rather than proved.
 - The theorems are about the model's definitions. The vectors, not a proof,
   connect them to the implementation.
 - Kernel, systemd, and Nix behavior is outside the model; it enters only
   through the assumptions above.
-- Resource limits are not modeled. A cgroup limit or a disk quota is enforced
-  by the kernel in one step, with no ordering for a proof to check. Whether
-  the sum of sandbox quotas may exceed the pool is an open policy decision.
-- `aos-sbx-exec` is modeled only as far as who may run a command and in which
-  phase. Passing file descriptors and joining namespaces are not.
-- A sandbox spec's contents are not modeled beyond its roots, store mode,
-  base image, and network rules.
+- Memory and CPU limits are not modeled. The kernel enforces each in one
+  step and reclaims or throttles on contention, so they may be overcommitted
+  under the limits of the slice that holds every sandbox.
+- `aos-sbx-exec` is modeled as far as who may run a command, in which phase,
+  and what ends it. Passing file descriptors and joining namespaces are not.
+- A private store mode, where a sandbox's builds stay out of the host store,
+  is not designed. It would depend on an experimental Nix store type.
 
 ## Conformance vectors
 

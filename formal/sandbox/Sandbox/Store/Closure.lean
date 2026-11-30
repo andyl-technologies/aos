@@ -133,8 +133,8 @@ def closureFrom (g : Graph α) : Nat → List α → Option (List α)
   | fuel + 1, s => if isClosed g s then some (dedup s) else closureFrom g fuel (expand g s)
 
 /-- The closure of `roots`, or `none` when `fuel` rounds do not reach it.
-A round adds at least one path, so a budget above the number of distinct
-reachable paths always suffices. -/
+`closure?_complete` proves that a budget above the size of the store always
+suffices. -/
 def closure? (g : Graph α) (roots : List α) (fuel : Nat) : Option (List α) :=
   closureFrom g fuel roots
 
@@ -168,6 +168,85 @@ theorem closure?_spec {roots out : List α} {fuel : Nat} (h : closure? g roots f
 theorem closure?_closed {roots out : List α} {fuel : Nat} (h : closure? g roots fuel = some out) :
     Closed g out :=
   closed_of_spec (closure?_spec h)
+
+/-! ## The fuel bound
+
+Each round that does not finish adds a path of the store the working set
+lacked, so the number of store paths still missing falls every round. -/
+
+/-- A larger set leaves no more of `u` out. -/
+theorem length_diff_le {s s' : List α} (sub : ∀ p ∈ s, p ∈ s') :
+    ∀ u : List α, (diff u s').length ≤ (diff u s).length
+  | [] => Nat.le_refl _
+  | x :: xs => by
+    have ih := length_diff_le sub xs
+    simp only [diff] at ih ⊢
+    by_cases h' : x ∈ s' <;> by_cases h : x ∈ s
+    · simpa [List.filter_cons, h, h'] using ih
+    · simp only [List.filter_cons, h, h', not_true_eq_false, not_false_eq_true, decide_true,
+        decide_false, Bool.false_eq_true, ↓reduceIte, List.length_cons]
+      omega
+    · exact absurd (sub x h) h'
+    · simpa [List.filter_cons, h, h'] using ih
+
+/-- A larger set that gains a member of `u` leaves strictly less of `u` out. -/
+theorem length_diff_lt {s s' : List α} {q : α} (sub : ∀ p ∈ s, p ∈ s') (old : q ∉ s)
+    (new : q ∈ s') : ∀ {u : List α}, q ∈ u → (diff u s').length < (diff u s).length
+  | [], h => by simp at h
+  | x :: xs, h => by
+    have le := length_diff_le sub xs
+    simp only [diff] at le ⊢
+    by_cases hx : x = q
+    · subst hx
+      simp only [List.filter_cons, old, new, not_true_eq_false, not_false_eq_true, decide_true,
+        decide_false, Bool.false_eq_true, ↓reduceIte, List.length_cons]
+      omega
+    · have tail : q ∈ xs := by
+        rcases List.mem_cons.mp h with h | h
+        · exact absurd h.symm hx
+        · exact h
+      have ih := length_diff_lt sub old new tail
+      simp only [diff] at ih
+      by_cases h' : x ∈ s' <;> by_cases hs : x ∈ s
+      · simpa [List.filter_cons, hs, h'] using ih
+      · simp only [List.filter_cons, hs, h', not_true_eq_false, not_false_eq_true, decide_true,
+          decide_false, Bool.false_eq_true, ↓reduceIte, List.length_cons]
+        omega
+      · exact absurd (sub x hs) h'
+      · simpa [List.filter_cons, hs, h'] using ih
+
+/-- Inside a closed store `u`, expansion finishes within one round more than
+the number of store paths the working set lacks. -/
+theorem closureFrom_complete {u : List α} (store : Closed g u) :
+    ∀ {fuel : Nat} {s : List α}, (∀ p ∈ s, p ∈ u) → (diff u s).length < fuel →
+      ∃ out, closureFrom g fuel s = some out
+  | 0, _, _, h => by omega
+  | fuel + 1, s, sub, h => by
+    unfold closureFrom
+    split
+    · exact ⟨_, rfl⟩
+    · next unfinished =>
+      have missing : ∃ p ∈ s, ∃ q ∈ g.refs p, q ∉ s := by
+        apply Classical.byContradiction
+        intro none
+        refine unfinished (isClosed_iff.mpr fun p hp q hq => ?_)
+        exact Classical.byContradiction fun hqs => none ⟨p, hp, q, hq, hqs⟩
+      obtain ⟨p, hp, q, hq, hqs⟩ := missing
+      refine closureFrom_complete store (fuel := fuel) (s := expand g s) ?_ ?_
+      · intro x hx
+        rcases mem_expand.mp hx with hx | ⟨y, hy, hxy⟩
+        · exact sub x hx
+        · exact store y (sub y hy) x hxy
+      · have lt := length_diff_lt (u := u) (fun x hx => mem_expand.mpr (.inl hx)) hqs
+          (mem_expand.mpr (.inr ⟨p, hp, hq⟩)) (store p (sub p hp) q hq)
+        omega
+
+/-- `closure?` always answers when its budget exceeds the size of a closed
+store containing the roots. -/
+theorem closure?_complete {u roots : List α} (store : Closed g u) (inStore : ∀ r ∈ roots, r ∈ u) :
+    ∃ out, closure? g roots (u.length + 1) = some out :=
+  closureFrom_complete store inStore
+    (Nat.lt_succ_of_le (List.length_filter_le (fun p => decide (p ∉ roots)) u))
 
 end Compute
 

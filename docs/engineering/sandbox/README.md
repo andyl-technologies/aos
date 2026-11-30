@@ -33,8 +33,9 @@ store helper must reproduce the model's conformance vectors.
 | `aos-sbx-init` | Minimal PID 1 inside a sandbox. |
 
 The model covers the daemon's authorization, lifecycle, start and stop
-order, and identity allocation; what `aos-sbx-rootfs` keeps in a snapshot;
-the `aos-sbx-net` filter; `aos-sbx-store`; and `aos-sbx-nixproxy`.
+order, identity allocation, quota admission, and bind checks; what
+`aos-sbx-rootfs` keeps in a snapshot; the `aos-sbx-net` filter; what ends an
+`aos-sbx-exec` command; `aos-sbx-store`; and `aos-sbx-nixproxy`.
 [Formal model](formal-model.md#limits) lists what it leaves out.
 
 ## Starting, stopping, and recovery
@@ -73,6 +74,36 @@ Sandbox identifiers are never reused; slots are.
 Upper layers store the user IDs the sandbox sees, and the sandbox's host
 range is applied with an ID-mapped mount. Copies made for snapshots and forks
 therefore need no ownership rewrite.
+
+A sandbox holds its slot exactly while it exists and is not removed. Creating
+or forking a sandbox fails without changing anything when no slot is free.
+
+## Resource limits
+
+Each sandbox's upper layer and snapshots share one XFS project quota. The
+daemon creates or forks a sandbox only if its quota fits in what the pool has
+not already handed out. Reflink copies keep real use well below the quotas,
+but an overcommitted pool that fills fails writes in every sandbox at once;
+without overcommit each sandbox can always grow to its own quota.
+
+Memory and CPU limits are set on the sandbox's unit and may be overcommitted,
+because the kernel reclaims and throttles them. One slice holds every sandbox
+and caps their total.
+
+## Commands
+
+`aos-sbx-exec` places a command's process in the sandbox's unit before the
+command starts. The unit's limits bind it, a freeze stops it, and a stop or
+reboot ends it; no command outlives its sandbox.
+
+## Host directories
+
+A spec may bind host directories into the sandbox: a source checkout, or a
+build cache such as Bazel's shared by several of one user's sandboxes. The
+daemon mounts as root, so at every start it opens each path with the owner's
+credentials and mounts the file it opened. A sandbox never reaches a path its
+owner could not open directly. Toolchains for Bazel and other build systems
+come from the sandbox's store roots like any other store path.
 
 ## Network
 
