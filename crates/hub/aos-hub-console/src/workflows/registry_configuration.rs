@@ -8,7 +8,7 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HashValue, HelpTooltip, InlineError, StatusBadge};
+use crate::components::{CopyButton, HashValue, HelpTooltip, InlineError, StatusBadge};
 use crate::transport::ApiClient;
 
 /// Renders committed configuration history or draft change requests.
@@ -527,9 +527,10 @@ fn ChangeRequestCard(request: aos_hub_api::ChangeRequest) -> impl IntoView {
                     <strong>{request.created_at}</strong>
                 </div>
             </div>
-            <div class="compact-list-row">
+            <div class="compact-list-row copy-row">
                 <span>"Promotion command"</span>
-                <code>{request.merge_command}</code>
+                <code>{request.merge_command.clone()}</code>
+                <CopyButton value=request.merge_command label="Copy command" aria_label="Copy promotion merge command"/>
             </div>
             {request
                 .file_diffs

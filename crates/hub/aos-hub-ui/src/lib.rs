@@ -336,7 +336,7 @@ impl PageSpec {
             // surface. The API evaluates invite and domain policy when the
             // user submits a plan.
             "new" => "read",
-            "projects-new" | "registries-new" => "registry.configure",
+            "projects-new" | "registries-new" | "setup" => "registry.configure",
             "caches-new" => "registry.configure",
             "storage-new" => "binding.manage",
             "domains-new" => "domain.manage",
@@ -765,6 +765,13 @@ pub const ORGANIZATION_PAGES: &[PageSpec] = &[
         "cache-overview",
     ),
     PageSpec::new(
+        "setup",
+        "Setup wizard",
+        "Resources",
+        "setup",
+        "registry-inventory",
+    ),
+    PageSpec::new(
         "storage",
         "Bindings",
         "Infrastructure",
@@ -1170,6 +1177,7 @@ mod tests {
                     "registries-new",
                     "caches",
                     "caches-new",
+                    "setup",
                     "storage",
                     "storage-new",
                     "domains",
@@ -1505,6 +1513,29 @@ mod tests {
         assert_eq!(route.page.key, "containers");
         assert_eq!(route.page.workflow, "registry-containers");
         assert_eq!(route.base_path, "/acme/main/-/settings");
+    }
+
+    #[test]
+    fn organization_setup_wizard_and_standalone_cache_routes_resolve() {
+        let wizard = ConsoleRoute::resolve("/-/org/acme/setup")
+            .expect("organization setup wizard route must resolve");
+        assert_eq!(wizard.page.key, "setup");
+        assert_eq!(wizard.page.navigation_permission(), "registry.configure");
+        assert_eq!(wizard.base_path, "/-/org/acme");
+
+        let standalone_cache = ConsoleRoute::resolve("/-/caches/main")
+            .expect("standalone cache overview route must resolve");
+        assert_eq!(standalone_cache.page.key, "overview");
+        assert_eq!(
+            standalone_cache.scope,
+            ConsoleScope::Cache {
+                path: "main".to_string()
+            }
+        );
+
+        let standalone_cache_page = ConsoleRoute::resolve("/-/caches/main/objects")
+            .expect("standalone cache subpage route must resolve");
+        assert_eq!(standalone_cache_page.page.key, "objects");
     }
 
     #[test]

@@ -220,3 +220,106 @@ async fn deleted_browser_owner_slot_reuse_cannot_revive_retained_session_bearer(
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn management_app_preserves_return_to_on_unauthenticated_redirect() {
+    let (deps, _, _) = fixture().await;
+    let uri: axum::http::Uri = "/-/org/acme/registries".parse().unwrap();
+    let response = management_app(deps, HeaderMap::new(), uri).await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers().get(header::LOCATION).unwrap(),
+        "/login?next=%2F-%2Forg%2Facme%2Fregistries"
+    );
+}
+
+#[tokio::test]
+async fn login_form_hides_password_form_when_disabled() {
+    let (deps, _, _) = fixture().await;
+    deps.db
+        .instance_config_set("password_login", "off")
+        .await
+        .unwrap();
+    let response = login_form(
+        deps,
+        RequestStart(Instant::now()),
+        Query(LoginQuery::default()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 128 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!body.contains("action=\"/login/password\""));
+    assert!(body.contains("action=\"/login\""));
+}
+
+#[tokio::test]
+async fn passkeys_begin_outside_sudo_returns_structured_reauth_json() {
+    let (deps, mut headers, secret) = fixture().await;
+    let stale_auth = aos_hub_model::clock::now_unix_secs() - 3_600;
+    deps.db
+        .fixture_backend()
+        .execute(
+            "UPDATE sessions SET last_authenticated_at = ?2 WHERE id_hash = ?1",
+            &[
+                aos_hub_db::value::Value::Text(aos_hub_model::auth::token::sha256_hex(&secret)),
+                aos_hub_db::value::Value::Int(stale_auth),
+            ],
+        )
+        .await
+        .unwrap();
+    headers.insert(
+        header::REFERER,
+        "https://hub.example.test/-/account/passkeys"
+            .parse()
+            .unwrap(),
+    );
+    let response = passkeys_begin(
+        deps,
+        headers,
+        Form(PasskeyBeginForm {
+            csrf: mint_csrf_token(&secret),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"], "reauth_required");
+    assert_eq!(
+        body["reauth_url"],
+        "/-/reauth?return_to=%2F-%2Faccount%2Fpasskeys"
+    );
+}
+
+#[tokio::test]
+async fn reauth_form_offers_magic_link_refresh_for_passwordless_user() {
+    let (deps, headers, _) = fixture().await;
+    let response = reauth_form(
+        deps,
+        headers,
+        RequestStart(Instant::now()),
+        Query(ReauthQuery {
+            return_to: Some("/-/account/passkeys".to_string()),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 128 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("name=\"mode\" value=\"magic\""));
+    assert!(body.contains("name=\"next\" value=\"/-/account/passkeys\""));
+    assert!(!body.contains("action=\"/-/reauth\""));
+}

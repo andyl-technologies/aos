@@ -110,7 +110,7 @@ async fn management_app(state: SharedState, headers: HeaderMap, uri: Uri) -> Res
     if aos_hub_ui::ConsoleRoute::resolve(uri.path()).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    handlers::management_app(from_state(state), headers).await
+    handlers::management_app(from_state(state), headers, uri).await
 }
 
 fn management_get() -> MethodRouter<SharedState> {
@@ -261,7 +261,17 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         )
         .route(
             "/-/reauth",
-            post(|State(state): State<SharedState>, headers, start, form| {
+            get(
+                |State(state): State<SharedState>, headers, start: RequestStart, query: Query<_>| {
+                    send_bridge(handlers::reauth_form(
+                        from_state(state),
+                        headers,
+                        start,
+                        query,
+                    ))
+                },
+            )
+            .post(|State(state): State<SharedState>, headers, start, form| {
                 send_bridge(handlers::reauth(from_state(state), headers, start, form))
             }),
         )
@@ -335,6 +345,8 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         .route("/-/instance/endpoints/new", management_get())
         .route("/-/instance/gateways/new", management_get())
         .route("/-/caches", management_get())
+        .route("/-/caches/{cache}", management_get())
+        .route("/-/caches/{cache}/{page}", management_get())
         .route("/-/orgs", management_get())
         .route("/-/orgs/new", management_get())
         .route("/-/org/{org}", management_get())
