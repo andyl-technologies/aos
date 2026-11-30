@@ -51,6 +51,30 @@ impl HybridMirrorTrustConfig {
         })
     }
 
+    /// Reads the public verifier without a pre-supplied KV namespace ID.
+    ///
+    /// Leaving [`Self::namespace_id`] empty instructs
+    /// [`crate::cloudflare::deploy_hybrid`] to auto-provision the
+    /// `HUB_MIRROR_ACCEPTANCE` KV namespace before rendering `wrangler.toml`.
+    ///
+    /// # Errors
+    /// Returns an error for a nonregular, oversized or invalid verifier file.
+    pub fn from_public_key_file_auto_kv(path: &Path) -> Result<Self> {
+        let trust = HybridDirectUploadTrustConfig::from_public_key_file_auto_kv(path)?;
+        Ok(Self {
+            public_key: trust.public_key,
+            namespace_id: trust.namespace_id,
+        })
+    }
+
+    pub(super) fn validate_public_key(&self) -> Result<()> {
+        HybridDirectUploadTrustConfig {
+            public_key: self.public_key.clone(),
+            namespace_id: self.namespace_id.clone(),
+        }
+        .validate_public_key()
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         HybridDirectUploadTrustConfig {
             public_key: self.public_key.clone(),

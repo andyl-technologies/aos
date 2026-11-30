@@ -41,7 +41,10 @@ use super::scratch::{
 use super::{CaptureCredentials, VerifyCredentials};
 
 #[cfg(feature = "postgres")]
-mod postgres;
+pub(super) mod postgres;
+#[cfg(feature = "postgres")]
+pub use super::restore::restore_postgres;
+pub use super::restore::{restore_sqlite, RestoreReport};
 #[cfg(feature = "postgres")]
 pub use postgres::capture_postgres;
 
@@ -79,10 +82,11 @@ pub enum SnapshotError {
 
 /// Explicit private replay limits, independent of encrypted stream byte limits.
 ///
-/// The database cap bounds primary SQLite pages, not total process memory.
+/// The database cap bounds primary scratch SQLite pages on an owner-private
+/// temporary file, up to [`super::scratch::MAX_SCRATCH_DATABASE_BYTES`].
 #[derive(Debug, Clone, Copy)]
 pub struct SnapshotScratchLimits {
-    /// Maximum primary in-memory SQLite page bytes (4096 through 256 MiB).
+    /// Maximum primary scratch SQLite page bytes (4096 through 64 GiB).
     pub max_database_bytes: u64,
     /// Maximum retained rows (one through ten million).
     pub max_retained_rows: u64,
@@ -109,7 +113,7 @@ impl Default for SnapshotScratchLimits {
 
 impl SnapshotScratchLimits {
     fn validate(self) -> Result<(), SnapshotError> {
-        if !(4096..=256 * 1024 * 1024).contains(&self.max_database_bytes)
+        if !(4096..=super::scratch::MAX_SCRATCH_DATABASE_BYTES).contains(&self.max_database_bytes)
             || !(1..=10_000_000).contains(&self.max_retained_rows)
             || !(1..=1024 * 1024 * 1024).contains(&self.max_value_bytes)
             || self.max_duration.is_zero()

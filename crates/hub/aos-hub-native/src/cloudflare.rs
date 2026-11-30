@@ -78,8 +78,8 @@ pub use mirror_acceptance::{
 
 /// Secret-free managed R2 configuration for the hybrid direct upload broker.
 pub use direct_upload::{
-    activate_hybrid_direct_upload, deploy_hybrid, inspect_hybrid_direct_upload,
-    read_hybrid_direct_upload_selectors, HybridDeploySecretFiles,
+    activate_hybrid_direct_upload, deploy_hybrid, deploy_hybrid_with_extras,
+    inspect_hybrid_direct_upload, read_hybrid_direct_upload_selectors, HybridDeploySecretFiles,
     HybridDirectUploadAcceptanceConfig, HybridDirectUploadClockConfig,
     HybridDirectUploadDeployConfig, HybridDirectUploadQualificationConfig,
     HybridDirectUploadQueueConfig, HybridDirectUploadTrustConfig,
@@ -97,6 +97,25 @@ const INDEXER_CRON: &str = "*/15 * * * *";
 const WORKER_CPU_LIMIT_MS: u32 = 300_000;
 /// Subrequest budget for bounded walks of large published registry surfaces.
 const WORKER_SUBREQUEST_LIMIT: u32 = 100_000;
+/// Default DNS-over-HTTPS JSON endpoint for domain verification probes.
+pub const DEFAULT_DNS_JSON_ENDPOINT: &str = "https://dns.google/resolve";
+/// Default Worker request sharding mode (`"off"`, `"read"`, or `"on"`).
+pub const DEFAULT_REQUEST_SHARDING: &str = "on";
+/// Maximum delivery retries before a `JOBS` queue message moves to its DLQ.
+pub const WORKER_QUEUE_MAX_RETRIES: u32 = 5;
+
+/// Derives the deterministic dead-letter queue name for a Cloudflare Queue.
+#[must_use]
+pub fn queue_dlq_name(queue: &str) -> String {
+    format!("{queue}-dlq")
+}
+
+/// Derives the deterministic Cloudflare KV namespace title for a hybrid
+/// acceptance registry binding when the operator did not pre-supply an ID.
+#[must_use]
+pub fn hybrid_acceptance_kv_title(worker_name: &str, binding: &str) -> String {
+    format!("{worker_name}-{binding}")
+}
 
 /// The bundled deployment assets resolved from the wrapper environment.
 ///
@@ -169,6 +188,16 @@ pub struct RateLimitNamespaces {
     burst5: String,
     burst10: String,
     browse120: String,
+}
+
+impl Default for RateLimitNamespaces {
+    fn default() -> Self {
+        Self {
+            burst5: "1001".to_string(),
+            burst10: "1002".to_string(),
+            browse120: "1003".to_string(),
+        }
+    }
 }
 
 impl RateLimitNamespaces {
@@ -249,6 +278,19 @@ pub struct DeployConfig {
     /// (route management is then out-of-band) — it does *not* revert the Worker to
     /// `*.workers.dev`-only. A routine code redeploy therefore needs no domains.
     pub custom_domains: Vec<String>,
+    /// Bare DNS hostnames served through Layer-7 delivery (`HUB_LAYER7_DELIVERY_HOSTS`).
+    pub layer7_delivery_hosts: Vec<String>,
+    /// Optional non-secret manifest mapping secret version refs (`HUB_SECRET_VERSION_MANIFEST`).
+    pub secret_version_manifest: Option<String>,
+    /// Optional Ed25519 public key verifying `HUB_ROUTE_PUBLICATION_MANIFEST`
+    /// (`HUB_ROUTE_PUBLICATION_PUBLIC_KEY`).
+    pub route_publication_public_key: Option<String>,
+    /// Optional JSON document of registry cache public keys (`HUB_REGISTRY_CACHE_PUBLIC_KEYS`).
+    pub registry_cache_public_keys: Option<String>,
+    /// Request sharding mode (`"on"`, `"read"`, or `"off"`) emitted as `HUB_REQUEST_SHARDING`.
+    pub request_sharding: String,
+    /// DNS-over-HTTPS JSON endpoint emitted as `HUB_DNS_JSON_ENDPOINT`.
+    pub dns_json_endpoint: String,
     /// Whether to emit an `[assets]` directory binding so Cloudflare serves the
     /// staged `/_assets/*` files from its CDN edge (bypassing the Worker). Set
     /// from [`Assets::assets_dir`] at deploy time; `false` for a dist without the
@@ -267,6 +309,129 @@ pub struct DeployConfig {
     /// pushed to a configured Logpush destination (a Cloudflare account-level
     /// Logpush job to R2/S3/HTTP). Independent of [`observability`](Self::observability).
     pub logpush: bool,
+}
+
+/// Optional external S3 consumer configuration rendered into a hybrid Worker's `[vars]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HybridExternalS3Config {
+    /// JSON configuration for `HUB_EXTERNAL_OBJECT_CONSUMER`.
+    pub object_consumer: Option<String>,
+    /// JSON configuration for `HUB_EXTERNAL_DELETE_CONSUMER`.
+    pub delete_consumer: Option<String>,
+    /// Guard Durable Object namespace identifier (`HUB_EXTERNAL_GUARD_NAMESPACE_ID`).
+    pub guard_namespace_id: Option<String>,
+    /// Storage executor identifier (`HUB_EXTERNAL_STORAGE_EXECUTOR_ID`).
+    pub storage_executor_id: Option<String>,
+    /// JSON configuration for `HUB_EXTERNAL_OCI_CONSUMER`.
+    pub oci_consumer: Option<String>,
+    /// JSON configuration for `HUB_EXTERNAL_MIRROR_CONSUMER`.
+    pub mirror_consumer: Option<String>,
+}
+
+impl HybridExternalS3Config {
+    fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            (
+                "HUB_EXTERNAL_OBJECT_CONSUMER",
+                self.object_consumer.as_deref(),
+            ),
+            (
+                "HUB_EXTERNAL_DELETE_CONSUMER",
+                self.delete_consumer.as_deref(),
+            ),
+            (
+                "HUB_EXTERNAL_GUARD_NAMESPACE_ID",
+                self.guard_namespace_id.as_deref(),
+            ),
+            (
+                "HUB_EXTERNAL_STORAGE_EXECUTOR_ID",
+                self.storage_executor_id.as_deref(),
+            ),
+            ("HUB_EXTERNAL_OCI_CONSUMER", self.oci_consumer.as_deref()),
+            (
+                "HUB_EXTERNAL_MIRROR_CONSUMER",
+                self.mirror_consumer.as_deref(),
+            ),
+        ] {
+            anyhow::ensure!(
+                value.is_none_or(|raw| !raw.trim().is_empty()),
+                "{name} must not be empty when configured"
+            );
+        }
+        anyhow::ensure!(
+            self.guard_namespace_id.is_some() == self.storage_executor_id.is_some(),
+            "HUB_EXTERNAL_GUARD_NAMESPACE_ID and HUB_EXTERNAL_STORAGE_EXECUTOR_ID must be configured together"
+        );
+        Ok(())
+    }
+
+    fn render_vars(&self) -> String {
+        let mut out = String::new();
+        for (name, value) in [
+            (
+                "HUB_EXTERNAL_OBJECT_CONSUMER",
+                self.object_consumer.as_deref(),
+            ),
+            (
+                "HUB_EXTERNAL_DELETE_CONSUMER",
+                self.delete_consumer.as_deref(),
+            ),
+            (
+                "HUB_EXTERNAL_GUARD_NAMESPACE_ID",
+                self.guard_namespace_id.as_deref(),
+            ),
+            (
+                "HUB_EXTERNAL_STORAGE_EXECUTOR_ID",
+                self.storage_executor_id.as_deref(),
+            ),
+            ("HUB_EXTERNAL_OCI_CONSUMER", self.oci_consumer.as_deref()),
+            (
+                "HUB_EXTERNAL_MIRROR_CONSUMER",
+                self.mirror_consumer.as_deref(),
+            ),
+        ] {
+            if let Some(value) = value {
+                out.push_str(&format!("{name} = {}\n", toml_string(value)));
+            }
+        }
+        out
+    }
+}
+
+/// Additional hybrid Worker edge settings rendered alongside [`HybridDeployConfig`].
+///
+/// Kept as a separate struct with defaults so callers that construct
+/// [`HybridDeployConfig`] directly inherit production-safe rate limits and
+/// observability while CLI and operator callers can supply Layer-7 hosts,
+/// external S3 consumers, custom rate-limit namespace ranges, and logpush/sampling
+/// overrides.
+#[derive(Clone, Debug)]
+pub struct HybridDeployExtras {
+    /// Account-unique rate-limit namespaces (`RL_BURST5`, `RL_BURST10`, `RL_BROWSE120`).
+    pub rate_limit_namespaces: RateLimitNamespaces,
+    /// Bare DNS hostnames served through Layer-7 delivery (`HUB_LAYER7_DELIVERY_HOSTS`).
+    pub layer7_delivery_hosts: Vec<String>,
+    /// Optional external S3 consumer `[vars]`.
+    pub external_s3: HybridExternalS3Config,
+    /// Whether to emit the `[observability]` block.
+    pub observability: bool,
+    /// Fraction of invocations (`0.0`–`1.0`) sampled into Workers Logs.
+    pub head_sampling_rate: f64,
+    /// Whether to emit top-level `logpush = true`.
+    pub logpush: bool,
+}
+
+impl Default for HybridDeployExtras {
+    fn default() -> Self {
+        Self {
+            rate_limit_namespaces: RateLimitNamespaces::default(),
+            layer7_delivery_hosts: Vec::new(),
+            external_s3: HybridExternalS3Config::default(),
+            observability: true,
+            head_sampling_rate: 1.0,
+            logpush: false,
+        }
+    }
 }
 
 /// The Worker edge profile paired with one Native PostgreSQL Hub.
@@ -310,6 +475,12 @@ pub struct HybridDeployConfig {
 
 /// Renders a hybrid Worker profile without Worker-only stateful bindings.
 ///
+/// Uses [`HybridDeployExtras::default`] (rate-limit namespaces 1001–1003,
+/// observability enabled at 1.0 sampling, logpush off). Call
+/// [`render_hybrid_wrangler_toml_with_extras`] to supply Layer-7 delivery hosts,
+/// external S3 consumer configuration, custom rate-limit namespaces, or
+/// observability/logpush overrides.
+///
 /// Secrets `HUB_HYBRID_INGRESS_KEY` and `HUB_STORAGE_WORK_KEY` are applied
 /// separately and must match the Native origin's key files.
 /// Direct upload additionally requires the separately installed Worker secrets
@@ -323,6 +494,20 @@ pub struct HybridDeployConfig {
 /// Returns an error for missing identity, malformed HTTPS origins, or a loop
 /// that would proxy public traffic back into the same Worker.
 pub fn render_hybrid_wrangler_toml(cfg: &HybridDeployConfig) -> Result<String> {
+    render_hybrid_wrangler_toml_with_extras(cfg, &HybridDeployExtras::default())
+}
+
+/// Renders a hybrid Worker profile with explicit edge extras.
+///
+/// # Errors
+///
+/// Returns an error for missing identity, malformed HTTPS origins, a proxy loop
+/// into the same Worker, invalid external S3 consumer pairing, invalid sampling
+/// rate, or invalid direct-upload/mirror bindings.
+pub fn render_hybrid_wrangler_toml_with_extras(
+    cfg: &HybridDeployConfig,
+    extras: &HybridDeployExtras,
+) -> Result<String> {
     anyhow::ensure!(
         !cfg.name.is_empty() && !cfg.bucket.is_empty(),
         "hybrid Worker name and R2 bucket are required"
@@ -353,6 +538,17 @@ pub fn render_hybrid_wrangler_toml(cfg: &HybridDeployConfig) -> Result<String> {
         public.origin() != native.origin(),
         "hybrid Native origin must differ from the public Worker origin"
     );
+    anyhow::ensure!(
+        extras.head_sampling_rate.is_finite() && (0.0..=1.0).contains(&extras.head_sampling_rate),
+        "hybrid head_sampling_rate must be within 0.0..=1.0"
+    );
+    extras.external_s3.validate()?;
+    for host in &extras.layer7_delivery_hosts {
+        anyhow::ensure!(
+            !host.trim().is_empty() && !host.contains(','),
+            "HUB_LAYER7_DELIVERY_HOSTS entries must be non-empty bare DNS hostnames"
+        );
+    }
 
     let routes = cfg
         .custom_domains
@@ -488,17 +684,38 @@ pub fn render_hybrid_wrangler_toml(cfg: &HybridDeployConfig) -> Result<String> {
     if let Some(acceptance) = &cfg.direct_upload_acceptance {
         acceptance.validate(cfg)?;
     }
+
+    let mut extra_vars = String::new();
+    if !extras.layer7_delivery_hosts.is_empty() {
+        let joined = extras.layer7_delivery_hosts.join(",");
+        extra_vars.push_str(&format!(
+            "HUB_LAYER7_DELIVERY_HOSTS = {}\n",
+            toml_string(&joined)
+        ));
+    }
+    extra_vars.push_str(&extras.external_s3.render_vars());
+
+    let logpush = if extras.logpush {
+        "logpush = true\n"
+    } else {
+        ""
+    };
+    let ratelimits = render_ratelimits(&extras.rate_limit_namespaces);
+    let observability = render_observability(extras.observability, extras.head_sampling_rate);
+
     Ok(format!(
         "# Generated hybrid AOS Hub Worker profile.\n\
          name = {name}\n\
          main = \"shim.mjs\"\n\
          compatibility_date = \"{compat}\"\n\
          compatibility_flags = [\"nodejs_compat\", \"enable_request_signal\"]\n\
+         {logpush}\
          \n[vars]\n\
          HUB_TOPOLOGY = \"hybrid\"\n\
          HUB_DEPLOYMENT_ID = {deployment_id}\n\
          HUB_EXTERNAL_URL = {external_url}\n\
          HUB_HYBRID_ORIGIN_URL = {native_origin_url}\n\
+         {extra_vars}\
          {direct_variables}\
          \n[limits]\n\
          cpu_ms = {cpu_limit_ms}\n\
@@ -526,10 +743,9 @@ pub fn render_hybrid_wrangler_toml(cfg: &HybridDeployConfig) -> Result<String> {
          \n[[migrations]]\n\
          tag = \"hybrid-authority-state-v1\"\n\
          new_sqlite_classes = [\"HybridAuthorityState\"]\n\
+         {ratelimits}\
          {direct_bindings}\
-         \n[observability]\n\
-         enabled = true\n\
-         head_sampling_rate = 1.0\n",
+         {observability}",
         name = toml_string(&cfg.name),
         compat = COMPAT_DATE,
         deployment_id = toml_string(&cfg.deployment_id),
@@ -540,6 +756,45 @@ pub fn render_hybrid_wrangler_toml(cfg: &HybridDeployConfig) -> Result<String> {
         r2_binding = R2_BINDING,
         bucket = toml_string(&cfg.bucket),
     ))
+}
+
+fn render_ratelimits(namespaces: &RateLimitNamespaces) -> String {
+    format!(
+        "\n[[ratelimits]]\n\
+         name = \"RL_BURST5\"\n\
+         namespace_id = {burst5}\n\
+         [ratelimits.simple]\n\
+         limit = 5\n\
+         period = 60\n\
+         \n[[ratelimits]]\n\
+         name = \"RL_BURST10\"\n\
+         namespace_id = {burst10}\n\
+         [ratelimits.simple]\n\
+         limit = 10\n\
+         period = 60\n\
+         \n[[ratelimits]]\n\
+         name = \"RL_BROWSE120\"\n\
+         namespace_id = {browse120}\n\
+         [ratelimits.simple]\n\
+         limit = 120\n\
+         period = 60\n",
+        burst5 = toml_string(&namespaces.burst5),
+        burst10 = toml_string(&namespaces.burst10),
+        browse120 = toml_string(&namespaces.browse120),
+    )
+}
+
+fn render_observability(enabled: bool, head_sampling_rate: f64) -> String {
+    if enabled {
+        let rate = if head_sampling_rate.fract() == 0.0 {
+            format!("{head_sampling_rate:.1}")
+        } else {
+            format!("{head_sampling_rate}")
+        };
+        format!("\n[observability]\nenabled = true\nhead_sampling_rate = {rate}\n")
+    } else {
+        String::new()
+    }
 }
 
 /// Renders the deployment `wrangler.toml` over the prebuilt wasm dist.
@@ -558,7 +813,15 @@ pub fn render_hybrid_wrangler_toml(cfg: &HybridDeployConfig) -> Result<String> {
 #[must_use]
 pub fn render_wrangler_toml(cfg: &DeployConfig) -> String {
     let mut vars = String::from("[vars]\n");
-    vars.push_str("HUB_DNS_JSON_ENDPOINT = \"https://dns.google/resolve\"\n");
+    let dns_endpoint = if cfg.dns_json_endpoint.is_empty() {
+        DEFAULT_DNS_JSON_ENDPOINT
+    } else {
+        cfg.dns_json_endpoint.as_str()
+    };
+    vars.push_str(&format!(
+        "HUB_DNS_JSON_ENDPOINT = {}\n",
+        toml_string(dns_endpoint)
+    ));
     if let Some(url) = &cfg.egress_gateway_url {
         vars.push_str(&format!("HUB_EGRESS_GATEWAY_URL = {}\n", toml_string(url)));
     }
@@ -581,7 +844,15 @@ pub fn render_wrangler_toml(cfg: &DeployConfig) -> String {
     // operator may temporarily change this to `read` or `off` for a staged
     // rollback without migrating or reconciling any database rows.
     vars.push_str("HUB_TOPOLOGY = \"worker_only\"\n");
-    vars.push_str("HUB_REQUEST_SHARDING = \"on\"\n");
+    let request_sharding = if cfg.request_sharding.is_empty() {
+        DEFAULT_REQUEST_SHARDING
+    } else {
+        cfg.request_sharding.as_str()
+    };
+    vars.push_str(&format!(
+        "HUB_REQUEST_SHARDING = {}\n",
+        toml_string(request_sharding)
+    ));
     vars.push_str(&format!(
         "HUB_OCI_PULL_ENABLED = \"{}\"\nHUB_OCI_PUSH_ENABLED = \"{}\"\nHUB_OCI_VERIFIED_PUBLICATION_ENABLED = \"{}\"\nHUB_OCI_ADMINISTRATION_ENABLED = \"{}\"\nHUB_OCI_GC_ENABLED = \"{}\"\n",
         cfg.container_rollout.pull,
@@ -590,6 +861,31 @@ pub fn render_wrangler_toml(cfg: &DeployConfig) -> String {
         cfg.container_rollout.administration,
         cfg.container_rollout.garbage_collection,
     ));
+    if !cfg.layer7_delivery_hosts.is_empty() {
+        let joined = cfg.layer7_delivery_hosts.join(",");
+        vars.push_str(&format!(
+            "HUB_LAYER7_DELIVERY_HOSTS = {}\n",
+            toml_string(&joined)
+        ));
+    }
+    if let Some(manifest) = &cfg.secret_version_manifest {
+        vars.push_str(&format!(
+            "HUB_SECRET_VERSION_MANIFEST = {}\n",
+            toml_string(manifest)
+        ));
+    }
+    if let Some(public_key) = &cfg.route_publication_public_key {
+        vars.push_str(&format!(
+            "HUB_ROUTE_PUBLICATION_PUBLIC_KEY = {}\n",
+            toml_string(public_key)
+        ));
+    }
+    if let Some(cache_keys) = &cfg.registry_cache_public_keys {
+        vars.push_str(&format!(
+            "HUB_REGISTRY_CACHE_PUBLIC_KEYS = {}\n",
+            toml_string(cache_keys)
+        ));
+    }
     if let Some(relay) = &cfg.email_relay_url {
         vars.push_str(&format!("HUB_EMAIL_API_URL = {}\n", toml_string(relay)));
     }
@@ -637,16 +933,9 @@ pub fn render_wrangler_toml(cfg: &DeployConfig) -> String {
     // Workers Observability: persistent, queryable Workers Logs + per-invocation
     // metrics. `head_sampling_rate` is rendered with a decimal point so it is a
     // TOML float (wrangler's schema expects a number in 0.0–1.0).
-    let observability = if cfg.observability {
-        let rate = if cfg.head_sampling_rate.fract() == 0.0 {
-            format!("{:.1}", cfg.head_sampling_rate)
-        } else {
-            format!("{}", cfg.head_sampling_rate)
-        };
-        format!("\n[observability]\nenabled = true\nhead_sampling_rate = {rate}\n")
-    } else {
-        String::new()
-    };
+    let observability = render_observability(cfg.observability, cfg.head_sampling_rate);
+    let ratelimits = render_ratelimits(&cfg.rate_limit_namespaces);
+    let dlq = queue_dlq_name(&cfg.queue);
     // `[placement] mode = "off"` is hardcoded, never surfaced as a setting: the
     // hub is read-heavy, so the Worker must run at the edge near each client
     // before forwarding to a resource-affine execution object or HubDb, not be
@@ -709,27 +998,7 @@ pub fn render_wrangler_toml(cfg: &DeployConfig) -> String {
          tag = \"production-base-v1\"\n\
          new_classes = [\"CoordinatorObject\", \"HubControlShard\", \"HubTenantShard\", \"HubRegistryShard\", \"HubCacheShard\"]\n\
          new_sqlite_classes = [\"HubDb\"]\n\
-         \n\
-         [[ratelimits]]\n\
-         name = \"RL_BURST5\"\n\
-         namespace_id = {rate_burst5}\n\
-         [ratelimits.simple]\n\
-         limit = 5\n\
-         period = 60\n\
-         \n\
-         [[ratelimits]]\n\
-         name = \"RL_BURST10\"\n\
-         namespace_id = {rate_burst10}\n\
-         [ratelimits.simple]\n\
-         limit = 10\n\
-         period = 60\n\
-         \n\
-         [[ratelimits]]\n\
-         name = \"RL_BROWSE120\"\n\
-         namespace_id = {rate_browse120}\n\
-         [ratelimits.simple]\n\
-         limit = 120\n\
-         period = 60\n\
+         {ratelimits}\
          \n\
          [[queues.producers]]\n\
          binding = \"JOBS\"\n\
@@ -740,6 +1009,8 @@ pub fn render_wrangler_toml(cfg: &DeployConfig) -> String {
          max_batch_size = 10\n\
          max_batch_timeout = 5\n\
          max_concurrency = 4\n\
+         max_retries = {max_retries}\n\
+         dead_letter_queue = {dlq}\n\
          {observability}",
         name = toml_string(&cfg.name),
         compat = COMPAT_DATE,
@@ -754,9 +1025,8 @@ pub fn render_wrangler_toml(cfg: &DeployConfig) -> String {
         kvb = KV_BINDING,
         kvid = toml_string(&cfg.kv_id),
         queue = toml_string(&cfg.queue),
-        rate_burst5 = toml_string(&cfg.rate_limit_namespaces.burst5),
-        rate_burst10 = toml_string(&cfg.rate_limit_namespaces.burst10),
-        rate_browse120 = toml_string(&cfg.rate_limit_namespaces.browse120),
+        max_retries = WORKER_QUEUE_MAX_RETRIES,
+        dlq = toml_string(&dlq),
         cron = INDEXER_CRON,
         observability = observability,
     )
@@ -1273,6 +1543,17 @@ async fn run_wrangler_tolerant(assets: &Assets, args: &[String], what: &str) {
     }
 }
 
+/// Idempotently creates a Cloudflare KV namespace titled `title` and resolves its ID.
+///
+/// # Errors
+///
+/// Returns an error if listing KV namespaces fails or `title` cannot be found.
+pub(crate) async fn ensure_kv_namespace(assets: &Assets, title: &str) -> Result<String> {
+    run_wrangler_tolerant(assets, &kv_create_args(title), "kv namespace create").await;
+    let kv_list = run_wrangler(assets, &kv_list_args(), None, None).await?;
+    parse_kv_id(&kv_list, title)
+}
+
 /// Runs `wrangler` with the parent's stdio **inherited** (no capture), for
 /// interactive flows such as the OAuth browser login that print a URL and wait
 /// on a local callback.
@@ -1417,6 +1698,57 @@ impl Secrets {
     }
 }
 
+/// Additional optional Worker secrets applied alongside [`Secrets`].
+///
+/// Kept as a separate defaulted struct so existing [`Secrets`] callers keep
+/// working while new CLI flags can wire route-publication manifests and a
+/// dedicated internal-auth token separate from `HUB_SEAL_KEY`.
+#[derive(Clone, Debug, Default)]
+pub struct WorkerExtraSecrets {
+    /// `HUB_ROUTE_PUBLICATION_MANIFEST` — signed route-publication manifest
+    /// verified against [`DeployConfig::route_publication_public_key`].
+    pub route_publication_manifest: Option<String>,
+    /// `HUB_INTERNAL_AUTH_TOKEN` — dedicated shared token authenticating
+    /// internal Worker-to-`HubDb` RPCs separately from `HUB_SEAL_KEY`.
+    pub internal_auth_token: Option<String>,
+}
+
+impl WorkerExtraSecrets {
+    /// Validates optional extra Worker secrets against `cfg` before provider mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any supplied secret is empty or if
+    /// `HUB_ROUTE_PUBLICATION_MANIFEST` is supplied without a matching
+    /// `HUB_ROUTE_PUBLICATION_PUBLIC_KEY` in `cfg`.
+    pub fn validate(&self, cfg: &DeployConfig) -> Result<()> {
+        for (name, value) in [
+            (
+                "HUB_ROUTE_PUBLICATION_MANIFEST",
+                self.route_publication_manifest.as_deref(),
+            ),
+            (
+                "HUB_INTERNAL_AUTH_TOKEN",
+                self.internal_auth_token.as_deref(),
+            ),
+        ] {
+            anyhow::ensure!(
+                value.is_none_or(|secret| !secret.is_empty()),
+                "{name} must not be empty when supplied"
+            );
+        }
+        if self.route_publication_manifest.is_some() {
+            anyhow::ensure!(
+                cfg.route_publication_public_key
+                    .as_deref()
+                    .is_some_and(|key| !key.trim().is_empty()),
+                "HUB_ROUTE_PUBLICATION_MANIFEST requires HUB_ROUTE_PUBLICATION_PUBLIC_KEY"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// The outcome of a deploy: the secrets *freshly minted* this run, so the
 /// operator can record values that are otherwise unrecoverable.
 ///
@@ -1537,6 +1869,8 @@ pub async fn provision(
     }
     run_wrangler_tolerant(assets, &kv_create_args(kv_title), "kv namespace create").await;
     run_wrangler_tolerant(assets, &queue_create_args(queue), "queue create").await;
+    let dlq = queue_dlq_name(queue);
+    run_wrangler_tolerant(assets, &queue_create_args(&dlq), "dead-letter queue create").await;
 
     let kv_list = run_wrangler(assets, &kv_list_args(), None, None).await?;
     let kv_id = parse_kv_id(&kv_list, kv_title)?;
@@ -1557,6 +1891,12 @@ pub async fn provision(
         // staging the config; Email Service is off until a sender is set.
         email_from: None,
         custom_domains: custom_domains.to_vec(),
+        layer7_delivery_hosts: Vec::new(),
+        secret_version_manifest: None,
+        route_publication_public_key: None,
+        registry_cache_public_keys: None,
+        request_sharding: DEFAULT_REQUEST_SHARDING.to_string(),
+        dns_json_endpoint: DEFAULT_DNS_JSON_ENDPOINT.to_string(),
         serve_assets: assets.assets_dir.is_some(),
         // Observability defaults (on, full sampling, no logpush); the `worker`
         // CLI overrides these from its flags before staging the config.
@@ -1655,7 +1995,44 @@ pub async fn deploy(
     secrets: &Secrets,
     mode: DeployMode,
 ) -> Result<Applied> {
+    deploy_with_extra_secrets(assets, cfg, secrets, &WorkerExtraSecrets::default(), mode).await
+}
+
+/// Deploys the staged dist and applies both core [`Secrets`] and optional
+/// [`WorkerExtraSecrets`].
+///
+/// # Errors
+///
+/// Returns an error if validation, staging, deployment, secret listing, or any
+/// `secret put` fails.
+pub async fn deploy_with_extra_secrets(
+    assets: &Assets,
+    cfg: &DeployConfig,
+    secrets: &Secrets,
+    extra_secrets: &WorkerExtraSecrets,
+    mode: DeployMode,
+) -> Result<Applied> {
     secrets.validate()?;
+    extra_secrets.validate(cfg)?;
+    let sharding = if cfg.request_sharding.is_empty() {
+        DEFAULT_REQUEST_SHARDING
+    } else {
+        cfg.request_sharding.as_str()
+    };
+    anyhow::ensure!(
+        matches!(sharding, "off" | "read" | "on"),
+        "HUB_REQUEST_SHARDING must be off, read, or on; got {sharding:?}"
+    );
+    let dns_endpoint = if cfg.dns_json_endpoint.is_empty() {
+        DEFAULT_DNS_JSON_ENDPOINT
+    } else {
+        cfg.dns_json_endpoint.as_str()
+    };
+    let parsed_dns = url::Url::parse(dns_endpoint).context("HUB_DNS_JSON_ENDPOINT is invalid")?;
+    anyhow::ensure!(
+        parsed_dns.scheme() == "https",
+        "HUB_DNS_JSON_ENDPOINT must use HTTPS"
+    );
     anyhow::ensure!(
         cfg.egress_gateway_url.is_some() == secrets.egress_gateway_key.is_some(),
         "HUB_EGRESS_GATEWAY_URL and HUB_EGRESS_GATEWAY_KEY must be configured together"
@@ -1825,6 +2202,26 @@ pub async fn deploy(
             .iter()
             .any(|name| name == "HUB_RELEASE_EVIDENCE_CONFIG") => {}
         None => {}
+    }
+    if let Some(manifest) = &extra_secrets.route_publication_manifest {
+        put_secret(
+            assets,
+            "HUB_ROUTE_PUBLICATION_MANIFEST",
+            manifest,
+            &secret_config,
+        )
+        .await?;
+    } else if cfg.route_publication_public_key.is_some()
+        && !existing
+            .iter()
+            .any(|name| name == "HUB_ROUTE_PUBLICATION_MANIFEST")
+    {
+        bail!(
+            "HUB_ROUTE_PUBLICATION_PUBLIC_KEY requires HUB_ROUTE_PUBLICATION_MANIFEST to be configured"
+        );
+    }
+    if let Some(token) = &extra_secrets.internal_auth_token {
+        put_secret(assets, "HUB_INTERNAL_AUTH_TOKEN", token, &secret_config).await?;
     }
 
     if mode == DeployMode::Update || cfg.egress_gateway_url.is_some() {
@@ -2180,9 +2577,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn rendered_toml_has_bindings_vars_and_no_build() {
-        let cfg = DeployConfig {
+    fn sample_deploy_config() -> DeployConfig {
+        DeployConfig {
             name: "aos-hub".into(),
             bucket: "aos-hub-surfaces".into(),
             kv_id: "kv-id".into(),
@@ -2190,16 +2586,32 @@ mod tests {
             rate_limit_namespaces: RateLimitNamespaces::from_base(1000).unwrap(),
             egress_gateway_url: None,
             external_url: "https://aos.example.com".into(),
-            deployment_id: Some("0123456789abcdef".into()),
-            container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
+            deployment_id: None,
+            container_rollout: aos_hub_service::container_rollout::ContainerRollout::default(),
             database_instance: "hub".into(),
             email_relay_url: None,
             email_from: None,
-            custom_domains: vec!["aos.example.com".into()],
+            custom_domains: vec![],
+            layer7_delivery_hosts: vec![],
+            secret_version_manifest: None,
+            route_publication_public_key: None,
+            registry_cache_public_keys: None,
+            request_sharding: DEFAULT_REQUEST_SHARDING.into(),
+            dns_json_endpoint: DEFAULT_DNS_JSON_ENDPOINT.into(),
             serve_assets: false,
             observability: true,
             head_sampling_rate: 1.0,
             logpush: false,
+        }
+    }
+
+    #[test]
+    fn rendered_toml_has_bindings_vars_and_no_build() {
+        let cfg = DeployConfig {
+            deployment_id: Some("0123456789abcdef".into()),
+            container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
+            custom_domains: vec!["aos.example.com".into()],
+            ..sample_deploy_config()
         };
         let toml = render_wrangler_toml(&cfg);
         // Parses as valid TOML.
@@ -2328,6 +2740,14 @@ mod tests {
             Some(4)
         );
         assert_eq!(
+            parsed["queues"]["consumers"][0]["max_retries"].as_integer(),
+            Some(i64::from(WORKER_QUEUE_MAX_RETRIES))
+        );
+        assert_eq!(
+            parsed["queues"]["consumers"][0]["dead_letter_queue"].as_str(),
+            Some("aos-hub-jobs-dlq")
+        );
+        assert_eq!(
             parsed["ratelimits"][0]["namespace_id"].as_str(),
             Some("1001")
         );
@@ -2358,23 +2778,10 @@ mod tests {
     #[test]
     fn rendered_toml_observability_off_and_logpush_on() {
         let cfg = DeployConfig {
-            name: "aos-hub".into(),
-            bucket: "aos-hub-surfaces".into(),
-            kv_id: "kv-id".into(),
-            queue: "aos-hub-jobs".into(),
-            rate_limit_namespaces: RateLimitNamespaces::from_base(1000).unwrap(),
-            egress_gateway_url: None,
-            external_url: "https://aos.example.com".into(),
-            deployment_id: None,
-            container_rollout: aos_hub_service::container_rollout::ContainerRollout::default(),
-            database_instance: "hub".into(),
-            email_relay_url: None,
-            email_from: None,
-            custom_domains: vec![],
-            serve_assets: false,
             observability: false,
             head_sampling_rate: 0.25,
             logpush: true,
+            ..sample_deploy_config()
         };
         let parsed: toml::Value = toml::from_str(&render_wrangler_toml(&cfg)).expect("valid TOML");
         // Disabled observability omits the block entirely; logpush is set.
@@ -2385,23 +2792,8 @@ mod tests {
     #[test]
     fn rendered_toml_binds_static_assets_when_requested() {
         let cfg = DeployConfig {
-            name: "aos-hub".into(),
-            bucket: "aos-hub-surfaces".into(),
-            kv_id: "kv-id".into(),
-            queue: "aos-hub-jobs".into(),
-            rate_limit_namespaces: RateLimitNamespaces::from_base(1000).unwrap(),
-            egress_gateway_url: None,
-            external_url: "https://aos.example.com".into(),
-            deployment_id: None,
-            container_rollout: aos_hub_service::container_rollout::ContainerRollout::default(),
-            database_instance: "hub".into(),
-            email_relay_url: None,
-            email_from: None,
-            custom_domains: vec![],
             serve_assets: true,
-            observability: true,
-            head_sampling_rate: 1.0,
-            logpush: false,
+            ..sample_deploy_config()
         };
         let parsed: toml::Value = toml::from_str(&render_wrangler_toml(&cfg)).expect("valid TOML");
         // The CDN-edge static-asset directory is bound, with literal matching so
@@ -2413,23 +2805,8 @@ mod tests {
     #[test]
     fn rendered_toml_emits_send_email_binding_when_from_set() {
         let base = DeployConfig {
-            name: "aos-hub".into(),
-            bucket: "aos-hub-surfaces".into(),
-            kv_id: "kv-id".into(),
-            queue: "aos-hub-jobs".into(),
-            rate_limit_namespaces: RateLimitNamespaces::from_base(1000).unwrap(),
-            egress_gateway_url: None,
-            external_url: "https://aos.example.com".into(),
-            deployment_id: None,
-            container_rollout: aos_hub_service::container_rollout::ContainerRollout::default(),
-            database_instance: "hub".into(),
-            email_relay_url: None,
             email_from: Some("noreply@example.com".into()),
-            custom_domains: vec![],
-            serve_assets: false,
-            observability: true,
-            head_sampling_rate: 1.0,
-            logpush: false,
+            ..sample_deploy_config()
         };
         let parsed: toml::Value = toml::from_str(&render_wrangler_toml(&base)).expect("valid TOML");
         // The Email Service binding is emitted with the EMAIL name and remote=true.
@@ -2459,29 +2836,181 @@ mod tests {
     #[test]
     fn rendered_toml_selects_optional_egress_gateway() {
         let cfg = DeployConfig {
-            name: "aos-hub".into(),
-            bucket: "aos-hub-surfaces".into(),
-            kv_id: "kv-id".into(),
-            queue: "aos-hub-jobs".into(),
-            rate_limit_namespaces: RateLimitNamespaces::from_base(1000).unwrap(),
             egress_gateway_url: Some("https://egress.example.com/v1/fetch".into()),
-            external_url: "https://aos.example.com".into(),
-            deployment_id: None,
-            container_rollout: aos_hub_service::container_rollout::ContainerRollout::default(),
-            database_instance: "hub".into(),
-            email_relay_url: None,
-            email_from: None,
-            custom_domains: vec![],
-            serve_assets: false,
-            observability: true,
-            head_sampling_rate: 1.0,
-            logpush: false,
+            ..sample_deploy_config()
         };
         let parsed: toml::Value = toml::from_str(&render_wrangler_toml(&cfg)).unwrap();
         assert_eq!(
             parsed["vars"]["HUB_EGRESS_GATEWAY_URL"].as_str(),
             Some("https://egress.example.com/v1/fetch")
         );
+    }
+
+    #[test]
+    fn rendered_worker_only_toml_emits_parity_vars_and_dlq() {
+        let cfg = DeployConfig {
+            layer7_delivery_hosts: vec!["cdn.example.com".into(), "cache.example.com".into()],
+            secret_version_manifest: Some(r#"{"versions":{"s1":"v1"}}"#.into()),
+            route_publication_public_key: Some("a".repeat(64)),
+            registry_cache_public_keys: Some(r#"{"cache":"pubkey"}"#.into()),
+            request_sharding: "read".into(),
+            dns_json_endpoint: "https://cloudflare-dns.com/dns-query".into(),
+            ..sample_deploy_config()
+        };
+        let parsed: toml::Value = toml::from_str(&render_wrangler_toml(&cfg)).expect("valid TOML");
+
+        assert_eq!(
+            parsed["vars"]["HUB_LAYER7_DELIVERY_HOSTS"].as_str(),
+            Some("cdn.example.com,cache.example.com")
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_SECRET_VERSION_MANIFEST"].as_str(),
+            Some(r#"{"versions":{"s1":"v1"}}"#)
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_ROUTE_PUBLICATION_PUBLIC_KEY"].as_str(),
+            Some("a".repeat(64).as_str())
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_REGISTRY_CACHE_PUBLIC_KEYS"].as_str(),
+            Some(r#"{"cache":"pubkey"}"#)
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_REQUEST_SHARDING"].as_str(),
+            Some("read")
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_DNS_JSON_ENDPOINT"].as_str(),
+            Some("https://cloudflare-dns.com/dns-query")
+        );
+        assert_eq!(
+            parsed["queues"]["consumers"][0]["max_retries"].as_integer(),
+            Some(5)
+        );
+        assert_eq!(
+            parsed["queues"]["consumers"][0]["dead_letter_queue"].as_str(),
+            Some("aos-hub-jobs-dlq")
+        );
+
+        let extras = WorkerExtraSecrets {
+            route_publication_manifest: Some(r#"{"signed":"manifest"}"#.into()),
+            internal_auth_token: Some("internal-secret-token".into()),
+        };
+        assert!(extras.validate(&cfg).is_ok());
+
+        let mut missing_pubkey = cfg;
+        missing_pubkey.route_publication_public_key = None;
+        assert!(extras.validate(&missing_pubkey).is_err());
+
+        let empty_internal = WorkerExtraSecrets {
+            route_publication_manifest: None,
+            internal_auth_token: Some(String::new()),
+        };
+        assert!(empty_internal.validate(&missing_pubkey).is_err());
+    }
+
+    #[test]
+    fn rendered_hybrid_toml_emits_ratelimits_dlqs_external_s3_and_observability() {
+        let mut cfg = crate::cloudflare::direct_upload::tests::config();
+        let extras = HybridDeployExtras {
+            rate_limit_namespaces: RateLimitNamespaces::from_base(3000).unwrap(),
+            layer7_delivery_hosts: vec!["edge.example.test".into(), "dl.example.test".into()],
+            external_s3: HybridExternalS3Config {
+                object_consumer: Some(r#"{"version":1,"domains":[]}"#.into()),
+                delete_consumer: Some(r#"{"version":1,"domains":[]}"#.into()),
+                guard_namespace_id: Some("guard-ns-1".into()),
+                storage_executor_id: Some("executor-1".into()),
+                oci_consumer: Some(r#"{"version":1}"#.into()),
+                mirror_consumer: Some(r#"{"version":1}"#.into()),
+            },
+            observability: true,
+            head_sampling_rate: 0.5,
+            logpush: true,
+        };
+        let rendered = render_hybrid_wrangler_toml_with_extras(&cfg, &extras).unwrap();
+        let parsed: toml::Value = toml::from_str(&rendered).expect("valid TOML");
+
+        assert_eq!(parsed["logpush"].as_bool(), Some(true));
+        assert_eq!(parsed["observability"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["observability"]["head_sampling_rate"].as_float(),
+            Some(0.5)
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_LAYER7_DELIVERY_HOSTS"].as_str(),
+            Some("edge.example.test,dl.example.test")
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_EXTERNAL_OBJECT_CONSUMER"].as_str(),
+            Some(r#"{"version":1,"domains":[]}"#)
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_EXTERNAL_DELETE_CONSUMER"].as_str(),
+            Some(r#"{"version":1,"domains":[]}"#)
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_EXTERNAL_GUARD_NAMESPACE_ID"].as_str(),
+            Some("guard-ns-1")
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_EXTERNAL_STORAGE_EXECUTOR_ID"].as_str(),
+            Some("executor-1")
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_EXTERNAL_OCI_CONSUMER"].as_str(),
+            Some(r#"{"version":1}"#)
+        );
+        assert_eq!(
+            parsed["vars"]["HUB_EXTERNAL_MIRROR_CONSUMER"].as_str(),
+            Some(r#"{"version":1}"#)
+        );
+
+        let ratelimits = parsed["ratelimits"].as_array().expect("ratelimits");
+        assert_eq!(ratelimits.len(), 3);
+        assert_eq!(ratelimits[0]["name"].as_str(), Some("RL_BURST5"));
+        assert_eq!(ratelimits[0]["namespace_id"].as_str(), Some("3001"));
+        assert_eq!(ratelimits[1]["name"].as_str(), Some("RL_BURST10"));
+        assert_eq!(ratelimits[1]["namespace_id"].as_str(), Some("3002"));
+        assert_eq!(ratelimits[2]["name"].as_str(), Some("RL_BROWSE120"));
+        assert_eq!(ratelimits[2]["namespace_id"].as_str(), Some("3003"));
+
+        let consumers = parsed["queues"]["consumers"]
+            .as_array()
+            .expect("queue consumers");
+        assert_eq!(consumers.len(), 2);
+        let bulk_queue = cfg.direct_upload_queues.as_ref().unwrap().bulk.clone();
+        let meta_queue = cfg.direct_upload_queues.as_ref().unwrap().metadata.clone();
+        assert_eq!(
+            consumers[0]["dead_letter_queue"].as_str(),
+            Some(queue_dlq_name(&bulk_queue).as_str())
+        );
+        assert_eq!(
+            consumers[1]["dead_letter_queue"].as_str(),
+            Some(queue_dlq_name(&meta_queue).as_str())
+        );
+
+        // Disabling observability omits the block.
+        let mut obs_off = extras.clone();
+        obs_off.observability = false;
+        obs_off.logpush = false;
+        let parsed_off: toml::Value =
+            toml::from_str(&render_hybrid_wrangler_toml_with_extras(&cfg, &obs_off).unwrap())
+                .unwrap();
+        assert!(parsed_off.get("observability").is_none());
+        assert!(parsed_off.get("logpush").is_none());
+
+        // Guard namespace and storage executor must be paired.
+        let mut unpaired = extras;
+        unpaired.external_s3.storage_executor_id = None;
+        assert!(render_hybrid_wrangler_toml_with_extras(&cfg, &unpaired).is_err());
+
+        // Empty acceptance namespace is rejected at render time (must be provisioned first).
+        cfg.direct_upload_trust
+            .as_mut()
+            .unwrap()
+            .namespace_id
+            .clear();
+        assert!(render_hybrid_wrangler_toml(&cfg).is_err());
     }
 
     #[test]
@@ -2567,25 +3096,7 @@ mod tests {
             assets_dir: None,
             wrangler: vec!["wrangler".into()],
         };
-        let cfg = DeployConfig {
-            name: "aos-hub".into(),
-            bucket: "aos-hub-surfaces".into(),
-            kv_id: "kv-id".into(),
-            queue: "aos-hub-jobs".into(),
-            rate_limit_namespaces: RateLimitNamespaces::from_base(1000).unwrap(),
-            egress_gateway_url: None,
-            external_url: "https://aos.example.com".into(),
-            deployment_id: None,
-            container_rollout: aos_hub_service::container_rollout::ContainerRollout::default(),
-            database_instance: "hub".into(),
-            email_relay_url: None,
-            email_from: None,
-            custom_domains: vec![],
-            serve_assets: false,
-            observability: true,
-            head_sampling_rate: 1.0,
-            logpush: false,
-        };
+        let cfg = sample_deploy_config();
         let nested = root.path().join("deploy/direct-bootstrap");
         let config = stage_deploy(&assets, &cfg, &nested).await.unwrap();
 

@@ -36,34 +36,49 @@ pub(super) async fn migrate(pool: &PgPool) -> Result<()> {
         .execute(&mut *transaction)
         .await?;
     let admission = inspect(&mut transaction).await.context(RESET_REQUIRED)?;
-    if admission.applied == 0 {
-        sqlx::query(&Dialect::Postgres.translate(SCHEMA_VERSION_DDL)?.sql)
-            .execute(&mut *transaction)
-            .await?;
-        for script in MIGRATIONS {
+    if admission.applied < MIGRATIONS.len() {
+        if admission.applied == 0 {
+            sqlx::query(&Dialect::Postgres.translate(SCHEMA_VERSION_DDL)?.sql)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        for script in &MIGRATIONS[admission.applied..] {
             for statement in crate::backend::split_statements(script) {
                 sqlx::query(&Dialect::Postgres.translate(&statement)?.sql)
                     .execute(&mut *transaction)
                     .await?;
             }
         }
-        let stamped = sqlx::query("UPDATE hub_schema_identity SET identity=$1 WHERE identity=$2")
-            .bind(SCHEMA_IDENTITY)
-            .bind(HISTORICAL_SCHEMA_IDENTITY)
-            .execute(&mut *transaction)
-            .await?;
-        ensure!(
-            stamped.rows_affected() == 1,
-            "fresh serving identity did not settle"
-        );
-        sqlx::query("INSERT INTO schema_version(version) VALUES ($1)")
-            .bind(i64::try_from(MIGRATIONS.len())?)
-            .execute(&mut *transaction)
-            .await?;
+        if admission.applied == 0 {
+            let stamped =
+                sqlx::query("UPDATE hub_schema_identity SET identity=$1 WHERE identity=$2")
+                    .bind(SCHEMA_IDENTITY)
+                    .bind(HISTORICAL_SCHEMA_IDENTITY)
+                    .execute(&mut *transaction)
+                    .await?;
+            ensure!(
+                stamped.rows_affected() == 1,
+                "fresh serving identity did not settle"
+            );
+            sqlx::query("INSERT INTO schema_version(version) VALUES ($1)")
+                .bind(i64::try_from(MIGRATIONS.len())?)
+                .execute(&mut *transaction)
+                .await?;
+        } else {
+            let updated = sqlx::query("UPDATE schema_version SET version=$1 WHERE version=$2")
+                .bind(i64::try_from(MIGRATIONS.len())?)
+                .bind(i64::try_from(admission.applied)?)
+                .execute(&mut *transaction)
+                .await?;
+            ensure!(
+                updated.rows_affected() == 1,
+                "forward PostgreSQL schema version did not settle"
+            );
+        }
     }
     ensure!(
         inspect(&mut transaction).await?.applied == MIGRATIONS.len(),
-        "fresh PostgreSQL initialization did not settle"
+        "PostgreSQL schema migration did not settle"
     );
     transaction.commit().await?;
     Ok(())

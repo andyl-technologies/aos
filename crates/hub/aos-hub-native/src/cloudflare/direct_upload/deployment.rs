@@ -11,7 +11,7 @@ use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_work::StorageWorkKey;
 use zeroize::Zeroizing;
 
-use crate::cloudflare::{Assets, DeployMode, HybridDeployConfig};
+use crate::cloudflare::{Assets, DeployMode, HybridDeployConfig, HybridDeployExtras};
 
 /// Owner-private files supplying explicit hybrid Worker secret rotations.
 ///
@@ -172,9 +172,19 @@ fn read_protected_text(path: &Path) -> Result<Zeroizing<String>> {
         .map_err(|_| anyhow::anyhow!("protected Worker secret file is not UTF-8"))?;
     // Native consumes these files as exact key bytes. Silent newline trimming
     // would change the Worker key and break the paired transport authentication.
+    ensure!(!text.is_empty(), "protected Worker secret file is empty");
     ensure!(
-        !text.is_empty() && text.trim() == text && !text.chars().any(char::is_control),
-        "protected Worker secret file must contain exact printable key bytes"
+        !text.ends_with('\n') && !text.ends_with('\r'),
+        "protected Worker secret file must not end with a newline \
+         (Native consumes exact file bytes; write without a trailing LF, e.g. `printf '%s'`)"
+    );
+    ensure!(
+        text.trim() == text,
+        "protected Worker secret file must not have leading or trailing whitespace"
+    );
+    ensure!(
+        !text.chars().any(char::is_control),
+        "protected Worker secret file must contain printable non-control characters only"
     );
     Ok(Zeroizing::new(text.to_owned()))
 }
@@ -184,6 +194,9 @@ fn read_protected_text(path: &Path) -> Result<Zeroizing<String>> {
 /// Updates preserve every omitted existing secret. Direct upload production
 /// dispatch remains unavailable until independently signed acceptance is uploaded
 /// for the final unchanged hosted version by [`activate_hybrid_direct_upload`].
+/// When `direct_upload_trust` or `mirror_trust` omits a pre-supplied KV
+/// namespace ID (empty string), the corresponding acceptance KV namespace is
+/// auto-provisioned before rendering `wrangler.toml`.
 ///
 /// # Errors
 /// Returns an error for invalid configuration, insecure secret custody, missing
@@ -194,16 +207,62 @@ pub async fn deploy_hybrid(
     files: &HybridDeploySecretFiles,
     mode: DeployMode,
 ) -> Result<()> {
-    let source = crate::cloudflare::render_hybrid_wrangler_toml(cfg)?;
+    deploy_hybrid_with_extras(assets, cfg, &HybridDeployExtras::default(), files, mode).await
+}
+
+/// Provisions selected ordinary resources and deploys a hybrid Worker with
+/// explicit edge extras (rate-limit namespaces, Layer-7 delivery hosts,
+/// external S3 consumers, and observability/logpush settings).
+///
+/// # Errors
+/// Returns an error for invalid configuration, insecure secret custody, missing
+/// selected secrets, resource provisioning, staging or protected secret delivery.
+pub async fn deploy_hybrid_with_extras(
+    assets: &Assets,
+    cfg: &HybridDeployConfig,
+    extras: &HybridDeployExtras,
+    files: &HybridDeploySecretFiles,
+    mode: DeployMode,
+) -> Result<()> {
+    // Validate public verifier keys and secrets before mutating any provider state.
+    if let Some(trust) = &cfg.direct_upload_trust {
+        trust.validate_public_key()?;
+    }
+    if let Some(trust) = &cfg.mirror_trust {
+        trust.validate_public_key()?;
+    }
     let secrets = ProtectedSecrets::read(files, cfg)?;
     if mode == DeployMode::Install {
         secrets.require_bindings(cfg, &[])?;
     }
+
+    // Auto-provision acceptance KV namespaces when IDs were not pre-supplied.
+    let mut resolved = cfg.clone();
+    if let Some(trust) = resolved.direct_upload_trust.as_mut() {
+        if trust.namespace_id.is_empty() {
+            let title = crate::cloudflare::hybrid_acceptance_kv_title(
+                &resolved.name,
+                "HUB_DIRECT_UPLOAD_ACCEPTANCE",
+            );
+            trust.namespace_id = crate::cloudflare::ensure_kv_namespace(assets, &title).await?;
+        }
+    }
+    if let Some(trust) = resolved.mirror_trust.as_mut() {
+        if trust.namespace_id.is_empty() {
+            let title = crate::cloudflare::hybrid_acceptance_kv_title(
+                &resolved.name,
+                "HUB_MIRROR_ACCEPTANCE",
+            );
+            trust.namespace_id = crate::cloudflare::ensure_kv_namespace(assets, &title).await?;
+        }
+    }
+
+    let source = crate::cloudflare::render_hybrid_wrangler_toml_with_extras(&resolved, extras)?;
     let work = tempfile::Builder::new()
         .prefix("aos-hub-hybrid-deploy")
         .tempdir()
         .context("creating hybrid deployment staging directory")?;
-    let config = stage(assets, &source, work.path(), cfg.serve_assets).await?;
+    let config = stage(assets, &source, work.path(), resolved.serve_assets).await?;
 
     let existing = if mode == DeployMode::Update {
         let listed = crate::cloudflare::run_wrangler(
@@ -217,17 +276,17 @@ pub async fn deploy_hybrid(
     } else {
         Vec::new()
     };
-    secrets.require_bindings(cfg, &existing)?;
+    secrets.require_bindings(&resolved, &existing)?;
 
     crate::cloudflare::run_wrangler_tolerant(
         assets,
-        &crate::cloudflare::r2_create_args(&cfg.bucket),
+        &crate::cloudflare::r2_create_args(&resolved.bucket),
         "hybrid R2 bucket create",
     )
     .await;
     let lifecycle = crate::cloudflare::run_wrangler(
         assets,
-        &crate::cloudflare::r2_multipart_lifecycle_list_args(&cfg.bucket),
+        &crate::cloudflare::r2_multipart_lifecycle_list_args(&resolved.bucket),
         None,
         None,
     )
@@ -236,18 +295,25 @@ pub async fn deploy_hybrid(
         let rule = format!("aos-abandoned-multipart-{}", uuid::Uuid::new_v4().simple());
         crate::cloudflare::run_wrangler(
             assets,
-            &crate::cloudflare::r2_multipart_lifecycle_add_args(&cfg.bucket, &rule),
+            &crate::cloudflare::r2_multipart_lifecycle_add_args(&resolved.bucket, &rule),
             None,
             None,
         )
         .await?;
     }
-    if let Some(queues) = &cfg.direct_upload_queues {
+    if let Some(queues) = &resolved.direct_upload_queues {
         for queue in [&queues.bulk, &queues.metadata] {
             crate::cloudflare::run_wrangler_tolerant(
                 assets,
                 &crate::cloudflare::queue_create_args(queue),
                 "direct verification queue create",
+            )
+            .await;
+            let dlq = crate::cloudflare::queue_dlq_name(queue);
+            crate::cloudflare::run_wrangler_tolerant(
+                assets,
+                &crate::cloudflare::queue_create_args(&dlq),
+                "direct verification dead-letter queue create",
             )
             .await;
         }
