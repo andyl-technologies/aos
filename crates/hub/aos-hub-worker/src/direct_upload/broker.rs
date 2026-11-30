@@ -61,7 +61,18 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
         .ok_or_else(|| anyhow::anyhow!("direct public control exceeds bound"))?;
     let public = decode_public(request.url()?.path(), &bytes)?;
     public.validate()?;
-    let qualified = match QualifiedConfig::load(env).await {
+    // New BeginBatch admissions require an active producer acceptance window
+    // (< valid_until). Already-admitted in-flight sessions receive a bounded
+    // rotation grace window capped by their original session expiry.
+    let loaded = match &public {
+        DirectUploadRequest::BeginBatch(_) => QualifiedConfig::load(env).await,
+        DirectUploadRequest::StatusBatch(_)
+        | DirectUploadRequest::GrantPartsBatch(_)
+        | DirectUploadRequest::ReportPartsBatch(_)
+        | DirectUploadRequest::CompleteBatch(_)
+        | DirectUploadRequest::Abort(_) => QualifiedConfig::load_for_in_flight(env).await,
+    };
+    let qualified = match loaded {
         Ok(qualified) => qualified,
         Err(error) => {
             let DirectUploadRequest::CompleteBatch(batch) = public else {
@@ -394,7 +405,21 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
                 )
                 .await;
                 match settled {
-                    Ok(reply) => merge_reply(&mut response, reply.reply),
+                    Ok(reply) => {
+                        for status in &reply.reply.sessions {
+                            if status.state == DirectSessionState::Aborted {
+                                if let Some(admission) = reply.reply.admissions.iter().find(|a| {
+                                    a.session_id == status.session.session_id
+                                        && a.logical_fingerprint
+                                            == status.session.logical_fingerprint
+                                }) {
+                                    let _ =
+                                        storage::call(env, admission, Operation::MarkSettled).await;
+                                }
+                            }
+                        }
+                        merge_reply(&mut response, reply.reply);
+                    }
                     Err(error) => {
                         for identity in identities {
                             response.errors.push(item_error(&identity, &error));

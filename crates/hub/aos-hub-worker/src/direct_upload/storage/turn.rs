@@ -11,10 +11,11 @@ use wasm_bindgen::JsValue;
 use worker::Storage;
 
 const CLOCK: &str = "clock-floor/v1";
-const MAX_RECORDS: usize = 2;
+const MAX_RECORDS: usize = 3;
 
 pub(super) struct Turn<'a> {
     storage: &'a Storage,
+    effective_now: u64,
     clock: Option<String>,
     records: Vec<(String, String)>,
 }
@@ -22,20 +23,23 @@ pub(super) struct Turn<'a> {
 impl<'a> Turn<'a> {
     pub(super) async fn new(storage: &'a Storage, now: u64) -> Result<Self> {
         let floor = super::read::<WireInteger>(storage, CLOCK).await?;
-        ensure!(
-            floor.is_none_or(|floor| now >= floor.get()),
-            "direct durable clock regressed"
-        );
-        let clock = if floor.is_some_and(|floor| floor.get() == now) {
-            None
+        let (effective_now, persist_clock) =
+            super::journal::resolve_turn_clock(floor.map(WireInteger::get), now)?;
+        let clock = if persist_clock {
+            Some(encode(&WireInteger::new(effective_now))?)
         } else {
-            Some(encode(&WireInteger::new(now))?)
+            None
         };
         Ok(Self {
             storage,
+            effective_now,
             clock,
             records: Vec::new(),
         })
+    }
+
+    pub(super) fn effective_now(&self) -> u64 {
+        self.effective_now
     }
 
     pub(super) fn storage(&self) -> &Storage {

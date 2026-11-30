@@ -23,6 +23,7 @@ const DOMAIN: &[u8] = b"aos.direct-upload.accepted-worker-qualification.v1\0";
 #[derive(Clone, Copy)]
 enum QualificationValidity {
     Producer,
+    InFlightGrace { grace_seconds: u64 },
     ExpiredGuardHistory,
 }
 
@@ -173,6 +174,35 @@ impl DirectWorkerQualificationArtifact {
         self.verify_signature(trusted_public_hex)
     }
 
+    /// Verifies independent reviewer trust, audience, and measured evidence
+    /// while permitting a bounded post-expiry grace window for already-admitted
+    /// in-flight sessions.
+    ///
+    /// Callers must never use this method to admit new `BeginBatch` sessions;
+    /// new admission always requires [`Self::verify`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a value-free error for changed bindings, invalid signatures,
+    /// unsupported execution identities, malformed original validity, or times
+    /// outside `[issued_at, valid_until + grace_seconds - uncertainty)`.
+    pub fn verify_in_flight_grace(
+        &self,
+        deployment: &str,
+        public_origin: &str,
+        trusted_public_hex: &str,
+        now: u64,
+        grace_seconds: u64,
+    ) -> Result<()> {
+        self.validate_unsigned_for(
+            deployment,
+            public_origin,
+            now,
+            QualificationValidity::InFlightGrace { grace_seconds },
+        )?;
+        self.verify_signature(trusted_public_hex)
+    }
+
     fn verify_signature(&self, trusted_public_hex: &str) -> Result<()> {
         ensure!(
             valid_direct_digest(trusted_public_hex)
@@ -306,6 +336,19 @@ impl DirectWorkerQualificationEvidence {
                     && now
                         .checked_add(self.clock.uncertainty_seconds.get())
                         .is_some_and(|latest| latest < self.valid_until.get())
+            }
+            QualificationValidity::InFlightGrace { grace_seconds } => {
+                self.issued_at.get() <= now
+                    && self
+                        .issued_at
+                        .get()
+                        .checked_add(self.clock.uncertainty_seconds.get())
+                        .is_some_and(|latest| latest < self.valid_until.get())
+                    && now
+                        .checked_add(self.clock.uncertainty_seconds.get())
+                        .is_some_and(|latest| {
+                            latest < self.valid_until.get().saturating_add(grace_seconds)
+                        })
             }
             QualificationValidity::ExpiredGuardHistory => {
                 self.issued_at.get() <= now
