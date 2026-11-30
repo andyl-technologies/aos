@@ -91,6 +91,18 @@
       handle = "tls-private-key";
       environment = "HUB_TLS_PRIVATE_KEY_FILE";
     };
+    directUploadAcceptance = {
+      handle = "direct-upload-acceptance";
+      environment = "HUB_DIRECT_UPLOAD_ACCEPTANCE_FILE";
+    };
+    directUploadReviewKeys = {
+      handle = "direct-upload-review-keys";
+      environment = "HUB_DIRECT_UPLOAD_REVIEW_KEYS_FILE";
+    };
+    directUploadGuardKey = {
+      handle = "direct-upload-guard-key";
+      environment = "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE";
+    };
   };
   credentialNames = builtins.attrNames credentialFields;
   configuredCredentialNames = builtins.filter (name: cfg.credentials.${name} != null) credentialNames;
@@ -104,9 +116,19 @@
     cfg.credentials.qualificationKeys
   ];
   releaseEvidenceConfigured =
-    (cfg.deploymentId != null && !cfg.hybrid.enable)
-    || builtins.any (value: value != null) (builtins.tail releaseEvidenceValues);
+    builtins.any (value: value != null) (builtins.tail releaseEvidenceValues);
   releaseEvidenceComplete = builtins.all (value: value != null) releaseEvidenceValues;
+  directUploadCredentialValues = [
+    cfg.credentials.directUploadAcceptance
+    cfg.credentials.directUploadReviewKeys
+    cfg.credentials.directUploadGuardKey
+  ];
+  directUploadConfigured = builtins.any (value: value != null) directUploadCredentialValues;
+  directUploadComplete = builtins.all (value: value != null) directUploadCredentialValues;
+  boolToEnv = value:
+    if value
+    then "true"
+    else "false";
   usesTls = cfg.credentials.tlsCertificate != null;
   boundedString = types.str;
   endpoint = types.strMatching "https://[!-~]+";
@@ -131,6 +153,11 @@
   environmentVariables =
     {
       HUB_DNS_JSON_ENDPOINT = cfg.dnsJsonEndpoint;
+      HUB_OCI_PULL_ENABLED = boolToEnv cfg.oci.pullEnabled;
+      HUB_OCI_PUSH_ENABLED = boolToEnv cfg.oci.pushEnabled;
+      HUB_OCI_VERIFIED_PUBLICATION_ENABLED = boolToEnv cfg.oci.verifiedPublicationEnabled;
+      HUB_OCI_ADMINISTRATION_ENABLED = boolToEnv cfg.oci.administrationEnabled;
+      HUB_OCI_GC_ENABLED = boolToEnv cfg.oci.gcEnabled;
     }
     // lib.optionalAttrs (cfg.deploymentId != null) {
       HUB_DEPLOYMENT_ID = cfg.deploymentId;
@@ -320,6 +347,33 @@ in {
         description = "Private HTTPS origin the Worker uses to reach this Native Hub.";
       };
     };
+    oci = {
+      pullEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable OCI Distribution discovery and repository pulls.";
+      };
+      pushEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable OCI Distribution discovery and repository pushes.";
+      };
+      verifiedPublicationEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable verified AOS container publication transactions.";
+      };
+      administrationEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable reviewed container repository, tag, and retention mutations.";
+      };
+      gcEnabled = lib.mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable reviewed OCI garbage collection.";
+      };
+    };
     externalUrl = lib.mkOption {
       type = optionalString;
       default = null;
@@ -409,6 +463,10 @@ in {
         {
           assertion = !serviceEnabled || cfg.credentials.tlsCertificate == null || (cfg.externalUrl != null && lib.hasPrefix "https://" cfg.externalUrl);
           message = "native Hub TLS requires an HTTPS externalUrl";
+        }
+        {
+          assertion = !serviceEnabled || !directUploadConfigured || (cfg.hybrid.enable && directUploadComplete);
+          message = "directUploadAcceptance, directUploadReviewKeys, and directUploadGuardKey credentials must be configured together and require hybrid mode";
         }
         {
           assertion = !serviceEnabled || cfg.releaseReceiptKeyId == null || cfg.channelReceiptKeyId == null || cfg.releaseReceiptKeyId != cfg.channelReceiptKeyId;

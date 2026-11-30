@@ -822,6 +822,8 @@ async fn spawn_registry_with_options(
         route_reservation_keyring: None,
         container_rollout,
         release_evidence: None,
+        supervisor: None,
+        maintenance_jobs: None,
     });
     let mut app = router(state).await;
     app = app.layer(axum::middleware::from_fn(

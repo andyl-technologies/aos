@@ -216,6 +216,21 @@ pub fn presign_put_url(p: &PresignParams<'_>) -> Result<String> {
     presign_url("PUT", p, &[], None)
 }
 
+/// Builds a presigned `PUT` URL whose signature covers `If-None-Match: *`
+/// (conditional create-if-absent).
+///
+/// The caller must send the `If-None-Match: *` request header alongside the
+/// returned URL. S3-compatible providers supporting conditional writes accept
+/// creation of a new key (`2xx`) and reject overwriting an existing key with
+/// `412 Precondition Failed`.
+///
+/// # Errors
+///
+/// Same as [`presign_get_url`].
+pub fn presign_conditional_create_put_url(p: &PresignParams<'_>) -> Result<String> {
+    presign_url_with_headers("PUT", p, &[], &[("if-none-match", "*".to_string())])
+}
+
 /// Builds a presigned `PUT` whose signature requires one exact Content-Length.
 ///
 /// The uploader must send the returned URL with a `Content-Length` header equal
