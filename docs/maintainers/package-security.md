@@ -73,7 +73,20 @@ Useful baseline commands are:
 ```sh
 aos-dev build check effects --no-out-link
 aos-dev build package PACKAGE --no-out-link
+aos maintain advisory status
+aos maintain advisory check
+aos maintain advisory refresh-inventory --check
 ```
+
+When a native library in `security/advisories/native-inventory.json` carries
+security backport patches, both `checks.advisories` and
+`aos maintain advisory check` verify every declared patch file's SHA-256 digest
+against the repository and fail closed on missing or modified patches. For
+release assembly, generate and verify the canonical
+`inputs/advisory-disposition.json` with `aos maintain advisory
+generate-disposition` and `aos maintain advisory verify-disposition`; see
+[Dependency advisory gate](dependency-advisories.md) for the complete advisory
+workflow.
 
 The [service sandbox](../engineering/packages/service-sandbox.md) and
 [package attestation](../engineering/packages/attestation.md) notes describe how
