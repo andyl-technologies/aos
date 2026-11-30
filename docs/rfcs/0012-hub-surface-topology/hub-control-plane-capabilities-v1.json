@@ -1241,6 +1241,10 @@
         {
           "method": "GetOrganizationDomain",
           "reason": "ListOrganizationDomains returns the complete claim and verification state rendered by the SSO workflow."
+        },
+        {
+          "method": "ListMemberships",
+          "reason": "Direct scope membership listing is consumed by the CLI and API automation; browser adoption is tracked separately."
         }
       ],
       "methods": [
@@ -1253,6 +1257,7 @@
         "UpdateServiceAccount",
         "PlanDeleteServiceAccount",
         "DeleteServiceAccount",
+        "ListMemberships",
         "GetMembership",
         "PlanSetMembership",
         "SetMembership",

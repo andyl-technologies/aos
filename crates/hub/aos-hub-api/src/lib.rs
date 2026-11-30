@@ -201,6 +201,13 @@ pub mod hub_v1 {
 
 pub use hub_v1::*;
 
+/// Encodes one [`ErrorDetail`] message in protobuf wire format for Connect
+/// `details[].value` envelopes.
+#[must_use]
+pub fn encode_error_detail(detail: &ErrorDetail) -> Vec<u8> {
+    prost::Message::encode_to_vec(detail)
+}
+
 #[cfg(test)]
 mod connect_path_tests {
     use super::*;
