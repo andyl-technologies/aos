@@ -1,97 +1,123 @@
-//! `aos gc` — garbage collection across local, view, and remote stores.
+//! `aos gc` — garbage collection across host, view, and remote stores.
 //!
-//! One command, several modes selected by the flags:
+//! Subcommands select one explicit mode:
 //!
-//! - **Default** — local `nix-store` GC, deleting generations older than
-//!   the 7-day retention window.
-//! - **`--list-generations`** — list system generations instead of
-//!   collecting.
-//! - **`--view NAME`** — server-style view GC on the local AOS store:
-//!   expire TTL roots, score and report eviction candidates, and (with
-//!   `--collect`) run `nix-store --gc`. `--all` removes every root for
-//!   the view (decommission); `--pin PATH` creates a permanent root.
-//! - **`--remote URL`** — delegate GC to a remote AOS server over
-//!   ConnectRPC (requires `--token`/`AOS_TOKEN`).
+//! - `host` — local `nix-collect-garbage` deleting generations older than
+//!   `--older-than` (default `7d`, or `all` for `-d`).
+//! - `generations` — list local system generations.
+//! - `view` — server-style view GC on the local AOS store: expire TTL roots,
+//!   score and report eviction candidates, optionally decommission all roots
+//!   (`--all`), run `nix-store --gc` (`--collect`), or create a permanent root
+//!   (`--pin PATH`).
+//! - `remote` — delegate GC to a remote AOS build server over ConnectRPC
+//!   (requires `--token`, `AOS_BUILD_TOKEN`, or `AOS_TOKEN`).
 
 use anyhow::{Context, Result, bail};
 
+use crate::cli::GcCmd;
 use aos_build_client::AosClient;
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
+use aos_nix_cache::bandwidth;
 
-/// Default retention period for local garbage collection.
-const DEFAULT_GC_RETENTION: &str = "7d";
-
-/// `aos gc` — garbage collection with local, view-based, or remote modes.
-///
-/// Dispatches to one of the modes described in the module docs based on
-/// which flags are set.
+/// Runs `aos gc` for local subcommands that use [`NixRunner`].
 ///
 /// # Errors
 ///
-/// Returns an error if mutually-dependent flags are missing (`--pin`
-/// without `--view`, remote mode without a token), if the local store
-/// database is absent in view mode, or if the underlying GC operation
-/// (local `nix-store`, view eviction, or remote RPC) fails.
-pub async fn run(
-    nix: &NixRunner,
-    printer: &Printer,
-    list_generations: bool,
-    remote: Option<&str>,
-    view: Option<&str>,
-    token: Option<&str>,
-    collect: bool,
-    dry_run: bool,
-    all: bool,
-    pin: Option<&str>,
-) -> Result<()> {
-    if list_generations {
-        return show_generations(nix, printer);
-    }
-
-    // Pin mode: create a permanent GC root (requires --view)
-    if let Some(pin_path) = pin {
-        if let Some(view_name) = view {
-            return pin_root(nix, printer, view_name, pin_path);
+/// Returns an error if the local store database is absent in view mode, if a
+/// store path or duration is invalid, or if the underlying GC operation fails.
+pub async fn run_local(nix: &NixRunner, printer: &Printer, cmd: &GcCmd) -> Result<()> {
+    match cmd {
+        GcCmd::Host { older_than } => collect_host(nix, printer, older_than),
+        GcCmd::Generations => show_generations(nix, printer),
+        GcCmd::View {
+            view,
+            collect,
+            dry_run,
+            all,
+            pin,
+        } => {
+            if let Some(pin_path) = pin {
+                return pin_root(printer, view, pin_path);
+            }
+            run_view_gc(nix, printer, view, *collect, *dry_run, *all)
         }
-        bail!("--pin requires --view");
+        GcCmd::Remote {
+            remote,
+            view,
+            token,
+            collect,
+            dry_run,
+            max_size,
+        } => {
+            run_remote(
+                printer,
+                remote,
+                view,
+                token.as_deref(),
+                *collect,
+                *dry_run,
+                max_size.as_deref(),
+            )
+            .await
+        }
     }
-
-    // Remote mode: delegate to server via HTTP
-    if let Some(url) = remote {
-        return run_remote(printer, url, view, token, collect, dry_run, all).await;
-    }
-
-    // View-local mode: TTL expiry + eviction on local views
-    if let Some(view_name) = view {
-        return run_view_gc(nix, printer, view_name, collect, dry_run, all);
-    }
-
-    // Default: basic nix garbage collection
-    collect_default(nix, printer)
 }
 
-/// Remote GC: call the server's GC endpoint and report the results
-/// (expired roots, eviction candidates, bytes freed).
-async fn run_remote(
+/// Remote GC: call the server's GC endpoint without requiring a local repository checkout.
+///
+/// # Errors
+///
+/// Returns an error if no token is provided, if `--max-size` cannot be parsed,
+/// or if authentication or the `GcService.Collect` RPC fails.
+pub async fn run_remote(
     printer: &Printer,
     url: &str,
-    view: Option<&str>,
+    view: &str,
     token: Option<&str>,
     collect: bool,
     dry_run: bool,
-    _all: bool,
+    max_size: Option<&str>,
 ) -> Result<()> {
-    let view_name = view.unwrap_or("default");
-    let token = token.context("--token (or AOS_TOKEN) is required for remote GC")?;
+    let resolved_token = token
+        .map(str::to_owned)
+        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+    let token = resolved_token
+        .as_deref()
+        .context("--token (or AOS_BUILD_TOKEN / AOS_TOKEN) is required for remote GC")?;
+
+    let max_size_bytes = max_size
+        .map(|raw| {
+            bandwidth::parse_size(raw).with_context(|| format!("invalid --max-size '{raw}'"))
+        })
+        .transpose()?;
 
     let spinner = printer.activity("authenticating with remote server");
-    let client = AosClient::connect(url, view_name, token).await?;
+    let client = AosClient::connect(url, view, token).await?;
     spinner.finish_and_clear();
 
-    let spinner = printer.activity(&format!("running GC on view '{view_name}'"));
-    let resp = client.gc(dry_run, collect, None).await?;
+    let spinner = printer.activity(&format!("running GC on view '{view}'"));
+    let resp = client.gc(dry_run, collect, max_size_bytes).await?;
     spinner.finish_and_clear();
+
+    if printer.json_if_active(&serde_json::json!({
+        "action": "remote-gc",
+        "remote": url,
+        "view": view,
+        "dry_run": resp.dry_run,
+        "expired": resp.expired,
+        "evicted": resp.evicted,
+        "collected_bytes": resp.collected_bytes,
+        "eviction_candidates": resp.eviction_candidates.iter().map(|c| serde_json::json!({
+            "hash": c.hash,
+            "store_path": c.store_path,
+            "score": c.score,
+            "age_days": c.age_days,
+            "unique_size": c.unique_size,
+        })).collect::<Vec<_>>(),
+    })) {
+        return Ok(());
+    }
 
     if resp.dry_run {
         printer.info("[dry run]");
@@ -150,8 +176,7 @@ fn run_view_gc(
 
     let store = NixStore::open(&db_path).context("opening Nix store database")?;
 
-    // We need a ViewManager but we don't have full config.
-    // Create a minimal one with just the target view.
+    // Minimal ViewManager with just the target view.
     let view_config = aos_build_server::config::ViewConfig {
         name: view.to_string(),
         ttl: None,
@@ -176,10 +201,14 @@ fn run_view_gc(
         }
     }
 
+    let mut removed_all = None;
+    let mut candidates_json = Vec::new();
+
     if all {
         // Remove ALL roots for this view (decommission mode)
         printer.info(&format!("Removing all roots for view '{view}'..."));
         let roots = evict::scan_roots(&view_mgr, view)?;
+        removed_all = Some(roots.len());
         if dry_run {
             printer.info(&format!("Would remove {} roots (dry run)", roots.len()));
             for root_info in &roots {
@@ -203,13 +232,13 @@ fn run_view_gc(
                     .join("bin")
                     .join(format!("{}.json", root_info.hash));
                 if let Err(e) = std::fs::remove_file(&link) {
-                    eprintln!("warning: failed to remove gc root {}: {e}", link.display());
+                    printer.warning(&format!("failed to remove gc root {}: {e}", link.display()));
                 }
                 if let Err(e) = std::fs::remove_file(&meta) {
-                    eprintln!(
-                        "warning: failed to remove gc metadata {}: {e}",
+                    printer.warning(&format!(
+                        "failed to remove gc metadata {}: {e}",
                         meta.display()
-                    );
+                    ));
                 }
             }
             printer.success(&format!("Removed {} roots from view '{view}'", roots.len()));
@@ -220,6 +249,16 @@ fn run_view_gc(
         let roots = evict::scan_roots(&view_mgr, view)?;
         let candidates = evict::score_candidates(&store, &roots)?;
         spinner.finish_and_clear();
+
+        for c in &candidates {
+            candidates_json.push(serde_json::json!({
+                "hash": c.hash,
+                "store_path": c.store_path,
+                "score": c.score,
+                "age_days": c.age_days,
+                "unique_size": c.unique_size,
+            }));
+        }
 
         if candidates.is_empty() {
             printer.info("No eviction candidates found");
@@ -236,7 +275,8 @@ fn run_view_gc(
     }
 
     // Step 3: Run nix-store --gc if requested
-    if collect && !dry_run {
+    let collected = collect && !dry_run;
+    if collected {
         printer.info("Running nix-store --gc...");
         let spinner = printer.activity("collecting garbage");
         nix.collect_garbage(None)?;
@@ -244,23 +284,42 @@ fn run_view_gc(
         printer.success("Garbage collection complete");
     }
 
+    printer.json_if_active(&serde_json::json!({
+        "action": "view-gc",
+        "view": view,
+        "dry_run": dry_run,
+        "expired": expired,
+        "removed_all": removed_all,
+        "eviction_candidates": candidates_json,
+        "collected": collected,
+    }));
+
     Ok(())
 }
 
-/// Default mode: local `nix-store` GC with the standard retention window.
-fn collect_default(nix: &NixRunner, printer: &Printer) -> Result<()> {
-    printer.info(&format!(
-        "Collecting garbage (deleting generations older than {DEFAULT_GC_RETENTION})..."
-    ));
+/// Host mode: local `nix-collect-garbage` with a configurable retention window.
+fn collect_host(nix: &NixRunner, printer: &Printer, older_than: &str) -> Result<()> {
+    let age = if older_than.eq_ignore_ascii_case("all") {
+        None
+    } else {
+        Some(older_than)
+    };
+
+    if let Some(window) = age {
+        printer.info(&format!(
+            "Collecting garbage (deleting generations older than {window})..."
+        ));
+    } else {
+        printer.info("Collecting garbage (deleting all old generations)...");
+    }
 
     let spinner = printer.activity("collecting garbage");
-    nix.collect_garbage(Some(DEFAULT_GC_RETENTION))
-        .context("garbage collection")?;
+    nix.collect_garbage(age).context("garbage collection")?;
     spinner.finish_and_clear();
 
     if printer.json_if_active(&serde_json::json!({
         "action": "gc",
-        "older_than": DEFAULT_GC_RETENTION,
+        "older_than": older_than,
         "status": "complete",
     })) {
         return Ok(());
@@ -272,7 +331,7 @@ fn collect_default(nix: &NixRunner, printer: &Printer) -> Result<()> {
 }
 
 /// Pin a store path as a permanent GC root (no TTL expiry) in a view.
-fn pin_root(_nix: &NixRunner, printer: &Printer, view: &str, store_path: &str) -> Result<()> {
+fn pin_root(printer: &Printer, view: &str, store_path: &str) -> Result<()> {
     use aos_build_server::views::ViewManager;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -310,13 +369,22 @@ fn pin_root(_nix: &NixRunner, printer: &Printer, view: &str, store_path: &str) -
     });
     view_mgr.write_metadata(view, "bin", &hash, &meta)?;
 
+    if printer.json_if_active(&serde_json::json!({
+        "action": "pin",
+        "view": view,
+        "store_path": store_path,
+        "pinned": true,
+    })) {
+        return Ok(());
+    }
+
     printer.success(&format!(
         "Pinned {store_path} in view '{view}' (permanent, no TTL)"
     ));
     Ok(())
 }
 
-/// `--list-generations` mode: print the system generation list.
+/// `aos gc generations`: print the local system generation list.
 fn show_generations(nix: &NixRunner, printer: &Printer) -> Result<()> {
     printer.info("Listing system generations...");
 

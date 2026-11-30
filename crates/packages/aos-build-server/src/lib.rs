@@ -67,14 +67,48 @@ pub mod views;
 
 use std::path::PathBuf;
 
-/// Returns the AOS state root directory.
+/// Returns the AOS server state root directory.
 ///
-/// Defaults to `/var/lib/aos`; override at runtime by setting the
-/// `AOS_ROOT` environment variable. All server state — the Nix store
-/// database, GC roots, view metadata, partial uploads, and build state
-/// files — lives under this directory.
+/// Defaults to `/var/lib/aos`; override at runtime by setting
+/// `AOS_SERVER_STATE_DIR` (falling back to legacy `AOS_ROOT`). All server
+/// state — the Nix store database, GC roots, view metadata, partial uploads,
+/// and build state files — lives under this directory.
 pub fn aos_root() -> PathBuf {
-    std::env::var("AOS_ROOT")
+    resolve_server_state_dir(
+        std::env::var("AOS_SERVER_STATE_DIR").ok().as_deref(),
+        std::env::var("AOS_ROOT").ok().as_deref(),
+    )
+}
+
+fn resolve_server_state_dir(server_state_dir: Option<&str>, legacy_root: Option<&str>) -> PathBuf {
+    server_state_dir
+        .filter(|v| !v.is_empty())
+        .or_else(|| legacy_root.filter(|v| !v.is_empty()))
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/var/lib/aos"))
+        .unwrap_or_else(|| PathBuf::from("/var/lib/aos"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_state_dir_takes_precedence_over_legacy_aos_root() {
+        assert_eq!(
+            resolve_server_state_dir(Some("/srv/aos-state"), Some("/legacy/aos")),
+            PathBuf::from("/srv/aos-state")
+        );
+        assert_eq!(
+            resolve_server_state_dir(None, Some("/legacy/aos")),
+            PathBuf::from("/legacy/aos")
+        );
+        assert_eq!(
+            resolve_server_state_dir(Some(""), Some("/legacy/aos")),
+            PathBuf::from("/legacy/aos")
+        );
+        assert_eq!(
+            resolve_server_state_dir(None, None),
+            PathBuf::from("/var/lib/aos")
+        );
+    }
 }

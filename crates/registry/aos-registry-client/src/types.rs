@@ -17,7 +17,10 @@ const APM_STATE_DIR: &str = "/var/lib/apm";
 /// Default system-wide APM configuration directory.
 const DEFAULT_APM_SYSTEM_CONFIG_DIR: &str = "/etc/apm";
 
-/// Environment override for the AOS root filesystem.
+/// Environment override for the AOS target root filesystem.
+const AOS_TARGET_ROOT_ENV: &str = "AOS_TARGET_ROOT";
+
+/// Legacy environment override for the AOS root filesystem.
 const AOS_ROOT_ENV: &str = "AOS_ROOT";
 
 /// Resolve the system-wide APM configuration directory from a raw
@@ -77,11 +80,14 @@ fn resolve_apm_state_dir(root: Option<&str>) -> PathBuf {
     PathBuf::from(APM_STATE_DIR)
 }
 
-/// The system-wide APM state directory, honoring `$AOS_ROOT`.
+/// The system-wide APM state directory, honoring `$AOS_TARGET_ROOT` and legacy `$AOS_ROOT`.
 fn apm_state_dir() -> &'static Path {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        let value = std::env::var(AOS_ROOT_ENV).ok();
+        let value = std::env::var(AOS_TARGET_ROOT_ENV)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var(AOS_ROOT_ENV).ok());
         resolve_apm_state_dir(value.as_deref())
     })
 }

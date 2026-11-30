@@ -17,6 +17,11 @@ pub(crate) enum CliError {
     /// Indicates an interrupted command with retained resumable state.
     #[error("{message}")]
     Interrupted { message: String },
+    /// Indicates the failure was already emitted (for example as one JSON
+    /// report on stdout) and the entry point should exit without printing a
+    /// duplicate error object.
+    #[error("command failed (exit code {exit_code})")]
+    AlreadyReported { exit_code: i32 },
 }
 
 /// Selects the existing command-family exit status from typed domain errors.
@@ -25,6 +30,7 @@ pub(crate) fn exit_code(error: &anyhow::Error) -> i32 {
         return match error {
             CliError::InvalidArgument { .. } => 2,
             CliError::Interrupted { .. } => 130,
+            CliError::AlreadyReported { exit_code } => *exit_code,
         };
     }
     if let Some(error) = error.downcast_ref::<NixError>() {
