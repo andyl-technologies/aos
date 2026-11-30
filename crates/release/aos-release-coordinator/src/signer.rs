@@ -39,13 +39,19 @@ use super::tooling::{self, ToolingEnvironment};
 /// configuration path; `aos-release-signer` reads the same name.
 const SIGNER_CONFIG_ENVIRONMENT: &str = "AOS_RELEASE_SIGNER_CONFIG";
 
-/// The only operation the coordinator asks a signer executable to perform.
+/// Single-item operation the coordinator asks a signer executable to perform.
 const SIGNER_EXCHANGE_OPERATION: &str = "sign-exchange-v1";
+
+/// Batch detached Ed25519 operation used for signing many narinfos in one call.
+const SIGNER_BATCH_OPERATION: &str = "sign-ed25519-batch";
 
 const MAX_SIGNER_RESPONSE_BYTES: u64 = 1024 * 1024;
 const MAX_SIGNER_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
+const MAX_SIGNER_BATCH_ITEMS: u64 = 65_536;
 const SIGNER_EXCHANGE_DOMAIN: &[u8] = b"aos.release.signer-exchange/v1\0";
 const SIGNER_RESPONSE_DOMAIN: &[u8] = b"aos.release.signer-exchange-response/v1\0";
+const SIGNER_BATCH_REQUEST_DOMAIN: &[u8] = b"aos.release.signer-batch-exchange/v1\0";
+const SIGNER_BATCH_RESPONSE_DOMAIN: &[u8] = b"aos.release.signer-batch-exchange-response/v1\0";
 
 /// The signer executable the coordinator spawns and the configuration it
 /// hands to that executable.
@@ -117,11 +123,16 @@ impl SignerProgram {
     /// variable they do not read is harmless. A configured path replaces any
     /// value the coordinator itself inherited.
     fn command(&self) -> Command {
+        self.command_for_operation(SIGNER_EXCHANGE_OPERATION)
+    }
+
+    /// Builds a child command for an explicit signer protocol operation.
+    fn command_for_operation(&self, operation: &str) -> Command {
         let mut command = Command::new(&self.executable);
         if let Some(config) = &self.config {
             command.env(SIGNER_CONFIG_ENVIRONMENT, config);
         }
-        command.arg(SIGNER_EXCHANGE_OPERATION);
+        command.arg(operation);
         command
     }
 }
@@ -289,7 +300,78 @@ impl ExternalSigner {
         Ok(response)
     }
 
-    /// Starts the signer with piped standard streams.
+    /// Requests and verifies a batch of raw Ed25519 signatures in one signer call.
+    ///
+    /// Uses the `sign-ed25519-batch` framing protocol so hundreds of narinfo
+    /// fingerprints can be signed in a single process exchange. Every request
+    /// and returned signature is verified against `trusted_key` and
+    /// `expected_verification_identity`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid request or payload bindings, batch size
+    /// limits, signer failure or timeout, framing drift, response count
+    /// mismatch, provider identity mismatch, or any signature that fails
+    /// Ed25519 verification.
+    pub async fn sign_ed25519_payload_batch(
+        &self,
+        items: &[(&SigningRequest, &[u8])],
+        trusted_key: &TrustedEd25519Key,
+        expected_verification_identity: &str,
+    ) -> Result<Vec<SignatureResponse>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if u64::try_from(items.len())? > MAX_SIGNER_BATCH_ITEMS {
+            bail!("signer batch exceeds {MAX_SIGNER_BATCH_ITEMS} items");
+        }
+
+        let mut encoded = Vec::with_capacity(items.len());
+        for (index, (request, payload)) in items.iter().enumerate() {
+            request
+                .validate()
+                .with_context(|| format!("validating batch signing request {index}"))?;
+            verify_payload_binding(request, payload)
+                .with_context(|| format!("verifying batch payload binding {index}"))?;
+            encoded.push((canonical::to_vec(request)?, *payload));
+        }
+
+        let response_frames = self.invoke_batch(&encoded).await?;
+        if response_frames.len() != items.len() {
+            bail!(
+                "external signer batch returned {} response(s) for {} request(s)",
+                response_frames.len(),
+                items.len()
+            );
+        }
+
+        let verifying_key = VerifyingKey::from_bytes(&trusted_key.public_key)
+            .context("parsing trusted payload-signing key")?;
+        let mut verified = Vec::with_capacity(items.len());
+        for (index, (response_bytes, (request, payload))) in
+            response_frames.iter().zip(items.iter()).enumerate()
+        {
+            let response: SignatureResponse =
+                canonical::from_slice(response_bytes, "external batch signature response")
+                    .with_context(|| format!("decoding batch signature response {index}"))?;
+            verify_response_binding(request, &response)
+                .with_context(|| format!("checking batch response binding {index}"))?;
+            verify_public_identity(&response, trusted_key, expected_verification_identity)
+                .with_context(|| format!("checking batch verification identity {index}"))?;
+            let signature_bytes = base64::engine::general_purpose::STANDARD
+                .decode(&response.signature_base64)
+                .with_context(|| format!("decoding raw Ed25519 batch signature {index}"))?;
+            let signature = Signature::from_slice(&signature_bytes)
+                .with_context(|| format!("parsing raw Ed25519 batch signature {index}"))?;
+            verifying_key
+                .verify(payload, &signature)
+                .with_context(|| format!("verifying raw Ed25519 batch signature {index}"))?;
+            verified.push(response);
+        }
+        Ok(verified)
+    }
+
+    /// Starts the signer with piped standard streams for `sign-exchange-v1`.
     fn spawn(&self) -> Result<tokio::process::Child> {
         self.program
             .command()
@@ -304,6 +386,70 @@ impl ExternalSigner {
                     self.program.executable.display()
                 )
             })
+    }
+
+    /// Starts the signer with piped standard streams for `operation`.
+    fn spawn_operation(&self, operation: &str) -> Result<tokio::process::Child> {
+        self.program
+            .command_for_operation(operation)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "starting external signer executable {}",
+                    self.program.executable.display()
+                )
+            })
+    }
+
+    async fn invoke_batch(&self, items: &[(Vec<u8>, &[u8])]) -> Result<Vec<Vec<u8>>> {
+        let mut child = self.spawn_operation(SIGNER_BATCH_OPERATION)?;
+        let stdin = child
+            .stdin
+            .take()
+            .context("external signer has no standard input")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("external signer has no standard output")?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("external signer has no diagnostic output")?;
+
+        let expected = items.len();
+        let write_request = write_batch_exchange(stdin, items);
+        let read_response = read_batch_exchange_response(stdout, expected);
+        let exchange = async {
+            let wait = async { Ok::<_, anyhow::Error>(child.wait().await?) };
+            let (write_result, read_result, stderr_result, status) = tokio::join!(
+                write_request,
+                read_response,
+                read_bounded(stderr, MAX_SIGNER_DIAGNOSTIC_BYTES),
+                wait,
+            );
+            let status = status?;
+            let stderr = stderr_result?;
+            if !status.success() {
+                let diagnostic = String::from_utf8_lossy(&stderr);
+                bail!(
+                    "external signer exited unsuccessfully: {}",
+                    diagnostic.trim()
+                );
+            }
+            if !stderr.is_empty() {
+                bail!("external signer wrote diagnostics on a successful batch request");
+            }
+            write_result?;
+            let responses = read_result?;
+            Ok::<_, anyhow::Error>(responses)
+        };
+        tokio::time::timeout(self.timeout, exchange)
+            .await
+            .context("external signer batch timed out")?
     }
 
     async fn invoke(
@@ -674,6 +820,58 @@ async fn read_exchange_response(
     Ok((response, output))
 }
 
+async fn write_batch_exchange(
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    items: &[(Vec<u8>, &[u8])],
+) -> Result<()> {
+    writer.write_all(SIGNER_BATCH_REQUEST_DOMAIN).await?;
+    writer
+        .write_all(&u64::try_from(items.len())?.to_be_bytes())
+        .await?;
+    for (request, payload) in items {
+        writer
+            .write_all(&u64::try_from(request.len())?.to_be_bytes())
+            .await?;
+        writer.write_all(request).await?;
+        writer
+            .write_all(&u64::try_from(payload.len())?.to_be_bytes())
+            .await?;
+        writer.write_all(payload).await?;
+    }
+    writer.shutdown().await?;
+    Ok(())
+}
+
+async fn read_batch_exchange_response(
+    mut reader: impl AsyncRead + Unpin,
+    expected_count: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let mut domain = vec![0_u8; SIGNER_BATCH_RESPONSE_DOMAIN.len()];
+    reader.read_exact(&mut domain).await?;
+    if domain != SIGNER_BATCH_RESPONSE_DOMAIN {
+        bail!("external signer returned the wrong batch response framing domain");
+    }
+    let count = read_u64(&mut reader).await?;
+    if count != u64::try_from(expected_count)? {
+        bail!("external signer batch returned {count} response(s), expected {expected_count}");
+    }
+    let mut responses = Vec::with_capacity(expected_count);
+    for index in 0..expected_count {
+        let length = read_u64(&mut reader).await?;
+        if length == 0 || length > MAX_SIGNER_RESPONSE_BYTES {
+            bail!("external signer batch response {index} exceeds its byte limit");
+        }
+        let mut response = vec![0_u8; usize::try_from(length)?];
+        reader.read_exact(&mut response).await?;
+        responses.push(response);
+    }
+    let mut trailing = [0_u8; 1];
+    if reader.read(&mut trailing).await? != 0 {
+        bail!("external signer returned trailing batch exchange bytes");
+    }
+    Ok(responses)
+}
+
 async fn read_u64(reader: &mut (impl AsyncRead + Unpin)) -> Result<u64> {
     let mut bytes = [0_u8; 8];
     reader.read_exact(&mut bytes).await?;
@@ -880,6 +1078,63 @@ mod tests {
         let request = payload_request();
         assert!(verify_payload_binding(&request, b"payload").is_ok());
         assert!(verify_payload_binding(&request, b"different").is_err());
+    }
+
+    #[tokio::test]
+    async fn batch_framing_round_trips_and_rejects_count_or_trailing_drift() -> Result<()> {
+        let mut wire = Vec::new();
+        let items = vec![
+            (b"{\"a\":1}".to_vec(), b"p1".as_slice()),
+            (b"{\"a\":2}".to_vec(), b"p2".as_slice()),
+        ];
+        write_batch_exchange(&mut wire, &items).await?;
+        assert!(wire.starts_with(SIGNER_BATCH_REQUEST_DOMAIN));
+
+        let mut response_wire = SIGNER_BATCH_RESPONSE_DOMAIN.to_vec();
+        response_wire.extend(2_u64.to_be_bytes());
+        response_wire.extend(2_u64.to_be_bytes());
+        response_wire.extend(b"r1");
+        response_wire.extend(2_u64.to_be_bytes());
+        response_wire.extend(b"r2");
+        let parsed = read_batch_exchange_response(response_wire.as_slice(), 2).await?;
+        assert_eq!(parsed, vec![b"r1".to_vec(), b"r2".to_vec()]);
+
+        // Wrong expected count fails closed.
+        assert!(
+            read_batch_exchange_response(response_wire.as_slice(), 1)
+                .await
+                .is_err()
+        );
+
+        // Trailing bytes fail closed.
+        let mut trailing = response_wire.clone();
+        trailing.push(0);
+        assert!(
+            read_batch_exchange_response(trailing.as_slice(), 2)
+                .await
+                .is_err()
+        );
+
+        // Wrong domain fails closed.
+        let mut wrong_domain = response_wire;
+        wrong_domain[0] ^= 1;
+        assert!(
+            read_batch_exchange_response(wrong_domain.as_slice(), 2)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_command_passes_sign_ed25519_batch_operation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let executable = write_program(&directory.path().join("provider"), 0o755)?;
+        let program = SignerProgram::resolve_with(Some(&executable), None, no_tooling)?;
+        let command = program.command_for_operation(SIGNER_BATCH_OPERATION);
+        let arguments: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(arguments, [SIGNER_BATCH_OPERATION]);
+        Ok(())
     }
 
     fn payload_request() -> SigningRequest {

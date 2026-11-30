@@ -31,7 +31,7 @@ use crate::cli::ReleaseWorkArgs;
 /// Returns an error for an unreadable configuration, work directory, or
 /// journal, or journal state the planner cannot reconcile.
 pub(super) fn run(args: &ReleaseWorkArgs, printer: &Printer) -> Result<()> {
-    let session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+    let session = Session::open_read_only(args.config.as_deref(), args.work.as_deref())?;
     let observation = observe::release(&session)?;
     let global = observation
         .release
@@ -43,7 +43,8 @@ pub(super) fn run(args: &ReleaseWorkArgs, printer: &Printer) -> Result<()> {
             .into_iter()
             .filter(|destination| {
                 observation.state_of(&destination.name).is_none()
-                    && session.work.staged_upload(&destination.name).exists()
+                    && observe::observe_uploaded_candidate(&session.work, &destination.name)
+                        .is_some()
             })
             .map(|destination| {
                 let inspected = inspect_candidate(&session, &observation, destination)
@@ -108,6 +109,7 @@ fn next_line(
     let options = Options {
         accept_transaction: false,
         ring_limit: None,
+        allow_uploaded_candidate: true,
         now: SystemTime::now(),
     };
     for destination in ordered(&session.plan.destinations) {

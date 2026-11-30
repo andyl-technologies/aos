@@ -89,13 +89,23 @@ pub(super) fn assemble(
             copied?;
             continue;
         }
-        payload.copy(
-            &file.source,
-            id,
-            ArtifactKind::RegistryObject,
-            relative,
-            attributes,
-        )?;
+        if file.relative_path.starts_with("objects/") {
+            payload.link_immutable(
+                &file.source,
+                id,
+                ArtifactKind::RegistryObject,
+                relative,
+                attributes,
+            )?;
+        } else {
+            payload.copy(
+                &file.source,
+                id,
+                ArtifactKind::RegistryObject,
+                relative,
+                attributes,
+            )?;
+        }
     }
 
     payload.copy(

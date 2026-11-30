@@ -123,8 +123,12 @@ KEY_ID=PATH` for each release-evidence key that may approve them.
 Releases require the checked-out commit to be the local protected branch head
 and reachable from its protected local or remote reference. A plan that
 references an accepted [profile override](qualification.md#profile-overrides)
-may instead build a reviewed `dplecki/hotfix-*` branch whose head remains
-reachable from the protected branch. The requested source tag must not exist,
+may instead build a reviewed `<prefix>hotfix-*` branch whose head remains
+reachable from the protected branch. The maintainer prefix resolves in order
+from `--branch-prefix`, `AOS_BRANCH_PREFIX`, `branch_prefix` in the maintainer
+configuration, `git config --get aos.branchPrefix`, `git config --get
+spice.branchCreate.prefix`, and `git config --get github.user` (normalized with
+a trailing `/`). The requested source tag must not exist,
 unless it already names the planned commit: a main edge release and an experimental
 edge release of the same version share one `release/<version>` tag on one
 protected commit. A tag naming any other commit fails planning.

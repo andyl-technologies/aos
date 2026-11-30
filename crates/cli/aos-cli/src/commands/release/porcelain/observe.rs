@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, bail};
+use aos_registry_format::staging::{StageRecord, StageState};
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::manifest::ManifestEnvelopeV1;
@@ -32,7 +33,9 @@ use super::super::journal::Journal;
 use super::super::surface::{key_map, receipt_payload};
 use super::Session;
 use super::keys;
-use super::planner::{AdvancedRing, DestinationFacts, ImageFact, Output, PhaseFacts, ReleaseFacts};
+use super::planner::{
+    AdvancedRing, DestinationFacts, ImageFact, Output, PhaseFacts, ReleaseFacts, UploadedCandidate,
+};
 use super::workdir::{Phase, WorkDir};
 
 /// Release-wide observations shared by every destination.
@@ -239,10 +242,17 @@ pub(super) fn destination(
         _ => 0,
     };
 
+    let uploaded_candidate = if state.is_none() {
+        observe_uploaded_candidate(work, name)
+    } else {
+        None
+    };
+
     Ok(DestinationFacts {
         name: name.to_owned(),
         surface: destination.surface,
         state,
+        uploaded_candidate,
         after_blocker: match state {
             None => after_blocker(session, observation, destination)?,
             Some(_) => None,
@@ -271,6 +281,38 @@ pub(super) fn destination(
         completion_threshold: evidence_threshold(session),
         completion_approvals,
     })
+}
+
+/// Returns an active uploaded candidate under `publish/<slug>/uploaded/`, or
+/// `None` when none exists or the candidate was explicitly discarded.
+pub(super) fn observe_uploaded_candidate(
+    work: &WorkDir,
+    destination: &str,
+) -> Option<UploadedCandidate> {
+    let dir = work.staged_upload(destination);
+    if !dir.exists() {
+        return None;
+    }
+    let stage_path = dir.join("stage.json");
+    if !stage_path.is_file() {
+        return Some(UploadedCandidate {
+            revision: None,
+            diagnostic: Some("missing stage.json".to_owned()),
+        });
+    }
+    match capture::control_file(&stage_path, "candidate stage record").and_then(|bytes| {
+        serde_json::from_slice::<StageRecord>(&bytes).context("decoding candidate stage record")
+    }) {
+        Ok(record) if record.state == StageState::Discarded => None,
+        Ok(record) => Some(UploadedCandidate {
+            revision: Some(record.revision.revision),
+            diagnostic: None,
+        }),
+        Err(error) => Some(UploadedCandidate {
+            revision: None,
+            diagnostic: Some(format!("{error:#}")),
+        }),
+    }
 }
 
 /// Returns the bootstrap instruction while a first release's base is missing.

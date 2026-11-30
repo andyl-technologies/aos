@@ -19,6 +19,7 @@ fn options() -> Options {
     Options {
         accept_transaction: false,
         ring_limit: None,
+        allow_uploaded_candidate: false,
         now: now(),
     }
 }
@@ -49,6 +50,7 @@ fn staging() -> DestinationFacts {
         name: "staging/edge".to_owned(),
         surface: SurfaceRole::Staging,
         state: None,
+        uploaded_candidate: None,
         after_blocker: None,
         bootstrap_blocker: None,
         fitness_blocker: None,
@@ -90,6 +92,33 @@ fn a_new_release_builds_first() -> anyhow::Result<()> {
     assert_eq!(
         next(&ReleaseFacts::default(), &staging(), &options())?,
         run(Step::Build)
+    );
+    Ok(())
+}
+
+#[test]
+fn active_uploaded_candidate_blocks_plain_advance_until_explicit_publish_or_discard()
+-> anyhow::Result<()> {
+    let mut destination = staging();
+    destination.uploaded_candidate = Some(UploadedCandidate {
+        revision: Some(3),
+        diagnostic: None,
+    });
+
+    // Plain `advance` must never silently publish a --stop-after-upload candidate.
+    let decision = next(&finalized_release(), &destination, &options())?;
+    assert!(waits(
+        &decision,
+        "aos maintain release publish --to staging/edge --stage-revision 3"
+    ));
+    assert!(waits(&decision, "aos maintain release discard"));
+
+    // Explicit `publish` / `--stop-after-upload` opts in and runs Step::Publish.
+    let mut allowed = options();
+    allowed.allow_uploaded_candidate = true;
+    assert_eq!(
+        next(&finalized_release(), &destination, &allowed)?,
+        run(Step::Publish)
     );
     Ok(())
 }

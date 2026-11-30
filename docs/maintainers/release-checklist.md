@@ -658,7 +658,15 @@ timeout does not establish that the public operation failed.
 
 Resume only when recorded and live state agree and the same inputs still apply.
 `advance` is idempotent: it skips steps whose outputs exist and whose journal
-state matches, and refuses to continue past a disagreement. Never delete
+state matches, and refuses to continue past a disagreement. To retry a stale or
+failed image finalization, prepared registry, qualification attempt, or
+unpublished timestamp attempt without manual filesystem surgery, run
+`aos maintain release retire --target <image|registry|qualification|timestamp>`
+which atomically moves the directory aside as `<name>.retired-<n>`. To cancel
+an unreleased `--stop-after-upload` candidate, run
+`aos maintain release discard --to <destination>`. To close an active release
+permanently before starting a replacement, run
+`aos maintain release abort --reason "<reason>"`. Never delete
 evidence to force a retry or edit signed artifacts to make a check pass.
 Changed source, artifacts, or policy need a new release. After public discovery
 changes, publish a reviewed corrective release using the registry runbook. A

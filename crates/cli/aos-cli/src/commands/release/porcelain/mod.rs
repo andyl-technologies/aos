@@ -1,5 +1,5 @@
-//! Maintainer porcelain: `aos maintain release new / advance / status / explain /
-//! review / fitness`.
+//! Maintainer porcelain: `aos maintain release new / advance / publish / status /
+//! list / explain / review / abort / discard / retire / template / fitness`.
 //!
 //! The porcelain operates one release from the maintainer configuration
 //! ([`MaintainerConfig`]) and a work directory ([`workdir`]). It never spawns
@@ -13,9 +13,13 @@
 //! - [`advance`] observes the journal and work directory, asks [`planner`]
 //!   for the next step, runs it through [`steps`], and repeats until the
 //!   destination completes or a person must act (`Waiting: ...`);
-//! - [`status`] and [`explain`] render the same observations read-only;
-//! - [`review`] signs the pending qualification review or completion
-//!   approval with the `[reviewer]` key;
+//! - [`status`], [`list`], and [`explain`] render observations read-only;
+//! - [`review`] inspects or signs the pending qualification review or
+//!   completion approval with the `[reviewer]` key;
+//! - [`abort`] appends a terminal `failed` journal entry with a reason;
+//! - [`discard`] marks an uploaded unreleased candidate as `discarded`;
+//! - [`retire`] atomically moves stale or failed work directories aside;
+//! - [`template`] emits starter canonical JSON inputs and override payloads;
 //! - [`fitness`] records and inspects maintainer-wide fitness attestations.
 //!
 //! [`observe`] gathers planner facts, [`keys`] renders configured keys as
@@ -24,23 +28,29 @@
 //! metadata, release record, and timestamp a surface's first publication
 //! carries.
 
+mod abort;
 mod advance;
+mod discard;
 mod evidence;
 mod explain;
 mod fitness;
 mod keys;
+mod list;
 mod new;
 mod observe;
 mod planner;
+mod retire;
 mod review;
 mod status;
 mod steps;
 mod surface_metadata;
+mod template;
 mod workdir;
 
 #[cfg(test)]
-mod testing;
+pub(super) mod testing;
 
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -53,7 +63,12 @@ use aos_release_format::plan::{ReleasePlan, ReleasePlanRequest};
 use super::capture;
 use super::config::MaintainerConfig;
 use crate::cli::{ReleaseCommand, ReleaseFitnessCommand};
-use workdir::{ReleaseIndex, WorkDir};
+use workdir::{ReleaseIndex, SelectionMode, WorkDir};
+
+/// Returns whether a `fitness` subcommand needs a Nix environment to export the contract.
+pub(super) fn fitness_requires_nix(command: &ReleaseFitnessCommand) -> bool {
+    fitness::requires_nix(command)
+}
 
 /// Runs a porcelain command that needs no Nix environment.
 ///
@@ -63,11 +78,16 @@ pub(super) async fn run_offline(command: &ReleaseCommand, printer: &Printer) -> 
     match command {
         ReleaseCommand::Publish(args) => advance::publish(args, printer).await,
         ReleaseCommand::Status(args) => status::run(args, printer),
+        ReleaseCommand::List(args) => list::run(args, printer),
         ReleaseCommand::Explain(args) => explain::run(args, printer),
         ReleaseCommand::Review(args) => review::run(args, printer).await,
+        ReleaseCommand::Abort(args) => abort::run(args, printer),
+        ReleaseCommand::Discard(args) => discard::run(args, printer),
+        ReleaseCommand::Retire(args) => retire::run(args, printer),
+        ReleaseCommand::Template { command } => template::run(command, printer),
         ReleaseCommand::Fitness { command } => match command {
-            ReleaseFitnessCommand::Run(args) => fitness::run(args, printer).await,
-            ReleaseFitnessCommand::Status(args) => fitness::status(args, printer),
+            ReleaseFitnessCommand::Run(args) => fitness::run(args, None, printer).await,
+            ReleaseFitnessCommand::Status(args) => fitness::status(args, None, printer),
         },
         ReleaseCommand::New(_) | ReleaseCommand::Advance(_) => {
             bail!("this release command evaluates Nix and must use the Nix dispatcher")
@@ -88,6 +108,10 @@ pub(super) async fn run_with_nix(
     match command {
         ReleaseCommand::New(args) => new::run(args, nix, printer).await,
         ReleaseCommand::Advance(args) => advance::run(args, nix, printer).await,
+        ReleaseCommand::Fitness { command } => match command {
+            ReleaseFitnessCommand::Run(args) => fitness::run(args, Some(nix), printer).await,
+            ReleaseFitnessCommand::Status(args) => fitness::status(args, Some(nix), printer),
+        },
         _ => run_offline(command, printer).await,
     }
 }
@@ -112,15 +136,45 @@ struct Session {
 }
 
 impl Session {
-    /// Opens the configured release selected by `work`.
+    /// Opens the configured release for a mutating command.
+    ///
+    /// Fails closed when `--work` is omitted and zero or multiple active
+    /// releases exist under `work_root`.
     ///
     /// # Errors
     /// Returns an error when the configuration or work directory cannot be
-    /// read, the plan is invalid, or the configuration, index, and plan name
-    /// different registries or releases.
+    /// read, multiple active releases exist, the plan is invalid, or the
+    /// configuration, index, and plan name different registries or releases.
     fn open(config: Option<&Path>, work: Option<&Path>) -> Result<Self> {
+        Self::open_with_mode(config, work, SelectionMode::ActiveOnly)
+    }
+
+    /// Opens the configured release for a read-only command (`status`, `explain`,
+    /// or `review --dry-run`).
+    ///
+    /// Fails closed when `--work` is omitted and multiple active releases exist;
+    /// falls back to the newest completed release when no active release exists.
+    ///
+    /// # Errors
+    /// Returns an error when the configuration or work directory cannot be
+    /// read, multiple active releases exist, no eligible release exists, or the
+    /// plan is invalid or foreign.
+    fn open_read_only(config: Option<&Path>, work: Option<&Path>) -> Result<Self> {
+        Self::open_with_mode(config, work, SelectionMode::ReadOnly)
+    }
+
+    fn open_with_mode(
+        config: Option<&Path>,
+        work: Option<&Path>,
+        mode: SelectionMode,
+    ) -> Result<Self> {
         let (config_path, config) = MaintainerConfig::load(config)?;
-        let work = WorkDir::select(&config, work)?;
+        let work = WorkDir::select_with_mode(&config, work, mode)?;
+        Self::from_work(config_path, config, work)
+    }
+
+    /// Opens a known `work` directory with an already loaded configuration.
+    fn from_work(config_path: PathBuf, config: MaintainerConfig, work: WorkDir) -> Result<Self> {
         let index = work.read_index()?;
         let plan_bytes = capture::control_file(&work.plan(), "release plan")
             .with_context(|| format!("{} has no frozen plan", work.root().display()))?;
@@ -200,6 +254,34 @@ fn planned_first_release(work: &WorkDir, plan: &ReleasePlan) -> Result<bool> {
         bail!("request.json and plan.json name different releases or registry bases");
     }
     Ok(request.first_release)
+}
+
+/// Prompts `[y/N]` on an interactive TTY unless `yes` is set, failing closed on non-TTY.
+///
+/// # Errors
+/// Returns an error when `yes` is false on a non-interactive terminal, when
+/// reading the response fails, or when the operator does not confirm with `y`
+/// or `yes`.
+pub(super) fn confirm_action(prompt: &str, yes: bool, action: &str) -> Result<()> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("refusing to {action} without --yes on a non-interactive terminal");
+    }
+    let mut stderr = std::io::stderr().lock();
+    write!(stderr, "{prompt} [y/N] ")?;
+    stderr.flush()?;
+    let mut response = String::new();
+    std::io::stdin()
+        .read_line(&mut response)
+        .context("reading confirmation from standard input")?;
+    let trimmed = response.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        bail!("{action} cancelled by operator")
+    }
 }
 
 /// Prints the single `Waiting:` instruction of a human step.

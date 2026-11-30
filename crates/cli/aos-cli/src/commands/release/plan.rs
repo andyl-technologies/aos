@@ -20,6 +20,10 @@ use aos_release_format::qualification::{ChangeScope, QualificationContract};
 use crate::cli::ReleasePlanArgs;
 
 use super::capture;
+use super::config::{MaintainerConfig, normalize_branch_prefix};
+
+/// Environment variable configuring the maintainer hotfix branch prefix.
+pub(super) const BRANCH_PREFIX_ENV: &str = "AOS_BRANCH_PREFIX";
 
 /// Evaluates immutable source and package intent and writes one new plan.
 pub(super) fn run(args: &ReleasePlanArgs, nix: &NixRunner, printer: &Printer) -> Result<()> {
@@ -85,6 +89,7 @@ pub(super) fn run(args: &ReleasePlanArgs, nix: &NixRunner, printer: &Printer) ->
         !accepted.is_empty(),
         &request.source,
         authorization_digest,
+        args.branch_prefix.as_deref(),
     )?;
     let predecessor = args
         .predecessor_manifest
@@ -274,6 +279,7 @@ fn derive_source_identity(
     overridden: bool,
     source_policy: &PlanningSource,
     authorization_digest: Sha256Digest,
+    cli_branch_prefix: Option<&str>,
 ) -> Result<SourceIdentity> {
     let status = git_text(
         root,
@@ -283,7 +289,18 @@ fn derive_source_identity(
         bail!("release planning requires a clean source tree");
     }
     let branch = git_text(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-    let hotfix = validate_source_branch(overridden, &branch, &source_policy.protected_branch)?;
+    let branch_prefix = resolve_branch_prefix(
+        root,
+        cli_branch_prefix,
+        std::env::var(BRANCH_PREFIX_ENV).ok().as_deref(),
+        default_config_branch_prefix().as_deref(),
+    )?;
+    let hotfix = validate_source_branch(
+        overridden,
+        &branch,
+        &source_policy.protected_branch,
+        branch_prefix.as_deref(),
+    )?;
     let object_format = git_text(root, &["rev-parse", "--show-object-format"])?;
     if !matches!(object_format.as_str(), "sha1" | "sha256") {
         bail!("source repository uses an unsupported Git object format");
@@ -379,24 +396,123 @@ fn source_tree_digest(root: &Path) -> Result<Sha256Digest> {
     ))
 }
 
+/// Resolves the maintainer hotfix branch prefix in precedence order.
+///
+/// Order:
+/// 1. explicit `--branch-prefix` CLI argument;
+/// 2. `AOS_BRANCH_PREFIX` environment variable;
+/// 3. `branch_prefix` in the maintainer configuration;
+/// 4. `git config --get aos.branchPrefix`;
+/// 5. `git config --get spice.branchCreate.prefix`;
+/// 6. `git config --get github.user`.
+///
+/// Every resolved value is validated and normalized with a trailing `/`.
+/// Explicit non-empty sources that are invalid fail closed instead of falling
+/// through.
+pub(super) fn resolve_branch_prefix(
+    root: &Path,
+    cli_prefix: Option<&str>,
+    env_prefix: Option<&str>,
+    config_prefix: Option<&str>,
+) -> Result<Option<String>> {
+    resolve_branch_prefix_with_global(root, cli_prefix, env_prefix, config_prefix, None)
+}
+
+fn resolve_branch_prefix_with_global(
+    root: &Path,
+    cli_prefix: Option<&str>,
+    env_prefix: Option<&str>,
+    config_prefix: Option<&str>,
+    global_config: Option<&Path>,
+) -> Result<Option<String>> {
+    for candidate in [cli_prefix, env_prefix, config_prefix]
+        .into_iter()
+        .flatten()
+    {
+        if candidate.is_empty() {
+            continue;
+        }
+        return normalize_branch_prefix(candidate).map(Some);
+    }
+
+    for key in [
+        "aos.branchPrefix",
+        "spice.branchCreate.prefix",
+        "github.user",
+    ] {
+        if let Some(value) = git_config_get(root, key, global_config)? {
+            return normalize_branch_prefix(&value)
+                .with_context(|| format!("invalid hotfix branch prefix from git config {key}"))
+                .map(Some);
+        }
+    }
+
+    Ok(None)
+}
+
+/// Reads an optional `branch_prefix` from the default maintainer configuration
+/// when `step plan` is invoked directly without an explicit `--branch-prefix`.
+fn default_config_branch_prefix() -> Option<String> {
+    MaintainerConfig::load(None)
+        .ok()
+        .and_then(|(_, config)| config.branch_prefix)
+}
+
+/// Reads a single non-empty Git configuration value, returning `None` if unset.
+fn git_config_get(root: &Path, key: &str, global_config: Option<&Path>) -> Result<Option<String>> {
+    let output = git_with_global(root, &["config", "--get", key], global_config)?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    if !output.status.success() {
+        bail!("Git failed while reading configuration key {key}");
+    }
+    let value = String::from_utf8(output.stdout)
+        .with_context(|| format!("git config {key} is not UTF-8"))?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Checks the checked-out branch and returns whether it is a hotfix branch.
 ///
-/// A `dplecki/hotfix-*` head may be planned only when the plan carries an
+/// A `<prefix>hotfix-*` head may be planned only when the plan carries an
 /// accepted profile override; every other plan builds the local master head.
-fn validate_source_branch(overridden: bool, branch: &str, protected_branch: &str) -> Result<bool> {
+fn validate_source_branch(
+    overridden: bool,
+    branch: &str,
+    protected_branch: &str,
+    branch_prefix: Option<&str>,
+) -> Result<bool> {
     if !matches!(protected_branch, "master" | "origin/master") {
         bail!("release planning requires the protected master branch");
     }
-    if branch.starts_with("dplecki/hotfix-") {
+    if branch == "master" {
+        return Ok(false);
+    }
+    let Some(raw_prefix) = branch_prefix else {
+        bail!(
+            "release planning on non-master branch {branch:?} requires a hotfix branch matching \
+             <prefix>hotfix-*, but no branch prefix is configured (set --branch-prefix, \
+             {BRANCH_PREFIX_ENV}, branch_prefix in maintainer config, or git config aos.branchPrefix)"
+        );
+    };
+    let prefix = normalize_branch_prefix(raw_prefix)?;
+    let expected = format!("{prefix}hotfix-");
+    if let Some(suffix) = branch.strip_prefix(&expected)
+        && !suffix.is_empty()
+    {
         if !overridden {
             bail!("only a plan with an accepted profile override may build a hotfix branch");
         }
         return Ok(true);
     }
-    if branch != "master" {
-        bail!("release planning requires the local master branch or an overridden hotfix branch");
-    }
-    Ok(false)
+    bail!(
+        "release planning requires the local master branch or an overridden hotfix branch \
+         matching {expected}*"
+    );
 }
 
 fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
@@ -410,12 +526,25 @@ fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
-    Command::new("git")
+    git_with_global(root, arguments, None)
+}
+
+fn git_with_global(
+    root: &Path,
+    arguments: &[&str],
+    global_config: Option<&Path>,
+) -> Result<Output> {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         .args(arguments)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(path) = global_config {
+        command.env("GIT_CONFIG_GLOBAL", path);
+    }
+    command
         .output()
         .with_context(|| format!("running git {}", arguments.join(" ")))
 }
@@ -473,34 +602,155 @@ mod tests {
     #[test]
     fn branch_policy_keys_hotfix_heads_on_an_override() {
         assert!(matches!(
-            validate_source_branch(false, "master", "origin/master"),
+            validate_source_branch(false, "master", "origin/master", None),
             Ok(false)
         ));
         assert!(matches!(
-            validate_source_branch(true, "dplecki/hotfix-2026-9-1", "origin/master"),
+            validate_source_branch(
+                true,
+                "alice/hotfix-2026-9-1",
+                "origin/master",
+                Some("alice")
+            ),
             Ok(true)
         ));
-        assert!(validate_source_branch(false, "dplecki/hotfix-2026-9-1", "origin/master").is_err());
-        assert!(validate_source_branch(true, "dplecki/topic", "origin/master").is_err());
-        assert!(validate_source_branch(false, "master", "main").is_err());
+        assert!(matches!(
+            validate_source_branch(
+                true,
+                "alice/hotfix-2026-9-1",
+                "origin/master",
+                Some("alice/")
+            ),
+            Ok(true)
+        ));
+        assert!(
+            validate_source_branch(
+                false,
+                "alice/hotfix-2026-9-1",
+                "origin/master",
+                Some("alice/")
+            )
+            .is_err()
+        );
+        // Non-matching prefix, non-hotfix topic, bare hotfix-, missing prefix, and invalid prefix fail closed.
+        assert!(
+            validate_source_branch(true, "bob/hotfix-2026-9-1", "origin/master", Some("alice/"))
+                .is_err()
+        );
+        assert!(
+            validate_source_branch(true, "alice/topic", "origin/master", Some("alice/")).is_err()
+        );
+        assert!(
+            validate_source_branch(true, "alice/hotfix-", "origin/master", Some("alice/")).is_err()
+        );
+        assert!(validate_source_branch(true, "alice/hotfix-1", "origin/master", None).is_err());
+        assert!(
+            validate_source_branch(true, "alice/hotfix-1", "origin/master", Some("/bad")).is_err()
+        );
+        assert!(validate_source_branch(false, "master", "main", Some("alice/")).is_err());
+    }
+
+    fn git_isolated(root: &Path, arguments: &[&str]) -> Result<Output> {
+        git_with_global(root, arguments, Some(Path::new("/dev/null")))
+    }
+
+    #[test]
+    fn branch_prefix_resolves_explicit_config_then_git_config_fallbacks() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let no_global = Some(Path::new("/dev/null"));
+        assert!(
+            git_isolated(
+                root,
+                &["init", "--initial-branch=master", "--object-format=sha1"]
+            )?
+            .status
+            .success()
+        );
+
+        // No explicit setting and no git config resolves to None.
+        assert_eq!(
+            resolve_branch_prefix_with_global(root, None, None, None, no_global)?,
+            None
+        );
+
+        // Explicit precedence: CLI > env > config.
+        assert_eq!(
+            resolve_branch_prefix_with_global(
+                root,
+                Some("cli"),
+                Some("env"),
+                Some("cfg"),
+                no_global
+            )?,
+            Some("cli/".to_owned())
+        );
+        assert_eq!(
+            resolve_branch_prefix_with_global(root, None, Some("env/"), Some("cfg"), no_global)?,
+            Some("env/".to_owned())
+        );
+        assert_eq!(
+            resolve_branch_prefix_with_global(root, None, None, Some("cfg"), no_global)?,
+            Some("cfg/".to_owned())
+        );
+        // Invalid explicit prefix fails closed rather than falling through.
+        assert!(
+            resolve_branch_prefix_with_global(root, Some("/invalid"), None, Some("cfg"), no_global)
+                .is_err()
+        );
+
+        // Git config fallbacks in order: aos.branchPrefix > spice.branchCreate.prefix > github.user.
+        assert!(
+            git_isolated(root, &["config", "--local", "github.user", "ghuser"])?
+                .status
+                .success()
+        );
+        assert_eq!(
+            resolve_branch_prefix_with_global(root, None, None, None, no_global)?,
+            Some("ghuser/".to_owned())
+        );
+
+        assert!(
+            git_isolated(
+                root,
+                &["config", "--local", "spice.branchCreate.prefix", "spice/"]
+            )?
+            .status
+            .success()
+        );
+        assert_eq!(
+            resolve_branch_prefix_with_global(root, None, None, None, no_global)?,
+            Some("spice/".to_owned())
+        );
+
+        assert!(
+            git_isolated(root, &["config", "--local", "aos.branchPrefix", "aosuser"])?
+                .status
+                .success()
+        );
+        assert_eq!(
+            resolve_branch_prefix_with_global(root, None, None, None, no_global)?,
+            Some("aosuser/".to_owned())
+        );
+        Ok(())
     }
 
     #[test]
     fn source_identity_accepts_sha1_git_and_rejects_dirty_state() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let initialized = git(
+        let initialized = git_isolated(
             directory.path(),
             &["init", "--initial-branch=master", "--object-format=sha1"],
         )?;
         assert!(initialized.status.success());
         fs::write(directory.path().join("source.txt"), b"source-v1")?;
         assert!(
-            git(directory.path(), &["add", "source.txt"])?
+            git_isolated(directory.path(), &["add", "source.txt"])?
                 .status
                 .success()
         );
         assert!(
-            git(
+            git_isolated(
                 directory.path(),
                 &[
                     "-c",
@@ -523,7 +773,7 @@ mod tests {
             contributor_authorization_digest: authorization_digest,
         };
         let identity =
-            derive_source_identity(directory.path(), false, &source, authorization_digest)?;
+            derive_source_identity(directory.path(), false, &source, authorization_digest, None)?;
         assert_eq!(identity.commit.len(), 40);
         require_planned_source(directory.path(), &identity)?;
 
@@ -538,7 +788,8 @@ mod tests {
         fs::write(directory.path().join("source.txt"), b"source-v2")?;
         assert!(require_planned_source(directory.path(), &identity).is_err());
         assert!(
-            derive_source_identity(directory.path(), false, &source, authorization_digest).is_err()
+            derive_source_identity(directory.path(), false, &source, authorization_digest, None,)
+                .is_err()
         );
         Ok(())
     }
@@ -548,7 +799,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         assert!(
-            git(
+            git_isolated(
                 root,
                 &["init", "--initial-branch=master", "--object-format=sha1"]
             )?
@@ -557,9 +808,9 @@ mod tests {
         );
         let commit = |message: &str| -> Result<()> {
             fs::write(root.join("source.txt"), message.as_bytes())?;
-            assert!(git(root, &["add", "source.txt"])?.status.success());
+            assert!(git_isolated(root, &["add", "source.txt"])?.status.success());
             assert!(
-                git(
+                git_isolated(
                     root,
                     &[
                         "-c",
@@ -587,10 +838,10 @@ mod tests {
 
         // Planning the same version twice from the same commit, as a main and
         // a testing edge release do, sees the first plan's tag and accepts it.
-        let first = derive_source_identity(root, false, &source, authorization_digest)?;
+        let first = derive_source_identity(root, false, &source, authorization_digest, None)?;
         // A lightweight tag is enough here; the operator's signing config must
         // not reach into the fixture repository.
-        let tagged = git(
+        let tagged = git_isolated(
             root,
             &[
                 "-c",
@@ -605,13 +856,13 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&tagged.stderr)
         );
-        let second = derive_source_identity(root, false, &source, authorization_digest)?;
+        let second = derive_source_identity(root, false, &source, authorization_digest, None)?;
         assert_eq!(second.commit, first.commit);
 
         // Once the protected branch moves, the tag names a different commit
         // and the version can no longer be planned.
         commit("second")?;
-        let error = derive_source_identity(root, false, &source, authorization_digest)
+        let error = derive_source_identity(root, false, &source, authorization_digest, None)
             .unwrap_err()
             .to_string();
         assert!(
