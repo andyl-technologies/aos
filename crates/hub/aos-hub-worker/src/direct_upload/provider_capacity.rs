@@ -24,6 +24,11 @@ pub(crate) mod transfer;
 /// Source-bound common capacity shared by independently authenticated roles.
 pub(crate) mod policy;
 
+/// Admission accounting that compares reserved capacity with collected holds.
+mod stats;
+
+use stats::{Blocked, Stats};
+
 /// Distinguishes queue read capacity from bounded foreground SDK work.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -38,6 +43,16 @@ impl Class {
             Self::Foreground => 0,
             Self::Bulk => 1,
             Self::Metadata => 2,
+        }
+    }
+
+    /// Names the class in observation-build timing labels.
+    #[cfg_attr(not(all(feature = "do-e2e", target_arch = "wasm32")), allow(dead_code))]
+    fn label(self) -> &'static str {
+        match self {
+            Self::Foreground => "foreground",
+            Self::Bulk => "bulk",
+            Self::Metadata => "metadata",
         }
     }
 }
@@ -74,6 +89,8 @@ struct Waiter {
     // Set when an admission pass reserves this waiter's capacity. The waiting
     // invocation collects the reservation on its own next poll.
     granted: Rc<Cell<bool>>,
+    // Runtime millisecond at which the reservation was made.
+    granted_at: Cell<u64>,
     waker: Rc<RefCell<Option<Waker>>>,
 }
 
@@ -89,6 +106,7 @@ struct Pool {
     metadata_under_bulk: Cell<u64>,
     dispatches: Cell<u64>,
     interval_peaks: RefCell<Vec<Weak<Cell<u32>>>>,
+    stats: Stats,
 }
 
 impl Pool {
@@ -105,6 +123,7 @@ impl Pool {
             metadata_under_bulk: Cell::new(0),
             dispatches: Cell::new(0),
             interval_peaks: RefCell::new(Vec::new()),
+            stats: Stats::default(),
         }
     }
 
@@ -162,6 +181,8 @@ impl Pool {
 
     /// Returns reserved capacity, then admits every waiter that now fits.
     fn release(&self, class: Class, count: u32) {
+        self.stats
+            .advance(super::observation::now_millis(), self.active.get());
         self.active.set(self.active.get().saturating_sub(count));
         let active = &self.by_class[class.index()];
         active.set(active.get().saturating_sub(count));
@@ -176,6 +197,7 @@ impl Pool {
     /// by the number of upload tasks. Requests that cannot fit are skipped, so
     /// a bulk pair cannot block the reserved single slot.
     fn admit(&self) {
+        let now = super::observation::now_millis();
         let mut granted = Vec::new();
         {
             let waiters = self.waiters.borrow();
@@ -186,12 +208,51 @@ impl Pool {
                 })
                 .min_by_key(|waiter| self.priority(waiter))
             {
+                self.stats.advance(now, self.active.get());
                 waiter.granted.set(true);
+                waiter.granted_at.set(now);
                 self.reserve(waiter.class, waiter.count);
+                self.stats.granted(waiter.count);
                 granted.extend(waiter.waker.borrow().clone());
             }
+            self.record_blocked(&waiters);
         }
+        self.report(now);
         wake(granted);
+    }
+
+    /// Records why free capacity stayed unused after an admission pass.
+    fn record_blocked(&self, waiters: &[Waiter]) {
+        let free = self.maximum.saturating_sub(self.active.get());
+        if free == 0 {
+            return;
+        }
+        let Some(head) = waiters
+            .iter()
+            .filter(|waiter| !waiter.granted.get())
+            .min_by_key(|waiter| self.priority(waiter))
+        else {
+            return;
+        };
+        self.stats.blocked(if free >= head.count {
+            Blocked::Class
+        } else {
+            Blocked::Count
+        });
+    }
+
+    /// Prints the cumulative admission snapshot in observation builds.
+    fn report(&self, now: u64) {
+        #[cfg(all(feature = "do-e2e", target_arch = "wasm32"))]
+        {
+            let mut waiters = [0; 3];
+            for waiter in self.waiters.borrow().iter() {
+                waiters[waiter.class.index()] += 1;
+            }
+            self.stats.report(now, self.active.get(), waiters);
+        }
+        #[cfg(not(all(feature = "do-e2e", target_arch = "wasm32")))]
+        let _ = now;
     }
 
     /// Chooses how soon one waiting invocation re-polls its own runtime timer.
@@ -216,6 +277,28 @@ impl Pool {
         } else {
             QUEUED_POLL
         }
+    }
+
+    /// Hands a granted waiter's reservation to its permit.
+    fn collect(&self, id: u64, class: Class, count: u32) {
+        let granted_at = {
+            let mut waiters = self.waiters.borrow_mut();
+            let index = waiters.iter().position(|waiter| waiter.id == id);
+            index.map(|index| waiters.remove(index).granted_at.get())
+        };
+        let now = super::observation::now_millis();
+        let waited = now.saturating_sub(granted_at.unwrap_or(now));
+        self.stats.advance(now, self.active.get());
+        self.stats.collected(count, waited);
+
+        #[cfg(all(feature = "do-e2e", target_arch = "wasm32"))]
+        worker::console_log!(
+            "direct_stage_timing phase=provider_{}_collect elapsed_millis={} success=true",
+            class.label(),
+            waited
+        );
+        #[cfg(not(all(feature = "do-e2e", target_arch = "wasm32")))]
+        let _ = class;
     }
 }
 
@@ -416,6 +499,7 @@ pub(crate) async fn acquire_class_until<F: Fn() -> Result<()>>(
                 count,
                 deadline,
                 granted: Rc::clone(&granted),
+                granted_at: Cell::new(0),
                 waker: Rc::clone(&waker),
             });
             pool.admit();
@@ -429,7 +513,7 @@ pub(crate) async fn acquire_class_until<F: Fn() -> Result<()>>(
         if granted.get() {
             // The admission pass already counted this reservation. Leaving
             // the waiter list hands it to the permit without a release.
-            pool.waiters.borrow_mut().retain(|waiter| waiter.id != id);
+            pool.collect(id, class, count);
             return Poll::Ready(Ok(Permit {
                 pool: Rc::clone(&pool),
                 count,
@@ -437,6 +521,7 @@ pub(crate) async fn acquire_class_until<F: Fn() -> Result<()>>(
                 acquired_millis: super::observation::now_millis(),
             }));
         }
+        pool.stats.polled();
 
         if !waker
             .borrow()
@@ -461,7 +546,18 @@ pub(crate) async fn acquire_class_until<F: Fn() -> Result<()>>(
         let pending = poll_with_runtime_cadence(
             pending,
             || pool.poll_interval(id, class),
-            worker::Delay::from,
+            |interval| {
+                let pool = Rc::clone(&pool);
+                let started = super::observation::now_millis();
+                async move {
+                    worker::Delay::from(interval).await;
+                    let scheduled = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
+                    let late = super::observation::now_millis()
+                        .saturating_sub(started)
+                        .saturating_sub(scheduled);
+                    pool.stats.timer(late);
+                }
+            },
         );
         super::observation::timed(phase, pending).await
     }
@@ -522,6 +618,15 @@ impl Drop for Registration {
         // A canceled or refused waiter may own a grant it never collected.
         // Returning it admits the next waiters immediately.
         if let Some(waiter) = removed.filter(|waiter| waiter.granted.get()) {
+            let now = super::observation::now_millis();
+            self.pool.stats.advance(now, self.pool.active.get());
+            self.pool.stats.abandoned(waiter.count);
+            #[cfg(all(feature = "do-e2e", target_arch = "wasm32"))]
+            worker::console_log!(
+                "direct_stage_timing phase=provider_{}_abandoned elapsed_millis={} success=true",
+                waiter.class.label(),
+                now.saturating_sub(waiter.granted_at.get())
+            );
             self.pool.release(waiter.class, waiter.count);
         }
     }
@@ -532,11 +637,7 @@ impl Drop for Permit {
         #[cfg(all(feature = "do-e2e", target_arch = "wasm32"))]
         worker::console_log!(
             "direct_stage_timing phase=provider_{}_hold elapsed_millis={} success=true",
-            match self.class {
-                Class::Foreground => "foreground",
-                Class::Bulk => "bulk",
-                Class::Metadata => "metadata",
-            },
+            self.class.label(),
             super::observation::now_millis().saturating_sub(self.acquired_millis)
         );
         self.pool.release(self.class, self.count);
@@ -787,6 +888,64 @@ mod tests {
 
         drop(next);
         drop(last);
+        assert_eq!(observation().active, 0);
+        configure(2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_dropped_granted_waiter_is_counted_and_returns_its_reservation() {
+        configure(2).unwrap();
+        let occupied = acquire_class(2, Class::Foreground).await.unwrap();
+        let mut abandoned = Box::pin(acquire_class(2, Class::Foreground));
+        let waker = futures_util::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+        assert!(abandoned.as_mut().poll(&mut context).is_pending());
+
+        // The release reserves both slots for the waiter before it polls.
+        drop(occupied);
+        let pool = POOL.with(|current| Rc::clone(&current.borrow()));
+        assert_eq!(observation().active, 2);
+        assert_eq!(pool.stats.uncollected(), 2);
+
+        // Dropping it uncollected must not leave reserved, unused capacity.
+        drop(abandoned);
+        assert_eq!(observation().active, 0);
+        assert_eq!(pool.stats.uncollected(), 0);
+        assert_eq!(pool.stats.abandoned_grants(), 1);
+
+        drop(pool);
+        configure(2).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_two_slot_head_does_not_idle_a_slot_a_later_waiter_fits() {
+        configure(3).unwrap();
+        let first = acquire_class(1, Class::Foreground).await.unwrap();
+        let second = acquire_class(1, Class::Foreground).await.unwrap();
+        let mut copy = Box::pin(acquire_class_until(2, Class::Foreground, 100, &|| Ok(())));
+        let mut single = Box::pin(acquire_class_until(1, Class::Foreground, 200, &|| Ok(())));
+        let waker = futures_util::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+        assert!(copy.as_mut().poll(&mut context).is_pending());
+
+        // One free slot cannot hold the copy that is first by cutoff, so the
+        // single request behind it uses that slot instead of leaving it idle.
+        let Poll::Ready(single) = single.as_mut().poll(&mut context) else {
+            panic!("a fitting waiter waited behind a larger head request");
+        };
+        let single = single.unwrap();
+        assert_eq!(observation().active, 3);
+
+        drop(first);
+        let pool = POOL.with(|current| Rc::clone(&current.borrow()));
+        let (by_count, _) = pool.stats.blocked_passes();
+        assert!(by_count >= 1);
+        assert!(copy.as_mut().poll(&mut context).is_pending());
+        drop(second);
+        drop(copy.await.unwrap());
+
+        drop(single);
+        drop(pool);
         assert_eq!(observation().active, 0);
         configure(2).unwrap();
     }
