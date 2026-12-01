@@ -1,17 +1,20 @@
 //! Admission accounting for one provider pool.
 //!
-//! Occupancy is `active`: every reserved slot, collected or not. A grant is
-//! reserved by the admission pass and becomes a held permit only when its
-//! waiter polls again, so the two can diverge. These counters let observation
-//! builds compare reserved capacity with the holds that actually used it.
+//! Occupancy is `active`: the slots held by collected permits. A grant is
+//! made by the admission pass and becomes a held permit only when its waiter
+//! polls again and finds room, so slots can sit free while granted waiters
+//! wait for their timers. `uncollected` counts granted slots, including the
+//! standby grants made beyond the free room. These counters let observation
+//! builds compare held capacity, outstanding grants and their delays.
 //!
 //! Emulated-fleet builds print one cumulative snapshot at most once a second.
 //! Rates and averages come from differences between two snapshots:
 //!
 //! ```text
-//! direct_provider_pool at_millis=N active=N uncollected=N
+//! direct_provider_pool at_millis=N active=N uncollected=N standby=N
 //!   waiters_foreground=N waiters_bulk=N waiters_metadata=N
-//!   active_slot_millis=N uncollected_slot_millis=N grants=N collections=N
+//!   active_slot_millis=N uncollected_slot_millis=N idle_granted_slot_millis=N
+//!   grants=N collections=N
 //!   collect_millis=N abandoned=N blocked_by_count=N blocked_by_class=N
 //!   polls=N timer_fires=N timer_late_millis=N
 //! ```
@@ -25,8 +28,10 @@ pub(super) struct Stats {
     last_change: Cell<u64>,
     active_slot_millis: Cell<u64>,
     uncollected_slot_millis: Cell<u64>,
+    // Free slots that granted waiters could have collected but had not.
+    idle_granted_slot_millis: Cell<u64>,
 
-    // Slots reserved for granted waiters that have not polled since.
+    // Slots granted to waiters that have not collected them yet.
     uncollected: Cell<u32>,
 
     grants: Cell<u64>,
@@ -58,13 +63,19 @@ pub(super) enum Blocked {
 
 impl Stats {
     /// Accumulates occupancy up to `now` before `active` or `uncollected` change.
-    pub(super) fn advance(&self, now: u64, active: u32) {
+    ///
+    /// `idle_granted` is the free room that granted waiters could fill.
+    pub(super) fn advance(&self, now: u64, active: u32, idle_granted: u32) {
         let elapsed = now.saturating_sub(self.last_change.get());
         self.last_change.set(now.max(self.last_change.get()));
         add(&self.active_slot_millis, elapsed * u64::from(active));
         add(
             &self.uncollected_slot_millis,
             elapsed * u64::from(self.uncollected.get()),
+        );
+        add(
+            &self.idle_granted_slot_millis,
+            elapsed * u64::from(idle_granted),
         );
     }
 
@@ -129,26 +140,28 @@ impl Stats {
 
     /// Prints one cumulative snapshot when a second has passed since the last.
     #[cfg(all(feature = "do-e2e", target_arch = "wasm32"))]
-    pub(super) fn report(&self, now: u64, active: u32, waiters: [usize; 3]) {
+    pub(super) fn report(&self, now: u64, active: u32, standby: u32, waiters: [usize; 3]) {
         if now.saturating_sub(self.last_report.get()) < 1000 {
             return;
         }
         self.last_report.set(now);
-        self.advance(now, active);
         worker::console_log!(
-            "direct_provider_pool at_millis={} active={} uncollected={} \
+            "direct_provider_pool at_millis={} active={} uncollected={} standby={} \
              waiters_foreground={} waiters_bulk={} waiters_metadata={} \
-             active_slot_millis={} uncollected_slot_millis={} grants={} collections={} \
+             active_slot_millis={} uncollected_slot_millis={} idle_granted_slot_millis={} \
+             grants={} collections={} \
              collect_millis={} abandoned={} blocked_by_count={} blocked_by_class={} \
              polls={} timer_fires={} timer_late_millis={}",
             now,
             active,
             self.uncollected.get(),
+            standby,
             waiters[0],
             waiters[1],
             waiters[2],
             self.active_slot_millis.get(),
             self.uncollected_slot_millis.get(),
+            self.idle_granted_slot_millis.get(),
             self.grants.get(),
             self.collections.get(),
             self.collect_millis.get(),
