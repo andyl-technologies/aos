@@ -171,10 +171,19 @@ async fn call_with_signal(
         .get_stub()?
         .fetch_with_request(request)
         .await?;
-    ensure!(
-        response.status_code() == 200,
-        "direct physical reservation refused"
-    );
+    if response.status_code() != 200 {
+        let reason = response
+            .headers()
+            .get(super::diagnostics::REFUSAL_HEADER)?
+            .unwrap_or_default();
+        if super::diagnostics::blocks_unknown(&reason) {
+            return Err(
+                anyhow::Error::new(crate::direct_upload::UnknownEffectRefusal)
+                    .context("direct physical reservation refused"),
+            );
+        }
+        anyhow::bail!("direct physical reservation refused");
+    }
     let mut stream = response.stream()?;
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
