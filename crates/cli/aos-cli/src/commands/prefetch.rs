@@ -235,6 +235,31 @@ fn update_package_hash(
 // command entry point
 // -----------------------------------------------------------------------
 
+/// Validates `aos prefetch` user arguments before repository discovery or Nix evaluation.
+///
+/// # Errors
+///
+/// Returns [`CliError::InvalidArgument`] when `--package` and `--all` are
+/// combined, when any package name is empty, or when `--jobs` is zero.
+pub(crate) fn validate_args(packages: &[String], all: bool, jobs: usize) -> Result<()> {
+    if !packages.is_empty() && all {
+        return Err(CliError::invalid_argument(
+            "--package and --all cannot be used together",
+        ));
+    }
+    if jobs == 0 {
+        return Err(CliError::invalid_argument(
+            "--jobs must be greater than zero",
+        ));
+    }
+    if packages.iter().any(|pkg| pkg.trim().is_empty()) {
+        return Err(CliError::invalid_argument(
+            "--package name must not be empty",
+        ));
+    }
+    Ok(())
+}
+
 /// `aos prefetch` — fetch package sources and report their SRI hashes.
 ///
 /// See the module docs for the selection rules (`packages`, `all`, and
@@ -245,10 +270,10 @@ fn update_package_hash(
 ///
 /// # Errors
 ///
-/// Returns an error if the Nix evaluation of the package set fails, if
-/// none of the requested packages have `fetchurl` sources, or if any
-/// source fails to download from all of its mirrors (the remaining
-/// sources are still fetched and reported first).
+/// Returns an error if the user arguments are invalid, if the Nix evaluation of
+/// the package set fails, if none of the requested packages have `fetchurl`
+/// sources, or if any source fails to download from all of its mirrors (the
+/// remaining sources are still fetched and reported first).
 pub fn run(
     nix: &NixRunner,
     printer: &Printer,
@@ -259,6 +284,7 @@ pub fn run(
     connect_timeout: u64,
     min_speed: u64,
 ) -> Result<()> {
+    validate_args(packages, all, jobs)?;
     let eval_start = Instant::now();
     printer.info("Querying Nix for package source metadata...");
     let all_sources = discover_sources(nix)?;
@@ -286,7 +312,9 @@ pub fn run(
             }
         }
         if sources.is_empty() {
-            anyhow::bail!("none of the requested packages found with fetchurl sources");
+            return Err(CliError::invalid_argument(
+                "none of the requested packages found with fetchurl sources",
+            ));
         }
     } else if !all {
         let total = sources.len();

@@ -24,6 +24,16 @@ pub(crate) enum CliError {
     AlreadyReported { exit_code: i32 },
 }
 
+impl CliError {
+    /// Constructs an invalid-argument error that maps to exit code `2`.
+    pub(crate) fn invalid_argument(message: impl Into<String>) -> anyhow::Error {
+        Self::InvalidArgument {
+            message: message.into(),
+        }
+        .into()
+    }
+}
+
 /// Selects the existing command-family exit status from typed domain errors.
 pub(crate) fn exit_code(error: &anyhow::Error) -> i32 {
     if let Some(error) = error.downcast_ref::<CliError>() {

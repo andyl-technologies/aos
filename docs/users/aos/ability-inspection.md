@@ -102,7 +102,8 @@ For transactions with the same scope and platform, the report lists added,
 removed, and changed effect identities, whether execution order changed, and
 the explicit retirement decisions before and after the change.
 Effect revisions are derived from execution-relevant inputs and retained
-artifacts. Documentation edits do not change them.
+artifacts. Documentation edits do not change them. Pass `--json` to emit
+structured JSON instead of the default human-readable summary.
 
 Preview the reverse dependencies of an exact effect key from the transaction:
 
@@ -112,7 +113,8 @@ aos ability removal-preview transaction.json \
 ```
 
 This is a bounded desired-graph preview. A truncated result says so explicitly;
-it does not establish that removal is safe in the current running system.
+it does not establish that removal is safe in the current running system. Pass
+`--json` for structured JSON output.
 
 ## Read committed generations and recovery state
 
@@ -123,7 +125,8 @@ aos ability diagnostic /var/lib/profiles/system 42
 aos ability diagnostic /var/lib/profiles/system 42 --audience deployment
 ```
 
-The default report gives generation, transaction, and result counts. The
+The default report emits structured JSON with generation, transaction, and
+result counts (pass `--format text` for a compact plain-text summary). The
 `deployment` audience includes desired inputs and retained operation outputs.
 These are recorded results, not a fresh query of each service or filesystem
 resource. Access to the profile and disclosure of its deployment values belong
@@ -133,12 +136,14 @@ Inspect the native activation journal directly:
 
 ```sh
 aos ability journal /var/lib/profiles/system/deployment/effects.journal
+aos ability journal /var/lib/profiles/system/deployment/effects.journal --format json
 ```
 
-The public reader reports a checked observed prefix without repairing,
-truncating, or resuming the journal. See the canonical
-[journal inspection semantics](runtime-abilities.md#journal-inspection) for
-concurrent reads and their consistency limits.
+The public reader renders a human-readable summary by default and emits the
+checked JSON observation under `--format json` or `--json`. It reads an
+observed prefix without repairing, truncating, or resuming the journal. See the
+canonical [journal inspection semantics](runtime-abilities.md#journal-inspection)
+for concurrent reads and their consistency limits.
 Recovery is performed by the package transaction controller, which consults the
 retained handler's `observe` operation before deciding whether a pending effect
 can be retried or accepted.

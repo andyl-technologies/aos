@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{ContainerCommand, ContainerFormat};
+use crate::error::CliError;
 
 const OUTPUT_SCHEMA: &str = "aos.container.cli/v1";
 
@@ -314,13 +315,14 @@ async fn build(
     let selector = parse_platform(platform)?;
     let format = ArtifactFormat::from(format);
     let attr = build_attr(name, &selector, format)?;
+    if remote.is_some() && output.is_some() {
+        return Err(CliError::invalid_argument(
+            "--output is unavailable for remote builds because the artifact remains in the remote store",
+        ));
+    }
     let nix = NixRunner::new(verbose, printer.mode() == OutputMode::Quiet)?;
     if let Some(remote) = remote {
         ensure_definition_platform(&nix, name, &selector)?;
-        ensure!(
-            output.is_none(),
-            "--output is unavailable for remote builds because the artifact remains in the remote store"
-        );
         let remote_result = crate::commands::build::run_remote_attr(
             &nix,
             printer,
@@ -490,7 +492,7 @@ async fn pull(
     token: Option<&str>,
     printer: &Printer,
 ) -> Result<()> {
-    let reference = RegistryReference::parse(reference)?;
+    let reference = parse_registry_reference(reference)?;
     let selector = parse_platform(platform)?;
     let format = ArtifactFormat::from(format);
     let output = output
@@ -556,7 +558,7 @@ async fn push(
     verbose: u8,
     printer: &Printer,
 ) -> Result<()> {
-    let reference = RegistryReference::parse(reference)?;
+    let reference = parse_registry_reference(reference)?;
     let selector = parse_platform(platform)?;
     let mount_from = parse_mount_sources(mount_from, &reference)?;
     let source_path = Path::new(source);
@@ -638,15 +640,22 @@ async fn publish(input: PublishInput<'_>, printer: &Printer) -> Result<()> {
         token,
     } = input;
     validate_definition_name(name)?;
-    let reference = RegistryReference::parse(reference)?;
-    ensure!(
-        !registry.is_empty() && registry.len() <= 255,
-        "--registry must contain 1..255 bytes"
-    );
-    ensure!(
-        !idempotency_key.is_empty() && idempotency_key.len() <= 120,
-        "--idempotency-key must contain 1..120 bytes"
-    );
+    let reference = parse_registry_reference(reference)?;
+    if registry.is_empty() || registry.len() > 255 {
+        return Err(CliError::invalid_argument(
+            "--registry must contain 1..255 bytes",
+        ));
+    }
+    if idempotency_key.is_empty() || idempotency_key.len() > 120 {
+        return Err(CliError::invalid_argument(
+            "--idempotency-key must contain 1..120 bytes",
+        ));
+    }
+    if stage_only && registry_stage.is_none() {
+        return Err(CliError::invalid_argument(
+            "--stage-only requires --registry-stage with a real prepared candidate",
+        ));
+    }
     // A destination under the registry's own slug addresses the registry OCI
     // namespace of an instance-owned route. Distribution transfers keep the
     // full wire name; the Hub tracks the registry-local remainder.
@@ -665,10 +674,6 @@ async fn publish(input: PublishInput<'_>, printer: &Printer) -> Result<()> {
         release.nix.definition.attribute
     );
     validate_signature_input(signature_input_path, &release)?;
-    ensure!(
-        !stage_only || registry_stage.is_some(),
-        "--stage-only requires --registry-stage with a real prepared candidate"
-    );
     let staged = registry_stage
         .map(
             |path| -> Result<aos_registry_format::staging::StageRecord> {
@@ -718,19 +723,25 @@ async fn publish(input: PublishInput<'_>, printer: &Printer) -> Result<()> {
             None
         }
     };
-    ensure!(
-        target_tag.is_some()
-            || (expected_tag_resource_version.is_none() && expected_tag_digest.is_none()),
-        "tag compare-and-swap inputs require a tagged destination"
-    );
-    ensure!(
-        expected_tag_digest.is_none() || expected_tag_resource_version.is_some(),
-        "--expected-tag-digest requires --expected-tag-resource-version"
-    );
+    if target_tag.is_none()
+        && (expected_tag_resource_version.is_some() || expected_tag_digest.is_some())
+    {
+        return Err(CliError::invalid_argument(
+            "tag compare-and-swap inputs require a tagged destination",
+        ));
+    }
+    if expected_tag_digest.is_some() && expected_tag_resource_version.is_none() {
+        return Err(CliError::invalid_argument(
+            "--expected-tag-digest requires --expected-tag-resource-version",
+        ));
+    }
     let expected_tag_digest = expected_tag_digest
-        .map(Sha256Digest::parse)
-        .transpose()
-        .context("parsing --expected-tag-digest")?;
+        .map(|raw| {
+            Sha256Digest::parse(raw).map_err(|err| {
+                CliError::invalid_argument(format!("invalid --expected-tag-digest: {err}"))
+            })
+        })
+        .transpose()?;
 
     let mount_from = parse_mount_sources(mount_from, &reference)?;
     ensure!(
@@ -1464,12 +1475,24 @@ fn parse_mount_sources(
 ) -> Result<Vec<RepositoryName>> {
     let mut sources = values
         .iter()
-        .map(|value| RepositoryName::parse(value).map_err(anyhow::Error::from))
+        .map(|value| {
+            RepositoryName::parse(value).map_err(|err| {
+                CliError::invalid_argument(format!(
+                    "invalid --mount-from repository '{value}': {err}"
+                ))
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
     sources.retain(|source| source != reference.repository());
     sources.sort_by(|left, right| left.as_str().cmp(right.as_str()));
     sources.dedup();
     Ok(sources)
+}
+
+fn parse_registry_reference(raw: &str) -> Result<RegistryReference> {
+    RegistryReference::parse(raw).map_err(|err| {
+        CliError::invalid_argument(format!("invalid container reference '{raw}': {err}"))
+    })
 }
 
 fn registry_client(
@@ -1597,27 +1620,38 @@ fn build_attr(name: &str, platform: &PlatformSelector, format: ArtifactFormat) -
 }
 
 fn aos_system(platform: &PlatformSelector) -> Result<&'static str> {
-    ensure!(
-        platform.os == "linux" && platform.variant.is_none(),
-        "AOS container builds support linux/amd64 and linux/arm64"
-    );
+    if !(platform.os == "linux" && platform.variant.is_none()) {
+        return Err(CliError::invalid_argument(
+            "AOS container builds support linux/amd64 and linux/arm64",
+        ));
+    }
     match platform.architecture.as_str() {
         "amd64" => Ok("x86_64-linux"),
         "arm64" => Ok("aarch64-linux"),
-        _ => bail!("AOS container builds support linux/amd64 and linux/arm64"),
+        _ => Err(CliError::invalid_argument(
+            "AOS container builds support linux/amd64 and linux/arm64",
+        )),
     }
 }
 
 fn parse_platform(value: Option<&str>) -> Result<PlatformSelector> {
-    value.map_or_else(|| Ok(PlatformSelector::native()), PlatformSelector::parse)
+    match value {
+        Some(raw) => PlatformSelector::parse(raw).map_err(|err| {
+            CliError::invalid_argument(format!("invalid --platform '{raw}': {err}"))
+        }),
+        None => Ok(PlatformSelector::native()),
+    }
 }
 
 fn validate_definition_name(name: &str) -> Result<()> {
-    let name = RepositoryName::parse(name)?;
-    ensure!(
-        !name.as_str().contains('/'),
-        "container definition names are one component"
-    );
+    let parsed = RepositoryName::parse(name).map_err(|err| {
+        CliError::invalid_argument(format!("invalid container definition name '{name}': {err}"))
+    })?;
+    if parsed.as_str().contains('/') {
+        return Err(CliError::invalid_argument(
+            "container definition names are one component",
+        ));
+    }
     Ok(())
 }
 
