@@ -30,10 +30,12 @@ use aos_cli_ui::output::{OutputMode, Printer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::cli::{VmAcceleration, VmCommand, VmRunArgs};
+use crate::cli::{VmAcceleration, VmCommand, VmListArgs, VmRmArgs, VmRunArgs, VmStopArgs};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
+const PID_FILE_NAME: &str = "qemu.pid";
+const MANIFEST_FILE_NAME: &str = "vm-state.json";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum VmArchitecture {
@@ -85,7 +87,245 @@ struct VmStateManifest {
 pub fn run(command: &VmCommand, printer: &Printer) -> Result<()> {
     match command {
         VmCommand::Run(args) => run_image(args, printer),
+        VmCommand::List(args) => list_vms(args, printer),
+        VmCommand::Stop(args) => stop_vm(args, printer),
+        VmCommand::Rm(args) => remove_vm(args, printer),
     }
+}
+
+/// Removes the VM PID file when QEMU exits or fails.
+struct PidFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Summary of one local VM state directory.
+#[derive(Debug, Serialize)]
+struct VmSummary {
+    name: String,
+    state_dir: PathBuf,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_image: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_size_bytes: Option<u64>,
+}
+
+fn list_vms(args: &VmListArgs, printer: &Printer) -> Result<()> {
+    let root = resolve_vms_root(args.state_root.as_deref())?;
+    let mut entries = Vec::new();
+
+    if root.is_dir() {
+        for entry in fs::read_dir(&root)
+            .with_context(|| format!("reading VM state root {}", root.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push(inspect_vm_dir(&name, &path));
+        }
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+
+    if printer.json_if_active(&serde_json::to_value(&entries)?) {
+        return Ok(());
+    }
+
+    if entries.is_empty() {
+        printer.info(&format!("No local VMs found in {}.", root.display()));
+        return Ok(());
+    }
+
+    printer.header(&format!(
+        "{:<24} {:<10} {:<8} {:<10} {:>10}  {}",
+        "NAME", "STATUS", "PID", "ARCH", "DISK", "BASE IMAGE"
+    ));
+    for vm in &entries {
+        let pid_str = vm
+            .pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let arch = vm.architecture.as_deref().unwrap_or("-");
+        let disk = vm
+            .disk_size_bytes
+            .map(|bytes| format!("{} GiB", bytes / GIB))
+            .unwrap_or_else(|| "-".to_string());
+        let base = vm
+            .base_image
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "-".to_string());
+        printer.plain(&format!(
+            "{:<24} {:<10} {:<8} {:<10} {:>10}  {}",
+            vm.name, vm.status, pid_str, arch, disk, base
+        ));
+    }
+
+    Ok(())
+}
+
+fn stop_vm(args: &VmStopArgs, printer: &Printer) -> Result<()> {
+    validate_vm_name(&args.name)?;
+    let state_dir = resolve_named_state_dir(args.state_dir.as_deref(), &args.name)?;
+    if !state_dir.is_dir() {
+        bail!(
+            "VM '{}' not found (state directory {} does not exist)",
+            args.name,
+            state_dir.display()
+        );
+    }
+
+    let pid_path = state_dir.join(PID_FILE_NAME);
+    let Some(pid) = read_live_pid(&pid_path) else {
+        if pid_path.exists() {
+            let _ = fs::remove_file(&pid_path);
+        }
+        bail!("VM '{}' is not running", args.name);
+    };
+
+    #[cfg(unix)]
+    {
+        let raw = i32::try_from(pid).context("VM PID exceeds signed process ID range")?;
+        let target = rustix::process::Pid::from_raw(raw)
+            .ok_or_else(|| anyhow::anyhow!("invalid VM PID {pid}"))?;
+        let signal = if args.force {
+            rustix::process::Signal::KILL
+        } else {
+            rustix::process::Signal::TERM
+        };
+        rustix::process::kill_process(target, signal)
+            .with_context(|| format!("sending signal to VM '{}' (pid {pid})", args.name))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, args.force);
+        bail!("stopping VMs by PID is only supported on Unix hosts");
+    }
+
+    let signal_name = if args.force { "SIGKILL" } else { "SIGTERM" };
+    if printer.json_if_active(&serde_json::json!({
+        "action": "stop",
+        "name": args.name,
+        "state_dir": state_dir,
+        "pid": pid,
+        "signal": signal_name,
+    })) {
+        return Ok(());
+    }
+
+    printer.success(&format!(
+        "Sent {signal_name} to VM '{}' (pid {pid})",
+        args.name
+    ));
+    Ok(())
+}
+
+fn remove_vm(args: &VmRmArgs, printer: &Printer) -> Result<()> {
+    validate_vm_name(&args.name)?;
+    let state_dir = resolve_named_state_dir(args.state_dir.as_deref(), &args.name)?;
+    if !state_dir.is_dir() {
+        bail!(
+            "VM '{}' not found (state directory {} does not exist)",
+            args.name,
+            state_dir.display()
+        );
+    }
+
+    let pid_path = state_dir.join(PID_FILE_NAME);
+    if let Some(pid) = read_live_pid(&pid_path) {
+        bail!(
+            "VM '{}' is currently running (pid {pid}); stop it first with `aos vm stop {}`",
+            args.name,
+            args.name
+        );
+    }
+
+    let looks_like_vm_state = state_dir.join(MANIFEST_FILE_NAME).is_file()
+        || state_dir.join("disk.img").is_file()
+        || state_dir.join("OVMF_VARS.fd").is_file()
+        || state_dir.join("AAVMF_VARS.json").is_file();
+    if !looks_like_vm_state && !args.force {
+        bail!(
+            "refusing to remove {}: directory does not look like AOS VM state (pass --force to remove anyway)",
+            state_dir.display()
+        );
+    }
+
+    fs::remove_dir_all(&state_dir)
+        .with_context(|| format!("removing VM state directory {}", state_dir.display()))?;
+
+    if printer.json_if_active(&serde_json::json!({
+        "action": "rm",
+        "name": args.name,
+        "state_dir": state_dir,
+        "removed": true,
+    })) {
+        return Ok(());
+    }
+
+    printer.success(&format!(
+        "Removed VM '{}' ({})",
+        args.name,
+        state_dir.display()
+    ));
+    Ok(())
+}
+
+fn inspect_vm_dir(name: &str, state_dir: &Path) -> VmSummary {
+    let manifest = fs::read(state_dir.join(MANIFEST_FILE_NAME))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<VmStateManifest>(&bytes).ok());
+    let pid = read_live_pid(&state_dir.join(PID_FILE_NAME));
+    let status = if pid.is_some() { "running" } else { "stopped" }.to_string();
+    VmSummary {
+        name: name.to_string(),
+        state_dir: state_dir.to_path_buf(),
+        status,
+        pid,
+        architecture: manifest.as_ref().and_then(|m| m.architecture.clone()),
+        base_image: manifest.as_ref().map(|m| m.base_image.clone()),
+        disk_size_bytes: manifest.as_ref().map(|m| m.disk_size_bytes),
+    }
+}
+
+fn read_live_pid(pid_path: &Path) -> Option<u32> {
+    let contents = fs::read_to_string(pid_path).ok()?;
+    let pid: u32 = contents.trim().parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let raw = i32::try_from(pid).ok()?;
+        let target = rustix::process::Pid::from_raw(raw)?;
+        rustix::process::test_kill_process(target).ok()?;
+        Some(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        Some(pid)
+    }
+}
+
+fn write_pid_file(pid_path: &Path, pid: u32) -> Result<PidFileGuard> {
+    fs::write(pid_path, format!("{pid}\n"))
+        .with_context(|| format!("writing VM PID file {}", pid_path.display()))?;
+    set_private_file_permissions(pid_path)?;
+    Ok(PidFileGuard {
+        path: pid_path.to_path_buf(),
+    })
 }
 
 fn run_image(args: &VmRunArgs, printer: &Printer) -> Result<()> {
@@ -225,7 +465,9 @@ fn run_image(args: &VmRunArgs, printer: &Printer) -> Result<()> {
         architecture,
         acceleration,
     );
-    let status = command.status().context("starting QEMU")?;
+    let mut child = command.spawn().context("starting QEMU")?;
+    let _pid_guard = write_pid_file(&state_dir.join(PID_FILE_NAME), child.id())?;
+    let status = child.wait().context("waiting for QEMU")?;
     if !status.success() {
         bail!("QEMU exited with {}", display_status(status));
     }
@@ -245,13 +487,7 @@ fn validate_args(args: &VmRunArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_name(args: &VmRunArgs, image: &Path) -> Result<String> {
-    let candidate = args.name.as_deref().unwrap_or_else(|| {
-        image
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .unwrap_or("aos-vm")
-    });
+fn validate_vm_name(candidate: &str) -> Result<()> {
     if candidate.is_empty()
         || candidate.len() > 64
         || !candidate
@@ -260,12 +496,23 @@ fn resolve_name(args: &VmRunArgs, image: &Path) -> Result<String> {
     {
         bail!("VM name must contain only ASCII letters, digits, '-' or '_'");
     }
+    Ok(())
+}
+
+fn resolve_name(args: &VmRunArgs, image: &Path) -> Result<String> {
+    let candidate = args.name.as_deref().unwrap_or_else(|| {
+        image
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .unwrap_or("aos-vm")
+    });
+    validate_vm_name(candidate)?;
     Ok(candidate.to_string())
 }
 
-fn resolve_state_dir(args: &VmRunArgs, name: &str) -> Result<PathBuf> {
-    if let Some(path) = &args.state_dir {
-        return absolute_path(path);
+fn resolve_vms_root(explicit_root: Option<&Path>) -> Result<PathBuf> {
+    if let Some(root) = explicit_root {
+        return absolute_path(root);
     }
     let base = if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
         PathBuf::from(path)
@@ -275,7 +522,18 @@ fn resolve_state_dir(args: &VmRunArgs, name: &str) -> Result<PathBuf> {
         )?;
         PathBuf::from(home).join(".local/state")
     };
-    Ok(base.join("aos/vms").join(name))
+    Ok(base.join("aos/vms"))
+}
+
+fn resolve_named_state_dir(explicit: Option<&Path>, name: &str) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return absolute_path(path);
+    }
+    Ok(resolve_vms_root(None)?.join(name))
+}
+
+fn resolve_state_dir(args: &VmRunArgs, name: &str) -> Result<PathBuf> {
+    resolve_named_state_dir(args.state_dir.as_deref(), name)
 }
 
 fn resolve_acceleration(requested: VmAcceleration, printer: &Printer) -> Result<&'static str> {
@@ -915,6 +1173,90 @@ mod tests {
         assert_eq!(
             fs::metadata(&destination).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+
+    #[test]
+    fn vm_list_stop_and_rm_manage_state_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let vm_dir = root.path().join("demo");
+        fs::create_dir_all(&vm_dir).unwrap();
+        write_manifest(
+            &vm_dir.join(MANIFEST_FILE_NAME),
+            &VmStateManifest {
+                schema_version: 2,
+                architecture: Some("x86_64".to_string()),
+                base_image: PathBuf::from("/images/aos.qcow2"),
+                base_sha256: "abc".to_string(),
+                disk_size_bytes: 16 * GIB,
+            },
+        )
+        .unwrap();
+
+        let printer = Printer::new(0, true, false);
+        list_vms(
+            &VmListArgs {
+                state_root: Some(root.path().to_path_buf()),
+            },
+            &printer,
+        )
+        .expect("list VMs");
+
+        let summary = inspect_vm_dir("demo", &vm_dir);
+        assert_eq!(summary.status, "stopped");
+        assert_eq!(summary.architecture.as_deref(), Some("x86_64"));
+
+        // Stop fails cleanly when VM is not running.
+        assert!(
+            stop_vm(
+                &VmStopArgs {
+                    name: "demo".to_string(),
+                    state_dir: Some(vm_dir.clone()),
+                    force: false,
+                },
+                &printer,
+            )
+            .is_err()
+        );
+
+        // Running VM (simulated via current PID) blocks removal.
+        let pid_path = vm_dir.join(PID_FILE_NAME);
+        fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+        let err = remove_vm(
+            &VmRmArgs {
+                name: "demo".to_string(),
+                state_dir: Some(vm_dir.clone()),
+                force: false,
+            },
+            &printer,
+        )
+        .expect_err("running VM must not be removed");
+        assert!(err.to_string().contains("currently running"));
+        fs::remove_file(&pid_path).unwrap();
+
+        // Stopped VM is cleanly removed.
+        remove_vm(
+            &VmRmArgs {
+                name: "demo".to_string(),
+                state_dir: Some(vm_dir.clone()),
+                force: false,
+            },
+            &printer,
+        )
+        .expect("remove stopped VM");
+        assert!(!vm_dir.exists());
+
+        // Path traversal in VM name is rejected.
+        assert!(
+            remove_vm(
+                &VmRmArgs {
+                    name: "../escape".to_string(),
+                    state_dir: None,
+                    force: false,
+                },
+                &printer,
+            )
+            .is_err()
         );
     }
 

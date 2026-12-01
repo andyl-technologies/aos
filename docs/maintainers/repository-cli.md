@@ -11,21 +11,24 @@ output modes, and attestation verification, are in
 Most `aos` development commands need `nix-build` and an AOS source root with a
 `default.nix`. Root discovery checks, in order:
 
-1. `AOS_ROOT`;
+1. `AOS_REPO_ROOT` (falling back to legacy `AOS_ROOT`);
 2. the current directory and its parents;
 3. the binary directory and its parent.
 
-Cache, Hub, metadata, server, token, and completion commands dispatch before
-repository discovery and can run without a source checkout when their own
-inputs are available. Package operations belong to `apm` and registry
-authoring belongs to `apr`; neither requires an AOS source checkout.
+Cache, Hub, formatting (`aos fmt`), metadata, server, token, remote GC, and
+completion commands dispatch before repository/Nix discovery and can run without
+`nix-build` on `PATH` when their own inputs are available. Package operations
+belong to `apm` and registry authoring belongs to `apr`; neither requires an AOS
+source checkout.
 
 ## Build and inspect source
 
-`aos show` includes the native deployment envelope and generated module
-documentation in JSON, with payload, dependency, option, and operation summaries
-in text. These are local evaluated declarations; they do not authenticate a
-release or prove that a handler ran. `aos graph` shows the built payload closure.
+`aos show` with no package prints a repository summary (`aos describe` is an
+alias). With a package name, `aos show <package>` includes the native deployment
+envelope and generated module documentation in JSON, with payload, dependency,
+option, and operation summaries in text. These are local evaluated declarations;
+they do not authenticate a release or prove that a handler ran. `aos graph`
+shows the built payload closure.
 
 Common repository workflows are:
 
@@ -34,7 +37,8 @@ Common repository workflows are:
 aos build zlib
 aos build --all
 
-# Inspect package metadata and dependency structure.
+# Inspect repository summary, package metadata, and dependency structure.
+aos show
 aos show zlib
 aos graph zlib
 aos graph zlib --dot > zlib.dot
@@ -46,7 +50,13 @@ aos profile refs curl openssl
 
 # Enter a repository-aware Nix REPL or browse generated reference data.
 aos repl
-aos doc
+aos doc repo
+
+# Run garbage collection on host store, system generations, server views, or remote servers.
+aos gc host
+aos gc generations
+aos gc view default --dry-run
+aos gc remote --remote https://build.example --dry-run
 ```
 
 `aos build zlib` builds `pkgs.zlib`; it does not install a package on the
@@ -75,11 +85,8 @@ set. Add new package files through `pkgs/default.nix` filesystem discovery, and
 add explicit package aliases to its `packageNames` inventory, so this property
 remains true.
 
-System image production currently uses Nix directly. See
-[Build and customize release images](system-images.md). Do
-not use `aos system build`, `aos system image`, or `aos system eval` with the
-current tree; those commands still target an older attribute layout and are
-not covered by the current system tests.
+System image production uses Nix directly (for example `aos-dev build image` or
+`nix-build`). See [Build and customize release images](system-images.md).
 
 ## Run checks and maintenance commands
 
@@ -87,6 +94,8 @@ not covered by the current system tests.
 # Formatting and static checks.
 aos fmt --check
 aos fmt
+aos fmt --rust --check
+aos fmt --all
 aos lint
 aos lint zlib
 
@@ -108,4 +117,6 @@ order.
 VM and fleet layers need a Linux host with KVM. `aos prefetch --update` edits
 package source hashes; inspect its diff before committing.
 
-`aos fmt` uses its embedded Alejandra formatter.
+`aos fmt` formats Nix files with its embedded Alejandra formatter by default
+(without requiring `nix-build` on `PATH`); pass `--rust` to run `cargo fmt` on
+the Rust workspace or `--all` for both.

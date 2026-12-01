@@ -57,8 +57,8 @@ pub enum ContainerCommand {
         /// Remote build view
         #[arg(long, env = "AOS_VIEW", default_value = "default")]
         view: String,
-        /// Remote build provisioning token
-        #[arg(long, env = "AOS_TOKEN")]
+        /// Remote build provisioning token (AOS_BUILD_TOKEN or AOS_TOKEN env)
+        #[arg(long, env = "AOS_BUILD_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
     /// Verify and inspect a definition, local artifact, or registry reference
@@ -78,8 +78,8 @@ pub enum ContainerCommand {
             env = "AOS_REGISTRY_ORIGIN"
         )]
         hub: Option<String>,
-        /// Use this registry access token
-        #[arg(long, env = "AOS_TOKEN")]
+        /// Use this registry access token (AOS_OCI_TOKEN or AOS_TOKEN env)
+        #[arg(long, env = "AOS_OCI_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
     /// Pull a registry reference without a container daemon
@@ -105,8 +105,8 @@ pub enum ContainerCommand {
             env = "AOS_REGISTRY_ORIGIN"
         )]
         hub: Option<String>,
-        /// Use this registry access token
-        #[arg(long, env = "AOS_TOKEN")]
+        /// Use this registry access token (AOS_OCI_TOKEN or AOS_TOKEN env)
+        #[arg(long, env = "AOS_OCI_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
     /// Push a verified definition or local OCI artifact
@@ -128,8 +128,8 @@ pub enum ContainerCommand {
             env = "AOS_REGISTRY_ORIGIN"
         )]
         hub: Option<String>,
-        /// Use this registry access token
-        #[arg(long, env = "AOS_TOKEN")]
+        /// Use this registry access token (AOS_OCI_TOKEN or AOS_TOKEN env)
+        #[arg(long, env = "AOS_OCI_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
     /// Emit the exact DSSE PAE bytes for an external signer
@@ -194,13 +194,13 @@ pub enum ContainerCommand {
         #[arg(long, env = "AOS_REGISTRY_ORIGIN")]
         registry_origin: Option<String>,
         /// Seed credential sent only to the OCI Distribution origin
-        #[arg(long, env = "AOS_REGISTRY_TOKEN")]
+        #[arg(long, env = "AOS_REGISTRY_TOKEN", hide_env_values = true)]
         registry_token: Option<String>,
         /// Hub Connect control-plane origin
         #[arg(long, env = "AOS_HUB")]
         hub: Option<String>,
         /// Hub control-plane access token
-        #[arg(long, env = "AOS_TOKEN")]
+        #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
 }

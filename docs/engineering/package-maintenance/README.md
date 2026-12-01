@@ -45,9 +45,14 @@ their unit in `passthru.aos.maintenance` through the update contract. Packages
 without one receive a fallback unit: frozen for deliberately pinned bootstrap
 inputs, otherwise a manual unit whose reason says that updates need a
 maintainer-authored plan. Units with the same identity across members must
-agree. The controller wraps the inventory in an envelope binding it to the
-exact Git commit, tree, dirty state, canonical remote, and common directory it
-evaluated, so later steps can detect that the checkout moved.
+agree. The controller wraps the inventory in an envelope binding it to the exact Git
+commit, tree, dirty state, canonical remote, and common directory it evaluated,
+so later steps can detect that the checkout moved. Inventory envelopes are also
+stored content-addressed by digest and copied immutably into each run directory
+alongside `plan.json`, so subsequent `scan` runs do not invalidate concurrent
+in-flight runs. Controller compatibility checks compare contract version and
+policy digest while keeping `executable_digest` as informational provenance so
+rebuilding `aos` does not abort active runs.
 
 ## Discovery and planning
 
@@ -60,9 +65,17 @@ that can flag a unit but never selects a candidate. Snapshots are stored by
 digest.
 
 A plan (`PackageUpdatePlanV1`) freezes the selected component vector, the
-semantic mutations it permits, the materializers, the risk level, and the quick
-and final gate sets. Plans are immutable and addressed by digest; executing
-one requires confirming that digest.
+semantic mutations it permits, the materializers, the risk level, an optional
+security/CVE expedite reason (`--expedite --reason`), and the quick and final
+gate sets. Final gates are risk-tiered: `low` and `normal` risk plans run
+formatting, `eval`, `lint`, member builds across eligible targets, and `rust`
+tests; `high` and `critical` risk plans additionally run `nix-build --check`
+repeat-build verification, `aos build --all` per target, and the `build`, `vm`,
+and `fleet` test layers. Plans are immutable and addressed by digest; executing
+one requires confirming that digest (interactively on a human TTY or via
+`--confirm-plan`). Managed branches use `<prefix>upgrade-<slug>` resolved from
+`--branch-prefix` / `AOS_BRANCH_PREFIX`, `git config aos.branchPrefix`,
+`git config spice.branchCreate.prefix`, or `git config github.user`.
 
 ## Mutation and materialization
 
@@ -72,12 +85,17 @@ each target field still has its planned preimage, and preserves comments. No
 filename guessing or regular-expression edits are involved. Materialization
 fetches sources, verifies hashes and redirect hosts, then regenerates declared
 artifact slots in dependency order. The resulting repository diff must match
-the plan before the run reaches `policy-valid`.
+the plan before the run reaches `policy-valid`. Maintainers repairing a
+`policy-valid`, `repairing`, or `quick-gated` run manually can also add,
+update, or remove `.patch`/`.diff` files within the unit's package directory
+and adopt them via `accept <run> --adopt-worktree`; `test <run> --quick` fails
+closed whenever the live worktree diverges from the retained candidate patch.
 
 `refresh-hashes` (`commands/maintain/hash_refresh.rs`) is the path for
 packages without a typed contract: it swaps one known fetcher hash at a time
-for the placeholder hash, realizes the fixed-output derivation, and restores
-the file on any failure.
+for the placeholder hash, realizes the fixed-output derivation inside a
+cancel-safe blocking worker, and restores the original file through a shared
+mutex-protected RAII guard on error, `--check`, or Ctrl-C interruption.
 
 ## Workflow states
 

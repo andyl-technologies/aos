@@ -34,7 +34,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use aos_cli_ui::output::Printer;
+use aos_cli_ui::output::{OutputMode, Printer};
 use aos_nix::NixRunner;
 use aos_registry_authoring::registry::release::{RootRegistryBase, inspect_root_base};
 use aos_release_format::canonical;
@@ -228,7 +228,18 @@ pub(super) async fn run(args: &ReleaseNewArgs, nix: &NixRunner, printer: &Printe
     // refuse before reading anything else.
     let tooling = ToolingEnvironment::require()?;
     let (config_path, config) = MaintainerConfig::load(args.config.as_deref())?;
-    let live = Live { nix, printer };
+    // Suppress inner leaf JSON emission when `--json` is active so stdout
+    // carries exactly one `aos.release.porcelain-new/v1` document.
+    let quiet_printer = Printer::new(0, true, false);
+    let leaf_printer = if printer.mode() == OutputMode::Json {
+        &quiet_printer
+    } else {
+        printer
+    };
+    let live = Live {
+        nix,
+        printer: leaf_printer,
+    };
     let prepared = prepare(args, &config_path, &config, &live).await?;
     for (label, value) in &prepared.summary {
         printer.kv(label, value);
@@ -237,6 +248,19 @@ pub(super) async fn run(args: &ReleaseNewArgs, nix: &NixRunner, printer: &Printe
 
     let work = &prepared.work;
     if args.request_only {
+        if printer.json_if_active(&serde_json::json!({
+            "schema_version": "aos.release.porcelain-new/v1",
+            "release_id": prepared.request.release_id,
+            "version": prepared.request.version,
+            "registry": prepared.request.registry,
+            "request_only": true,
+            "first_release": prepared.request.first_release,
+            "work_dir": work.root(),
+            "request": work.request(),
+            "tooling": tooling.closure(),
+        })) {
+            return Ok(());
+        }
         printer.success(&format!(
             "Derived {}; rerun without --request-only to freeze the plan",
             work.request().display()
@@ -248,6 +272,16 @@ pub(super) async fn run(args: &ReleaseNewArgs, nix: &NixRunner, printer: &Printe
         prepared.request.destinations.len(),
         prepared.request.release_id
     ));
+    let branch_prefix = args
+        .branch_prefix
+        .clone()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var(plan::BRANCH_PREFIX_ENV)
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| config.branch_prefix.clone());
     plan::run(
         &ReleasePlanArgs {
             request: work.request(),
@@ -259,10 +293,11 @@ pub(super) async fn run(args: &ReleaseNewArgs, nix: &NixRunner, printer: &Printe
             } else {
                 Vec::new()
             },
+            branch_prefix,
             output: work.plan(),
         },
         nix,
-        printer,
+        leaf_printer,
     )?;
     if !work.index_path().exists() {
         work.create_index(&prepared.index)?;
@@ -271,7 +306,30 @@ pub(super) async fn run(args: &ReleaseNewArgs, nix: &NixRunner, printer: &Printe
     let plan_bytes = capture::control_file(&work.plan(), "release plan")?;
     let plan: aos_release_format::plan::ReleasePlan =
         canonical::from_slice(&plan_bytes, "release plan")?;
-    printer.kv("Plan digest", &digest_string(&plan_bytes));
+    let plan_digest = digest_string(&plan_bytes);
+    if printer.json_if_active(&serde_json::json!({
+        "schema_version": "aos.release.porcelain-new/v1",
+        "release_id": plan.release_id,
+        "version": plan.version,
+        "registry": plan.registry,
+        "request_only": false,
+        "first_release": prepared.request.first_release,
+        "plan_digest": plan_digest,
+        "change_scope": plan.change_scope,
+        "destinations": plan.destinations.iter().map(|destination| serde_json::json!({
+            "name": destination.name,
+            "profile": destination.profile,
+            "profile_digest": destination.profile_digest,
+            "soak_seconds": destination.soak_seconds,
+            "rings": destination.rings.len(),
+        })).collect::<Vec<_>>(),
+        "work_dir": work.root(),
+        "plan": work.plan(),
+        "tooling": tooling.closure(),
+    })) {
+        return Ok(());
+    }
+    printer.kv("Plan digest", &plan_digest);
     if let Some(scope) = &plan.change_scope {
         printer.kv("Change scope", &scope.reason);
     }

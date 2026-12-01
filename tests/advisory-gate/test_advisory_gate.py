@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import sys
@@ -86,7 +87,9 @@ class AdvisoryGateTests(unittest.TestCase):
             json.dumps(value), encoding="utf-8"
         )
 
-    def _arguments(self, today: str = "2026-10-22") -> argparse.Namespace:
+    def _arguments(
+        self, today: str | None = "2026-10-22", *, hermetic: bool = False
+    ) -> argparse.Namespace:
         return argparse.Namespace(
             repository=self.repository,
             snapshot=self.repository / "snapshot.json",
@@ -95,6 +98,7 @@ class AdvisoryGateTests(unittest.TestCase):
             cargo_report=[self.repository / "cargo-report.jsonl"],
             lock=["crates/Cargo.lock", "crates/secondary.lock"],
             today=today,
+            hermetic=hermetic,
         )
 
     def test_consistent_current_inputs_pass(self) -> None:
@@ -292,6 +296,239 @@ class AdvisoryGateTests(unittest.TestCase):
 
         with self.assertRaisesRegex(advisory_gate.GateError, "source package drifted"):
             advisory_gate.validate(self._arguments())
+
+    def test_valid_patch_hashes_pass_with_explicit_and_recipe_paths(self) -> None:
+        patch_bytes = b"--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-bad\n+good\n"
+        patch_hash = hashlib.sha256(patch_bytes).hexdigest()
+        (self.repository / "pkgs" / "native-fix.patch").write_bytes(patch_bytes)
+        (self.repository / "pkgs" / "native.nix").write_text(
+            f'let\n  version = "1.0.0";\n  backports = [\n    {{\n'
+            f'      identity = "aos/fix-1";\n'
+            f'      file = ./native-fix.patch;\n'
+            f'      sha256 = "{patch_hash}";\n'
+            f'    }}\n  ];\nin version\n',
+            encoding="utf-8",
+        )
+
+        # Case 1: Explicit path declared in inventory.
+        self._write_json(
+            "inventory.json",
+            {
+                "schema": "aos.native-advisory-inventory/v1",
+                "components": [
+                    {
+                        "name": "native",
+                        "version": "1.0.0",
+                        "kind": "nix-literal",
+                        "path": "pkgs/native.nix",
+                        "field": "version",
+                        "patches": [
+                            {
+                                "identity": "aos/fix-1",
+                                "path": "pkgs/native-fix.patch",
+                                "sha256": patch_hash,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        advisory_gate.validate(self._arguments())
+
+        # Case 2: Path omitted in inventory, resolved from recipe backports.
+        self._write_json(
+            "inventory.json",
+            {
+                "schema": "aos.native-advisory-inventory/v1",
+                "components": [
+                    {
+                        "name": "native",
+                        "version": "1.0.0",
+                        "kind": "nix-literal",
+                        "path": "pkgs/native.nix",
+                        "field": "version",
+                        "patches": [
+                            {
+                                "identity": "aos/fix-1",
+                                "sha256": patch_hash,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+        advisory_gate.validate(self._arguments())
+
+    def test_tampered_patch_hash_fails(self) -> None:
+        patch_bytes = b"original patch contents\n"
+        patch_hash = hashlib.sha256(patch_bytes).hexdigest()
+        (self.repository / "pkgs" / "native-fix.patch").write_bytes(
+            b"tampered patch contents\n"
+        )
+        self._write_json(
+            "inventory.json",
+            {
+                "schema": "aos.native-advisory-inventory/v1",
+                "components": [
+                    {
+                        "name": "native",
+                        "version": "1.0.0",
+                        "kind": "nix-literal",
+                        "path": "pkgs/native.nix",
+                        "field": "version",
+                        "patches": [
+                            {
+                                "identity": "aos/fix-1",
+                                "path": "pkgs/native-fix.patch",
+                                "sha256": patch_hash,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+
+        with self.assertRaisesRegex(advisory_gate.GateError, "sha256 mismatch"):
+            advisory_gate.validate(self._arguments())
+
+    def test_missing_patch_file_fails(self) -> None:
+        patch_hash = hashlib.sha256(b"missing").hexdigest()
+        self._write_json(
+            "inventory.json",
+            {
+                "schema": "aos.native-advisory-inventory/v1",
+                "components": [
+                    {
+                        "name": "native",
+                        "version": "1.0.0",
+                        "kind": "nix-literal",
+                        "path": "pkgs/native.nix",
+                        "field": "version",
+                        "patches": [
+                            {
+                                "identity": "aos/missing-fix",
+                                "path": "pkgs/does-not-exist.patch",
+                                "sha256": patch_hash,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+
+        with self.assertRaisesRegex(advisory_gate.GateError, "file is missing"):
+            advisory_gate.validate(self._arguments())
+
+    def test_patch_path_traversal_fails(self) -> None:
+        patch_hash = hashlib.sha256(b"escape").hexdigest()
+        self._write_json(
+            "inventory.json",
+            {
+                "schema": "aos.native-advisory-inventory/v1",
+                "components": [
+                    {
+                        "name": "native",
+                        "version": "1.0.0",
+                        "kind": "nix-literal",
+                        "path": "pkgs/native.nix",
+                        "field": "version",
+                        "patches": [
+                            {
+                                "identity": "aos/escape",
+                                "path": "../outside.patch",
+                                "sha256": patch_hash,
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+
+        with self.assertRaisesRegex(advisory_gate.GateError, "normalized repository-relative"):
+            advisory_gate.validate(self._arguments())
+
+    def test_hermetic_mode_checks_structure_and_snapshot_bounds(self) -> None:
+        # Passes without wall-clock --today even if snapshot date is old.
+        self._write_json(
+            "snapshot.json",
+            {
+                "schema": "aos.advisory-snapshot/v1",
+                "generated_on": "2020-01-01",
+                "maximum_age_days": 31,
+                "rustsec_revision": "fixture-revision",
+                "native_findings": [
+                    {
+                        "id": "FIXTURE-1",
+                        "component": "native@1.0.0",
+                        "fixed_version": "1.0.1",
+                        "source": "https://example.invalid/FIXTURE-1",
+                    }
+                ],
+            },
+        )
+        self._write_json(
+            "exceptions.json",
+            {
+                "schema": "aos.advisory-exceptions/v1",
+                "exceptions": [
+                    {
+                        "id": "FIXTURE-1",
+                        "component": "native@1.0.0",
+                        "owner": "fixture",
+                        "reason": "fixture",
+                        "remediation": "fixture",
+                        "expires_on": "2020-03-01",
+                    }
+                ],
+            },
+        )
+
+        advisory_gate.validate(self._arguments(today=None, hermetic=True))
+        advisory_gate.validate(self._arguments(today=None, hermetic=False))
+
+        # Rejects exception exceeding 90 days from snapshot date.
+        self._write_json(
+            "exceptions.json",
+            {
+                "schema": "aos.advisory-exceptions/v1",
+                "exceptions": [
+                    {
+                        "id": "FIXTURE-1",
+                        "component": "native@1.0.0",
+                        "owner": "fixture",
+                        "reason": "fixture",
+                        "remediation": "fixture",
+                        "expires_on": "2020-05-01",
+                    }
+                ],
+            },
+        )
+        with self.assertRaisesRegex(advisory_gate.GateError, "exceeds 90 days from snapshot date"):
+            advisory_gate.validate(self._arguments(today=None, hermetic=True))
+
+        # Rejects exception expiring before snapshot date.
+        self._write_json(
+            "exceptions.json",
+            {
+                "schema": "aos.advisory-exceptions/v1",
+                "exceptions": [
+                    {
+                        "id": "FIXTURE-1",
+                        "component": "native@1.0.0",
+                        "owner": "fixture",
+                        "reason": "fixture",
+                        "remediation": "fixture",
+                        "expires_on": "2019-12-31",
+                    }
+                ],
+            },
+        )
+        with self.assertRaisesRegex(advisory_gate.GateError, "before snapshot date"):
+            advisory_gate.validate(self._arguments(today=None, hermetic=True))
+
+    def test_today_and_hermetic_conflict_fails(self) -> None:
+        with self.assertRaisesRegex(advisory_gate.GateError, "cannot be combined"):
+            advisory_gate.validate(self._arguments(today="2026-10-22", hermetic=True))
 
 
 if __name__ == "__main__":
