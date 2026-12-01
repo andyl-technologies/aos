@@ -1,0 +1,33 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-core",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Portable strict JSON, content identities, decoding limits, and scoped names",
+)
+
+rust_library(
+    name = "aos_core",
+    crate_name = "aos_core",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "aos_core_test",
+    crate = ":aos_core",
+)
