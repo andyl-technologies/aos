@@ -97,6 +97,17 @@ const ALERT_DOMAIN: &str = "aos.release.alert-config/v1";
 /// Default bound on one external signer invocation.
 const DEFAULT_SIGNER_TIMEOUT_SECONDS: u64 = 900;
 
+/// Threshold signing workflow mode for porcelain release coordination.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SigningMode {
+    /// Invoke the configured signer synchronously for threshold roles on this host.
+    #[default]
+    Local,
+    /// Prepare canonical threshold signing requests and collect independent co-signer shares.
+    Multiparty,
+}
+
 /// Parsed maintainer configuration for one registry.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +125,9 @@ pub struct MaintainerConfig {
     /// Maintainer branch prefix for overridden hotfix branches (for example `alice/`).
     #[serde(default)]
     pub branch_prefix: Option<String>,
+    /// Threshold signing workflow mode (`local` or `multiparty`); defaults to `local`.
+    #[serde(default)]
+    pub signing_mode: Option<SigningMode>,
     /// Public contributor-authorization summary bound by every plan.
     pub contributor_authorization: PathBuf,
     /// Public retention policy bound by every plan.
@@ -338,6 +352,9 @@ pub struct SignerConfig {
     /// Provider policy revision frozen into every role that names none.
     #[serde(default)]
     pub provider_revision: Option<String>,
+    /// Threshold signing workflow mode (`local` or `multiparty`) scoped to `[signer]`.
+    #[serde(default)]
+    pub signing_mode: Option<SigningMode>,
     /// Role keys keyed by the role's public spelling, such as `surface-receipt`.
     #[serde(default)]
     pub roles: BTreeMap<String, RoleConfig>,
@@ -554,11 +571,28 @@ impl MaintainerConfig {
             bail!("staging and production surfaces must have different identities");
         }
         self.signer.validate()?;
+        if let (Some(top), Some(nested)) = (self.signing_mode, self.signer.signing_mode)
+            && top != nested
+        {
+            bail!(
+                "conflicting signing_mode settings: top-level is {:?} while [signer] is {:?}",
+                top,
+                nested
+            );
+        }
         for (name, role) in &self.signer.roles {
             parse_role(name)?;
             role.normalize(name)?;
         }
         Ok(())
+    }
+
+    /// Returns the active threshold signing workflow mode (defaults to [`SigningMode::Local`]).
+    #[must_use]
+    pub fn effective_signing_mode(&self) -> SigningMode {
+        self.signing_mode
+            .or(self.signer.signing_mode)
+            .unwrap_or(SigningMode::Local)
     }
 
     /// Returns the configured surface for `role`.
@@ -1003,6 +1037,37 @@ keys = [
             "protected_branch = \"master\"\nbranch_prefix = \"/bad\"",
         );
         assert!(MaintainerConfig::parse(bad_config.as_bytes()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn signing_mode_defaults_to_local_and_rejects_conflicts() -> Result<()> {
+        let default_cfg = MaintainerConfig::parse(MINIMAL.as_bytes())?;
+        assert_eq!(default_cfg.effective_signing_mode(), SigningMode::Local);
+
+        let top_mp = MINIMAL.replace(
+            "protected_branch = \"master\"",
+            "protected_branch = \"master\"\nsigning_mode = \"multiparty\"",
+        );
+        assert_eq!(
+            MaintainerConfig::parse(top_mp.as_bytes())?.effective_signing_mode(),
+            SigningMode::Multiparty
+        );
+
+        let nested_mp = MINIMAL.replace(
+            "executable = \"/etc/aos-release/bin/signer\"",
+            "executable = \"/etc/aos-release/bin/signer\"\nsigning_mode = \"multiparty\"",
+        );
+        assert_eq!(
+            MaintainerConfig::parse(nested_mp.as_bytes())?.effective_signing_mode(),
+            SigningMode::Multiparty
+        );
+
+        let conflicting = top_mp.replace(
+            "executable = \"/etc/aos-release/bin/signer\"",
+            "executable = \"/etc/aos-release/bin/signer\"\nsigning_mode = \"local\"",
+        );
+        assert!(MaintainerConfig::parse(conflicting.as_bytes()).is_err());
         Ok(())
     }
 }

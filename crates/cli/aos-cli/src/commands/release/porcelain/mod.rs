@@ -16,6 +16,8 @@
 //! - [`status`], [`list`], and [`explain`] render observations read-only;
 //! - [`review`] inspects or signs the pending qualification review or
 //!   completion approval with the `[reviewer]` key;
+//! - [`sign`] prepares, inspects, contributes, and collects asynchronous
+//!   multi-party threshold signature shares;
 //! - [`abort`] appends a terminal `failed` journal entry with a reason;
 //! - [`discard`] marks an uploaded unreleased candidate as `discarded`;
 //! - [`retire`] atomically moves stale or failed work directories aside;
@@ -41,6 +43,7 @@ mod observe;
 mod planner;
 mod retire;
 mod review;
+mod sign;
 mod status;
 mod steps;
 mod surface_metadata;
@@ -81,6 +84,7 @@ pub(super) async fn run_offline(command: &ReleaseCommand, printer: &Printer) -> 
         ReleaseCommand::List(args) => list::run(args, printer),
         ReleaseCommand::Explain(args) => explain::run(args, printer),
         ReleaseCommand::Review(args) => review::run(args, printer).await,
+        ReleaseCommand::Sign { command } => sign::run(command, printer).await,
         ReleaseCommand::Abort(args) => abort::run(args, printer),
         ReleaseCommand::Discard(args) => discard::run(args, printer),
         ReleaseCommand::Retire(args) => retire::run(args, printer),

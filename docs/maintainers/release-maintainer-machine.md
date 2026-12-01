@@ -158,6 +158,7 @@ destination = "oncall@example.org"
 | `registry` | The registry this configuration publishes; `new --registry` must equal it |
 | `protected_branch` | Protected source branch; only `master` is accepted |
 | `branch_prefix` | Optional maintainer branch prefix for overridden hotfix branches (`<prefix>hotfix-*`); falls back to `AOS_BRANCH_PREFIX` and Git config (`aos.branchPrefix`, `spice.branchCreate.prefix`, `github.user`) |
+| `signing_mode` | Optional threshold signing workflow mode: `local` (default, synchronous signing on this host) or `multiparty` (prepare canonical threshold signing requests and collect co-signer shares via `aos maintain release sign`). May also be set under `[signer]`; conflicting values fail validation |
 | `contributor_authorization` | Public contributor-authorization summary whose digest the plan binds |
 | `retention_policy` | Retention policy document whose digest the plan binds |
 | `restricted_operator_policy` | Restricted operator policy whose digest the plan binds without publishing it |

@@ -19,6 +19,7 @@ the configuration and work directory.
 | `step plan` | Derive and freeze a plan from a request, Git, and the Nix inventory |
 | `step build` | Realize and repeat-check every planned output |
 | `step signer invoke` | Exercise one external signer exchange |
+| `step sign-share` | Sign one multi-party threshold signing request with a single key |
 | `step finalize-image` | Sign and finalize one Linux image assembly |
 | `step prepare-registry`, `step finalize-registry` | Author, review, and sign the isolated registry release |
 | `step finalize-cache` | Generate and sign the static Nix cache |
@@ -660,6 +661,28 @@ strict successor of the supplied Built journal and binds the manifest digest,
 provider operation ids, and signature-response evidence. Neither output path is
 reused or replaced.
 
+For asynchronous multi-party finalization across separate machines or HSMs,
+pass `--prepare-only` to write a canonical
+`aos.release.threshold-signing-request/v1` JSON file without invoking any
+signer. Each co-signer independently produces a verified
+`aos.release.signature-share/v1` file with `step sign-share`:
+
+```sh
+aos maintain release step sign-share \
+  --request signing-request.json \
+  --key-id release-1 \
+  --config /etc/aos-release/maintainer.toml \
+  --output share-release-1.json
+```
+
+Then pass the collected shares to `step finalize` with repeatable
+`--signature-share PATH` flags (supplying all eligible `--signing-key` and
+`--verification-identity` values, or the exact signing subset). The finalizer
+re-derives the exact expected request digest from the frozen plan and manifest,
+rejects foreign, duplicate, unauthorized, or below-threshold shares, sorts
+verified signatures canonically by key ID, and seals the exact same bundle and
+journal format as synchronous mode.
+
 TUF repository metadata is deliberately not a manifest target. Its delegated
 release entry authorizes the finalized manifest envelope, whose artifact list
 already closes every bundle payload. Keeping root, targets, delegated targets,
@@ -737,6 +760,22 @@ SHA-256 and byte length. The snapshot names exact versioned root, targets, and
 delegated envelopes. Do not copy these files into a publication tree manually;
 the surface-composition command below verifies and installs them.
 
+For asynchronous multi-party TUF signing, run `step tuf --prepare-only` in two
+rounds because `snapshot` hashes the signed `targets` and delegated envelopes:
+
+1. Run `step tuf --prepare-only --output signing-dir` (with no
+   `--signature-share` flags) to emit `targets-signing-request.json` and
+   `delegated-signing-request.json`.
+2. Collect threshold shares for `targets` and the delegated role with
+   `step sign-share`, then rerun `step tuf --prepare-only --signature-share ...
+   --output signing-dir` to assemble deterministic key-ID-ordered envelopes and
+   emit `snapshot-signing-request.json`.
+3. Collect threshold shares for `snapshot`, then run `step tuf` with all
+   verified `--signature-share` files (and eligible role keys) to verify and
+   persist the complete immutable metadata set. Pass `--to <destination>`
+   consistently across rounds to bind destination/surface metadata into the
+   requests.
+
 ### Compose the public release record
 
 After the staging-phase report for a production destination is signed, derive
@@ -801,7 +840,11 @@ aos maintain release step timestamp refresh \
 The command verifies the root bootstrap threshold, production role separation,
 snapshot signature, root/plan timestamp policy equality, signer public key and
 provider identity, prior timestamp continuity, and the 48-hour maximum window.
-Continuity has three cases:
+Pass `--prepare-only` to emit a canonical timestamp signing request instead of
+invoking the signer, collect threshold co-signer shares with `step sign-share`,
+and pass them back with repeatable `--signature-share PATH` flags using the
+same `--version`, `--issued-at`, and `--expires` values. Continuity has three
+cases:
 
 | Prior timestamp | Snapshot supplied | New timestamp |
 | --- | --- | --- |

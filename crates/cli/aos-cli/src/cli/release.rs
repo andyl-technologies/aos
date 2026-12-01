@@ -11,6 +11,10 @@
 //! aos maintain release list [--config PATH]
 //! aos maintain release explain --to <destination> [--work DIR] [--config PATH]
 //! aos maintain release review [--to <destination>] [--phase <phase>] [--dry-run] [--yes] [--reject --reason TEXT] [--work DIR] [--config PATH]
+//! aos maintain release sign status [--work DIR] [--config PATH]
+//! aos maintain release sign prepare [--to <destination>] [--work DIR] [--config PATH]
+//! aos maintain release sign contribute --request PATH [--key-id ID] [--output PATH] [--dry-run] [--yes] [--config PATH]
+//! aos maintain release sign collect --share PATH... [--work DIR] [--config PATH]
 //! aos maintain release abort --reason TEXT [--yes] [--work DIR] [--config PATH]
 //! aos maintain release discard --to <destination> [--stage-revision N] [--yes] [--work DIR] [--config PATH]
 //! aos maintain release retire --target <image|registry|qualification|timestamp> [--to <destination>] [--phase <phase>] [--yes] [--work DIR] [--config PATH]
@@ -47,6 +51,11 @@ pub enum ReleaseCommand {
     Explain(ReleaseExplainArgs),
     /// Inspect or sign the pending qualification review or completion approval
     Review(ReleaseReviewArgs),
+    /// Prepare, inspect, contribute, or collect multi-party threshold signature shares
+    Sign {
+        #[command(subcommand)]
+        command: ReleaseSignCommand,
+    },
     /// Record a terminal failure in the release journal with a reason
     Abort(ReleaseAbortArgs),
     /// Discard an uploaded unreleased candidate for a destination
@@ -229,6 +238,75 @@ pub struct ReleaseReviewArgs {
     /// Reason recorded beside a rejection
     #[arg(long, requires = "reject")]
     pub reason: Option<String>,
+
+    /// Work directory [default: sole active release under work_root]
+    #[arg(long)]
+    pub work: Option<PathBuf>,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub enum ReleaseSignCommand {
+    /// Show pending signing requests, collected shares, and remaining thresholds
+    Status(ReleaseWorkArgs),
+    /// Write pending threshold signing request(s) into the work directory
+    Prepare(ReleaseSignPrepareArgs),
+    /// Inspect and sign one threshold signing request with this maintainer's key
+    Contribute(ReleaseSignContributeArgs),
+    /// Validate and install co-signer signature share(s) into the work directory
+    Collect(ReleaseSignCollectArgs),
+}
+
+#[derive(Args)]
+pub struct ReleaseSignPrepareArgs {
+    /// Destination whose TUF or timestamp signing request is prepared
+    #[arg(long)]
+    pub to: Option<String>,
+
+    /// Work directory [default: sole active release under work_root]
+    #[arg(long)]
+    pub work: Option<PathBuf>,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct ReleaseSignContributeArgs {
+    /// Canonical threshold signing-request JSON to inspect and sign
+    #[arg(long)]
+    pub request: PathBuf,
+
+    /// Eligible key id to sign with [default: configured reviewer or sole matching role key]
+    #[arg(long)]
+    pub key_id: Option<String>,
+
+    /// New canonical signature-share path [default: share-<key_id>.json]
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+
+    /// Inspect the signing request without prompting or invoking the signer
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Skip interactive confirmation before invoking the signer
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct ReleaseSignCollectArgs {
+    /// Co-signer signature-share JSON to verify and install; repeatable
+    #[arg(long = "share", value_name = "PATH", required = true)]
+    pub shares: Vec<PathBuf>,
 
     /// Work directory [default: sole active release under work_root]
     #[arg(long)]
@@ -443,6 +521,8 @@ pub enum ReleaseStepCommand {
         #[command(subcommand)]
         command: ReleaseSignerCommand,
     },
+    /// Sign one multi-party threshold signing request with a single key
+    SignShare(ReleaseSignShareArgs),
     /// Finalize one Linux image assembly through external signers
     FinalizeImage(ReleaseFinalizeImageArgs),
     /// Author one isolated registry tree and emit its review transaction
@@ -689,8 +769,20 @@ pub struct ReleaseTimestampRefreshArgs {
     pub trusted_root_threshold: u16,
 
     /// Timestamp signing key as KEY_ID=PATH; repeat to satisfy its threshold
-    #[arg(long = "signing-key", value_name = "KEY_ID=PATH", required = true)]
+    #[arg(
+        long = "signing-key",
+        value_name = "KEY_ID=PATH",
+        required_unless_present = "prepare_only"
+    )]
     pub signing_keys: Vec<String>,
+
+    /// Emit a canonical timestamp threshold signing request without invoking the signer
+    #[arg(long, conflicts_with = "signature_shares")]
+    pub prepare_only: bool,
+
+    /// Verified co-signer signature share JSON; repeat to satisfy the timestamp threshold
+    #[arg(long = "signature-share", value_name = "PATH")]
+    pub signature_shares: Vec<PathBuf>,
 
     /// Absolute path to an external signer; defaults to the bundled signer
     #[arg(long)]
@@ -723,6 +815,10 @@ pub struct ReleaseTimestampRefreshArgs {
 
 #[derive(Args)]
 pub struct ReleaseTufArgs {
+    /// Optional destination name bound into multi-party signing requests
+    #[arg(long)]
+    pub to: Option<String>,
+
     /// Public release record to authorize beside the manifest
     #[arg(long)]
     pub release_record: Option<PathBuf>,
@@ -756,16 +852,36 @@ pub struct ReleaseTufArgs {
     pub trusted_root_threshold: u16,
 
     /// Top-level targets signing key as KEY_ID=PATH; repeat to threshold
-    #[arg(long = "targets-key", value_name = "KEY_ID=PATH", required = true)]
+    #[arg(
+        long = "targets-key",
+        value_name = "KEY_ID=PATH",
+        required_unless_present = "prepare_only"
+    )]
     pub targets_keys: Vec<String>,
 
     /// Release-class delegated signing key as KEY_ID=PATH; repeat to threshold
-    #[arg(long = "delegated-key", value_name = "KEY_ID=PATH", required = true)]
+    #[arg(
+        long = "delegated-key",
+        value_name = "KEY_ID=PATH",
+        required_unless_present = "prepare_only"
+    )]
     pub delegated_keys: Vec<String>,
 
     /// Snapshot signing key as KEY_ID=PATH; repeat to threshold
-    #[arg(long = "snapshot-key", value_name = "KEY_ID=PATH", required = true)]
+    #[arg(
+        long = "snapshot-key",
+        value_name = "KEY_ID=PATH",
+        required_unless_present = "prepare_only"
+    )]
     pub snapshot_keys: Vec<String>,
+
+    /// Emit canonical TUF threshold signing request(s) without invoking the signer
+    #[arg(long)]
+    pub prepare_only: bool,
+
+    /// Verified co-signer signature share JSON; repeat for targets, delegated, and snapshot roles
+    #[arg(long = "signature-share", value_name = "PATH")]
+    pub signature_shares: Vec<PathBuf>,
 
     /// Absolute path to an external signer; defaults to the bundled signer
     #[arg(long)]
@@ -1067,16 +1183,28 @@ pub struct ReleaseFinalizeArgs {
     pub journal: PathBuf,
 
     /// Release-evidence public key as KEY_ID=PATH; repeat to threshold
-    #[arg(long = "signing-key", value_name = "KEY_ID=PATH", required = true)]
+    #[arg(
+        long = "signing-key",
+        value_name = "KEY_ID=PATH",
+        required_unless_present = "prepare_only"
+    )]
     pub signing_keys: Vec<String>,
 
     /// Independently pinned provider identity as KEY_ID=IDENTITY
     #[arg(
         long = "verification-identity",
         value_name = "KEY_ID=IDENTITY",
-        required = true
+        required_unless_present = "prepare_only"
     )]
     pub verification_identities: Vec<String>,
+
+    /// Emit a canonical threshold signing request without invoking the signer
+    #[arg(long, conflicts_with = "signature_shares")]
+    pub prepare_only: bool,
+
+    /// Verified co-signer signature share JSON; repeat to satisfy the release-evidence threshold
+    #[arg(long = "signature-share", value_name = "PATH")]
+    pub signature_shares: Vec<PathBuf>,
 
     /// Absolute path to an external signer; defaults to the bundled signer
     #[arg(long)]
@@ -1561,6 +1689,45 @@ pub struct ReleaseSignerInvokeArgs {
     pub timeout_seconds: u64,
 
     /// New canonical response path; existing files are never replaced
+    #[arg(long)]
+    pub output: PathBuf,
+}
+
+#[derive(Args)]
+pub struct ReleaseSignShareArgs {
+    /// Canonical threshold signing-request JSON to sign
+    #[arg(long)]
+    pub request: PathBuf,
+
+    /// Eligible key id held by this signer
+    #[arg(long)]
+    pub key_id: String,
+
+    /// Maintainer configuration supplying signer executable, config, public key, and identity
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Public Ed25519 key path for --key-id (overrides or substitutes for --config)
+    #[arg(long)]
+    pub public_key: Option<PathBuf>,
+
+    /// Independently pinned provider verification identity for --key-id
+    #[arg(long)]
+    pub verification_identity: Option<String>,
+
+    /// Absolute path to an external signer; defaults to --config or the bundled signer
+    #[arg(long)]
+    pub signer_executable: Option<PathBuf>,
+
+    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
+    #[arg(long, value_name = "PATH")]
+    pub signer_config: Option<PathBuf>,
+
+    /// Maximum duration of the external signer operation in seconds
+    #[arg(long, default_value_t = 120)]
+    pub signer_timeout_seconds: u64,
+
+    /// New canonical signature-share JSON path; existing files are never replaced
     #[arg(long)]
     pub output: PathBuf,
 }
