@@ -1,0 +1,36 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-module-format",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Portable module options, declarations, and checked activation graphs",
+)
+
+rust_library(
+    name = "aos_module_format",
+    crate_name = "aos_module_format",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/artifacts/aos-artifact-evidence:aos_artifact_evidence",
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:regex",
+        "@aos_crates//:schemars",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "aos_module_format_test",
+    crate = ":aos_module_format",
+)

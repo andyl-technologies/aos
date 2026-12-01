@@ -1,0 +1,61 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-installer",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Unattended installation of a signed AOS release image from boot media",
+)
+
+rust_library(
+    name = "aos_installer",
+    crate_name = "aos_installer",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/boot/aos-boot-media:aos_boot_media",
+        "//crates/boot/aos-storage-layout:aos_storage_layout",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_binary(
+    name = "aos-installer",
+    srcs = ["src/bin/aos-installer.rs"],
+    crate_root = "src/bin/aos-installer.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_installer",
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "aos_installer_test",
+    crate = ":aos_installer",
+    deps = ["@aos_crates//:tempfile"],
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {":aos-installer": "bin/aos-installer"},
+    executables = ["bin/aos-installer"],
+)

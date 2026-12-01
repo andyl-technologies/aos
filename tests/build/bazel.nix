@@ -24,6 +24,47 @@
       "//crates/artifacts/aos-nar:aos_nar"
     ];
   };
+  formatsAndBootWorkspace = pkgs.mkAosBazelWorkspace {
+    root = ../..;
+    sourceDirectories = [
+      "tools/bazel/toolchains"
+      "tools/bazel/rules"
+      "crates/core/aos-core"
+      "crates/boot/aos-boot-identity"
+      "crates/boot/aos-boot-media"
+      "crates/boot/aos-storage-layout"
+      "crates/boot/aos-recovery"
+      "crates/boot/aos-configuration-image"
+      "crates/boot/aos-installer"
+      "crates/artifacts/aos-artifact-evidence"
+      "crates/artifacts/aos-oci-types"
+      "crates/modules/aos-module-format"
+      "crates/modules/aos-module-docs"
+      "crates/activation/aos-activation"
+      "crates/packages/aos-deployment-format"
+      "crates/registry/aos-registry-format"
+      "crates/release/aos-release-format"
+      "crates/release/aos-image-finalizer"
+      "crates/release/aos-release-signer"
+    ];
+    analysisTargets = [
+      "//crates/artifacts/aos-artifact-evidence:aos_artifact_evidence_test"
+      "//crates/artifacts/aos-oci-types:aos_oci_types_test"
+      "//crates/modules/aos-module-format:aos_module_format_test"
+      "//crates/modules/aos-module-docs:aos_module_docs_test"
+      "//crates/activation/aos-activation:aos_activation_test"
+      "//crates/packages/aos-deployment-format:aos_deployment_format_test"
+      "//crates/registry/aos-registry-format:aos_registry_format_test"
+      "//crates/release/aos-release-format:aos_release_format_test"
+      "//crates/release/aos-image-finalizer:package"
+      "//crates/release/aos-release-signer:package"
+      "//crates/boot/aos-storage-layout:aos_storage_layout_test"
+      "//crates/boot/aos-boot-media:aos_boot_media_test"
+      "//crates/boot/aos-recovery:package"
+      "//crates/boot/aos-configuration-image:package"
+      "//crates/boot/aos-installer:package"
+    ];
+  };
 in
   rec {
     toolchains = pkgs.aosBazelToolchains;
@@ -73,6 +114,56 @@ in
       packageLabel = "//crates/boot/aos-boot-identity:package";
       runtimeDeps = [pkgs.gcc-libs];
     };
+    formats-and-boot-tests = pkgs.mkAosBazelCheck {
+      pname = "aos-bazel-formats-and-boot-tests";
+      workspace = formatsAndBootWorkspace;
+      targets = [
+        "//crates/artifacts/aos-artifact-evidence:aos_artifact_evidence_test"
+        "//crates/artifacts/aos-oci-types:aos_oci_types_test"
+        "//crates/artifacts/aos-oci-types:golden_test"
+        "//crates/artifacts/aos-oci-types:reference_vectors_test"
+        "//crates/modules/aos-module-format:aos_module_format_test"
+        "//crates/modules/aos-module-docs:aos_module_docs_test"
+        "//crates/activation/aos-activation:aos_activation_test"
+        "//crates/packages/aos-deployment-format:aos_deployment_format_test"
+        "//crates/registry/aos-registry-format:aos_registry_format_test"
+        "//crates/release/aos-release-format:aos_release_format_test"
+        "//crates/release/aos-image-finalizer:aos_image_finalizer_test"
+        "//crates/release/aos-release-signer:aos_release_signer_test"
+        "//crates/boot/aos-storage-layout:aos_storage_layout_test"
+        "//crates/boot/aos-boot-media:aos_boot_media_test"
+        "//crates/boot/aos-recovery:aos_recovery_test"
+        "//crates/boot/aos-configuration-image:aos_configuration_image_test"
+        "//crates/boot/aos-installer:aos_installer_test"
+      ];
+    };
+    formats-and-boot-packages = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-formats-and-boot-packages";
+      workspace = formatsAndBootWorkspace;
+      targets = [
+        "//crates/release/aos-image-finalizer:package"
+        "//crates/release/aos-release-signer:package"
+        "//crates/boot/aos-recovery:package"
+        "//crates/boot/aos-configuration-image:package"
+        "//crates/boot/aos-installer:package"
+      ];
+    };
+    release-signer-package = pkgs.mkAosBazelPackage {
+      pname = "aos-release-signer";
+      version = "0.1.0";
+      build = formats-and-boot-packages;
+      packageLabel = "//crates/release/aos-release-signer:package";
+      runtimeDeps = [pkgs.gcc-libs];
+    };
+    formats-and-boot =
+      pkgs.runCommand "aos-bazel-formats-and-boot-check" {
+        buildDeps = [formats-and-boot-tests release-signer-package];
+      } ''
+        ${release-signer-package}/bin/aos-release-signer --help > "$TMPDIR/signer.help"
+        grep -Fq 'aos-release-signer' "$TMPDIR/signer.help"
+        mkdir -p "$out"
+        cp ${release-signer-package}/nix-support/bazel-package.json "$out/manifest.json"
+      '';
     # Verify real first-party Rust crates compile, pass unit tests, install via
     # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
     workspace-rust =
@@ -210,7 +301,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';
