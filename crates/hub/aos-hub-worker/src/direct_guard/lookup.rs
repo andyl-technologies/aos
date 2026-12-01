@@ -13,18 +13,76 @@ use crate::direct_upload::{config::QualifiedConfig, journal, storage, verificati
 /// # Errors
 /// Returns a Worker error when the bounded response cannot be constructed.
 pub(crate) async fn fetch(mut request: Request, env: &Env) -> worker::Result<Response> {
-    match handle(&mut request, env).await {
+    let started_at = js_sys::Date::now();
+    let path = request.url()?.path().to_owned();
+    let timing = Timing::default();
+    let result = match handle(&mut request, env, &timing).await {
         Ok((signed, body)) => {
-            let path = request.url()?.path().to_owned();
             let response = response(signed, path == DIRECT_FINAL_GUARD_PATH)?;
             crate::control_receipt::emit_buffered_response(&path, &body, &response).await;
             Ok(response)
         }
         Err(_) => Response::error("direct storage authority lookup refused", 409),
+    };
+    // The physical round trip includes the guard's gate wait; the guard logs
+    // that wait separately as `direct_authority_lookup_turn`.
+    worker::console_log!(
+        "direct_authority_lookup route={} elapsed_ms={} not_before_ms={} physical_ms={} status={}",
+        lookup_route_label(&path),
+        elapsed_millis(started_at, js_sys::Date::now()),
+        timing.not_before.get(),
+        timing.physical.get(),
+        result.as_ref().map_or(0, Response::status_code),
+    );
+    result
+}
+
+/// Fixed route label for lookup diagnostics; other paths are not echoed.
+pub(crate) fn lookup_route_label(path: &str) -> &'static str {
+    match path {
+        DIRECT_AUTHORITY_LOOKUP_PATH => "authority",
+        DIRECT_FINAL_GUARD_PATH => "final",
+        _ => "other",
     }
 }
 
-async fn handle(request: &mut Request, env: &Env) -> Result<(SignedDirectControl, Vec<u8>)> {
+/// Whole milliseconds between two `Date.now()` readings, never negative.
+pub(crate) fn elapsed_millis(from: f64, to: f64) -> u64 {
+    (to - from).max(0.0) as u64
+}
+
+/// Milliseconds one lookup spent in its waits, for diagnostics only.
+#[derive(Default)]
+struct Timing {
+    /// Wait for the challenge's issue time to become current here.
+    not_before: std::cell::Cell<u64>,
+    /// Round trips to physical guards, including their gate waits.
+    physical: std::cell::Cell<u64>,
+}
+
+impl Timing {
+    async fn not_before<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        let started_at = js_sys::Date::now();
+        let value = work.await;
+        self.not_before
+            .set(self.not_before.get() + elapsed_millis(started_at, js_sys::Date::now()));
+        value
+    }
+
+    async fn physical<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        let started_at = js_sys::Date::now();
+        let value = work.await;
+        self.physical
+            .set(self.physical.get() + elapsed_millis(started_at, js_sys::Date::now()));
+        value
+    }
+}
+
+async fn handle(
+    request: &mut Request,
+    env: &Env,
+    timing: &Timing,
+) -> Result<(SignedDirectControl, Vec<u8>)> {
     ensure!(
         request.method() == Method::Post,
         "direct authority lookup method differs"
@@ -32,11 +90,16 @@ async fn handle(request: &mut Request, env: &Env) -> Result<(SignedDirectControl
     let body = crate::hybrid::read_bounded_body(request, MAX_DIRECT_CONTROL_BYTES)
         .await?
         .ok_or_else(|| anyhow::anyhow!("direct authority lookup body exceeds bound"))?;
-    let signed = handle_body(request, env, &body).await?;
+    let signed = handle_body(request, env, &body, timing).await?;
     Ok((signed, body))
 }
 
-async fn handle_body(request: &Request, env: &Env, body: &[u8]) -> Result<SignedDirectControl> {
+async fn handle_body(
+    request: &Request,
+    env: &Env,
+    body: &[u8],
+    timing: &Timing,
+) -> Result<SignedDirectControl> {
     let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     let key = transport::key(env)?;
     if request.url()?.path() == DIRECT_FINAL_GUARD_PATH {
@@ -45,23 +108,25 @@ async fn handle_body(request: &Request, env: &Env, body: &[u8]) -> Result<Signed
             .get(DIRECT_FINAL_GUARD_SIGNATURE_HEADER)?
             .ok_or_else(|| anyhow::anyhow!("direct final authority signature absent"))?;
         let challenge = authenticate_direct_final_guard_lookup(&key, &signature, body)?;
-        crate::direct_upload::not_before::validate_when_current(
-            challenge.issued_at.get(),
-            || crate::direct_upload::config::guard_latest_now(env),
-            |now| challenge.validate(&deployment, now),
-            |duration| worker::Delay::from(duration),
-        )
-        .await?;
-        return forward(
-            env,
-            &challenge.admission,
-            challenge.expected.reservation.placement.placement_id,
-            DIRECT_FINAL_GUARD_PATH,
-            DIRECT_FINAL_GUARD_SIGNATURE_HEADER,
-            &signature,
-            &body,
-        )
-        .await;
+        timing
+            .not_before(crate::direct_upload::not_before::validate_when_current(
+                challenge.issued_at.get(),
+                || crate::direct_upload::config::guard_latest_now(env),
+                |now| challenge.validate(&deployment, now),
+                |duration| worker::Delay::from(duration),
+            ))
+            .await?;
+        return timing
+            .physical(forward(
+                env,
+                &challenge.admission,
+                challenge.expected.reservation.placement.placement_id,
+                DIRECT_FINAL_GUARD_PATH,
+                DIRECT_FINAL_GUARD_SIGNATURE_HEADER,
+                &signature,
+                &body,
+            ))
+            .await;
     }
     ensure!(
         request.url()?.path() == DIRECT_AUTHORITY_LOOKUP_PATH,
@@ -72,13 +137,14 @@ async fn handle_body(request: &Request, env: &Env, body: &[u8]) -> Result<Signed
         .get(DIRECT_AUTHORITY_LOOKUP_SIGNATURE_HEADER)?
         .ok_or_else(|| anyhow::anyhow!("direct source authority signature absent"))?;
     let challenge = authenticate_direct_authority_lookup(&key, &signature, body)?;
-    crate::direct_upload::not_before::validate_when_current(
-        challenge.issued_at.get(),
-        || crate::direct_upload::config::guard_latest_now(env),
-        |now| challenge.validate(&deployment, now),
-        |duration| worker::Delay::from(duration),
-    )
-    .await?;
+    timing
+        .not_before(crate::direct_upload::not_before::validate_when_current(
+            challenge.issued_at.get(),
+            || crate::direct_upload::config::guard_latest_now(env),
+            |now| challenge.validate(&deployment, now),
+            |duration| worker::Delay::from(duration),
+        ))
+        .await?;
     // Positive Stage receipt lookup is historical metadata. It grants no
     // provider read or mutation; every other authority path remains qualified.
     let qualified = if matches!(
@@ -103,9 +169,15 @@ async fn handle_body(request: &Request, env: &Env, body: &[u8]) -> Result<Signed
             runtime::validate_stage(env, admission, complete, evidence).await?;
             for placement in &admission.placements {
                 if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
-                    let signed =
-                        forward_source(env, admission, placement.placement_id, &signature, &body)
-                            .await?;
+                    let signed = timing
+                        .physical(forward_source(
+                            env,
+                            admission,
+                            placement.placement_id,
+                            &signature,
+                            &body,
+                        ))
+                        .await?;
                     verify_direct_authority_lookup_reply(
                         &key,
                         &signed.signature,
@@ -123,16 +195,17 @@ async fn handle_body(request: &Request, env: &Env, body: &[u8]) -> Result<Signed
             ..
         } => {
             validate_originals(env, admission, complete).await?;
-            return forward(
-                env,
-                admission,
-                evidence.binding.placement.placement_id,
-                DIRECT_AUTHORITY_LOOKUP_PATH,
-                DIRECT_AUTHORITY_LOOKUP_SIGNATURE_HEADER,
-                &signature,
-                &body,
-            )
-            .await;
+            return timing
+                .physical(forward(
+                    env,
+                    admission,
+                    evidence.binding.placement.placement_id,
+                    DIRECT_AUTHORITY_LOOKUP_PATH,
+                    DIRECT_AUTHORITY_LOOKUP_SIGNATURE_HEADER,
+                    &signature,
+                    &body,
+                ))
+                .await;
         }
         DirectAuthorityLookupOperation::Abort {
             admission,
@@ -190,9 +263,15 @@ async fn handle_body(request: &Request, env: &Env, body: &[u8]) -> Result<Signed
                 validate_abort_receipt(env, admission, placement, &receipt).await?;
                 receipts.push(receipt);
                 if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
-                    let signed =
-                        forward_source(env, admission, placement.placement_id, &signature, &body)
-                            .await?;
+                    let signed = timing
+                        .physical(forward_source(
+                            env,
+                            admission,
+                            placement.placement_id,
+                            &signature,
+                            &body,
+                        ))
+                        .await?;
                     verify_direct_authority_lookup_reply(
                         &key,
                         &signed.signature,

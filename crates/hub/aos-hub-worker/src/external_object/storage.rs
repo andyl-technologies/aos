@@ -110,9 +110,21 @@ impl DurableObject for ExternalObjectGuard {
             aos_hub_db::direct_upload::DIRECT_FINAL_GUARD_PATH
                 | aos_hub_db::direct_upload::DIRECT_AUTHORITY_LOOKUP_PATH
         ) {
+            // A lookup waits for any physical turn holding this key's gate.
+            // Separate that wait from the lookup's own turn in diagnostics.
+            let queued_at = js_sys::Date::now();
             let _gate = self.gate.lock().await;
-            return crate::direct_guard::physical_lookup(&mut request, &self.env, &self.state)
-                .await;
+            let started_at = js_sys::Date::now();
+            let response =
+                crate::direct_guard::physical_lookup(&mut request, &self.env, &self.state).await;
+            worker::console_log!(
+                "direct_authority_lookup_turn route={} gate_wait_ms={} turn_ms={} status={}",
+                crate::direct_guard::lookup_route_label(&path),
+                crate::direct_guard::elapsed_millis(queued_at, started_at),
+                crate::direct_guard::elapsed_millis(started_at, js_sys::Date::now()),
+                response.as_ref().map_or(0, Response::status_code),
+            );
+            return response;
         }
         if request.url()?.path() == "/observation-turn" {
             return self.observation_fetch(&mut request).await;
