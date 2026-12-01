@@ -5,7 +5,7 @@ use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -170,7 +170,164 @@ pub fn control_file(path: &Path, label: &str) -> Result<Vec<u8>> {
 /// Returns an error for links, aliases, special files, unstable input,
 /// reserved control paths, excessive depth/count, or destination collisions.
 pub fn copy_payload_tree(source: &Path, destination: &Path) -> Result<Vec<CapturedFile>> {
-    copy_tree(source, destination, true, true)
+    copy_tree(source, destination, true, true, TreeStageMode::CopyAll)
+}
+
+/// Stages a no-follow payload tree into a new private destination, hardlinking
+/// read-only immutable artifacts when the filesystem permits it.
+///
+/// Writable control files remain single-link copies so strict control-file
+/// readers continue to observe `nlink == 1`. Read-only immutable artifacts are
+/// hashed, checked for stability, and staged with [`link_or_copy`] to avoid
+/// duplicating multi-gigabyte release payloads across work directories.
+///
+/// # Errors
+///
+/// Returns an error for symlinks, writable multi-link files, intra-tree
+/// aliases, special files, unstable input, reserved control paths, excessive
+/// depth/count, or destination collisions.
+pub fn stage_payload_tree(source: &Path, destination: &Path) -> Result<Vec<CapturedFile>> {
+    copy_tree(
+        source,
+        destination,
+        true,
+        true,
+        TreeStageMode::LinkReadOnlyImmutable,
+    )
+}
+
+/// Hardlinks an immutable regular file into `destination`, falling back to a
+/// synced copy when cross-device links or filesystem limits prevent linking.
+///
+/// The source is stripped of write permission bits before linking so shared
+/// inodes remain immutable. Never follows symlinks or replaces an existing
+/// destination.
+///
+/// # Errors
+///
+/// Returns an error when `source` is not a regular file, `destination` already
+/// exists, or both linking and copying fail.
+pub fn link_or_copy(source: &Path, destination: &Path) -> Result<()> {
+    let source_meta = fs::symlink_metadata(source)
+        .with_context(|| format!("inspecting immutable artifact {}", source.display()))?;
+    if !source_meta.file_type().is_file() {
+        bail!(
+            "immutable artifact source is not a regular file: {}",
+            source.display()
+        );
+    }
+    if destination.symlink_metadata().is_ok() {
+        bail!(
+            "immutable artifact destination already exists: {}",
+            destination.display()
+        );
+    }
+
+    let mut can_hard_link = true;
+    let mode = source_meta.mode();
+    if !is_read_only(mode) {
+        let readonly_mode = (mode & 0o7777) & !0o222;
+        if fs::set_permissions(source, fs::Permissions::from_mode(readonly_mode)).is_err() {
+            // Do not share a writable inode if we cannot strip write bits.
+            can_hard_link = false;
+        }
+    }
+
+    if can_hard_link {
+        match fs::hard_link(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error) if is_link_fallback_error(&error) => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "hardlinking {} to {}",
+                        source.display(),
+                        destination.display()
+                    )
+                });
+            }
+        }
+    }
+
+    let handle = open(
+        source,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening immutable artifact {}", source.display()))?;
+    let mut reader = File::from(handle);
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .with_context(|| format!("creating immutable artifact {}", destination.display()))?;
+    std::io::copy(&mut reader, &mut writer)
+        .with_context(|| format!("copying {} to {}", source.display(), destination.display()))?;
+    writer.sync_all()?;
+    let readonly_mode = (mode & 0o7777) & !0o222;
+    let _ = fs::set_permissions(destination, fs::Permissions::from_mode(readonly_mode));
+    Ok(())
+}
+
+/// Stages one no-follow immutable payload file into `destination`, hardlinking
+/// when possible and falling back to a synced copy on `EXDEV` or unsupported
+/// filesystems.
+///
+/// The source is held open while hashed and checked for stability before
+/// staging, and read-only permissions are enforced on shared inodes.
+///
+/// # Errors
+///
+/// Returns an error for a symlink, writable multi-link file, special or
+/// unstable source file, existing destination, invalid bundle path, or
+/// filesystem failure.
+pub fn link_or_copy_payload_file(
+    source: &Path,
+    destination: &Path,
+    relative: &str,
+) -> Result<CapturedFile> {
+    let handle = open(
+        source,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening release payload file {}", source.display()))?;
+    let mut file = File::from(handle);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        bail!(
+            "release payload source is not a regular file: {}",
+            source.display()
+        );
+    }
+    let snapshot = FileSnapshot::of(&file)?;
+    if snapshot.links != 1 && !is_read_only(snapshot.mode) {
+        bail!("release payload contains a writable linked file: {relative}");
+    }
+
+    let mut digest = Sha256::new();
+    let copied = std::io::copy(&mut file, &mut DigestWriter(&mut digest))?;
+    if copied != snapshot.size || FileSnapshot::of(&file)? != snapshot {
+        bail!("release payload file changed during capture: {relative}");
+    }
+    let sha256 = Sha256Digest::parse(&format!("sha256:{:x}", digest.finalize()))?;
+
+    link_or_copy(source, destination)?;
+
+    let after = FileSnapshot::of(&file)?;
+    if after.identity != snapshot.identity
+        || after.size != snapshot.size
+        || after.modified_seconds != snapshot.modified_seconds
+        || after.modified_nanoseconds != snapshot.modified_nanoseconds
+    {
+        bail!("release payload file changed during staging: {relative}");
+    }
+
+    Ok(CapturedFile {
+        path: BundlePath::parse(relative)?,
+        size_bytes: snapshot.size,
+        sha256,
+    })
 }
 
 /// Copies one no-follow, single-link payload file into a new destination.
@@ -217,7 +374,25 @@ pub fn copy_payload_file(
 /// Returns an error for links, aliases, special files, unstable input,
 /// excessive depth/count, or destination collisions.
 pub fn copy_surface_tree(source: &Path, destination: &Path) -> Result<Vec<CapturedFile>> {
-    copy_tree(source, destination, false, true)
+    copy_tree(source, destination, false, true, TreeStageMode::CopyAll)
+}
+
+/// Stages a publication surface into a new destination, hardlinking read-only
+/// immutable binary artifacts while keeping mutable/control files single-link copies.
+///
+/// # Errors
+///
+/// Returns an error for symlinks, writable multi-link files, intra-tree
+/// aliases, special files, unstable input, excessive depth/count, or
+/// destination collisions.
+pub fn stage_surface_tree(source: &Path, destination: &Path) -> Result<Vec<CapturedFile>> {
+    copy_tree(
+        source,
+        destination,
+        false,
+        true,
+        TreeStageMode::LinkSurfaceImmutable,
+    )
 }
 
 /// Copies a publication surface into a process-lifetime snapshot.
@@ -231,7 +406,54 @@ pub fn copy_surface_tree(source: &Path, destination: &Path) -> Result<Vec<Captur
 /// Returns an error for links, aliases, special files, unstable input,
 /// excessive depth/count, or destination collisions.
 pub fn copy_ephemeral_surface_tree(source: &Path, destination: &Path) -> Result<Vec<CapturedFile>> {
-    copy_tree(source, destination, false, false)
+    copy_tree(source, destination, false, false, TreeStageMode::CopyAll)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TreeStageMode {
+    CopyAll,
+    LinkReadOnlyImmutable,
+    LinkSurfaceImmutable,
+}
+
+fn is_read_only(mode: u32) -> bool {
+    mode & 0o222 == 0
+}
+
+fn is_link_fallback_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+
+    if matches!(
+        error.kind(),
+        ErrorKind::CrossesDevices | ErrorKind::PermissionDenied | ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == rustix::io::Errno::XDEV.raw_os_error()
+                || code == rustix::io::Errno::PERM.raw_os_error()
+                || code == rustix::io::Errno::ACCESS.raw_os_error()
+                || code == rustix::io::Errno::NOSYS.raw_os_error()
+                || code == rustix::io::Errno::OPNOTSUPP.raw_os_error()
+                || code == rustix::io::Errno::MLINK.raw_os_error()
+                || code == rustix::io::Errno::ROFS.raw_os_error()
+    )
+}
+
+fn is_immutable_surface_path(relative: &str) -> bool {
+    if relative.starts_with("tuf/")
+        || matches!(
+            relative,
+            "HEAD" | "info/refs" | "nix-cache-info" | ".aos-surface"
+        )
+        || relative.ends_with(".narinfo")
+        || relative.ends_with(".json")
+    {
+        return false;
+    }
+    true
 }
 
 fn copy_tree(
@@ -239,6 +461,7 @@ fn copy_tree(
     destination: &Path,
     reserve_release_controls: bool,
     durable: bool,
+    stage_mode: TreeStageMode,
 ) -> Result<Vec<CapturedFile>> {
     let root = open(
         source,
@@ -256,6 +479,7 @@ fn copy_tree(
 
     let mut state = CaptureState::default();
     copy_payload_directory(
+        source,
         &root,
         "",
         0,
@@ -263,6 +487,7 @@ fn copy_tree(
         destination,
         reserve_release_controls,
         durable,
+        stage_mode,
     )?;
     let reopened = open(
         source,
@@ -275,7 +500,9 @@ fn copy_tree(
     Ok(state.files)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_payload_directory(
+    source_root: &Path,
     directory: &OwnedFd,
     relative: &str,
     depth: usize,
@@ -283,6 +510,7 @@ fn copy_payload_directory(
     destination: &Path,
     reserve_release_controls: bool,
     durable: bool,
+    stage_mode: TreeStageMode,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         bail!("release payload exceeds maximum depth of {MAX_DEPTH}");
@@ -322,6 +550,7 @@ fn copy_payload_directory(
         if metadata.is_dir() {
             fs::create_dir(&target)?;
             copy_payload_directory(
+                source_root,
                 &child,
                 &child_path,
                 depth + 1,
@@ -329,9 +558,27 @@ fn copy_payload_directory(
                 destination,
                 reserve_release_controls,
                 durable,
+                stage_mode,
             )?;
         } else if metadata.is_file() {
-            copy_payload_regular(child, &child_path, &target, state, durable)?;
+            let should_link = match stage_mode {
+                TreeStageMode::CopyAll => false,
+                TreeStageMode::LinkReadOnlyImmutable => is_read_only(metadata.mode()),
+                TreeStageMode::LinkSurfaceImmutable => {
+                    is_read_only(metadata.mode()) && is_immutable_surface_path(&child_path)
+                }
+            };
+            if should_link {
+                stage_immutable_regular(
+                    child,
+                    &source_root.join(&child_path),
+                    &child_path,
+                    &target,
+                    state,
+                )?;
+            } else {
+                copy_payload_regular(child, &child_path, &target, state, durable)?;
+            }
         } else {
             bail!("release payload contains a symlink or special file: {child_path}");
         }
@@ -348,6 +595,42 @@ fn copy_payload_directory(
     assert_directory_entries(directory, &names)
 }
 
+fn stage_immutable_regular(
+    handle: OwnedFd,
+    source_path: &Path,
+    relative: &str,
+    target: &Path,
+    state: &mut CaptureState,
+) -> Result<()> {
+    let mut source = File::from(handle);
+    let snapshot = FileSnapshot::of(&source)?;
+    if !is_read_only(snapshot.mode) || !state.identities.insert(snapshot.identity) {
+        bail!("release payload contains a writable or aliased file: {relative}");
+    }
+    let mut digest = Sha256::new();
+    let copied = std::io::copy(&mut source, &mut DigestWriter(&mut digest))?;
+    if copied != snapshot.size || FileSnapshot::of(&source)? != snapshot {
+        bail!("release payload file changed during staging: {relative}");
+    }
+    let sha256 = Sha256Digest::parse(&format!("sha256:{:x}", digest.finalize()))?;
+    link_or_copy(source_path, target)?;
+
+    let after = FileSnapshot::of(&source)?;
+    if after.identity != snapshot.identity
+        || after.size != snapshot.size
+        || after.modified_seconds != snapshot.modified_seconds
+        || after.modified_nanoseconds != snapshot.modified_nanoseconds
+    {
+        bail!("release payload file changed during hardlink staging: {relative}");
+    }
+    state.files.push(CapturedFile {
+        path: BundlePath::parse(relative)?,
+        size_bytes: snapshot.size,
+        sha256,
+    });
+    Ok(())
+}
+
 fn copy_payload_regular(
     handle: OwnedFd,
     relative: &str,
@@ -357,7 +640,9 @@ fn copy_payload_regular(
 ) -> Result<()> {
     let mut source = File::from(handle);
     let snapshot = FileSnapshot::of(&source)?;
-    if snapshot.links != 1 || !state.identities.insert(snapshot.identity) {
+    if (snapshot.links != 1 && !is_read_only(snapshot.mode))
+        || !state.identities.insert(snapshot.identity)
+    {
         bail!("release payload contains a linked or aliased file: {relative}");
     }
     let mut destination = std::fs::OpenOptions::new()
@@ -472,7 +757,8 @@ fn capture_directory(
 fn capture_regular(handle: OwnedFd, relative: &str, state: &mut CaptureState) -> Result<()> {
     let mut file = File::from(handle);
     let metadata = file.metadata()?;
-    if metadata.nlink() != 1 {
+    let is_control = matches!(relative, "release-plan.json" | "release-manifest.json");
+    if metadata.nlink() != 1 && (is_control || !is_read_only(metadata.mode())) {
         bail!("bundle regular file must have one link: {relative}");
     }
     let snapshot = FileSnapshot::of(&file)?;
@@ -651,6 +937,74 @@ mod tests {
         fs::write(source.path().join("artifact"), b"payload")?;
         symlink("artifact", source.path().join("alias"))?;
         assert!(copy_surface_tree(source.path(), &parent.path().join("linked")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn link_or_copy_shares_read_only_inodes_and_never_clobbers() -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = tempdir()?;
+        let source = root.path().join("artifact.nar.zst");
+        fs::write(&source, b"immutable-payload")?;
+        let dest = root.path().join("staged.nar.zst");
+
+        super::link_or_copy(&source, &dest)?;
+        let src_meta = fs::metadata(&source)?;
+        let dst_meta = fs::metadata(&dest)?;
+        assert_eq!(src_meta.ino(), dst_meta.ino());
+        assert_eq!(src_meta.dev(), dst_meta.dev());
+        assert_eq!(src_meta.nlink(), 2);
+        assert!(super::is_read_only(dst_meta.mode()));
+
+        // Existing destination is never overwritten.
+        assert!(super::link_or_copy(&source, &dest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stage_payload_tree_hardlinks_read_only_artifacts_and_copies_controls() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let root = tempdir()?;
+        let source = root.path().join("payload");
+        fs::create_dir_all(source.join("packages"))?;
+        fs::create_dir_all(source.join("evidence"))?;
+        let nar = source.join("packages/pkg.nar.zst");
+        fs::write(&nar, b"nar-bytes")?;
+        fs::set_permissions(&nar, fs::Permissions::from_mode(0o444))?;
+        let evidence = source.join("evidence/build-report.json");
+        fs::write(&evidence, b"{\"ok\":true}")?;
+
+        let bundle_dir = root.path().join("bundle");
+        let staged = super::stage_payload_tree(&source, &bundle_dir)?;
+        assert_eq!(staged.len(), 2);
+
+        // Read-only NAR shares the same inode across payload and bundle.
+        assert_eq!(
+            fs::metadata(&nar)?.ino(),
+            fs::metadata(bundle_dir.join("packages/pkg.nar.zst"))?.ino()
+        );
+        // Writable control JSON remains a single-link copy so control_file accepts it.
+        assert_eq!(
+            fs::metadata(bundle_dir.join("evidence/build-report.json"))?.nlink(),
+            1
+        );
+        assert!(
+            super::control_file(&bundle_dir.join("evidence/build-report.json"), "evidence").is_ok()
+        );
+
+        // Adding bundle controls makes capture::bundle accept the read-only hardlinked NAR.
+        control_files(&bundle_dir)?;
+        let captured = bundle(&bundle_dir)?;
+        assert_eq!(captured.files.len(), 3);
+
+        // An intra-tree alias to the same read-only NAR is still rejected.
+        fs::hard_link(
+            bundle_dir.join("packages/pkg.nar.zst"),
+            bundle_dir.join("packages/dup.nar.zst"),
+        )?;
+        assert!(bundle(&bundle_dir).is_err());
         Ok(())
     }
 }

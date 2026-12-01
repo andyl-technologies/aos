@@ -1,20 +1,20 @@
-//! Per-device tests for the in-process device test harness (CS-IO-6).
+//! Per-device tests for the in-process device test harness.
 //!
-//! These exercise the harness of spec §15.7 / §15.8 against all three I/O
-//! sub-nodes — block, 9p, and the network link — proving, per device:
+//! These exercise the harness against all three I/O sub-nodes — block, 9p, and
+//! the network link — proving, per device:
 //!
-//! - **run-twice determinism** ([IO-28]): two independent constructions driven
-//!   through the same script yield byte-identical responses + delivery icounts;
-//! - **divergence localization** ([IO-28], [INV-10]): a deliberately perturbed
-//!   run is localized to its FIRST differing record/field deterministically;
-//! - **device-visible state** ([IO-27]): the harness lets a test assert the
-//!   overlay/dirty set (block), the fid table (9p), and the in-flight count
-//!   (link) after a run;
-//! - **idle-vs-busy-poll equivalence** ([IO-29]): one big `advance_to` and many
+//! - **run-twice determinism**: two independent constructions driven through
+//!   the same script yield byte-identical responses + delivery icounts;
+//! - **divergence localization**: a deliberately perturbed run is localized to
+//!   its FIRST differing record/field deterministically;
+//! - **device-visible state**: the harness lets a test assert the overlay/dirty
+//!   set (block), the fid table (9p), and the in-flight count (link) after a
+//!   run;
+//! - **idle-vs-busy-poll equivalence**: one big `advance_to` and many
 //!   single-icount advances produce identical deliveries at identical icounts.
 //!
-//! The §15.8 busy-poll spike conclusion is asserted from the documented
-//! [`BUSY_POLL_SPIKE`] constant ([IO-30]).
+//! The busy-poll spike conclusion is asserted from the documented
+//! [`BUSY_POLL_SPIKE`] constant.
 
 #![forbid(unsafe_code)]
 // crucible-lint: allow panic-shortcut -- test fixture construction must fail loudly.
@@ -80,7 +80,7 @@ fn block_run_twice_is_byte_identical() {
 #[test]
 fn block_harness_exposes_device_visible_state() {
     // Drive the script once through a single harness and assert the overlay and
-    // dirty set the write produced ([IO-27]).
+    // dirty set the write produced.
     let mut h = block_harness();
     use crucible_device::HarnessDevice;
     h.apply_request(0, &BlockRequest::write(1, 4096, vec![0xAB; 256]))
@@ -97,7 +97,7 @@ fn block_harness_exposes_device_visible_state() {
     );
     assert!(
         overlay.dirty_pages().contains(&4096),
-        "the written page must be dirty ([IO-7])"
+        "the written page must be dirty"
     );
     assert_eq!(h.device().length(), 12_288, "get-length is the base size");
 }
@@ -106,8 +106,8 @@ fn block_harness_exposes_device_visible_state() {
 fn block_divergence_localizes_first_differing_payload_byte() {
     // A baseline run reads the written page (all 0xAB at offset 4096); the
     // perturbed run reads the untouched base page at offset 0 (whose first byte
-    // is 0x00 from the base pattern). Their read-back payloads differ at byte 0,
-    // and the divergence must localize to the read record's first byte ([IO-28]).
+    // is 0x00 from the base pattern). Their read-back payloads differ at byte
+    // 0, and the divergence must localize to the read record's first byte.
     //
     // The read completes before the write acknowledgement, so it is record 0.
     let baseline = block_script();
@@ -362,7 +362,7 @@ fn ninep_harness_exposes_fid_table_state() {
         }
     }
     // After version+attach+walk, the fid table holds fid 1 (root) and fid 2
-    // (bin/tool), and the negotiated msize is the clamped 4096 ([IO-27], [IO-19]).
+    // (bin/tool), and the negotiated msize is the clamped 4096.
     let fids: Vec<u32> = h.device().server().fids().keys().copied().collect();
     assert_eq!(fids, vec![1, 2], "fid table must hold the walked fids");
     assert_eq!(h.device().server().msize(), 4096);
@@ -600,7 +600,7 @@ fn link_idle_equals_busy_poll() {
 }
 
 // =========================================================================
-// Cross-cutting: divergence helper sanity + the §15.8 spike conclusion
+// Cross-cutting: divergence helper sanity + the busy-poll spike conclusion
 // =========================================================================
 
 #[test]
@@ -621,7 +621,7 @@ fn compare_logs_identical_when_equal_and_localizes_length_mismatch() {
 
 #[test]
 fn busy_poll_spike_conclusion_is_recorded() {
-    // The §15.8 spike result ([IO-30]): completion exactness holds under both
+    // The busy-poll spike result: completion exactness holds under both
     // idle and busy-poll, busy-poll is a performance concern only, and any
     // mitigation must preserve exactness. Assert the recorded conclusion matches
     // the documented finding field-for-field.

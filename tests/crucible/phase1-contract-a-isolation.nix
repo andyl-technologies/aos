@@ -8,7 +8,6 @@
   contractA = builtins.readFile ../../crates/crucible/crucible-determinism/src/contract_a.rs;
   contractATests = builtins.readFile ../../crates/crucible/crucible-determinism/tests/contract_a.rs;
   simCargo = builtins.readFile ../../crates/crucible/crucible-determinism/Cargo.toml;
-  determinismContract = builtins.readFile ../../docs/rfcs/0010-crucible/04-determinism-contract.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
@@ -174,20 +173,10 @@
         needle = "time";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/04-determinism-contract.md" determinismContract [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase1 exposes Contract A isolation check";
         needle = "contractAIsolation = import ./phase1-contract-a-isolation.nix";
-      }
-      {
-        label = "layer0 gate lists T-DET-7";
-        needle = "\"T-DET-7\"";
-      }
-      {
-        label = "layer0 gate lists T-DET-28";
-        needle = "\"T-DET-28\"";
       }
       {
         label = "layer0 gate depends on Contract A isolation";
@@ -261,7 +250,6 @@ in
             PASS
             check=checks.crucible.phase1.contractAIsolation
             gate=gate:layer0-determinism
-            tasks=T-DET-7,T-DET-28
             driver=crucible_determinism::contract_a::ContractADriver
             inputs=icount-stamped-recorded-list
             live_scheduler_transport=false

@@ -266,7 +266,7 @@ in {
       client.succeed(
           "mkdir -p ${serverStoreRoot}/store ${serverStoreRoot}/var/nix/db && "
           "AOS_ROOT=${serverStoreRoot} HOME=/tmp USER=relfleet "
-          "${pkgs.aos.apm}/bin/apm install ${pkg.name} --registry relreg",
+          "${pkgs.aos.apm}/bin/apm install --yes ${pkg.name} --registry relreg",
           timeout=240,
       )
       # The path was absent in step 1; its presence proves the NAR transferred

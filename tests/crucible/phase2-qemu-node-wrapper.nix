@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuNodeWrapper",
-  taskIds ? ["T-QEMU-3"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -13,34 +12,24 @@
     entry = ../../crates/crucible/crucible-qemu-host/src/node.rs;
     siblingTests = true;
   };
-  qemuSpec = builtins.readFile ../../docs/rfcs/0010-crucible/10-qemu-integration.md;
+  qemuSpec = builtins.readFile ../../docs/engineering/crucible/qemu-integration.md;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/10-qemu-integration.md" qemuSpec [
+    failuresFor "docs/engineering/crucible/qemu-integration.md" qemuSpec [
       {
-        label = "T-QEMU-3 completion note names QemuNode";
-        needle = "Completed as the `QemuNode`";
+        label = "QemuNode backend";
+        needle = "`QemuNode` (`crates/crucible/crucible-qemu-host/src/node.rs`) implements the";
       }
       {
-        label = "T-QEMU-3 completion note names private child ownership";
-        needle = "private `std::process::Child` handle";
+        label = "private child ownership";
+        needle = "`std::process::Child` handle and is the only owner allowed to signal";
       }
       {
-        label = "T-QEMU-3 completion note names shutdown ladder";
-        needle = "runs scheduler shutdown through the existing";
-      }
-      {
-        label = "T-QEMU-3 completion note preserves fd-passing follow-up";
-        needle = "die-with-host behavior remain tracked by";
-      }
-      {
-        label = "T-QEMU-3 completion note preserves quantum-flow follow-up";
-        needle = "concrete per-quantum shmem implementation";
+        label = "shutdown ladder";
+        needle = "shutdown runs the escalation ladder against the owned";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-host/src/lib.rs" qemuLib [
@@ -363,7 +352,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             check_scope=task-level
             related_gates=gate:scheduler-liveness,gate:control-responsive,gate:abi-conformance,gate:layer1-injection
             rust_test=crucible_qemu_host::node
@@ -371,7 +359,7 @@ in
             channels=plugin-ipc-control,shmem-hot-path,qmp-machine-control
             hot_path=shared-memory-only
             backend_interface=synchronous
-            spawn_fd_passing=covered-by-T-QEMU-7
+            spawn_fd_passing=covered-by-qemuSpawnFdPassing
             per_quantum_flow=shared-memory-start-poll-finish
             child_process_tool=coreutils-sleep
             RESULT

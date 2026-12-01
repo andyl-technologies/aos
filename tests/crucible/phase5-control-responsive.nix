@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase5.gates.controlResponsive",
-  taskIds ? ["T-HARN-15"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
@@ -30,7 +29,6 @@
   gateTargetNix = builtins.readFile ./phase1-gate-target-mapping.nix;
   defaultChecks = builtins.readFile ./default.nix;
   protocolShutdownEscalation = builtins.readFile ./phase2-protocol-shutdown-escalation.nix;
-  harnessTesting = builtins.readFile ../../docs/rfcs/0010-crucible/24-determinism-harness-testing.md;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -44,13 +42,7 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/24-determinism-harness-testing.md" harnessTesting [
-      {
-        label = "T-HARN-15 completion note";
-        needle = "Completed by `checks.crucible.phase5.gates.controlResponsive`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-control-api/src/lib.rs" apiLib [
+    failuresFor "crates/crucible/crucible-control-api/src/lib.rs" apiLib [
       {
         label = "control-responsive module";
         needle = "pub mod control_responsive;";
@@ -422,7 +414,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             gate=gate:control-responsive
             backend=crucible-sim-double-adapter
             real_qemu_required=false

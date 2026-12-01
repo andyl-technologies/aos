@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
-use std::io::{Read as _, Write};
+use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -50,7 +50,6 @@ use super::resolve::{ResolvedClosure, collect_unique_metas, resolve_multiple};
 use super::store::{closure_paths, create_gc_roots, filter_missing};
 use super::sysroot_lock::{self, IgnoreSysrootLock};
 use super::verify::verify_downloads;
-use crate::error::PackageError;
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
 use aos_nar::info as narinfo;
@@ -319,7 +318,7 @@ async fn run_inner(
             .collect()
     };
 
-    // Trust-graph totality (RFC-0005 §2.6): seed the context from the WHOLE
+    // Trust-graph totality: seed the context from the WHOLE
     // graph closure of each root (every reachable member, including
     // anonymous non-package store paths), so a stripped or partial graph
     // fails loudly and every byte that gets imported is enforced - not just
@@ -416,7 +415,7 @@ async fn run_inner(
 
     // Step 7: Prompt for confirmation (unless --yes).
     if !yes && !config.settings.assume_yes {
-        confirm(printer)?;
+        crate::confirm::confirm()?;
     }
 
     // Step 8: Download missing NARs.
@@ -437,7 +436,7 @@ async fn run_inner(
         downloaded_count = results.len();
 
         // Verify downloads against each path's source-registry store/ graph
-        // map (RFC-0005), falling back to narinfo hashes for legacy
+        // map, falling back to narinfo hashes for legacy
         // registries. Closure totality was already enforced above.
         printer.step(4, 7, "Verifying downloads...");
         verify_downloads(&results, &trust_ctx, printer)?;
@@ -1731,26 +1730,6 @@ pub fn copy_roots_for_upgrade(
     }
 
     Ok(())
-}
-
-/// Prompt for confirmation.  Returns `Err(UserCancelled)` on "n".
-pub(crate) fn confirm(printer: &Printer) -> Result<()> {
-    printer.plain("Do you want to continue? [Y/n] ");
-
-    // Flush stderr since the prompt goes there via `plain`.
-    let _ = std::io::stderr().flush();
-
-    let mut input = String::new();
-    std::io::stdin()
-        .read_line(&mut input)
-        .context("reading user input")?;
-
-    let trimmed = input.trim().to_lowercase();
-    if trimmed.is_empty() || trimmed == "y" || trimmed == "yes" {
-        Ok(())
-    } else {
-        Err(PackageError::UserCancelled.into())
-    }
 }
 
 /// Format a byte size as a human-readable string.

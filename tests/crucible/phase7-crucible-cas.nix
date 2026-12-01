@@ -2,9 +2,8 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.crucibleCas",
-  taskIds ? ["T-PKG-17"],
 }: let
-  packagingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/26-packaging-aos-integration.md;
+  packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
   workspaceManifest = builtins.fromTOML (builtins.readFile ../../crates/Cargo.toml);
   packageInventory = import ../../pkgs/tools/crucible/_packages.nix;
   casManifest = builtins.fromTOML (builtins.readFile ../../crates/crucible/crucible-store/Cargo.toml);
@@ -27,14 +26,10 @@
     dependencyNames;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
+    failuresFor "docs/engineering/crucible/packaging.md" packagingDoc [
       {
-        label = "T-PKG-17 completion note";
-        needle = "Completed by `checks.crucible.phase7.crucibleCas`";
-      }
-      {
-        label = "crucible-cas evidence";
-        needle = "`crucible-cas`";
+        label = "crucible-store CAS crate";
+        needle = "Crucible-owned `crucible-store` crate";
       }
     ]
     ++ failuresFor "crates/Cargo.toml" (builtins.readFile ../../crates/Cargo.toml) [
@@ -70,7 +65,7 @@
     ++ failuresFor "crates/crucible/crucible-store/src/lib.rs" casSource [
       {
         label = "crate-level standalone docs";
-        needle = "no dependency on RFC-0007 `ratchet` crates";
+        needle = "intentionally has no\n//! dependency on the `ratchet` crates";
       }
       {
         label = "content hash type";
@@ -155,7 +150,7 @@
         needle = "use aos_nix";
       }
     ]
-    ++ map (name: "crates/crucible/crucible-store/Cargo.toml: forbidden RFC-0007 dependency ${name}")
+    ++ map (name: "crates/crucible/crucible-store/Cargo.toml: forbidden ratchet dependency ${name}")
     forbiddenDependencyNames;
 in
   if failures != []
@@ -177,11 +172,10 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             crate=crucible-cas
             store_interface=put,get,has
             invalidation=dependency-gated-content-hash
-            standalone_from_rfc_0007=true
+            standalone_from_ratchet=true
             RESULT
           '';
         }

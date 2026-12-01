@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.shmemHandoffFutex",
-  taskIds ? ["T-SHM-8" "T-SHM-9" "T-SHM-10"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -12,10 +11,8 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-shmem/tests/advance_ceiling_handoff.rs;
   };
-  shmemSpec = builtins.readFile ../../docs/rfcs/0010-crucible/13-shmem-abi.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -178,8 +175,6 @@
         needle = "off_linux_futex_syscalls_compile_to_noops";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/13-shmem-abi.md" shmemSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes shmem handoff/futex check";
@@ -252,7 +247,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:layer1-injection
             gate=gate:abi-conformance
             rust_tests=crucible_qemu_shmem::advance_ceiling_handoff

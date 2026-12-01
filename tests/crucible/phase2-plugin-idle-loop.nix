@@ -2,8 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuPluginIdleLoop",
-  taskIds ? [],
-  openTaskIds ? ["T-PLUG-5"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -27,11 +25,9 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-shmem/src/shmem/region.rs;
   };
-  pluginSpec = builtins.readFile ../../docs/rfcs/0010-crucible/12-qemu-plugin.md;
+  pluginSpec = builtins.readFile ../../docs/engineering/crucible/qemu-plugin.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -59,14 +55,10 @@
     forbiddenIdlePathApis;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/12-qemu-plugin.md" pluginSpec [
+    failuresFor "docs/engineering/crucible/qemu-plugin.md" pluginSpec [
       {
-        label = "T-PLUG-5 narrowed live evidence gap";
-        needle = "T-PLUG-5 remains open for direct live evidence of the futex park";
-      }
-      {
-        label = "idle callback hot loop text";
-        needle = "idle (HLT/WFI) callback hot loop";
+        label = "idle hot loop type";
+        needle = "`PluginIdleHotLoop`";
       }
       {
         label = "no busy spin text";
@@ -314,8 +306,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=partial
             idle_loop=publish-park-authorized-jump-inject-republish
             wake_sources=exact-timer,inbound-delivery,scheduler-ceiling

@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuQuantumShmem",
-  taskIds ? ["T-QEMU-12"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -24,26 +23,17 @@
       builtins.replaceStrings ["\n#[cfg(test)]"] ["@@CFGTEST@@"] quantumLib
     )
   );
-  qemuSpec = builtins.readFile ../../docs/rfcs/0010-crucible/10-qemu-integration.md;
+  qemuSpec = builtins.readFile ../../docs/engineering/crucible/qemu-integration.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/10-qemu-integration.md" qemuSpec [
+    failuresFor "docs/engineering/crucible/qemu-integration.md" qemuSpec [
       {
-        label = "completion note names shmem hot path";
-        needle = "shared-memory hot path";
-      }
-      {
-        label = "completion note points to completed injection contract";
-        needle = "device-I/O freeze semantics are completed by";
-      }
-      {
-        label = "completion note preserves async follow-up";
-        needle = "real-time async wait remains tracked by";
+        label = "shmem hot path";
+        needle = "The per-quantum shared-memory hot path";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-host/src/lib.rs" qemuLib [
@@ -289,7 +279,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             attr_path=${attrPath}
-            tasks=${taskList}
             qemu_36=implemented
             qemu_quantum_hot_path=shared-memory-only
             ceiling_cycle=report-current-icount,set-max-advance,futex-wake,observe-report

@@ -70,14 +70,7 @@ impl PackageUpdateRunV1 {
                 bail!("candidate commit uses another Git object format");
             }
         }
-        if !self.branch.starts_with("dplecki/upgrade-")
-            || self.branch.len() > 160
-            || !self.branch.bytes().all(|byte| {
-                byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'-' | b'/' | b'.')
-            })
-        {
+        if !is_valid_maintenance_branch(&self.branch) {
             bail!("maintenance run branch violates repository policy");
         }
         let worktree = Path::new(&self.worktree);
@@ -96,6 +89,78 @@ impl PackageUpdateRunV1 {
         }
         Ok(())
     }
+}
+
+/// Validates a configured maintenance branch namespace prefix.
+///
+/// Valid prefixes use lowercase ASCII alphanumeric characters, `-`, `_`, `.`,
+/// and `/`, end with `/`, do not start with `/`, and contain no `..` or `//`
+/// segments.
+///
+/// # Errors
+///
+/// Returns an error describing the violation when `prefix` does not satisfy
+/// the repository branch-prefix contract.
+pub fn validate_branch_prefix(prefix: &str) -> Result<()> {
+    if prefix.is_empty()
+        || prefix.len() > 64
+        || prefix.starts_with('/')
+        || !prefix.ends_with('/')
+        || prefix.contains("..")
+        || prefix.contains("//")
+        || !prefix.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'-' | b'_' | b'.' | b'/')
+        })
+    {
+        bail!(
+            "invalid maintenance branch prefix '{prefix}': must use lowercase ASCII letters, digits, '-', '_', '.', or '/', end with '/', and omit leading '/' or '..'"
+        );
+    }
+
+    let trimmed = prefix.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed
+            .split('/')
+            .any(|segment| segment.is_empty() || segment.starts_with('.') || segment.ends_with('.'))
+    {
+        bail!(
+            "invalid maintenance branch prefix '{prefix}': path segments must be non-empty and must not start or end with '.'"
+        );
+    }
+
+    Ok(())
+}
+
+/// Reports whether `branch` matches `<namespace>/upgrade-<slug>` policy.
+#[must_use]
+pub fn is_valid_maintenance_branch(branch: &str) -> bool {
+    if branch.is_empty()
+        || branch.len() > 160
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.contains("..")
+        || branch.contains("//")
+        || !branch.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'-' | b'_' | b'/' | b'.')
+        })
+    {
+        return false;
+    }
+
+    let Some((namespace, leaf)) = branch.rsplit_once('/') else {
+        return false;
+    };
+    let prefix = format!("{namespace}/");
+    if validate_branch_prefix(&prefix).is_err() {
+        return false;
+    }
+
+    leaf.strip_prefix("upgrade-")
+        .is_some_and(|slug| !slug.is_empty())
 }
 
 /// Records one bounded source transfer used by deterministic materialization.
@@ -457,7 +522,10 @@ impl GateResultsV1 {
         for result in &self.results {
             if result.gate_id.is_empty()
                 || !ids.insert(result.gate_id.as_str())
-                || result.argv.first().map(String::as_str) != Some("aos")
+                || !matches!(
+                    result.argv.first().map(String::as_str),
+                    Some("aos" | "nix-build")
+                )
                 || result.argv.len() > 16
                 || result.log_bytes > 8 * 1024 * 1024
             {
@@ -503,5 +571,30 @@ mod tests {
         };
         assert!(run.validate().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn branch_prefix_and_maintenance_branch_validation_support_generic_namespaces() {
+        assert!(validate_branch_prefix("alice/").is_ok());
+        assert!(validate_branch_prefix("alice_dev/team.1/").is_ok());
+        assert!(validate_branch_prefix("dplecki/").is_ok());
+
+        assert!(validate_branch_prefix("").is_err());
+        assert!(validate_branch_prefix("alice").is_err());
+        assert!(validate_branch_prefix("/alice/").is_err());
+        assert!(validate_branch_prefix("Alice/").is_err());
+        assert!(validate_branch_prefix("alice/../bob/").is_err());
+        assert!(validate_branch_prefix("alice//bob/").is_err());
+        assert!(validate_branch_prefix("alice /").is_err());
+
+        assert!(is_valid_maintenance_branch("alice/upgrade-zlib-1-3-2"));
+        assert!(is_valid_maintenance_branch("team_a/sub/upgrade-curl-8-12"));
+        assert!(is_valid_maintenance_branch("dplecki/upgrade-fixture"));
+
+        assert!(!is_valid_maintenance_branch("feature/unsafe"));
+        assert!(!is_valid_maintenance_branch("upgrade-zlib-1-3-2"));
+        assert!(!is_valid_maintenance_branch("alice/upgrade-"));
+        assert!(!is_valid_maintenance_branch("/alice/upgrade-zlib"));
+        assert!(!is_valid_maintenance_branch("alice/../upgrade-zlib"));
     }
 }

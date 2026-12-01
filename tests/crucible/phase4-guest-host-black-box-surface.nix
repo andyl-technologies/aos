@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.guestHostBlackBoxSurface",
-  taskIds ? ["T-GHC-1"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -11,27 +10,12 @@
   trigger = import ./_crucible-trigger-source.nix {inherit lib;};
   model = import ./_crucible-model-source.nix {inherit lib;};
   surfaceTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/guest_host_black_box_surface.rs;
-  guestHostDoc = builtins.readFile ../../docs/rfcs/0010-crucible/16-guest-host-channel.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/16-guest-host-channel.md" guestHostDoc [
-      {
-        label = "T-GHC-1 completion note";
-        needle = "Completed by `checks.crucible.phase4.guestHostBlackBoxSurface`";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "guest-host phase4 task range";
-        needle = "Guest↔host channel + optional agent";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/trigger.rs" trigger [
+    failuresFor "crates/crucible/crucible-engine/src/trigger.rs" trigger [
       {
         label = "black-box observation enum";
         needle = "pub enum BlackBoxObservationKind";
@@ -164,10 +148,6 @@
         label = "phase4 black-box surface attr path";
         needle = "checks.crucible.phase4.guestHostBlackBoxSurface";
       }
-      {
-        label = "phase4 black-box surface task id";
-        needle = "taskIds = [\"T-GHC-1\"]";
-      }
     ]
     ++ forbiddenFor "crates/crucible/crucible-engine/tests/guest_host_black_box_surface.rs" surfaceTest [
       {
@@ -251,7 +231,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             surface=network,disk-9p,console-serial,qmp-state,run-outcome,crash-hang,basic-block-coverage
             determinism_class=observational
             RESULT

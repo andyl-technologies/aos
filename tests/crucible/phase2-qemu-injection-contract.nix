@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuInjectionContract",
-  taskIds ? ["T-QEMU-13"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -47,21 +46,20 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-plugin/src/network_rx.rs;
   };
-  qemuSpec = builtins.readFile ../../docs/rfcs/0010-crucible/10-qemu-integration.md;
+  qemuSpec = builtins.readFile ../../docs/engineering/crucible/qemu-integration.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/10-qemu-integration.md" qemuSpec [
+    failuresFor "docs/engineering/crucible/qemu-integration.md" qemuSpec [
       {
-        label = "completion note names injection contract";
-        needle = "QEMU-level injection-contract enforcement";
+        label = "QEMU-level injection contract";
+        needle = "enforces the injection contract at the QEMU level";
       }
       {
-        label = "completion note names device I/O freeze";
+        label = "device I/O freeze observations";
         needle = "freeze observations";
       }
     ]
@@ -392,7 +390,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             attr_path=${attrPath}
-            tasks=${taskList}
             qemu_37=exact-delivery-total-order-with-canonical-backpressure-retry
             qemu_38=device-io-freeze-observed-through-node-slot
             exact_delivery=authorized-at-delivery-icount

@@ -36,7 +36,7 @@
   cutoverRecipe = pkgs.writeTextFile {
     name = "hub-native-operations-cutover-recipe";
     destination = "/recipe.json";
-    text = builtins.readFile ../../docs/rfcs/0012-hub-surface-topology/hub-topology-cutover-bundle-generation-v1.fixture.json;
+    text = builtins.readFile ../../crates/cli/aos-cli/hub-topology-cutover/hub-topology-cutover-bundle-generation-v1.fixture.json;
   };
 in
   testing.mkVMTest {
@@ -303,15 +303,73 @@ in
       }
       refresh_token
 
+      reviewed_action_depth() {
+        case "$1:$2:$3:$4" in
+          cache:gc:policy:set|cache:gc:jobs:retry|cache:gc:jobs:abandon)
+            echo 4
+            ;;
+          org:project:create|org:project:delete|\
+          org:webhook:create|org:webhook:delete|\
+          org:topology-defaults:set|org:topology-defaults:clear|\
+          instance:topology-defaults:set|instance:topology-defaults:clear|\
+          registry:mirror:set|registry:mirror:sync|registry:mirror:remove|\
+          registry:cache-stack:add|registry:cache-stack:move|registry:cache-stack:remove|\
+          cache:retention:set|cache:retention:remove|cache:retention:refresh|cache:retention:refresh-all|\
+          cache:root:create|cache:root:delete|\
+          cache:lease:renew|cache:lease:revoke|\
+          cache:population:set|cache:population:run|cache:population:remove|\
+          cache:coverage:validate|cache:coverage:repair|\
+          binding:credential:set|binding:credential:rotate|binding:credential:validate|\
+          domain:dns:configure|domain:certificate:configure|\
+          placement:drain:cancel|placement:promotion:cancel|\
+          network-policy:revision:activate|network-policy:revision:retire)
+            echo 3
+            ;;
+          *)
+            echo 2
+            ;;
+        esac
+      }
+
       reviewed() {
         refresh_token
         label=$1
         shift
+        depth=$(reviewed_action_depth "$1" "$2" "$3" "$4")
+        a1=$1; a2=$2; a3=; a4=
+        case "$depth" in
+          4) a3=$3; a4=$4; shift 4 ;;
+          3) a3=$3; shift 3 ;;
+          *) shift 2 ;;
+        esac
+        wait_flag=0
+        timeout_val=
+        n=$#
+        i=0
+        while [ "$i" -lt "$n" ]; do
+          arg=$1
+          shift
+          i=$((i + 1))
+          case "$arg" in
+            --wait)
+              wait_flag=1
+              ;;
+            --timeout)
+              timeout_val=$1
+              shift
+              i=$((i + 1))
+              ;;
+            *)
+              set -- "$@" "$arg"
+              ;;
+          esac
+        done
         plan_file="/tmp/$label-plan.json"
         apply_file="/tmp/$label-apply.json"
-        if ! ${pkgs.aos}/bin/aos --json hub "$@" \
+        if ! ${pkgs.aos}/bin/aos --json hub \
+          "$a1" "$a2" ''${a3:+"$a3"} ''${a4:+"$a4"} plan "$@" \
           --hub "$hub_url" --token "$token" \
-          --plan --idempotency-key "$label-plan" >"$plan_file"; then
+          --idempotency-key "$label-plan" >"$plan_file"; then
           ${pkgs.coreutils}/bin/cat "$plan_file" >&2
           ${pkgs.coreutils}/bin/cat /tmp/aos-hub.log >&2
           return 1
@@ -320,10 +378,17 @@ in
         plan_id=$(${pkgs.jq}/bin/jq -er .data.plan.plan_id "$plan_file")
         confirm_hash=$(${pkgs.jq}/bin/jq -er .data.plan.confirmation_hash "$plan_file")
         refresh_token
-        if ! ${pkgs.aos}/bin/aos --json hub "$@" \
-          --hub "$hub_url" --token "$token" \
+        set -- --hub "$hub_url" --token "$token" \
           --plan-id "$plan_id" --confirm-hash "$confirm_hash" --yes \
-          --idempotency-key "$label-apply" >"$apply_file" 2>&1; then
+          --idempotency-key "$label-apply"
+        if [ "$wait_flag" = 1 ]; then
+          set -- "$@" --wait
+        fi
+        if [ -n "$timeout_val" ]; then
+          set -- "$@" --timeout "$timeout_val"
+        fi
+        if ! ${pkgs.aos}/bin/aos --json hub \
+          "$a1" "$a2" ''${a3:+"$a3"} ''${a4:+"$a4"} apply "$@" >"$apply_file" 2>&1; then
           ${pkgs.coreutils}/bin/cat "$apply_file" >&2
           ${pkgs.coreutils}/bin/cat /tmp/aos-hub.log >&2
           return 1
@@ -398,12 +463,21 @@ in
         label=$1
         pattern=$2
         shift 2
+        depth=$(reviewed_action_depth "$1" "$2" "$3" "$4")
+        a1=$1; a2=$2; a3=; a4=
+        case "$depth" in
+          4) a3=$3; a4=$4; shift 4 ;;
+          3) a3=$3; shift 3 ;;
+          *) shift 2 ;;
+        esac
         plan_file="/tmp/$label-expected-plan.json"
-        hub_cli "$@" --plan --idempotency-key "$label-plan" >"$plan_file"
+        hub_cli "$a1" "$a2" ''${a3:+"$a3"} ''${a4:+"$a4"} plan "$@" \
+          --idempotency-key "$label-plan" >"$plan_file"
         plan_id=$(${pkgs.jq}/bin/jq -er .data.plan.plan_id "$plan_file")
         confirm_hash=$(${pkgs.jq}/bin/jq -er .data.plan.confirmation_hash "$plan_file")
         output="/tmp/$label-expected-apply-error.json"
-        if hub_cli "$@" --plan-id "$plan_id" --confirm-hash "$confirm_hash" \
+        if hub_cli "$a1" "$a2" ''${a3:+"$a3"} ''${a4:+"$a4"} apply \
+          --plan-id "$plan_id" --confirm-hash "$confirm_hash" \
           --yes --idempotency-key "$label-apply" >"$output" 2>&1; then
           echo "$label apply unexpectedly succeeded" >&2
           ${pkgs.coreutils}/bin/cat "$output" >&2
@@ -751,20 +825,20 @@ in
           and (.data.warnings | any(contains("no signed consumer-cache entries")))' \
         /tmp/cache-stack-validation-empty.json >/dev/null
       expect_hub_error cache-stack-url-scheme 'http or https' \
-        registry cache-stack add operations/maintenance \
-        --url ftp://cache.example.test --plan
+        registry cache-stack add plan operations/maintenance \
+        --url ftp://cache.example.test --idempotency-key cache-stack-url-scheme
       expect_hub_error cache-stack-url-credentials \
         'credentials, query, or fragment' \
-        registry cache-stack add operations/maintenance \
-        --url https://user@cache.example.test --plan
+        registry cache-stack add plan operations/maintenance \
+        --url https://user@cache.example.test --idempotency-key cache-stack-url-credentials
       expect_hub_error cache-stack-url-query \
         'credentials, query, or fragment' \
-        registry cache-stack add operations/maintenance \
-        --url 'https://cache.example.test?tenant=operations' --plan
+        registry cache-stack add plan operations/maintenance \
+        --url 'https://cache.example.test?tenant=operations' --idempotency-key cache-stack-url-query
       expect_hub_error cache-stack-url-fragment \
         'credentials, query, or fragment' \
-        registry cache-stack add operations/maintenance \
-        --url 'https://cache.example.test#unsigned' --plan
+        registry cache-stack add plan operations/maintenance \
+        --url 'https://cache.example.test#unsigned' --idempotency-key cache-stack-url-fragment
       reviewed cache-stack-external-add registry cache-stack add \
         operations/maintenance --url https://cache-a.example.test \
         --if-version "$cache_stack_version" >/tmp/cache-stack-external-add.json
@@ -945,16 +1019,15 @@ in
         /tmp/placement-presence-sample.json >/dev/null
       expect_hub_error placement-equivalence-distinct \
         'different physical object identities' \
-        placement-equivalence confirm \
+        placement-equivalence confirm plan \
         registry:operations/maintenance primary secondary \
         --if-a-version "$primary_version" --if-b-version "$secondary_version" \
-        --if-version "$primary_version" --plan \
         --idempotency-key placement-equivalence-distinct
       hub_cli placement-equivalence list registry:operations/maintenance \
         --page-size 1 >/tmp/placement-equivalence-list.json
       expect_hub_error placement-equivalence-remove-missing 'not.?found' \
-        placement-equivalence remove equivalence:00000000000000000000000000000000 \
-        --if-version 1 --plan \
+        placement-equivalence remove plan equivalence:00000000000000000000000000000000 \
+        --if-version 1 \
         --idempotency-key placement-equivalence-remove-missing
 
       reviewed placement-policy-create placement-policy create \
@@ -1002,8 +1075,8 @@ in
         registry:operations/maintenance transient \
         --if-version "$transient_version" >/tmp/placement-transient-remove.json
       expect_hub_error placement-promotion-cancel-ready \
-        'no unconfirmed promotion' placement promotion cancel \
-        registry:operations/maintenance --if-version 1 --plan \
+        'no unconfirmed promotion' placement promotion cancel plan \
+        registry:operations/maintenance --if-version 1 \
         --idempotency-key placement-promotion-cancel-ready
 
       echo '==> Exercise surface inventory, topology, and resolution explanation'
@@ -1116,7 +1189,7 @@ in
       cache_gc_version=$(${pkgs.jq}/bin/jq -er \
         '.data.generation.resource_version' \
         /tmp/cache-gc-policy-before-refresh-all.json)
-      reviewed cache-retention-refresh-all cache retention refresh \
+      reviewed cache-retention-refresh-all cache retention refresh-all \
         operations/build-cache --if-version "$cache_gc_version" \
         --wait --timeout 2m >/tmp/cache-retention-refresh-all.json
 
@@ -1211,8 +1284,9 @@ in
         --if-version "$population_version" >/tmp/cache-population-remove.json
       expect_hub_error cache-retention-remove-stale \
         'retention subscription resource version is stale' \
-        cache retention remove operations/build-cache \
-        --registry operations/maintenance --if-version "$retention_version"
+        cache retention remove plan operations/build-cache \
+        --registry operations/maintenance --if-version "$retention_version" \
+        --idempotency-key cache-retention-remove-stale
       hub_cli cache retention list operations/build-cache \
         >/tmp/cache-retention-list-current.json
       retention_version=$(${pkgs.jq}/bin/jq -er \
@@ -1250,21 +1324,23 @@ in
 
       expect_hub_error cache-gc-missing-retained-inventory \
         'retained root.*is absent from the active cache inventory' \
-        cache gc plan create operations/build-cache
+        cache gc plan operations/build-cache \
+        --idempotency-key cache-gc-missing-retained-inventory
 
       reviewed cache-gc-control-create cache create operations/gc-control-cache \
         --name 'GC control qualification cache' --visibility private \
         --nix-priority 40 --compression zstd --mass-query enabled \
         >/tmp/cache-gc-control-create.json
       hub_cli_into /tmp/cache-gc-control-bootstrap-plan.json \
-        cache gc plan create operations/gc-control-cache
+        cache gc plan operations/gc-control-cache \
+        --idempotency-key cache-gc-control-bootstrap-plan
       gc_control_bootstrap_plan_id=$(${pkgs.jq}/bin/jq -er \
         '.data.plan.plan_id' /tmp/cache-gc-control-bootstrap-plan.json)
       hub_cli_into /tmp/cache-gc-control-bootstrap-plan-show.json \
         cache gc plan show operations/gc-control-cache \
         "$gc_control_bootstrap_plan_id"
       hub_cli_into /tmp/cache-gc-control-ack-plan.json \
-        cache gc first-sweep plan-acknowledgement \
+        cache gc first-sweep plan \
         operations/gc-control-cache \
         --gc-plan-id "$gc_control_bootstrap_plan_id" \
         --idempotency-key cache-gc-control-first-sweep-plan
@@ -1273,18 +1349,19 @@ in
       gc_control_ack_hash=$(${pkgs.jq}/bin/jq -er \
         '.data.plan.confirmation_hash' /tmp/cache-gc-control-ack-plan.json)
       hub_cli_into /tmp/cache-gc-control-acknowledge.json \
-        cache gc first-sweep acknowledge operations/gc-control-cache \
-        --ack-plan-id "$gc_control_ack_plan_id" \
+        cache gc first-sweep apply \
+        --plan-id "$gc_control_ack_plan_id" \
         --confirm-hash "$gc_control_ack_hash" \
         --idempotency-key cache-gc-control-first-sweep-apply --yes
 
       hub_cli_into /tmp/cache-gc-run-plan.json \
-        cache gc plan create operations/gc-control-cache
+        cache gc plan operations/gc-control-cache \
+        --idempotency-key cache-gc-run-plan
       gc_run_plan_id=$(${pkgs.jq}/bin/jq -er \
         '.data.plan.plan_id' /tmp/cache-gc-run-plan.json)
       gc_run_hash=$(${pkgs.jq}/bin/jq -er \
         '.data.plan.confirmation_hash' /tmp/cache-gc-run-plan.json)
-      hub_cli cache gc run operations/gc-control-cache \
+      hub_cli cache gc apply \
         --plan-id "$gc_run_plan_id" --confirm-hash "$gc_run_hash" \
         --idempotency-key cache-gc-run --yes \
         >/tmp/cache-gc-run.json
@@ -1308,8 +1385,8 @@ in
         cache gc jobs retry operations/gc-control-cache missing-job \
         --if-version 0
       expect_hub_error cache-gc-job-abandon-missing 'not found' \
-        cache gc jobs abandon operations/gc-control-cache missing-job \
-        --if-version absent --plan --idempotency-key missing-job-abandon
+        cache gc jobs abandon plan operations/gc-control-cache missing-job \
+        --if-version absent --idempotency-key missing-job-abandon
 
       reviewed cache-eviction-placement-create placement add \
         cache:operations/gc-control-cache eviction-target \
@@ -1328,7 +1405,7 @@ in
         /tmp/cache-placement-eviction-plan.json)
       eviction_plan_hash=$(${pkgs.jq}/bin/jq -er .data.plan.confirmation_hash \
         /tmp/cache-placement-eviction-plan.json)
-      hub_cli placement eviction run --plan-id "$eviction_plan_id" \
+      hub_cli placement eviction apply --plan-id "$eviction_plan_id" \
         --confirm-hash "$eviction_plan_hash" --yes \
         --idempotency-key cache-placement-eviction-run \
         >/tmp/cache-placement-eviction-run.json
@@ -1413,8 +1490,8 @@ in
       hub_cli instance topology-defaults show >/tmp/instance-topology-defaults.json
       reviewed instance-topology-clear instance topology-defaults clear --domain \
         >/tmp/instance-topology-clear.json
-      hub_cli instance topology-defaults set --domain domain:missing \
-        --plan --idempotency-key instance-topology-set-plan \
+      hub_cli instance topology-defaults set plan --domain domain:missing \
+        --idempotency-key instance-topology-set-plan \
         >/tmp/instance-topology-set-plan.json
       ${pkgs.jq}/bin/jq -e '.data.plan.plan_id != ""' \
         /tmp/instance-topology-set-plan.json >/dev/null
@@ -1603,10 +1680,10 @@ in
         >/tmp/network-policy-revision-two.json
       network_revision_two_version=$(resource_version /tmp/network-policy-revision-two.json)
       expect_hub_error network-policy-activate-unverified 'verified staged' \
-        network-policy revision activate \
+        network-policy revision activate plan \
         operations-allowlist@2 --mode overlap --default-for-new-plans yes \
         --if-version "$network_revision_two_version" \
-        --plan --idempotency-key network-policy-activate-unverified
+        --idempotency-key network-policy-activate-unverified
       hub_cli network-policy revision show operations-allowlist@1 \
         >/tmp/network-policy-revision-one.json
       network_revision_one_version=$(resource_version /tmp/network-policy-revision-one.json)
@@ -1680,17 +1757,17 @@ in
         --if-version "$route_version" >/tmp/route-enable.json
       route_version=$(resource_version /tmp/route-enable.json)
       expect_hub_error route-canonical-unreconciled 'ready|reconciled|canonical' \
-        route canonical registry:operations/maintenance operations-route \
-        --audience web --if-version "$route_version" --plan \
+        route canonical plan registry:operations/maintenance operations-route \
+        --audience web --if-version "$route_version" \
         --idempotency-key route-canonical-unreconciled
       reviewed route-disable route disable operations-route \
         --if-version "$route_version" >/tmp/route-disable.json
       route_version=$(resource_version /tmp/route-disable.json)
       expect_hub_error route-replace-disabled 'must be enabled' \
-        route replace operations-route \
+        route replace plan operations-route \
         --endpoint operations-endpoint --endpoint-generation 2 \
         --base-path /maintenance-v2 --mode hub-proxy --placement primary \
-        --serves web --access public --if-version "$route_version" --plan \
+        --serves web --access public --if-version "$route_version" \
         --idempotency-key route-replace-disabled
       reviewed route-reenable route enable operations-route \
         --if-version "$route_version" >/tmp/route-reenable.json
@@ -1734,8 +1811,8 @@ in
       hub_cli gateway show operations-gateway >/tmp/gateway-before-enable.json
       gateway_enable_version=$(resource_version /tmp/gateway-before-enable.json)
       expect_hub_error gateway-enable-unreconciled 'reconciled and ready' \
-        gateway enable operations-gateway --if-version "$gateway_enable_version" \
-        --plan --idempotency-key gateway-enable-unreconciled
+        gateway enable plan operations-gateway --if-version "$gateway_enable_version" \
+        --idempotency-key gateway-enable-unreconciled
       hub_cli gateway show operations-gateway >/tmp/gateway-before-disable.json
       gateway_disable_version=$(resource_version /tmp/gateway-before-disable.json)
       reviewed gateway-disable gateway disable operations-gateway \
@@ -1991,7 +2068,7 @@ in
         /tmp/webhooks-empty.json >/dev/null
 
       echo '==> Exercise audit and instance configuration reads'
-      if ! ${pkgs.aos}/bin/aos --json hub org audit list \
+      if ! ${pkgs.aos}/bin/aos --json hub org audit list operations \
         --hub "$hub_url" --token "$token" --page-size 10 \
         >/tmp/audit.json 2>/tmp/audit.err; then
         ${pkgs.coreutils}/bin/cat /tmp/audit.json >&2

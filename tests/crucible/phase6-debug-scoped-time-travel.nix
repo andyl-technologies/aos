@@ -2,14 +2,12 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.debugScopedTimeTravel",
-  taskIds ? ["T-DBG-5"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  debugDoc = builtins.readFile ../../docs/rfcs/0010-crucible/36-time-travel-debugging.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
+  timeTravelPage = builtins.readFile ../../docs/engineering/crucible/time-travel-debugging.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   engineLib = import ./_rust-module-source.nix {
     inherit lib;
@@ -17,8 +15,6 @@
   };
   timeTravelTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_debug_time_travel.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -32,11 +28,7 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/36-time-travel-debugging.md" debugDoc [
-      {
-        label = "T-DBG-5 completion note";
-        needle = "Completed by `checks.crucible.phase6.debugScopedTimeTravel`";
-      }
+    failuresFor "docs/engineering/crucible/time-travel-debugging.md" timeTravelPage [
       {
         label = "checkpoint stride wording";
         needle = "--checkpoint-stride";
@@ -44,12 +36,6 @@
       {
         label = "thin replay default wording";
         needle = "thin/replay";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "T-DBG-5 plan summary";
-        needle = "`T-DBG-5` is green through `checks.crucible.phase6.debugScopedTimeTravel`";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
@@ -200,10 +186,6 @@
         needle = "debugScopedTimeTravel = greenBeforeAdvance";
       }
       {
-        label = "explicit task id";
-        needle = "taskIds = [\"T-DBG-5\"]";
-      }
-      {
         label = "debug time-travel raw dependency";
         needle = "phase6.debugTimeTravel.rawGate";
       }
@@ -295,7 +277,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:debug-scoped-time-travel
             per_node=icount-scoped-other-nodes-untouched
             whole_world=prefix-fork-minus-divergence

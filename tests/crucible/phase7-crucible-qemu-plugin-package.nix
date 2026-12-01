@@ -2,9 +2,7 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.crucibleQemuPluginPackage",
-  taskIds ? ["T-PKG-7"],
 }: let
-  packagingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/26-packaging-aos-integration.md;
   pluginPackageNix = builtins.readFile ../../pkgs/emulation/crucible-qemu-plugin.nix;
   qemuPackageNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
   cruciblePackageNix = builtins.readFile ../../pkgs/tools/crucible/crucible.nix;
@@ -44,13 +42,7 @@
   );
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
-      {
-        label = "T-PKG-7 completion note";
-        needle = "Completed by `checks.crucible.phase7.crucibleQemuPluginPackage`";
-      }
-    ]
-    ++ failuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginPackageNix [
+    failuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginPackageNix [
       {
         label = "AOS cargo package builder";
         needle = "mkCargoPackage {";
@@ -241,7 +233,6 @@ in
 
       QEMU_PLUGIN_API_VERSION = qemuPluginApiVersion;
       SHMEM_ABI_VERSION = shmemAbiVersion;
-      TASK_IDS = builtins.concatStringsSep "," taskIds;
       ATTR_PATH = attrPath;
       passthru = {
         pluginPackage = pkgs.crucible-qemu-plugin;
@@ -258,7 +249,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=$ATTR_PATH
-            tasks=$TASK_IDS
             package=crucible-qemu-plugin
             package_passthru=pkgs.crucible-qemu-plugin
             qemu_package_passthru=pkgs.qemu-crucible

@@ -13,7 +13,6 @@
     (builtins.readFile ../../crates/crucible/crucible-qemu-shmem/src/shmem/delivery_errors.rs)
   ];
   lookaheadTest = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/lookahead_gate.rs;
-  determinismContract = builtins.readFile ../../docs/rfcs/0010-crucible/04-determinism-contract.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
@@ -103,8 +102,6 @@
         needle = "pub struct AdvanceCeiling {\n    current_icount: u64,\n    pub max_advance_icount: u64";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/04-determinism-contract.md" determinismContract [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase1 exposes lookahead gate check";
@@ -122,7 +119,7 @@
     ${lib.optionalString (campaignComposition != null) ''
       grep -Fxq 'campaign_mode=${campaignComposition.mode}' "$s4_result"
       grep -Fxq \
-        'campaign_configuration_identity=${campaignComposition.system.config.aos.services.crucibleCampaign._runtimeIdentity}' \
+        'campaign_configuration_identity=${campaignComposition.system.config.aos.crucible.campaign._runtimeIdentity}' \
         "$s4_result"
       grep -Fxq \
         'campaign_toplevel=${campaignComposition.system.config.system.build.toplevel}' \
@@ -141,7 +138,6 @@
     cat > "$out/result" <<'RESULT'
     PASS
     check=checks.crucible.phase1.lookaheadGate
-    tasks=T-DET-12
     crate=crucible-shmem
     lookahead_helper=authorize_advance_ceiling
     late_delivery_helper=validate_frame_delivery_is_future

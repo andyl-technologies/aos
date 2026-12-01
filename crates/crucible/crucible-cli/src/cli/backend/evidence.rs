@@ -96,11 +96,11 @@ pub(crate) fn validate_backend_execution_evidence(
     plan: &BackendSelectionPlan,
     evidence: &BackendExecutionEvidence,
 ) -> Result<(), CliError> {
-    if evidence.proves_t_cli_3(plan) {
+    if evidence.matches_selected_route(plan) {
         Ok(())
     } else {
         Err(CliError::Backend(
-            "executed backend identity does not match the selected RFC-0010 route".to_string(),
+            "executed backend identity does not match the selected route".to_string(),
         ))
     }
 }

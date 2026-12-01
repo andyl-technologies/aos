@@ -2,10 +2,9 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.crucibleFleetStore",
-  taskIds ? ["T-PKG-21"],
   dependencies ? [],
 }: let
-  packagingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/26-packaging-aos-integration.md;
+  packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
   casSource =
     builtins.readFile ../../crates/crucible/crucible-store/src/lib.rs
     + builtins.readFile ../../crates/crucible/crucible-store/src/cas/tests.rs;
@@ -27,11 +26,7 @@
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
-      {
-        label = "T-PKG-21 completion note";
-        needle = "Completed by `checks.crucible.phase7.crucibleFleetStore`";
-      }
+    failuresFor "docs/engineering/crucible/packaging.md" packagingDoc [
       {
         label = "fleet store package name";
         needle = "`pkgs.crucible-fleet-store`";
@@ -40,8 +35,6 @@
         label = "distributed fleet surface name";
         needle = "`checks.fleet.crucible-distributed-continuous-exploration`";
       }
-    ]
-    ++ forbiddenFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
     ]
     ++ failuresFor "crates/crucible/crucible-store/src/lib.rs" casSource [
       {
@@ -152,10 +145,6 @@
         label = "fleet visibility marker";
         needle = "fleet_visible=true";
       }
-      {
-        label = "DCE shared store task marker";
-        needle = "dce_task=T-DCE-1";
-      }
     ]
     ++ (
       if hasNativeGrepBuildDep
@@ -232,7 +221,7 @@
     ]
     ++ forbiddenFor "default.nix" rootDefault [
       {
-        label = "KVM requirement on T-PKG-21 fleet surface";
+        label = "KVM requirement on fleet-store surface";
         needle = ''requiredSystemFeatures = [ "kvm" ]'';
       }
     ]
@@ -300,7 +289,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             package=pkgs.crucible-fleet-store
             fleet_check_surface=checks.fleet.crucible-distributed-continuous-exploration
             dag_store_backend=SharedDagStore

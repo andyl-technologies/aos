@@ -41,7 +41,8 @@ pub(super) async fn doctor(printer: &Printer, access: &HubAccessArgs) -> Result<
 
     // 1. Local stored profiles and expiry status.
     let profiles = match crate::commands::hub_auth::list_profiles() {
-        Ok(profiles) => {
+        Ok(inventory) => {
+            let profiles = inventory.profiles;
             if profiles.is_empty() && access.token.is_none() {
                 checks.push(DoctorCheck {
                     name: "local_profile",
@@ -50,10 +51,9 @@ pub(super) async fn doctor(printer: &Printer, access: &HubAccessArgs) -> Result<
                     remediation: Some("run `aos hub login --hub <URL>` or set AOS_HUB and AOS_TOKEN".to_string()),
                 });
             } else {
-                let active_origin = profiles
-                    .iter()
-                    .find(|p| p.active)
-                    .map(|p| p.origin.as_str())
+                let active_origin = inventory
+                    .active_origin
+                    .as_deref()
                     .unwrap_or("none");
                 let expiring = profiles
                     .iter()

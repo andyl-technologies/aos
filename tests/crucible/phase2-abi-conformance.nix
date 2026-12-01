@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.abiConformance",
-  taskIds ? ["T-HARN-17" "T-API-11" "T-API-12" "T-PAT-8"],
   dependencies ? [],
   campaignComposition ? null,
 }: let
@@ -21,7 +20,7 @@
   campaignRuntimeIdentity =
     if campaignSystem == null
     then null
-    else campaignSystem.config.aos.services.crucibleCampaign._runtimeIdentity;
+    else campaignSystem.config.aos.crucible.campaign._runtimeIdentity;
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
@@ -43,12 +42,7 @@
   apiRpcAbi = builtins.readFile ../../crates/crucible/crucible-control-api/src/rpc_abi.rs;
   apiRpcGolden = builtins.readFile ../../crates/crucible/crucible-control-api/src/rpc_abi/golden.rs;
   apiGateTest = builtins.readFile ../../crates/crucible/crucible-control-api/tests/gate_abi_conformance.rs;
-  harnessSpec = builtins.readFile ../../docs/rfcs/0010-crucible/24-determinism-harness-testing.md;
-  apiSpec = builtins.readFile ../../docs/rfcs/0010-crucible/21-api.md;
-  patternsSpec = builtins.readFile ../../docs/rfcs/0010-crucible/29-patterns-and-sketches.md;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -357,20 +351,10 @@
         needle = "rpc_golden_vector_negative_control_detects_wire_drift";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/24-determinism-harness-testing.md" harnessSpec [
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/21-api.md" apiSpec [
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/29-patterns-and-sketches.md" patternsSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes ABI conformance check";
         needle = "abiConformance = import ./phase2-abi-conformance.nix";
-      }
-      {
-        label = "phase2 gate passes task IDs";
-        needle = "taskIds = [\"T-HARN-17\" \"T-API-11\" \"T-API-12\" \"T-PAT-8\"]";
       }
     ];
 in
@@ -603,7 +587,6 @@ in
               cat > "$out/result" <<'RESULT'
               PASS
               check=${attrPath}
-              tasks=${taskList}
               gate=gate:abi-conformance
               shmem_vectors=generated-header,layout-fixture,spsc-structure-aware,spsc-snapshot-byte-codec
               protocol_vectors=hello,hello-ack,setup-payload,setup-ack,quit
@@ -616,7 +599,7 @@ in
               zero_test_guards=exact-count-and-canonical-owner
               version_bump_rule=shmem+protocol+rpc-golden-corpora
               rpc_exact_version_rejection=true
-              reference_client_scope=implemented-T-API-13
+              reference_client_scope=implemented
               RESULT
             '';
           }

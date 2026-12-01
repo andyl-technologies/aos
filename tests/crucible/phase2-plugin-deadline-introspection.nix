@@ -2,8 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuPluginDeadlineIntrospection",
-  taskIds ? [],
-  openTaskIds ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -29,11 +27,9 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-plugin/src/idle_loop.rs;
   };
-  pluginSpec = builtins.readFile ../../docs/rfcs/0010-crucible/12-qemu-plugin.md;
+  pluginSpec = builtins.readFile ../../docs/engineering/crucible/qemu-plugin.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -60,18 +56,14 @@
     deadlinePathForbiddenApis;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/12-qemu-plugin.md" pluginSpec [
+    failuresFor "docs/engineering/crucible/qemu-plugin.md" pluginSpec [
       {
-        label = "T-PLUG-6 production-flight completion";
-        needle = "Completed by `checks.crucible.phase2.qemuPluginDeadlineIntrospection`";
-      }
-      {
-        label = "required plugin export wording";
-        needle = "required plugin export";
+        label = "required deadline export";
+        needle = "`ExactDeadlineError::CapabilityUnavailable`";
       }
       {
         label = "registration-time fail-loud wording";
-        needle = "fail loudly during callback";
+        needle = "fails registration with";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-plugin/src/lib.rs" pluginLib [
@@ -319,8 +311,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=partial
             deadline_symbol=qemu_plugin_clock_deadline_ps
             clock_source=QEMU_CLOCK_VIRTUAL

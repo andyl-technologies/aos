@@ -444,6 +444,7 @@ struct CacheMultipartAdapter<'a> {
     backend: &'a dyn CacheBackend,
     path: &'a str,
     sha256: Option<&'a str>,
+    preferred_chunk_size: Option<u64>,
     journal: Option<crate::upload_resume::ResumeJournal>,
     checkpoint: std::sync::Mutex<Option<crate::upload_resume::Checkpoint>>,
 }
@@ -485,10 +486,20 @@ impl MultipartBackend for CacheMultipartAdapter<'_> {
                 });
             }
         }
-        let (session, part_size) = self
+        let (session, backend_part_size) = self
             .backend
             .initiate_multipart(self.path, size, self.sha256)
             .await?;
+        let part_size = self
+            .preferred_chunk_size
+            .filter(|preferred| *preferred > 0)
+            .map_or(backend_part_size, |preferred| {
+                if backend_part_size == 0 {
+                    preferred
+                } else {
+                    preferred.min(backend_part_size)
+                }
+            });
         let checkpoint = crate::upload_resume::Checkpoint {
             upload_id: session.clone(),
             part_size,
@@ -616,6 +627,14 @@ pub(crate) async fn upload_multipart_source(
             return Ok(());
         }
     }
+    let transfer_opts = backend.transfer_options();
+    let preferred_chunk_size = transfer_opts.chunk_size.filter(|value| *value > 0);
+    let min_part_size = preferred_chunk_size.map_or(MIN_MULTIPART_PART_SIZE as u64, |chunk| {
+        chunk.min(MIN_MULTIPART_PART_SIZE as u64)
+    });
+    let max_part_size = preferred_chunk_size.map_or(MAX_MULTIPART_PART_SIZE as u64, |chunk| {
+        chunk.max(MAX_MULTIPART_PART_SIZE as u64)
+    });
     let adapter = CacheMultipartAdapter {
         backend,
         path,
@@ -623,6 +642,7 @@ pub(crate) async fn upload_multipart_source(
             .as_ref()
             .map(|(_, digest)| digest.as_str())
             .or(sha256),
+        preferred_chunk_size,
         journal,
         checkpoint: std::sync::Mutex::new(None),
     };
@@ -635,11 +655,7 @@ pub(crate) async fn upload_multipart_source(
             PART_CONCURRENCY
         })
         .with_maximum_in_flight_bytes(MAX_MULTIPART_WINDOW_BYTES as u64)
-        .with_part_limits(
-            MIN_MULTIPART_PART_SIZE as u64,
-            MAX_MULTIPART_PART_SIZE as u64,
-            MAX_MULTIPART_PARTS as u32,
-        )
+        .with_part_limits(min_part_size, max_part_size, MAX_MULTIPART_PARTS as u32)
         .with_failure_policy(if namespace.is_some() {
             MultipartFailurePolicy::Preserve
         } else {

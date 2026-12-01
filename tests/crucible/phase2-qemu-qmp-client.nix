@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuQmpClient",
-  taskIds ? ["T-QEMU-4"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -14,22 +13,21 @@
     entry = ../../crates/crucible/crucible-qemu-host/src/qmp.rs;
   };
   qmpTest = builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/qmp.rs;
-  qemuSpec = builtins.readFile ../../docs/rfcs/0010-crucible/10-qemu-integration.md;
+  qemuSpec = builtins.readFile ../../docs/engineering/crucible/qemu-integration.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/10-qemu-integration.md" qemuSpec [
+    failuresFor "docs/engineering/crucible/qemu-integration.md" qemuSpec [
       {
-        label = "QEMU-19 typed QMP client requirement";
-        needle = "**[QEMU-19]** The host MUST provide a typed QMP client";
+        label = "typed QMP client";
+        needle = "`QmpClient<S>` is a typed client";
       }
       {
-        label = "QEMU-20 version-nine checkpoint requirement";
-        needle = "Production checkpoints MUST capture and restore complete\n  version-nine state";
+        label = "patched exact checkpoint commands";
+        needle = "Exact checkpoints use the patched";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-host/Cargo.toml" qemuCargo [
@@ -260,7 +258,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             check_scope=task-level
             related_gates=gate:control-responsive,gate:replay-oracle,gate:content-address
             rust_test=crucible_qemu_host::qmp

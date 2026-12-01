@@ -1,10 +1,10 @@
 use crucible_engine::DebugCliSurfaceContract;
 
 #[test]
-fn debug_cli_surface_contract_covers_t_dbg_8_policy() {
-    let contract = DebugCliSurfaceContract::rfc0010();
+fn debug_cli_surface_contract_covers_policy() {
+    let contract = DebugCliSurfaceContract::canonical();
 
-    assert!(contract.proves_t_dbg_8());
+    assert!(contract.satisfies_debug_surface_contract());
     assert!(contract.coordinate_flags.contains(&"--at"));
     assert!(contract.coordinate_flags.contains(&"--at-event"));
     assert!(contract.coordinate_flags.contains(&"--at-failure"));
@@ -33,12 +33,12 @@ fn debug_cli_surface_contract_covers_t_dbg_8_policy() {
 
 #[test]
 fn debug_cli_surface_contract_rejects_symbol_server() {
-    let mut with_symbol_server = DebugCliSurfaceContract::rfc0010();
+    let mut with_symbol_server = DebugCliSurfaceContract::canonical();
     with_symbol_server.symbol_resolution.crucible_symbol_server = true;
     assert!(
         !with_symbol_server
             .symbol_resolution
             .proves_no_crucible_symbol_server()
     );
-    assert!(!with_symbol_server.proves_t_dbg_8());
+    assert!(!with_symbol_server.satisfies_debug_surface_contract());
 }

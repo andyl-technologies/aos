@@ -2,14 +2,18 @@
 //!
 //! A thin dispatcher: it resolves the cache backend from the `--to` /
 //! `--from` URL (`file://`, `http://`, `s3://`, `sftp://`), converts the
-//! shared authentication flags into `aos_nix_cache::backend::AuthOptions`,
-//! and hands off to the matching `aos_nix_cache::run_*` function, which does
-//! the actual closure computation and transfers.
+//! shared authentication and transfer flags into
+//! `aos_nix_cache::backend::{AuthOptions, TransferOptions}`, and hands off to
+//! the matching `aos_nix_cache::run_*` function, which does the actual closure
+//! computation and transfers.
 
-use anyhow::Result;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
 
 use aos_cli_ui::output::Printer;
-use aos_nix_cache::backend::{self, AuthOptions};
+use aos_nix_cache::backend::{self, AuthOptions, TransferOptions};
+use aos_nix_cache::bandwidth;
 use aos_registry_format::consumer::validate_platform_name;
 
 use crate::cli::{CacheAuthArgs, CacheCmd};
@@ -18,9 +22,9 @@ use crate::cli::{CacheAuthArgs, CacheCmd};
 ///
 /// # Errors
 ///
-/// Returns an error if the cache URL cannot be resolved to a backend or
-/// if the delegated `aos-nix-cache` operation fails (evaluation, transfer,
-/// or authentication).
+/// Returns an error if any transfer option fails validation, if the cache URL
+/// cannot be resolved to a backend, or if the delegated `aos-nix-cache`
+/// operation fails (evaluation, transfer, or authentication).
 pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
     match cmd {
         CacheCmd::Push {
@@ -33,15 +37,20 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             jobs,
             max_bandwidth,
             batch_threshold,
+            chunk_size,
+            buffer_size,
+            connect_timeout,
+            min_speed,
             compression,
             compression_level,
             dry_run,
             auth,
-            ..
         } => {
             validate_target(target.as_deref())?;
             let auth_opts = auth_from_args(auth);
-            let backend = backend::from_url(to, &auth_opts).await?;
+            let transfer_opts =
+                parse_transfer_options(Some(chunk_size), buffer_size, *connect_timeout, min_speed)?;
+            let backend = backend::from_url_with_options(to, &auth_opts, &transfer_opts).await?;
             aos_nix_cache::run_push(
                 printer,
                 backend.as_ref(),
@@ -68,13 +77,17 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             target,
             jobs,
             max_bandwidth,
+            buffer_size,
+            connect_timeout,
+            min_speed,
             dry_run,
             auth,
-            ..
         } => {
             validate_target(target.as_deref())?;
             let auth_opts = auth_from_args(auth);
-            let backend = backend::from_url(from, &auth_opts).await?;
+            let transfer_opts =
+                parse_transfer_options(None, buffer_size, *connect_timeout, min_speed)?;
+            let backend = backend::from_url_with_options(from, &auth_opts, &transfer_opts).await?;
             aos_nix_cache::run_pull(
                 printer,
                 backend.as_ref(),
@@ -99,7 +112,6 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             jobs,
             dry_run,
             auth,
-            ..
         } => {
             validate_target(target.as_deref())?;
             let auth_opts = auth_from_args(auth);
@@ -125,7 +137,6 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             expr,
             target,
             auth,
-            ..
         } => {
             validate_target(target.as_deref())?;
             let auth_opts = auth_from_args(auth);
@@ -144,6 +155,40 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
     }
 }
 
+/// Parses CLI transfer tuning flags into [`TransferOptions`].
+fn parse_transfer_options(
+    chunk_size: Option<&str>,
+    buffer_size: &str,
+    connect_timeout: u64,
+    min_speed: &str,
+) -> Result<TransferOptions> {
+    let chunk_size = chunk_size
+        .map(|raw| {
+            let bytes = bandwidth::parse_size(raw)
+                .with_context(|| format!("invalid --chunk-size '{raw}'"))?;
+            anyhow::ensure!(bytes > 0, "--chunk-size must be greater than zero");
+            Ok::<_, anyhow::Error>(bytes)
+        })
+        .transpose()?;
+
+    let buffer_bytes = bandwidth::parse_size(buffer_size)
+        .with_context(|| format!("invalid --buffer-size '{buffer_size}'"))?;
+    anyhow::ensure!(buffer_bytes > 0, "--buffer-size must be greater than zero");
+    let buffer_size = usize::try_from(buffer_bytes).with_context(|| {
+        format!("--buffer-size '{buffer_size}' exceeds platform addressable size")
+    })?;
+
+    let min_speed = bandwidth::parse_bandwidth(min_speed)
+        .with_context(|| format!("invalid --min-speed '{min_speed}'"))?;
+
+    Ok(TransferOptions {
+        chunk_size,
+        buffer_size: Some(buffer_size),
+        connect_timeout: Some(Duration::from_secs(connect_timeout)),
+        min_speed: Some(min_speed),
+    })
+}
+
 /// Validates an optional Nix target selected for cache evaluation.
 fn validate_target(target: Option<&str>) -> Result<()> {
     if let Some(target) = target {
@@ -152,8 +197,13 @@ fn validate_target(target: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Convert CLI auth args to [`AuthOptions`].
+/// Convert CLI auth args to [`AuthOptions`], falling back to legacy `AOS_TOKEN`
+/// when neither `--token` nor `AOS_CACHE_TOKEN` was supplied.
 fn auth_from_args(args: &CacheAuthArgs) -> AuthOptions {
+    let token = args
+        .token
+        .clone()
+        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
     AuthOptions {
         hub_origin: None,
         hub_registry: None,
@@ -164,7 +214,7 @@ fn auth_from_args(args: &CacheAuthArgs) -> AuthOptions {
             new_run: args.new_direct_upload_run,
             ..aos_hub_client::DirectUploadOptions::default()
         },
-        token: args.token.clone(),
+        token,
         view: args.view.clone(),
         http_user: args.http_user.clone(),
         http_password: args.http_password.clone(),
@@ -175,5 +225,25 @@ fn auth_from_args(args: &CacheAuthArgs) -> AuthOptions {
         ssh_key: args.ssh_key.clone(),
         ssh_password: args.ssh_password.clone(),
         ssh_ask_pass: args.ssh_ask_pass,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_validates_transfer_options() {
+        let opts = parse_transfer_options(Some("8MB"), "512KB", 25, "20KB/s")
+            .expect("valid transfer options");
+        assert_eq!(opts.chunk_size, Some(8 * 1000 * 1000));
+        assert_eq!(opts.buffer_size, Some(512 * 1000));
+        assert_eq!(opts.connect_timeout, Some(Duration::from_secs(25)));
+        assert_eq!(opts.min_speed, Some(20 * 1000));
+
+        assert!(parse_transfer_options(Some("0"), "256KB", 10, "10KB/s").is_err());
+        assert!(parse_transfer_options(Some("5MB"), "0", 10, "10KB/s").is_err());
+        assert!(parse_transfer_options(Some("bogus"), "256KB", 10, "10KB/s").is_err());
+        assert!(parse_transfer_options(None, "256KB", 10, "not-a-speed").is_err());
     }
 }

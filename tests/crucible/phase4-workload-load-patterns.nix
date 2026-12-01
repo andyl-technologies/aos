@@ -2,18 +2,15 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.workloadLoadPatterns",
-  taskIds ? ["T-WL-4"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  workloadDoc = builtins.readFile ../../docs/rfcs/0010-crucible/33-examples-and-workloads.md;
+  workloadsDoc = builtins.readFile ../../docs/engineering/crucible/workloads.md;
   engineModel = import ./_crucible-model-source.nix {inherit lib;};
   engineLib = builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs;
   loadPatternTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/workload_load_patterns.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -34,22 +31,18 @@
   ];
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/33-examples-and-workloads.md" workloadDoc [
-      {
-        label = "T-WL-4 completion note";
-        needle = "Completed by `checks.crucible.phase4.workloadLoadPatterns`";
-      }
+    failuresFor "docs/engineering/crucible/workloads.md" workloadsDoc [
       {
         label = "load patterns no host-side generator";
         needle = "classic pattern        Crucible mechanism (no host-side generator)";
       }
       {
         label = "StartNode spike mapping documented";
-        needle = "StartNode a baked load-node at a chosen virtual time";
+        needle = "start_node_burst: StartNode a baked load-node";
       }
       {
         label = "fault campaign mapping documented";
-        needle = "correlated partition +";
+        needle = "a fault plan that perturbs several nodes together";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" engineModel [
@@ -202,10 +195,6 @@
         label = "phase4 workload load patterns attr path";
         needle = "checks.crucible.phase4.workloadLoadPatterns";
       }
-      {
-        label = "phase4 workload load patterns task id";
-        needle = "taskIds = [\"T-WL-4\"]";
-      }
     ];
 in
   if failures != []
@@ -314,7 +303,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             load_patterns=steady,spike,cardinality_growth,correlated_failure
             spike_modes=virtual_time_rate,start_node_burst
             load_pattern_delivery=black-box-cmdline

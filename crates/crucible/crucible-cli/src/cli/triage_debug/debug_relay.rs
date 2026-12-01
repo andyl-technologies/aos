@@ -140,15 +140,15 @@ pub(crate) fn plan_debug_invocation(
         verb,
         session_commands,
         engine_operations,
-        surface_contract: crucible_engine::DebugCliSurfaceContract::rfc0010(),
+        surface_contract: crucible_engine::DebugCliSurfaceContract::canonical(),
         owns_debug_state: false,
         raw_gdb_single_step_allowed: false,
         non_canonical_branch_label: (explicit_fork || guest_shell)
             .then(|| "NON-CANONICAL debug branch".to_string()),
     };
-    if !plan.proves_t_dbg_8() {
+    if !plan.satisfies_debug_surface_contract() {
         return Err(CliError::Backend(
-            "debug planner does not satisfy the RFC-0010 debug surface contract".to_string(),
+            "debug planner does not satisfy the debug surface contract".to_string(),
         ));
     }
     Ok(plan)

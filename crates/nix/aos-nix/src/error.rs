@@ -27,7 +27,7 @@ pub enum NixError {
     NixNotFound,
     /// Indicates that the project root could not be located.
     #[error(
-        "cannot find project root (no default.nix found). Set AOS_ROOT or run from within the repository"
+        "cannot find project root (no default.nix found). Set AOS_REPO_ROOT (or AOS_ROOT) or run from within the repository"
     )]
     RootNotFound,
 }

@@ -1,6 +1,8 @@
 //! Handles hub cache commands and their domain-specific request validation.
 
-use crate::cli::{HubCacheCmd, HubCacheObjectsCmd};
+use crate::cli::{
+    HubCacheCmd, HubCacheCreateCmd, HubCacheDeleteCmd, HubCacheObjectsCmd, HubCacheUpdateCmd,
+};
 use crate::commands::hub::cache::gc::cache_gc;
 use crate::commands::hub::cache::integration::{cache_integration, preview_cache_integration};
 use crate::commands::hub::cache::population::{cache_coverage, cache_population};
@@ -8,7 +10,8 @@ use crate::commands::hub::cache::retention::cache_retention;
 use crate::commands::hub::cache::roots::{cache_lease, cache_root};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    delete_topology_resource, new_idempotency_key, topology_mutation, topology_read,
+    apply_delete_topology_resource, plan_delete_topology_resource, topology_apply, topology_plan,
+    topology_read,
 };
 use crate::commands::hub::organization::organization_scope_key;
 use anyhow::{Context as _, Result};
@@ -55,25 +58,59 @@ pub(in crate::commands::hub) async fn cache(
             )
             .await
         }
-        HubCacheCmd::Create {
-            access,
-            cache,
-            name,
-            visibility,
-            nix_priority,
-            compression,
-            mass_query,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if mutation.plan_id.is_some() {
-                return topology_mutation(
+        HubCacheCmd::Create { command } => match command {
+            HubCacheCreateCmd::Plan {
+                request,
+                cache,
+                name,
+                visibility,
+                nix_priority,
+                compression,
+                mass_query,
+                if_version,
+            } => {
+                let owner = qualified_cache_owner(cache)?;
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let owner_scope_key = organization_scope_key(&client, Some(owner)).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanCreateBinaryCache,
+                    &hub_types::PlanBinaryCacheMutationRequest {
+                        stable_id: cache.clone(),
+                        desired: Some(hub_types::BinaryCacheSpec {
+                            slug: cache.clone(),
+                            name: name.clone(),
+                            owner_scope_key,
+                            visibility: visibility.clone(),
+                            nix_priority: *nix_priority,
+                            compression: compression.clone(),
+                            want_mass_query: mass_query == "enabled",
+                        }),
+                        update_mask: vec![
+                            "slug".into(),
+                            "name".into(),
+                            "owner_scope_key".into(),
+                            "visibility".into(),
+                            "nix_priority".into(),
+                            "compression".into(),
+                            "want_mass_query".into(),
+                        ],
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubCacheCreateCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::BinaryCacheResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::CreateBinaryCache,
-                    &hub_types::PlanBinaryCacheMutationRequest::default(),
-                    mutation,
+                    apply,
                     |plan_id, idempotency_key, confirmation_hash| {
                         hub_types::ApplyBinaryCacheMutationRequest {
                             plan_id: plan_id.into(),
@@ -82,84 +119,78 @@ pub(in crate::commands::hub) async fn cache(
                         }
                     },
                 )
-                .await;
+                .await
             }
-            let owner = qualified_cache_owner(cache)?;
-            let owner_scope_key = organization_scope_key(&client, Some(owner)).await?;
-            let name = name
-                .as_ref()
-                .context("cache create requires --name when creating a plan")?;
-            let visibility = visibility
-                .as_ref()
-                .context("cache create requires --visibility when creating a plan")?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyBinaryCacheMutationRequest,
-                hub_types::BinaryCacheResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanCreateBinaryCache,
-                HubTopologyMethod::CreateBinaryCache,
-                &hub_types::PlanBinaryCacheMutationRequest {
-                    stable_id: cache.clone(),
-                    desired: Some(hub_types::BinaryCacheSpec {
-                        slug: cache.clone(),
-                        name: name.clone(),
-                        owner_scope_key,
-                        visibility: visibility.clone(),
-                        nix_priority: *nix_priority,
-                        compression: compression.clone(),
-                        want_mass_query: mass_query == "enabled",
-                    }),
-                    update_mask: vec![
-                        "slug".into(),
-                        "name".into(),
-                        "owner_scope_key".into(),
-                        "visibility".into(),
-                        "nix_priority".into(),
-                        "compression".into(),
-                        "want_mass_query".into(),
-                    ],
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyBinaryCacheMutationRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
-            )
-            .await
-        }
-        HubCacheCmd::Update {
-            access,
-            cache,
-            name,
-            visibility,
-            nix_priority,
-            compression,
-            mass_query,
-            mutation,
-        } => {
-            if mutation.plan_id.is_some() {
-                let client = hub_client(&access.hub, access.token.as_deref()).await?;
-                return topology_mutation::<
-                    _,
-                    hub_types::ApplyBinaryCacheMutationRequest,
-                    hub_types::BinaryCacheResponse,
-                    _,
-                >(
+        },
+        HubCacheCmd::Update { command } => match command {
+            HubCacheUpdateCmd::Plan {
+                request,
+                cache,
+                name,
+                visibility,
+                nix_priority,
+                compression,
+                mass_query,
+                if_version,
+            } => {
+                if name.is_none()
+                    && visibility.is_none()
+                    && nix_priority.is_none()
+                    && compression.is_none()
+                    && mass_query.is_none()
+                {
+                    anyhow::bail!(
+                        "cache update requires --name, --visibility, --nix-priority, --compression, or --mass-query"
+                    );
+                }
+                let mut update_mask = Vec::new();
+                if name.is_some() {
+                    update_mask.push("name".into());
+                }
+                if visibility.is_some() {
+                    update_mask.push("visibility".into());
+                }
+                if nix_priority.is_some() {
+                    update_mask.push("nix_priority".into());
+                }
+                if compression.is_some() {
+                    update_mask.push("compression".into());
+                }
+                if mass_query.is_some() {
+                    update_mask.push("want_mass_query".into());
+                }
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanUpdateBinaryCache,
+                    &hub_types::PlanBinaryCacheMutationRequest {
+                        stable_id: cache.clone(),
+                        desired: Some(hub_types::BinaryCacheSpec {
+                            slug: String::new(),
+                            name: name.clone().unwrap_or_default(),
+                            owner_scope_key: String::new(),
+                            visibility: visibility.clone().unwrap_or_default(),
+                            nix_priority: nix_priority.unwrap_or_default(),
+                            compression: compression.clone().unwrap_or_default(),
+                            want_mass_query: mass_query.as_deref() == Some("enabled"),
+                        }),
+                        update_mask,
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubCacheUpdateCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::BinaryCacheResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::UpdateBinaryCache,
-                    &hub_types::PlanBinaryCacheMutationRequest::default(),
-                    mutation,
+                    apply,
                     |plan_id, idempotency_key, confirmation_hash| {
                         hub_types::ApplyBinaryCacheMutationRequest {
                             plan_id: plan_id.into(),
@@ -168,86 +199,29 @@ pub(in crate::commands::hub) async fn cache(
                         }
                     },
                 )
-                .await;
+                .await
             }
-            if name.is_none()
-                && visibility.is_none()
-                && nix_priority.is_none()
-                && compression.is_none()
-                && mass_query.is_none()
-            {
-                anyhow::bail!(
-                    "cache update requires --name, --visibility, --nix-priority, --compression, or --mass-query"
-                );
-            }
-            let mut update_mask = Vec::new();
-            if name.is_some() {
-                update_mask.push("name".into());
-            }
-            if visibility.is_some() {
-                update_mask.push("visibility".into());
-            }
-            if nix_priority.is_some() {
-                update_mask.push("nix_priority".into());
-            }
-            if compression.is_some() {
-                update_mask.push("compression".into());
-            }
-            if mass_query.is_some() {
-                update_mask.push("want_mass_query".into());
-            }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyBinaryCacheMutationRequest,
-                hub_types::BinaryCacheResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanUpdateBinaryCache,
-                HubTopologyMethod::UpdateBinaryCache,
-                &hub_types::PlanBinaryCacheMutationRequest {
-                    stable_id: cache.clone(),
-                    desired: Some(hub_types::BinaryCacheSpec {
-                        slug: String::new(),
-                        name: name.clone().unwrap_or_default(),
-                        owner_scope_key: String::new(),
-                        visibility: visibility.clone().unwrap_or_default(),
-                        nix_priority: nix_priority.unwrap_or_default(),
-                        compression: compression.clone().unwrap_or_default(),
-                        want_mass_query: mass_query.as_deref() == Some("enabled"),
-                    }),
-                    update_mask,
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyBinaryCacheMutationRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
-            )
-            .await
-        }
-        HubCacheCmd::Delete {
-            access,
-            cache,
-            mutation,
-        } => {
-            delete_topology_resource(
-                printer,
-                access,
+        },
+        HubCacheCmd::Delete { command } => match command {
+            HubCacheDeleteCmd::Plan {
+                request,
                 cache,
-                mutation,
-                HubTopologyMethod::PlanDeleteBinaryCache,
-                HubTopologyMethod::DeleteBinaryCache,
-            )
-            .await
-        }
+                if_version,
+            } => {
+                plan_delete_topology_resource(
+                    printer,
+                    request,
+                    cache,
+                    if_version,
+                    HubTopologyMethod::PlanDeleteBinaryCache,
+                )
+                .await
+            }
+            HubCacheDeleteCmd::Apply(apply) => {
+                apply_delete_topology_resource(printer, apply, HubTopologyMethod::DeleteBinaryCache)
+                    .await
+            }
+        },
         HubCacheCmd::Retention { command } => cache_retention(printer, command).await,
         HubCacheCmd::Root { command } => cache_root(printer, command).await,
         HubCacheCmd::Objects { command } => match command {

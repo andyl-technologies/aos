@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.assertionLifecycle",
-  taskIds ? ["T-ASRT-12"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -10,20 +9,12 @@
   trigger = import ./_crucible-trigger-source.nix {inherit lib;};
   crateRoot = builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs;
   lifecycleTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/assertion_lifecycle.rs;
-  assertionDoc = builtins.readFile ../../docs/rfcs/0010-crucible/18-assertions-properties.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/18-assertions-properties.md" assertionDoc [
-      {
-        label = "T-ASRT-12 completion note";
-        needle = "Completed by `checks.crucible.phase4.assertionLifecycle`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/trigger.rs" trigger [
+    failuresFor "crates/crucible/crucible-engine/src/trigger.rs" trigger [
       {
         label = "passed terminal outcome";
         needle = "HostAssertionOutcomeKind::Passed";
@@ -202,7 +193,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             assertion_lifecycle=true
             RESULT
           '';

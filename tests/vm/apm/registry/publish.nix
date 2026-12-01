@@ -8,7 +8,6 @@
   publishSysrootImage,
   publishSysrootDisk,
   publishSysrootInfo,
-  publishSysrootUki,
   setupNixPublishEnv,
   setupAltNixPublishEnv,
 }: {
@@ -93,7 +92,7 @@
       STORE_HASH=$(basename ${aosPkg} | cut -d- -f1)
       assert_file_exists "$REG_DIR/store/$(printf %.2s "$STORE_HASH")/$STORE_HASH" \
         "apr publish writes store realisation record"
-      # References no longer live in the package TOML (RFC-0005): the per-path
+      # References no longer live in the package TOML: the per-path
       # store record carries them as `ia:` dependency edges instead.
       assert_file_contains "$REG_DIR/store/$(printf %.2s "$STORE_HASH")/$STORE_HASH" \
         "ia:sha256:" "store record lists dependency edges"
@@ -281,7 +280,6 @@
         publishSysrootImage
         publishSysrootDisk
         publishSysrootInfo
-        publishSysrootUki
       ];
     memory = 512;
     testScript = ''
@@ -305,7 +303,7 @@
         --image-disk ${publishSysrootDisk} \
         --image-info ${publishSysrootInfo} \
         --image-format raw \
-        --image-uki ${publishSysrootUki}/systemd-bootx64.efi \
+        --image-contract-schema aos.image.metadata/v1 \
         --registry test-reg
 
       # Verify sysroot flag
@@ -317,6 +315,13 @@
         "format = \"raw\"" "TOML has image format"
       assert_file_contains "$REG_DIR/packages/s/server.toml" \
         "images" "TOML has images section"
+
+      # The image binds an opaque provider contract by schema and store path.
+      assert_file_contains "$REG_DIR/packages/s/server.toml" \
+        'schema = "aos.image.metadata/v1"' "TOML records the image contract schema"
+      assert_file_contains "$REG_DIR/packages/s/server.toml" \
+        "$(basename ${publishSysrootInfo} | cut -d- -f1)" \
+        "TOML records the image contract store path"
 
       check_fail
     '';

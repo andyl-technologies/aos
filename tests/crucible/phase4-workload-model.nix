@@ -2,20 +2,17 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.workloadModel",
-  taskIds ? ["T-WL-1"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  workloadDoc = builtins.readFile ../../docs/rfcs/0010-crucible/33-examples-and-workloads.md;
+  workloadsDoc = builtins.readFile ../../docs/engineering/crucible/workloads.md;
   engineBackend = builtins.readFile ../../crates/crucible/crucible-engine/src/backend.rs;
   engineDevice = builtins.readFile ../../crates/crucible/crucible-engine/src/device.rs;
   engineModel = import ./_crucible-model-source.nix {inherit lib;};
   engineLib = builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs;
   workloadTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/workload_model.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -36,18 +33,14 @@
   ];
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/33-examples-and-workloads.md" workloadDoc [
-      {
-        label = "T-WL-1 completion note";
-        needle = "Completed by `checks.crucible.phase4.workloadModel`";
-      }
+    failuresFor "docs/engineering/crucible/workloads.md" workloadsDoc [
       {
         label = "in-guest workload model documented";
-        needle = "closed `GuestWorkloadBinary`";
+        needle = "`GuestWorkloadBinary` is a closed set";
       }
       {
         label = "no host traffic injector documented";
-        needle = "application-traffic origination path exists in the engine";
+        needle = "`WorkloadEngineRole::permits_host_side_traffic_injector` | `false`";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" engineModel [
@@ -233,10 +226,6 @@
         label = "phase4 workload model attr path";
         needle = "checks.crucible.phase4.workloadModel";
       }
-      {
-        label = "phase4 workload model task id";
-        needle = "taskIds = [\"T-WL-1\"]";
-      }
     ];
 in
   if failures != []
@@ -397,7 +386,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             workload_binaries=httpd,httpget,bench
             workload_selection=guest-cmdline-scenario-parameter
             reserved_workload_parameter=validated

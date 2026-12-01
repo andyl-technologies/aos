@@ -2,14 +2,12 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.debugAttach",
-  taskIds ? ["T-DBG-1"],
-  openTaskIds ? [],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  debugDoc = builtins.readFile ../../docs/rfcs/0010-crucible/36-time-travel-debugging.md;
+  timeTravelPage = builtins.readFile ../../docs/engineering/crucible/time-travel-debugging.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   engineLib = import ./_rust-module-source.nix {
     inherit lib;
@@ -53,9 +51,6 @@
     });
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   forbiddenFailuresFor = fileLabel: content: forbidden:
@@ -68,14 +63,10 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/36-time-travel-debugging.md" debugDoc [
-      {
-        label = "T-DBG-1 partial-evidence note";
-        needle = "Completed under `checks.crucible.phase6.debugAttach`";
-      }
+    failuresFor "docs/engineering/crucible/time-travel-debugging.md" timeTravelPage [
       {
         label = "attach is instantiate";
-        needle = "A debug attach MUST be an `instantiate`";
+        needle = "A debug attach is an `instantiate`";
       }
       {
         label = "gdb listen endpoint";
@@ -262,10 +253,6 @@
         needle = "debugAttach = greenBeforeAdvance";
       }
       {
-        label = "explicit task id";
-        needle = "taskIds = [\"T-DBG-1\"]";
-      }
-      {
         label = "unifying view raw dependency";
         needle = "phase6.unifyingView.rawGate";
       }
@@ -398,8 +385,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=complete
             evidence_scope=debug-attach-model-and-gateway
             gate=gate:debug-attach

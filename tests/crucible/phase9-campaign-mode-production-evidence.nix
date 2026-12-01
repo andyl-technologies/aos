@@ -3,8 +3,6 @@
   lib,
   campaignComposition ? null,
   attrPath,
-  taskIds ? [],
-  openTaskIds ? [],
   dependencies ? [],
   gate,
   executionFamily,
@@ -24,7 +22,7 @@
     else null;
   configurationIdentity =
     if selected
-    then system.config.aos.services.crucibleCampaign._runtimeIdentity
+    then system.config.aos.crucible.campaign._runtimeIdentity
     else null;
   toplevel =
     if selected
@@ -38,8 +36,6 @@
       "PASS"
       "check=${attrPath}"
       "gate=${gate}"
-      "tasks=${builtins.concatStringsSep "," taskIds}"
-      "open_tasks=${builtins.concatStringsSep "," openTaskIds}"
       "status=complete"
     ]
     ++ semanticEvidence);

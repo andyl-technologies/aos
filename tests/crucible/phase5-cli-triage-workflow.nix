@@ -2,14 +2,11 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase5.cliTriageWorkflow",
-  taskIds ? ["T-CLI-17"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  cliDoc = builtins.readFile ../../docs/rfcs/0010-crucible/23-cli.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
   cliMain = import ./_cli-source.nix {inherit lib;};
   portableArtifacts = builtins.readFile ../../crates/crucible/crucible-cli/src/portable_artifact_constants.rs;
   defaultChecks = builtins.readFile ./default.nix;
@@ -17,23 +14,7 @@
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/23-cli.md" cliDoc [
-      {
-        label = "T-CLI-17 completion note";
-        needle = "Completed under `checks.crucible.phase5.cliTriageWorkflow`";
-      }
-      {
-        label = "T-CLI-17 signed findings";
-        needle = "property findings ledgers";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "phase5 CLI triage completion note";
-        needle = "`T-CLI-17` is complete under `checks.crucible.phase5.cliTriageWorkflow`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-cli/src/main.rs" cliMain [
+    failuresFor "crates/crucible/crucible-cli/src/main.rs" cliMain [
       {
         label = "triage arguments";
         needle = "struct TriageArgs";
@@ -76,7 +57,7 @@
       }
       {
         label = "thin-driver contract guard";
-        needle = "fn proves_t_tri_7";
+        needle = "fn satisfies_triage_surface";
       }
       {
         label = "triage help test";
@@ -84,7 +65,7 @@
       }
       {
         label = "triage pipeline test";
-        needle = "cli_triage_surface_parses_full_t_tri_7_flags_and_pipeline";
+        needle = "cli_triage_surface_parses_full_flags_and_pipeline";
       }
       {
         label = "triage directory blocker test";
@@ -132,7 +113,6 @@ in
       ];
 
       ATTR_PATH = attrPath;
-      TASK_IDS = builtins.concatStringsSep "," taskIds;
       DEPENDENCY_COUNT = toString (builtins.length dependencies);
       DEPENDENCY_PATHS = builtins.concatStringsSep ":" dependencies;
 
@@ -189,7 +169,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=$ATTR_PATH
-            tasks=$TASK_IDS
             component=crucible-cli
             contract=triage-workflow-complete
             dependencies=$DEPENDENCY_COUNT

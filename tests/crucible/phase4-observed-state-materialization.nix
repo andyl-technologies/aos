@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.observedStateMaterialization",
-  taskIds ? ["T-ASRT-4"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -15,7 +14,6 @@
   };
   observedStateTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/observed_state_materialization.rs;
   deterministicConditionTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/deterministic_condition_evaluation.rs;
-  assertionDoc = builtins.readFile ../../docs/rfcs/0010-crucible/18-assertions-properties.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
@@ -28,15 +26,8 @@
   # stack on large sources.
   scrubCommentsAndStrings = import ./_rust-scrub.nix {inherit lib;};
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/18-assertions-properties.md" assertionDoc [
-      {
-        label = "T-ASRT-4 completion note";
-        needle = "Completed by `checks.crucible.phase4.observedStateMaterialization`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/trigger.rs" trigger [
+    failuresFor "crates/crucible/crucible-engine/src/trigger.rs" trigger [
       {
         label = "observed state view";
         needle = "pub struct ObservedState<'log>";
@@ -295,7 +286,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             observed_state_materialized_from_prefix=true
             RESULT
           '';

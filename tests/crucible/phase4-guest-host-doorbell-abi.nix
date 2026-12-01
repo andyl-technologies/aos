@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.guestHostDoorbellAbi",
-  taskIds ? ["T-GHC-5"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -32,20 +31,13 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-plugin/tests/gate_abi_conformance.rs;
   };
-  guestHostDoc = builtins.readFile ../../docs/rfcs/0010-crucible/16-guest-host-channel.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
+  guestHostChannelDoc = builtins.readFile ../../docs/engineering/crucible/guest-host-channel.md;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/16-guest-host-channel.md" guestHostDoc [
-      {
-        label = "T-GHC-5 completion note";
-        needle = "Completed by `checks.crucible.phase4.guestHostDoorbellAbi`";
-      }
+    failuresFor "docs/engineering/crucible/guest-host-channel.md" guestHostChannelDoc [
       {
         label = "single-source ABI table";
         needle = "WHITEBOX_DOORBELL_ABIS";
@@ -143,12 +135,6 @@
         needle = "WhiteboxDoorbellTrapAbi";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "guest-host phase4 task range";
-        needle = "Guest↔host channel + optional agent";
-      }
-    ]
     ++ failuresFor "crates/crucible/crucible-qemu-plugin/src/lib.rs" pluginLib [
       {
         label = "ABI table export";
@@ -234,10 +220,6 @@
         label = "phase4 doorbell ABI attr path";
         needle = "checks.crucible.phase4.guestHostDoorbellAbi";
       }
-      {
-        label = "phase4 doorbell ABI task id";
-        needle = "taskIds = [\"T-GHC-5\"]";
-      }
     ];
 in
   if failures != []
@@ -317,7 +299,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:abi-conformance
             instruction_abi_version=4
             x86_64_doorbell_bytes=e6-e7

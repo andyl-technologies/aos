@@ -3,10 +3,10 @@
 //! [`NixRunner`] is the high-level entry point used by `aos build`,
 //! `aos test`, and friends. On construction it verifies that
 //! `nix-build` is on `PATH` and locates the project root (the directory
-//! containing `default.nix`) via `AOS_ROOT`, an upward walk from the
-//! working directory, or the binary's own location. Every subsequent
-//! operation -- build, evaluate, instantiate, garbage-collect, repl --
-//! runs against that root.
+//! containing `default.nix`) via `AOS_REPO_ROOT` (falling back to
+//! `AOS_ROOT`), an upward walk from the working directory, or the binary's
+//! own location. Every subsequent operation -- build, evaluate, instantiate,
+//! garbage-collect, repl -- runs against that root.
 //!
 //! Verbosity shapes how subprocess output is handled: at `verbose >= 2`
 //! the child's stderr streams live to the terminal, at `verbose >= 3`
@@ -107,6 +107,21 @@ impl NixRunner {
     /// `default.nix`).
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Locates the project root without requiring `nix-build` on `PATH`.
+    ///
+    /// Search order:
+    /// 1. `AOS_REPO_ROOT` environment variable, falling back to `AOS_ROOT`.
+    /// 2. Walking upward from the current working directory looking for `default.nix`.
+    /// 3. Checking beside or one level above the running executable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixError::RootNotFound`] if no directory containing
+    /// `default.nix` can be located.
+    pub fn find_project_root() -> Result<PathBuf> {
+        Self::find_root()
     }
 
     // ------------------------------------------------------------------
@@ -891,16 +906,15 @@ impl NixRunner {
     }
 
     /// Locate the project root by:
-    ///   1. Checking the `AOS_ROOT` environment variable.
+    ///   1. Checking `AOS_REPO_ROOT`, then falling back to `AOS_ROOT`.
     ///   2. Walking upward from the current directory looking for `default.nix`.
     ///   3. Checking relative to the binary's own location.
     fn find_root() -> Result<PathBuf> {
-        // 1. Environment variable.
-        if let Ok(root) = env::var("AOS_ROOT") {
-            let p = PathBuf::from(&root);
-            if p.join("default.nix").is_file() {
-                return Ok(p);
-            }
+        // 1. Environment variables (`AOS_REPO_ROOT` takes precedence over `AOS_ROOT`).
+        let repo_root = env::var("AOS_REPO_ROOT").ok();
+        let legacy_root = env::var("AOS_ROOT").ok();
+        if let Some(root) = find_root_from_env(repo_root.as_deref(), legacy_root.as_deref()) {
+            return Ok(root);
         }
 
         // 2. Walk upward from CWD.
@@ -1066,6 +1080,20 @@ impl NixRunner {
 // ------------------------------------------------------------------
 // Utility
 // ------------------------------------------------------------------
+
+/// Resolves a candidate repository root from `AOS_REPO_ROOT` or legacy `AOS_ROOT`.
+fn find_root_from_env(repo_root: Option<&str>, legacy_root: Option<&str>) -> Option<PathBuf> {
+    for candidate in [repo_root, legacy_root].into_iter().flatten() {
+        if candidate.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(candidate);
+        if path.join("default.nix").is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
 
 /// Minimal `which`-like lookup: checks if a binary is on `PATH`.
 fn which(binary: &str) -> Result<PathBuf, ()> {
@@ -1745,5 +1773,26 @@ mod tests {
             strip_nix_output_selector("/nix/store/example.drv"),
             "/nix/store/example.drv"
         );
+    }
+
+    #[test]
+    fn repo_root_env_takes_precedence_over_legacy_aos_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary = dir.path().join("repo");
+        let legacy = dir.path().join("legacy");
+        std::fs::create_dir_all(&primary).expect("create primary");
+        std::fs::create_dir_all(&legacy).expect("create legacy");
+        std::fs::write(primary.join("default.nix"), "{}\n").expect("write primary default.nix");
+        std::fs::write(legacy.join("default.nix"), "{}\n").expect("write legacy default.nix");
+
+        assert_eq!(
+            super::find_root_from_env(primary.to_str(), legacy.to_str()),
+            Some(primary)
+        );
+        assert_eq!(
+            super::find_root_from_env(None, legacy.to_str()),
+            Some(legacy)
+        );
+        assert_eq!(super::find_root_from_env(None, None), None);
     }
 }

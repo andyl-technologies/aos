@@ -159,6 +159,9 @@ pub struct PackageUpdatePlanV1 {
     pub final_gates: Vec<GateSpec>,
     /// Highest deterministic risk class across campaign package policy.
     pub risk: RiskLevel,
+    /// Recorded maintainer justification when `minimumAgeDays` was bypassed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expedite_reason: Option<String>,
     /// Controller executable and policy identity frozen by the plan.
     pub controller: ControllerIdentity,
     /// Observational creation time in Unix seconds.
@@ -221,6 +224,15 @@ impl PackageUpdatePlanV1 {
             .any(|gate| !final_ids.contains(gate.id.as_str()))
         {
             bail!("final gate plan does not contain every quick gate");
+        }
+        if let Some(reason) = &self.expedite_reason
+            && (reason.trim().is_empty()
+                || reason.len() > 1024
+                || reason
+                    .bytes()
+                    .any(|byte| byte == 0 || byte.is_ascii_control()))
+        {
+            bail!("plan expedite reason is empty, oversized, or contains control characters");
         }
         Ok(())
     }
@@ -370,6 +382,24 @@ pub fn create_campaign_plan(
     unit_ids: &[UnitId],
     created_at_unix: u64,
 ) -> Result<PackageUpdatePlanV1> {
+    create_campaign_plan_with_expedite(envelope, snapshot, cohort, unit_ids, created_at_unix, None)
+}
+
+/// Creates one immutable atomic campaign, optionally recording an expedite reason.
+///
+/// # Errors
+///
+/// Returns an error unless every selected unit belongs to the named cohort,
+/// has a complete selectable candidate, has a valid optional expedite reason,
+/// and can be projected deterministically.
+pub fn create_campaign_plan_with_expedite(
+    envelope: &InventoryEnvelopeV1,
+    snapshot: &DiscoverySnapshotV1,
+    cohort: Option<&CohortId>,
+    unit_ids: &[UnitId],
+    created_at_unix: u64,
+    expedite_reason: Option<&str>,
+) -> Result<PackageUpdatePlanV1> {
     envelope.validate()?;
     snapshot.validate()?;
     let inventory_envelope_digest =
@@ -433,6 +463,7 @@ pub fn create_campaign_plan(
         .ok_or_else(|| anyhow::anyhow!("campaign has no risk policy"))?;
     let discovery_snapshot_digest =
         Sha256Digest::of_canonical(crate::DISCOVERY_SNAPSHOT_V1, snapshot)?;
+    let expedite_reason = expedite_reason.map(|reason| reason.trim().to_string());
     let seed = PlanSeed {
         cohort,
         units: &units,
@@ -442,6 +473,7 @@ pub fn create_campaign_plan(
         discovery_snapshot_digest,
         quick_gates: &quick_gates,
         final_gates: &final_gates,
+        expedite_reason: expedite_reason.as_deref(),
     };
     let plan_seed = Sha256Digest::of_canonical("aos.package-update-plan-seed/v1", &seed)?;
     let plan_id = PlanId::parse(format!("plan-{}", &plan_seed.hex()[..24]))?;
@@ -457,6 +489,7 @@ pub fn create_campaign_plan(
         quick_gates,
         final_gates,
         risk,
+        expedite_reason,
         controller: envelope.controller.clone(),
         created_at_unix,
         expires_at_unix: snapshot.evaluated_at_unix.saturating_add(24 * 60 * 60),
@@ -625,7 +658,18 @@ fn gate_plans(unit: &crate::inventory::UpdateUnit) -> (Vec<GateSpec>, Vec<GateSp
         }
     }
     quick.sort_by(|left, right| left.id.cmp(&right.id));
+
+    // Final gates are risk-tiered: Low/Normal units verify member builds across
+    // all eligible targets, repository eval, lint, and Rust tests; High/Critical
+    // units additionally verify deterministic rebuilds via `nix-build --check`,
+    // full repository builds across targets, and build/vm/fleet test layers.
     let mut final_gates = quick.clone();
+    final_gates.push(GateSpec {
+        id: "repository-rust".to_string(),
+        kind: GateKind::RepositoryTest,
+        argv: vec!["aos".to_string(), "test".to_string(), "rust".to_string()],
+        target: None,
+    });
     if matches!(
         unit.policy.risk_floor,
         RiskLevel::High | RiskLevel::Critical
@@ -636,42 +680,42 @@ fn gate_plans(unit: &crate::inventory::UpdateUnit) -> (Vec<GateSpec>, Vec<GateSp
                     id: format!("repeat-build-{member}-{target}"),
                     kind: GateKind::PackageBuild,
                     argv: vec![
-                        "aos".to_string(),
-                        "build".to_string(),
-                        member.to_string(),
-                        "--target".to_string(),
+                        "nix-build".to_string(),
+                        "default.nix".to_string(),
+                        "-A".to_string(),
+                        format!("pkgs.{member}"),
+                        "--argstr".to_string(),
+                        "crossSystem".to_string(),
                         target.clone(),
+                        "--no-out-link".to_string(),
+                        "--check".to_string(),
                     ],
                     target: Some(target.clone()),
                 });
             }
         }
-    }
-    // AOS intentionally chooses the conservative closed policy while package
-    // coverage is young: every package root is built on each eligible target.
-    // This is a deterministic superset of any affected reverse-dependency
-    // closure and prevents an incomplete graph from weakening final evidence.
-    for target in &unit.platforms {
-        final_gates.push(GateSpec {
-            id: format!("repository-build-all-{target}"),
-            kind: GateKind::RepositoryTest,
-            argv: vec![
-                "aos".to_string(),
-                "build".to_string(),
-                "--all".to_string(),
-                "--target".to_string(),
-                target.clone(),
-            ],
-            target: Some(target.clone()),
-        });
-    }
-    for layer in ["rust", "build", "vm", "fleet"] {
-        final_gates.push(GateSpec {
-            id: format!("repository-{layer}"),
-            kind: GateKind::RepositoryTest,
-            argv: vec!["aos".to_string(), "test".to_string(), layer.to_string()],
-            target: None,
-        });
+        for target in &unit.platforms {
+            final_gates.push(GateSpec {
+                id: format!("repository-build-all-{target}"),
+                kind: GateKind::RepositoryTest,
+                argv: vec![
+                    "aos".to_string(),
+                    "build".to_string(),
+                    "--all".to_string(),
+                    "--target".to_string(),
+                    target.clone(),
+                ],
+                target: Some(target.clone()),
+            });
+        }
+        for layer in ["build", "vm", "fleet"] {
+            final_gates.push(GateSpec {
+                id: format!("repository-{layer}"),
+                kind: GateKind::RepositoryTest,
+                argv: vec!["aos".to_string(), "test".to_string(), layer.to_string()],
+                target: None,
+            });
+        }
     }
     final_gates.sort_by(|left, right| left.id.cmp(&right.id));
     (quick, final_gates)
@@ -710,12 +754,17 @@ fn validate_gates(gates: &[GateSpec], label: &str) -> Result<()> {
     }
     let mut ids = BTreeSet::new();
     for gate in gates {
+        let valid_program = match gate.argv.first().map(String::as_str) {
+            Some("aos") => true,
+            Some("nix-build") => gate.argv.iter().any(|arg| arg == "--check"),
+            _ => false,
+        };
         if gate.id.is_empty()
             || gate.id.len() > 128
             || !ids.insert(gate.id.as_str())
             || gate.argv.len() < 2
             || gate.argv.len() > 16
-            || gate.argv.first().map(String::as_str) != Some("aos")
+            || !valid_program
             || gate.argv.iter().any(|value| {
                 value.is_empty()
                     || value.len() > 4096
@@ -869,6 +918,8 @@ struct PlanSeed<'a> {
     discovery_snapshot_digest: Sha256Digest,
     quick_gates: &'a [GateSpec],
     final_gates: &'a [GateSpec],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expedite_reason: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -923,5 +974,75 @@ mod tests {
         assert!(validate_owner("../pkgs/zlib.nix").is_err());
         assert!(validate_owner("modules/zlib.nix").is_err());
         assert!(validate_owner("pkgs/compression/zlib.nix").is_ok());
+    }
+
+    #[test]
+    fn risk_tiered_final_gates_use_nix_build_check_for_high_risk() -> Result<()> {
+        use crate::identity::{FamilyId, MemberId};
+        use crate::inventory::{Classification, Lifecycle, UnitPolicy, UpdateUnit};
+
+        let make_unit = |risk_floor: RiskLevel| -> Result<UpdateUnit> {
+            Ok(UpdateUnit {
+                cohort: None,
+                unit_id: UnitId::parse("zlib-1")?,
+                family: FamilyId::parse("zlib")?,
+                stream: "1".to_string(),
+                classification: Classification::Automatic,
+                package: None,
+                components: BTreeMap::new(),
+                artifacts: BTreeMap::new(),
+                owner: "pkgs/compression/zlib.nix".to_string(),
+                members: vec![MemberId::parse("zlib")?],
+                platforms: vec!["x86_64-linux".to_string()],
+                policy: UnitPolicy {
+                    lifecycle: Lifecycle::Supported,
+                    risk_floor,
+                    successor_unit: None,
+                    repair_scope: Vec::new(),
+                },
+                reason: None,
+                owner_unit: None,
+                owner_member: None,
+                review_after: None,
+            })
+        };
+
+        let (_low_quick, low_final) = gate_plans(&make_unit(RiskLevel::Low)?);
+        let low_ids = low_final
+            .iter()
+            .map(|gate| gate.id.as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(low_ids.contains("build-zlib-x86_64-linux"));
+        assert!(low_ids.contains("checks-eval"));
+        assert!(low_ids.contains("lint-zlib"));
+        assert!(low_ids.contains("repository-rust"));
+        assert!(!low_ids.contains("repository-build-all-x86_64-linux"));
+        assert!(!low_ids.contains("repeat-build-zlib-x86_64-linux"));
+        assert!(!low_ids.contains("repository-vm"));
+        assert!(!low_ids.contains("repository-fleet"));
+
+        let (_normal_quick, normal_final) = gate_plans(&make_unit(RiskLevel::Normal)?);
+        assert_eq!(normal_final, low_final);
+
+        let (_high_quick, high_final) = gate_plans(&make_unit(RiskLevel::High)?);
+        validate_gates(&high_final, "final")?;
+        let high_ids = high_final
+            .iter()
+            .map(|gate| gate.id.as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(high_ids.contains("repository-build-all-x86_64-linux"));
+        assert!(high_ids.contains("repository-rust"));
+        assert!(high_ids.contains("repository-build"));
+        assert!(high_ids.contains("repository-vm"));
+        assert!(high_ids.contains("repository-fleet"));
+
+        let repeat = high_final
+            .iter()
+            .find(|gate| gate.id == "repeat-build-zlib-x86_64-linux")
+            .ok_or_else(|| anyhow::anyhow!("high-risk final gates must include repeat-build"))?;
+        assert_eq!(repeat.argv.first().map(String::as_str), Some("nix-build"));
+        assert!(repeat.argv.iter().any(|arg| arg == "--check"));
+        assert!(repeat.argv.iter().any(|arg| arg == "pkgs.zlib"));
+        Ok(())
     }
 }

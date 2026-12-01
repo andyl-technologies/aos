@@ -3,7 +3,6 @@
   dependencies ? [],
   lib,
   pkgs,
-  taskIds ? ["T-TRI-4"],
 }: let
   hasInfix = needle: haystack: let
     needleLen = builtins.stringLength needle;
@@ -39,8 +38,7 @@
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  triageDoc = builtins.readFile ../../docs/rfcs/0010-crucible/34-failure-triage.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
+  failureTriagePage = builtins.readFile ../../docs/engineering/crucible/failure-triage.md;
   modelSource = import ./_crucible-model-source.nix {inherit lib;};
   libSource = import ./_rust-module-source.nix {
     inherit lib;
@@ -48,27 +46,12 @@
   };
   signatureTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_failure_signature.rs;
   defaultChecks = builtins.readFile ./default.nix;
-  taskList = builtins.concatStringsSep "," taskIds;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/34-failure-triage.md" triageDoc [
-      {
-        label = "T-TRI-4 completion note";
-        needle = "Completed by `checks.crucible.phase6.failureClustering`";
-      }
+    failuresFor "docs/engineering/crucible/failure-triage.md" failureTriagePage [
       {
         label = "equivalence class note";
         needle = "equivalence-class partition";
-      }
-      {
-        label = "content-address ordering note";
-        needle = "content-address ordered";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "T-TRI-4 plan summary";
-        needle = "checks.crucible.phase6.failureClustering";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" modelSource [
@@ -223,10 +206,6 @@
         needle = "checks.crucible.phase6.failureClustering";
       }
       {
-        label = "explicit task id";
-        needle = "taskIds = [\"T-TRI-4\"]";
-      }
-      {
         label = "signature policy raw dependency";
         needle = "phase6.signaturePolicy.rawGate";
       }
@@ -328,7 +307,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:failure-clustering
             source=recorded-signatures-only
             key=content-address-ordered-partition

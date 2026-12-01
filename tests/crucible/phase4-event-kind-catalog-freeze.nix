@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.eventKindCatalogFreeze",
-  taskIds ? ["T-OBS-13"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -21,12 +20,11 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-engine/tests/event_graph_replay_oracle.rs;
   };
-  observabilityDoc = builtins.readFile ../../docs/rfcs/0010-crucible/19-observability-event-log.md;
+  eventLogDoc = builtins.readFile ../../docs/engineering/crucible/event-log.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   requiredKinds = [
     "state_transition"
     "event_activated"
@@ -67,19 +65,15 @@
     lib.concatMap (
       kind:
         lib.optionals (!(hasInfix "kind: \"${kind}\"" catalog)) [
-          "crates/crucible/crucible-engine/src/event_catalog.rs: missing required RFC kind `${kind}`"
+          "crates/crucible/crucible-engine/src/event_catalog.rs: missing required catalog kind `${kind}`"
         ]
     )
     requiredKinds;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/19-observability-event-log.md" observabilityDoc [
+    failuresFor "docs/engineering/crucible/event-log.md" eventLogDoc [
       {
-        label = "T-OBS-13 completion note";
-        needle = "Completed by `checks.crucible.phase4.eventKindCatalogFreeze`";
-      }
-      {
-        label = "catalog golden-vector completion note";
+        label = "catalog golden vector";
         needle = "golden-vector";
       }
     ]
@@ -166,23 +160,23 @@
       }
       {
         label = "assertions dependency";
-        needle = "18-assertions-properties";
+        needle = "consumer: \"assertions\"";
       }
       {
         label = "control-plane dependency";
-        needle = "20-session-control-plane";
+        needle = "consumer: \"session\"";
       }
       {
         label = "api dependency";
-        needle = "21-api";
+        needle = "consumer: \"control-api\"";
       }
       {
-        label = "advanced-features dependency";
-        needle = "22-advanced-features";
+        label = "exploration dependency";
+        needle = "consumer: \"exploration\"";
       }
       {
         label = "determinism harness dependency";
-        needle = "24-determinism-harness-testing";
+        needle = "consumer: \"determinism-harness\"";
       }
     ]
     ++ requiredKindFailures
@@ -192,8 +186,8 @@
         needle = "event_kind_catalog_is_versioned_sorted_and_single_source_for_classes";
       }
       {
-        label = "rfc required kinds test";
-        needle = "event_kind_catalog_contains_rfc_19_7_required_kinds";
+        label = "required kinds test";
+        needle = "event_kind_catalog_contains_required_kinds";
       }
       {
         label = "dependency map test";
@@ -238,10 +232,6 @@
       {
         label = "phase4 event-kind catalog freeze attr path";
         needle = "checks.crucible.phase4.eventKindCatalogFreeze";
-      }
-      {
-        label = "phase4 event-kind catalog freeze task id";
-        needle = "taskIds = [\"T-OBS-13\"]";
       }
     ]
     ++ forbiddenFor "crates/crucible/crucible-engine/tests/event_kind_catalog.rs" catalogTest [
@@ -325,7 +315,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             catalog_version=1
             catalog_golden_vector=true
             structural_dependency_map=true

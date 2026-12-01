@@ -27,14 +27,13 @@
     builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/deterministic_launch.rs
     + builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/deterministic_launch/launch_artifacts.rs;
   deterministicLaunchCheck = builtins.readFile ./phase1-deterministic-launch.nix;
-  determinismContract = builtins.readFile ../../docs/rfcs/0010-crucible/04-determinism-contract.md;
-  risksSpikes = builtins.readFile ../../docs/rfcs/0010-crucible/30-risks-spikes.md;
+  determinismDoc = builtins.readFile ../../docs/engineering/crucible/determinism.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  # The any-guest contract (D-31): guest entropy-suppression flags MUST NOT be
-  # baked into the shipped default cmdline or gated on by the launch layer.
+  # The any-guest contract: guest entropy-suppression flags MUST NOT be baked
+  # into the shipped default cmdline or gated on by the launch layer.
 
   # Launch-source strings that only exist under the old conservative-default
   # contract (suppression flags appended, KASLR/ASLR error variants that gate a
@@ -114,34 +113,16 @@
         needle = "shipped default appends nokaslr";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/04-determinism-contract.md" determinismContract [
+    ++ failuresFor "docs/engineering/crucible/determinism.md" determinismDoc [
       {
-        label = "T-DET-6 references RISK-13 retirement";
-        needle = "RISK-13";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/30-risks-spikes.md" risksSpikes [
-      {
-        label = "S6 retired";
-        needle = "**RISK-13** is retired by `T-RISK-6`";
-      }
-      {
-        label = "D-31 flip on S6 evidence";
-        needle = "On this evidence, **D-31** made the stock guest cmdline";
-      }
-      {
-        label = "no fallback adopted";
-        needle = "fallback_adopted=none";
+        label = "KASLR and ASLR stay enabled";
+        needle = "Left enabled; randomization derives from the seeded boot entropy above";
       }
     ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase1 exposes kaslr/aslr default check";
         needle = "kaslrAslrDefault = import ./phase1-kaslr-aslr-default.nix";
-      }
-      {
-        label = "layer0 gate lists T-DET-6";
-        needle = "\"T-DET-6\"";
       }
     ];
 in
@@ -165,10 +146,9 @@ in
             PASS
             check=checks.crucible.phase1.kaslrAslrDefault
             gate=gate:layer0-determinism
-            tasks=T-DET-6
             default_kernel_randomization=kaslr-enabled-stock
             default_userspace_randomization=aslr-enabled-stock
-            spike=RISK-13/T-RISK-6
+            spike=kaslr-aslr-determinism
             spike_result=randomization_reproducible_with_fully_seeded_entropy
             default_decision=stock-guest-cmdline-host-side-sealed
             global_default=stock-no-entropy-suppression

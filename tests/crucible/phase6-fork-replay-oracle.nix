@@ -2,18 +2,14 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.gates.replayOracle",
-  taskIds ? ["T-ADV-4"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  advancedDoc = builtins.readFile ../../docs/rfcs/0010-crucible/22-advanced-features.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   forkReplayGateTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_fork_replay_oracle.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -65,13 +61,7 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/22-advanced-features.md" advancedDoc [
-      {
-        label = "T-ADV-4 completion note";
-        needle = "Completed by `checks.crucible.phase6.gates.replayOracle`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
+    failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
       {
         label = "fork API";
         needle = "pub fn fork<I>";
@@ -165,10 +155,6 @@
       {
         label = "phase6 replay oracle attr path";
         needle = "checks.crucible.phase6.gates.replayOracle";
-      }
-      {
-        label = "phase6 replay oracle task id";
-        needle = ''taskIds = ["T-ADV-4"]'';
       }
       {
         label = "phase4 replay oracle raw dependency";
@@ -277,7 +263,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:replay-oracle
             fork=base-validated,branch-materialized,divergence-localized
             rust_test=crucible_engine::gate_fork_replay_oracle

@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.eventLogUnified",
-  taskIds ? ["T-OBS-1"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -15,28 +14,23 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-engine/tests/event_graph_replay_oracle.rs;
   };
-  observabilityDoc = builtins.readFile ../../docs/rfcs/0010-crucible/19-observability-event-log.md;
+  eventLogDoc = builtins.readFile ../../docs/engineering/crucible/event-log.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/19-observability-event-log.md" observabilityDoc [
+    failuresFor "docs/engineering/crucible/event-log.md" eventLogDoc [
       {
-        label = "T-OBS-1 completion note";
-        needle = "Completed by `checks.crucible.phase4.eventLogUnified`";
+        label = "one log per run";
+        needle = "exactly **one** event log";
       }
       {
-        label = "one log requirement";
-        needle = "exactly **one** event log per run";
+        label = "single append path";
+        needle = "`EventLog::append_entries` is the single append path";
       }
       {
-        label = "single append path requirement";
-        needle = "single append path";
-      }
-      {
-        label = "projection requirement";
+        label = "projection consumers";
         needle = "every consumer reads a projection";
       }
     ]
@@ -237,7 +231,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             component=crucible-event-log
             one_log_per_run=true
             single_append_path=EventLog::append_entries

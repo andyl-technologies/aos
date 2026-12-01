@@ -2,14 +2,11 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase5.apiLifecycleUnary",
-  taskIds ? ["T-API-3"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  apiDoc = builtins.readFile ../../docs/rfcs/0010-crucible/21-api.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
   apiCargo = builtins.concatStringsSep "\n" [
     (builtins.readFile ../../crates/crucible/crucible-control-client/Cargo.toml)
     (builtins.readFile ../../crates/crucible/crucible-control-server/Cargo.toml)
@@ -37,28 +34,10 @@
   };
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/21-api.md" apiDoc [
-      {
-        label = "T-API-3 completion note";
-        needle = "Completed by `checks.crucible.phase5.apiLifecycleUnary`";
-      }
-      {
-        label = "T-API-5 completion note";
-        needle = "Completed by `checks.crucible.phase5.apiOpenSetPayload`";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "phase5 API lifecycle status note";
-        needle = "`T-API-3` is green through `checks.crucible.phase5.apiLifecycleUnary`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-control-api/Cargo.toml" apiCargo [
+    failuresFor "crates/crucible/crucible-control-api/Cargo.toml" apiCargo [
       {
         label = "crucible production dependency";
         needle = ''crucible-engine = { path = "../crucible-engine" }'';
@@ -393,7 +372,6 @@ in
 
     CRUCIBLE_T_API_3_FAILURES = failureText;
     ATTR_PATH = attrPath;
-    TASK_IDS = taskList;
     DEPENDENCY_COUNT = toString (builtins.length dependencies);
     DEPENDENCY_PATHS = builtins.concatStringsSep ":" dependencies;
 
@@ -465,7 +443,6 @@ in
           {
             printf 'PASS\n'
             printf 'check=%s\n' "$ATTR_PATH"
-            printf 'tasks=%s\n' "$TASK_IDS"
             printf 'dependency_count=%s\n' "$DEPENDENCY_COUNT"
             printf 'hello=side_effect_free\n'
             printf 'list_scenarios=registry_read\n'

@@ -2,13 +2,9 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase5.sessionDebugTimeTravel",
-  taskIds ? ["T-SESS-13"],
   dependencies ? [],
 }: let
-  sessionDoc = builtins.readFile ../../docs/rfcs/0010-crucible/20-session-control-plane.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
-  riskDoc = builtins.readFile ../../docs/rfcs/0010-crucible/30-risks-spikes.md;
-  decisionDoc = builtins.readFile ../../docs/rfcs/0010-crucible/31-decision-register.md;
+  sessionPage = builtins.readFile ../../docs/engineering/crucible/session.md;
   defaultChecks = builtins.readFile ./default.nix;
   backend = builtins.readFile ../../crates/crucible/crucible-engine/src/backend.rs;
   backendTests = builtins.readFile ../../crates/crucible/crucible-engine/src/backend/tests.rs;
@@ -20,40 +16,13 @@
   productionDebugLoop = builtins.readFile ../../crates/crucible/crucible-daemon/src/vm_lifecycle/quantum_loop.rs;
   gatewayOwner = builtins.readFile ../../crates/crucible/crucible-control-server/src/debug_gateway.rs;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-
-  inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
+  inherit (import ./_lib.nix {inherit lib;}) failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/20-session-control-plane.md" sessionDoc [
-      {
-        label = "T-SESS-13 completion note";
-        needle = "Completed by `checks.crucible.phase5.sessionDebugTimeTravel`";
-      }
+    failuresFor "docs/engineering/crucible/session.md" sessionPage [
       {
         label = "correct time-travel cross-reference";
-        needle = "36-time-travel-debugging.md";
-      }
-    ]
-    ++ lib.optionals (hasInfix "36-debugging-time-travel.md" sessionDoc) [
-      "docs/rfcs/0010-crucible/20-session-control-plane.md: stale cross-reference: `36-debugging-time-travel.md`"
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "phase5 debug/time-travel status note";
-        needle = "`T-SESS-13` is green through `checks.crucible.phase5.sessionDebugTimeTravel`";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/30-risks-spikes.md" riskDoc [
-      {
-        label = "S14 records implemented backend capability";
-        needle = "`session_open_gdbstub_implemented=true`";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/31-decision-register.md" decisionDoc [
-      {
-        label = "S14 decision records implemented backend capability";
-        needle = "`session_open_gdbstub_implemented=true`";
+        needle = "[time-travel-debugging.md](time-travel-debugging.md)";
       }
     ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
@@ -264,7 +233,6 @@ in
 
     CRUCIBLE_T_SESS_13_FAILURES = failureText;
     ATTR_PATH = attrPath;
-    TASK_IDS = taskList;
     DEPENDENCY_COUNT = toString (builtins.length dependencies);
     DEPENDENCY_PATHS = builtins.concatStringsSep ":" dependencies;
 
@@ -283,7 +251,6 @@ in
                   {
                     printf 'PASS\n'
                     printf 'check=%s\n' "$ATTR_PATH"
-                    printf 'tasks=%s\n' "$TASK_IDS"
                     printf 'dependency_count=%s\n' "$DEPENDENCY_COUNT"
                     printf 'debug_commands=attach_gdb,goto,reverse_step,reverse_continue\n'
                     printf 'schedule_exclusion=query_pause_class\n'

@@ -2,10 +2,13 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::cli::{HubAccessArgs, HubDocumentationCmd, HubDocumentationReporterCmd};
+use crate::cli::{
+    HubAccessArgs, HubDocumentationCmd, HubDocumentationReporterCmd,
+    HubDocumentationReporterConfigureCmd,
+};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    apply_topology_plan, new_idempotency_key, topology_mutation, topology_read,
+    apply_topology_plan, topology_apply, topology_plan, topology_read,
 };
 use crate::commands::hub::output::print_hub_json;
 use crate::commands::input::read_bounded_file;
@@ -374,81 +377,59 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
             Ok(())
         }
         HubDocumentationCmd::Reporter { command } => match command {
-            HubDocumentationReporterCmd::Configure {
-                access,
-                registry,
-                deployment,
-                principal_kind,
-                principal,
-                enabled,
-                disabled,
-                mutation,
-            } => {
-                let client = hub_client(&access.hub, access.token.as_deref()).await?;
-                if mutation.plan_id.is_some() {
-                    return topology_mutation::<
-                        _,
-                        hub_types::ApplyTopologyPlanRequest,
-                        hub_types::AbilityDeploymentReporter,
-                        _,
-                    >(
+            HubDocumentationReporterCmd::Configure { command } => match command {
+                HubDocumentationReporterConfigureCmd::Plan {
+                    request,
+                    registry,
+                    deployment,
+                    principal_kind,
+                    principal,
+                    enabled,
+                    disabled,
+                    if_version,
+                } => {
+                    let expected_resource_version = if_version
+                        .as_deref()
+                        .filter(|v| !v.is_empty() && *v != "absent")
+                        .map(|v| {
+                            v.parse::<u64>()
+                                .context("--if-version must be an unsigned integer")
+                        })
+                        .transpose()?
+                        .unwrap_or_default();
+                    let effective_enabled = if *disabled { false } else { *enabled };
+                    let client =
+                        hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                    topology_plan(
                         printer,
                         &client,
                         HubTopologyMethod::PlanConfigureAbilityDeploymentReporter,
+                        &hub_types::PlanConfigureAbilityDeploymentReporterRequest {
+                            registry: registry.clone(),
+                            deployment: deployment.clone(),
+                            principal_kind: principal_kind.clone(),
+                            principal_ref: principal.clone(),
+                            enabled: effective_enabled,
+                            expected_resource_version,
+                            idempotency_key: request.idempotency_key.clone(),
+                        },
+                        &request.idempotency_key,
+                    )
+                    .await
+                }
+                HubDocumentationReporterConfigureCmd::Apply(apply) => {
+                    let client =
+                        hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                    topology_apply::<_, hub_types::AbilityDeploymentReporter, _>(
+                        printer,
+                        &client,
                         HubTopologyMethod::ConfigureAbilityDeploymentReporter,
-                        &hub_types::PlanConfigureAbilityDeploymentReporterRequest::default(),
-                        mutation,
+                        apply,
                         apply_topology_plan,
                     )
-                    .await;
+                    .await
                 }
-                let registry = registry
-                    .as_deref()
-                    .context("docs reporter configure requires --registry when creating a plan")?;
-                let deployment = deployment
-                    .as_deref()
-                    .context("docs reporter configure requires --deployment when creating a plan")?;
-                let principal_kind = principal_kind.as_deref().context(
-                    "docs reporter configure requires --principal-kind when creating a plan",
-                )?;
-                let principal = principal
-                    .as_deref()
-                    .context("docs reporter configure requires --principal when creating a plan")?;
-                let expected_resource_version = mutation
-                    .if_version
-                    .as_deref()
-                    .filter(|v| !v.is_empty() && *v != "absent")
-                    .map(|v| {
-                        v.parse::<u64>()
-                            .context("--if-version must be an unsigned integer")
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                let effective_enabled = if *disabled { false } else { *enabled };
-                topology_mutation::<
-                    _,
-                    hub_types::ApplyTopologyPlanRequest,
-                    hub_types::AbilityDeploymentReporter,
-                    _,
-                >(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanConfigureAbilityDeploymentReporter,
-                    HubTopologyMethod::ConfigureAbilityDeploymentReporter,
-                    &hub_types::PlanConfigureAbilityDeploymentReporterRequest {
-                        registry: registry.to_string(),
-                        deployment: deployment.to_string(),
-                        principal_kind: principal_kind.to_string(),
-                        principal_ref: principal.to_string(),
-                        enabled: effective_enabled,
-                        expected_resource_version,
-                        idempotency_key: new_idempotency_key(),
-                    },
-                    mutation,
-                    apply_topology_plan,
-                )
-                .await
-            }
+            },
             HubDocumentationReporterCmd::Overlay {
                 access,
                 registry,

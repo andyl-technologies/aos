@@ -330,12 +330,17 @@ name = "aos-boot-identity"
 version = "0.1.0"
 
 [[package]]
+name = "aos-boot-media"
+version = "0.1.0"
+
+[[package]]
 name = "aos-boot-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-activation",
  "aos-boot-identity",
+ "aos-boot-media",
  "aos-core",
  "aos-nix",
  "aos-release-format",
@@ -929,6 +934,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-installer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-activation",
+ "aos-boot-media",
+ "aos-module-format",
+ "aos-storage-layout",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "aos-linux-project-quota"
 version = "0.1.0"
 dependencies = [
@@ -1171,6 +1190,7 @@ name = "aos-recovery"
 version = "0.1.0"
 dependencies = [
  "aos-boot-identity",
+ "aos-boot-media",
 ]
 
 [[package]]
@@ -2872,6 +2892,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "crucible-store",
+ "crucible-test-support",
  "ed25519-dalek",
  "num-bigint",
  "num-integer",
@@ -3002,6 +3023,7 @@ dependencies = [
  "crucible-session",
  "crucible-store",
  "crucible-store-s3",
+ "crucible-test-support",
  "ed25519-dalek",
  "rand 0.9.4",
  "rustix",
@@ -3085,6 +3107,7 @@ dependencies = [
  "crucible-engine",
  "crucible-qemu-protocol",
  "crucible-qemu-shmem",
+ "crucible-test-support",
  "libc",
  "rustix",
  "serde",
@@ -3115,6 +3138,7 @@ name = "crucible-qemu-protocol"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crucible-test-support",
  "libc",
  "sha2 0.10.9",
  "thiserror 2.0.18",

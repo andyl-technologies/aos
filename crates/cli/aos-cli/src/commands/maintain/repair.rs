@@ -223,7 +223,7 @@ fn build_task(
         );
     }
     let inventory = store
-        .read_inventory()?
+        .read_plan_inventory(Some(run.run_id.as_str()), plan)?
         .ok_or_else(|| anyhow::anyhow!("repair inventory is unavailable"))?;
     let unit = inventory
         .inventory
@@ -483,7 +483,7 @@ fn validate_proposal_patch(patch: &str, allowed: &BTreeSet<String>) -> Result<()
             || lower.contains("/usr/bin/env")
             || lower.contains("/bin/bash")
             || lower.contains("/bin/sh")
-            || lower.contains("doCheck = false")
+            || lower.contains("docheck = false")
             || lower.contains("networking = true")
         {
             bail!("repair proposal introduces a forbidden build or test pattern");
@@ -684,6 +684,8 @@ mod tests {
         assert!(validate_proposal_patch(escaped, &allowed).is_err());
         let forbidden = "diff --git a/pkgs/test.nix b/pkgs/test.nix\n--- a/pkgs/test.nix\n+++ b/pkgs/test.nix\n@@ -1 +1 @@\n-old\n+import <nixpkgs> {}\n";
         assert!(validate_proposal_patch(forbidden, &allowed).is_err());
+        let disabled_checks = "diff --git a/pkgs/test.nix b/pkgs/test.nix\n--- a/pkgs/test.nix\n+++ b/pkgs/test.nix\n@@ -1 +1 @@\n-doCheck = true;\n+doCheck = false;\n";
+        assert!(validate_proposal_patch(disabled_checks, &allowed).is_err());
     }
 
     #[test]

@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.triggerVerdictComposition",
-  taskIds ? ["T-TRIG-17"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -10,29 +9,17 @@
   scheduler = import ./_crucible-scheduler-source.nix {inherit lib;};
   libRs = builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs;
   verdictTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/trigger_verdict_composition.rs;
-  triggerDoc = builtins.readFile ../../docs/rfcs/0010-crucible/17a-conditions-and-triggers.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   verdictSources = builtins.concatStringsSep "\n" [
     scheduler
     libRs
     verdictTest
   ];
   failures =
-    failuresFor "docs/rfcs/0010-crucible/17a-conditions-and-triggers.md" triggerDoc [
-      {
-        label = "T-TRIG-17 completion note";
-        needle = "Completed by `checks.crucible.phase4.triggerVerdictComposition`";
-      }
-      {
-        label = "event graph replay gate complete";
-        needle = "Completed by `checks.crucible.phase4.gates.replayOracle`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/scheduler.rs" scheduler [
+    failuresFor "crates/crucible/crucible-engine/src/scheduler.rs" scheduler [
       {
         label = "assertion run verdict type";
         needle = "pub enum AssertionRunVerdict";
@@ -234,7 +221,6 @@ in
             mkdir -p "$out/nix-support"
             {
               echo "attr=${attrPath}"
-              echo "tasks=${taskList}"
               echo "gate=phase4-trigger-verdict-composition"
               echo "trigger_failures_are_sticky=true"
               echo "assertion_failures_override_trigger_pass=true"

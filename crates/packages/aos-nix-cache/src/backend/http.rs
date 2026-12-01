@@ -33,7 +33,7 @@ use aos_transfer::{TransferEngine, TransferRequest};
 mod direct;
 
 use super::{
-    AuthOptions, CacheBackend, IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL,
+    AuthOptions, CacheBackend, IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL, TransferOptions,
     add_static_metadata_headers,
 };
 
@@ -88,6 +88,8 @@ pub struct HttpBackend {
     #[cfg(unix)]
     legacy_direct_bearer:
         tokio::sync::OnceCell<tokio::sync::Mutex<aos_hub_client::PinnedLegacyBearer>>,
+    /// Configured transport and streaming tuning options.
+    transfer: TransferOptions,
 }
 
 /// OAuth2 token-endpoint response, including explicitly negotiated features.
@@ -163,6 +165,7 @@ impl HttpBackend {
             direct: tokio::sync::OnceCell::new(),
             #[cfg(unix)]
             legacy_direct_bearer: tokio::sync::OnceCell::new(),
+            transfer: TransferOptions::default(),
         };
 
         // If we have an AOS token, authenticate to get a JWT.
@@ -171,6 +174,13 @@ impl HttpBackend {
         }
 
         Ok(backend)
+    }
+
+    /// Attaches transport and streaming tuning options to this backend.
+    #[must_use]
+    pub fn with_transfer_options(mut self, transfer: TransferOptions) -> Self {
+        self.transfer = transfer;
+        self
     }
 
     /// Exchanges an AOS provisioning token for a JWT and stores it as
@@ -360,6 +370,10 @@ impl CacheBackend for HttpBackend {
 
     fn transfer_manager(&self) -> Option<&TransferEngine> {
         Some(self.engine.as_ref())
+    }
+
+    fn transfer_options(&self) -> TransferOptions {
+        self.transfer.clone()
     }
 
     async fn exists(&self, relative_path: &str) -> Result<bool> {

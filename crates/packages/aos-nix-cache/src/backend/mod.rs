@@ -26,6 +26,7 @@ pub mod s3;
 pub mod sftp;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 
@@ -110,6 +111,11 @@ pub trait CacheBackend: Send + Sync {
     /// object operations.
     fn transfer_manager(&self) -> Option<&TransferEngine> {
         None
+    }
+
+    /// Returns the transport and streaming tuning options configured for this backend.
+    fn transfer_options(&self) -> TransferOptions {
+        TransferOptions::default()
     }
 
     /// Checks whether a backend-relative cache object exists.
@@ -726,15 +732,41 @@ fn apply_auth_to_engine(engine: &TransferEngine, url: &str, auth: &AuthOptions) 
     }
 }
 
+/// Transport and streaming tuning options for cache operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransferOptions {
+    /// Preferred resumable / multipart upload chunk size in bytes.
+    pub chunk_size: Option<u64>,
+    /// Per-stream I/O buffer size in bytes.
+    pub buffer_size: Option<usize>,
+    /// Per-connection timeout.
+    pub connect_timeout: Option<Duration>,
+    /// Minimum transfer speed in bytes/sec (`Some(0)` or `None` disables enforcement).
+    pub min_speed: Option<u64>,
+}
+
+/// Builds a [`TransferEngineConfig`] from cache [`TransferOptions`].
+pub fn transfer_engine_config(options: &TransferOptions) -> TransferEngineConfig {
+    let mut config = TransferEngineConfig::default();
+    if let Some(timeout) = options.connect_timeout {
+        config.pool.connect_timeout = timeout;
+    }
+    if let Some(min_speed) = options.min_speed {
+        config.min_speed = (min_speed > 0).then_some(min_speed);
+    }
+    config
+}
+
 /// Creates a shared `TransferEngine` for a backend URL with credentials
-/// pre-registered.
-fn create_engine(url: &str, auth: &AuthOptions) -> Arc<TransferEngine> {
-    let engine = TransferEngine::new(TransferEngineConfig::default());
+/// pre-registered and transfer tuning applied.
+fn create_engine(url: &str, auth: &AuthOptions, transfer: &TransferOptions) -> Arc<TransferEngine> {
+    let engine = TransferEngine::new(transfer_engine_config(transfer));
     apply_auth_to_engine(&engine, url, auth);
     Arc::new(engine)
 }
 
-/// Creates a backend from a URL string and auth options.
+/// Creates a backend from a URL string and auth options using default transfer
+/// options.
 ///
 /// Dispatches on the URL scheme: `file` -> [`fs::FsBackend`],
 /// `http`/`https` -> [`http::HttpBackend`], `s3` ->
@@ -747,32 +779,125 @@ fn create_engine(url: &str, auth: &AuthOptions) -> Arc<TransferEngine> {
 /// scheme, is a malformed `file` or `s3` URL, or — for AOS HTTP backends
 /// — if exchanging the provisioning token for a JWT fails.
 pub async fn from_url(url_str: &str, auth: &AuthOptions) -> Result<Box<dyn CacheBackend>> {
+    from_url_with_options(url_str, auth, &TransferOptions::default()).await
+}
+
+/// Creates a backend from a URL string, auth options, and transport/streaming
+/// tuning options.
+///
+/// # Errors
+///
+/// Returns an error under the same conditions as [`from_url`], or when
+/// `transfer` contains an invalid zero chunk or buffer size.
+pub async fn from_url_with_options(
+    url_str: &str,
+    auth: &AuthOptions,
+    transfer: &TransferOptions,
+) -> Result<Box<dyn CacheBackend>> {
+    if transfer.chunk_size == Some(0) {
+        anyhow::bail!("chunk size must be greater than zero");
+    }
+    if transfer.buffer_size == Some(0) {
+        anyhow::bail!("buffer size must be greater than zero");
+    }
+
     let parsed = url::Url::parse(url_str)
         .map_err(|e| anyhow::anyhow!("invalid cache URL '{url_str}': {e}"))?;
 
-    let engine = create_engine(url_str, auth);
+    let engine = create_engine(url_str, auth, transfer);
 
     match parsed.scheme() {
         "file" => {
             let path = parsed
                 .to_file_path()
                 .map_err(|_| anyhow::anyhow!("invalid file URL: {url_str}"))?;
-            Ok(Box::new(fs::FsBackend::new(path, engine)))
+            Ok(Box::new(
+                fs::FsBackend::new(path, engine).with_transfer_options(transfer.clone()),
+            ))
         }
         "http" | "https" => Ok(Box::new(
-            http::HttpBackend::new(url_str, auth, engine).await?,
+            http::HttpBackend::new(url_str, auth, engine)
+                .await?
+                .with_transfer_options(transfer.clone()),
         )),
         "s3" => {
             let bucket = parsed
                 .host_str()
                 .ok_or_else(|| anyhow::anyhow!("S3 URL must have bucket name as host"))?;
             let prefix = parsed.path().trim_start_matches('/').to_string();
-            Ok(Box::new(s3::S3Backend::new(bucket, &prefix, &engine)))
+            Ok(Box::new(
+                s3::S3Backend::new(bucket, &prefix, &engine)
+                    .with_transfer_options(transfer.clone()),
+            ))
         }
         "sftp" | "ssh" => {
             let path = parsed.path().to_string();
-            Ok(Box::new(sftp::SftpBackend::new(url_str, &path, engine)))
+            Ok(Box::new(
+                sftp::SftpBackend::new(url_str, &path, engine)
+                    .with_transfer_options(transfer.clone()),
+            ))
         }
         other => anyhow::bail!("unsupported cache URL scheme: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_options_apply_connect_timeout_and_min_speed() {
+        let opts = TransferOptions {
+            chunk_size: Some(8 * 1024 * 1024),
+            buffer_size: Some(512 * 1024),
+            connect_timeout: Some(Duration::from_secs(25)),
+            min_speed: Some(4096),
+        };
+        let cfg = transfer_engine_config(&opts);
+        assert_eq!(cfg.pool.connect_timeout, Duration::from_secs(25));
+        assert_eq!(cfg.min_speed, Some(4096));
+
+        let disabled_min_speed = TransferOptions {
+            min_speed: Some(0),
+            ..TransferOptions::default()
+        };
+        assert_eq!(transfer_engine_config(&disabled_min_speed).min_speed, None);
+    }
+
+    #[tokio::test]
+    async fn from_url_with_options_rejects_zero_chunk_or_buffer_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("file://{}", dir.path().display());
+
+        let zero_chunk = TransferOptions {
+            chunk_size: Some(0),
+            ..TransferOptions::default()
+        };
+        assert!(
+            from_url_with_options(&url, &AuthOptions::default(), &zero_chunk)
+                .await
+                .is_err()
+        );
+
+        let zero_buf = TransferOptions {
+            buffer_size: Some(0),
+            ..TransferOptions::default()
+        };
+        assert!(
+            from_url_with_options(&url, &AuthOptions::default(), &zero_buf)
+                .await
+                .is_err()
+        );
+
+        let valid = TransferOptions {
+            chunk_size: Some(4 * 1024 * 1024),
+            buffer_size: Some(128 * 1024),
+            connect_timeout: Some(Duration::from_secs(15)),
+            min_speed: Some(2048),
+        };
+        let backend = from_url_with_options(&url, &AuthOptions::default(), &valid)
+            .await
+            .expect("valid file backend");
+        assert_eq!(backend.transfer_options(), valid);
     }
 }

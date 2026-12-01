@@ -2,8 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuPluginDeviceIoFreeze",
-  taskIds ? [],
-  openTaskIds ? ["T-PLUG-9"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -21,7 +19,7 @@
     entry = ../../crates/crucible/crucible-qemu-plugin/src/idle_loop.rs;
   };
   pluginIdleLoopContract = pluginIdleLoop;
-  pluginSpec = builtins.readFile ../../docs/rfcs/0010-crucible/12-qemu-plugin.md;
+  pluginSpec = builtins.readFile ../../docs/engineering/crucible/qemu-plugin.md;
   shmemSources = import ./_rust-module-source.nix {
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-shmem/src/shmem/frame_node.rs;
@@ -29,8 +27,6 @@
   shmemNodeSlotTests = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/multi_vcpu_node_slot.rs;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -74,18 +70,18 @@
     hotPathSources;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/12-qemu-plugin.md" pluginSpec [
+    failuresFor "docs/engineering/crucible/qemu-plugin.md" pluginSpec [
       {
-        label = "device-I/O freeze wording";
-        needle = "Implement virtual-time freeze across in-flight device I/O";
+        label = "device-I/O freeze type";
+        needle = "`PluginDeviceIoFreeze`";
       }
       {
         label = "pending-counter wording";
-        needle = "`device_io_active`/pending-counter";
+        needle = "`device_io_active` flag, increments a local";
       }
       {
-        label = "burst-done wording";
-        needle = "cleared on burst-done";
+        label = "hold release wording";
+        needle = "The hold is released when the last request of the burst completes.";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-plugin/src/lib.rs" pluginLib [
@@ -357,8 +353,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=partial
             device_io_active=published-before-submit
             pending_counter=one-to-one-submit-completion

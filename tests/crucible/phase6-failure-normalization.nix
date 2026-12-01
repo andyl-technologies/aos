@@ -2,14 +2,12 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.failureNormalization",
-  taskIds ? ["T-TRI-2"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  triageDoc = builtins.readFile ../../docs/rfcs/0010-crucible/34-failure-triage.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
+  failureTriagePage = builtins.readFile ../../docs/engineering/crucible/failure-triage.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   failureSignatureMaterial = builtins.readFile ../../crates/crucible/crucible-engine/src/model/failure/material.rs;
   engineLib = import ./_rust-module-source.nix {
@@ -18,8 +16,6 @@
   };
   signatureTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_failure_signature.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -33,11 +29,7 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/34-failure-triage.md" triageDoc [
-      {
-        label = "T-TRI-2 completion note";
-        needle = "Completed by `checks.crucible.phase6.failureNormalization`";
-      }
+    failuresFor "docs/engineering/crucible/failure-triage.md" failureTriagePage [
       {
         label = "absolute icount report-only invariant";
         needle = "at_icount_report_only";
@@ -49,12 +41,6 @@
       {
         label = "causal cone invariant";
         needle = "causal cone";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "T-TRI-2 plan summary";
-        needle = "checks.crucible.phase6.failureNormalization";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
@@ -181,10 +167,6 @@
         needle = "checks.crucible.phase6.failureNormalization";
       }
       {
-        label = "explicit task id";
-        needle = "taskIds = [\"T-TRI-2\"]";
-      }
-      {
         label = "failure signature raw dependency";
         needle = "phase6.failureSignature.rawGate";
       }
@@ -208,10 +190,6 @@
       }
     ]
     ++ forbiddenFailuresFor "crates/crucible/crucible-engine/src/model/failure/material.rs" failureSignatureMaterial [
-      {
-        label = "deferred causal slice";
-        needle = "until the T-TRI-2 cone normalization";
-      }
       {
         label = "whole causal projection as cone hash";
         needle = "causal_slice_hash: Some(event_log.causal_subsequence";
@@ -302,7 +280,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:failure-normalization
             source=recorded-run-only
             key=report-only-icount-symmetry-cone

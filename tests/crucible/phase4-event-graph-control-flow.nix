@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.eventGraphControlFlow",
-  taskIds ? ["T-TRIG-1"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -11,12 +10,11 @@
   model = import ./_crucible-model-source.nix {inherit lib;};
   libSource = builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs;
   eventGraphTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/event_graph_control_flow.rs;
-  triggerDoc = builtins.readFile ../../docs/rfcs/0010-crucible/17a-conditions-and-triggers.md;
+  conditionsDoc = builtins.readFile ../../docs/engineering/crucible/conditions-and-triggers.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   engineFacingSources = builtins.concatStringsSep "\n" [
     trigger
     libSource
@@ -30,18 +28,10 @@
     (import ./_crucible-session-source.nix {inherit lib;})
   ];
   failures =
-    failuresFor "docs/rfcs/0010-crucible/17a-conditions-and-triggers.md" triggerDoc [
+    failuresFor "docs/engineering/crucible/conditions-and-triggers.md" conditionsDoc [
       {
-        label = "T-TRIG-1 completion note";
-        needle = "Completed by `checks.crucible.phase4.eventGraphControlFlow`";
-      }
-      {
-        label = "event graph replay gate complete";
-        needle = "Completed by `checks.crucible.phase4.gates.replayOracle`";
-      }
-      {
-        label = "event graph serialization task text";
-        needle = "content-addressed** form";
+        label = "event graph content-addressed serialization";
+        needle = "binary forms of the same plan produce the same content-addressed id";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" model [
@@ -315,16 +305,15 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             component=crucible-trigger
             gates=gate:layer1-injection,gate:e2e-determinism
             model=event-graph-control-flow-spine
-            condition_semantics=implemented-T-TRIG-2-through-T-TRIG-11
-            plan_lowering=implemented-T-TRIG-16
-            verdicts=implemented-T-TRIG-17
-            event_graph_serialization=implemented-T-TRIG-18
-            black_box_guarantee=implemented-T-TRIG-19
-            replay_oracle=implemented-T-TRIG-20
+            condition_semantics=implemented
+            plan_lowering=implemented
+            verdicts=implemented
+            event_graph_serialization=implemented
+            black_box_guarantee=implemented
+            replay_oracle=implemented
             RESULT
           '';
         }

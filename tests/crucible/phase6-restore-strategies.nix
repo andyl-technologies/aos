@@ -2,20 +2,16 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.restoreStrategies",
-  taskIds ? ["T-ADV-5"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  advancedDoc = builtins.readFile ../../docs/rfcs/0010-crucible/22-advanced-features.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   restoreGateTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_restore_strategies.rs;
   replayOracleHarness = builtins.readFile ../../crates/crucible/crucible-test-support/src/replay_oracle.rs;
   divergenceGateTest = builtins.readFile ../../crates/crucible/crucible-test-support/tests/gate_divergence_bisect.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -67,13 +63,7 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/22-advanced-features.md" advancedDoc [
-      {
-        label = "T-ADV-5 completion note";
-        needle = "Completed by `checks.crucible.phase6.restoreStrategies`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
+    failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
       {
         label = "fat materialization entry point";
         needle = "pub fn materialize_checkpoint(";
@@ -189,10 +179,6 @@
         needle = "checks.crucible.phase6.restoreStrategies";
       }
       {
-        label = "phase6 restore strategies task id";
-        needle = ''taskIds = ["T-ADV-5"]'';
-      }
-      {
         label = "phase4 replay oracle raw dependency";
         needle = "\n          phase4.gates.replayOracle.rawGate\n";
       }
@@ -290,7 +276,6 @@ in
                         cat > "$out/result" <<RESULT
                         PASS
             check=${attrPath}
-            tasks=${taskList}
             restore=replay-from-seed,snapshot-restore
             rust_test=crucible_engine::gate_restore_strategies
             RESULT

@@ -49,10 +49,8 @@
       && (
         pathString
         == repoRootString
+        || lib.hasPrefix "${repoRootString}/api" pathString
         || lib.hasPrefix "${repoRootString}/crates" pathString
-        || pathString == "${repoRootString}/docs"
-        || pathString == "${repoRootString}/docs/rfcs"
-        || lib.hasPrefix "${repoRootString}/docs/rfcs/0012-hub-surface-topology" pathString
       );
   };
   cargoDeps = aosWorkspaceVendor;

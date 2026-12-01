@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.protocolLifecycle",
-  taskIds ? ["T-PROTO-6"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -10,10 +9,7 @@
   protocolLib = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/src/lib.rs;
   lifecycleTest = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/tests/lifecycle.rs;
   layer1InjectionTest = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/tests/gate_layer1_injection.rs;
-  protocolSpec = builtins.readFile ../../docs/rfcs/0010-crucible/14-protocol.md;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -232,12 +228,6 @@
         needle = "RuntimeDataPlane::SharedMemory";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/14-protocol.md" protocolSpec [
-      {
-        label = "T-PROTO-6 live completion evidence";
-        needle = "Completed by `checks.crucible.phase2.qemuLivePluginInstall`";
-      }
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes protocol lifecycle check";
@@ -246,10 +236,6 @@
       {
         label = "canonical ABI conformance gate is implemented";
         needle = "abiConformance = import ./phase2-abi-conformance.nix";
-      }
-      {
-        label = "canonical ABI conformance task list";
-        needle = "taskIds = [\"T-HARN-17\" \"T-API-11\" \"T-API-12\" \"T-PAT-8\"]";
       }
     ];
 in
@@ -326,7 +312,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gates=gate:abi-conformance,gate:control-responsive
             rust_tests=crucible_qemu_protocol::lifecycle,crucible_qemu_protocol::gate_layer1_injection
             lifecycle=connect,Hello,HelloAck,Setup,SetupAck,run-via-shmem,Quit

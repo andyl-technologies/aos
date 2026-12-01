@@ -2,17 +2,14 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.crucibleGateCiWiring",
-  taskIds ? ["T-PKG-14"],
-  openTaskIds ? [],
   dependencies ? [],
 }: let
   rootDefault = builtins.readFile ../../default.nix;
   flake = builtins.readFile ../../flake.nix;
   defaultChecks = builtins.readFile ./default.nix;
   qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
-  phasePlan = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
-  packagingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/26-packaging-aos-integration.md;
-  gateCatalog = builtins.readFile ../../docs/rfcs/0010-crucible/24-determinism-harness-testing.md;
+  packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
+  testingAndGatesDoc = builtins.readFile ../../docs/engineering/crucible/testing-and-gates.md;
   phasePlanRust = builtins.readFile ../../crates/crucible/crucible-test-support/src/phase_plan.rs;
   harnessLint = builtins.readFile ./phase1-harness-lint.nix;
   layer0Determinism = builtins.readFile ./phase1-layer0-determinism.nix;
@@ -170,7 +167,7 @@
     ];
 
   gateCatalogFailures = lib.concatMap (gate:
-    failuresFor "docs/rfcs/0010-crucible/24-determinism-harness-testing.md" gateCatalog [
+    failuresFor "docs/engineering/crucible/testing-and-gates.md" testingAndGatesDoc [
       {
         label = "${gate.gate} catalog entry";
         needle = "`" + gate.gate + "`";
@@ -179,13 +176,7 @@
   allClassifiedGates;
 
   phasePlanFailures = lib.concatMap (gate:
-    failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" phasePlan [
-      {
-        label = "${gate.gate} phase ladder entry";
-        needle = gate.gate;
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-test-support/src/phase_plan.rs" phasePlanRust [
+    failuresFor "crates/crucible/crucible-test-support/src/phase_plan.rs" phasePlanRust [
       {
         label = "${gate.path} canonical phase-plan target";
         needle = "\"" + gate.path + "\"";
@@ -347,14 +338,6 @@
         label = "qemu-inert records completed status";
         needle = "status=complete";
       }
-      {
-        label = "qemu-inert owns completed RFC tasks";
-        needle = ''taskIds ? ["T-DET-23" "T-HARN-21" "T-PATCH-3"]'';
-      }
-      {
-        label = "qemu-inert has no open RFC tasks";
-        needle = "openTaskIds ? []";
-      }
     ]
     ++ failuresFor "default.nix" rootDefault [
       {
@@ -395,28 +378,12 @@
         needle = ''attrPath = "checks.integration.qemu-crucible-patch-microtests";'';
       }
       {
-        label = "package patch-microtests completed task ownership";
-        needle = ''taskIds = ["T-PKG-4" "T-HARN-20" "T-PATCH-2"'';
-      }
-      {
-        label = "package patch-microtests has no open task ownership";
-        needle = "openTaskIds = [];";
-      }
-      {
         label = "package patch-microtests uses package self";
         needle = "qemuPackage = self;";
       }
       {
         label = "package qemu-inert integration attrPath";
         needle = ''attrPath = "checks.integration.qemu-crucible-qemu-inert";'';
-      }
-      {
-        label = "package qemu-inert completed task ownership";
-        needle = ''taskIds = ["T-PLAN-3" "T-DET-23" "T-HARN-21" "T-PATCH-3"]'';
-      }
-      {
-        label = "package qemu-inert has no open task ownership";
-        needle = "openTaskIds = [];";
       }
       {
         label = "package qemu-inert uses package self";
@@ -579,35 +546,35 @@
     ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
-        label = "T-PKG-14 wiring guard is exposed";
+        label = "wiring guard is exposed";
         needle = ''attrPath = "checks.crucible.phase7.crucibleGateCiWiring";'';
       }
       {
-        label = "T-PKG-21 fleet store guard is exposed";
+        label = "fleet store guard is exposed";
         needle = ''attrPath = "checks.crucible.phase7.crucibleFleetStore";'';
       }
       {
-        label = "T-PKG-23 CAS fleet seam guard is exposed";
+        label = "CAS fleet seam guard is exposed";
         needle = ''attrPath = "checks.crucible.phase7.crucibleCasFleetRatchetSeam";'';
       }
       {
-        label = "T-DCE-4 campaign manifest guard is exposed";
+        label = "campaign manifest guard is exposed";
         needle = ''attrPath = "checks.crucible.phase7.crucibleCampaignManifest";'';
       }
       {
-        label = "T-DCE-5 campaign seeding guard is exposed";
+        label = "campaign seeding guard is exposed";
         needle = ''attrPath = "checks.crucible.phase7.crucibleCampaignSeeding";'';
       }
       {
-        label = "T-DCE-6 campaign storage bounding guard is exposed";
+        label = "campaign storage bounding guard is exposed";
         needle = ''attrPath = "checks.crucible.phase7.crucibleCampaignStorageBounding";'';
       }
       {
-        label = "T-DCE-7 determinism guardrail guard is exposed";
+        label = "determinism guardrail guard is exposed";
         needle = ''attrPath = "checks.crucible.phase7.crucibleDeterminismGuardrail";'';
       }
       {
-        label = "T-PKG-22 campaign provenance guard is exposed";
+        label = "campaign provenance guard is exposed";
         needle = ''attrPath = "checks.crucible.phase7.crucibleCampaignProvenance";'';
       }
       {
@@ -694,38 +661,22 @@
       }
     ];
 
-  docFailures = failuresFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
+  docFailures = failuresFor "docs/engineering/crucible/packaging.md" packagingDoc [
     {
-      label = "PKG-27 eval-class mapping";
-      needle = "the **pure/eval-level**";
+      label = "gate class wiring summary";
+      needle = "Eval-class, package-class, and fleet gate wiring and ordering";
     }
     {
-      label = "PKG-27 package-class mapping";
-      needle = "**QEMU-backed** gates";
+      label = "package-class QEMU checks";
+      needle = "`qemu-crucible` carries package checks";
     }
     {
-      label = "PKG-27 e2e VM/fleet mapping";
-      needle = "the **e2e** gate";
+      label = "patch microtests package check";
+      needle = "`checks.integration.qemu-crucible-patch-microtests`";
     }
     {
-      label = "T-PKG-4 completion note";
-      needle = "Completed by `checks.crucible.phase2.gates.patchMicrotests`";
-    }
-    {
-      label = "T-PKG-14 completion note";
-      needle = "Completed by `checks.crucible.phase7.crucibleGateCiWiring`";
-    }
-    {
-      label = "T-PKG-21 completion note";
-      needle = "Completed by `checks.crucible.phase7.crucibleFleetStore`";
-    }
-    {
-      label = "T-PKG-22 completion note";
-      needle = "Completed by `checks.crucible.phase7.crucibleCampaignProvenance`";
-    }
-    {
-      label = "T-PKG-23 completion note";
-      needle = "Completed by `checks.crucible.phase7.crucibleCasFleetRatchetSeam`";
+      label = "fleet check surface";
+      needle = "`checks.fleet.crucible-distributed-continuous-exploration`";
     }
   ];
 
@@ -788,8 +739,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
-            open_tasks=${builtins.concatStringsSep "," openTaskIds}
             status=complete
             evidence_scope=gate-ci-wiring-with-complete-atomic-patch-attribution
             eval_class_gates=${builtins.concatStringsSep "," (map (gate: gate.gate) evalClassGates)}

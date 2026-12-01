@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.spatialValidationPass",
-  taskIds ? ["T-SPAT-21"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -28,22 +27,22 @@
   replayOracleTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_replay_oracle.rs;
   propertyTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/coverage_condition_leaf.rs;
   defaultChecks = builtins.readFile ./default.nix;
-  spatialGraph = builtins.readFile ../../docs/rfcs/0010-crucible/06-spatial-graph.md;
+  scenarioModelDoc = builtins.readFile ../../docs/engineering/crucible/scenario-model.md;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/06-spatial-graph.md" spatialGraph [
+    failuresFor "docs/engineering/crucible/scenario-model.md" scenarioModelDoc [
       {
-        label = "T-SPAT-21 completion names matrix test";
+        label = "well-formedness matrix test";
         needle = "`scenario_def_form_rejects_well_formedness_matrix_before_hashing`";
       }
       {
-        label = "T-SPAT-21 completion names gate";
+        label = "validation pass check";
         needle = "`checks.crucible.phase1.spatialValidationPass`";
       }
       {
-        label = "T-SPAT-21 completion names model launch rows";
+        label = "world node launch rows";
         needle = "`WorldNode` carries fixed";
       }
     ]
@@ -453,7 +452,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             component=parse-build-validation-pass
             spatial_rows=world,links,plan,properties,ready-point,vcpu-count,fixed-tick-scale
             launch_rows=mirrored-by-crucible-qemu

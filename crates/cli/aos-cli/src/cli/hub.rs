@@ -1,7 +1,7 @@
 //! Arguments for `aos hub` — the registry-hub control-plane client.
 //!
 //! These subcommands interact with a running `aos-hub` purely through
-//! its public ConnectRPC API (RFC-0004), never by touching the hub's database
+//! its public ConnectRPC API, never by touching the hub's database
 //! directly. `login` uses browser-approved device authorization by default.
 //! Public topology reads run anonymously; private inventory and all desired-state
 //! writes use an explicit bearer or the active stored Hub profile. Mutations use typed resource
@@ -16,8 +16,8 @@ use std::path::PathBuf;
 
 use super::{
     HubAccessTokenCmd, HubContainerCmd, HubIdentityProviderCmd, HubInstanceSettingsSectionCmd,
-    HubInvitationCmd, HubOrgMemberCmd, HubOrganizationDomainCmd, HubServiceAccountCmd,
-    HubSigningKeyCmd,
+    HubInvitationCmd, HubOrgMemberCmd, HubOrganizationDomainCmd, HubReviewedApplyArgs,
+    HubReviewedOperationApplyArgs, HubReviewedPlanArgs, HubServiceAccountCmd, HubSigningKeyCmd,
 };
 
 #[derive(Args, Debug, Clone, Default)]
@@ -25,8 +25,8 @@ pub struct HubAccessArgs {
     /// Hub base URL; defaults to the active profile
     #[arg(long, env = "AOS_HUB")]
     pub hub: Option<String>,
-    /// Hub access JWT; defaults to AOS_TOKEN or the matching active profile
-    #[arg(long, env = "AOS_TOKEN")]
+    /// Hub access JWT; defaults to AOS_HUB_TOKEN, AOS_TOKEN, or the matching stored profile
+    #[arg(long, env = "AOS_HUB_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
 }
 
@@ -45,47 +45,12 @@ pub struct HubDirectUploadArgs {
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct HubOptionalAccessArgs {
-    /// Hub base URL (required when starting a drain)
+    /// Hub base URL; defaults to the active profile
     #[arg(long, env = "AOS_HUB")]
     pub hub: Option<String>,
-    /// Hub access JWT for authenticated access
-    #[arg(long, env = "AOS_TOKEN")]
+    /// Hub access JWT; defaults to AOS_HUB_TOKEN, AOS_TOKEN, or the matching stored profile
+    #[arg(long, env = "AOS_HUB_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
-}
-
-#[derive(Args, Debug, Clone, Default)]
-pub struct HubMutationArgs {
-    /// Stable key used to retry this exact plan or apply request
-    #[arg(long, value_name = "KEY")]
-    pub idempotency_key: Option<String>,
-    /// Print the semantic plan without applying it
-    #[arg(long, conflicts_with_all = ["plan_id", "yes"])]
-    pub plan: bool,
-    /// Apply a previously reviewed plan
-    #[arg(
-        long,
-        value_name = "ID",
-        requires = "confirm_hash",
-        conflicts_with = "plan"
-    )]
-    pub plan_id: Option<String>,
-    /// Confirm the exact reviewed effect manifest
-    #[arg(
-        long,
-        value_name = "HASH",
-        requires = "plan_id",
-        conflicts_with = "plan"
-    )]
-    pub confirm_hash: Option<String>,
-    /// Require this resource version
-    #[arg(long, value_name = "VALUE")]
-    pub if_version: Option<String>,
-    /// Read a versioned exact-pin resolution document
-    #[arg(long = "pin-resolution-file", value_name = "FILE")]
-    pub pin_resolution_file: Option<PathBuf>,
-    /// Confirm non-interactive application of a supplied reviewed plan
-    #[arg(long, requires = "plan_id", conflicts_with = "plan")]
-    pub yes: bool,
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -149,7 +114,7 @@ pub enum HubCmd {
     /// Sign in through browser-approved device authorization
     Login {
         /// Hub base URL (http:// or https://)
-        #[arg(long)]
+        #[arg(long, env = "AOS_HUB")]
         hub: String,
         /// Bootstrap with an administrator-issued provisioning secret
         #[arg(long)]
@@ -167,10 +132,15 @@ pub enum HubCmd {
         #[arg(long)]
         local: bool,
     },
-    /// List, switch, or remove locally stored Hub profiles
+    /// Manage stored local Hub authentication profiles
     Profile {
         #[command(subcommand)]
         command: HubProfileCmd,
+    },
+    /// Print starter templates for reviewed pin-resolution documents
+    PinResolution {
+        #[command(subcommand)]
+        command: HubPinResolutionCmd,
     },
     /// Show the authenticated principal, live grants, and token authority
     Whoami {
@@ -287,6 +257,33 @@ pub enum HubCmd {
         #[command(subcommand)]
         command: HubOperationCmd,
     },
+}
+
+#[derive(Subcommand)]
+pub enum HubProfileCmd {
+    /// List stored local Hub profiles
+    List,
+    /// Show metadata for one stored Hub profile or the active profile
+    Show {
+        /// Hub base URL; defaults to the active profile
+        origin: Option<String>,
+    },
+    /// Select the default active Hub profile
+    Use {
+        /// Hub base URL of a stored profile
+        origin: String,
+    },
+    /// Remove a stored Hub profile locally without contacting the Hub
+    Remove {
+        /// Hub base URL of the stored profile to remove
+        origin: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubPinResolutionCmd {
+    /// Print a ready-to-edit pin-resolution JSON template
+    Template,
 }
 
 #[derive(Subcommand)]
@@ -437,22 +434,6 @@ pub enum HubDocumentationCmd {
 }
 
 #[derive(Subcommand)]
-pub enum HubProfileCmd {
-    /// List locally stored Hub profiles
-    List,
-    /// Select a stored Hub origin as the active default profile
-    Use {
-        /// Stored Hub origin URL (http:// or https://)
-        origin: String,
-    },
-    /// Remove a stored Hub profile locally without contacting the server
-    Remove {
-        /// Stored Hub origin URL (http:// or https://)
-        origin: String,
-    },
-}
-
-#[derive(Subcommand)]
 pub enum HubSetupCmd {
     /// Preview the reviewed plans required by a declarative setup TOML file
     Plan {
@@ -515,24 +496,10 @@ pub enum HubStorageAuthorityCmd {
 
 #[derive(Subcommand)]
 pub enum HubDocumentationReporterCmd {
-    /// Configure an ability deployment reporter slot (plan or apply)
+    /// Configure an ability deployment reporter slot through immutable review
     Configure {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        #[arg(long, required_unless_present = "plan_id")]
-        registry: Option<String>,
-        #[arg(long, required_unless_present = "plan_id")]
-        deployment: Option<String>,
-        #[arg(long, value_parser = ["user", "service_account"], required_unless_present = "plan_id")]
-        principal_kind: Option<String>,
-        #[arg(long, required_unless_present = "plan_id")]
-        principal: Option<String>,
-        #[arg(long, default_value_t = true)]
-        enabled: bool,
-        #[arg(long)]
-        disabled: bool,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubDocumentationReporterConfigureCmd,
     },
     /// Fetch one reported package ability deployment overlay
     Overlay {
@@ -551,6 +518,31 @@ pub enum HubDocumentationReporterCmd {
         #[arg(long)]
         platform: String,
     },
+}
+
+#[derive(Subcommand)]
+pub enum HubDocumentationReporterConfigureCmd {
+    /// Create and print an immutable ability-deployment-reporter configuration plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        deployment: String,
+        #[arg(long, value_parser = ["user", "service_account"])]
+        principal_kind: String,
+        #[arg(long)]
+        principal: String,
+        #[arg(long, default_value_t = true)]
+        enabled: bool,
+        #[arg(long)]
+        disabled: bool,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed ability-deployment-reporter configuration plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -652,39 +644,63 @@ pub enum HubProjectCmd {
         #[arg(long, default_value = "")]
         path: String,
     },
-    /// Plan creation or apply a reviewed project plan
+    /// Create a project through immutable review
     Create {
+        #[command(subcommand)]
+        command: HubProjectCreateCmd,
+    },
+    /// Delete an empty project through immutable review
+    Delete {
+        #[command(subcommand)]
+        command: HubProjectDeleteCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubProjectCreateCmd {
+    /// Create and print an immutable project-creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         org: String,
         #[arg(long, default_value = "")]
         path: String,
         #[arg(long)]
         name: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Delete an empty project after a reviewed plan
-    Delete {
+    /// Apply an exact previously reviewed project-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubProjectDeleteCmd {
+    /// Create and print an immutable project-deletion plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         org: String,
         #[arg(long, default_value = "")]
         path: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed project-deletion plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
 pub enum HubAuditCmd {
+    /// List audit log entries for an organization or explicit scope
     List {
         #[command(flatten)]
         access: HubAccessArgs,
-        /// Optional organization slug (resolves to that organization's canonical scope)
+        /// Organization slug to audit
+        #[arg(conflicts_with = "scope", required_unless_present = "scope")]
         org: Option<String>,
-        /// Explicit canonical scope key (defaults to "instance" when org is omitted)
-        #[arg(long)]
+        /// Canonical scope key (for example instance or org:<id>)
+        #[arg(long, conflicts_with = "org", required_unless_present = "org")]
         scope: Option<String>,
         #[command(flatten)]
         pagination: HubPaginationArgs,
@@ -700,31 +716,55 @@ pub enum HubWebhookCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
+    /// Create a webhook through immutable review
     Create {
+        #[command(subcommand)]
+        command: HubWebhookCreateCmd,
+    },
+    /// Delete a webhook through immutable review
+    Delete {
+        #[command(subcommand)]
+        command: HubWebhookDeleteCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubWebhookCreateCmd {
+    /// Create and print an immutable webhook-creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
-        org: Option<String>,
+        request: HubReviewedPlanArgs,
+        org: String,
         #[arg(long)]
-        url: Option<String>,
+        url: String,
         /// Subscribe to one supported event; repeat, or omit to receive all.
         #[arg(long = "event")]
         events: Vec<String>,
         /// Use this immutable operator-managed secret-provider version.
         #[arg(long)]
-        secret_version_ref: Option<String>,
+        secret_version_ref: String,
         /// Require the resolved signing secret to have this SHA-256 digest.
         #[arg(long)]
-        credential_fingerprint: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        credential_fingerprint: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    Delete {
+    /// Apply an exact previously reviewed webhook-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubWebhookDeleteCmd {
+    /// Create and print an immutable webhook-deletion plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         id: i64,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed webhook-deletion plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -961,10 +1001,34 @@ pub enum HubInstanceOciRouteCmd {
         access: HubAccessArgs,
         route: String,
     },
-    /// Add an instance OCI route at an endpoint's host root
+    /// Add an instance OCI route at an endpoint's host root through immutable review
     Add {
+        #[command(subcommand)]
+        command: HubInstanceOciRouteAddCmd,
+    },
+    /// Update an instance OCI route without changing its URL through immutable review
+    Update {
+        #[command(subcommand)]
+        command: HubInstanceOciRouteUpdateCmd,
+    },
+    /// Remove a disabled instance OCI route through immutable review
+    Remove {
+        #[command(subcommand)]
+        command: HubInstanceOciRouteRemoveCmd,
+    },
+    /// Convert a registry-bound root OCI route into an instance OCI route through immutable review
+    Convert {
+        #[command(subcommand)]
+        command: HubInstanceOciRouteConvertCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubInstanceOciRouteAddCmd {
+    /// Create and print an immutable instance-OCI-route plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         /// Use this stable identity instead of generating one
         #[arg(long)]
         stable_id: Option<String>,
@@ -985,13 +1049,17 @@ pub enum HubInstanceOciRouteCmd {
         bind_existing_reservation: bool,
         #[command(flatten)]
         policy: HubAccessPolicyArgs,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
     },
-    /// Update an instance OCI route without changing its URL
-    Update {
+    /// Apply an exact previously reviewed instance-OCI-route plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubInstanceOciRouteUpdateCmd {
+    /// Create and print an immutable instance-OCI-route update plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         route: String,
         /// Move to another generation of the same endpoint
         #[arg(long)]
@@ -1010,29 +1078,43 @@ pub enum HubInstanceOciRouteCmd {
         disable: bool,
         #[command(flatten)]
         policy: HubAccessPolicyArgs,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Remove a disabled instance OCI route; its URL reservation remains
-    Remove {
+    /// Apply an exact previously reviewed instance-OCI-route update plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubInstanceOciRouteRemoveCmd {
+    /// Create and print an immutable instance-OCI-route removal plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         route: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Convert a registry-bound root OCI route into an instance OCI route in place
-    Convert {
+    /// Apply an exact previously reviewed instance-OCI-route removal plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubInstanceOciRouteConvertCmd {
+    /// Create and print an immutable route-conversion plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         /// Registry-bound hub-proxy route that serves only OCI at a host root
         route: String,
         /// Use this stable identity for the new instance route
         #[arg(long)]
         stable_id: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
+    /// Apply an exact previously reviewed route-conversion plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -1064,32 +1146,54 @@ pub enum HubInstanceTopologyDefaultsCmd {
         #[command(flatten)]
         access: HubAccessArgs,
     },
-    /// Set one or more topology defaults
+    /// Set one or more topology defaults through immutable review
     Set {
+        #[command(subcommand)]
+        command: HubInstanceTopologyDefaultsSetCmd,
+    },
+    /// Clear one or more topology defaults through immutable review
+    Clear {
+        #[command(subcommand)]
+        command: HubInstanceTopologyDefaultsClearCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubInstanceTopologyDefaultsSetCmd {
+    /// Create and print an immutable instance-topology-defaults plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         #[arg(long)]
         domain: Option<String>,
         #[arg(long)]
         endpoint: Option<String>,
         #[arg(long)]
         gateway: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Clear one or more topology defaults
-    Clear {
+    /// Apply an exact previously reviewed instance-topology-defaults plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubInstanceTopologyDefaultsClearCmd {
+    /// Create and print an immutable instance-topology-defaults clear plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         #[arg(long)]
         domain: bool,
         #[arg(long)]
         endpoint: bool,
         #[arg(long)]
         gateway: bool,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed instance-topology-defaults clear plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -1107,36 +1211,20 @@ pub enum HubOrgCmd {
         access: HubAccessArgs,
         org: String,
     },
-    /// Plan creation or apply a reviewed organization plan
+    /// Create an organization through immutable review
     Create {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        #[arg(long)]
-        slug: Option<String>,
-        #[arg(long)]
-        display_name: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubOrgCreateCmd,
     },
-    /// Update organization profile metadata
+    /// Update organization profile metadata through immutable review
     Update {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        /// Organization slug
-        org: Option<String>,
-        /// Replace the display name
-        #[arg(long)]
-        display_name: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubOrgUpdateCmd,
     },
-    /// Plan deletion or apply a reviewed organization plan
+    /// Delete an organization through immutable review
     Delete {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        org: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubOrgDeleteCmd,
     },
     /// Manage organization topology defaults
     TopologyDefaults {
@@ -1186,6 +1274,55 @@ pub enum HubOrgCmd {
 }
 
 #[derive(Subcommand)]
+pub enum HubOrgCreateCmd {
+    /// Create and print an immutable organization-creation plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        display_name: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed organization-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubOrgUpdateCmd {
+    /// Create and print an immutable organization-update plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        /// Organization slug
+        org: String,
+        /// Replace the display name
+        #[arg(long)]
+        display_name: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed organization-update plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubOrgDeleteCmd {
+    /// Create and print an immutable organization-deletion plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        org: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed organization-deletion plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
 pub enum HubOrgTopologyDefaultsCmd {
     /// Show exact organization topology defaults
     Show {
@@ -1193,10 +1330,24 @@ pub enum HubOrgTopologyDefaultsCmd {
         access: HubAccessArgs,
         org: String,
     },
-    /// Set one or more topology defaults
+    /// Set one or more topology defaults through immutable review
     Set {
+        #[command(subcommand)]
+        command: HubOrgTopologyDefaultsSetCmd,
+    },
+    /// Clear one or more topology defaults through immutable review
+    Clear {
+        #[command(subcommand)]
+        command: HubOrgTopologyDefaultsClearCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubOrgTopologyDefaultsSetCmd {
+    /// Create and print an immutable organization-topology-defaults plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         org: String,
         #[arg(long)]
         binding: Option<String>,
@@ -1206,13 +1357,19 @@ pub enum HubOrgTopologyDefaultsCmd {
         endpoint: Option<String>,
         #[arg(long)]
         gateway: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Clear one or more topology defaults
-    Clear {
+    /// Apply an exact previously reviewed organization-topology-defaults plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubOrgTopologyDefaultsClearCmd {
+    /// Create and print an immutable organization-topology-defaults clear plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         org: String,
         #[arg(long)]
         binding: bool,
@@ -1222,21 +1379,19 @@ pub enum HubOrgTopologyDefaultsCmd {
         endpoint: bool,
         #[arg(long)]
         gateway: bool,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed organization-topology-defaults clear plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
 pub enum HubBindingCmd {
     /// List the bindings under an org
     List {
-        /// Hub base URL; defaults to the active profile
-        #[arg(long, env = "AOS_HUB")]
-        hub: Option<String>,
-        /// Hub access JWT; defaults to AOS_TOKEN or the matching active profile
-        #[arg(long, env = "AOS_TOKEN")]
-        token: Option<String>,
+        #[command(flatten)]
+        access: HubAccessArgs,
         /// Organization slug; omit for instance-owned bindings
         #[arg(long)]
         org: Option<String>,
@@ -1246,49 +1401,10 @@ pub enum HubBindingCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
-    /// Create an instance or organization binding
+    /// Create an instance or organization binding through immutable review
     Create {
-        /// Hub base URL; defaults to the active profile
-        #[arg(long, env = "AOS_HUB")]
-        hub: Option<String>,
-        /// Hub access JWT; defaults to AOS_TOKEN or the matching active profile
-        #[arg(long, env = "AOS_TOKEN")]
-        token: Option<String>,
-        /// Org slug; omit for an instance binding
-        #[arg(long)]
-        org: Option<String>,
-        /// Binding name
-        #[arg(long)]
-        name: Option<String>,
-        /// Stable resource identity (generated when omitted)
-        #[arg(long)]
-        stable_id: Option<String>,
-        /// Backend kind: local-fs, s3, r2, or deployment-r2
-        #[arg(long, value_parser = ["local-fs", "s3", "r2", "deployment-r2"])]
-        kind: Option<String>,
-        /// Absolute local-filesystem root
-        #[arg(long)]
-        root: Option<String>,
-        /// Object-storage bucket
-        #[arg(long)]
-        bucket: Option<String>,
-        /// Optional object prefix within the bucket
-        #[arg(long)]
-        prefix: Option<String>,
-        /// Endpoint origin URL for s3/r2 (e.g. https://<acct>.r2.cloudflarestorage.com)
-        #[arg(long)]
-        endpoint: Option<String>,
-        /// Signing region for s3/r2
-        #[arg(long)]
-        region: Option<String>,
-        /// Access mode for s3/r2: private (default) or public
-        #[arg(long, value_parser = ["public", "private"])]
-        access: Option<String>,
-        /// Cloudflare Worker R2 attachment (REGISTRY_BUCKET) for deployment-r2
-        #[arg(long)]
-        bucket_binding: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubBindingCreateCmd,
     },
     /// Show one binding
     Show {
@@ -1307,42 +1423,146 @@ pub enum HubBindingCmd {
         #[command(subcommand)]
         command: HubBindingWriteRevisionCmd,
     },
-    /// Grant a consumer scope access to a binding
+    /// Grant a consumer scope access to a binding through immutable review
     Grant {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        binding_ref: String,
-        #[arg(long)]
-        consumer_scope: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubBindingGrantCmd,
     },
-    /// Revoke a consumer-scope grant
+    /// Revoke a consumer-scope grant through immutable review
     Revoke {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        binding_ref: String,
-        #[arg(long)]
-        consumer_scope: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubBindingRevokeCmd,
     },
-    /// Delete an unused organization binding
+    /// Delete an unused organization binding through immutable review
     Delete {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        binding_ref: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubBindingDeleteCmd,
     },
 }
 
 #[derive(Subcommand)]
-pub enum HubBindingCredentialCmd {
-    /// Set the current credential reference for one purpose
-    Set {
+pub enum HubBindingCreateCmd {
+    /// Create and print an immutable binding-creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
+        /// Org slug; omit for an instance binding
+        #[arg(long)]
+        org: Option<String>,
+        /// Binding name
+        #[arg(long)]
+        name: String,
+        /// Stable resource identity (generated when omitted)
+        #[arg(long)]
+        stable_id: Option<String>,
+        /// Backend kind: local-fs, s3, r2, or deployment-r2
+        #[arg(long, value_parser = ["local-fs", "s3", "r2", "deployment-r2"])]
+        kind: String,
+        /// Absolute local-filesystem root
+        #[arg(long)]
+        root: Option<String>,
+        /// Object-storage bucket
+        #[arg(long)]
+        bucket: Option<String>,
+        /// Optional object prefix within the bucket
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Endpoint origin URL for s3/r2 (e.g. https://<acct>.r2.cloudflarestorage.com)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Signing region for s3/r2
+        #[arg(long)]
+        region: Option<String>,
+        /// Access mode for s3/r2: private (default) or public
+        #[arg(long = "access", value_parser = ["public", "private"])]
+        access_mode: Option<String>,
+        /// Cloudflare Worker R2 attachment (REGISTRY_BUCKET) for deployment-r2
+        #[arg(long)]
+        bucket_binding: Option<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed binding-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubBindingGrantCmd {
+    /// Create and print an immutable binding-grant plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        binding_ref: String,
+        #[arg(long)]
+        consumer_scope: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
+    },
+    /// Apply an exact previously reviewed binding-grant plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubBindingRevokeCmd {
+    /// Create and print an immutable binding-revoke plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        binding_ref: String,
+        #[arg(long)]
+        consumer_scope: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
+    },
+    /// Apply an exact previously reviewed binding-revoke plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubBindingDeleteCmd {
+    /// Create and print an immutable binding-deletion plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        binding_ref: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed binding-deletion plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubBindingCredentialCmd {
+    /// Set the current credential reference for one purpose through immutable review
+    Set {
+        #[command(subcommand)]
+        command: HubBindingCredentialSetCmd,
+    },
+    /// Rotate one credential from an exact generation through immutable review
+    Rotate {
+        #[command(subcommand)]
+        command: HubBindingCredentialRotateCmd,
+    },
+    /// Validate one or all purpose-scoped credentials through immutable review
+    Validate {
+        #[command(subcommand)]
+        command: HubBindingCredentialValidateCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubBindingCredentialSetCmd {
+    /// Create and print an immutable binding-credential plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
         binding_ref: String,
         #[arg(long, value_parser = ["read", "write", "delete", "list", "presign"])]
         purpose: String,
@@ -1352,13 +1572,19 @@ pub enum HubBindingCredentialCmd {
         /// Require the resolved credential to have this SHA-256 digest.
         #[arg(long)]
         credential_fingerprint: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Rotate one credential from an exact generation
-    Rotate {
+    /// Apply an exact previously reviewed binding-credential plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubBindingCredentialRotateCmd {
+    /// Create and print an immutable binding-credential rotation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         binding_ref: String,
         #[arg(long, value_parser = ["read", "write", "delete", "list", "presign"])]
         purpose: String,
@@ -1370,21 +1596,27 @@ pub enum HubBindingCredentialCmd {
         /// Require the resolved credential to have this SHA-256 digest.
         #[arg(long)]
         credential_fingerprint: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Validate one or all purpose-scoped credentials
-    Validate {
+    /// Apply an exact previously reviewed binding-credential rotation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubBindingCredentialValidateCmd {
+    /// Create and print an immutable binding-credential validation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         binding_ref: String,
         #[arg(long, value_parser = ["read", "write", "delete", "list", "presign"])]
         purpose: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
+    /// Apply an exact previously reviewed binding-credential validation plan
+    Apply(HubReviewedOperationApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -1449,20 +1681,16 @@ pub enum HubDomainCmd {
         pagination: HubPaginationArgs,
     },
     /// Show desired and observed domain state
+    #[command(alias = "status")]
     Show {
         #[command(flatten)]
         access: HubAccessArgs,
         hostname: String,
     },
-    /// Add an immutable DNS hostname
+    /// Add an immutable DNS hostname through immutable review
     Add {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        hostname: String,
-        #[arg(long)]
-        org: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubDomainAddCmd,
     },
     /// Configure domain DNS ownership and records
     Dns {
@@ -1474,40 +1702,79 @@ pub enum HubDomainCmd {
         #[command(subcommand)]
         command: HubDomainCertificateCmd,
     },
-    /// Verify DNS-name ownership
+    /// Verify DNS-name ownership through immutable review
     Verify {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        /// Select the domain by DNS hostname or stable identity
-        #[arg(value_name = "HOSTNAME_OR_ID")]
-        hostname: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[command(subcommand)]
+        command: HubDomainVerifyCmd,
     },
-    /// Show DNS and certificate observations
-    Status {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        hostname: String,
-    },
-    /// Remove an unused domain
+    /// Remove an unused domain through immutable review
     Remove {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        hostname: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubDomainRemoveCmd,
     },
 }
 
 #[derive(Subcommand)]
-pub enum HubDomainDnsCmd {
-    /// Configure Hub-managed or external DNS
-    Configure {
+pub enum HubDomainAddCmd {
+    /// Create and print an immutable domain-creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
+        hostname: String,
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed domain-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubDomainVerifyCmd {
+    /// Create and print an immutable domain-verification plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        /// Select the domain by DNS hostname or stable identity
+        #[arg(value_name = "HOSTNAME_OR_ID")]
+        hostname: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed domain-verification plan
+    Apply(HubReviewedOperationApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubDomainRemoveCmd {
+    /// Create and print an immutable domain-removal plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        hostname: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed domain-removal plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubDomainDnsCmd {
+    /// Configure Hub-managed or external DNS through immutable review
+    Configure {
+        #[command(subcommand)]
+        command: HubDomainDnsConfigureCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubDomainDnsConfigureCmd {
+    /// Create and print an immutable domain-DNS configuration plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
         hostname: String,
         #[arg(long, value_parser = ["hub-managed", "external"])]
         mode: String,
@@ -1519,25 +1786,38 @@ pub enum HubDomainDnsCmd {
         record_ttl: Option<u32>,
         #[arg(long)]
         expected_target: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed domain-DNS configuration plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
 pub enum HubDomainCertificateCmd {
-    /// Configure Hub-managed or external certificate issuance
+    /// Configure Hub-managed or external certificate issuance through immutable review
     Configure {
+        #[command(subcommand)]
+        command: HubDomainCertificateConfigureCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubDomainCertificateConfigureCmd {
+    /// Create and print an immutable domain-certificate configuration plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         hostname: String,
         #[arg(long, value_parser = ["hub-managed", "external"])]
         mode: String,
         #[arg(long)]
         certificate_ref: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed domain-certificate configuration plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -1555,21 +1835,56 @@ pub enum HubNetworkPolicyCmd {
         pagination: HubPaginationArgs,
     },
     /// Show a boundary and its default revision
+    #[command(alias = "status")]
     Show {
         #[command(flatten)]
         access: HubAccessArgs,
         boundary: String,
     },
-    /// Add a typed immutable boundary identity
+    /// Add a typed immutable boundary identity through immutable review
     Add {
+        #[command(subcommand)]
+        command: HubNetworkPolicyAddCmd,
+    },
+    /// Create a staged immutable boundary revision through immutable review
+    Revise {
+        #[command(subcommand)]
+        command: HubNetworkPolicyReviseCmd,
+    },
+    /// Grant the boundary identity to a consumer scope through immutable review
+    Grant {
+        #[command(subcommand)]
+        command: HubNetworkPolicyGrantCmd,
+    },
+    /// Revoke a boundary grant after its live pins reach zero through immutable review
+    Revoke {
+        #[command(subcommand)]
+        command: HubNetworkPolicyRevokeCmd,
+    },
+    /// Manage immutable boundary revisions
+    Revision {
+        #[command(subcommand)]
+        command: HubNetworkPolicyRevisionCmd,
+    },
+    /// Remove an unused non-public boundary through immutable review
+    Remove {
+        #[command(subcommand)]
+        command: HubNetworkPolicyRemoveCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubNetworkPolicyAddCmd {
+    /// Create and print an immutable network-policy creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         name: String,
         /// Use this stable identity instead of generating one
         #[arg(long)]
         stable_id: Option<String>,
         #[arg(long, value_parser = ["vpn", "vpc", "tunnel", "source-allowlist", "trusted-ingress"])]
-        kind: Option<String>,
+        kind: String,
         #[arg(long)]
         org: Option<String>,
         #[arg(long)]
@@ -1584,17 +1899,23 @@ pub enum HubNetworkPolicyCmd {
         listener_id: Option<String>,
         /// Require or waive protected transport for the initial revision
         #[arg(long, value_parser = ["required", "not-required"])]
-        protected_transport: Option<String>,
+        protected_transport: String,
         /// Probe-location configuration for the initial revision
         #[arg(long)]
-        probe_location: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        probe_location: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Create a staged immutable boundary revision
-    Revise {
+    /// Apply an exact previously reviewed network-policy creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubNetworkPolicyReviseCmd {
+    /// Create and print an immutable network-policy revision plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         boundary: String,
         #[arg(long, value_parser = ["required", "not-required"])]
         protected_transport: Option<String>,
@@ -1621,48 +1942,63 @@ pub enum HubNetworkPolicyCmd {
         probe_location: Option<String>,
         #[arg(long, conflicts_with = "probe_location")]
         clear_probe_location: bool,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Grant the boundary identity to a consumer scope
-    Grant {
+    /// Apply an exact previously reviewed network-policy revision plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubNetworkPolicyGrantCmd {
+    /// Create and print an immutable network-policy grant plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         boundary: String,
         #[arg(long)]
         consumer_scope: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
     },
-    /// Revoke a boundary grant after its live pins reach zero
-    Revoke {
+    /// Apply an exact previously reviewed network-policy grant plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubNetworkPolicyRevokeCmd {
+    /// Create and print an immutable network-policy revoke plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         boundary: String,
         #[arg(long)]
         consumer_scope: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
     },
-    /// Manage immutable boundary revisions
-    Revision {
-        #[command(subcommand)]
-        command: HubNetworkPolicyRevisionCmd,
-    },
-    /// Show all revision lifecycle and observation state
-    Status {
+    /// Apply an exact previously reviewed network-policy revoke plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubNetworkPolicyRemoveCmd {
+    /// Create and print an immutable network-policy removal plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         boundary: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Remove an unused non-public boundary
-    Remove {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        boundary: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-    },
+    /// Apply an exact previously reviewed network-policy removal plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -1681,26 +2017,54 @@ pub enum HubNetworkPolicyRevisionCmd {
         access: HubAccessArgs,
         boundary_revision: String,
     },
-    /// Activate a staged revision
+    /// Activate a staged revision through immutable review
     Activate {
+        #[command(subcommand)]
+        command: HubNetworkPolicyRevisionActivateCmd,
+    },
+    /// Retire an active or retiring revision through immutable review
+    Retire {
+        #[command(subcommand)]
+        command: HubNetworkPolicyRevisionRetireCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubNetworkPolicyRevisionActivateCmd {
+    /// Create and print an immutable revision-activation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         boundary_revision: String,
         #[arg(long, value_parser = ["overlap", "coordinated"])]
         mode: String,
         #[arg(long, value_parser = ["yes", "no"])]
         default_for_new_plans: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
     },
-    /// Retire an active or retiring revision
-    Retire {
+    /// Apply an exact previously reviewed revision-activation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubNetworkPolicyRevisionRetireCmd {
+    /// Create and print an immutable revision-retirement plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         boundary_revision: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
     },
+    /// Apply an exact previously reviewed revision-retirement plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -1718,6 +2082,7 @@ pub enum HubEndpointCmd {
         pagination: HubPaginationArgs,
     },
     /// Show typed origin and desired/observed state
+    #[command(alias = "status")]
     Show {
         #[command(flatten)]
         access: HubAccessArgs,
@@ -1738,11 +2103,45 @@ pub enum HubEndpointCmd {
         endpoint: String,
         generation: i64,
     },
-    /// Add an endpoint with an exact network policy
+    /// Add an endpoint with an exact network policy through immutable review
     Add {
+        #[command(subcommand)]
+        command: HubEndpointAddCmd,
+    },
+    /// Stage a new immutable endpoint generation through immutable review
+    Stage {
+        #[command(subcommand)]
+        command: HubEndpointStageCmd,
+    },
+    /// Select one previously staged endpoint generation through immutable review
+    Activate {
+        #[command(subcommand)]
+        command: HubEndpointActivateCmd,
+    },
+    /// Grant the desired endpoint generation to a consumer scope through immutable review
+    Grant {
+        #[command(subcommand)]
+        command: HubEndpointGrantCmd,
+    },
+    /// Revoke an exact endpoint-generation grant through immutable review
+    Revoke {
+        #[command(subcommand)]
+        command: HubEndpointRevokeCmd,
+    },
+    /// Remove an unused endpoint identity through immutable review
+    Remove {
+        #[command(subcommand)]
+        command: HubEndpointRemoveCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubEndpointAddCmd {
+    /// Create and print an immutable endpoint-creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
-        origin: Option<String>,
+        request: HubReviewedPlanArgs,
+        origin: String,
         /// Use this stable identity instead of generating one
         #[arg(long)]
         stable_id: Option<String>,
@@ -1751,13 +2150,13 @@ pub enum HubEndpointCmd {
         #[arg(long)]
         acknowledge_cleartext: bool,
         #[arg(long)]
-        network_policy: Option<String>,
+        network_policy: String,
         #[arg(long, value_parser = ["hub", "external", "layer7"])]
-        ingress: Option<String>,
+        ingress: String,
         #[arg(long, value_parser = ["hub-native", "hub-worker", "external", "layer7"])]
-        listener_provider: Option<String>,
+        listener_provider: String,
         #[arg(long)]
-        listener_resource_id: Option<String>,
+        listener_resource_id: String,
         /// Record the HTTPS termination provider
         #[arg(long, value_parser = ["hub-managed", "external"])]
         tls_provider: Option<String>,
@@ -1765,19 +2164,23 @@ pub enum HubEndpointCmd {
         #[arg(long)]
         certificate_ref: Option<String>,
         #[arg(long, value_parser = ["native-file", "worker-secret", "external"])]
-        probe_provider: Option<String>,
+        probe_provider: String,
         #[arg(long)]
-        probe_signer_secret_ref: Option<String>,
+        probe_signer_secret_ref: String,
         /// Pin the base64url-no-padding Ed25519 probe public key
         #[arg(long)]
-        probe_public_key: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        probe_public_key: String,
     },
-    /// Stage a new immutable endpoint generation without selecting it
-    Stage {
+    /// Apply an exact previously reviewed endpoint-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubEndpointStageCmd {
+    /// Create and print an immutable endpoint-generation staging plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         endpoint: String,
         #[arg(long, value_parser = ["hub", "external", "layer7"])]
         ingress: Option<String>,
@@ -1798,52 +2201,78 @@ pub enum HubEndpointCmd {
         /// Pin the base64url-no-padding Ed25519 probe public key
         #[arg(long)]
         probe_public_key: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Select one previously staged endpoint generation
-    Activate {
+    /// Apply an exact previously reviewed endpoint-generation staging plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubEndpointActivateCmd {
+    /// Create and print an immutable endpoint-activation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         endpoint: String,
         generation: i64,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Grant the desired endpoint generation to a consumer scope
-    Grant {
+    /// Apply an exact previously reviewed endpoint-activation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubEndpointGrantCmd {
+    /// Create and print an immutable endpoint-grant plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         endpoint: String,
         #[arg(long)]
         consumer_scope: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
     },
-    /// Revoke an exact endpoint-generation grant
-    Revoke {
+    /// Apply an exact previously reviewed endpoint-grant plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubEndpointRevokeCmd {
+    /// Create and print an immutable endpoint-revoke plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         endpoint: String,
         #[arg(long)]
         consumer_scope: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
     },
-    /// Show endpoint health and observations
-    Status {
+    /// Apply an exact previously reviewed endpoint-revoke plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubEndpointRemoveCmd {
+    /// Create and print an immutable endpoint-removal plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         endpoint: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Remove an unused endpoint identity
-    Remove {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        endpoint: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-    },
+    /// Apply an exact previously reviewed endpoint-removal plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -1870,30 +2299,79 @@ pub enum HubGatewayCmd {
         access: HubAccessArgs,
         gateway: String,
     },
-    /// Add a gateway
+    /// Add a gateway through immutable review
     Add {
+        #[command(subcommand)]
+        command: HubGatewayAddCmd,
+    },
+    /// Create a new immutable gateway generation through immutable review
+    Update {
+        #[command(subcommand)]
+        command: HubGatewayUpdateCmd,
+    },
+    /// Grant an exact gateway generation to a consumer scope through immutable review
+    Grant {
+        #[command(subcommand)]
+        command: HubGatewayGrantCmd,
+    },
+    /// Revoke an exact gateway-generation grant through immutable review
+    Revoke {
+        #[command(subcommand)]
+        command: HubGatewayRevokeCmd,
+    },
+    /// Preview explicit direct-route plans without creating routes
+    Preview {
         #[command(flatten)]
         access: HubAccessArgs,
+        gateway: String,
+    },
+    /// Enable a gateway generation for route use through immutable review
+    Enable {
+        #[command(subcommand)]
+        command: HubGatewayEnableCmd,
+    },
+    /// Disable a gateway after its live route pins reach zero through immutable review
+    Disable {
+        #[command(subcommand)]
+        command: HubGatewayDisableCmd,
+    },
+    /// Remove an unused gateway through immutable review
+    Remove {
+        #[command(subcommand)]
+        command: HubGatewayRemoveCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubGatewayAddCmd {
+    /// Create and print an immutable gateway-creation plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
         /// Use this stable identity instead of generating one
         #[arg(long)]
         stable_id: Option<String>,
         #[arg(long)]
-        binding: Option<String>,
+        binding: String,
         #[arg(long)]
-        endpoint: Option<String>,
+        endpoint: String,
         #[arg(long, default_value = "/")]
         client_base_path: String,
         #[arg(long, default_value = "/")]
         origin_prefix: String,
         #[command(flatten)]
         policy: HubAccessPolicyArgs,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
     },
-    /// Create a new immutable gateway generation
-    Update {
+    /// Apply an exact previously reviewed gateway-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubGatewayUpdateCmd {
+    /// Create and print an immutable gateway-update plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         gateway: String,
         #[arg(long)]
         endpoint_generation: Option<u64>,
@@ -1903,59 +2381,91 @@ pub enum HubGatewayCmd {
         origin_prefix: Option<String>,
         #[command(flatten)]
         policy: HubAccessPolicyArgs,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Grant an exact gateway generation to a consumer scope
-    Grant {
+    /// Apply an exact previously reviewed gateway-update plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubGatewayGrantCmd {
+    /// Create and print an immutable gateway-grant plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         gateway_generation: String,
         #[arg(long)]
         consumer_scope: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
     },
-    /// Revoke an exact gateway-generation grant
-    Revoke {
+    /// Apply an exact previously reviewed gateway-grant plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubGatewayRevokeCmd {
+    /// Create and print an immutable gateway-revoke plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         gateway_generation: String,
         #[arg(long)]
         consumer_scope: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+        /// Read a versioned exact-pin resolution document
+        #[arg(long = "pin-resolution-file", value_name = "FILE")]
+        pin_resolution_file: Option<PathBuf>,
     },
-    /// Preview explicit direct-route plans without creating routes
-    Preview {
+    /// Apply an exact previously reviewed gateway-revoke plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubGatewayEnableCmd {
+    /// Create and print an immutable gateway-enable plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         gateway: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Enable a gateway generation for route use
-    Enable {
+    /// Apply an exact previously reviewed gateway-enable plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubGatewayDisableCmd {
+    /// Create and print an immutable gateway-disable plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         gateway: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Disable a gateway after its live route pins reach zero
-    Disable {
+    /// Apply an exact previously reviewed gateway-disable plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubGatewayRemoveCmd {
+    /// Create and print an immutable gateway-removal plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         gateway: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Remove an unused gateway
-    Remove {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        gateway: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-    },
+    /// Apply an exact previously reviewed gateway-removal plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1998,38 +2508,20 @@ pub enum HubRouteCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
-    /// Add a disabled, non-route advertisement
+    /// Add a disabled, non-route advertisement through immutable review
     Add {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        surface_ref: String,
-        /// Use this stable identity instead of generating one
-        #[arg(long)]
-        stable_id: Option<String>,
-        #[command(flatten)]
-        spec: HubRouteSpecArgs,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRouteAddCmd,
     },
-    /// Update a route without changing its rendered URL identity
+    /// Update a route without changing its rendered URL identity through immutable review
     Update {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        route: String,
-        #[command(flatten)]
-        spec: HubRouteSpecArgs,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRouteUpdateCmd,
     },
-    /// Create a replacement route with a distinct URL reservation
+    /// Create a replacement route with a distinct URL reservation through immutable review
     Replace {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        route: String,
-        #[command(flatten)]
-        spec: HubRouteSpecArgs,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRouteReplaceCmd,
     },
     /// Explain routing, access, publication, and placement selection
     Explain {
@@ -2042,42 +2534,135 @@ pub enum HubRouteCmd {
         #[arg(long, value_parser = ["web", "git", "nix_cache"], default_value = "web")]
         access_class: String,
     },
-    /// Enable a route and queue its current configuration probe
+    /// Enable a route and queue its current configuration probe through immutable review
     Enable {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        route: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRouteEnableCmd,
     },
-    /// Disable a route after signed-stack references are removed
+    /// Disable a route after signed-stack references are removed through immutable review
     Disable {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        route: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRouteDisableCmd,
     },
-    /// Delete an unreferenced disabled route
+    /// Delete an unreferenced disabled route through immutable review
     Remove {
+        #[command(subcommand)]
+        command: HubRouteRemoveCmd,
+    },
+    /// Set the route as canonical for one audience through immutable review
+    Canonical {
+        #[command(subcommand)]
+        command: HubRouteCanonicalCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubRouteAddCmd {
+    /// Create and print an immutable route-creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
+        surface_ref: String,
+        /// Use this stable identity instead of generating one
+        #[arg(long)]
+        stable_id: Option<String>,
+        #[command(flatten)]
+        spec: HubRouteSpecArgs,
+    },
+    /// Apply an exact previously reviewed route-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRouteUpdateCmd {
+    /// Create and print an immutable route-update plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
         route: String,
         #[command(flatten)]
-        mutation: HubMutationArgs,
+        spec: HubRouteSpecArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Set the route as canonical for one audience
-    Canonical {
+    /// Apply an exact previously reviewed route-update plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRouteReplaceCmd {
+    /// Create and print an immutable route-replacement plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
+        route: String,
+        #[command(flatten)]
+        spec: HubRouteSpecArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed route-replacement plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRouteEnableCmd {
+    /// Create and print an immutable route-enable plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        route: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed route-enable plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRouteDisableCmd {
+    /// Create and print an immutable route-disable plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        route: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed route-disable plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRouteRemoveCmd {
+    /// Create and print an immutable route-removal plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        route: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed route-removal plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRouteCanonicalCmd {
+    /// Create and print an immutable canonical-route advertisement plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
         /// Typed surface ref (`registry:<slug>` or `cache:<slug>`)
         surface_ref: String,
         route: String,
         #[arg(long, value_parser = ["git", "nix_cache", "web"])]
         audience: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed canonical-route advertisement plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -2098,62 +2683,20 @@ pub enum HubCacheCmd {
         /// Qualified cache ref (`<org>/<cache>`) or stable id
         cache: String,
     },
-    /// Create one qualified binary-cache definition
+    /// Create one qualified binary-cache definition through immutable review
     Create {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        /// New qualified cache ref (`<org>/<cache>`)
-        cache: String,
-        /// Human-readable cache name
-        #[arg(long)]
-        name: Option<String>,
-        /// Initial access posture
-        #[arg(long, value_parser = ["public", "internal", "private"])]
-        visibility: Option<String>,
-        /// Nix substituter priority (lower is preferred)
-        #[arg(long, default_value_t = 40)]
-        nix_priority: u32,
-        /// NAR compression advertised by this cache
-        #[arg(long, value_parser = ["zstd", "xz", "none"], default_value = "zstd")]
-        compression: String,
-        /// Enable or disable Nix mass-query support
-        #[arg(long, value_parser = ["enabled", "disabled"], default_value = "disabled")]
-        mass_query: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubCacheCreateCmd,
     },
-    /// Update cache identity or access posture
+    /// Update cache identity or access posture through immutable review
     Update {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        /// Qualified cache ref or stable id
-        cache: String,
-        /// Replace the human-readable name
-        #[arg(long)]
-        name: Option<String>,
-        /// Replace the access posture
-        #[arg(long, value_parser = ["public", "internal", "private"])]
-        visibility: Option<String>,
-        /// Replace the Nix substituter priority
-        #[arg(long)]
-        nix_priority: Option<u32>,
-        /// Replace the advertised NAR compression
-        #[arg(long, value_parser = ["zstd", "xz", "none"])]
-        compression: Option<String>,
-        /// Enable or disable Nix mass-query support
-        #[arg(long, value_parser = ["enabled", "disabled"])]
-        mass_query: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubCacheUpdateCmd,
     },
-    /// Delete a cache definition after a reviewed plan
+    /// Delete a cache definition through immutable review
     Delete {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        /// Qualified cache ref or stable id
-        cache: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubCacheDeleteCmd,
     },
     /// Manage registry-derived retention subscriptions
     Retention {
@@ -2185,7 +2728,7 @@ pub enum HubCacheCmd {
         #[command(subcommand)]
         command: HubCacheCoverageCmd,
     },
-    /// Plan and run logical garbage collection
+    /// Plan and apply logical garbage collection
     Gc {
         #[command(subcommand)]
         command: HubCacheGcCmd,
@@ -2241,6 +2784,81 @@ pub enum HubCacheCmd {
 }
 
 #[derive(Subcommand)]
+pub enum HubCacheCreateCmd {
+    /// Create and print an immutable binary-cache creation plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        /// New qualified cache ref (`<org>/<cache>`)
+        cache: String,
+        /// Human-readable cache name
+        #[arg(long)]
+        name: String,
+        /// Initial access posture
+        #[arg(long, value_parser = ["public", "internal", "private"])]
+        visibility: String,
+        /// Nix substituter priority (lower is preferred)
+        #[arg(long, default_value_t = 40)]
+        nix_priority: u32,
+        /// NAR compression advertised by this cache
+        #[arg(long, value_parser = ["zstd", "xz", "none"], default_value = "zstd")]
+        compression: String,
+        /// Enable or disable Nix mass-query support
+        #[arg(long, value_parser = ["enabled", "disabled"], default_value = "disabled")]
+        mass_query: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed binary-cache creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheUpdateCmd {
+    /// Create and print an immutable binary-cache update plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        /// Qualified cache ref or stable id
+        cache: String,
+        /// Replace the human-readable name
+        #[arg(long)]
+        name: Option<String>,
+        /// Replace the access posture
+        #[arg(long, value_parser = ["public", "internal", "private"])]
+        visibility: Option<String>,
+        /// Replace the Nix substituter priority
+        #[arg(long)]
+        nix_priority: Option<u32>,
+        /// Replace the advertised NAR compression
+        #[arg(long, value_parser = ["zstd", "xz", "none"])]
+        compression: Option<String>,
+        /// Enable or disable Nix mass-query support
+        #[arg(long, value_parser = ["enabled", "disabled"])]
+        mass_query: Option<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed binary-cache update plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheDeleteCmd {
+    /// Create and print an immutable binary-cache deletion plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        /// Qualified cache ref or stable id
+        cache: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed binary-cache deletion plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
 pub enum HubCacheRetentionCmd {
     /// List retention subscriptions
     List {
@@ -2250,57 +2868,25 @@ pub enum HubCacheRetentionCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
-    /// Replace one registry retention subscription
+    /// Replace one registry retention subscription through immutable review
     Set {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-        #[arg(long)]
-        registry: Option<String>,
-        #[arg(long)]
-        current_catalog: bool,
-        #[arg(long = "channel", conflicts_with = "all_channel_targets")]
-        channels: Vec<String>,
-        #[arg(long, conflicts_with = "channels")]
-        all_channel_targets: bool,
-        #[arg(long)]
-        recent_releases: Option<u32>,
-        #[arg(long, requires = "recent_releases")]
-        recent_include_prereleases: bool,
-        #[arg(long = "release")]
-        releases: Vec<String>,
-        #[arg(long)]
-        semver: Option<String>,
-        #[arg(long, requires = "semver")]
-        semver_include_prereleases: bool,
-        #[arg(long)]
-        all_releases: bool,
-        #[arg(long)]
-        removal_grace: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubCacheRetentionSetCmd,
     },
-    /// Remove one registry retention subscription
+    /// Remove one registry retention subscription through immutable review
     Remove {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-        #[arg(long)]
-        registry: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubCacheRetentionRemoveCmd,
     },
-    /// Refresh one or all registry subscriptions
+    /// Refresh one registry subscription through immutable review
     Refresh {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-        #[arg(long)]
-        registry: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[command(subcommand)]
+        command: HubCacheRetentionRefreshCmd,
+    },
+    /// Refresh all registry subscriptions on a cache through immutable review
+    RefreshAll {
+        #[command(subcommand)]
+        command: HubCacheRetentionRefreshAllCmd,
     },
     /// Explain all active retention reasons for an object
     Explain {
@@ -2322,6 +2908,88 @@ pub enum HubCacheRetentionCmd {
 }
 
 #[derive(Subcommand)]
+pub enum HubCacheRetentionSetCmd {
+    /// Create and print an immutable retention-subscription plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        cache: String,
+        #[arg(long)]
+        registry: String,
+        #[arg(long)]
+        current_catalog: bool,
+        #[arg(long = "channel", conflicts_with = "all_channel_targets")]
+        channels: Vec<String>,
+        #[arg(long, conflicts_with = "channels")]
+        all_channel_targets: bool,
+        #[arg(long)]
+        recent_releases: Option<u32>,
+        #[arg(long, requires = "recent_releases")]
+        recent_include_prereleases: bool,
+        #[arg(long = "release")]
+        releases: Vec<String>,
+        #[arg(long)]
+        semver: Option<String>,
+        #[arg(long, requires = "semver")]
+        semver_include_prereleases: bool,
+        #[arg(long)]
+        all_releases: bool,
+        #[arg(long)]
+        removal_grace: Option<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed retention-subscription plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheRetentionRemoveCmd {
+    /// Create and print an immutable retention-removal plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        cache: String,
+        #[arg(long)]
+        registry: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed retention-removal plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheRetentionRefreshCmd {
+    /// Create and print an immutable retention-refresh plan for one registry
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        cache: String,
+        #[arg(long)]
+        registry: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed retention-refresh plan
+    Apply(HubReviewedOperationApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheRetentionRefreshAllCmd {
+    /// Create and print an immutable cache-wide retention-refresh plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        cache: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed cache-wide retention-refresh plan
+    Apply(HubReviewedOperationApplyArgs),
+}
+
+#[derive(Subcommand)]
 pub enum HubCacheRootCmd {
     /// List manual retention roots
     List {
@@ -2338,52 +3006,96 @@ pub enum HubCacheRootCmd {
         cache: String,
         root_id: String,
     },
-    /// Create an indefinite or leased manual root
+    /// Create an indefinite or leased manual root through immutable review
     Create {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-        store_hash: Option<String>,
-        #[arg(long)]
-        reason: Option<String>,
-        #[arg(long)]
-        lease_until: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubCacheRootCreateCmd,
     },
-    /// Delete a manual root
+    /// Delete a manual root through immutable review
     Delete {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-        root_id: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubCacheRootDeleteCmd,
     },
 }
 
 #[derive(Subcommand)]
-pub enum HubCacheLeaseCmd {
-    /// Renew a root lease by creating a successor record
-    Renew {
+pub enum HubCacheRootCreateCmd {
+    /// Create and print an immutable manual-root creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
+        cache: String,
+        store_hash: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        lease_until: Option<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed manual-root creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheRootDeleteCmd {
+    /// Create and print an immutable manual-root deletion plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        cache: String,
+        root_id: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed manual-root deletion plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheLeaseCmd {
+    /// Renew a root lease by creating a successor record through immutable review
+    Renew {
+        #[command(subcommand)]
+        command: HubCacheLeaseRenewCmd,
+    },
+    /// Revoke an active lease through immutable review
+    Revoke {
+        #[command(subcommand)]
+        command: HubCacheLeaseRevokeCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheLeaseRenewCmd {
+    /// Create and print an immutable lease-renewal plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
         cache: String,
         root_id: String,
         #[arg(long)]
         expires: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Revoke an active lease
-    Revoke {
+    /// Apply an exact previously reviewed lease-renewal plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheLeaseRevokeCmd {
+    /// Create and print an immutable lease-revocation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         cache: String,
         lease_id: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed lease-revocation plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -2396,10 +3108,29 @@ pub enum HubCachePopulationCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
-    /// Replace one population target
+    /// Replace one population target through immutable review
     Set {
+        #[command(subcommand)]
+        command: HubCachePopulationSetCmd,
+    },
+    /// Trigger a population operation through immutable review
+    Run {
+        #[command(subcommand)]
+        command: HubCachePopulationRunCmd,
+    },
+    /// Remove one population target through immutable review
+    Remove {
+        #[command(subcommand)]
+        command: HubCachePopulationRemoveCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubCachePopulationSetCmd {
+    /// Create and print an immutable population-target plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         cache: String,
         #[arg(long)]
         registry: String,
@@ -2421,33 +3152,45 @@ pub enum HubCachePopulationCmd {
         placement_policy: Option<String>,
         #[arg(long, value_parser = ["presence", "integrity", "none"])]
         validation_gate: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Trigger a population operation
-    Run {
+    /// Apply an exact previously reviewed population-target plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCachePopulationRunCmd {
+    /// Create and print an immutable population-run plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         cache: String,
         #[arg(long)]
         registry: String,
         #[arg(long)]
         release: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Remove one population target
-    Remove {
+    /// Apply an exact previously reviewed population-run plan
+    Apply(HubReviewedOperationApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCachePopulationRemoveCmd {
+    /// Create and print an immutable population-target removal plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         cache: String,
         #[arg(long)]
         registry: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed population-target removal plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -2460,30 +3203,32 @@ pub enum HubCacheCoverageCmd {
         #[arg(long)]
         registry: Option<String>,
     },
-    /// Run coverage validation
+    /// Run coverage validation through immutable review
     Validate {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-        #[arg(long)]
-        registry: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[command(subcommand)]
+        command: HubCacheCoverageOperationCmd,
     },
-    /// Trigger coverage repair
+    /// Trigger coverage repair through immutable review
     Repair {
+        #[command(subcommand)]
+        command: HubCacheCoverageOperationCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheCoverageOperationCmd {
+    /// Create and print an immutable coverage-operation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         cache: String,
         #[arg(long)]
         registry: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
+    /// Apply an exact previously reviewed coverage-operation plan
+    Apply(HubReviewedOperationApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -2493,33 +3238,27 @@ pub enum HubCacheGcCmd {
         #[command(subcommand)]
         command: HubCacheGcPolicyCmd,
     },
-    /// Create and inspect immutable GC plans
+    /// Create or inspect an immutable GC plan
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Plan {
+        #[command(flatten)]
+        access: HubAccessArgs,
+        /// Qualified cache ref (`<org>/<cache>`) or stable id
+        #[arg(required = true)]
+        cache: Option<String>,
+        /// Stable key reused for every retry of this plan request
+        #[arg(long, value_name = "KEY", required = true)]
+        idempotency_key: Option<String>,
         #[command(subcommand)]
-        command: HubCacheGcPlanCmd,
+        command: Option<HubCacheGcPlanCmd>,
     },
-    /// Acknowledge the first destructive sweep gate
+    /// Acknowledge the first destructive sweep gate through immutable review
     FirstSweep {
         #[command(subcommand)]
         command: HubCacheGcFirstSweepCmd,
     },
-    /// Run a reviewed immutable GC plan
-    Run {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-        #[arg(long)]
-        plan_id: String,
-        #[arg(long)]
-        confirm_hash: String,
-        /// Reuse this key for every retry of the reviewed apply
-        #[arg(long)]
-        idempotency_key: String,
-        #[arg(long)]
-        yes: bool,
-        #[command(flatten)]
-        operation: HubOperationArgs,
-    },
+    /// Apply a reviewed immutable GC plan
+    Apply(HubReviewedOperationApplyArgs),
     /// Inspect GC operations
     Runs {
         #[command(subcommand)]
@@ -2540,13 +3279,22 @@ pub enum HubCacheGcPolicyCmd {
         access: HubAccessArgs,
         cache: String,
     },
-    /// Replace cache-global collection policy
+    /// Replace cache-global collection policy through immutable review
     Set {
+        #[command(subcommand)]
+        command: HubCacheGcPolicySetCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheGcPolicySetCmd {
+    /// Create and print an immutable GC-policy plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         cache: String,
         #[arg(long)]
-        unreferenced_grace: Option<String>,
+        unreferenced_grace: String,
         #[arg(long, conflicts_with = "clear_soft_max_bytes")]
         soft_max_bytes: Option<u64>,
         #[arg(long, conflicts_with = "soft_max_bytes")]
@@ -2556,20 +3304,22 @@ pub enum HubCacheGcPolicyCmd {
         #[arg(long, conflicts_with = "soft_max_objects")]
         clear_soft_max_objects: bool,
         #[arg(long)]
-        schedule: Option<String>,
+        schedule: String,
         #[arg(long)]
-        deletion_concurrency: Option<u32>,
+        deletion_concurrency: u32,
         #[arg(long)]
-        retry_initial: Option<String>,
+        retry_initial: String,
         #[arg(long)]
-        retry_max: Option<String>,
+        retry_max: String,
         #[arg(long)]
-        retry_max_attempts: Option<u32>,
+        retry_max_attempts: u32,
         #[arg(long)]
-        tombstone_retention: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        tombstone_retention: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
+    /// Apply an exact previously reviewed GC-policy plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -2608,12 +3358,6 @@ pub enum HubCacheObjectsCmd {
 
 #[derive(Subcommand)]
 pub enum HubCacheGcPlanCmd {
-    /// Create an immutable GC plan
-    Create {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-    },
     /// Show one immutable GC plan
     Show {
         #[command(flatten)]
@@ -2625,32 +3369,16 @@ pub enum HubCacheGcPlanCmd {
 
 #[derive(Subcommand)]
 pub enum HubCacheGcFirstSweepCmd {
-    /// Plan acknowledgement of the first destructive sweep
-    PlanAcknowledgement {
+    /// Create and print an immutable first-sweep acknowledgement plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         cache: String,
         #[arg(long)]
         gc_plan_id: String,
-        /// Bind retries of this planning request to one stable key
-        #[arg(long)]
-        idempotency_key: String,
     },
-    /// Apply a reviewed first-sweep acknowledgement
-    Acknowledge {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-        #[arg(long)]
-        ack_plan_id: String,
-        #[arg(long)]
-        confirm_hash: String,
-        /// Reuse this key for every retry of the reviewed apply
-        #[arg(long)]
-        idempotency_key: String,
-        #[arg(long)]
-        yes: bool,
-    },
+    /// Apply an exact previously reviewed first-sweep acknowledgement plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -2699,26 +3427,46 @@ pub enum HubCacheGcJobsCmd {
         cache: String,
         job_id: String,
     },
-    /// Retry a failed deletion job idempotently
+    /// Retry a failed deletion job through immutable review
     Retry {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        cache: String,
-        job_id: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[command(subcommand)]
+        command: HubCacheGcJobRetryCmd,
     },
-    /// Abandon a terminally blocked deletion job
+    /// Abandon a terminally blocked deletion job through immutable review
     Abandon {
+        #[command(subcommand)]
+        command: HubCacheGcJobAbandonCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheGcJobRetryCmd {
+    /// Create and print an immutable deletion-job retry plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         cache: String,
         job_id: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
+    /// Apply an exact previously reviewed deletion-job retry plan
+    Apply(HubReviewedOperationApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubCacheGcJobAbandonCmd {
+    /// Create and print an immutable deletion-job abandonment plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        cache: String,
+        job_id: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed deletion-job abandonment plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -2772,23 +3520,82 @@ pub enum HubPlacementCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
-    /// Add a provisioning/unknown placement
+    /// Add a provisioning/unknown placement through immutable review
     Add {
+        #[command(subcommand)]
+        command: HubPlacementAddCmd,
+    },
+    /// Replace desired selection fields through immutable review
+    Update {
+        #[command(subcommand)]
+        command: HubPlacementUpdateCmd,
+    },
+    /// Scan one placement and refresh its observations through immutable review
+    Scan {
+        #[command(subcommand)]
+        command: HubPlacementScanCmd,
+    },
+    /// Replicate objects between two placements through immutable review
+    Replicate {
+        #[command(subcommand)]
+        command: HubPlacementReplicateCmd,
+    },
+    /// Repair one placement from another healthy placement through immutable review
+    Repair {
+        #[command(subcommand)]
+        command: HubPlacementRepairCmd,
+    },
+    /// Promote write authority through immutable review
+    Promote {
+        #[command(subcommand)]
+        command: HubPlacementPromoteCmd,
+    },
+    /// Manage an in-flight placement promotion
+    Promotion {
+        #[command(subcommand)]
+        command: HubPlacementPromotionCmd,
+    },
+    /// Inspect or explicitly clear a surface's write authority
+    WriteAuthority {
+        #[command(subcommand)]
+        command: HubPlacementWriteAuthorityCmd,
+    },
+    /// Drain a placement or cancel a drain through immutable review
+    Drain {
+        #[command(subcommand)]
+        command: HubPlacementDrainCmd,
+    },
+    /// Delete placement metadata through immutable review
+    Remove {
+        #[command(subcommand)]
+        command: HubPlacementRemoveCmd,
+    },
+    /// Plan or apply physical eviction from one placement
+    Eviction {
+        #[command(subcommand)]
+        command: HubPlacementEvictionCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementAddCmd {
+    /// Create and print an immutable placement-creation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         /// Typed surface: registry:<slug> or cache:<slug>
-        surface: Option<String>,
+        surface: String,
         /// Stable placement name within the surface
-        name: Option<String>,
+        name: String,
         /// Stable storage-binding name
         #[arg(long = "binding")]
-        binding: Option<String>,
+        binding: String,
         /// Binding-relative object prefix
         #[arg(long)]
-        prefix: Option<String>,
+        prefix: String,
         /// Placement kind: complete, shard, or archive
         #[arg(long, value_parser = ["complete", "shard", "archive"], default_value = "complete")]
-        kind: Option<String>,
+        kind: String,
         /// Initial desired lifecycle: active or offline
         #[arg(long, value_parser = ["active", "offline"], default_value = "active")]
         desired_state: String,
@@ -2801,13 +3608,19 @@ pub enum HubPlacementCmd {
         /// Half-open 16-bit shard range in <start>-<end> form
         #[arg(long)]
         hash_range: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    /// Replace desired selection fields under an optimistic-concurrency check
-    Update {
+    /// Apply an exact previously reviewed placement-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementUpdateCmd {
+    /// Create and print an immutable placement-update plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         /// Typed surface: registry:<slug> or cache:<slug>
         surface: String,
         /// Stable placement name within the surface
@@ -2821,123 +3634,153 @@ pub enum HubPlacementCmd {
         /// Read-selection priority (lower is preferred)
         #[arg(long)]
         read_order: Option<i64>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Scan one placement and refresh its observations
-    Scan {
+    /// Apply an exact previously reviewed placement-update plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementScanCmd {
+    /// Create and print an immutable placement-scan plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         surface: String,
         name: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Replicate objects between two placements
-    Replicate {
+    /// Apply an exact previously reviewed placement-scan plan
+    Apply(HubReviewedOperationApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementReplicateCmd {
+    /// Create and print an immutable placement-replication plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         surface: String,
         #[arg(long = "from")]
         source: String,
         #[arg(long = "to")]
         destination: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Repair one placement from another healthy placement
-    Repair {
+    /// Apply an exact previously reviewed placement-replication plan
+    Apply(HubReviewedOperationApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementRepairCmd {
+    /// Create and print an immutable placement-repair plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         surface: String,
         name: String,
         #[arg(long = "from")]
         source: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Plan or apply a write-authority promotion
-    Promote {
+    /// Apply an exact previously reviewed placement-repair plan
+    Apply(HubReviewedOperationApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementPromoteCmd {
+    /// Create and print an immutable placement-promotion plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         surface: String,
         name: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Manage an in-flight placement promotion
-    Promotion {
-        #[command(subcommand)]
-        command: HubPlacementPromotionCmd,
-    },
-    /// Inspect or explicitly clear a surface's write authority
-    WriteAuthority {
-        #[command(subcommand)]
-        command: HubPlacementWriteAuthorityCmd,
-    },
-    /// Plan a safe drain or apply a previously reviewed plan
-    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
-    Drain {
+    /// Apply an exact previously reviewed placement-promotion plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementRemoveCmd {
+    /// Create and print an immutable placement-removal plan
+    Plan {
         #[command(flatten)]
-        access: HubOptionalAccessArgs,
-        /// Typed surface to drain
-        surface: Option<String>,
-        /// Placement name within the surface
-        name: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
-        #[command(subcommand)]
-        command: Option<HubPlacementDrainCmd>,
-    },
-    /// Plan metadata deletion or apply a previously reviewed plan
-    Remove {
-        #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         /// Typed surface: registry:<slug> or cache:<slug>
         surface: String,
         /// Stable placement name within the surface
         name: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    /// Plan or run physical eviction from one placement
-    Eviction {
-        #[command(subcommand)]
-        command: HubPlacementEvictionCmd,
-    },
+    /// Apply an exact previously reviewed placement-removal plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
 pub enum HubPlacementDrainCmd {
-    /// Cancel a planned or active placement drain
-    Cancel {
+    /// Create and print an immutable placement-drain plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
+        /// Typed surface to drain
         surface: String,
+        /// Placement name within the surface
         name: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed placement-drain plan
+    Apply(HubReviewedOperationApplyArgs),
+    /// Cancel a planned or active placement drain through immutable review
+    Cancel {
+        #[command(subcommand)]
+        command: HubPlacementDrainCancelCmd,
     },
 }
 
 #[derive(Subcommand)]
-pub enum HubPlacementPromotionCmd {
-    /// Cancel a pending placement promotion
-    Cancel {
+pub enum HubPlacementDrainCancelCmd {
+    /// Create and print an immutable placement-drain cancellation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         surface: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        name: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
+    /// Apply an exact previously reviewed placement-drain cancellation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementPromotionCmd {
+    /// Cancel a pending placement promotion through immutable review
+    Cancel {
+        #[command(subcommand)]
+        command: HubPlacementPromotionCancelCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementPromotionCancelCmd {
+    /// Create and print an immutable placement-promotion cancellation plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        surface: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed placement-promotion cancellation plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -2965,81 +3808,15 @@ pub enum HubPlacementPolicyCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
+    /// Create a placement policy through immutable review
     Create {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        surface: String,
-        policy: String,
-        #[arg(long, value_parser = ["ordered-failover", "local-then-remote", "hash-partition"])]
-        kind: Option<String>,
-        #[arg(long = "member")]
-        members: Vec<String>,
-        #[arg(long)]
-        local_boundary: Option<String>,
-        #[arg(long = "local")]
-        local: Vec<String>,
-        #[arg(long = "remote")]
-        remote: Vec<String>,
-        #[arg(long = "range")]
-        ranges: Vec<String>,
-        #[arg(long = "complete-fallback")]
-        complete_fallback: Vec<String>,
-        #[arg(long)]
-        allow_remote_fallback: bool,
-        #[arg(
-            long = "retry-on",
-            value_parser = [
-                "connect-failure",
-                "timeout-before-headers",
-                "origin-429",
-                "origin-502",
-                "origin-503",
-                "origin-504",
-                "presence-mismatch",
-                "verified-corruption"
-            ]
-        )]
-        retry_on: Vec<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubPlacementPolicyMutationCmd,
     },
+    /// Create a new placement-policy revision through immutable review
     Revise {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        surface: String,
-        policy: String,
-        #[arg(long, value_parser = ["ordered-failover", "local-then-remote", "hash-partition"])]
-        kind: Option<String>,
-        #[arg(long = "member")]
-        members: Vec<String>,
-        #[arg(long)]
-        local_boundary: Option<String>,
-        #[arg(long = "local")]
-        local: Vec<String>,
-        #[arg(long = "remote")]
-        remote: Vec<String>,
-        #[arg(long = "range")]
-        ranges: Vec<String>,
-        #[arg(long = "complete-fallback")]
-        complete_fallback: Vec<String>,
-        #[arg(long)]
-        allow_remote_fallback: bool,
-        #[arg(
-            long = "retry-on",
-            value_parser = [
-                "connect-failure",
-                "timeout-before-headers",
-                "origin-429",
-                "origin-502",
-                "origin-503",
-                "origin-504",
-                "presence-mismatch",
-                "verified-corruption"
-            ]
-        )]
-        retry_on: Vec<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubPlacementPolicyMutationCmd,
     },
     Test {
         #[command(flatten)]
@@ -3056,6 +3833,51 @@ pub enum HubPlacementPolicyCmd {
 }
 
 #[derive(Subcommand)]
+pub enum HubPlacementPolicyMutationCmd {
+    /// Create and print an immutable placement-policy plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        surface: String,
+        policy: String,
+        #[arg(long, value_parser = ["ordered-failover", "local-then-remote", "hash-partition"])]
+        kind: String,
+        #[arg(long = "member")]
+        members: Vec<String>,
+        #[arg(long)]
+        local_boundary: Option<String>,
+        #[arg(long = "local")]
+        local: Vec<String>,
+        #[arg(long = "remote")]
+        remote: Vec<String>,
+        #[arg(long = "range")]
+        ranges: Vec<String>,
+        #[arg(long = "complete-fallback")]
+        complete_fallback: Vec<String>,
+        #[arg(long)]
+        allow_remote_fallback: bool,
+        #[arg(
+            long = "retry-on",
+            value_parser = [
+                "connect-failure",
+                "timeout-before-headers",
+                "origin-429",
+                "origin-502",
+                "origin-503",
+                "origin-504",
+                "presence-mismatch",
+                "verified-corruption"
+            ]
+        )]
+        retry_on: Vec<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed placement-policy plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
 pub enum HubPlacementEquivalenceCmd {
     List {
         #[command(flatten)]
@@ -3064,26 +3886,50 @@ pub enum HubPlacementEquivalenceCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
+    /// Confirm equivalence between two placements through immutable review
     Confirm {
+        #[command(subcommand)]
+        command: HubPlacementEquivalenceConfirmCmd,
+    },
+    /// Remove a placement equivalence through immutable review
+    Remove {
+        #[command(subcommand)]
+        command: HubPlacementEquivalenceRemoveCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementEquivalenceConfirmCmd {
+    /// Create and print an immutable placement-equivalence confirmation plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         surface: String,
         placement_a: String,
         placement_b: String,
         #[arg(long)]
-        if_a_version: Option<String>,
+        if_a_version: String,
         #[arg(long)]
-        if_b_version: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        if_b_version: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    Remove {
+    /// Apply an exact previously reviewed placement-equivalence confirmation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementEquivalenceRemoveCmd {
+    /// Create and print an immutable placement-equivalence removal plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         equivalence: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
+    /// Apply an exact previously reviewed placement-equivalence removal plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -3091,31 +3937,15 @@ pub enum HubPlacementEvictionCmd {
     /// Create an immutable placement-eviction plan
     Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         surface_ref: String,
         placement: String,
         /// Require this placement resource version
-        #[arg(long)]
+        #[arg(long, value_name = "VERSION")]
         if_version: String,
-        #[arg(long)]
-        idempotency_key: String,
     },
-    /// Run a reviewed placement-eviction plan
-    Run {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        #[arg(long)]
-        plan_id: String,
-        /// Confirm the reviewed eviction manifest
-        #[arg(long)]
-        confirm_hash: String,
-        #[arg(long)]
-        yes: bool,
-        #[arg(long)]
-        idempotency_key: String,
-        #[command(flatten)]
-        operation: HubOperationArgs,
-    },
+    /// Apply a reviewed placement-eviction plan
+    Apply(HubReviewedOperationApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -3141,52 +3971,20 @@ pub enum HubRegistryCmd {
         #[command(flatten)]
         pagination: HubPaginationArgs,
     },
-    /// Plan creation or apply a reviewed registry plan
+    /// Create a registry through immutable review
     Create {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        #[arg(long)]
-        org: Option<String>,
-        #[arg(long, default_value = "")]
-        project: Option<String>,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long, value_parser = ["public", "internal", "private"])]
-        visibility: Option<String>,
-        #[arg(long = "trust-key")]
-        trust_keys: Vec<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRegistryCreateCmd,
     },
-    /// Plan a registry configuration update or apply a reviewed plan
+    /// Update registry configuration through immutable review
     Update {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: String,
-        #[arg(long, value_parser = ["public", "internal", "private"])]
-        visibility: Option<String>,
-        #[arg(long, value_parser = ["allow_all", "allow_no_ai", "deny_all"])]
-        crawl_policy: Option<String>,
-        #[arg(long, conflicts_with = "clear_llms_txt")]
-        llms_txt_body: Option<String>,
-        #[arg(long, conflicts_with = "llms_txt_body")]
-        clear_llms_txt: bool,
-        #[arg(long = "trust-key", conflicts_with = "clear_trust_keys")]
-        trust_keys: Vec<String>,
-        #[arg(long, conflicts_with = "trust_keys")]
-        clear_trust_keys: bool,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRegistryUpdateCmd,
     },
-    /// Plan registry deletion or start the reviewed deletion operation
+    /// Delete a registry through immutable review
     Delete {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[command(subcommand)]
+        command: HubRegistryDeleteCmd,
     },
     /// Manage the signed consumer cache stack
     CacheStack {
@@ -3208,7 +4006,7 @@ pub enum HubRegistryCmd {
         #[command(subcommand)]
         command: HubChannelCmd,
     },
-    /// Manage registry publication credentials
+    /// Manage registry publication sessions
     Publish {
         #[command(subcommand)]
         command: HubPublishCmd,
@@ -3239,15 +4037,26 @@ pub enum HubPlacementWriteAuthorityCmd {
         /// Typed surface: registry:<slug> or cache:<slug>
         surface: String,
     },
-    /// Plan or apply explicit removal of write authority (read-only surface)
+    /// Explicitly remove write authority (read-only surface) through immutable review
     Remove {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        /// Typed surface: registry:<slug> or cache:<slug>
-        surface: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubPlacementWriteAuthorityRemoveCmd,
     },
+}
+
+#[derive(Subcommand)]
+pub enum HubPlacementWriteAuthorityRemoveCmd {
+    /// Create and print an immutable write-authority removal plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        /// Typed surface: registry:<slug> or cache:<slug>
+        surface: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
+    },
+    /// Apply an exact previously reviewed write-authority removal plan
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -3258,11 +4067,20 @@ pub enum HubRegistryMetadataCmd {
         access: HubAccessArgs,
         registry: String,
     },
-    /// Plan or apply a metadata draft changeset for a registry
+    /// Draft a metadata changeset for a registry through immutable review
     Update {
+        #[command(subcommand)]
+        command: HubRegistryMetadataUpdateCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryMetadataUpdateCmd {
+    /// Create and print an immutable registry-metadata update plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
-        registry: Option<String>,
+        request: HubReviewedPlanArgs,
+        registry: String,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -3273,9 +4091,74 @@ pub enum HubRegistryMetadataCmd {
         default_release: Option<String>,
         #[arg(long)]
         support_toml: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
+    /// Apply an exact previously reviewed registry-metadata update plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryCreateCmd {
+    /// Create and print an immutable registry-creation plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        #[arg(long)]
+        org: String,
+        #[arg(long, default_value = "")]
+        project: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_parser = ["public", "internal", "private"])]
+        visibility: Option<String>,
+        #[arg(long = "trust-key")]
+        trust_keys: Vec<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed registry-creation plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryUpdateCmd {
+    /// Create and print an immutable registry-update plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        #[arg(long, value_parser = ["public", "internal", "private"])]
+        visibility: Option<String>,
+        #[arg(long, value_parser = ["allow_all", "allow_no_ai", "deny_all"])]
+        crawl_policy: Option<String>,
+        #[arg(long, conflicts_with = "clear_llms_txt")]
+        llms_txt_body: Option<String>,
+        #[arg(long, conflicts_with = "llms_txt_body")]
+        clear_llms_txt: bool,
+        #[arg(long = "trust-key", conflicts_with = "clear_trust_keys")]
+        trust_keys: Vec<String>,
+        #[arg(long, conflicts_with = "trust_keys")]
+        clear_trust_keys: bool,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed registry-update plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryDeleteCmd {
+    /// Create and print an immutable registry-deletion plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed registry-deletion plan
+    Apply(HubReviewedOperationApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -3285,12 +4168,32 @@ pub enum HubRegistryMirrorCmd {
         access: HubAccessArgs,
         registry: String,
     },
+    /// Configure an upstream registry mirror through immutable review
     Set {
+        #[command(subcommand)]
+        command: HubRegistryMirrorSetCmd,
+    },
+    /// Remove an upstream registry mirror through immutable review
+    Remove {
+        #[command(subcommand)]
+        command: HubRegistryMirrorRemoveCmd,
+    },
+    /// Trigger an upstream mirror sync through immutable review
+    Sync {
+        #[command(subcommand)]
+        command: HubRegistryMirrorSyncCmd,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryMirrorSetCmd {
+    /// Create and print an immutable registry-mirror plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         registry: String,
         #[arg(long)]
-        source: Option<String>,
+        source: String,
         #[arg(long)]
         refspec: Option<String>,
         #[arg(long)]
@@ -3301,25 +4204,39 @@ pub enum HubRegistryMirrorCmd {
         signature_policy: Option<String>,
         #[arg(long, value_parser = ["full", "pull-through"], default_value = "full")]
         mode: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
     },
-    Remove {
+    /// Apply an exact previously reviewed registry-mirror plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryMirrorRemoveCmd {
+    /// Create and print an immutable registry-mirror removal plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         registry: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
-    Sync {
+    /// Apply an exact previously reviewed registry-mirror removal plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryMirrorSyncCmd {
+    /// Create and print an immutable registry-mirror sync plan
+    Plan {
         #[command(flatten)]
-        access: HubAccessArgs,
+        request: HubReviewedPlanArgs,
         registry: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
-        #[command(flatten)]
-        operation: HubOperationArgs,
+        #[arg(long, value_name = "VERSION")]
+        if_version: String,
     },
+    /// Apply an exact previously reviewed registry-mirror sync plan
+    Apply(HubReviewedOperationApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -3330,41 +4247,20 @@ pub enum HubRegistryCacheStackCmd {
         access: HubAccessArgs,
         registry: String,
     },
-    /// Add a managed or external consumer cache entry
+    /// Add a managed or external consumer cache entry through immutable review
     Add {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: String,
-        #[arg(long, conflicts_with = "url", required_unless_present = "url")]
-        cache: Option<String>,
-        #[arg(long, conflicts_with = "cache", required_unless_present = "cache")]
-        url: Option<String>,
-        #[arg(long)]
-        before: Option<String>,
-        #[arg(long)]
-        mirror_with: Option<String>,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRegistryCacheStackAddCmd,
     },
-    /// Move one cache entry before another
+    /// Move one cache entry before another through immutable review
     Move {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: String,
-        entry: String,
-        #[arg(long)]
-        before: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRegistryCacheStackMoveCmd,
     },
-    /// Remove one consumer cache entry
+    /// Remove one consumer cache entry through immutable review
     Remove {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        registry: String,
-        entry: String,
-        #[command(flatten)]
-        mutation: HubMutationArgs,
+        #[command(subcommand)]
+        command: HubRegistryCacheStackRemoveCmd,
     },
     /// Validate the current signed stack and route pins
     Validate {
@@ -3374,6 +4270,60 @@ pub enum HubRegistryCacheStackCmd {
     },
 }
 
+#[derive(Subcommand)]
+pub enum HubRegistryCacheStackAddCmd {
+    /// Create and print an immutable cache-stack add plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        #[arg(long, conflicts_with = "url", required_unless_present = "url")]
+        cache: Option<String>,
+        #[arg(long, conflicts_with = "cache", required_unless_present = "cache")]
+        url: Option<String>,
+        #[arg(long)]
+        before: Option<String>,
+        #[arg(long)]
+        mirror_with: Option<String>,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed cache-stack add plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryCacheStackMoveCmd {
+    /// Create and print an immutable cache-stack move plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        entry: String,
+        #[arg(long)]
+        before: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed cache-stack move plan
+    Apply(HubReviewedApplyArgs),
+}
+
+#[derive(Subcommand)]
+pub enum HubRegistryCacheStackRemoveCmd {
+    /// Create and print an immutable cache-stack remove plan
+    Plan {
+        #[command(flatten)]
+        request: HubReviewedPlanArgs,
+        registry: String,
+        entry: String,
+        #[arg(long, value_name = "VERSION")]
+        if_version: Option<String>,
+    },
+    /// Apply an exact previously reviewed cache-stack remove plan
+    Apply(HubReviewedApplyArgs),
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -3381,12 +4331,17 @@ mod tests {
     use clap::Parser as _;
 
     use crate::cli::{
-        Cli, Commands, HubAccessTokenCmd, HubAccessTokenIssueCmd, HubBindingCmd, HubCacheCmd,
-        HubCacheRetentionCmd, HubCmd, HubIdentityProviderCmd, HubIdentityProviderSetCmd,
-        HubInvitationCmd, HubInvitationCreateCmd, HubNetworkPolicyCmd, HubOperationCmd, HubOrgCmd,
-        HubOrganizationDomainCmd, HubOrganizationDomainVerifyCmd, HubPlacementCmd,
-        HubPlacementDrainCmd, HubRegistryCacheStackCmd, HubRegistryCmd, HubRouteCmd,
-        HubServiceAccountCmd, HubServiceAccountUpdateCmd, HubSurfaceCmd,
+        Cli, Commands, HubAccessTokenCmd, HubAccessTokenIssueCmd, HubAuditCmd, HubBindingCmd,
+        HubBindingCreateCmd, HubCacheCmd, HubCacheCreateCmd, HubCacheGcCmd, HubCacheGcPlanCmd,
+        HubCacheRetentionCmd, HubCacheRetentionSetCmd, HubCmd, HubDomainCmd, HubEndpointCmd,
+        HubIdentityProviderCmd, HubIdentityProviderSetCmd, HubInvitationCmd,
+        HubInvitationCreateCmd, HubNetworkPolicyCmd, HubNetworkPolicyRevisionActivateCmd,
+        HubNetworkPolicyRevisionCmd, HubOperationCmd, HubOrgCmd, HubOrganizationDomainCmd,
+        HubOrganizationDomainVerifyCmd, HubPinResolutionCmd, HubPlacementAddCmd, HubPlacementCmd,
+        HubPlacementDrainCancelCmd, HubPlacementDrainCmd, HubPlacementRemoveCmd, HubProfileCmd,
+        HubRegistryCacheStackAddCmd, HubRegistryCacheStackCmd, HubRegistryCmd, HubRouteAddCmd,
+        HubRouteCanonicalCmd, HubRouteCmd, HubServiceAccountCmd, HubServiceAccountUpdateCmd,
+        HubSurfaceCmd,
     };
 
     fn parse_cli<I, T>(args: I) -> Result<Cli, clap::Error>
@@ -3464,14 +4419,17 @@ mod tests {
     }
 
     #[test]
-    fn placement_add_accepts_normalized_desired_spec() {
+    fn placement_add_plan_accepts_normalized_desired_spec() {
         let cli = parse_cli([
             "aos",
             "hub",
             "placement",
             "add",
+            "plan",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "placement-add-1",
             "registry:andyl/main",
             "replica-west",
             "--binding",
@@ -3492,17 +4450,20 @@ mod tests {
                     HubCmd::Placement {
                         command:
                             HubPlacementCmd::Add {
-                                surface,
-                                name,
-                                kind,
-                                read,
-                                ..
+                                command:
+                                    HubPlacementAddCmd::Plan {
+                                        surface,
+                                        name,
+                                        kind,
+                                        read,
+                                        ..
+                                    },
                             },
                     },
             } => {
-                assert_eq!(surface.as_deref(), Some("registry:andyl/main"));
-                assert_eq!(name.as_deref(), Some("replica-west"));
-                assert_eq!(kind.as_deref(), Some("complete"));
+                assert_eq!(surface, "registry:andyl/main");
+                assert_eq!(name, "replica-west");
+                assert_eq!(kind, "complete");
                 assert_eq!(read.as_deref(), Some("enabled"));
             }
             _ => panic!("unexpected command shape"),
@@ -3510,29 +4471,33 @@ mod tests {
     }
 
     #[test]
-    fn placement_remove_is_plan_only_without_plan_id() {
+    fn placement_remove_plan_requires_version_and_idempotency_key() {
         let cli = parse_cli([
             "aos",
             "hub",
             "placement",
             "remove",
+            "plan",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "remove-cold-1",
             "cache:andyl/nix",
             "cold",
             "--if-version",
             "7",
         ])
         .unwrap();
-        match cli.command {
+        assert!(matches!(
+            cli.command,
             Commands::Hub {
-                command:
-                    HubCmd::Placement {
-                        command: HubPlacementCmd::Remove { mutation, .. },
+                command: HubCmd::Placement {
+                    command: HubPlacementCmd::Remove {
+                        command: HubPlacementRemoveCmd::Plan { .. },
                     },
-            } => assert!(mutation.plan_id.is_none()),
-            _ => panic!("unexpected command shape"),
-        }
+                },
+            }
+        ));
     }
 
     #[test]
@@ -3576,48 +4541,78 @@ mod tests {
     }
 
     #[test]
-    fn non_interactive_confirmation_requires_a_reviewed_plan() {
-        let error = parse_cli([
-            "aos",
-            "hub",
-            "placement",
-            "remove",
-            "--hub",
-            "https://aos.example",
-            "cache:andyl/nix",
-            "cold",
-            "--yes",
-        ])
-        .err()
-        .expect("--yes without --plan-id must be rejected");
-        assert!(error.to_string().contains("--plan-id"));
+    fn plan_rejects_apply_flags_and_apply_is_sealed() {
+        assert!(
+            parse_cli([
+                "aos",
+                "hub",
+                "placement",
+                "remove",
+                "plan",
+                "--hub",
+                "https://aos.example",
+                "cache:andyl/nix",
+                "cold",
+                "--if-version",
+                "7",
+                "--idempotency-key",
+                "plan-1",
+                "--yes",
+            ])
+            .is_err(),
+            "plan subcommand must reject --yes"
+        );
+
+        assert!(
+            parse_cli([
+                "aos",
+                "hub",
+                "placement",
+                "remove",
+                "apply",
+                "--hub",
+                "https://aos.example",
+                "--plan-id",
+                "plan-1",
+                "--confirm-hash",
+                "sha256:abc",
+                "--idempotency-key",
+                "apply-1",
+                "--yes",
+            ])
+            .is_ok()
+        );
+
+        assert!(
+            parse_cli([
+                "aos",
+                "hub",
+                "placement",
+                "remove",
+                "apply",
+                "--hub",
+                "https://aos.example",
+                "cache:andyl/nix",
+                "cold",
+                "--plan-id",
+                "plan-1",
+                "--confirm-hash",
+                "sha256:abc",
+                "--idempotency-key",
+                "apply-1",
+                "--yes",
+            ])
+            .is_err(),
+            "apply subcommand must reject positional planning arguments"
+        );
     }
 
     #[test]
-    fn retention_apply_does_not_require_selector_inputs() {
-        parse_cli([
-            "aos",
-            "hub",
-            "cache",
-            "retention",
-            "set",
-            "--hub",
-            "https://aos.example",
-            "andyl/nix",
-            "--plan-id",
-            "plan-1",
-            "--confirm-hash",
-            "sha256:abc",
-            "--yes",
-        ])
-        .unwrap();
-    }
-
-    #[test]
-    fn specialized_apply_does_not_require_desired_fields() {
+    fn retention_and_specialized_apply_accept_only_sealed_confirmation_flags() {
         for arguments in [
-            vec!["org", "update", "andyl"],
-            vec!["registry", "mirror", "set", "andyl/main"],
+            vec!["cache", "retention", "set", "apply"],
+            vec!["org", "update", "apply"],
+            vec!["registry", "mirror", "set", "apply"],
         ] {
             let mut command = vec!["aos", "hub"];
             command.extend(arguments);
@@ -3628,6 +4623,8 @@ mod tests {
                 "plan-1",
                 "--confirm-hash",
                 "sha256:abc",
+                "--idempotency-key",
+                "apply-1",
                 "--yes",
             ]);
             parse_cli(command).unwrap();
@@ -3635,19 +4632,37 @@ mod tests {
     }
 
     #[test]
-    fn placement_drain_cancel_uses_the_nested_ledger_spelling() {
+    fn placement_drain_and_cancel_expose_sealed_plan_and_apply() {
+        parse_cli([
+            "aos",
+            "hub",
+            "placement",
+            "drain",
+            "plan",
+            "cache:andyl/nix",
+            "cold",
+            "--if-version",
+            "7",
+            "--idempotency-key",
+            "drain-plan-1",
+        ])
+        .unwrap();
+
         let cli = parse_cli([
             "aos",
             "hub",
             "placement",
             "drain",
             "cancel",
+            "plan",
             "--hub",
             "https://aos.example",
             "cache:andyl/nix",
             "cold",
             "--if-version",
             "7",
+            "--idempotency-key",
+            "drain-cancel-plan-1",
         ])
         .unwrap();
         match cli.command {
@@ -3656,8 +4671,11 @@ mod tests {
                     HubCmd::Placement {
                         command:
                             HubPlacementCmd::Drain {
-                                command: Some(HubPlacementDrainCmd::Cancel { surface, name, .. }),
-                                ..
+                                command:
+                                    HubPlacementDrainCmd::Cancel {
+                                        command:
+                                            HubPlacementDrainCancelCmd::Plan { surface, name, .. },
+                                    },
                             },
                     },
             } => {
@@ -3666,6 +4684,22 @@ mod tests {
             }
             _ => panic!("unexpected command shape"),
         }
+
+        assert!(
+            parse_cli([
+                "aos",
+                "hub",
+                "placement",
+                "promotion",
+                "cancel",
+                "plan",
+                "cache:andyl/nix",
+                "--idempotency-key",
+                "promo-cancel-1",
+            ])
+            .is_err(),
+            "promotion cancel plan must require --if-version"
+        );
     }
 
     #[test]
@@ -3709,8 +4743,11 @@ mod tests {
             "hub",
             "binding",
             "create",
+            "plan",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "binding-r2-1",
             "--name",
             "worker-objects",
             "--stable-id",
@@ -3726,10 +4763,12 @@ mod tests {
             Commands::Hub {
                 command: HubCmd::Binding {
                     command: HubBindingCmd::Create {
-                        stable_id: Some(ref stable_id),
-                        bucket_binding: Some(ref binding),
-                        org: None,
-                        ..
+                        command: HubBindingCreateCmd::Plan {
+                            stable_id: Some(ref stable_id),
+                            bucket_binding: Some(ref binding),
+                            org: None,
+                            ..
+                        }
                     }
                 }
             } if stable_id == "storage-binding:worker-objects" && binding == "REGISTRY_BUCKET"
@@ -3761,8 +4800,11 @@ mod tests {
             "hub",
             "binding",
             "create",
+            "plan",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "binding-fs-1",
             "--name",
             "native-storage",
             "--kind",
@@ -3775,7 +4817,9 @@ mod tests {
             create.command,
             Commands::Hub {
                 command: HubCmd::Binding {
-                    command: HubBindingCmd::Create { org: None, .. }
+                    command: HubBindingCmd::Create {
+                        command: HubBindingCreateCmd::Plan { org: None, .. }
+                    }
                 }
             }
         ));
@@ -3788,8 +4832,11 @@ mod tests {
             "hub",
             "route",
             "add",
+            "plan",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "route-direct-1",
             "cache:andyl/main",
             "--endpoint",
             "cache.example@3",
@@ -3801,14 +4848,15 @@ mod tests {
             "r2-public@7",
             "--serves",
             "cache",
-            "--plan",
         ])
         .unwrap();
         assert!(matches!(
             cli.command,
             Commands::Hub {
                 command: HubCmd::Route {
-                    command: HubRouteCmd::Add { .. }
+                    command: HubRouteCmd::Add {
+                        command: HubRouteAddCmd::Plan { .. }
+                    }
                 }
             }
         ));
@@ -3821,8 +4869,11 @@ mod tests {
             "hub",
             "route",
             "add",
+            "plan",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "route-oci-1",
             "registry:andyl/main",
             "--endpoint",
             "registry.example@3",
@@ -3832,17 +4883,19 @@ mod tests {
             "primary",
             "--serves",
             "oci",
-            "--plan",
         ])
         .unwrap();
         let Commands::Hub {
             command:
                 HubCmd::Route {
-                    command: HubRouteCmd::Add { spec, .. },
+                    command:
+                        HubRouteCmd::Add {
+                            command: HubRouteAddCmd::Plan { spec, .. },
+                        },
                 },
         } = cli.command
         else {
-            panic!("expected route add command");
+            panic!("expected route add plan command");
         };
         assert_eq!(spec.serves, vec!["oci"]);
     }
@@ -3854,11 +4907,13 @@ mod tests {
             "hub",
             "route",
             "canonical",
+            "plan",
             "registry:andyl/main",
             "route:public",
             "--audience",
             "nix_cache",
-            "--plan",
+            "--idempotency-key",
+            "route-canonical-1",
         ])
         .unwrap();
         assert!(matches!(
@@ -3866,10 +4921,12 @@ mod tests {
             Commands::Hub {
                 command: HubCmd::Route {
                     command: HubRouteCmd::Canonical {
-                        ref surface_ref,
-                        ref route,
-                        ref audience,
-                        ..
+                        command: HubRouteCanonicalCmd::Plan {
+                            ref surface_ref,
+                            ref route,
+                            ref audience,
+                            ..
+                        }
                     }
                 }
             } if surface_ref == "registry:andyl/main"
@@ -3887,8 +4944,11 @@ mod tests {
                 "network-policy",
                 "revision",
                 "activate",
+                "plan",
                 "--hub",
                 "https://aos.example",
+                "--idempotency-key",
+                "boundary-activate-1",
                 "corp@2",
                 "--mode",
                 "overlap",
@@ -3901,21 +4961,27 @@ mod tests {
             "network-policy",
             "revision",
             "activate",
+            "plan",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "boundary-activate-1",
             "corp@2",
             "--mode",
             "overlap",
             "--default-for-new-plans",
             "yes",
-            "--plan",
         ])
         .unwrap();
         assert!(matches!(
             parsed.command,
             Commands::Hub {
                 command: HubCmd::NetworkPolicy {
-                    command: HubNetworkPolicyCmd::Revision { .. }
+                    command: HubNetworkPolicyCmd::Revision {
+                        command: HubNetworkPolicyRevisionCmd::Activate {
+                            command: HubNetworkPolicyRevisionActivateCmd::Plan { .. }
+                        }
+                    }
                 }
             }
         ));
@@ -3929,14 +4995,16 @@ mod tests {
             "cache",
             "retention",
             "set",
+            "plan",
             "nix",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "retention-set-1",
             "--registry",
             "andyl/main",
             "--recent-releases",
             "5",
-            "--plan",
         ])
         .unwrap();
         assert!(matches!(
@@ -3944,7 +5012,9 @@ mod tests {
             Commands::Hub {
                 command: HubCmd::Cache {
                     command: HubCacheCmd::Retention {
-                        command: HubCacheRetentionCmd::Set { .. }
+                        command: HubCacheRetentionCmd::Set {
+                            command: HubCacheRetentionSetCmd::Plan { .. }
+                        }
                     }
                 }
             }
@@ -3958,24 +5028,104 @@ mod tests {
             "hub",
             "cache",
             "create",
+            "plan",
             "andyl/nix",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "cache-create-1",
             "--name",
             "Nix cache",
             "--visibility",
             "private",
-            "--plan",
         ])
         .unwrap();
         assert!(matches!(
             parsed.command,
             Commands::Hub {
                 command: HubCmd::Cache {
-                    command: HubCacheCmd::Create { .. }
+                    command: HubCacheCmd::Create {
+                        command: HubCacheCreateCmd::Plan { .. }
+                    }
                 }
             }
         ));
+    }
+
+    #[test]
+    fn cache_gc_supports_plan_plan_show_and_sealed_apply() {
+        let planned = parse_cli([
+            "aos",
+            "hub",
+            "cache",
+            "gc",
+            "plan",
+            "andyl/nix",
+            "--idempotency-key",
+            "gc-plan-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            planned.command,
+            Commands::Hub {
+                command: HubCmd::Cache {
+                    command: HubCacheCmd::Gc {
+                        command: HubCacheGcCmd::Plan {
+                            cache: Some(ref cache),
+                            idempotency_key: Some(ref key),
+                            command: None,
+                            ..
+                        }
+                    }
+                }
+            } if cache == "andyl/nix" && key == "gc-plan-1"
+        ));
+
+        let shown = parse_cli([
+            "aos",
+            "hub",
+            "cache",
+            "gc",
+            "plan",
+            "show",
+            "andyl/nix",
+            "plan-42",
+        ])
+        .unwrap();
+        assert!(matches!(
+            shown.command,
+            Commands::Hub {
+                command: HubCmd::Cache {
+                    command: HubCacheCmd::Gc {
+                        command: HubCacheGcCmd::Plan {
+                            command: Some(HubCacheGcPlanCmd::Show {
+                                ref cache,
+                                ref plan_id,
+                                ..
+                            }),
+                            ..
+                        }
+                    }
+                }
+            } if cache == "andyl/nix" && plan_id == "plan-42"
+        ));
+
+        parse_cli([
+            "aos",
+            "hub",
+            "cache",
+            "gc",
+            "apply",
+            "--plan-id",
+            "plan-42",
+            "--confirm-hash",
+            "sha256:abc",
+            "--idempotency-key",
+            "gc-apply-1",
+            "--yes",
+            "--wait",
+        ])
+        .unwrap();
     }
 
     #[test]
@@ -3986,14 +5136,16 @@ mod tests {
             "registry",
             "cache-stack",
             "add",
+            "plan",
             "andyl/main",
             "--hub",
             "https://aos.example",
+            "--idempotency-key",
+            "stack-add-1",
             "--cache",
             "nix",
             "--before",
             "cache-entry-2",
-            "--plan",
         ])
         .unwrap();
         assert!(matches!(
@@ -4001,7 +5153,9 @@ mod tests {
             Commands::Hub {
                 command: HubCmd::Registry {
                     command: HubRegistryCmd::CacheStack {
-                        command: HubRegistryCacheStackCmd::Add { .. }
+                        command: HubRegistryCacheStackCmd::Add {
+                            command: HubRegistryCacheStackAddCmd::Plan { .. }
+                        }
                     }
                 }
             }
@@ -4013,9 +5167,12 @@ mod tests {
                 "registry",
                 "cache-stack",
                 "add",
+                "plan",
                 "andyl/main",
                 "--hub",
                 "https://aos.example",
+                "--idempotency-key",
+                "stack-add-2",
                 "--cache",
                 "nix",
                 "--url",
@@ -4023,6 +5180,131 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn profile_and_pin_resolution_template_commands_parse() {
+        assert!(matches!(
+            parse_cli(["aos", "hub", "profile", "list"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::Profile {
+                    command: HubProfileCmd::List
+                }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(["aos", "hub", "profile", "show"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::Profile {
+                    command: HubProfileCmd::Show { origin: None }
+                }
+            }
+        ));
+        assert!(matches!(
+            parse_cli(["aos", "hub", "profile", "use", "https://hub.staging.example"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::Profile {
+                    command: HubProfileCmd::Use { ref origin }
+                }
+            } if origin == "https://hub.staging.example"
+        ));
+        assert!(matches!(
+            parse_cli(["aos", "hub", "profile", "remove", "https://hub.staging.example"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::Profile {
+                    command: HubProfileCmd::Remove { ref origin }
+                }
+            } if origin == "https://hub.staging.example"
+        ));
+        assert!(matches!(
+            parse_cli(["aos", "hub", "pin-resolution", "template"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::PinResolution {
+                    command: HubPinResolutionCmd::Template
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn org_audit_list_requires_org_or_explicit_scope() {
+        assert!(parse_cli(["aos", "hub", "org", "audit", "list"]).is_err());
+        assert!(matches!(
+            parse_cli(["aos", "hub", "org", "audit", "list", "andyl"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::Org {
+                    command: HubOrgCmd::Audit {
+                        command: HubAuditCmd::List {
+                            org: Some(ref org),
+                            scope: None,
+                            ..
+                        }
+                    }
+                }
+            } if org == "andyl"
+        ));
+        assert!(matches!(
+            parse_cli(["aos", "hub", "org", "audit", "list", "--scope", "instance"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::Org {
+                    command: HubOrgCmd::Audit {
+                        command: HubAuditCmd::List {
+                            org: None,
+                            scope: Some(ref scope),
+                            ..
+                        }
+                    }
+                }
+            } if scope == "instance"
+        ));
+    }
+
+    #[test]
+    fn status_is_a_hidden_alias_for_show_on_domain_endpoint_and_network_policy() {
+        assert!(matches!(
+            parse_cli(["aos", "hub", "domain", "status", "cdn.example"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::Domain {
+                    command: HubDomainCmd::Show { ref hostname, .. }
+                }
+            } if hostname == "cdn.example"
+        ));
+        assert!(matches!(
+            parse_cli(["aos", "hub", "endpoint", "status", "endpoint:1"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::Endpoint {
+                    command: HubEndpointCmd::Show { ref endpoint, .. }
+                }
+            } if endpoint == "endpoint:1"
+        ));
+        assert!(matches!(
+            parse_cli(["aos", "hub", "network-policy", "status", "corp"])
+                .unwrap()
+                .command,
+            Commands::Hub {
+                command: HubCmd::NetworkPolicy {
+                    command: HubNetworkPolicyCmd::Show { ref boundary, .. }
+                }
+            } if boundary == "corp"
+        ));
     }
 
     #[test]
@@ -4383,110 +5665,10 @@ mod tests {
     }
 
     #[test]
-    fn plan_id_apply_short_circuits_creation_flags_on_overloaded_mutations() {
-        for argv in [
-            vec![
-                "aos",
-                "hub",
-                "endpoint",
-                "add",
-                "--hub",
-                "https://aos.example",
-                "--plan-id",
-                "plan-1",
-                "--confirm-hash",
-                "hash",
-                "--idempotency-key",
-                "key-1",
-            ],
-            vec![
-                "aos",
-                "hub",
-                "gateway",
-                "add",
-                "--hub",
-                "https://aos.example",
-                "--plan-id",
-                "plan-2",
-                "--confirm-hash",
-                "hash",
-                "--idempotency-key",
-                "key-2",
-            ],
-            vec![
-                "aos",
-                "hub",
-                "binding",
-                "create",
-                "--hub",
-                "https://aos.example",
-                "--plan-id",
-                "plan-3",
-                "--confirm-hash",
-                "hash",
-                "--idempotency-key",
-                "key-3",
-            ],
-            vec![
-                "aos",
-                "hub",
-                "cache",
-                "gc",
-                "policy",
-                "set",
-                "--hub",
-                "https://aos.example",
-                "andyl/cache",
-                "--plan-id",
-                "plan-4",
-                "--confirm-hash",
-                "hash",
-                "--idempotency-key",
-                "key-4",
-            ],
-            vec![
-                "aos",
-                "hub",
-                "org",
-                "webhook",
-                "create",
-                "--hub",
-                "https://aos.example",
-                "andyl",
-                "--plan-id",
-                "plan-5",
-                "--confirm-hash",
-                "hash",
-                "--idempotency-key",
-                "key-5",
-            ],
-            vec![
-                "aos",
-                "hub",
-                "cache",
-                "root",
-                "create",
-                "--hub",
-                "https://aos.example",
-                "andyl/cache",
-                "--plan-id",
-                "plan-6",
-                "--confirm-hash",
-                "hash",
-                "--idempotency-key",
-                "key-6",
-            ],
-        ] {
-            parse_cli(argv.clone()).unwrap_or_else(|err| {
-                panic!("failed to parse plan-id apply command {argv:?}: {err}")
-            });
-        }
-    }
-
-    #[test]
     fn parity_profile_setup_and_doctor_commands_parse() {
         for argv in [
             vec!["aos", "hub", "profile", "list"],
+            vec!["aos", "hub", "profile", "show"],
             vec!["aos", "hub", "profile", "use", "https://hub.example"],
             vec!["aos", "hub", "profile", "remove", "https://hub.example"],
             vec!["aos", "hub", "logout", "--local"],
@@ -4522,7 +5704,7 @@ mod tests {
                 "--principal-kind",
                 "user",
             ],
-            vec!["aos", "hub", "org", "audit", "list"],
+            vec!["aos", "hub", "org", "audit", "list", "--scope", "instance"],
             vec!["aos", "hub", "org", "audit", "list", "andyl"],
             vec!["aos", "hub", "storage-authority", "show", "primary"],
             vec![
@@ -4532,6 +5714,35 @@ mod tests {
                 "metadata",
                 "show",
                 "andyl/main",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "registry",
+                "metadata",
+                "update",
+                "plan",
+                "andyl/main",
+                "--name",
+                "Main Registry",
+                "--if-version",
+                "deadbeef",
+                "--idempotency-key",
+                "k1",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "registry",
+                "metadata",
+                "update",
+                "apply",
+                "--plan-id",
+                "p1",
+                "--confirm-hash",
+                "h1",
+                "--idempotency-key",
+                "k1",
             ],
             vec![
                 "aos",
@@ -4554,9 +5765,55 @@ mod tests {
             vec![
                 "aos",
                 "hub",
+                "placement",
+                "write-authority",
+                "remove",
+                "plan",
+                "registry:andyl/main",
+                "--if-version",
+                "7",
+                "--idempotency-key",
+                "k1",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "placement",
+                "write-authority",
+                "remove",
+                "apply",
+                "--plan-id",
+                "p1",
+                "--confirm-hash",
+                "h1",
+                "--idempotency-key",
+                "k1",
+            ],
+            vec![
+                "aos",
+                "hub",
                 "docs",
                 "reporter",
                 "configure",
+                "plan",
+                "--registry",
+                "andyl/main",
+                "--deployment",
+                "prod",
+                "--principal-kind",
+                "service_account",
+                "--principal",
+                "andyl/reporter",
+                "--idempotency-key",
+                "k1",
+            ],
+            vec![
+                "aos",
+                "hub",
+                "docs",
+                "reporter",
+                "configure",
+                "apply",
                 "--plan-id",
                 "p1",
                 "--confirm-hash",

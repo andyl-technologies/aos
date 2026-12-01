@@ -29,9 +29,7 @@ and the
 ## Crucible/QEMU license boundary
 
 These invariants are mandatory for maintainers and automated agents. The
-normative policy is
-[`docs/legal/licensing.md`](docs/legal/licensing.md) and RFC-0010
-[`37-licensing-process-boundary.md`](docs/rfcs/0010-crucible/37-licensing-process-boundary.md).
+normative policy is [`docs/legal/licensing.md`](docs/legal/licensing.md).
 
 - The Apache-licensed Crucible host and GPL-side QEMU/plugin MUST remain
   separate processes. Their only integration surfaces are the versioned Unix
@@ -202,7 +200,9 @@ separate builder when qualification requires a cache-free sandbox.
 ## The `aos` CLI tool
 
 The `aos` CLI is a Rust tool (`crates/`) for working with this repo. Run it via
-the Nix flake — do NOT use `cargo run` directly (it needs alejandra in PATH):
+the Nix flake. Do NOT use a bare `cargo run`: the binary needs the AOS-built
+native libraries described under "Incremental builds" below. The alejandra
+formatter is linked into the CLI, so `aos fmt` needs no external tool:
 
 ```sh
 # Enter the dev shell (provides aos + aos-dev + just in PATH):
@@ -269,29 +269,42 @@ AOS_DEV_ROOT="$PWD" nix develop --accept-flake-config --file cargo-shell.nix -c 
 
 ### Subcommands
 
-| Command       | Description                                             |
-|---------------|---------------------------------------------------------|
-| `aos fmt`     | Auto-format all `.nix` files with alejandra              |
-| `aos fmt --check` | Check formatting without modifying files           |
-| `aos build`   | Build a system variant or package                       |
-| `aos test`    | Run tests (eval, VM)                                    |
-| `aos show`    | Show package/module information                         |
-| `aos graph`   | Print the dependency graph                              |
-| `aos lint`    | Lint Nix files for common issues                        |
-| `aos gc`      | Garbage-collect old Nix store paths                     |
-| `aos prefetch`| Prefetch a URL and print its hash                       |
-| `aos describe`| Describe a package or module                            |
-| `aos system`  | System variant operations                               |
-| `aos repl`    | Open a Nix REPL with the AOS package set loaded         |
-| `aos why-depends` | Explain why one derivation depends on another      |
-| `aos completions` | Generate shell completions                         |
+`aos --help` and `aos <command> --help` are authoritative; this table is an
+orientation map of the top-level commands.
+
+| Command | Description |
+| --- | --- |
+| `aos fmt` | Format repository `.nix` files (embedded alejandra) and Rust (`--rust` / `--all`) |
+| `aos fmt --check` | Check formatting without modifying files |
+| `aos build` | Build a package from source |
+| `aos test` | Run tests: `eval`, `rust`, `build`, `vm`, `fleet`, or all layers |
+| `aos show` | Show repository summary or package metadata (alias: `describe`) |
+| `aos graph` | Show the dependency graph |
+| `aos why-depends` | Debug dependency chains |
+| `aos lint` | Validate package definitions |
+| `aos profile` | Profile a closure for leaked build/dev artifacts |
+| `aos prefetch` | Prefetch source hashes |
+| `aos gc` | Garbage collection (`host`, `generations`, `view`, `remote`) |
+| `aos repl` | Interactive Nix REPL |
+| `aos ability` | Inspect native declarations, desired effects, and retained outputs |
+| `aos maintain` | Package maintenance and canonical releases (`aos maintain release`) |
+| `aos hub` | Registry hub client |
+| `aos cache` | Binary cache client (push, pull, prefetch, list) |
+| `aos serve` | Start the HTTP binary cache server |
+| `aos token` | Manage local `aos serve` provisioning tokens |
+| `aos image` | Discover and download signed AOS system images |
+| `aos container` | Build, inspect, and transfer OCI container images |
+| `aos vm` | Run and manage downloaded AOS images locally with QEMU (`run`, `list`, `stop`, `rm`) |
+| `aos doc` | Browse documentation (`repo`, `package`, `hub`, `runtime`; alias: `docs`) |
+| `aos language-server` | Serve package option hints over Language Server Protocol stdio |
+| `aos completions` | Generate shell completions |
 
 ## Rust code style
 
 These rules apply to every Rust crate under `crates/`. Write idiomatic Rust to
 the standard of the Rust standard library and the largest, best-documented
 projects in the ecosystem (for example, Tokio). The repository-wide coding
-standard is in [`docs/code-style.md`](docs/code-style.md).
+standard is in [`docs/engineering/code-style.md`](docs/engineering/code-style.md).
 
 - **Treat all code as user-facing porcelain.** Document items with rustdoc that
   would look great on docs.rs and abide by all Rust documentation conventions —
@@ -353,7 +366,7 @@ The concrete bar for "docs.rs quality" in this workspace:
 
 ## Nix code style
 
-Nix source follows [`docs/code-style.md`](docs/code-style.md), including the
+Nix source follows [`docs/engineering/code-style.md`](docs/engineering/code-style.md), including the
 repository's Dendritic module organization. In addition to the hermetic build
 and package rules above:
 
@@ -377,6 +390,25 @@ and package rules above:
 
 Existing difficult code is context, not precedent. Feature work should leave
 the local design no worse and improve it where that is safe and proportionate.
+
+## Documentation
+
+Documentation lives in four sections: `docs/users/` for people running AOS,
+`docs/maintainers/` for people who build AOS from source or manage images,
+releases, registries, the hosted Hub, or forks, `docs/engineering/` for
+implementation and design by component, and `docs/legal/` for licensing. The [engineering index](docs/engineering/README.md)
+lists every engineering page.
+
+- Record a design decision in the relevant `docs/engineering/` page as part of
+  the pull request that makes it. Describe the current design and its reasons;
+  remove superseded designs instead of keeping them as history.
+- There is no separate proposal or numbered design-record process. Do not
+  recreate the retired RFC directory under `docs/` or cite its record numbers
+  in documents, code, comments, test names, or identifiers.
+- `checks.eval` includes the `design-record-references` suite, which enforces
+  this rule. Cite external standards without leading zeros (`RFC 9110`,
+  `NixOS RFC 42`); the exact rule is in
+  [`docs/engineering/code-style.md`](docs/engineering/code-style.md#documentation).
 
 ## Testing
 

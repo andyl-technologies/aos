@@ -2,9 +2,8 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.cruciblePackageInventory",
-  taskIds ? ["T-PKG-1"],
 }: let
-  packagingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/26-packaging-aos-integration.md;
+  packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
   pkgsDefault = builtins.readFile ../../pkgs/default.nix;
   qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
   pluginNix = builtins.readFile ../../pkgs/emulation/crucible-qemu-plugin.nix;
@@ -237,11 +236,7 @@
     ]
     ++ lib.optional (cargoDepsHash != expectedCargoDepsHash) "pkgs/tools/crucible/_cargo-deps-hash.nix: expected `${expectedCargoDepsHash}`, got `${cargoDepsHash}`";
 
-  inventoryDocFailures = failuresFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
-    {
-      label = "T-PKG-1 completion note";
-      needle = "Completed by `checks.crucible.phase7.cruciblePackageInventory`";
-    }
+  inventoryDocFailures = failuresFor "docs/engineering/crucible/packaging.md" packagingDoc [
     {
       label = "qemu package attr note";
       needle = "`pkgs.qemu-crucible`";
@@ -316,7 +311,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             inventory=pkgs.qemu,pkgs.qemu-crucible,pkgs.qemu-crucible-reference,pkgs.crucible-qemu-plugin,pkgs.linux-crucible,pkgs.crucible,pkgs.crucible-fixtures,pkgs.crucible-guest,pkgs.crucible-fleet-store
             emulation_packages=pkgs.qemu,pkgs.qemu-crucible,pkgs.qemu-crucible-reference,pkgs.crucible-qemu-plugin
             kernel_packages=pkgs.linux-crucible

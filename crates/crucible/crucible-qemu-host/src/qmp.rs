@@ -1,14 +1,13 @@
 //! Minimal typed QMP client.
 //!
-//! RFC-0010 QEMU-19 limits QMP use to capability negotiation, typed VM
-//! status/topology, hot-fork-readiness observation, bounded QEMU-owned resource
-//! inventories, the reversible plugin callback barrier, and QEMU's retained
-//! template-preparation coordinator, plus crate-owned snapshot maintenance,
-//! snapshot job polling, bounded standard `getfd`/`closefd` transfer plus
-//! QEMU-owned authenticated private-ring retention, and graceful quit. The
-//! client parses JSON-line QMP responses internally,
-//! skips asynchronous event objects while waiting for a command response, and
-//! exposes no public arbitrary-command execution path.
+//! The host limits QMP use to capability negotiation, typed VM status/topology,
+//! hot-fork-readiness observation, bounded QEMU-owned resource inventories, the
+//! reversible plugin callback barrier, and QEMU's retained template-preparation
+//! coordinator, plus crate-owned snapshot maintenance, snapshot job polling,
+//! bounded standard `getfd`/`closefd` transfer plus QEMU-owned authenticated
+//! private-ring retention, and graceful quit. The client parses JSON-line QMP
+//! responses internally, skips asynchronous event objects while waiting for a
+//! command response, and exposes no public arbitrary-command execution path.
 
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -1508,8 +1507,6 @@ mod tests {
 
     #[test]
     fn checkpoint_and_projection_versions_match_registry() {
-        let registry =
-            include_str!("../../../../docs/rfcs/0020-crucible-campaigns/schema-registry.tsv");
         let schemas = [
             (
                 "crucible.qemu.checkpoint-qmp",
@@ -1522,9 +1519,11 @@ mod tests {
         ];
 
         for (name, version) in schemas {
-            let row = format!("{name}\t{version}\tcrucible-qemu::qmp::");
+            let entry = crucible_test_support::schema_registry::find_schema(name)
+                .expect("schema registry parses");
             assert!(
-                registry.lines().any(|line| line.starts_with(&row)),
+                entry.is_some_and(|entry| entry.version == version
+                    && entry.owner.starts_with("crucible-qemu-host::qmp::")),
                 "missing current QMP schema {name}"
             );
         }

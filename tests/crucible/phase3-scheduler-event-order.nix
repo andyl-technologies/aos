@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase3.schedulerEventOrder",
-  taskIds ? ["T-SCHED-8"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -12,25 +11,20 @@
   canonical = builtins.readFile ../../crates/crucible/crucible-engine/src/model/canonical.rs;
   libSource = builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs;
   eventOrderTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/scheduler_event_order.rs;
-  schedulingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/08-scheduling.md;
+  schedulingDoc = builtins.readFile ../../docs/engineering/crucible/scheduling.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/08-scheduling.md" schedulingDoc [
-      {
-        label = "T-SCHED-8 completion note";
-        needle = "Completed by `checks.crucible.phase3.schedulerEventOrder`";
-      }
+    failuresFor "docs/engineering/crucible/scheduling.md" schedulingDoc [
       {
         label = "four-field total-order key";
         needle = "(virtual_time, consumer node_id, producer node_id, sequence)";
       }
       {
-        label = "four key fields";
-        needle = "The four key fields, precisely:";
+        label = "four-field comparison";
+        needle = "`Ord for ScheduledEventKey` compares";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/scheduler.rs" scheduler [
@@ -223,7 +217,7 @@
         needle = "schedulerEventOrder = import ./phase3-scheduler-event-order.nix";
       }
     ]
-    ++ forbiddenFor "docs/rfcs/0010-crucible/08-scheduling.md" schedulingDoc [
+    ++ forbiddenFor "docs/engineering/crucible/scheduling.md" schedulingDoc [
       {
         label = "stale three-field event order";
         needle = "(virtual_time, node_id, sequence)";
@@ -298,7 +292,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             component=crucible-scheduler
             event_order=virtual-consumer-producer-sequence
             sequence_state=saved-producer-consumer-counters

@@ -87,9 +87,10 @@ the live terminal tuple, event stream, and execution-fingerprint stream to
 match exactly. Remote verification reports that artifact retention was skipped
 when the daemon does not provide producer provenance.
 
-Search and fuzz also emit a signed `.crucible-findings` ledger that can be passed
-directly to `triage`. Use `--findings-out <path>` for a fixed ledger location;
-otherwise it is content-addressed below `<artifact-dir>/findings`.
+Search and fuzz also emit a signed `.crucible-findings` ledger. Use
+`--findings-out <path>` for a fixed ledger location; otherwise it is
+content-addressed below `<artifact-dir>/findings`. The current `triage` command
+reads campaign snapshots, not ledger files.
 
 ## Replay
 
@@ -280,7 +281,9 @@ controls. Watch output reports Campaign and attempt status.
 
 Use `crucible campaign branch` to add a bounded decision at an authenticated
 Campaign opportunity. The command preserves the source snapshot and records a
-portable Campaign-owned successor; see [Campaigns](campaigns.md).
+portable Campaign-owned successor; see
+[Branch from a discovered choice](campaigns-operating.md#branch-from-a-discovered-choice).
+
 ## Artifact portability
 
 Reproduction deliberately fails on a build-identity mismatch. Move the matching

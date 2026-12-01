@@ -6,7 +6,7 @@ a sandboxed build does not make the resulting program safe to run, and a
 careful runtime declaration cannot repair an unauthenticated build.
 
 The operator-visible runtime model is documented in [Understand native package
-runtime policy](../users/aos/package-sandbox.md). Trust and publication duties
+runtime policy](../users/aos/package-runtime-policy.md). Trust and publication duties
 are documented in [Maintain the AOS trust model](trust-model.md).
 
 ## Preserve the build sandbox
@@ -31,8 +31,9 @@ deferred transaction are derived from that configuration; package metadata must
 not maintain a second unit, permission, credential, or dependency catalog.
 
 See the [native runtime guide](../users/aos/runtime-abilities.md) for the current
-API. Consumer migration is in progress, so the old `abilities` recipe field and
-static provider/request maps are not the target for new code.
+API. The removed `abilities` and `configModule` recipe arguments fail once the
+package's native artifacts are evaluated, and there are no static provider or
+request maps.
 
 For each declaration, verify:
 
@@ -70,9 +71,24 @@ VM or fleet gate.
 Useful baseline commands are:
 
 ```sh
-bash ./aos-dev build check effects --no-out-link
-bash ./aos-dev build package PACKAGE --no-out-link
+aos-dev build check effects --no-out-link
+aos-dev build package PACKAGE --no-out-link
+aos maintain advisory status
+aos maintain advisory check
+aos maintain advisory refresh-inventory --check
 ```
 
-The relevant RFCs retain historical design context. Current package and module
-code remains the authority for shipped behavior.
+When a native library in `security/advisories/native-inventory.json` carries
+security backport patches, both `checks.advisories` and
+`aos maintain advisory check` verify every declared patch file's SHA-256 digest
+against the repository and fail closed on missing or modified patches. For
+release assembly, generate and verify the canonical
+`inputs/advisory-disposition.json` with `aos maintain advisory
+generate-disposition` and `aos maintain advisory verify-disposition`; see
+[Dependency advisory gate](dependency-advisories.md) for the complete advisory
+workflow.
+
+The [service sandbox](../engineering/packages/service-sandbox.md) and
+[package attestation](../engineering/packages/attestation.md) notes describe how
+declarations become unit directives and measured evidence. Current package and
+module code remains the authority for shipped behavior.

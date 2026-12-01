@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.protocolShutdownEscalation",
-  taskIds ? ["T-PROTO-7"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -11,15 +10,12 @@
   qemuLib = builtins.readFile ../../crates/crucible/crucible-qemu-host/src/lib.rs;
   shutdownLib = builtins.readFile ../../crates/crucible/crucible-qemu-host/src/shutdown.rs;
   shutdownTest = builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/shutdown.rs;
-  protocolSpec = builtins.readFile ../../docs/rfcs/0010-crucible/14-protocol.md;
   defaultChecks = builtins.readFile ./default.nix;
   controlResponsiveGate = import ./phase5-control-responsive.nix {
     inherit pkgs lib;
     attrPath = "checks.crucible.phase5.gates.controlResponsive";
-    taskIds = ["T-HARN-15"];
   };
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -212,8 +208,6 @@
         needle = "QemuChildWait::StillRunning";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/14-protocol.md" protocolSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes protocol shutdown-escalation check";
@@ -298,7 +292,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:control-responsive
             rust_test=crucible_qemu_host::shutdown
             real_qemu_proof=crucible_qemu_host::shutdown::unix_adapter_reaps_real_qemu_child_when_polite_channels_fail

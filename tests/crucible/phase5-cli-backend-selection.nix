@@ -2,44 +2,21 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase5.cliBackendSelection",
-  taskIds ? ["T-CLI-3" "T-CLI-19" "T-CLI-20"],
-  openTaskIds ? [],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  cliDoc = builtins.readFile ../../docs/rfcs/0010-crucible/23-cli.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
   cliMain = import ./_cli-source.nix {inherit lib;};
   cliManifest = builtins.readFile ../../crates/crucible/crucible-cli/Cargo.toml;
   cliHelpTests = builtins.readFile ../../crates/crucible/crucible-cli/tests/help_surface.rs;
   machineReadableTests = builtins.readFile ../../crates/crucible/crucible-cli/tests/machine_readable.rs;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/23-cli.md" cliDoc [
-      {
-        label = "T-CLI-3 completion note";
-        needle = "Completed by `checks.crucible.phase5.cliBackendSelection`";
-      }
-      {
-        label = "T-CLI-20 completion note";
-        needle = "Completed by `checks.crucible.phase5.cliBackendSelection`: backend command";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "phase5 CLI backend-selection status note";
-        needle = "`T-CLI-3` is green through `checks.crucible.phase5.cliBackendSelection`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-cli/Cargo.toml" cliManifest [
+    failuresFor "crates/crucible/crucible-cli/Cargo.toml" cliManifest [
       {
         label = "production-default feature set";
         needle = "default = []";
@@ -68,7 +45,7 @@
       }
       {
         label = "backend-selection proof predicate";
-        needle = "fn proves_t_cli_3";
+        needle = "fn matches_selected_route";
       }
       {
         label = "observed backend execution evidence";
@@ -342,8 +319,6 @@ in
 
     CRUCIBLE_T_CLI_3_FAILURES = failureText;
     ATTR_PATH = attrPath;
-    TASK_IDS = taskList;
-    OPEN_TASK_IDS = openTaskList;
     DEPENDENCY_COUNT = toString (builtins.length dependencies);
     DEPENDENCY_PATHS = builtins.concatStringsSep ":" dependencies;
 
@@ -413,8 +388,6 @@ in
           cat > "$out/result" <<'RESULT'
           PASS
           check=$ATTR_PATH
-          tasks=$TASK_IDS
-          open_tasks=$OPEN_TASK_IDS
           status=complete
           evidence_scope=backend-routing-live-qemu-and-production-api
           plugin_validation=elf64-dynsym-defined-global
@@ -425,9 +398,8 @@ in
     ];
 
     meta = {
-      description = "RFC-0010 phase 5 CLI backend-selection gate for ${taskList}";
       passthru = {
-        inherit attrPath taskIds openTaskIds dependencies;
+        inherit attrPath dependencies;
         failureText = failureText;
       };
     };

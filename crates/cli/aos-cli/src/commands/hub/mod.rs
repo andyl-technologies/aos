@@ -40,9 +40,7 @@ use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 pub(super) use client::container_hub_client;
 pub(super) use client::release_hub_client;
 pub(super) use input::parse_duration_seconds;
-pub(super) use mutation::{
-    confirm_destructive, new_idempotency_key, topology_mutation, topology_read,
-};
+pub(super) use mutation::{confirm_destructive, topology_apply, topology_plan, topology_read};
 pub(super) use operation::print_or_wait_operation;
 pub(super) use output::print_topology_message;
 pub(crate) use publication::{prepare_registry_publication, upload_registry_publication};
@@ -119,6 +117,7 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
             Ok(())
         }
         HubCmd::Profile { command } => profile(printer, command),
+        HubCmd::PinResolution { command } => pins::run(printer, command),
         HubCmd::Whoami { access } => {
             let client = hub_client(&access.hub, access.token.as_deref()).await?;
             topology_read(

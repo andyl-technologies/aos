@@ -16,40 +16,43 @@ All three modes serve the web interface, Connect-JSON HTTP API, registry facade,
 OCI Distribution surface, and managed publish path. Administration of
 organizations, registries, bindings, topology, and IAM uses the shared
 `aos hub` CLI, Connect API, and web console across every mode; local `aos-hub`
-handles server startup, database initialization/recovery, and `aos-hub worker`
-Cloudflare deployment commands.
+handles server startup, database initialization and recovery, on-demand
+indexing, and `aos-hub worker` Cloudflare deployment commands.
 
 The Worker does not make every Hub request edge-local. Static assets and
-cacheable public facade reads can be served at the edge. Other requests run in
-resource-affine control, tenant, registry, or cache execution objects; those
-objects send only short transactions to the single authoritative `HubDb`
-SQLite object. Cross-resource constraints remain atomic, while request parsing,
-response construction, and provider I/O no longer serialize behind unrelated
-resources.
+cacheable public registry reads can be served at the edge; every other request
+is answered from one authoritative database. The
+[Hub engineering documentation](../../engineering/hub/README.md) describes that
+execution model.
 
 ## Start here
 
-- [Run a local Hub](quickstart.md) creates a signed demo registry and gets a
-  working server on localhost.
-- [Use the web interface](web.md) covers browsing, sign-in, and the management
-  console.
-- [Set up a delivery destination](delivery.md) connects existing CDN and storage
-  infrastructure through reviewed setup, verification, and activation.
+Follow these in order for a first deployment:
+
+1. [Run a local Hub](quickstart.md) creates a signed demo registry and gets a
+   working server on localhost.
+2. [Trust an internal AOS Hub deployment](trust.md) defines signing authority,
+   client bootstrap, hosted-key tradeoffs, access boundaries, and recovery.
+   Read it before choosing where keys and credentials live.
+3. Deploy one form: [Deploy the native server](native.md) covers
+   initialization, service configuration, TLS, and storage;
+   [Deploy to Cloudflare](cloudflare.md) covers the packaged installer,
+   resources, secrets, updates, domains, email, and observability.
+4. [Operate AOS Hub in production](production.md) covers topology, TLS,
+   identity, backup and recovery, storage retention, monitoring, upgrades, and
+   incidents.
+5. [Operate an AOS package registry](../registry/) covers producer keys,
+   releases, uploads, channels, and incident response.
+
+Use these as reference once the Hub is running:
+
+- [Use the web interface](web.md) covers browsing, sign-in, and the console.
+- [Choose the right CLI](cli.md) distinguishes the local `aos-hub` command
+  from the remote `aos hub` client.
 - [Use the API](api.md) covers transport, authentication, and stable endpoint
   patterns.
-- [Choose the right CLI](cli.md) distinguishes local operator commands from
-  the remote API client.
-- [Trust an internal AOS Hub deployment](trust.md) defines signing authority,
-  client bootstrap, hosted-key tradeoffs, access boundaries, and recovery.
-- [Operate an AOS package registry](../registry/) covers producer keys,
-  releases, uploads, channels, and incident response.
-- [Deploy the native server](native.md) covers initialization, service
-  configuration, storage, backup, and monitoring.
-- [Operate AOS Hub in production](production.md) covers topology, TLS,
-  identity, recovery, storage retention, monitoring, upgrades, and incidents.
-- [Deploy to Cloudflare](cloudflare.md) covers the packaged installer,
-  Workers-Only vs Hybrid topology, resources, secrets, updates, domains, email,
-  and observability.
+- [Set up a delivery destination](delivery.md) connects existing CDN and storage
+  infrastructure through reviewed setup, verification, and activation.
 - [Qualify and activate hybrid direct uploads](direct-upload.md) covers the
   Native + Workers Hybrid deployment, direct-upload qualification, and
   activation.
@@ -58,10 +61,19 @@ resources.
 - [Bootstrap external authority qualification](authority-bootstrap.md) exports
   reviewed SQL metadata and hydrates current binding credentials through the
   protected Worker control interface.
-- [OCI container registry compatibility](oci-containers.md) covers Docker,
-  Podman, nerdctl, and ORAS workflows and server rollout gates.
+- [Serve OCI containers](oci-containers.md) covers Docker, Podman, nerdctl, and
+  ORAS workflows, rollout gates, and pull and push behavior; the
+  [OCI GC runbook](oci-gc.md) covers container administration and garbage
+  collection.
+- [Hub engineering documentation](../../engineering/hub/README.md) explains
+  the runtime, hybrid topology, tenancy, surface topology, delivery, and
+  retention model.
 
 ## Native runtime ability documents
+
+A runtime ability document is the generated reference for a package's module
+options and operations, or a desired package transaction; see
+[runtime abilities](../aos/runtime-abilities.md).
 
 The [runtime ability viewer](web.md#inspect-native-runtime-ability-documents)
 browses generated module references and deferred transactions, including package

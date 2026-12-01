@@ -4,12 +4,18 @@
 //! a work directory:
 //!
 //! ```text
-//! aos maintain release new --registry R --version V --images PATH [--release-id ID] [--override DIR] [--work DIR] [--config PATH]
+//! aos maintain release new --registry R --version V --images PATH [--release-id ID] [--branch-prefix PREFIX] [--override DIR] [--work DIR] [--config PATH]
 //! aos maintain release advance --to <destination> [--stop-after-upload] [--stage-revision N] [--ring N] [--override DIR] [--accept-transaction] [--work DIR] [--config PATH]
 //! aos maintain release publish --to <destination> [--stage-revision N] [--work DIR] [--config PATH]
 //! aos maintain release status [--work DIR] [--config PATH]
+//! aos maintain release list [--config PATH]
 //! aos maintain release explain --to <destination> [--work DIR] [--config PATH]
-//! aos maintain release review [--reject --reason TEXT] [--work DIR] [--config PATH]
+//! aos maintain release review [--to <destination>] [--phase <phase>] [--dry-run] [--yes] [--reject --reason TEXT] [--work DIR] [--config PATH]
+//! aos maintain release abort --reason TEXT [--yes] [--work DIR] [--config PATH]
+//! aos maintain release discard --to <destination> [--stage-revision N] [--yes] [--work DIR] [--config PATH]
+//! aos maintain release retire --target <image|registry|qualification|timestamp> [--to <destination>] [--phase <phase>] [--yes] [--work DIR] [--config PATH]
+//! aos maintain release template images [--registry R]
+//! aos maintain release template override --kind <soak|rings|soak-and-rings> --reason TEXT --release-id ID --authority-id KEY [...]
 //! aos maintain release fitness run <kind> [--report PATH] [--config PATH]
 //! aos maintain release fitness status [--config PATH]
 //! ```
@@ -23,7 +29,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 
 #[derive(Subcommand)]
 pub enum ReleaseCommand {
@@ -35,10 +41,23 @@ pub enum ReleaseCommand {
     Publish(ReleaseDestinationArgs),
     /// Show the release state, each destination's state, and the next step
     Status(ReleaseWorkArgs),
-    /// List a destination's obligations and whether each is met
+    /// List all releases under work_root with their states and pending actions
+    List(ReleaseListArgs),
+    /// List a destination's obligations, qualification cases, and whether each is met
     Explain(ReleaseExplainArgs),
-    /// Sign the pending qualification review or completion approval
+    /// Inspect or sign the pending qualification review or completion approval
     Review(ReleaseReviewArgs),
+    /// Record a terminal failure in the release journal with a reason
+    Abort(ReleaseAbortArgs),
+    /// Discard an uploaded unreleased candidate for a destination
+    Discard(ReleaseDiscardArgs),
+    /// Atomically move a stale or failed work directory aside without clobbering
+    Retire(ReleaseRetireArgs),
+    /// Emit starter canonical JSON templates for release inputs and overrides
+    Template {
+        #[command(subcommand)]
+        command: ReleaseTemplateCommand,
+    },
     /// Record and inspect environment fitness attestations
     Fitness {
         #[command(subcommand)]
@@ -68,6 +87,10 @@ pub struct ReleaseNewArgs {
     /// Reviewed Linux image decisions (JSON array of image plans)
     #[arg(long)]
     pub images: PathBuf,
+
+    /// Maintainer branch prefix for overridden hotfix branches [env: AOS_BRANCH_PREFIX]
+    #[arg(long)]
+    pub branch_prefix: Option<String>,
 
     /// Directory of signed profile-override envelopes to plan with
     #[arg(long = "override", value_name = "DIR")]
@@ -120,7 +143,7 @@ pub struct ReleaseAdvanceArgs {
     #[arg(long)]
     pub accept_transaction: bool,
 
-    /// Work directory [default: newest release under work_root]
+    /// Work directory [default: sole active release under work_root]
     #[arg(long)]
     pub work: Option<PathBuf>,
 
@@ -142,7 +165,7 @@ pub struct ReleaseDestinationArgs {
     #[arg(long)]
     pub to: String,
 
-    /// Work directory [default: newest release under work_root]
+    /// Work directory [default: sole active release under work_root]
     #[arg(long)]
     pub work: Option<PathBuf>,
 
@@ -156,10 +179,17 @@ pub struct ReleaseDestinationArgs {
 
 #[derive(Args)]
 pub struct ReleaseWorkArgs {
-    /// Work directory [default: newest release under work_root]
+    /// Work directory [default: sole active release, else newest completed release under work_root]
     #[arg(long)]
     pub work: Option<PathBuf>,
 
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct ReleaseListArgs {
     /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
     #[arg(long)]
     pub config: Option<PathBuf>,
@@ -171,7 +201,7 @@ pub struct ReleaseExplainArgs {
     #[arg(long)]
     pub to: String,
 
-    /// Work directory [default: newest release under work_root]
+    /// Work directory [default: sole active release, else newest completed release under work_root]
     #[arg(long)]
     pub work: Option<PathBuf>,
 
@@ -182,6 +212,22 @@ pub struct ReleaseExplainArgs {
 
 #[derive(Args)]
 pub struct ReleaseReviewArgs {
+    /// Destination to review, such as production/stable
+    #[arg(long)]
+    pub to: Option<String>,
+
+    /// Hold point to review (staging, rollout-<ring>, or complete)
+    #[arg(long)]
+    pub phase: Option<String>,
+
+    /// Inspect the pending review or completion approval without signing
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Skip interactive confirmation before invoking the signer
+    #[arg(long)]
+    pub yes: bool,
+
     /// Sign a rejection instead of an approval
     #[arg(long, requires = "reason")]
     pub reject: bool,
@@ -190,13 +236,166 @@ pub struct ReleaseReviewArgs {
     #[arg(long, requires = "reject")]
     pub reason: Option<String>,
 
-    /// Work directory [default: newest release under work_root]
+    /// Work directory [default: sole active release under work_root]
     #[arg(long)]
     pub work: Option<PathBuf>,
 
     /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
     #[arg(long)]
     pub config: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct ReleaseAbortArgs {
+    /// Reason recorded for aborting the release
+    #[arg(long)]
+    pub reason: String,
+
+    /// Skip interactive confirmation
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Work directory [default: sole active release under work_root]
+    #[arg(long)]
+    pub work: Option<PathBuf>,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct ReleaseDiscardArgs {
+    /// Destination whose uploaded candidate is discarded
+    #[arg(long)]
+    pub to: String,
+
+    /// Expected candidate revision to discard
+    #[arg(long)]
+    pub stage_revision: Option<u64>,
+
+    /// Skip interactive confirmation
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Work directory [default: sole active release under work_root]
+    #[arg(long)]
+    pub work: Option<PathBuf>,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ReleaseRetireTarget {
+    /// Failed or stale image finalization work directory
+    Image,
+    /// Prepared isolated registry directory and transaction
+    Registry,
+    /// Qualification attempt directory for one destination and phase
+    Qualification,
+    /// Unpublished timestamp attempt directory for one destination
+    Timestamp,
+}
+
+#[derive(Args)]
+pub struct ReleaseRetireArgs {
+    /// Work directory area to move aside
+    #[arg(long, value_enum)]
+    pub target: ReleaseRetireTarget,
+
+    /// Destination for qualification or timestamp targets
+    #[arg(long)]
+    pub to: Option<String>,
+
+    /// Qualification hold point (staging, rollout-<ring>, or complete)
+    #[arg(long)]
+    pub phase: Option<String>,
+
+    /// Image platform (for example x86_64-linux) when retiring a specific image cell
+    #[arg(long)]
+    pub platform: Option<String>,
+
+    /// System variant (for example server) when retiring a specific image cell
+    #[arg(long)]
+    pub variant: Option<String>,
+
+    /// Skip interactive confirmation
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Work directory [default: sole active release under work_root]
+    #[arg(long)]
+    pub work: Option<PathBuf>,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+pub enum ReleaseTemplateCommand {
+    /// Print a starter --images JSON array for `aos maintain release new`
+    Images(ReleaseTemplateImagesArgs),
+    /// Print a canonical profile-override payload JSON ready for `aos-release-signer sign-evidence`
+    Override(ReleaseTemplateOverrideArgs),
+}
+
+#[derive(Args)]
+pub struct ReleaseTemplateImagesArgs {
+    /// Target registry for the starter image matrix [default: andyl/experimental]
+    #[arg(long, default_value = "andyl/experimental")]
+    pub registry: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ReleaseOverrideTemplateKind {
+    /// Relax only the observation soak window
+    Soak,
+    /// Relax only the rollout ring schedule
+    Rings,
+    /// Relax both the soak window and rollout ring schedule
+    SoakAndRings,
+}
+
+#[derive(Args)]
+pub struct ReleaseTemplateOverrideArgs {
+    /// Override relaxation kind
+    #[arg(long, value_enum)]
+    pub kind: ReleaseOverrideTemplateKind,
+
+    /// Incident reference or reason justifying the override
+    #[arg(long, alias = "incident")]
+    pub reason: String,
+
+    /// Registry trust domain [default: andyl/main]
+    #[arg(long, default_value = "andyl/main")]
+    pub registry: String,
+
+    /// Immutable release identity, such as release-2026.10.1
+    #[arg(long)]
+    pub release_id: String,
+
+    /// Destination name [default: production/stable]
+    #[arg(long, default_value = "production/stable")]
+    pub destination: String,
+
+    /// Release-evidence signer key id approving the override
+    #[arg(long)]
+    pub authority_id: String,
+
+    /// Replacement soak duration in seconds (minimum 86400)
+    #[arg(long)]
+    pub soak_seconds: Option<u64>,
+
+    /// Rollout ring as PARTITIONS:OBSERVE_SECONDS; repeatable (must end at 256)
+    #[arg(long = "ring", value_name = "PARTITIONS:OBSERVE_SECONDS")]
+    pub rings: Vec<String>,
+
+    /// RFC 3339 UTC approval time [default: now]
+    #[arg(long)]
+    pub approved_at: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1394,7 +1593,7 @@ pub struct ReleaseStatusArgs {
 
 #[derive(Args)]
 pub struct ReleaseBuildArgs {
-    /// Canonical release plan produced by `aos maintain release plan`
+    /// Canonical release plan produced by `aos maintain release step plan`
     #[arg(long)]
     pub plan: PathBuf,
 
@@ -1409,7 +1608,7 @@ pub struct ReleaseBuildArgs {
 
 #[derive(Args)]
 pub struct ReleaseAssembleArgs {
-    /// Canonical release plan produced by `aos maintain release plan`
+    /// Canonical release plan produced by `aos maintain release step plan`
     #[arg(long)]
     pub plan: PathBuf,
 
@@ -1483,6 +1682,10 @@ pub struct ReleasePlanArgs {
     /// Release-evidence key as KEY_ID=PATH that may approve overrides
     #[arg(long = "override-key", value_name = "KEY_ID=PATH")]
     pub override_keys: Vec<String>,
+
+    /// Maintainer branch prefix for overridden hotfix branches [env: AOS_BRANCH_PREFIX]
+    #[arg(long)]
+    pub branch_prefix: Option<String>,
 
     /// New canonical release-plan path; existing files are never replaced
     #[arg(long)]

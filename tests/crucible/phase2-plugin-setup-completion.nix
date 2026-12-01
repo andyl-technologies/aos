@@ -2,8 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuPluginSetupCompletion",
-  taskIds ? ["T-PLUG-17"],
-  openTaskIds ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -22,12 +20,10 @@
       inherit lib;
       entry = ../../crates/crucible/crucible-qemu-shmem/src/shmem/region.rs;
     };
-  pluginSpec = builtins.readFile ../../docs/rfcs/0010-crucible/12-qemu-plugin.md;
-  protocolSpec = builtins.readFile ../../docs/rfcs/0010-crucible/14-protocol.md;
+  pluginSpec = builtins.readFile ../../docs/engineering/crucible/qemu-plugin.md;
+  protocolSpec = builtins.readFile ../../docs/engineering/crucible/control-protocol.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -38,28 +34,24 @@
     ++ lib.optionals (hasInfix "prepare_setup_completion_inner" pluginSetup) [
       "crates/crucible/crucible-qemu-plugin/src/setup.rs: forbidden optional-handshake setup path: `prepare_setup_completion_inner`"
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/12-qemu-plugin.md" pluginSpec [
-      {
-        label = "T-PLUG-17 live completion evidence";
-        needle = "Completed by `checks.crucible.phase2.qemuLivePluginInstall`";
-      }
+    ++ failuresFor "docs/engineering/crucible/qemu-plugin.md" pluginSpec [
       {
         label = "descriptor setup wording";
         needle = "exactly three descriptors via";
       }
       {
         label = "ready ack wording";
-        needle = "SetupAck(status)";
+        needle = "`SETUP_ACK_STATUS_READY` (0)";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/14-protocol.md" protocolSpec [
+    ++ failuresFor "docs/engineering/crucible/control-protocol.md" protocolSpec [
       {
         label = "Setup descriptor order";
         needle = "`[shmem_fd, wake_fd, plugin_setup_plan_fd]` in fixed order";
       }
       {
         label = "SetupAck ready contract";
-        needle = "SetupAck` with `status == 0`";
+        needle = "`SetupAck` with `status == 0`";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-protocol/src/lib.rs" protocol [
@@ -340,8 +332,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=partial
             gates=gate:abi-conformance,gate:control-responsive
             rust_tests=crucible-qemu-plugin::setup

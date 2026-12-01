@@ -15,7 +15,13 @@ pub(super) async fn images(
     resolve: bool,
     printer: &Printer,
 ) -> Result<Vec<SystemImage>> {
-    let config = ApmConfig::load(ProfileScope::User)?;
+    let scope = if selection.system {
+        aos_package_manager::environment::RuntimeRequirement::AosRoot.validate()?;
+        ProfileScope::System
+    } else {
+        ProfileScope::User
+    };
+    let config = ApmConfig::load(scope)?;
     let request = ImageSelection {
         registry: selection.registry.clone(),
         release: selection.release.clone(),

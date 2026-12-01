@@ -57,6 +57,37 @@ pub async fn authenticated_hub_client(
 const PROFILE_SCHEMA: &str = "aos.hub.profiles/v1";
 const REFRESH_SKEW_SECS: i64 = 60;
 
+/// Public non-secret metadata describing one stored Hub authentication profile.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProfileSummary {
+    /// Canonical normalized Hub origin URL.
+    pub origin: String,
+    /// Whether this profile is currently selected as the default active profile.
+    pub active: bool,
+    /// Unix timestamp in seconds when the cached access JWT expires.
+    pub access_expires_at: i64,
+    /// Unix timestamp in seconds when the refresh credential expires.
+    pub refresh_expires_at: i64,
+}
+
+/// Summary of all stored local Hub profiles and the active selection.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProfileInventory {
+    /// Currently active Hub origin, if any.
+    pub active_origin: Option<String>,
+    /// Stored profiles sorted by normalized origin.
+    pub profiles: Vec<ProfileSummary>,
+}
+
+/// Result returned when removing a stored local Hub profile.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct RemovedProfile {
+    /// Normalized Hub origin that was removed.
+    pub origin: String,
+    /// Replacement active Hub origin, if another stored profile remains.
+    pub active_origin: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StoredProfile {
@@ -82,19 +113,6 @@ impl Default for ProfileStore {
             profiles: BTreeMap::new(),
         }
     }
-}
-
-/// Public non-secret summary of one stored Hub profile.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct StoredHubProfileSummary {
-    /// Canonical normalized Hub origin URL.
-    pub origin: String,
-    /// Whether this profile is currently the active default origin.
-    pub active: bool,
-    /// Unix timestamp (seconds) when the cached access JWT expires.
-    pub access_expires_at: i64,
-    /// Unix timestamp (seconds) when the rotating refresh token expires.
-    pub refresh_expires_at: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -231,29 +249,33 @@ pub async fn prepare_hub_access(hub: Option<&str>, token: Option<&str>) -> Resul
     }
 }
 
-/// Loads and refreshes any stored profile matching `origin`, regardless of
-/// whether `origin` is currently the active default profile.
+/// Loads and refreshes the stored profile matching a Hub or registry origin.
 ///
-/// When no stored profile exists for `origin`, the in-process active profile is
-/// cleared so anonymous access to public registries is never blocked by an
-/// unrelated login.
+/// Any matching stored profile is resolved directly even when another Hub is
+/// currently active. An origin with no stored profile leaves credentials unset,
+/// so an unrelated Hub login cannot block anonymous access to a public OCI
+/// registry.
 ///
 /// # Errors
 ///
 /// Returns an error when the matching profile is malformed, refresh fails, or
 /// rotated credentials cannot be persisted.
 pub async fn prepare_registry_profile(origin: &str) -> Result<()> {
-    let origin = normalize_origin(origin)?;
     let Some(path) = profile_path()? else {
         return replace_active(None);
     };
-    let store = load_store(&path)?;
+    prepare_registry_profile_at(&path, origin).await
+}
+
+async fn prepare_registry_profile_at(path: &Path, origin: &str) -> Result<()> {
+    let origin = normalize_origin(origin)?;
+    let store = load_store(path)?;
     let Some(mut profile) = store.profiles.get(&origin).cloned() else {
         return replace_active(None);
     };
     let now = now_secs();
     if profile.access_expires_at <= now.saturating_add(REFRESH_SKEW_SECS) {
-        profile = refresh_profile_if_needed(&path, &origin).await?;
+        profile = refresh_profile_if_needed(path, &origin).await?;
     }
     replace_active(Some(ResolvedProfile {
         origin,
@@ -261,78 +283,144 @@ pub async fn prepare_registry_profile(origin: &str) -> Result<()> {
     }))
 }
 
-/// Lists all stored Hub profiles without exposing bearer or refresh secrets.
+/// Lists all locally stored Hub profiles without exposing bearer secrets.
 ///
 /// # Errors
 ///
 /// Returns an error when the profile store cannot be read or decoded.
-pub fn list_profiles() -> Result<Vec<StoredHubProfileSummary>> {
+pub fn list_profiles() -> Result<ProfileInventory> {
     let Some(path) = profile_path()? else {
-        return Ok(Vec::new());
+        return Ok(ProfileInventory {
+            active_origin: None,
+            profiles: Vec::new(),
+        });
     };
-    let store = load_store(&path)?;
-    Ok(store
-        .profiles
-        .into_iter()
-        .map(|(origin, profile)| StoredHubProfileSummary {
-            active: store.active_origin.as_deref() == Some(origin.as_str()),
-            origin,
-            access_expires_at: profile.access_expires_at,
-            refresh_expires_at: profile.refresh_expires_at,
-        })
-        .collect())
+    list_profiles_at(&path)
 }
 
-/// Selects one already-stored Hub profile as the active default origin.
+fn list_profiles_at(path: &Path) -> Result<ProfileInventory> {
+    let store = load_store(path)?;
+    let active_origin = store.active_origin.clone();
+    let profiles = store
+        .profiles
+        .iter()
+        .map(|(origin, profile)| summarize_profile(origin, profile, active_origin.as_deref()))
+        .collect();
+    Ok(ProfileInventory {
+        active_origin,
+        profiles,
+    })
+}
+
+/// Returns non-secret metadata for one stored profile, or the active profile when omitted.
 ///
 /// # Errors
 ///
-/// Returns an error when `origin` is invalid, no stored profile exists for it,
-/// or the updated profile store cannot be locked and persisted.
-pub fn use_profile(origin: &str) -> Result<String> {
-    let origin = normalize_origin(origin)?;
+/// Returns an error when the origin is invalid, no matching profile exists, or
+/// the profile store cannot be read.
+pub fn show_profile(origin: Option<&str>) -> Result<ProfileSummary> {
     let path = required_profile_path()?;
-    let _lock = ProfileFileLock::lock_for(&path)?;
-    let mut store = load_store(&path)?;
+    show_profile_at(&path, origin)
+}
+
+fn show_profile_at(path: &Path, origin: Option<&str>) -> Result<ProfileSummary> {
+    let store = load_store(path)?;
+    let selected = match origin {
+        Some(origin) => normalize_origin(origin)?,
+        None => store
+            .active_origin
+            .clone()
+            .context("no active Hub profile")?,
+    };
+    let profile = store
+        .profiles
+        .get(&selected)
+        .with_context(|| format!("no stored Hub profile for {selected}"))?;
+    Ok(summarize_profile(
+        &selected,
+        profile,
+        store.active_origin.as_deref(),
+    ))
+}
+
+/// Selects one already-stored Hub profile as the default active profile.
+///
+/// # Errors
+///
+/// Returns an error when the origin is invalid, no stored profile matches it,
+/// or the updated store cannot be locked and written.
+pub fn use_profile(origin: &str) -> Result<ProfileSummary> {
+    let path = required_profile_path()?;
+    use_profile_at(&path, origin)
+}
+
+fn use_profile_at(path: &Path, origin: &str) -> Result<ProfileSummary> {
+    let origin = normalize_origin(origin)?;
+    let _lock = ProfileFileLock::lock_for(path)?;
+    let mut store = load_store(path)?;
     let profile = store
         .profiles
         .get(&origin)
         .cloned()
         .with_context(|| format!("no stored Hub profile for {origin}"))?;
     store.active_origin = Some(origin.clone());
-    save_store(&path, &store)?;
+    save_store(path, &store)?;
     replace_active(Some(ResolvedProfile {
         origin: origin.clone(),
-        access_token: profile.access_token,
+        access_token: profile.access_token.clone(),
     }))?;
-    Ok(origin)
+    Ok(summarize_profile(&origin, &profile, Some(origin.as_str())))
 }
 
-/// Removes one stored Hub profile locally without contacting the remote server.
+/// Removes one stored Hub profile locally without contacting the Hub.
+///
+/// If the removed profile was active, the next stored profile (if any) becomes
+/// active. Use [`logout`] to revoke the refresh credential on the Hub before
+/// removing it locally.
 ///
 /// # Errors
 ///
-/// Returns an error when `origin` is invalid, no stored profile exists for it,
-/// or the updated profile store cannot be locked and persisted.
-pub fn remove_profile(origin: &str) -> Result<String> {
-    let origin = normalize_origin(origin)?;
+/// Returns an error when the origin is invalid, no stored profile matches it,
+/// or the updated store cannot be locked and written.
+pub fn remove_profile(origin: &str) -> Result<RemovedProfile> {
     let path = required_profile_path()?;
-    let _lock = ProfileFileLock::lock_for(&path)?;
-    let mut store = load_store(&path)?;
+    remove_profile_at(&path, origin)
+}
+
+fn remove_profile_at(path: &Path, origin: &str) -> Result<RemovedProfile> {
+    let origin = normalize_origin(origin)?;
+    let _lock = ProfileFileLock::lock_for(path)?;
+    let mut store = load_store(path)?;
     if store.profiles.remove(&origin).is_none() {
         anyhow::bail!("no stored Hub profile for {origin}");
     }
     if store.active_origin.as_deref() == Some(origin.as_str()) {
         store.active_origin = store.profiles.keys().next().cloned();
     }
-    save_store(&path, &store)?;
+    save_store(path, &store)?;
     replace_active(store.active_origin.as_ref().and_then(|active| {
         store.profiles.get(active).map(|profile| ResolvedProfile {
             origin: active.clone(),
             access_token: profile.access_token.clone(),
         })
     }))?;
-    Ok(origin)
+    Ok(RemovedProfile {
+        origin,
+        active_origin: store.active_origin,
+    })
+}
+
+fn summarize_profile(
+    origin: &str,
+    profile: &StoredProfile,
+    active_origin: Option<&str>,
+) -> ProfileSummary {
+    ProfileSummary {
+        origin: origin.to_string(),
+        active: active_origin == Some(origin),
+        access_expires_at: profile.access_expires_at,
+        refresh_expires_at: profile.refresh_expires_at,
+    }
 }
 
 /// Persists an interactive device grant and makes its origin active.
@@ -389,8 +477,16 @@ pub async fn logout(origin: Option<&str>) -> Result<String> {
 /// while `local_only` is `false`, or the updated store cannot be persisted.
 pub async fn logout_with_options(origin: Option<&str>, local_only: bool) -> Result<(String, bool)> {
     let path = required_profile_path()?;
-    let _lock = acquire_profile_lock(&path).await?;
-    let mut store = load_store(&path)?;
+    logout_with_options_at(&path, origin, local_only).await
+}
+
+async fn logout_with_options_at(
+    path: &Path,
+    origin: Option<&str>,
+    local_only: bool,
+) -> Result<(String, bool)> {
+    let _lock = acquire_profile_lock(path).await?;
+    let mut store = load_store(path)?;
     let selected = match origin {
         Some(origin) => normalize_origin(origin)?,
         None => store
@@ -416,7 +512,7 @@ pub async fn logout_with_options(origin: Option<&str>, local_only: bool) -> Resu
     if store.active_origin.as_deref() == Some(selected.as_str()) {
         store.active_origin = store.profiles.keys().next().cloned();
     }
-    save_store(&path, &store)?;
+    save_store(path, &store)?;
     replace_active(store.active_origin.as_ref().and_then(|origin| {
         store.profiles.get(origin).map(|profile| ResolvedProfile {
             origin: origin.clone(),
@@ -699,83 +795,120 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn prepare_registry_profile_uses_non_active_stored_profile_and_profile_lifecycle() {
-        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _env_guard = ENV_LOCK.lock().await;
+    fn seeded_two_profile_store() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().unwrap();
-        let prev = std::env::var_os("AOS_CONFIG_HOME");
-        // SAFETY: Serialized by ENV_LOCK within this unit test.
-        unsafe { std::env::set_var("AOS_CONFIG_HOME", temp.path()) };
+        let path = temp.path().join("aos/hub-profiles.json");
+        let far_future = now_secs().saturating_add(3600);
+        let mut store = ProfileStore {
+            schema_version: PROFILE_SCHEMA.into(),
+            active_origin: Some("https://hub.staging.example".into()),
+            profiles: BTreeMap::new(),
+        };
+        store.profiles.insert(
+            "https://hub.staging.example".into(),
+            StoredProfile {
+                access_token: "staging-jwt".into(),
+                access_expires_at: far_future,
+                refresh_token: "aosr_staging".into(),
+                refresh_expires_at: far_future + 86_400,
+            },
+        );
+        store.profiles.insert(
+            "https://hub.prod.example".into(),
+            StoredProfile {
+                access_token: "prod-jwt".into(),
+                access_expires_at: far_future,
+                refresh_token: "aosr_prod".into(),
+                refresh_expires_at: far_future + 86_400,
+            },
+        );
+        save_store(&path, &store).unwrap();
+        (temp, path)
+    }
 
-        let result = async {
-            let now = now_secs();
-            let mut store = ProfileStore::default();
-            store.active_origin = Some("https://hub-a.example".to_string());
-            store.profiles.insert(
-                "https://hub-a.example".to_string(),
-                StoredProfile {
-                    access_token: "token-a".to_string(),
-                    access_expires_at: now + 3600,
-                    refresh_token: "refresh-a".to_string(),
-                    refresh_expires_at: now + 86_400,
-                },
-            );
-            store.profiles.insert(
-                "https://hub-b.example".to_string(),
-                StoredProfile {
-                    access_token: "token-b".to_string(),
-                    access_expires_at: now + 3600,
-                    refresh_token: "refresh-b".to_string(),
-                    refresh_expires_at: now + 86_400,
-                },
-            );
-            save_store(&required_profile_path()?, &store)?;
+    #[tokio::test]
+    async fn explicit_hub_resolves_matching_non_active_stored_profile() {
+        let _guard = PROFILE_RESOLUTION.lock().await;
+        let (_temp, path) = seeded_two_profile_store();
 
-            // Non-active origin must resolve to its stored token when selected explicitly.
-            prepare_registry_profile("https://hub-b.example/").await?;
-            let (origin, token) = resolve_access(Some("https://hub-b.example"), None)?;
-            assert_eq!(origin, "https://hub-b.example");
-            assert_eq!(token.as_deref(), Some("token-b"));
+        // Staging is active, yet requesting production by explicit --hub must
+        // resolve production's stored profile directly.
+        prepare_registry_profile_at(&path, "https://hub.prod.example/")
+            .await
+            .unwrap();
+        let (origin, token) = resolve_access(Some("https://hub.prod.example/"), None).unwrap();
+        assert_eq!(origin, "https://hub.prod.example");
+        assert_eq!(token.as_deref(), Some("prod-jwt"));
 
-            // Unstored origin stays anonymous.
-            prepare_registry_profile("https://public.example").await?;
-            let (origin, token) = resolve_access(Some("https://public.example"), None)?;
-            assert_eq!(origin, "https://public.example");
-            assert_eq!(token, None);
+        // An unrelated public origin without a stored profile remains anonymous.
+        prepare_registry_profile_at(&path, "https://public.oci.example")
+            .await
+            .unwrap();
+        let (origin, token) = resolve_access(Some("https://public.oci.example"), None).unwrap();
+        assert_eq!(origin, "https://public.oci.example");
+        assert!(token.is_none());
+    }
 
-            // Profile listing, switching, local logout, and removal.
-            let profiles = list_profiles()?;
-            assert_eq!(profiles.len(), 2);
-            assert!(profiles.iter().any(|p| p.origin == "https://hub-a.example" && p.active));
+    #[tokio::test]
+    async fn profile_management_lists_shows_switches_and_removes_profiles() {
+        let _guard = PROFILE_RESOLUTION.lock().await;
+        let (_temp, path) = seeded_two_profile_store();
 
-            use_profile("https://hub-b.example")?;
-            let profiles = list_profiles()?;
-            assert!(profiles.iter().any(|p| p.origin == "https://hub-b.example" && p.active));
+        let listed = list_profiles_at(&path).unwrap();
+        assert_eq!(
+            listed.active_origin.as_deref(),
+            Some("https://hub.staging.example")
+        );
+        assert_eq!(listed.profiles.len(), 2);
+        assert_eq!(listed.profiles[0].origin, "https://hub.prod.example");
+        assert!(!listed.profiles[0].active);
+        assert_eq!(listed.profiles[1].origin, "https://hub.staging.example");
+        assert!(listed.profiles[1].active);
 
-            let (logged_out, revoked) =
-                logout_with_options(Some("https://hub-b.example"), true).await?;
-            assert_eq!(logged_out, "https://hub-b.example");
-            assert!(!revoked);
+        let shown_active = show_profile_at(&path, None).unwrap();
+        assert_eq!(shown_active.origin, "https://hub.staging.example");
+        assert!(shown_active.active);
 
-            let remaining = list_profiles()?;
-            assert_eq!(remaining.len(), 1);
-            assert_eq!(remaining[0].origin, "https://hub-a.example");
-            assert!(remaining[0].active);
+        let shown_prod = show_profile_at(&path, Some("https://hub.prod.example/")).unwrap();
+        assert_eq!(shown_prod.origin, "https://hub.prod.example");
+        assert!(!shown_prod.active);
 
-            remove_profile("https://hub-a.example")?;
-            assert!(list_profiles()?.is_empty());
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
+        let switched = use_profile_at(&path, "https://hub.prod.example").unwrap();
+        assert_eq!(switched.origin, "https://hub.prod.example");
+        assert!(switched.active);
+        let (origin, token) = resolve_access(None, None).unwrap();
+        assert_eq!(origin, "https://hub.prod.example");
+        assert_eq!(token.as_deref(), Some("prod-jwt"));
 
-        // SAFETY: Serialized by ENV_LOCK within this unit test.
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("AOS_CONFIG_HOME", v),
-                None => std::env::remove_var("AOS_CONFIG_HOME"),
-            }
-        }
-        result.unwrap();
+        let removed = remove_profile_at(&path, "https://hub.prod.example").unwrap();
+        assert_eq!(removed.origin, "https://hub.prod.example");
+        assert_eq!(
+            removed.active_origin.as_deref(),
+            Some("https://hub.staging.example")
+        );
+        assert!(show_profile_at(&path, Some("https://hub.prod.example")).is_err());
+        assert!(remove_profile_at(&path, "https://hub.prod.example").is_err());
+    }
+
+    #[tokio::test]
+    async fn local_logout_removes_profile_without_remote_revocation() {
+        let _guard = PROFILE_RESOLUTION.lock().await;
+        let (_temp, path) = seeded_two_profile_store();
+
+        let (logged_out, revoked) =
+            logout_with_options_at(&path, Some("https://hub.staging.example"), true)
+                .await
+                .unwrap();
+        assert_eq!(logged_out, "https://hub.staging.example");
+        assert!(!revoked);
+
+        let remaining = list_profiles_at(&path).unwrap();
+        assert_eq!(
+            remaining.active_origin.as_deref(),
+            Some("https://hub.prod.example")
+        );
+        assert_eq!(remaining.profiles.len(), 1);
+        assert_eq!(remaining.profiles[0].origin, "https://hub.prod.example");
+        assert!(remaining.profiles[0].active);
     }
 }

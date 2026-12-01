@@ -10,8 +10,8 @@ use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_package_maintenance::PACKAGE_UPDATE_GATE_RESULTS_V1;
 use aos_package_maintenance::plan::{GateSpec, PackageUpdatePlanV1};
-use aos_package_maintenance::run::{Outcome, GateResultsV1, PackageUpdateRunV1};
-use aos_package_maintenance::workflow::{ActorClass, GateOutcome, RunState};
+use aos_package_maintenance::run::{GateResultsV1, Outcome, PackageUpdateRunV1};
+use aos_package_maintenance::workflow::{ActorClass, GateOutcome, RunState, TaskStatus};
 use tokio::time::Instant;
 
 use super::confinement::{Backend, ResourceLimits, wait_with_timeout};
@@ -36,18 +36,16 @@ pub(super) fn quick(
     plan: &PackageUpdatePlanV1,
     run: &mut PackageUpdateRunV1,
     printer: &Printer,
+    stream: &super::JsonlStream,
 ) -> Result<GateResultsV1> {
     if run.state == RunState::QuickGated {
+        verify_live_worktree_matches_candidate(store, run)?;
         return verified_existing(store, run, "quick");
     }
     if run.state != RunState::PolicyValid {
         bail!("run is not at the quick validation boundary");
     }
-    let candidate = store
-        .read_patch(run.run_id.as_str())?
-        .ok_or_else(|| anyhow::anyhow!("quick gates require a retained candidate patch"))?;
-    let candidate_digest =
-        aos_core::Sha256Digest::separated("aos.package-update-patch/v1", &candidate);
+    let candidate_digest = verify_live_worktree_matches_candidate(store, run)?;
     if let Some(record) = store.read_gate_results(run.run_id.as_str(), "quick")? {
         if record.candidate_digest != candidate_digest {
             bail!("stored quick gates bind a different candidate patch");
@@ -69,6 +67,15 @@ pub(super) fn quick(
     let mut results = Vec::with_capacity(plan.quick_gates.len());
     let mut logs = Vec::with_capacity(plan.quick_gates.len());
     let mut confinement = None;
+    let total_gates = u64::try_from(plan.quick_gates.len()).unwrap_or(u64::MAX);
+    stream.emit(
+        "gates",
+        Some(&run.run_id),
+        TaskStatus::Running,
+        &format!("Running {} quick gates", plan.quick_gates.len()),
+        Some(0),
+        Some(total_gates),
+    )?;
     for (index, gate) in plan.quick_gates.iter().enumerate() {
         let activity = printer.activity(&format!(
             "Quick gate {}/{}: {}",
@@ -79,6 +86,14 @@ pub(super) fn quick(
         let (result, log, evidence) =
             execute_gate(Path::new(&run.worktree), &scratch, &backend, gate)?;
         activity.finish();
+        stream.emit(
+            "gates",
+            Some(&run.run_id),
+            TaskStatus::Running,
+            &format!("Quick gate {}: {:?}", gate.id, result.outcome),
+            Some(u64::try_from(index + 1).unwrap_or(total_gates)),
+            Some(total_gates),
+        )?;
         if confinement.as_ref().is_some_and(|prior| prior != &evidence) {
             bail!("planned gates did not share one confinement policy");
         }
@@ -103,6 +118,18 @@ pub(super) fn quick(
     };
     record.validate()?;
     store.write_gate_results(&record, &logs)?;
+    stream.emit(
+        "gates",
+        Some(&run.run_id),
+        TaskStatus::Completed,
+        if record.all_succeeded() {
+            "Quick gates passed"
+        } else {
+            "Quick gates finished with failures"
+        },
+        Some(total_gates),
+        Some(total_gates),
+    )?;
     if record.all_succeeded() {
         store.transition(
             run,
@@ -112,6 +139,58 @@ pub(super) fn quick(
         )?;
     }
     Ok(record)
+}
+
+/// Verifies the live worktree matches the current attempt's retained patch.
+///
+/// Failing closed here prevents hashing a stale attempt-0 patch while
+/// executing gates against unadopted manual edits.
+fn verify_live_worktree_matches_candidate(
+    store: &StateStore,
+    run: &PackageUpdateRunV1,
+) -> Result<aos_core::Sha256Digest> {
+    let candidate = store
+        .read_patch(run.run_id.as_str())?
+        .ok_or_else(|| anyhow::anyhow!("quick gates require a retained candidate patch"))?;
+    let candidate_digest =
+        aos_core::Sha256Digest::separated("aos.package-update-patch/v1", &candidate);
+    verify_worktree_patch_digest(
+        Path::new(&run.worktree),
+        run.run_id.as_str(),
+        candidate_digest,
+    )?;
+    Ok(candidate_digest)
+}
+
+fn verify_worktree_patch_digest(
+    root: &Path,
+    run_id: &str,
+    expected_digest: aos_core::Sha256Digest,
+) -> Result<()> {
+    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if !untracked.status.success() {
+        bail!("Git could not inspect untracked files in the candidate worktree");
+    }
+    if !untracked.stdout.is_empty() {
+        bail!(
+            "worktree has unadopted untracked files; run `aos maintain accept {run_id} --adopt-worktree` before running quick gates"
+        );
+    }
+    let live_diff = git(
+        root,
+        &["diff", "--no-ext-diff", "--full-index", "HEAD", "--"],
+    )?;
+    if !live_diff.status.success() {
+        bail!("Git could not compute the live candidate worktree diff");
+    }
+    let live_digest =
+        aos_core::Sha256Digest::separated("aos.package-update-patch/v1", &live_diff.stdout);
+    if live_digest != expected_digest {
+        bail!(
+            "worktree has unadopted edits that differ from the retained candidate patch; run `aos maintain accept {run_id} --adopt-worktree` before running quick gates"
+        );
+    }
+    Ok(())
 }
 
 /// Runs the complete exact-commit final gate plan and records every result.
@@ -125,6 +204,7 @@ pub(super) fn final_gates(
     plan: &PackageUpdatePlanV1,
     run: &mut PackageUpdateRunV1,
     printer: &Printer,
+    stream: &super::JsonlStream,
 ) -> Result<GateResultsV1> {
     if run.state == RunState::FinalGated {
         return verified_existing(store, run, "final");
@@ -171,7 +251,9 @@ pub(super) fn final_gates(
         &scratch,
         &backend,
         &plan.final_gates,
+        &run.run_id,
         printer,
+        stream,
     )?;
     if !git_status(Path::new(&run.worktree))?.is_empty() {
         bail!("a planned final gate changed the committed candidate worktree");
@@ -205,11 +287,22 @@ fn execute_plan(
     scratch: &Path,
     backend: &Backend,
     gates: &[GateSpec],
+    run_id: &aos_package_maintenance::identity::RunId,
     printer: &Printer,
+    stream: &super::JsonlStream,
 ) -> Result<ExecutedGatePlan> {
     let mut results = Vec::with_capacity(gates.len());
     let mut logs = Vec::with_capacity(gates.len());
     let mut confinement = None;
+    let total = u64::try_from(gates.len()).unwrap_or(u64::MAX);
+    stream.emit(
+        "gates",
+        Some(run_id),
+        TaskStatus::Running,
+        &format!("Running {} final gates", gates.len()),
+        Some(0),
+        Some(total),
+    )?;
     for (index, gate) in gates.iter().enumerate() {
         let activity = printer.activity(&format!(
             "Final gate {}/{}: {}",
@@ -219,6 +312,14 @@ fn execute_plan(
         ));
         let (result, log, evidence) = execute_gate(root, scratch, backend, gate)?;
         activity.finish();
+        stream.emit(
+            "gates",
+            Some(run_id),
+            TaskStatus::Running,
+            &format!("Final gate {}: {:?}", gate.id, result.outcome),
+            Some(u64::try_from(index + 1).unwrap_or(total)),
+            Some(total),
+        )?;
         if confinement.as_ref().is_some_and(|prior| prior != &evidence) {
             bail!("planned gates did not share one confinement policy");
         }
@@ -226,12 +327,35 @@ fn execute_plan(
         results.push(result);
         logs.push((gate.id.clone(), log));
     }
+    let all_ok = results
+        .iter()
+        .all(|result| result.outcome == GateOutcome::Success);
+    stream.emit(
+        "gates",
+        Some(run_id),
+        TaskStatus::Completed,
+        if all_ok {
+            "Final gates passed"
+        } else {
+            "Final gates finished with failures"
+        },
+        Some(total),
+        Some(total),
+    )?;
     Ok(ExecutedGatePlan {
         results,
         logs,
         confinement: confinement
             .ok_or_else(|| anyhow::anyhow!("final gate plan unexpectedly contained no gates"))?,
     })
+}
+
+fn resolve_gate_executable(gate: &GateSpec) -> Result<std::path::PathBuf> {
+    match gate.argv.first().map(String::as_str) {
+        Some("aos") => std::env::current_exe().context("resolving frozen controller executable"),
+        Some("nix-build") => super::materialize::resolve_executable("nix-build"),
+        other => bail!("unsupported planned gate executable: {other:?}"),
+    }
 }
 
 fn execute_gate(
@@ -244,7 +368,7 @@ fn execute_gate(
     Vec<u8>,
     aos_package_maintenance::run::ConfinementEvidence,
 )> {
-    let executable = std::env::current_exe().context("resolving frozen controller executable")?;
+    let executable = resolve_gate_executable(gate)?;
     let started = Instant::now();
     let limits = ResourceLimits::gates();
     let (mut command, confinement) = backend.command(
@@ -437,6 +561,102 @@ mod tests {
         let (retained, truncated) = bounded_read(bytes.as_slice())?;
         assert_eq!(retained.len(), MAX_GATE_LOG_BYTES);
         assert!(truncated);
+        Ok(())
+    }
+
+    #[test]
+    fn quick_gate_preflight_rejects_unadopted_worktree_edits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let run_git = |args: &[&str]| -> Result<()> {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()?;
+            assert!(output.status.success(), "git {args:?} failed: {output:?}");
+            Ok(())
+        };
+
+        run_git(&["init", "-q"])?;
+        run_git(&["config", "user.name", "Test"])?;
+        run_git(&["config", "user.email", "test@example.invalid"])?;
+        std::fs::write(root.join("pkg.nix"), "version = \"1.0\";\n")?;
+        run_git(&["add", "pkg.nix"])?;
+        run_git(&["commit", "-q", "-m", "initial"])?;
+
+        // Attempt-0 edit retained.
+        std::fs::write(root.join("pkg.nix"), "version = \"1.1\";\n")?;
+        let diff = git(
+            root,
+            &["diff", "--no-ext-diff", "--full-index", "HEAD", "--"],
+        )?;
+        let retained_digest =
+            aos_core::Sha256Digest::separated("aos.package-update-patch/v1", &diff.stdout);
+        verify_worktree_patch_digest(root, "run-fixture", retained_digest)?;
+
+        // Unadopted manual edit must fail closed with guidance to adopt.
+        std::fs::write(root.join("pkg.nix"), "version = \"1.1\"; # manual fix\n")?;
+        let error = verify_worktree_patch_digest(root, "run-fixture", retained_digest)
+            .expect_err("unadopted edits must fail quick-gate preflight");
+        assert!(
+            error
+                .to_string()
+                .contains("aos maintain accept run-fixture --adopt-worktree")
+        );
+
+        // Restore matching edit, then add an unadopted untracked file.
+        std::fs::write(root.join("pkg.nix"), "version = \"1.1\";\n")?;
+        std::fs::write(root.join("extra.patch"), "unadopted\n")?;
+        let untracked_error = verify_worktree_patch_digest(root, "run-fixture", retained_digest)
+            .expect_err("untracked files must fail quick-gate preflight");
+        assert!(
+            untracked_error
+                .to_string()
+                .contains("aos maintain accept run-fixture --adopt-worktree")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gate_executable_resolution_supports_aos_and_nix_build() -> Result<()> {
+        let aos_gate = GateSpec {
+            id: "checks-eval".to_string(),
+            kind: aos_package_maintenance::plan::GateKind::Eval,
+            argv: vec!["aos".to_string(), "test".to_string(), "eval".to_string()],
+            target: None,
+        };
+        assert!(resolve_gate_executable(&aos_gate).is_ok());
+
+        let repeat_gate = GateSpec {
+            id: "repeat-build-zlib-x86_64-linux".to_string(),
+            kind: aos_package_maintenance::plan::GateKind::PackageBuild,
+            argv: vec![
+                "nix-build".to_string(),
+                "default.nix".to_string(),
+                "-A".to_string(),
+                "pkgs.zlib".to_string(),
+                "--no-out-link".to_string(),
+                "--check".to_string(),
+            ],
+            target: Some("x86_64-linux".to_string()),
+        };
+        let resolved = resolve_gate_executable(&repeat_gate)?;
+        assert_eq!(
+            resolved.file_name().and_then(|name| name.to_str()),
+            Some("nix-build")
+        );
+
+        let unknown = GateSpec {
+            id: "bad".to_string(),
+            kind: aos_package_maintenance::plan::GateKind::Eval,
+            argv: vec!["sh".to_string(), "-c".to_string(), "true".to_string()],
+            target: None,
+        };
+        assert!(resolve_gate_executable(&unknown).is_err());
         Ok(())
     }
 }

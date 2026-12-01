@@ -2,21 +2,23 @@
 __pycache__/
 *.pyc
 
-# Built images and QEMU artifacts
-output/
+# Built images and QEMU artifacts at the checkout root
+/output/
 
-# Cached source tarballs
+# Cached source tarballs at the checkout root
 /mirror/
 
 # Rust build artifacts
 cli/target/
 crates/target/
 
-# Nix build results
+# Nix build output links. Git treats a link as a file, so the patterns below
+# match links in any directory while the negations keep real directories,
+# such as Rust modules named `result`, visible as source.
 result
 result-*
-# This source module is unrelated to Nix result symlinks.
-!/crates/crucible/control/crucible-daemon/src/executor_worker/result/
+!result/
+!result-*/
 
 # Direnv
 .direnv/
@@ -27,8 +29,8 @@ result-*
 # Doc index cache
 .aos-doc-cache.json
 
-# Per-operator ignition config (bakes in an SSH authorized_key; see
-# docs/boot/qemu-uefi.md §0 — explicitly "not checked in").
+# Per-operator boot configuration that bakes in an SSH authorized_key; keep it
+# out of the tree (see docs/maintainers/source-build-quickstart.md).
 /tests/ignition-test.json
 
 # crucible CLI default runtime store (main.rs --store default_value)

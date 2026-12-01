@@ -2,35 +2,18 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase5.sessionControlDeterminism",
-  taskIds ? ["T-SESS-9"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
   sessionLib = import ./_crucible-session-source.nix {inherit lib;};
-  sessionDoc = builtins.readFile ../../docs/rfcs/0010-crucible/20-session-control-plane.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/20-session-control-plane.md" sessionDoc [
-      {
-        label = "T-SESS-9 completion note";
-        needle = "Completed by `checks.crucible.phase5.sessionControlDeterminism`";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "phase5 control determinism status note";
-        needle = "`T-SESS-9` is green through `checks.crucible.phase5.sessionControlDeterminism`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-session/src/lib.rs" sessionLib [
+    failuresFor "crates/crucible/crucible-session/src/lib.rs" sessionLib [
       {
         label = "control replay artifact type";
         needle = "pub struct SessionControlReplayArtifact";
@@ -100,10 +83,6 @@
       {
         label = "phase5 control determinism attr path";
         needle = ''attrPath = "checks.crucible.phase5.sessionControlDeterminism"'';
-      }
-      {
-        label = "phase5 control determinism task id";
-        needle = ''taskIds = ["T-SESS-9"]'';
       }
       {
         label = "phase5 control determinism depends on save/resume/fork";
@@ -181,7 +160,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             component=crucible-session
             artifact=session-control-replay
             boundary_key=virtual-time-quanta

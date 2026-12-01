@@ -21,10 +21,10 @@ pub(super) async fn audit(printer: &Printer, command: &HubAuditCmd) -> Result<()
         pagination,
     } = command;
     let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    let resolved_scope = match (scope.as_deref(), org.as_deref()) {
-        (Some(explicit), _) => explicit.to_string(),
-        (None, Some(org_slug)) => organization_scope_key(&client, Some(org_slug)).await?,
-        (None, None) => "instance".to_string(),
+    let resolved_scope = match (org.as_deref(), scope.as_deref()) {
+        (Some(org), None) => organization_scope_key(&client, Some(org)).await?,
+        (None, Some(scope)) => scope.to_string(),
+        _ => anyhow::bail!("audit list requires either <org> or --scope"),
     };
     topology_read::<_, hub_types::ListAuditResponse>(
         printer,

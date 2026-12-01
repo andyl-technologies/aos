@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuAsyncDriver",
-  taskIds ? ["T-QEMU-14"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -30,10 +29,9 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-host/tests/qmp.rs;
   };
-  qemuSpec = builtins.readFile ../../docs/rfcs/0010-crucible/10-qemu-integration.md;
+  qemuSpec = builtins.readFile ../../docs/engineering/crucible/qemu-integration.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -55,25 +53,25 @@
   ];
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/10-qemu-integration.md" qemuSpec [
+    failuresFor "docs/engineering/crucible/qemu-integration.md" qemuSpec [
       {
-        label = "completion note names bounded async driver";
-        needle = "bounded async driver";
+        label = "bounded async driver";
+        needle = "The bounded async driver";
       }
       {
-        label = "completion note preserves shmem-only hot path";
+        label = "shmem-only hot path";
         needle = "no per-quantum QMP or plugin-IPC";
       }
       {
-        label = "completion note names timeout crash escalation";
-        needle = "timeouts are converted into typed crashed-node";
+        label = "timeout crash escalation";
+        needle = "typed crashed-node status";
       }
       {
-        label = "completion note names concrete node path";
+        label = "concrete node path";
         needle = "QemuNode::advance_to_ceiling";
       }
       {
-        label = "completion note names QMP timeout stream";
+        label = "QMP timeout stream";
         needle = "timeout-capable stream";
       }
     ]
@@ -464,7 +462,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             attr_path=${attrPath}
-            tasks=${taskList}
             qemu_39=sync-node-step-to-host-io-runtime
             qemu_40=one-quantum-bounded-await-yield-between-steps
             qemu_41=advance-hot-path-shmem-only

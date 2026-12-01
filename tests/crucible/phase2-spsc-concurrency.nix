@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.spscConcurrency",
-  taskIds ? ["T-HARN-18" "T-SHM-6"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -17,11 +16,8 @@
     entry = ../../crates/crucible/crucible-test-support/src/gate_targets.rs;
   };
   gateTargetMapping = builtins.readFile ./phase1-gate-target-mapping.nix;
-  harnessTesting = builtins.readFile ../../docs/rfcs/0010-crucible/24-determinism-harness-testing.md;
-  shmemSpec = builtins.readFile ../../docs/rfcs/0010-crucible/13-shmem-abi.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -87,7 +83,7 @@
       }
       {
         label = "actual RingHeader ordering source guard";
-        needle = "assert_ring_header_source_uses_rfc_13_6_orderings";
+        needle = "assert_ring_header_source_uses_acquire_release_orderings";
       }
       {
         label = "function-scoped RingHeader ordering guard";
@@ -168,10 +164,6 @@
         needle = "gate = \"gate:layer1-injection\";\n      package = \"crucible-qemu-shmem\";\n      testTarget = \"gate_layer1_injection\";\n      requiredFeatures = [];";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/24-determinism-harness-testing.md" harnessTesting [
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/13-shmem-abi.md" shmemSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes SPSC concurrency check";
@@ -245,7 +237,6 @@ in
             PASS
             check=${attrPath}
             gate=gate:layer1-injection
-            tasks=${taskList}
             rust_tests=crucible_qemu_shmem::gate_layer1_injection
             queue=Lamport-SPSC
             memory_ordering=release-acquire

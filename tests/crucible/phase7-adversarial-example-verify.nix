@@ -2,26 +2,21 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.adversarialExampleVerify",
-  taskIds ? ["T-EX-5"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  exampleDoc = builtins.readFile ../../docs/rfcs/0010-crucible/33-examples-and-workloads.md;
+  workloadsDoc = builtins.readFile ../../docs/engineering/crucible/workloads.md;
   cliMain = import ./_cli-source.nix {inherit lib;};
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/33-examples-and-workloads.md" exampleDoc [
-      {
-        label = "T-EX-5 completion note";
-        needle = "Completed by `checks.crucible.phase7.adversarialExampleVerify`";
-      }
+    failuresFor "docs/engineering/crucible/workloads.md" workloadsDoc [
       {
         label = "adversarial verify remains documented";
-        needle = "--runs N --adversarial";
+        needle = "`crucible verify --runs N --adversarial`";
       }
       {
         label = "divergence bisection remains documented";
@@ -86,10 +81,6 @@
       {
         label = "phase7 adversarial example attr path";
         needle = "checks.crucible.phase7.adversarialExampleVerify";
-      }
-      {
-        label = "phase7 adversarial example task id";
-        needle = "taskIds = [\"T-EX-5\"]";
       }
     ];
 in
@@ -168,7 +159,6 @@ in
             mkdir -p "$out/nix-support"
             cat > "$out/nix-support/crucible-phase7-adversarial-example-verify.txt" <<REPORT
             attr=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             adversarial_profiles=${builtins.concatStringsSep "," [
               "quiet-single-core"
               "loaded-single-core"

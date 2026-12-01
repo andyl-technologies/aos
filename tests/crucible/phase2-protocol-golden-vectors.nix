@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.protocolGoldenVectors",
-  taskIds ? ["T-PROTO-9"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -10,10 +9,8 @@
   protocolLib = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/src/lib.rs;
   goldenLib = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/src/golden_vectors.rs;
   goldenTest = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/tests/golden_vectors.rs;
-  protocolSpec = builtins.readFile ../../docs/rfcs/0010-crucible/14-protocol.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -128,8 +125,6 @@
         needle = "\"quit\"";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/14-protocol.md" protocolSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes protocol golden-vector check";
@@ -205,7 +200,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:abi-conformance
             rust_test=crucible_qemu_protocol::golden_vectors
             corpus=hello,hello-ack,setup-payload,setup-ack,quit

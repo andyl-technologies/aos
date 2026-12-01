@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.eventLogAssertionProximity",
-  taskIds ? ["T-OBS-14"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -20,18 +19,13 @@
   };
   catalogTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/event_kind_catalog.rs;
   proximityTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/event_log_assertion_proximity.rs;
-  observabilityDoc = builtins.readFile ../../docs/rfcs/0010-crucible/19-observability-event-log.md;
+  eventLogDoc = builtins.readFile ../../docs/engineering/crucible/event-log.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/19-observability-event-log.md" observabilityDoc [
-      {
-        label = "T-OBS-14 completion note";
-        needle = "Completed by `checks.crucible.phase4.eventLogAssertionProximity`";
-      }
+    failuresFor "docs/engineering/crucible/event-log.md" eventLogDoc [
       {
         label = "minimum projection note";
         needle = "minimum-distance";
@@ -240,10 +234,6 @@
         label = "phase4 assertion proximity attr path";
         needle = "checks.crucible.phase4.eventLogAssertionProximity";
       }
-      {
-        label = "phase4 assertion proximity task id";
-        needle = "taskIds = [\"T-OBS-14\"]";
-      }
     ]
     ++ forbiddenFor "crates/crucible/crucible-engine/tests/event_log_assertion_proximity.rs" proximityTest [
       {
@@ -336,7 +326,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             event_kind=assertion_proximity
             projection=minimum-distance
             determinism_class=observational

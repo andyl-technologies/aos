@@ -138,7 +138,7 @@ pub(super) fn assemble(
             relationships,
             expected: Some(nar_identity(entry)?),
         };
-        payload.copy(
+        payload.link_immutable(
             &entry.nar_path,
             output.id.clone(),
             ArtifactKind::PackageNar,
@@ -165,7 +165,7 @@ pub(super) fn assemble(
             expected: Some(nar_identity(entry)?),
             ..ArtifactAttributes::plain("application/x-nix-nar")
         };
-        payload.copy(
+        payload.link_immutable(
             &entry.nar_path,
             id,
             ArtifactKind::Source,
@@ -194,7 +194,7 @@ pub(super) fn assemble(
             expected: Some(nar_identity(entry)?),
             ..ArtifactAttributes::plain("application/x-nix-nar")
         };
-        payload.copy(
+        payload.link_immutable(
             &entry.nar_path,
             id,
             ArtifactKind::RegistryObject,

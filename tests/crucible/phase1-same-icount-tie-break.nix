@@ -11,7 +11,6 @@
   scheduler = import ./_crucible-scheduler-source.nix {inherit lib;};
   engineTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/same_icount_tie_break.rs;
   shmemTest = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/icount_stamped_injection.rs;
-  determinismContract = builtins.readFile ../../docs/rfcs/0010-crucible/04-determinism-contract.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
@@ -101,8 +100,6 @@
         needle = "deliverable_frames_at";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/04-determinism-contract.md" determinismContract [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase1 exposes same-icount tie-break check";
@@ -120,7 +117,7 @@
     ${lib.optionalString (campaignComposition != null) ''
       grep -Fxq 'campaign_mode=${campaignComposition.mode}' "$s4_result"
       grep -Fxq \
-        'campaign_configuration_identity=${campaignComposition.system.config.aos.services.crucibleCampaign._runtimeIdentity}' \
+        'campaign_configuration_identity=${campaignComposition.system.config.aos.crucible.campaign._runtimeIdentity}' \
         "$s4_result"
       grep -Fxq \
         'campaign_toplevel=${campaignComposition.system.config.system.build.toplevel}' \
@@ -136,7 +133,6 @@
     cat > "$out/result" <<'RESULT'
     PASS
     check=checks.crucible.phase1.sameIcountTieBreak
-    tasks=T-DET-13
     engine_order=virtual_time,consumer_node,producer_node,sequence
     shmem_projection=delivery_icount,src_node,seq
     arrival_order_visible=false

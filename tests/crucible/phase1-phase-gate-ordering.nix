@@ -2,14 +2,13 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.phaseGateOrdering",
-  taskIds ? ["T-HARN-26"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
   phasePlanRust = builtins.readFile ../../crates/crucible/crucible-test-support/src/phase_plan.rs;
   phasePlanTest = builtins.readFile ../../crates/crucible/crucible-test-support/tests/phase_plan.rs;
-  gateCatalog = builtins.readFile ../../docs/rfcs/0010-crucible/24-determinism-harness-testing.md;
+  testingAndGatesDoc = builtins.readFile ../../docs/engineering/crucible/testing-and-gates.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
@@ -47,8 +46,8 @@
     ]
     ++ failuresFor "crates/crucible/crucible-test-support/tests/phase_plan.rs" phasePlanTest [
       {
-        label = "RFC Section 13 parity test";
-        needle = "phase_gate_plan_matches_rfc_section_13_and_nix_wiring";
+        label = "documented gate-ordering parity test";
+        needle = "phase_gate_plan_matches_documented_order_and_nix_wiring";
       }
       {
         label = "green-before-advance test";
@@ -63,7 +62,7 @@
         needle = "sim_double_is_available_before_dependent_gate_occurrences";
       }
       {
-        label = "HARN-3 layer precedence test";
+        label = "layer precedence test";
         needle = "layer_gate_precedences_keep_lower_layer_checks_first";
       }
       {
@@ -71,7 +70,7 @@
         needle = "phase_plan_invariants_reject_synthetic_drift";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/24-determinism-harness-testing.md" gateCatalog [
+    ++ failuresFor "docs/engineering/crucible/testing-and-gates.md" testingAndGatesDoc [
       {
         label = "green-before-advance requirement";
         needle = "green-before-advance";
@@ -201,7 +200,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             rust_test=crucible_test_support::phase_plan
             phase_gate_ordering=green-before-advance
             terminal_gate=gate:signal-fault-system

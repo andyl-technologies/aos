@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.executionReadyPoint",
-  taskIds ? ["T-EXEC-9" "T-SPAT-6"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -11,29 +10,29 @@
   crateRoot = import ./_crucible-tests-source.nix {inherit lib;};
   bakedGenesis = builtins.readFile ../../crates/crucible/crucible-daemon/src/qemu_baked_genesis.rs;
   defaultChecks = builtins.readFile ./default.nix;
-  rfc = builtins.readFile ../../docs/rfcs/0010-crucible/05-execution-model.md;
-  spatialGraph = builtins.readFile ../../docs/rfcs/0010-crucible/06-spatial-graph.md;
+  executionModelDoc = builtins.readFile ../../docs/engineering/crucible/execution-model.md;
+  scenarioModelDoc = builtins.readFile ../../docs/engineering/crucible/scenario-model.md;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/05-execution-model.md" rfc [
+    failuresFor "docs/engineering/crucible/execution-model.md" executionModelDoc [
       {
-        label = "T-EXEC-9 completion note";
-        needle = "Completed by `crates/crucible/crucible-engine/src/model.rs`: `World::from_nodes` builds";
+        label = "ready-point check is documented";
+        needle = "`checks.crucible.phase1.executionReadyPoint`";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/06-spatial-graph.md" spatialGraph [
+    ++ failuresFor "docs/engineering/crucible/scenario-model.md" scenarioModelDoc [
       {
-        label = "T-SPAT-6 completion names ReadyPoint";
-        needle = "the `ReadyPoint` enum includes";
+        label = "ReadyPoint policies";
+        needle = "The `ReadyPoint` enum includes";
       }
       {
-        label = "T-SPAT-6 completion names white-box opt-in";
+        label = "AgentSignal requires white-box opt-in";
         needle = "rejects `AgentSignal` unless";
       }
       {
-        label = "T-SPAT-6 completion names ready-point gate";
+        label = "scenario model names ready-point check";
         needle = "`checks.crucible.phase1.executionReadyPoint`";
       }
     ]
@@ -218,7 +217,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             related_gates=gate:content-address,gate:any-guest
             ready_point_policies=fixed-icount,network-idle,console-marker,agent-signal
             spatial_graph_task=ready-point-policy-set-white-box-opt-in

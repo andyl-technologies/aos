@@ -1,17 +1,20 @@
 //! Handles hub instance commands and their domain-specific request validation.
 
 use crate::cli::{
-    HubInstanceCmd, HubInstanceMaintenanceCmd, HubInstanceOciRouteCmd,
-    HubInstanceSettingsMutationCmd, HubInstanceSettingsSectionCmd, HubInstanceTopologyDefaultsCmd,
-    HubMutationArgs, HubOrgTopologyDefaultsCmd,
+    HubInstanceCmd, HubInstanceMaintenanceCmd, HubInstanceOciRouteAddCmd, HubInstanceOciRouteCmd,
+    HubInstanceOciRouteConvertCmd, HubInstanceOciRouteRemoveCmd, HubInstanceOciRouteUpdateCmd,
+    HubInstanceSettingsMutationCmd, HubInstanceSettingsSectionCmd,
+    HubInstanceTopologyDefaultsClearCmd, HubInstanceTopologyDefaultsCmd,
+    HubInstanceTopologyDefaultsSetCmd, HubOrgTopologyDefaultsClearCmd, HubOrgTopologyDefaultsCmd,
+    HubOrgTopologyDefaultsSetCmd, HubReviewedApplyArgs,
 };
 use crate::commands::hub::access_policy::{access_policy_args_present, build_access_policy};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_generation_ref;
-use crate::commands::hub::mutation::apply_topology_plan;
 use crate::commands::hub::mutation::{
-    delete_topology_resource, new_idempotency_key, required_plan_version, retained_apply_mutation,
-    retained_plan_mutation, topology_mutation, topology_read, topology_stable_id,
+    apply_delete_topology_resource, apply_topology_plan, plan_delete_topology_resource,
+    retained_apply_mutation, retained_plan_mutation, topology_apply, topology_mutation,
+    topology_plan, topology_read, topology_stable_id,
 };
 use crate::commands::hub::output::print_topology_message;
 use anyhow::{Context as _, Result};
@@ -78,21 +81,19 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
             )
             .await
         }
-        HubInstanceOciRouteCmd::Add {
-            access,
-            stable_id,
-            endpoint,
-            endpoint_generation,
-            default_registry,
-            enabled,
-            bind_existing_reservation,
-            policy,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            let request = if mutation.plan_id.is_some() {
-                hub_types::PlanInstanceOciRouteMutationRequest::default()
-            } else {
+        HubInstanceOciRouteCmd::Add { command } => match command {
+            HubInstanceOciRouteAddCmd::Plan {
+                request,
+                stable_id,
+                endpoint,
+                endpoint_generation,
+                default_registry,
+                enabled,
+                bind_existing_reservation,
+                policy,
+            } => {
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 let access_policy = build_access_policy(policy, true)?
                     .context("instance OCI route creation requires --access public or hub-auth")?;
                 let endpoint_generation = match endpoint_generation {
@@ -100,45 +101,48 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
                         .context("--endpoint-generation is out of range")?,
                     None => current_endpoint_generation(&client, endpoint).await?,
                 };
-                hub_types::PlanInstanceOciRouteMutationRequest {
-                    stable_id: topology_stable_id(stable_id.as_deref(), "instance-oci-route"),
-                    spec: Some(hub_types::InstanceOciRouteSpec {
-                        endpoint_id: endpoint.clone(),
-                        endpoint_generation,
-                        access_policy: Some(access_policy),
-                        default_registry: default_registry.clone().unwrap_or_default(),
-                        enabled: *enabled,
-                    }),
-                    bind_existing_reservation: *bind_existing_reservation,
-                    idempotency_key: new_idempotency_key(),
-                    ..Default::default()
-                }
-            };
-            instance_oci_route_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanCreateInstanceOciRoute,
-                HubTopologyMethod::CreateInstanceOciRoute,
-                &request,
-                mutation,
-            )
-            .await
-        }
-        HubInstanceOciRouteCmd::Update {
-            access,
-            route,
-            endpoint_generation,
-            default_registry,
-            clear_default_registry,
-            enable,
-            disable,
-            policy,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            let request = if mutation.plan_id.is_some() {
-                hub_types::PlanInstanceOciRouteMutationRequest::default()
-            } else {
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanCreateInstanceOciRoute,
+                    &hub_types::PlanInstanceOciRouteMutationRequest {
+                        stable_id: topology_stable_id(stable_id.as_deref(), "instance-oci-route"),
+                        spec: Some(hub_types::InstanceOciRouteSpec {
+                            endpoint_id: endpoint.clone(),
+                            endpoint_generation,
+                            access_policy: Some(access_policy),
+                            default_registry: default_registry.clone().unwrap_or_default(),
+                            enabled: *enabled,
+                        }),
+                        bind_existing_reservation: *bind_existing_reservation,
+                        idempotency_key: request.idempotency_key.clone(),
+                        ..Default::default()
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubInstanceOciRouteAddCmd::Apply(apply) => {
+                apply_instance_oci_route(printer, apply, HubTopologyMethod::CreateInstanceOciRoute)
+                    .await
+            }
+        },
+        HubInstanceOciRouteCmd::Update { command } => match command {
+            HubInstanceOciRouteUpdateCmd::Plan {
+                request,
+                route,
+                endpoint_generation,
+                default_registry,
+                clear_default_registry,
+                enable,
+                disable,
+                policy,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "instance OCI route update requires a non-empty --if-version"
+                );
                 let mut update_mask = Vec::new();
                 let mut spec = hub_types::InstanceOciRouteSpec::default();
                 if let Some(generation) = endpoint_generation {
@@ -164,108 +168,106 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
                     !update_mask.is_empty(),
                     "instance OCI route update requires at least one changed field"
                 );
-                hub_types::PlanInstanceOciRouteMutationRequest {
-                    stable_id: route.clone(),
-                    spec: Some(spec),
-                    expected_resource_version: required_plan_version(
-                        mutation,
-                        "instance OCI route update",
-                    )?
-                    .to_string(),
-                    update_mask,
-                    idempotency_key: new_idempotency_key(),
-                    bind_existing_reservation: false,
-                }
-            };
-            instance_oci_route_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanUpdateInstanceOciRoute,
-                HubTopologyMethod::UpdateInstanceOciRoute,
-                &request,
-                mutation,
-            )
-            .await
-        }
-        HubInstanceOciRouteCmd::Remove {
-            access,
-            route,
-            mutation,
-        } => {
-            delete_topology_resource(
-                printer,
-                access,
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanUpdateInstanceOciRoute,
+                    &hub_types::PlanInstanceOciRouteMutationRequest {
+                        stable_id: route.clone(),
+                        spec: Some(spec),
+                        expected_resource_version: if_version.clone(),
+                        update_mask,
+                        idempotency_key: request.idempotency_key.clone(),
+                        bind_existing_reservation: false,
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubInstanceOciRouteUpdateCmd::Apply(apply) => {
+                apply_instance_oci_route(printer, apply, HubTopologyMethod::UpdateInstanceOciRoute)
+                    .await
+            }
+        },
+        HubInstanceOciRouteCmd::Remove { command } => match command {
+            HubInstanceOciRouteRemoveCmd::Plan {
+                request,
                 route,
-                mutation,
-                HubTopologyMethod::PlanDeleteInstanceOciRoute,
-                HubTopologyMethod::DeleteInstanceOciRoute,
-            )
-            .await
-        }
-        HubInstanceOciRouteCmd::Convert {
-            access,
-            route,
-            stable_id,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            let request = if mutation.plan_id.is_some() {
-                hub_types::PlanConvertRouteToInstanceOciRouteRequest::default()
-            } else {
-                hub_types::PlanConvertRouteToInstanceOciRouteRequest {
-                    route_id: route.clone(),
-                    expected_resource_version: required_plan_version(mutation, "route conversion")?
-                        .to_string(),
-                    stable_id: stable_id.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                }
-            };
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::InstanceOciRouteResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanConvertRouteToInstanceOciRoute,
-                HubTopologyMethod::ConvertRouteToInstanceOciRoute,
-                &request,
-                mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
+                if_version,
+            } => {
+                plan_delete_topology_resource(
+                    printer,
+                    request,
+                    route,
+                    if_version,
+                    HubTopologyMethod::PlanDeleteInstanceOciRoute,
+                )
+                .await
+            }
+            HubInstanceOciRouteRemoveCmd::Apply(apply) => {
+                apply_delete_topology_resource(
+                    printer,
+                    apply,
+                    HubTopologyMethod::DeleteInstanceOciRoute,
+                )
+                .await
+            }
+        },
+        HubInstanceOciRouteCmd::Convert { command } => match command {
+            HubInstanceOciRouteConvertCmd::Plan {
+                request,
+                route,
+                stable_id,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "route conversion requires a non-empty --if-version"
+                );
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanConvertRouteToInstanceOciRoute,
+                    &hub_types::PlanConvertRouteToInstanceOciRouteRequest {
+                        route_id: route.clone(),
+                        expected_resource_version: if_version.clone(),
+                        stable_id: stable_id.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubInstanceOciRouteConvertCmd::Apply(apply) => {
+                apply_instance_oci_route(
+                    printer,
+                    apply,
+                    HubTopologyMethod::ConvertRouteToInstanceOciRoute,
+                )
+                .await
+            }
+        },
     }
 }
 
-/// Runs one instance OCI route plan/apply pair.
-async fn instance_oci_route_mutation(
+async fn apply_instance_oci_route(
     printer: &Printer,
-    client: &HubClient,
-    plan_method: impl HubRpc<
-        Request = hub_types::PlanInstanceOciRouteMutationRequest,
-        Response = hub_types::TopologyPlanResponse,
-    >,
+    apply: &HubReviewedApplyArgs,
     apply_method: impl HubRpc<
         Request = hub_types::ApplyTopologyPlanRequest,
         Response = hub_types::InstanceOciRouteResponse,
-    > + Copy,
-    request: &hub_types::PlanInstanceOciRouteMutationRequest,
-    mutation: &HubMutationArgs,
+    >,
 ) -> Result<()> {
-    topology_mutation::<
-        _,
-        hub_types::ApplyTopologyPlanRequest,
-        hub_types::InstanceOciRouteResponse,
-        _,
-    >(
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply::<_, hub_types::InstanceOciRouteResponse, _>(
         printer,
-        client,
-        plan_method,
+        &client,
         apply_method,
-        request,
-        mutation,
+        apply,
         apply_topology_plan,
     )
     .await
@@ -417,7 +419,8 @@ fn set_generation_ref(
     Ok(())
 }
 
-async fn apply_topology_defaults(
+#[allow(clippy::too_many_arguments)]
+async fn plan_topology_defaults(
     printer: &Printer,
     client: &HubClient,
     mut defaults: hub_types::TopologyDefaults,
@@ -429,15 +432,12 @@ async fn apply_topology_defaults(
     clear_domain: bool,
     clear_endpoint: bool,
     clear_gateway: bool,
-    mutation: &HubMutationArgs,
+    if_version: Option<&str>,
+    idempotency_key: &str,
     plan_method: impl HubRpc<
         Request = hub_types::PlanSetTopologyDefaultsRequest,
         Response = hub_types::TopologyPlanResponse,
     >,
-    apply_method: impl HubRpc<
-        Request = hub_types::ApplySetTopologyDefaultsRequest,
-        Response = hub_types::TopologyDefaultsResponse,
-    > + Copy,
 ) -> Result<()> {
     if let Some(value) = binding {
         defaults.binding_id = value.clone();
@@ -471,22 +471,34 @@ async fn apply_topology_defaults(
         defaults.gateway_id.clear();
         defaults.gateway_generation = 0;
     }
-    topology_mutation::<
-        _,
-        hub_types::ApplySetTopologyDefaultsRequest,
-        hub_types::TopologyDefaultsResponse,
-        _,
-    >(
+    topology_plan(
         printer,
         client,
         plan_method,
-        apply_method,
         &hub_types::PlanSetTopologyDefaultsRequest {
             defaults: Some(defaults),
-            expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-            idempotency_key: new_idempotency_key(),
+            expected_resource_version: if_version.unwrap_or_default().into(),
+            idempotency_key: idempotency_key.into(),
         },
-        mutation,
+        idempotency_key,
+    )
+    .await
+}
+
+async fn apply_topology_defaults_plan(
+    printer: &Printer,
+    apply: &HubReviewedApplyArgs,
+    apply_method: impl HubRpc<
+        Request = hub_types::ApplySetTopologyDefaultsRequest,
+        Response = hub_types::TopologyDefaultsResponse,
+    >,
+) -> Result<()> {
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply(
+        printer,
+        &client,
+        apply_method,
+        apply,
         |plan_id, idempotency_key, confirmation_hash| hub_types::ApplySetTopologyDefaultsRequest {
             plan_id: plan_id.into(),
             idempotency_key: idempotency_key.into(),
@@ -505,103 +517,120 @@ pub(super) async fn organization_topology_defaults(
     printer: &Printer,
     command: &HubOrgTopologyDefaultsCmd,
 ) -> Result<()> {
-    let (access, org) = match command {
-        HubOrgTopologyDefaultsCmd::Show { access, org }
-        | HubOrgTopologyDefaultsCmd::Set { access, org, .. }
-        | HubOrgTopologyDefaultsCmd::Clear { access, org, .. } => (access, org),
-    };
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    if let HubOrgTopologyDefaultsCmd::Set { mutation, .. }
-    | HubOrgTopologyDefaultsCmd::Clear { mutation, .. } = command
-    {
-        if mutation.plan_id.is_some() {
-            return apply_topology_defaults(
-                printer,
-                &client,
-                hub_types::TopologyDefaults::default(),
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-                false,
-                false,
-                mutation,
-                HubTopologyMethod::PlanSetOrganizationTopologyDefaults,
-                HubTopologyMethod::SetOrganizationTopologyDefaults,
-            )
-            .await;
-        }
-    }
-    let current: hub_types::TopologyDefaultsResponse = client
-        .call_topology(
-            HubTopologyMethod::GetOrganizationTopologyDefaults,
-            &hub_types::GetOrganizationTopologyDefaultsRequest {
-                org_slug: org.clone(),
-            },
-        )
-        .await?;
     match command {
-        HubOrgTopologyDefaultsCmd::Show { .. } => print_topology_message(printer, &current),
-        HubOrgTopologyDefaultsCmd::Set {
-            binding,
-            domain,
-            endpoint,
-            gateway,
-            mutation,
-            ..
-        } => {
-            if binding.is_none() && domain.is_none() && endpoint.is_none() && gateway.is_none() {
-                anyhow::bail!("topology-defaults set requires at least one default");
-            }
-            apply_topology_defaults(
+        HubOrgTopologyDefaultsCmd::Show { access, org } => {
+            let client = hub_client(&access.hub, access.token.as_deref()).await?;
+            topology_read::<_, hub_types::TopologyDefaultsResponse>(
                 printer,
                 &client,
-                current.defaults.unwrap_or_default(),
-                binding.as_ref(),
-                domain.as_ref(),
-                endpoint.as_ref(),
-                gateway.as_ref(),
-                false,
-                false,
-                false,
-                false,
-                mutation,
-                HubTopologyMethod::PlanSetOrganizationTopologyDefaults,
-                HubTopologyMethod::SetOrganizationTopologyDefaults,
+                HubTopologyMethod::GetOrganizationTopologyDefaults,
+                &hub_types::GetOrganizationTopologyDefaultsRequest {
+                    org_slug: org.clone(),
+                },
             )
             .await
         }
-        HubOrgTopologyDefaultsCmd::Clear {
-            binding,
-            domain,
-            endpoint,
-            gateway,
-            mutation,
-            ..
-        } => {
-            if !*binding && !*domain && !*endpoint && !*gateway {
-                anyhow::bail!("topology-defaults clear requires at least one default");
+        HubOrgTopologyDefaultsCmd::Set { command } => match command {
+            HubOrgTopologyDefaultsSetCmd::Plan {
+                request,
+                org,
+                binding,
+                domain,
+                endpoint,
+                gateway,
+                if_version,
+            } => {
+                if binding.is_none() && domain.is_none() && endpoint.is_none() && gateway.is_none()
+                {
+                    anyhow::bail!("topology-defaults set requires at least one default");
+                }
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let current: hub_types::TopologyDefaultsResponse = client
+                    .call_topology(
+                        HubTopologyMethod::GetOrganizationTopologyDefaults,
+                        &hub_types::GetOrganizationTopologyDefaultsRequest {
+                            org_slug: org.clone(),
+                        },
+                    )
+                    .await?;
+                plan_topology_defaults(
+                    printer,
+                    &client,
+                    current.defaults.unwrap_or_default(),
+                    binding.as_ref(),
+                    domain.as_ref(),
+                    endpoint.as_ref(),
+                    gateway.as_ref(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    if_version.as_deref(),
+                    &request.idempotency_key,
+                    HubTopologyMethod::PlanSetOrganizationTopologyDefaults,
+                )
+                .await
             }
-            apply_topology_defaults(
-                printer,
-                &client,
-                current.defaults.unwrap_or_default(),
-                None,
-                None,
-                None,
-                None,
-                *binding,
-                *domain,
-                *endpoint,
-                *gateway,
-                mutation,
-                HubTopologyMethod::PlanSetOrganizationTopologyDefaults,
-                HubTopologyMethod::SetOrganizationTopologyDefaults,
-            )
-            .await
-        }
+            HubOrgTopologyDefaultsSetCmd::Apply(apply) => {
+                apply_topology_defaults_plan(
+                    printer,
+                    apply,
+                    HubTopologyMethod::SetOrganizationTopologyDefaults,
+                )
+                .await
+            }
+        },
+        HubOrgTopologyDefaultsCmd::Clear { command } => match command {
+            HubOrgTopologyDefaultsClearCmd::Plan {
+                request,
+                org,
+                binding,
+                domain,
+                endpoint,
+                gateway,
+                if_version,
+            } => {
+                if !*binding && !*domain && !*endpoint && !*gateway {
+                    anyhow::bail!("topology-defaults clear requires at least one default");
+                }
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let current: hub_types::TopologyDefaultsResponse = client
+                    .call_topology(
+                        HubTopologyMethod::GetOrganizationTopologyDefaults,
+                        &hub_types::GetOrganizationTopologyDefaultsRequest {
+                            org_slug: org.clone(),
+                        },
+                    )
+                    .await?;
+                plan_topology_defaults(
+                    printer,
+                    &client,
+                    current.defaults.unwrap_or_default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    *binding,
+                    *domain,
+                    *endpoint,
+                    *gateway,
+                    if_version.as_deref(),
+                    &request.idempotency_key,
+                    HubTopologyMethod::PlanSetOrganizationTopologyDefaults,
+                )
+                .await
+            }
+            HubOrgTopologyDefaultsClearCmd::Apply(apply) => {
+                apply_topology_defaults_plan(
+                    printer,
+                    apply,
+                    HubTopologyMethod::SetOrganizationTopologyDefaults,
+                )
+                .await
+            }
+        },
     }
 }
 
@@ -609,98 +638,108 @@ async fn instance_topology_defaults(
     printer: &Printer,
     command: &HubInstanceTopologyDefaultsCmd,
 ) -> Result<()> {
-    let access = match command {
-        HubInstanceTopologyDefaultsCmd::Show { access }
-        | HubInstanceTopologyDefaultsCmd::Set { access, .. }
-        | HubInstanceTopologyDefaultsCmd::Clear { access, .. } => access,
-    };
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    if let HubInstanceTopologyDefaultsCmd::Set { mutation, .. }
-    | HubInstanceTopologyDefaultsCmd::Clear { mutation, .. } = command
-    {
-        if mutation.plan_id.is_some() {
-            return apply_topology_defaults(
-                printer,
-                &client,
-                hub_types::TopologyDefaults::default(),
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-                false,
-                false,
-                mutation,
-                HubTopologyMethod::PlanSetInstanceTopologyDefaults,
-                HubTopologyMethod::SetInstanceTopologyDefaults,
-            )
-            .await;
-        }
-    }
-    let current: hub_types::TopologyDefaultsResponse = client
-        .call_topology(
-            HubTopologyMethod::GetInstanceTopologyDefaults,
-            &hub_types::GetInstanceTopologyDefaultsRequest {},
-        )
-        .await?;
     match command {
-        HubInstanceTopologyDefaultsCmd::Show { .. } => print_topology_message(printer, &current),
-        HubInstanceTopologyDefaultsCmd::Set {
-            domain,
-            endpoint,
-            gateway,
-            mutation,
-            ..
-        } => {
-            if domain.is_none() && endpoint.is_none() && gateway.is_none() {
-                anyhow::bail!("topology-defaults set requires at least one default");
-            }
-            apply_topology_defaults(
+        HubInstanceTopologyDefaultsCmd::Show { access } => {
+            let client = hub_client(&access.hub, access.token.as_deref()).await?;
+            topology_read::<_, hub_types::TopologyDefaultsResponse>(
                 printer,
                 &client,
-                current.defaults.unwrap_or_default(),
-                None,
-                domain.as_ref(),
-                endpoint.as_ref(),
-                gateway.as_ref(),
-                false,
-                false,
-                false,
-                false,
-                mutation,
-                HubTopologyMethod::PlanSetInstanceTopologyDefaults,
-                HubTopologyMethod::SetInstanceTopologyDefaults,
+                HubTopologyMethod::GetInstanceTopologyDefaults,
+                &hub_types::GetInstanceTopologyDefaultsRequest {},
             )
             .await
         }
-        HubInstanceTopologyDefaultsCmd::Clear {
-            domain,
-            endpoint,
-            gateway,
-            mutation,
-            ..
-        } => {
-            if !*domain && !*endpoint && !*gateway {
-                anyhow::bail!("topology-defaults clear requires at least one default");
+        HubInstanceTopologyDefaultsCmd::Set { command } => match command {
+            HubInstanceTopologyDefaultsSetCmd::Plan {
+                request,
+                domain,
+                endpoint,
+                gateway,
+                if_version,
+            } => {
+                if domain.is_none() && endpoint.is_none() && gateway.is_none() {
+                    anyhow::bail!("topology-defaults set requires at least one default");
+                }
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let current: hub_types::TopologyDefaultsResponse = client
+                    .call_topology(
+                        HubTopologyMethod::GetInstanceTopologyDefaults,
+                        &hub_types::GetInstanceTopologyDefaultsRequest {},
+                    )
+                    .await?;
+                plan_topology_defaults(
+                    printer,
+                    &client,
+                    current.defaults.unwrap_or_default(),
+                    None,
+                    domain.as_ref(),
+                    endpoint.as_ref(),
+                    gateway.as_ref(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    if_version.as_deref(),
+                    &request.idempotency_key,
+                    HubTopologyMethod::PlanSetInstanceTopologyDefaults,
+                )
+                .await
             }
-            apply_topology_defaults(
-                printer,
-                &client,
-                current.defaults.unwrap_or_default(),
-                None,
-                None,
-                None,
-                None,
-                false,
-                *domain,
-                *endpoint,
-                *gateway,
-                mutation,
-                HubTopologyMethod::PlanSetInstanceTopologyDefaults,
-                HubTopologyMethod::SetInstanceTopologyDefaults,
-            )
-            .await
-        }
+            HubInstanceTopologyDefaultsSetCmd::Apply(apply) => {
+                apply_topology_defaults_plan(
+                    printer,
+                    apply,
+                    HubTopologyMethod::SetInstanceTopologyDefaults,
+                )
+                .await
+            }
+        },
+        HubInstanceTopologyDefaultsCmd::Clear { command } => match command {
+            HubInstanceTopologyDefaultsClearCmd::Plan {
+                request,
+                domain,
+                endpoint,
+                gateway,
+                if_version,
+            } => {
+                if !*domain && !*endpoint && !*gateway {
+                    anyhow::bail!("topology-defaults clear requires at least one default");
+                }
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                let current: hub_types::TopologyDefaultsResponse = client
+                    .call_topology(
+                        HubTopologyMethod::GetInstanceTopologyDefaults,
+                        &hub_types::GetInstanceTopologyDefaultsRequest {},
+                    )
+                    .await?;
+                plan_topology_defaults(
+                    printer,
+                    &client,
+                    current.defaults.unwrap_or_default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    *domain,
+                    *endpoint,
+                    *gateway,
+                    if_version.as_deref(),
+                    &request.idempotency_key,
+                    HubTopologyMethod::PlanSetInstanceTopologyDefaults,
+                )
+                .await
+            }
+            HubInstanceTopologyDefaultsClearCmd::Apply(apply) => {
+                apply_topology_defaults_plan(
+                    printer,
+                    apply,
+                    HubTopologyMethod::SetInstanceTopologyDefaults,
+                )
+                .await
+            }
+        },
     }
 }

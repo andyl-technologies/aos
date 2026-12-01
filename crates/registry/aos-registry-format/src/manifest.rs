@@ -4,9 +4,9 @@
 //! `packages/<letter>/<name>.toml` documents: the `[package]` header, its
 //! `[[versions]]`, and each version's per-platform artifacts and pre-compiled
 //! images. They carry no I/O and no dependency on the package manager itself,
-//! so they live in this wasm-clean surface crate (RFC-0004 Phase 5) and are
-//! shared by `aos-registry-client` (which provides the directory
-//! parsers), the registry hub's `Database`/indexer, and the Cloudflare Worker.
+//! so they live in this wasm-clean surface crate and are shared by
+//! `aos-registry-client` (which provides the directory parsers), the registry
+//! hub's `Database`/indexer, and the Cloudflare Worker.
 //!
 //! ```toml
 //! [package]
@@ -137,13 +137,13 @@ pub struct PlatformEntry {
     pub named_outputs: BTreeMap<String, OutputMeta>,
     /// NAR hash of the output (`sha256:...`).
     ///
-    /// Legacy (pre-RFC-0005) field: newer registries publish the hash in
+    /// Legacy field: registries with a `store/` graph publish the hash in
     /// the `store/` graph instead, and consumers backfill it from there.
     #[serde(default)]
     pub nar_hash: String,
     /// Uncompressed NAR size in bytes.
     ///
-    /// Legacy (pre-RFC-0005) field, superseded by the `store/` graph like
+    /// Legacy field, superseded by the `store/` graph like
     /// `nar_hash`.
     #[serde(default)]
     pub nar_size: u64,
@@ -1139,13 +1139,13 @@ tools = {store_path = "/aos/store/server-tools"}
 }
 
 // ---------------------------------------------------------------------------
-// RFC-0001 package metadata
+// Package metadata
 // ---------------------------------------------------------------------------
 //
-// These pure serde structs and their inherent helpers moved here from
-// the former package monolith (RFC-0004 Phase 5) so the wasm-clean indexer
-// and the Cloudflare Worker can deserialize the RFC-0001 package metadata
-// that the producer publishes. Native readers and producers import these shared types directly.
+// These pure serde structs and their inherent helpers moved here from the
+// former package monolith so the wasm-clean indexer and the Cloudflare Worker
+// can deserialize the package metadata that the producer publishes. Native
+// readers and producers import these shared types directly.
 
 /// A pre-compiled image format entry within a sysroot package version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1216,7 +1216,7 @@ use crate::stack::{self, StackNode};
 /// The committed `registry.toml` root configuration.
 ///
 /// Lives at the repository root; carries the registry's display metadata and
-/// the unified `[caches]` cache stack (RFC-0004) — the single source of truth
+/// the unified `[caches]` cache stack — the single source of truth
 /// for which binary caches the registry advertises to consumers. A pure,
 /// deserialize-only schema with no I/O, so the wasm-clean indexer and the
 /// Cloudflare Worker share it with `aos-registry-client`'s native git path (which
@@ -1319,7 +1319,7 @@ pub struct RegistryRootMeta {
     )]
     pub default_release: Option<String>,
     /// Whether the producer records content addresses in the `store/`
-    /// realisation graph (RFC-0005), so the registry serves both
+    /// realisation graph, so the registry serves both
     /// input-addressed and content-addressed consumers. Default `true`;
     /// set `false` for a pure input-addressed registry.
     #[serde(default = "default_content_addressed")]

@@ -1317,6 +1317,11 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
     outputName = "out";
     outPath = self.${name}.outPath;
     drvPath = self.${name}.drvPath;
+    # Recipes may read the target tool's source as a test fixture. The
+    # source does not depend on the platform, and staying lazy keeps the
+    # proxy from forcing the target package while arguments are resolved.
+    src = self.${name}.src;
+    deploymentArtifact = self.${name}.deploymentArtifact;
     meta = {};
     __toString = _: builtins.toString self.${name};
   };
@@ -1971,7 +1976,8 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
       # `linux.override { extraConfig = …; }` — for deployment kernels:
       # `extraConfig` is a linux.nix function arg consumed before
       # mkDerivation, so the inherited `.override` hook can't reach it
-      # (silent no-op). callPackage threads it directly. (RFC-0006 lockdown.)
+      # (silent no-op). callPackage threads it directly; the Secure Boot
+      # lockdown kernel is the main consumer.
       linuxWith = extraConfig:
         callPackage ./kernel/linux.nix {inherit linuxSource extraConfig;};
       # Fixture kernels may deliberately omit facilities required by deployed

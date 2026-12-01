@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.shmemRegionLayout",
-  taskIds ? ["T-SHM-1" "T-SHM-2" "T-SHM-4" "T-SHM-5" "T-SHM-12"],
 }: let
   root = ../..;
   cratesDir = root + "/crates";
@@ -20,10 +19,8 @@
     (builtins.readFile ../../crates/crucible/crucible-qemu-shmem/src/shmem/ring_coverage.rs)
   ];
   regionTest = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/region_layout.rs;
-  shmemSpec = builtins.readFile ../../docs/rfcs/0010-crucible/13-shmem-abi.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -339,8 +336,6 @@
         needle = "#[ignore";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/13-shmem-abi.md" shmemSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes shmem region layout check";
@@ -414,7 +409,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:abi-conformance
             gate=gate:layer1-injection
             rust_tests=crucible_qemu_shmem::region_layout

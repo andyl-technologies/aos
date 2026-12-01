@@ -11,15 +11,18 @@ use aos_hub_client::{HubClient, hub_types};
 
 use crate::cli::{
     HubAccessArgs, HubContainerCmd, HubContainerGcCmd, HubContainerGcPurgeFenceCmd,
-    HubContainerGcUntrackedCmd, HubContainerLayerCmd, HubContainerManifestCmd,
-    HubContainerNamespaceCmd, HubContainerPlatformCmd, HubContainerProvenanceCmd,
-    HubContainerPublicationCmd, HubContainerReferrerCmd, HubContainerRepositoryCmd,
-    HubContainerRetentionCmd, HubContainerTagCmd,
+    HubContainerGcUntrackedCmd, HubContainerGcUntrackedRepairCmd, HubContainerLayerCmd,
+    HubContainerManifestCmd, HubContainerNamespaceCmd, HubContainerNamespaceToggleCmd,
+    HubContainerPlatformCmd, HubContainerProvenanceCmd, HubContainerPublicationCmd,
+    HubContainerReferrerCmd, HubContainerRepositoryCmd, HubContainerRepositoryCreateCmd,
+    HubContainerRepositoryDeleteCmd, HubContainerRepositoryUpdateCmd, HubContainerRetentionCmd,
+    HubContainerRetentionSetCmd, HubContainerTagCmd, HubContainerTagSetCmd,
+    HubContainerTagUnsetCmd,
 };
 
 use super::hub::{
-    confirm_destructive, container_hub_client, new_idempotency_key, parse_duration_seconds,
-    print_or_wait_operation, print_topology_message, topology_mutation, topology_read,
+    confirm_destructive, container_hub_client, parse_duration_seconds, print_or_wait_operation,
+    print_topology_message, topology_apply, topology_plan, topology_read,
 };
 
 /// Runs one Hub container-administration command.
@@ -59,16 +62,12 @@ async fn namespace(printer: &Printer, command: &HubContainerNamespaceCmd) -> Res
             )
             .await
         }
-        HubContainerNamespaceCmd::Enable {
-            access,
-            registry,
-            mutation,
-        } => namespace_mutation(printer, access, registry.as_deref(), true, mutation).await,
-        HubContainerNamespaceCmd::Disable {
-            access,
-            registry,
-            mutation,
-        } => namespace_mutation(printer, access, registry.as_deref(), false, mutation).await,
+        HubContainerNamespaceCmd::Enable { command } => {
+            namespace_mutation(printer, command, true).await
+        }
+        HubContainerNamespaceCmd::Disable { command } => {
+            namespace_mutation(printer, command, false).await
+        }
     }
 }
 
@@ -78,60 +77,63 @@ async fn namespace(printer: &Printer, command: &HubContainerNamespaceCmd) -> Res
 /// pins it, so an operator can enable or disable without a prior show.
 async fn namespace_mutation(
     printer: &Printer,
-    access: &HubAccessArgs,
-    registry: Option<&str>,
+    command: &HubContainerNamespaceToggleCmd,
     enabled: bool,
-    mutation: &crate::cli::HubMutationArgs,
 ) -> Result<()> {
-    let client = client(access).await?;
-    let request = if mutation.plan_id.is_some() {
-        hub_types::PlanSetContainerNamespaceRequest::default()
-    } else {
-        let registry =
-            registry.context("namespace changes require REGISTRY when creating a plan")?;
-        let expected_resource_version = match mutation.if_version.clone() {
-            Some(version) => version,
-            None => {
-                let current: hub_types::ContainerNamespaceResponse = client
-                    .call_topology(
-                        Method::GetContainerNamespace,
-                        &hub_types::GetContainerNamespaceRequest {
-                            registry: registry.to_string(),
-                        },
-                    )
-                    .await?;
-                current
-                    .namespace
-                    .context("the Hub returned no container namespace")?
-                    .resource_version
-            }
-        };
-        hub_types::PlanSetContainerNamespaceRequest {
-            registry: registry.to_string(),
-            enabled,
-            expected_resource_version,
-            idempotency_key: new_idempotency_key(),
+    match command {
+        HubContainerNamespaceToggleCmd::Plan {
+            request,
+            registry,
+            if_version,
+        } => {
+            let client = client(&request.access).await?;
+            let expected_resource_version = match if_version.clone() {
+                Some(version) => version,
+                None => {
+                    let current: hub_types::ContainerNamespaceResponse = client
+                        .call_topology(
+                            Method::GetContainerNamespace,
+                            &hub_types::GetContainerNamespaceRequest {
+                                registry: registry.clone(),
+                            },
+                        )
+                        .await?;
+                    current
+                        .namespace
+                        .context("the Hub returned no container namespace")?
+                        .resource_version
+                }
+            };
+            topology_plan(
+                printer,
+                &client,
+                Method::PlanSetContainerNamespace,
+                &hub_types::PlanSetContainerNamespaceRequest {
+                    registry: registry.clone(),
+                    enabled,
+                    expected_resource_version,
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &request.idempotency_key,
+            )
+            .await
         }
-    };
-    topology_mutation::<
-        _,
-        hub_types::ApplyTopologyPlanRequest,
-        hub_types::ContainerNamespaceResponse,
-        _,
-    >(
-        printer,
-        &client,
-        Method::PlanSetContainerNamespace,
-        Method::SetContainerNamespace,
-        &request,
-        mutation,
-        |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyTopologyPlanRequest {
-            plan_id: plan_id.into(),
-            idempotency_key: idempotency_key.into(),
-            confirmation_hash: confirmation_hash.into(),
-        },
-    )
-    .await
+        HubContainerNamespaceToggleCmd::Apply(apply) => {
+            let client = client(&apply.access).await?;
+            topology_apply::<_, hub_types::ContainerNamespaceResponse, _>(
+                printer,
+                &client,
+                Method::SetContainerNamespace,
+                apply,
+                |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyTopologyPlanRequest {
+                    plan_id: plan_id.into(),
+                    idempotency_key: idempotency_key.into(),
+                    confirmation_hash: confirmation_hash.into(),
+                },
+            )
+            .await
+        }
+    }
 }
 
 async fn client(access: &HubAccessArgs) -> Result<HubClient> {
@@ -243,112 +245,118 @@ async fn repository(printer: &Printer, command: &HubContainerRepositoryCmd) -> R
             )
             .await
         }
-        HubContainerRepositoryCmd::Create {
-            access,
-            registry,
-            repository,
-            description,
-            mutation,
-        } => {
-            let client = client(access).await?;
-            let request = if mutation.plan_id.is_some() {
-                hub_types::PlanCreateContainerRepositoryRequest::default()
-            } else {
-                hub_types::PlanCreateContainerRepositoryRequest {
-                    registry: registry
-                        .clone()
-                        .context("repository create requires REGISTRY when creating a plan")?,
-                    repository: repository
-                        .clone()
-                        .context("repository create requires REPOSITORY when creating a plan")?,
-                    description: description.clone().unwrap_or_default(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                }
-            };
-            topology_mutation(
-                printer,
-                &client,
-                Method::PlanCreateContainerRepository,
-                Method::CreateContainerRepository,
-                &request,
-                mutation,
-                apply_request,
-            )
-            .await
-        }
-        HubContainerRepositoryCmd::Update {
-            access,
-            registry,
-            repository,
-            description,
-            clear_description,
-            mutation,
-        } => {
-            let client = client(access).await?;
-            let request = if mutation.plan_id.is_some() {
-                hub_types::PlanUpdateContainerRepositoryRequest::default()
-            } else {
+        HubContainerRepositoryCmd::Create { command } => match command {
+            HubContainerRepositoryCreateCmd::Plan {
+                request,
+                registry,
+                repository,
+                description,
+                if_version,
+            } => {
+                let client = client(&request.access).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanCreateContainerRepository,
+                    &hub_types::PlanCreateContainerRepositoryRequest {
+                        registry: registry.clone(),
+                        repository: repository.clone(),
+                        description: description.clone().unwrap_or_default(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubContainerRepositoryCreateCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerRepositoryResponse, _>(
+                    printer,
+                    &client,
+                    Method::CreateContainerRepository,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
+        HubContainerRepositoryCmd::Update { command } => match command {
+            HubContainerRepositoryUpdateCmd::Plan {
+                request,
+                registry,
+                repository,
+                description,
+                clear_description,
+                if_version,
+            } => {
                 anyhow::ensure!(
                     description.is_some() || *clear_description,
                     "repository update requires --description or --clear-description"
                 );
-                hub_types::PlanUpdateContainerRepositoryRequest {
-                    registry: registry
-                        .clone()
-                        .context("repository update requires REGISTRY when creating a plan")?,
-                    repository: repository
-                        .clone()
-                        .context("repository update requires REPOSITORY when creating a plan")?,
-                    description: description.clone().unwrap_or_default(),
-                    update_mask: vec!["description".into()],
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                }
-            };
-            topology_mutation(
-                printer,
-                &client,
-                Method::PlanUpdateContainerRepository,
-                Method::UpdateContainerRepository,
-                &request,
-                mutation,
-                apply_request,
-            )
-            .await
-        }
-        HubContainerRepositoryCmd::Delete {
-            access,
-            registry,
-            repository,
-            mutation,
-        } => {
-            let client = client(access).await?;
-            let request = if mutation.plan_id.is_some() {
-                hub_types::PlanDeleteContainerRepositoryRequest::default()
-            } else {
-                hub_types::PlanDeleteContainerRepositoryRequest {
-                    registry: registry
-                        .clone()
-                        .context("repository delete requires REGISTRY when creating a plan")?,
-                    repository: repository
-                        .clone()
-                        .context("repository delete requires REPOSITORY when creating a plan")?,
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                }
-            };
-            topology_mutation(
-                printer,
-                &client,
-                Method::PlanDeleteContainerRepository,
-                Method::DeleteContainerRepository,
-                &request,
-                mutation,
-                apply_request,
-            )
-            .await
-        }
+                let client = client(&request.access).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanUpdateContainerRepository,
+                    &hub_types::PlanUpdateContainerRepositoryRequest {
+                        registry: registry.clone(),
+                        repository: repository.clone(),
+                        description: description.clone().unwrap_or_default(),
+                        update_mask: vec!["description".into()],
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubContainerRepositoryUpdateCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerRepositoryResponse, _>(
+                    printer,
+                    &client,
+                    Method::UpdateContainerRepository,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
+        HubContainerRepositoryCmd::Delete { command } => match command {
+            HubContainerRepositoryDeleteCmd::Plan {
+                request,
+                registry,
+                repository,
+                if_version,
+            } => {
+                let client = client(&request.access).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanDeleteContainerRepository,
+                    &hub_types::PlanDeleteContainerRepositoryRequest {
+                        registry: registry.clone(),
+                        repository: repository.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubContainerRepositoryDeleteCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerDeletionResponse, _>(
+                    printer,
+                    &client,
+                    Method::DeleteContainerRepository,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
     }
 }
 
@@ -456,87 +464,85 @@ async fn tag(printer: &Printer, command: &HubContainerTagCmd) -> Result<()> {
             )
             .await
         }
-        HubContainerTagCmd::Set {
-            access,
-            registry,
-            repository,
-            tag,
-            digest,
-            if_digest,
-            mutation,
-        } => {
-            let client = client(access).await?;
-            let request = if mutation.plan_id.is_some() {
-                hub_types::PlanSetContainerTagRequest::default()
-            } else {
-                hub_types::PlanSetContainerTagRequest {
-                    registry: registry
-                        .clone()
-                        .context("tag set requires REGISTRY when creating a plan")?,
-                    repository: repository
-                        .clone()
-                        .context("tag set requires REPOSITORY when creating a plan")?,
-                    tag: tag
-                        .clone()
-                        .context("tag set requires TAG when creating a plan")?,
-                    target_digest: digest
-                        .clone()
-                        .context("tag set requires --digest when creating a plan")?,
-                    expected_resource_version: mutation.if_version.clone(),
-                    expected_digest: if_digest.clone(),
-                    idempotency_key: new_idempotency_key(),
-                }
-            };
-            topology_mutation(
-                printer,
-                &client,
-                Method::PlanSetContainerTag,
-                Method::SetContainerTag,
-                &request,
-                mutation,
-                apply_request,
-            )
-            .await
-        }
-        HubContainerTagCmd::Unset {
-            access,
-            registry,
-            repository,
-            tag,
-            if_digest,
-            mutation,
-        } => {
-            let client = client(access).await?;
-            let request = if mutation.plan_id.is_some() {
-                hub_types::PlanUnsetContainerTagRequest::default()
-            } else {
-                plan_unset_container_tag_request(
-                    registry
-                        .clone()
-                        .context("tag unset requires REGISTRY when creating a plan")?,
-                    repository
-                        .clone()
-                        .context("tag unset requires REPOSITORY when creating a plan")?,
-                    tag.clone()
-                        .context("tag unset requires TAG when creating a plan")?,
-                    mutation.if_version.clone().unwrap_or_default(),
-                    if_digest
-                        .clone()
-                        .context("tag unset requires --if-digest when creating a plan")?,
-                    new_idempotency_key(),
+        HubContainerTagCmd::Set { command } => match command {
+            HubContainerTagSetCmd::Plan {
+                request,
+                registry,
+                repository,
+                tag,
+                digest,
+                if_digest,
+                if_version,
+            } => {
+                let client = client(&request.access).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanSetContainerTag,
+                    &hub_types::PlanSetContainerTagRequest {
+                        registry: registry.clone(),
+                        repository: repository.clone(),
+                        tag: tag.clone(),
+                        target_digest: digest.clone(),
+                        expected_resource_version: if_version.clone(),
+                        expected_digest: if_digest.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
                 )
-            };
-            topology_mutation(
-                printer,
-                &client,
-                Method::PlanUnsetContainerTag,
-                Method::UnsetContainerTag,
-                &request,
-                mutation,
-                apply_request,
-            )
-            .await
-        }
+                .await
+            }
+            HubContainerTagSetCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerTagResponse, _>(
+                    printer,
+                    &client,
+                    Method::SetContainerTag,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
+        HubContainerTagCmd::Unset { command } => match command {
+            HubContainerTagUnsetCmd::Plan {
+                request,
+                registry,
+                repository,
+                tag,
+                if_digest,
+                if_version,
+            } => {
+                let client = client(&request.access).await?;
+                let plan_request = plan_unset_container_tag_request(
+                    registry.clone(),
+                    repository.clone(),
+                    tag.clone(),
+                    if_version.clone().unwrap_or_default(),
+                    if_digest.clone(),
+                    request.idempotency_key.clone(),
+                );
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanUnsetContainerTag,
+                    &plan_request,
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubContainerTagUnsetCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerDeletionResponse, _>(
+                    printer,
+                    &client,
+                    Method::UnsetContainerTag,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
     }
 }
 
@@ -826,22 +832,17 @@ async fn retention(printer: &Printer, command: &HubContainerRetentionCmd) -> Res
             )
             .await
         }
-        HubContainerRetentionCmd::Set {
-            access,
-            registry,
-            untagged_grace,
-            deleted_tag_history,
-            recent_manual_tag_revisions,
-            retain_referrers,
-            mutation,
-        } => {
-            let client = client(access).await?;
-            let request = if mutation.plan_id.is_some() {
-                hub_types::PlanSetContainerRetentionPolicyRequest::default()
-            } else {
-                let registry = registry
-                    .clone()
-                    .context("retention set requires REGISTRY when creating a plan")?;
+        HubContainerRetentionCmd::Set { command } => match command {
+            HubContainerRetentionSetCmd::Plan {
+                request,
+                registry,
+                untagged_grace,
+                deleted_tag_history,
+                recent_manual_tag_revisions,
+                retain_referrers,
+                if_version,
+            } => {
+                let client = client(&request.access).await?;
                 let current: hub_types::ContainerRetentionPolicyResponse = client
                     .call_topology(
                         Method::GetContainerRetentionPolicy,
@@ -866,27 +867,34 @@ async fn retention(printer: &Printer, command: &HubContainerRetentionCmd) -> Res
                 if let Some(value) = retain_referrers {
                     desired.retain_referrers = value == "enabled";
                 }
-                hub_types::PlanSetContainerRetentionPolicyRequest {
-                    registry,
-                    expected_resource_version: mutation
-                        .if_version
-                        .clone()
-                        .unwrap_or_else(|| desired.resource_version.clone()),
-                    policy: Some(desired),
-                    idempotency_key: new_idempotency_key(),
-                }
-            };
-            topology_mutation(
-                printer,
-                &client,
-                Method::PlanSetContainerRetentionPolicy,
-                Method::SetContainerRetentionPolicy,
-                &request,
-                mutation,
-                apply_request,
-            )
-            .await
-        }
+                topology_plan(
+                    printer,
+                    &client,
+                    Method::PlanSetContainerRetentionPolicy,
+                    &hub_types::PlanSetContainerRetentionPolicyRequest {
+                        registry: registry.clone(),
+                        expected_resource_version: if_version
+                            .clone()
+                            .unwrap_or_else(|| desired.resource_version.clone()),
+                        policy: Some(desired),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubContainerRetentionSetCmd::Apply(apply) => {
+                let client = client(&apply.access).await?;
+                topology_apply::<_, hub_types::ContainerRetentionPolicyResponse, _>(
+                    printer,
+                    &client,
+                    Method::SetContainerRetentionPolicy,
+                    apply,
+                    apply_request,
+                )
+                .await
+            }
+        },
     }
 }
 
@@ -898,52 +906,43 @@ fn duration(value: &str, flag: &str) -> Result<u64> {
 async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
     match command {
         HubContainerGcCmd::Plan {
-            access,
+            request,
             registry,
             if_version,
-            idempotency_key,
             retire_registry,
         } => {
-            let client = client(access).await?;
+            let client = client(&request.access).await?;
             let response: hub_types::ContainerGcPlanResponse = client
                 .call_topology(
                     Method::PlanRunContainerGc,
                     &hub_types::PlanRunContainerGcRequest {
                         registry: registry.clone(),
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: idempotency_key
-                            .clone()
-                            .unwrap_or_else(new_idempotency_key),
+                        idempotency_key: request.idempotency_key.clone(),
                         retire_registry: *retire_registry,
                     },
                 )
                 .await?;
             print_topology_message(printer, &response)
         }
-        HubContainerGcCmd::Apply {
-            access,
-            plan_id,
-            confirm_hash,
-            idempotency_key,
-            yes,
-            operation,
-        } => {
-            if !confirm_destructive(*yes, "reviewed container garbage-collection plan")? {
-                printer.info("garbage-collection plan application cancelled");
+        HubContainerGcCmd::Apply(apply) => {
+            if !confirm_destructive(apply.apply.yes, "reviewed container garbage-collection plan")?
+            {
+                printer.info("container garbage-collection application cancelled");
                 return Ok(());
             }
-            let client = client(access).await?;
+            let client = client(&apply.apply.access).await?;
             let response: hub_types::OperationResponse = client
                 .call_topology(
                     Method::RunContainerGc,
                     &hub_types::ApplyContainerMutationRequest {
-                        plan_id: plan_id.clone(),
-                        idempotency_key: idempotency_key.clone(),
-                        confirmation_hash: confirm_hash.clone(),
+                        plan_id: apply.apply.plan_id.clone(),
+                        idempotency_key: apply.apply.idempotency_key.clone(),
+                        confirmation_hash: apply.apply.confirm_hash.clone(),
                     },
                 )
                 .await?;
-            print_or_wait_operation(printer, &client, &response, operation).await
+            print_or_wait_operation(printer, &client, &response, &apply.operation).await
         }
         HubContainerGcCmd::Cancel {
             access,
@@ -975,8 +974,8 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
             idempotency_key,
             yes,
         } => {
-            if !confirm_destructive(*yes, "failed container garbage-collection action requeue")? {
-                printer.info("garbage-collection action requeue cancelled");
+            if !confirm_destructive(*yes, "container garbage-collection action requeue")? {
+                printer.info("container garbage-collection requeue cancelled");
                 return Ok(());
             }
             let client = client(access).await?;
@@ -1013,57 +1012,52 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
                 )
                 .await
             }
-            HubContainerGcUntrackedCmd::Repair {
-                access,
-                registry,
-                placement_id,
-                inventory_generation_id,
-                object_key,
-                mutation,
-            } => {
-                let client = client(access).await?;
-                let expected_resource_version = mutation
-                    .if_version
-                    .clone()
-                    .context("--if-version is required for an untracked repair plan or apply")?;
-                let request = if mutation.plan_id.is_some() {
-                    hub_types::PlanRepairContainerUntrackedObjectRequest::default()
-                } else {
-                    hub_types::PlanRepairContainerUntrackedObjectRequest {
-                        registry: registry.clone().context(
-                            "untracked repair requires REGISTRY when creating a plan",
-                        )?,
-                        placement_id: placement_id.context(
-                            "--placement-id is required when creating an untracked repair plan",
-                        )?,
-                        inventory_generation_id: inventory_generation_id.clone().context(
-                            "--inventory-generation-id is required when creating an untracked repair plan",
-                        )?,
-                        object_key: object_key.clone().context(
-                            "--object-key is required when creating an untracked repair plan",
-                        )?,
-                        expected_resource_version: expected_resource_version.clone(),
-                        idempotency_key: String::new(),
-                    }
-                };
-                topology_mutation(
-                    printer,
-                    &client,
-                    Method::PlanRepairContainerUntrackedObject,
-                    Method::RepairContainerUntrackedObject,
-                    &request,
-                    mutation,
-                    move |plan_id, idempotency_key, confirmation_hash| {
-                        repair_untracked_apply_request(
-                            plan_id,
-                            idempotency_key,
-                            confirmation_hash,
-                            expected_resource_version.clone(),
-                        )
-                    },
-                )
-                .await
-            }
+            HubContainerGcUntrackedCmd::Repair { command } => match command {
+                HubContainerGcUntrackedRepairCmd::Plan {
+                    request,
+                    registry,
+                    placement_id,
+                    inventory_generation_id,
+                    object_key,
+                    if_version,
+                } => {
+                    let client = client(&request.access).await?;
+                    topology_plan(
+                        printer,
+                        &client,
+                        Method::PlanRepairContainerUntrackedObject,
+                        &hub_types::PlanRepairContainerUntrackedObjectRequest {
+                            registry: registry.clone(),
+                            placement_id: *placement_id,
+                            inventory_generation_id: inventory_generation_id.clone(),
+                            object_key: object_key.clone(),
+                            expected_resource_version: if_version.clone(),
+                            idempotency_key: request.idempotency_key.clone(),
+                        },
+                        &request.idempotency_key,
+                    )
+                    .await
+                }
+                HubContainerGcUntrackedRepairCmd::Apply { apply, if_version } => {
+                    let client = client(&apply.access).await?;
+                    let expected_resource_version = if_version.clone();
+                    topology_apply::<_, hub_types::OperationResponse, _>(
+                        printer,
+                        &client,
+                        Method::RepairContainerUntrackedObject,
+                        apply,
+                        move |plan_id, idempotency_key, confirmation_hash| {
+                            repair_untracked_apply_request(
+                                plan_id,
+                                idempotency_key,
+                                confirmation_hash,
+                                expected_resource_version.clone(),
+                            )
+                        },
+                    )
+                    .await
+                }
+            },
             HubContainerGcUntrackedCmd::RepairStatus { access, plan_id } => {
                 let client = client(access).await?;
                 topology_read::<_, hub_types::ContainerUntrackedRepairResponse>(
@@ -1079,13 +1073,12 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
         },
         HubContainerGcCmd::PurgeFence { command } => match command {
             HubContainerGcPurgeFenceCmd::Plan {
-                access,
+                request,
                 registry,
                 action,
                 if_version,
-                idempotency_key,
             } => {
-                let client = client(access).await?;
+                let client = client(&request.access).await?;
                 let action = match action.as_str() {
                     "begin" => hub_types::ContainerRegistryPurgeFenceAction::Begin as i32,
                     "abort" => hub_types::ContainerRegistryPurgeFenceAction::Abort as i32,
@@ -1099,34 +1092,25 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
                         registry: registry.clone(),
                         action,
                         expected_resource_version: if_version.clone(),
-                        idempotency_key: idempotency_key
-                            .clone()
-                            .unwrap_or_else(new_idempotency_key),
+                        idempotency_key: request.idempotency_key.clone(),
                     },
                 )
                 .await
             }
-            HubContainerGcPurgeFenceCmd::Apply {
-                access,
-                plan_id,
-                confirm_hash,
-                if_version,
-                idempotency_key,
-                yes,
-            } => {
-                if !confirm_destructive(*yes, "registry purge fence plan application")? {
-                    printer.info("registry purge fence plan application cancelled");
+            HubContainerGcPurgeFenceCmd::Apply { apply, if_version } => {
+                if !confirm_destructive(apply.yes, "registry purge-fence plan application")? {
+                    printer.info("registry purge-fence application cancelled");
                     return Ok(());
                 }
-                let client = client(access).await?;
+                let client = client(&apply.access).await?;
                 topology_read::<_, hub_types::ContainerRegistryPurgeFenceResponse>(
                     printer,
                     &client,
                     Method::ApplyContainerRegistryPurgeFence,
                     &hub_types::ApplyContainerRegistryPurgeFenceRequest {
-                        plan_id: plan_id.clone(),
-                        idempotency_key: idempotency_key.clone(),
-                        confirmation_hash: confirm_hash.clone(),
+                        plan_id: apply.plan_id.clone(),
+                        idempotency_key: apply.idempotency_key.clone(),
+                        confirmation_hash: apply.confirm_hash.clone(),
                         expected_resource_version: if_version.clone(),
                     },
                 )

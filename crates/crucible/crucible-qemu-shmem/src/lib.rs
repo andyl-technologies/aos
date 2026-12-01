@@ -1,8 +1,6 @@
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 //! `crucible-qemu-shmem` implements the public shared-memory process ABI.
 //!
-//! Spec index: RFC-0010 files 13.
-//!
 //! This permissively dual-licensed L1 crate is the Rust implementation of the
 //! versioned, independently implementable process ABI declared by
 //! `interface/crucible-shmem-abi.toml`. The generated C header is a peer view
@@ -41,8 +39,11 @@
 //! 8       4     src_node
 //! 12      4     seq
 //! 16      2     len
-//! 18      6     padding
-//! 24      N     payload bytes
+//! 18      1     delivery_state
+//! 19      1     padding
+//! 20      4     delivery_attempts
+//! 24      8     last_delivery_attempt_icount
+//! 32      4608  payload bytes (MAX_FRAME_DATA)
 //! ```
 //!
 //! Per-node slot wire layout:
@@ -189,7 +190,7 @@ use thiserror::Error;
 
 /// The maximum frame payload carried by a shared-memory [`FrameEntry`].
 ///
-/// This RFC-fixed value is sector-aligned, leaves room for a 4 KiB block
+/// This fixed ABI value is sector-aligned, leaves room for a 4 KiB block
 /// response plus protocol headroom, and still fits in [`FrameEntry::len`].
 pub const MAX_FRAME_DATA: usize = 4608;
 

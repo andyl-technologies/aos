@@ -4,7 +4,7 @@
 //! timestamps. On a native build that is `std::time::SystemTime`; on the
 //! Cloudflare Worker (`wasm32-unknown-unknown`) `SystemTime::now()` is
 //! unavailable and panics, so this module reads the host JS clock through
-//! `js_sys::Date::now()` instead (RFC-0004 Phase 5). Business timestamps use
+//! `js_sys::Date::now()` instead. Business timestamps use
 //! [`now_unix_secs`]. The fallible internal observation
 //! timestamp preserves Native microsecond precision and uses the same host clock
 //! safely on the Worker; callers never branch on the target themselves.

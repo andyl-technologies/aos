@@ -2,8 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuPluginInboundFrames",
-  taskIds ? [],
-  openTaskIds ? ["T-PLUG-8"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -24,7 +22,7 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-plugin/src/idle_loop/tests/inbound_cases.rs;
   };
-  pluginSpec = builtins.readFile ../../docs/rfcs/0010-crucible/12-qemu-plugin.md;
+  pluginSpec = builtins.readFile ../../docs/engineering/crucible/qemu-plugin.md;
   shmemDeliveryErrors = import ./_rust-module-source.nix {
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-shmem/src/shmem/delivery_errors.rs;
@@ -39,8 +37,6 @@
   };
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -84,14 +80,14 @@
     hotPathSources;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/12-qemu-plugin.md" pluginSpec [
+    failuresFor "docs/engineering/crucible/qemu-plugin.md" pluginSpec [
       {
-        label = "inbound frame polling wording";
-        needle = "Implement inbound-frame polling/injection";
+        label = "inbound frame ring";
+        needle = "`InboundFrameRing`";
       }
       {
-        label = "already-passed failure wording";
-        needle = "fail loudly on an already-passed";
+        label = "already-passed failure";
+        needle = "`InboundFrameError::DeliveryAlreadyPassed`";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-plugin/src/lib.rs" pluginLib [
@@ -379,8 +375,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=partial
             component_gate=checks.crucible.phase2.qemuPluginInboundFrames
             inbound_peek=non-consuming-min-head-delivery
