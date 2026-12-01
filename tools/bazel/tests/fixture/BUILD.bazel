@@ -1,0 +1,49 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "cc_binary", "cc_library", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+PACKAGE = aos_rust_package(
+    name = "aos-bazel-fixture",
+    version = "1.0.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+)
+
+rust_library(
+    name = "rust_library",
+    crate_name = "fixture_library",
+    srcs = ["lib.rs"],
+    package = PACKAGE,
+)
+
+rust_binary(
+    name = "rust_app",
+    srcs = ["main.rs"],
+    package = PACKAGE,
+    deps = [":rust_library"],
+)
+
+rust_test(
+    name = "rust_test",
+    crate = ":rust_library",
+)
+
+cc_library(
+    name = "cpp_library",
+    srcs = ["library.cc"],
+    hdrs = ["library.h"],
+)
+
+cc_binary(
+    name = "cpp_app",
+    srcs = ["main.cc"],
+    deps = [":cpp_library"],
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {":rust_app": "bin/rust-fixture", ":cpp_app": "bin/cpp-fixture"},
+    executables = ["bin/rust-fixture", "bin/cpp-fixture"],
+)
