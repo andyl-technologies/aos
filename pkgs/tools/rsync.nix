@@ -2,7 +2,7 @@
 {
   lib,
   mkDerivation,
-  fetchurl,
+  mkUpstream,
   gnumake,
   zlib,
   openssl,
@@ -13,7 +13,77 @@
   service-management,
   aos-filesystem-provider,
 }: let
-  version = "3.5.0";
+  upstream = mkUpstream {
+    schema = "aos.package-update/v1";
+    unitId = "rsync-3";
+    family = "rsync";
+    stream = "3";
+    owner = "pkgs/tools/rsync.nix";
+    classification = "automatic";
+    package = {
+      currentVersion = "3.5.0";
+      versionProjection = {
+        kind = "component-field";
+        component = "main";
+        field = "comparisonVersion";
+      };
+    };
+    components.main = {
+      current = {
+        upstreamId = "v3.5.0";
+        comparisonVersion = "3.5.0";
+      };
+      discovery = {
+        primary = {
+          provider = "github-releases";
+          repository = "RsyncProject/rsync";
+          tagPrefix = "v";
+        };
+        advisors.repology.project = "rsync";
+      };
+      releasePolicy = {
+        strategy = "latest-in-series";
+        versionScheme = "semver";
+        series.major = 3;
+        allowPrerelease = false;
+        minimumAgeDays = 3;
+      };
+      sources.source = {
+        fetcher = "fetchurl";
+        urlTemplates = [
+          {
+            scheme = "https";
+            authority = "download.samba.org";
+            path = [
+              "pub"
+              "rsync"
+              "src"
+              {
+                parts = [
+                  {literal = "rsync-";}
+                  {
+                    componentField = {
+                      component = "main";
+                      field = "comparisonVersion";
+                    };
+                  }
+                  {literal = ".tar.gz";}
+                ];
+              }
+            ];
+          }
+        ];
+        hash = "sha256-x//R72U+mVQPZh5HywC3+crR7muXI5mxb5PWcmVuDTM=";
+        hashMode = "flat";
+        allowedRedirectHosts = ["download.samba.org"];
+      };
+    };
+    policy = {
+      lifecycle = "supported";
+      riskFloor = "high";
+    };
+  };
+  version = upstream.version;
 in
   mkDerivation {
     platformSupport = {
@@ -95,12 +165,8 @@ in
     # Keep module compatibility at this release until a broader policy is reviewed.
     version = "=${version}";
 
-    src = fetchurl {
-      urls = [
-        "https://download.samba.org/pub/rsync/src/rsync-${version}.tar.gz"
-      ];
-      hash = "sha256-x//R72U+mVQPZh5HywC3+crR7muXI5mxb5PWcmVuDTM=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.forPackage {member = "rsync";};
 
     buildDeps = [gnumake];
     runtimeDeps =

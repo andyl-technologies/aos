@@ -2,7 +2,7 @@
 {
   lib,
   mkDerivation,
-  fetchurl,
+  mkGithubUpstream,
   stdenv,
   meson,
   ninja,
@@ -15,7 +15,83 @@
   audit,
   service-management,
 }: let
-  version = "1.7.1";
+  upstream = mkGithubUpstream {
+    unitId = "linux-pam-1";
+    family = "linux-pam";
+    stream = "1";
+    owner = "pkgs/security/linux-pam.nix";
+    version = "1.7.1";
+    upstreamId = "v1.7.1";
+    repository = "linux-pam/linux-pam";
+    provider = "github-releases";
+    tagPrefix = "v";
+    repology = "linux-pam";
+    major = 1;
+    riskFloor = "critical";
+    source = {
+      urlTemplates = [
+        {
+          scheme = "https";
+          authority = "github.com";
+          path = [
+            "linux-pam"
+            "linux-pam"
+            "releases"
+            "download"
+            {
+              parts = [
+                {literal = "v";}
+                {
+                  componentField = {
+                    component = "main";
+                    field = "comparisonVersion";
+                  };
+                }
+              ];
+            }
+            {
+              parts = [
+                {literal = "Linux-PAM-";}
+                {
+                  componentField = {
+                    component = "main";
+                    field = "comparisonVersion";
+                  };
+                }
+                {literal = ".tar.xz";}
+              ];
+            }
+          ];
+        }
+        {
+          scheme = "https";
+          authority = "github.com";
+          path = [
+            "linux-pam"
+            "linux-pam"
+            "archive"
+            "refs"
+            "tags"
+            {
+              parts = [
+                {literal = "v";}
+                {
+                  componentField = {
+                    component = "main";
+                    field = "comparisonVersion";
+                  };
+                }
+                {literal = ".tar.gz";}
+              ];
+            }
+          ];
+        }
+      ];
+      hash = "sha256-IdvOxuAd1XjxR4nqyQJKGJQebycCoFz5GyjCMu6yarA=";
+      allowedRedirectHosts = ["codeload.github.com" "github.com" "objects.githubusercontent.com" "release-assets.githubusercontent.com"];
+    };
+  };
+  inherit (upstream) version;
 in
   mkDerivation {
     platformSupport = {
@@ -123,13 +199,8 @@ in
     # https://raw.githubusercontent.com/linux-pam/linux-pam/master/NEWS
     version = "=${version}";
 
-    src = fetchurl {
-      urls = [
-        "https://github.com/linux-pam/linux-pam/releases/download/v${version}/Linux-PAM-${version}.tar.xz"
-        "https://github.com/linux-pam/linux-pam/archive/refs/tags/v${version}.tar.gz"
-      ];
-      hash = "sha256-IdvOxuAd1XjxR4nqyQJKGJQebycCoFz5GyjCMu6yarA=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.update;
 
     buildDeps = [
       meson

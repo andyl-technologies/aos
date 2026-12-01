@@ -1,7 +1,7 @@
 ##! nginx — High-performance HTTP and reverse proxy server
 {
   mkDerivation,
-  fetchurl,
+  mkUpstream,
   gnumake,
   lib,
   openssl,
@@ -11,7 +11,75 @@
   service-management,
   aos-filesystem-provider,
 }: let
-  version = "1.31.5";
+  upstream = mkUpstream {
+    schema = "aos.package-update/v1";
+    unitId = "nginx-1";
+    family = "nginx";
+    stream = "1";
+    owner = "pkgs/networking/nginx.nix";
+    classification = "automatic";
+    package = {
+      currentVersion = "1.31.5";
+      versionProjection = {
+        kind = "component-field";
+        component = "main";
+        field = "comparisonVersion";
+      };
+    };
+    components.main = {
+      current = {
+        upstreamId = "release-1.31.5";
+        comparisonVersion = "1.31.5";
+      };
+      discovery = {
+        primary = {
+          provider = "github-tags";
+          repository = "nginx/nginx";
+          tagPrefix = "release-";
+        };
+        advisors.repology.project = "nginx";
+      };
+      releasePolicy = {
+        strategy = "latest-in-series";
+        versionScheme = "semver";
+        series.major = 1;
+        allowPrerelease = false;
+        minimumAgeDays = 3;
+      };
+      sources.source = {
+        fetcher = "fetchurl";
+        urlTemplates = [
+          {
+            scheme = "https";
+            authority = "nginx.org";
+            path = [
+              "download"
+              {
+                parts = [
+                  {literal = "nginx-";}
+                  {
+                    componentField = {
+                      component = "main";
+                      field = "comparisonVersion";
+                    };
+                  }
+                  {literal = ".tar.gz";}
+                ];
+              }
+            ];
+          }
+        ];
+        hash = "sha256-6VFgfVNINmJL02trRacdv7BVI33q43ONprvzJw2tonk=";
+        hashMode = "flat";
+        allowedRedirectHosts = ["nginx.org"];
+      };
+    };
+    policy = {
+      lifecycle = "supported";
+      riskFloor = "high";
+    };
+  };
+  version = upstream.version;
   linkerOptions =
     if stdenv.hostPlatform.isDarwin
     then "-L${openssl}/lib -L${pcre2}/lib -L${zlib}/lib -Wl,-rpath,${openssl}/lib -Wl,-rpath,${pcre2}/lib -Wl,-rpath,${zlib}/lib"
@@ -93,12 +161,8 @@ in
     # https://nginx.org/en/CHANGES
     version = "=${version}";
 
-    src = fetchurl {
-      urls = [
-        "https://nginx.org/download/nginx-${version}.tar.gz"
-      ];
-      hash = "sha256-6VFgfVNINmJL02trRacdv7BVI33q43ONprvzJw2tonk=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.forPackage {member = "nginx";};
 
     buildDeps = [gnumake];
     runtimeDeps = [openssl pcre2 zlib];
