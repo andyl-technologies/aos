@@ -1,0 +1,69 @@
+# First-party Bazel workspace
+
+This page describes the hermetic Bazel foundation for first-party Rust and
+native C/C++ builds (`MODULE.bazel`, `pkgs/build-support/_bazel/`, and
+`tools/bazel/`).
+
+## Division of responsibility
+
+Nix owns the source bootstrap, compiler and library derivations, pinned module
+source archives, installation fixup, runtime closures, and qualification.
+Bazel owns the configured first-party compilation and test graph inside
+network-isolated Nix sandboxes and in direct host development builds.
+
+- `MODULE.bazel`, `third_party/bazel/modules.json`, and
+  `pkgs/toolchain/bazel.nix` are the sources of truth for pinned Bazel, rule,
+  and module versions. Every Bzlmod module and rule helper input is fetched from
+  hashed source archives in `third_party/bazel/modules.json` and
+  `third_party/bazel/rule-inputs.json`, stripped of bundled compiled binaries
+  by `tools/bazel/metadata/source_only.py`, and overridden locally.
+- `pkgs/build-support/_bazel/toolchains.nix` exposes source-built AOS `rustc`,
+  `rustdoc`, `clippy-driver`, `rustfmt`, `rust-analyzer`, `rust-lld`, GCC,
+  binutils, glibc, Bash, and Python as `@aos_tools`, with a realized compiler
+  closure manifest (`closure.json`) participating in action inputs.
+- `pkgs/build-support/_bazel/rust-helper.nix` builds the pinned `rules_rust`
+  `cargo_toml_variable_extractor` helper once in Nix rather than rebuilding it
+  in every empty output base.
+- `tools/bazel/rules/` wraps Rust and C/C++ compilation with explicit AOS
+  license-domain enforcement (`apache-host`, `permissive-protocol`, `gpl-qemu`)
+  and versioned `aos_package` export manifests verified by `mkAosBazelPackage`.
+
+## Isolation, caching, and local backend injection
+
+`tools/bazel/launcher.py` runs Bazel with an allowlisted Nix-only environment,
+explicit local module/repository overrides, an empty local registry,
+`--repository_disable_download`, `--lockfile_mode=error`,
+`--incompatible_strict_action_env`, normalized `--repo_env` / `--action_env` /
+`--host_action_env` settings, and `--sandbox_block_path` blocking `/bin/sh`,
+`/usr/bin`, and `/usr/local/bin`. On the host, Bazel also runs with
+`--sandbox_default_allow_network=false`; under `--nix-sandbox`, Nix already
+isolates the network namespace and Bazel reuses it.
+
+- **Plain `nix build` and `--release`**: run strictly offline in a private
+  `$TMPDIR` output base with no shared cache and no remote endpoints.
+- **`aos-dev build`**: mounts `/aos-build-cache/bazel` (and, when a local REAPI
+  v2 daemon is listening, `/aos-build-cache/bazel-remote.sock`) into the Nix
+  sandbox and passes `--cache` / `--remote-socket` (plus optional
+  `--remote-exec`) to `launcher.py`.
+- **`aos-dev bazel <args>` and `bazel-shell.nix`**: `aos-dev bazel` runs a
+  bounded persistent Bazel server on the host inside a shadow workspace so edit
+  loops stay warm while sharing the exact same local disk cache or REAPI Unix
+  socket with Nix sandbox builds. `bazel-shell.nix` exposes `aos-bazel` as the
+  primary entry point and wraps `bazel` itself with `JAVA_HOME`, a Nix-only
+  `PATH`, `--nosystem_rc`, `--nohome_rc`, `--repository_disable_download`, and
+  host-tool/network sandbox isolation so direct invocations cannot download
+  binaries or fall back to host tools.
+
+## Verification
+
+```sh
+nix-build -A checks.build.bazel.all --no-out-link
+aos-dev build check build.bazel.all --no-out-link
+aos-dev bazel build //tools/bazel/tests/fixture:package
+```
+
+`checks.build.bazel.all` runs offline fixture compilation and execution
+(`runtime`), Rust unit tests (`unit`), self-contained cross-output-base disk
+cache reuse verification (`disk-cache`), and launcher/package policy tests
+(`policy`). When `sharedBazelCacheDir` is configured, `checks.build.bazel.cache`
+also proves cache reuse across separate Nix derivations.

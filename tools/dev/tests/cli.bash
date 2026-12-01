@@ -534,3 +534,50 @@ grep -Fq 'sandbox cache paths must be distinct' "$scratch/dup-sock.log"
 kill "$sock_pid" 2>/dev/null || true
 wait "$sock_pid" 2>/dev/null || true
 trap - EXIT
+
+# aos-dev bazel uses a bounded persistent server in dev mode, shares the local
+# disk cache, and switches to batch/uncached mode under --release.
+fake_bazel_launcher=$scratch/fake-bazel-launcher
+mkdir -p "$fake_bazel_launcher/bin"
+cat > "$fake_bazel_launcher/bin/aos-bazel" <<SH
+#!$BASH
+printf '%s\n' "\$AOS_BAZEL_OUTPUT_BASE" > "\$AOS_DEV_TEST_BAZEL_BASE"
+printf '%s\n' "\$*" > "\$AOS_DEV_TEST_BAZEL_ARGS"
+SH
+chmod +x "$fake_bazel_launcher/bin/aos-bazel"
+
+export AOS_DEV_TEST_BAZEL_BASE=$scratch/bazel-base.log
+export AOS_DEV_TEST_BAZEL_ARGS=$scratch/bazel-args.log
+(
+  aos_dev_root=$root
+  aos_dev_mode=development
+  aos_dev_bazel_cache=true
+  aos_dev_bazel_remote=false
+  source "$root/tools/dev/lib/common.bash"
+  source "$root/tools/dev/lib/cache.bash"
+  source "$root/tools/dev/lib/bazel.bash"
+  aos_dev_cache_dir=$scratch/bazel-dev-cache
+  aos_dev_nix_build_ordinary() { printf '%s\n' "$fake_bazel_launcher"; }
+  aos_dev_cache_prepare() { mkdir -p "$aos_dev_cache_dir/bazel"; }
+  aos_dev_bazel build //tools/bazel/tests/fixture:package
+)
+grep -Fq -- "--cache $scratch/bazel-dev-cache/bazel" "$AOS_DEV_TEST_BAZEL_ARGS"
+grep -Fq -- '--no-batch -- build //tools/bazel/tests/fixture:package' "$AOS_DEV_TEST_BAZEL_ARGS"
+
+(
+  aos_dev_root=$root
+  aos_dev_mode=release
+  aos_dev_bazel_cache=true
+  aos_dev_bazel_remote=false
+  source "$root/tools/dev/lib/common.bash"
+  source "$root/tools/dev/lib/cache.bash"
+  source "$root/tools/dev/lib/bazel.bash"
+  aos_dev_cache_dir=$scratch/bazel-dev-cache
+  aos_dev_nix_build_ordinary() { printf '%s\n' "$fake_bazel_launcher"; }
+  aos_dev_bazel build //tools/bazel/tests/fixture:package
+)
+if grep -Fq -- '--cache' "$AOS_DEV_TEST_BAZEL_ARGS"; then
+  echo 'release aos-dev bazel enabled disk cache' >&2
+  exit 1
+fi
+grep -Fq -- '--batch -- build //tools/bazel/tests/fixture:package' "$AOS_DEV_TEST_BAZEL_ARGS"

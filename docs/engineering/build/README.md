@@ -11,6 +11,9 @@ explains how the build machinery implements them.
   tier's outputs trustworthy.
 - [Rust builds](rust-builds.md) covers reusable Cargo dependency artifacts,
   their compatibility contract, development caches, and parallel Rust tests.
+- [First-party Bazel workspace](bazel-workspace.md) covers the offline Bazel
+  foundation, source-built toolchains, license-domain rules, and local cache
+  sharing across Nix sandboxes and `aos-dev bazel`.
 - [Development builds](development-builds.md) covers the development shell,
   `aos-dev`, the shared VM image cache, and the image reproducibility check.
 - [Package builder notes](package-builders.md) records recipe rules for

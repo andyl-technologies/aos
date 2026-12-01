@@ -1928,6 +1928,11 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     then package.overrideAttrs (previous: {runtimeDeps = previous.runtimeDeps ++ [self.bzip2];})
     else package;
 
+  bazelSupport = import ./build-support/_bazel {
+    inherit lib sharedBazelCacheDir sharedBazelRemoteSocket sharedBazelRemoteExec;
+    pkgs = self;
+  };
+
   self =
     {
       inherit sharedImageCacheDir;
@@ -1937,6 +1942,10 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       inherit maintenanceInventory;
       inherit platformSupport targetPackageNamesFor targetPackagesFor;
       inherit mkAccacheEnvironment;
+      inherit (bazelSupport) mkAosBazelToolchains mkAosBazelNativeLibraries mkAosBazelStaticLibraries;
+      inherit (bazelSupport) aosBazelModules aosBazelToolchains aosBazelRepositories;
+      inherit (bazelSupport) mkAosBazelWorkspace mkAosBazelBuild mkAosBazelPackage mkAosBazelCheck;
+      inherit (bazelSupport) aosBazelWorkspace mkAosBazelShell aosBazelLauncher;
       inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage;
       inherit mkOciTools ociTools mkOciMultiPlatformContainer mkOciPackageEvidence;
       # Downstream flakes use the same package argument resolution as discovery.
