@@ -18,6 +18,7 @@ use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
+use aos_release_format::multiparty::{SigningRequestV1, aggregate_tuf_signatures};
 use aos_release_format::plan::ReleasePlan;
 use aos_release_format::signing::{
     SIGNING_REQUEST_DOMAIN, SignatureAlgorithm, SignerRole, SigningContext, SigningOperation,
@@ -37,6 +38,7 @@ use crate::cli::{
 
 use super::access::{self, SignerNeed};
 use super::capture;
+use super::sign_share;
 use super::surface::TimestampPublication;
 use super::verify;
 use aos_release_coordinator::signer::ExternalSigner;
@@ -190,7 +192,7 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
     canonical::require_canonical(&plan_bytes, "release plan")?;
     let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
     plan.validate()?;
-    plan.destination(&args.to)?;
+    let destination = plan.destination(&args.to)?;
     let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
 
     let root: TufEnvelopeV1<RootMetadataV1> = read_canonical(&args.root, "TUF root")?;
@@ -248,48 +250,109 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
         args.expires.clone(),
         &snapshot,
     )?;
-    let signing_keys = timestamp_signing_keys(&root.signed, &plan, &args.signing_keys)?;
-    let signer = ExternalSigner::resolve(
-        args.signer_executable.as_deref(),
-        args.signer_config.as_deref(),
-        Duration::from_secs(args.signer_timeout_seconds),
-    )?;
     let payload = canonical::to_vec(&signed)?;
-    let payload_digest = metadata_signing_digest(TufRole::Timestamp, &signed)?;
     let requirement = plan
         .signers
         .iter()
         .find(|requirement| requirement.role == SignerRole::TufTimestamp)
         .context("release plan lacks the timestamp signer policy")?;
-    let mut signatures = Vec::with_capacity(signing_keys.len());
-    let mut nonces = BTreeSet::new();
-    for (key, identity) in signing_keys {
-        let nonce = fresh_nonce(&mut nonces)?;
-        let request = SigningRequest {
-            schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
-            request_id: format!("timestamp-{}", &nonce[..20]),
-            nonce,
-            registry: plan.registry.clone(),
-            release_id: plan.release_id.clone(),
-            plan_digest,
-            manifest_digest: None,
-            role: SignerRole::TufTimestamp,
-            key_id: key.key_id.clone(),
-            provider_revision: requirement.provider_revision.clone(),
-            algorithm: SignatureAlgorithm::Ed25519,
-            operation: SigningOperation::SignPayload,
-            context: SigningContext::Tuf {
-                metadata_role: "timestamp".to_owned(),
-                metadata_version: args.version,
-            },
-            payload_digest,
-            approval_policy_digest: plan.restricted_operator_policy_digest,
-        };
-        let response = signer
-            .sign_ed25519(&request, &payload, &key, &identity)
-            .await?;
-        signatures.push(TufSignatureV1 { request, response });
+    super::tuf::require_policy_match(&root.signed, &plan, TufRole::Timestamp)?;
+
+    let expected_request = SigningRequestV1::for_tuf(
+        &plan,
+        plan_digest,
+        None,
+        TufRole::Timestamp,
+        args.version,
+        &payload,
+        requirement,
+        Some((destination.name.clone(), destination.surface)),
+    )?;
+
+    if args.prepare_only {
+        let request_digest = expected_request.digest()?;
+        sign_share::write_new_canonical(
+            &args.output,
+            &expected_request,
+            "timestamp signing request",
+        )?;
+        if printer.json_if_active(&serde_json::json!({
+            "schema_version": "aos.release.timestamp-signing-request-result/v1",
+            "destination": destination.name,
+            "version": args.version,
+            "snapshot_version": snapshot.signed.version,
+            "request_digest": request_digest,
+            "threshold": expected_request.threshold,
+            "eligible_key_ids": expected_request.eligible_key_ids,
+            "output": args.output,
+        })) {
+            return Ok(());
+        }
+        printer.success(&format!(
+            "Prepared timestamp {} signing request for {} ({} of {} signatures required) at {}",
+            args.version,
+            destination.name,
+            expected_request.threshold,
+            expected_request.eligible_key_ids.len(),
+            args.output.display()
+        ));
+        return Ok(());
     }
+
+    let has_shares = !args.signature_shares.is_empty();
+    let signing_keys = timestamp_signing_keys(&root.signed, &plan, &args.signing_keys, has_shares)?;
+    let signatures = if has_shares {
+        let trusted_keys: Vec<TrustedEd25519Key> =
+            signing_keys.iter().map(|(key, _)| key.clone()).collect();
+        let identities: BTreeMap<String, String> = signing_keys
+            .into_iter()
+            .map(|(key, identity)| (key.key_id, identity))
+            .collect();
+        let shares = args
+            .signature_shares
+            .iter()
+            .map(|path| sign_share::read_canonical_share(path))
+            .collect::<Result<Vec<_>>>()?;
+        aggregate_tuf_signatures(&expected_request, &shares, &trusted_keys, &identities)?
+    } else {
+        let signer = ExternalSigner::resolve(
+            args.signer_executable.as_deref(),
+            args.signer_config.as_deref(),
+            Duration::from_secs(args.signer_timeout_seconds),
+        )?;
+        let payload_digest = metadata_signing_digest(TufRole::Timestamp, &signed)?;
+        let mut signatures = Vec::with_capacity(signing_keys.len());
+        let mut nonces = BTreeSet::new();
+        for (key, identity) in signing_keys {
+            let nonce = fresh_nonce(&mut nonces)?;
+            let request = SigningRequest {
+                schema_version: SIGNING_REQUEST_DOMAIN.to_owned(),
+                request_id: format!("timestamp-{}", &nonce[..20]),
+                nonce,
+                registry: plan.registry.clone(),
+                release_id: plan.release_id.clone(),
+                plan_digest,
+                manifest_digest: None,
+                role: SignerRole::TufTimestamp,
+                key_id: key.key_id.clone(),
+                provider_revision: requirement.provider_revision.clone(),
+                algorithm: SignatureAlgorithm::Ed25519,
+                operation: SigningOperation::SignPayload,
+                context: SigningContext::Tuf {
+                    metadata_role: "timestamp".to_owned(),
+                    metadata_version: args.version,
+                },
+                payload_digest,
+                approval_policy_digest: plan.restricted_operator_policy_digest,
+            };
+            let response = signer
+                .sign_ed25519(&request, &payload, &key, &identity)
+                .await?;
+            signatures.push(TufSignatureV1 { request, response });
+        }
+        signatures
+    };
+
     let envelope = TufEnvelopeV1 { signed, signatures };
     verify_timestamp(&envelope, &root.signed, &snapshot, previous_version, now)?;
     if let Some((previous, mode)) = &continuity {
@@ -325,6 +388,7 @@ fn timestamp_signing_keys(
     root: &RootMetadataV1,
     plan: &ReleasePlan,
     specifications: &[String],
+    allow_superset: bool,
 ) -> Result<Vec<(TrustedEd25519Key, String)>> {
     let policy = root
         .roles
@@ -343,8 +407,14 @@ fn timestamp_signing_keys(
     if root_ids != plan_ids || policy.threshold != requirement.threshold {
         bail!("release plan and TUF root timestamp policies differ");
     }
-    if specifications.len() != usize::from(policy.threshold) {
-        bail!("timestamp signing requires exactly its threshold of key specifications");
+    let threshold = usize::from(policy.threshold);
+    let count_ok = if allow_superset {
+        specifications.len() >= threshold && specifications.len() <= policy.key_ids.len()
+    } else {
+        specifications.len() == threshold
+    };
+    if !count_ok {
+        bail!("timestamp signing key specifications do not satisfy the timestamp threshold policy");
     }
 
     let paths = parse_key_paths(specifications)?;

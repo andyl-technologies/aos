@@ -43,6 +43,7 @@ mod qualification_objects;
 mod qualification_run;
 mod qualification_transition;
 mod record;
+mod sign_share;
 mod signer;
 mod status;
 mod surface;
@@ -80,6 +81,7 @@ pub fn requires_nix(command: &ReleaseCommand) -> bool {
         | ReleaseCommand::List(_)
         | ReleaseCommand::Explain(_)
         | ReleaseCommand::Review(_)
+        | ReleaseCommand::Sign { .. }
         | ReleaseCommand::Abort(_)
         | ReleaseCommand::Discard(_)
         | ReleaseCommand::Retire(_)
@@ -105,6 +107,7 @@ pub async fn run_offline(command: &ReleaseCommand, printer: &Printer) -> Result<
         ReleaseStepCommand::Verify(args) => verify::run(args, printer),
         ReleaseStepCommand::Record(args) => record::run(args, printer),
         ReleaseStepCommand::Signer { command } => signer::run(command, printer).await,
+        ReleaseStepCommand::SignShare(args) => sign_share::run(args, printer).await,
         ReleaseStepCommand::PrepareRegistry(args) => {
             finalize_registry::prepare(args, printer).await
         }

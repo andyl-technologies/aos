@@ -161,11 +161,14 @@ fn failure_context(session: &Session, destination: &str, step: &Step, label: &st
                 session.work.relative(&directory)
             )
         }
-        Step::Tuf => format!(
+        Step::Tuf | Step::PrepareTufSigning | Step::PrepareTufSnapshotSigning => format!(
             "{label} failed; if the surface published other TUF metadata since, rerun advance \
              to observe it again"
         ),
-        Step::RefreshTimestamp | Step::ComposeSurface | Step::PublishTimestamp => {
+        Step::PrepareTimestampSigning
+        | Step::RefreshTimestamp
+        | Step::ComposeSurface
+        | Step::PublishTimestamp => {
             let attempt = session.work.timestamp_attempt(destination);
             format!(
                 "{label} failed; if the surface's timestamp moved or the signed timestamp \
@@ -382,6 +385,7 @@ pub(super) fn publication_step(step: &Step) -> bool {
         step,
         Step::Publish
             | Step::PublishTimestamp
+            | Step::PrepareTimestampSigning
             | Step::RefreshTimestamp
             | Step::RetireTimestamp
             | Step::ComposeSurface

@@ -109,6 +109,16 @@ pub(super) fn release(session: &Session) -> Result<Observation> {
              remove it from the work directory, and rerun"
         );
     }
+    let multiparty = session.config.effective_signing_mode()
+        == aos_release_coordinator::config::SigningMode::Multiparty;
+    let finalize_signing = super::sign::signing_facts(
+        &session.config,
+        &work.finalized_signing(),
+        aos_release_format::multiparty::ThresholdArtifactKind::ReleaseManifest,
+        evidence_threshold(session),
+        multiparty,
+    )?;
+
     let contract = &plan.qualification;
     let release = ReleaseFacts {
         global: journal.as_ref().map(|(_, journal)| journal.summary.global),
@@ -134,6 +144,7 @@ pub(super) fn release(session: &Session) -> Result<Observation> {
             .assembled()
             .join("release-manifest-payload.json")
             .is_file(),
+        finalize_signing,
         verified: work.verification().is_file(),
     };
 

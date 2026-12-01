@@ -742,3 +742,142 @@ fn missing_tuf_configuration_waits_with_the_key_name() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn multiparty_manifest_finalization_prepares_waits_for_shares_then_finalizes() -> anyhow::Result<()>
+{
+    let mut release = built_release();
+    release.registry_prepared = true;
+    release.registry_finalized = true;
+    release.cache = true;
+    release.advisory_input = true;
+    release.assembled = true;
+    release.finalize_signing = ThresholdSigningFacts {
+        multiparty: true,
+        prepared: false,
+        collected_shares: 0,
+        threshold: 2,
+    };
+
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::PrepareFinalizeSigning)
+    );
+
+    release.finalize_signing.prepared = true;
+    release.finalize_signing.collected_shares = 1;
+    let waiting = next(&release, &staging(), &options())?;
+    assert!(waits(&waiting, "collect 1 more signature share(s)"));
+    assert!(waits(&waiting, "aos maintain release sign"));
+
+    release.finalize_signing.collected_shares = 2;
+    assert_eq!(next(&release, &staging(), &options())?, run(Step::Finalize));
+    Ok(())
+}
+
+#[test]
+fn multiparty_tuf_and_timestamp_advance_through_two_tuf_rounds_and_expiry_retirement()
+-> anyhow::Result<()> {
+    let release = finalized_release();
+    let mut destination = staging();
+    destination.surface_metadata = Some(SurfaceMetadataFacts {
+        multiparty: true,
+        tuf_targets_signing: ThresholdSigningFacts {
+            multiparty: true,
+            prepared: false,
+            collected_shares: 0,
+            threshold: 2,
+        },
+        tuf_delegated_signing: ThresholdSigningFacts {
+            multiparty: true,
+            prepared: false,
+            collected_shares: 0,
+            threshold: 2,
+        },
+        tuf_snapshot_signing: ThresholdSigningFacts {
+            multiparty: true,
+            prepared: false,
+            collected_shares: 0,
+            threshold: 2,
+        },
+        timestamp_signing: ThresholdSigningFacts {
+            multiparty: true,
+            prepared: false,
+            collected_shares: 0,
+            threshold: 2,
+        },
+        ..SurfaceMetadataFacts::default()
+    });
+
+    // Round 1: prepare targets + delegated requests.
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::PrepareTufSigning)
+    );
+
+    metadata(&mut destination).tuf_targets_signing.prepared = true;
+    metadata(&mut destination).tuf_delegated_signing.prepared = true;
+    metadata(&mut destination)
+        .tuf_targets_signing
+        .collected_shares = 1;
+    let waiting_round1 = next(&release, &destination, &options())?;
+    assert!(waits(&waiting_round1, "tuf-targets"));
+    assert!(waits(&waiting_round1, "tuf-delegated"));
+
+    // Once targets & delegated meet threshold, Round 2 prepares snapshot request.
+    metadata(&mut destination)
+        .tuf_targets_signing
+        .collected_shares = 2;
+    metadata(&mut destination)
+        .tuf_delegated_signing
+        .collected_shares = 2;
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::PrepareTufSnapshotSigning)
+    );
+
+    metadata(&mut destination).tuf_snapshot_signing.prepared = true;
+    metadata(&mut destination)
+        .tuf_snapshot_signing
+        .collected_shares = 1;
+    let waiting_snapshot = next(&release, &destination, &options())?;
+    assert!(waits(&waiting_snapshot, "tuf-snapshot"));
+
+    metadata(&mut destination)
+        .tuf_snapshot_signing
+        .collected_shares = 2;
+    assert_eq!(next(&release, &destination, &options())?, run(Step::Tuf));
+
+    // After TUF completes, timestamp prepares, waits, retires if expiring, then refreshes.
+    metadata(&mut destination).tuf = true;
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::PrepareTimestampSigning)
+    );
+
+    metadata(&mut destination).timestamp_signing.prepared = true;
+    metadata(&mut destination).pending_timestamp_expires = Some(now() + 47 * HOUR);
+    metadata(&mut destination)
+        .timestamp_signing
+        .collected_shares = 1;
+    let waiting_ts = next(&release, &destination, &options())?;
+    assert!(waits(&waiting_ts, "tuf-timestamp"));
+
+    // An expiring pending timestamp request is retired before assembly.
+    metadata(&mut destination).pending_timestamp_expires = Some(now() + HOUR / 2);
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::RetireTimestamp)
+    );
+
+    // Fresh pending timestamp with threshold shares proceeds to RefreshTimestamp.
+    metadata(&mut destination).pending_timestamp_expires = Some(now() + 47 * HOUR);
+    metadata(&mut destination)
+        .timestamp_signing
+        .collected_shares = 2;
+    assert_eq!(
+        next(&release, &destination, &options())?,
+        run(Step::RefreshTimestamp)
+    );
+    Ok(())
+}
