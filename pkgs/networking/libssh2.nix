@@ -2,13 +2,81 @@
 {
   lib,
   mkDerivation,
-  fetchurl,
+  mkUpstream,
   gnumake,
   openssl,
   zlib,
   stdenv,
 }: let
-  version = "1.11.1";
+  upstream = mkUpstream {
+    schema = "aos.package-update/v1";
+    unitId = "libssh2-1";
+    family = "libssh2";
+    stream = "1";
+    owner = "pkgs/networking/libssh2.nix";
+    classification = "automatic";
+    package = {
+      currentVersion = "1.11.1";
+      versionProjection = {
+        kind = "component-field";
+        component = "main";
+        field = "comparisonVersion";
+      };
+    };
+    components.main = {
+      current = {
+        upstreamId = "libssh2-1.11.1";
+        comparisonVersion = "1.11.1";
+      };
+      discovery = {
+        primary = {
+          provider = "github-releases";
+          repository = "libssh2/libssh2";
+          tagPrefix = "libssh2-";
+        };
+        advisors.repology.project = "libssh2";
+      };
+      releasePolicy = {
+        strategy = "latest-in-series";
+        versionScheme = "semver";
+        series.major = 1;
+        allowPrerelease = false;
+        minimumAgeDays = 3;
+      };
+      sources.source = {
+        fetcher = "fetchurl";
+        urlTemplates = [
+          {
+            scheme = "https";
+            authority = "www.libssh2.org";
+            path = [
+              "download"
+              {
+                parts = [
+                  {literal = "libssh2-";}
+                  {
+                    componentField = {
+                      component = "main";
+                      field = "comparisonVersion";
+                    };
+                  }
+                  {literal = ".tar.gz";}
+                ];
+              }
+            ];
+          }
+        ];
+        hash = "sha256-2ex2y+NNuY7sNTn+LImdJrDIN8s+tGalaw8QnKv2WPc=";
+        hashMode = "flat";
+        allowedRedirectHosts = ["www.libssh2.org"];
+      };
+    };
+    policy = {
+      lifecycle = "supported";
+      riskFloor = "high";
+    };
+  };
+  version = upstream.version;
   backports = [
     {
       identity = "aos/validate-etm-packet-length";
@@ -138,12 +206,8 @@ in
     # Keep module compatibility at this release until a broader policy is reviewed.
     version = "=${version}";
 
-    src = fetchurl {
-      urls = [
-        "https://www.libssh2.org/download/libssh2-${version}.tar.gz"
-      ];
-      hash = "sha256-2ex2y+NNuY7sNTn+LImdJrDIN8s+tGalaw8QnKv2WPc=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.forPackage {member = "libssh2";};
 
     buildDeps = [
       gnumake

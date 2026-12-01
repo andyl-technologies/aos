@@ -9,7 +9,7 @@
   mkDerivation,
   buildPackages,
   stdenv,
-  fetchurl,
+  mkGithubUpstream,
   gnumake,
   pkg-config,
   gawk,
@@ -78,11 +78,51 @@
       if stdenv.isCross
       then buildPackages.ninja
       else ninja
-    ).passthru.withCommandShell
+    )
+    .passthru
+    .withCommandShell
     buildShell;
   identityShells = import ./_systemd-abilities/identity-shells.nix {inherit bash util-linux;};
 
-  version = "261.2";
+  upstream = mkGithubUpstream {
+    unitId = "systemd-261";
+    family = "systemd";
+    stream = "261";
+    owner = "pkgs/system/systemd.nix";
+    version = "261.2";
+    upstreamId = "v261.2";
+    repository = "systemd/systemd";
+    provider = "github-tags";
+    tagPrefix = "v";
+    repology = "systemd";
+    major = 261;
+    versionScheme = "numeric";
+    riskFloor = "critical";
+    source = {
+      authority = "github.com";
+      path = [
+        "systemd"
+        "systemd"
+        "archive"
+        "refs"
+        "tags"
+        {
+          parts = [
+            {literal = "v";}
+            {
+              componentField = {
+                component = "main";
+                field = "comparisonVersion";
+              };
+            }
+            {literal = ".tar.gz";}
+          ];
+        }
+      ];
+      hash = "sha256-7RBZ/5ZPXfNbYFZDTMF8yD+G3JE/EEiZSKCxm2CBxew=";
+    };
+  };
+  inherit (upstream) version;
 
   # PYTHONPATH that makes `import pefile` / `import elftools` succeed
   # when ukify runs (both also needed during meson configure — see
@@ -231,12 +271,8 @@ in
     # only shrink would remove libmount and prevent PID 1 from booting.
     dontPatchELF = true;
 
-    src = fetchurl {
-      urls = [
-        "https://github.com/systemd/systemd/archive/refs/tags/v${version}.tar.gz"
-      ];
-      hash = "sha256-7RBZ/5ZPXfNbYFZDTMF8yD+G3JE/EEiZSKCxm2CBxew=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.update;
 
     # Patches applied after unpack (via mkDerivation's built-in patch phase):
     #   0001 — Remove /usr/lib, /usr/local/lib, /lib fallback paths from

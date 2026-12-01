@@ -2,13 +2,81 @@
 {
   lib,
   mkDerivation,
-  fetchurl,
+  mkUpstream,
   gnumake,
   zlib,
   perl,
   stdenv,
 }: let
-  version = "4.0.3";
+  upstream = mkUpstream {
+    schema = "aos.package-update/v1";
+    unitId = "openssl-4";
+    family = "openssl";
+    stream = "4";
+    owner = "pkgs/security/openssl.nix";
+    classification = "automatic";
+    package = {
+      currentVersion = "4.0.3";
+      versionProjection = {
+        kind = "component-field";
+        component = "main";
+        field = "comparisonVersion";
+      };
+    };
+    components.main = {
+      current = {
+        upstreamId = "openssl-4.0.3";
+        comparisonVersion = "4.0.3";
+      };
+      discovery = {
+        primary = {
+          provider = "github-releases";
+          repository = "openssl/openssl";
+          tagPrefix = "openssl-";
+        };
+        advisors.repology.project = "openssl";
+      };
+      releasePolicy = {
+        strategy = "latest-in-series";
+        versionScheme = "semver";
+        series.major = 4;
+        allowPrerelease = false;
+        minimumAgeDays = 3;
+      };
+      sources.source = {
+        fetcher = "fetchurl";
+        urlTemplates = [
+          {
+            scheme = "https";
+            authority = "www.openssl.org";
+            path = [
+              "source"
+              {
+                parts = [
+                  {literal = "openssl-";}
+                  {
+                    componentField = {
+                      component = "main";
+                      field = "comparisonVersion";
+                    };
+                  }
+                  {literal = ".tar.gz";}
+                ];
+              }
+            ];
+          }
+        ];
+        hash = "sha256-MltcgGFnwTtAsf/q3+AkgZfADszEzxI+weKNLS/SFtk=";
+        hashMode = "flat";
+        allowedRedirectHosts = ["www.openssl.org"];
+      };
+    };
+    policy = {
+      lifecycle = "supported";
+      riskFloor = "critical";
+    };
+  };
+  version = upstream.version;
   isDarwin = stdenv.hostPlatform.isDarwin;
   configureTarget =
     if isDarwin
@@ -22,8 +90,24 @@
 in
   mkDerivation {
     platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
+      build = [
+        {
+          abi = ["gnu"];
+          os = ["linux"];
+        }
+      ];
+      host = [
+        {
+          abi = ["gnu"];
+          cpu = ["x86_64" "aarch64"];
+          os = ["linux"];
+        }
+        {
+          abi = ["darwin"];
+          cpu = ["x86_64" "aarch64"];
+          os = ["darwin"];
+        }
+      ];
       target = [];
       role = "public-package";
     };
@@ -112,12 +196,8 @@ in
 
     inherit version;
 
-    src = fetchurl {
-      urls = [
-        "https://www.openssl.org/source/openssl-${version}.tar.gz"
-      ];
-      hash = "sha256-MltcgGFnwTtAsf/q3+AkgZfADszEzxI+weKNLS/SFtk=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.forPackage {member = "openssl";};
 
     buildDeps = [
       gnumake
