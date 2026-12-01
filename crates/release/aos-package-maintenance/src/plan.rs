@@ -18,8 +18,9 @@ use crate::envelope::{ControllerIdentity, GitObjectId, InventoryEnvelopeV1, Repo
 use crate::identity::{ArtifactSlotId, CohortId, ComponentId, PlanId, SourceSlotId, UnitId};
 use crate::inventory::{
     ArtifactInput, ArtifactMaterializer, ArtifactOutput, ComponentVersion, HashMode,
-    ProjectionField, RiskLevel, SourceFetcher, UrlPart, UrlScheme, UrlSegment, UrlTemplate,
-    VersionProjection,
+    ManifestSignatureFormat, ProjectionField, RiskLevel, SourceFetcher, SourceVerificationSpec,
+    UrlPart, UrlScheme, UrlSegment, UrlTemplate, VersionProjection, validate_keyring_path,
+    validate_sshsig_namespace, validate_trusted_ed25519_keys,
 };
 use crate::workflow::DiscoveryDecision;
 
@@ -57,6 +58,64 @@ pub struct SourceIntent {
     pub expected_hash: String,
     /// Complete redirect-host allowlist.
     pub allowed_redirect_hosts: Vec<String>,
+    /// Optional rendered upstream cryptographic signature verification plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<SourceVerificationIntent>,
+}
+
+/// Rendered upstream cryptographic verification parameters frozen into a plan.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SourceVerificationIntent {
+    /// Verifies a detached OpenSSH SSHSIG signature over exact downloaded source bytes.
+    DetachedSshsig {
+        /// Ordered candidate HTTPS URLs for the detached `.sshsig` signature.
+        signature_urls: Vec<String>,
+        /// Required SSHSIG namespace.
+        namespace: String,
+        /// Pinned trusted Ed25519 public keys.
+        trusted_keys: Vec<String>,
+    },
+    /// Verifies a detached Ed25519 signature over exact downloaded source bytes.
+    DetachedEd25519 {
+        /// Ordered candidate HTTPS URLs for the detached Ed25519 signature.
+        signature_urls: Vec<String>,
+        /// Pinned trusted Ed25519 public keys.
+        trusted_keys: Vec<String>,
+    },
+    /// Verifies a detached OpenPGP signature over exact downloaded source bytes via `gpgv`.
+    DetachedOpenpgp {
+        /// Ordered candidate HTTPS URLs for the detached `.asc`/`.sig` signature.
+        signature_urls: Vec<String>,
+        /// Normalized repository-relative path to the pinned OpenPGP key file.
+        keyring_path: String,
+    },
+    /// Verifies a signed SHA-256 checksum manifest (`SHA256SUMS`) and checks the source digest.
+    SignedSha256Sums {
+        /// Ordered candidate HTTPS URLs for the checksum manifest.
+        manifest_urls: Vec<String>,
+        /// Ordered candidate HTTPS URLs for the detached manifest signature.
+        signature_urls: Vec<String>,
+        /// Detached signature format authenticating the checksum manifest.
+        signature_format: ManifestSignatureFormat,
+        /// Required SSHSIG namespace when `signature_format` is `sshsig`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        /// Pinned trusted Ed25519 public keys when `signature_format` is `sshsig` or `ed25519`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trusted_keys: Vec<String>,
+        /// Normalized repository-relative OpenPGP key file when `signature_format` is `openpgp`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keyring_path: Option<String>,
+        /// Exact filename expected inside the checksum manifest (defaults to source URL basename).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_name: Option<String>,
+    },
 }
 
 /// Describes one planned generated fixed-output artifact.
@@ -320,6 +379,9 @@ fn validate_unit_plan(
                 bail!("planned redirect host is invalid");
             }
         }
+        if let Some(verification) = &source.verification {
+            validate_verification_intent(verification, &unit.unit_id)?;
+        }
     }
     if unit.artifacts.len() > 128 {
         bail!("plan artifact set is oversized");
@@ -545,6 +607,11 @@ fn create_unit_plan(
                 .iter()
                 .map(|template| render_url(template, &component_targets))
                 .collect::<Result<Vec<_>>>()?;
+            let verification = slot
+                .verification
+                .as_ref()
+                .map(|spec| render_verification(spec, &component_targets))
+                .transpose()?;
             sources.push(SourceIntent {
                 component: component_id.clone(),
                 slot: slot_id.clone(),
@@ -554,6 +621,7 @@ fn create_unit_plan(
                 urls,
                 expected_hash: slot.hash.clone(),
                 allowed_redirect_hosts: slot.allowed_redirect_hosts.clone(),
+                verification,
             });
         }
     }
@@ -798,31 +866,228 @@ pub fn render_url(
         .map_err(|()| anyhow::anyhow!("source URL cannot accept path segments"))?;
     segments.pop_if_empty();
     for segment in &template.path {
-        let value = match segment {
-            UrlSegment::Literal { value } => value.clone(),
-            UrlSegment::Parts { parts } => {
-                let mut value = String::new();
-                for part in parts {
-                    match part {
-                        UrlPart::Literal { value: literal } => value.push_str(literal),
-                        UrlPart::ComponentField { component, field } => {
-                            let target = targets.get(component).ok_or_else(|| {
-                                anyhow::anyhow!("URL references an absent component target")
-                            })?;
-                            value.push_str(match field {
-                                ProjectionField::ComparisonVersion => &target.comparison_version,
-                                ProjectionField::UpstreamId => &target.upstream_id,
-                            });
-                        }
-                    }
-                }
-                value
-            }
-        };
+        let value = render_segment(segment, targets)?;
         segments.push(&value);
     }
     drop(segments);
     Ok(url.to_string())
+}
+
+fn render_segment(
+    segment: &UrlSegment,
+    targets: &BTreeMap<ComponentId, ComponentVersion>,
+) -> Result<String> {
+    match segment {
+        UrlSegment::Literal { value } => Ok(value.clone()),
+        UrlSegment::Parts { parts } => {
+            let mut value = String::new();
+            for part in parts {
+                match part {
+                    UrlPart::Literal { value: literal } => value.push_str(literal),
+                    UrlPart::ComponentField { component, field } => {
+                        let target = targets.get(component).ok_or_else(|| {
+                            anyhow::anyhow!("URL references an absent component target")
+                        })?;
+                        value.push_str(match field {
+                            ProjectionField::ComparisonVersion => &target.comparison_version,
+                            ProjectionField::UpstreamId => &target.upstream_id,
+                        });
+                    }
+                }
+            }
+            Ok(value)
+        }
+    }
+}
+
+/// Renders a [`SourceVerificationSpec`] into a frozen [`SourceVerificationIntent`].
+///
+/// # Errors
+///
+/// Returns an error when any URL template or artifact-name segment references
+/// an absent component or produces an unsafe filename.
+pub fn render_verification(
+    spec: &SourceVerificationSpec,
+    targets: &BTreeMap<ComponentId, ComponentVersion>,
+) -> Result<SourceVerificationIntent> {
+    match spec {
+        SourceVerificationSpec::DetachedSshsig {
+            signature_url_templates,
+            namespace,
+            trusted_keys,
+        } => Ok(SourceVerificationIntent::DetachedSshsig {
+            signature_urls: signature_url_templates
+                .iter()
+                .map(|template| render_url(template, targets))
+                .collect::<Result<Vec<_>>>()?,
+            namespace: namespace.clone(),
+            trusted_keys: trusted_keys.clone(),
+        }),
+        SourceVerificationSpec::DetachedEd25519 {
+            signature_url_templates,
+            trusted_keys,
+        } => Ok(SourceVerificationIntent::DetachedEd25519 {
+            signature_urls: signature_url_templates
+                .iter()
+                .map(|template| render_url(template, targets))
+                .collect::<Result<Vec<_>>>()?,
+            trusted_keys: trusted_keys.clone(),
+        }),
+        SourceVerificationSpec::DetachedOpenpgp {
+            signature_url_templates,
+            keyring_path,
+        } => Ok(SourceVerificationIntent::DetachedOpenpgp {
+            signature_urls: signature_url_templates
+                .iter()
+                .map(|template| render_url(template, targets))
+                .collect::<Result<Vec<_>>>()?,
+            keyring_path: keyring_path.clone(),
+        }),
+        SourceVerificationSpec::SignedSha256Sums {
+            manifest_url_templates,
+            signature_url_templates,
+            signature_format,
+            namespace,
+            trusted_keys,
+            keyring_path,
+            artifact_name,
+        } => {
+            let rendered_name = artifact_name
+                .as_ref()
+                .map(|segment| render_segment(segment, targets))
+                .transpose()?;
+            if let Some(name) = &rendered_name {
+                validate_artifact_name(name)?;
+            }
+            Ok(SourceVerificationIntent::SignedSha256Sums {
+                manifest_urls: manifest_url_templates
+                    .iter()
+                    .map(|template| render_url(template, targets))
+                    .collect::<Result<Vec<_>>>()?,
+                signature_urls: signature_url_templates
+                    .iter()
+                    .map(|template| render_url(template, targets))
+                    .collect::<Result<Vec<_>>>()?,
+                signature_format: *signature_format,
+                namespace: namespace.clone(),
+                trusted_keys: trusted_keys.clone(),
+                keyring_path: keyring_path.clone(),
+                artifact_name: rendered_name,
+            })
+        }
+    }
+}
+
+fn validate_https_url_list(urls: &[String], label: &str) -> Result<()> {
+    if urls.is_empty() || urls.len() > 16 {
+        bail!("planned {label} URL set is empty or oversized");
+    }
+    for value in urls {
+        let url = Url::parse(value).with_context(|| format!("parsing planned {label} URL"))?;
+        if url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("planned {label} URL is unsafe");
+        }
+    }
+    Ok(())
+}
+
+fn validate_artifact_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 512
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.bytes().any(|byte| byte.is_ascii_control())
+    {
+        bail!("planned verification artifactName is invalid: {name:?}");
+    }
+    Ok(())
+}
+
+fn validate_verification_intent(intent: &SourceVerificationIntent, unit_id: &UnitId) -> Result<()> {
+    match intent {
+        SourceVerificationIntent::DetachedSshsig {
+            signature_urls,
+            namespace,
+            trusted_keys,
+        } => {
+            validate_https_url_list(signature_urls, "signature")?;
+            validate_sshsig_namespace(namespace, unit_id)?;
+            validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
+        }
+        SourceVerificationIntent::DetachedEd25519 {
+            signature_urls,
+            trusted_keys,
+        } => {
+            validate_https_url_list(signature_urls, "signature")?;
+            validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
+        }
+        SourceVerificationIntent::DetachedOpenpgp {
+            signature_urls,
+            keyring_path,
+        } => {
+            validate_https_url_list(signature_urls, "signature")?;
+            validate_keyring_path(keyring_path, unit_id)?;
+        }
+        SourceVerificationIntent::SignedSha256Sums {
+            manifest_urls,
+            signature_urls,
+            signature_format,
+            namespace,
+            trusted_keys,
+            keyring_path,
+            artifact_name,
+        } => {
+            validate_https_url_list(manifest_urls, "manifest")?;
+            validate_https_url_list(signature_urls, "signature")?;
+            match signature_format {
+                ManifestSignatureFormat::Sshsig => {
+                    let ns = namespace.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unit {unit_id} signed-sha256-sums with sshsig requires namespace"
+                        )
+                    })?;
+                    validate_sshsig_namespace(ns, unit_id)?;
+                    validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
+                    if keyring_path.is_some() {
+                        bail!(
+                            "unit {unit_id} signed-sha256-sums with sshsig cannot declare keyringPath"
+                        );
+                    }
+                }
+                ManifestSignatureFormat::Ed25519 => {
+                    if namespace.is_some() || keyring_path.is_some() {
+                        bail!(
+                            "unit {unit_id} signed-sha256-sums with ed25519 cannot declare namespace or keyringPath"
+                        );
+                    }
+                    validate_trusted_ed25519_keys(trusted_keys, unit_id)?;
+                }
+                ManifestSignatureFormat::Openpgp => {
+                    if namespace.is_some() || !trusted_keys.is_empty() {
+                        bail!(
+                            "unit {unit_id} signed-sha256-sums with openpgp cannot declare namespace or trustedKeys"
+                        );
+                    }
+                    let path = keyring_path.as_deref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "unit {unit_id} signed-sha256-sums with openpgp requires keyringPath"
+                        )
+                    })?;
+                    validate_keyring_path(path, unit_id)?;
+                }
+            }
+            if let Some(name) = artifact_name {
+                validate_artifact_name(name)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn component_targets(
@@ -1043,6 +1308,98 @@ mod tests {
         assert_eq!(repeat.argv.first().map(String::as_str), Some("nix-build"));
         assert!(repeat.argv.iter().any(|arg| arg == "--check"));
         assert!(repeat.argv.iter().any(|arg| arg == "pkgs.zlib"));
+        Ok(())
+    }
+
+    #[test]
+    fn renders_and_validates_source_verification_intents() -> Result<()> {
+        let component = ComponentId::parse("main")?;
+        let targets = BTreeMap::from([(
+            component.clone(),
+            ComponentVersion {
+                upstream_id: "v1.3.2".to_string(),
+                comparison_version: "1.3.2".to_string(),
+            },
+        )]);
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyMaterial0123456789".to_string();
+        let spec = SourceVerificationSpec::SignedSha256Sums {
+            manifest_url_templates: vec![UrlTemplate {
+                scheme: UrlScheme::Https,
+                authority: "releases.example.org".to_string(),
+                path: vec![
+                    UrlSegment::Parts {
+                        parts: vec![UrlPart::ComponentField {
+                            component: component.clone(),
+                            field: ProjectionField::UpstreamId,
+                        }],
+                    },
+                    UrlSegment::Literal {
+                        value: "SHA256SUMS".to_string(),
+                    },
+                ],
+            }],
+            signature_url_templates: vec![UrlTemplate {
+                scheme: UrlScheme::Https,
+                authority: "releases.example.org".to_string(),
+                path: vec![
+                    UrlSegment::Parts {
+                        parts: vec![UrlPart::ComponentField {
+                            component: component.clone(),
+                            field: ProjectionField::UpstreamId,
+                        }],
+                    },
+                    UrlSegment::Literal {
+                        value: "SHA256SUMS.sshsig".to_string(),
+                    },
+                ],
+            }],
+            signature_format: ManifestSignatureFormat::Sshsig,
+            namespace: Some("file".to_string()),
+            trusted_keys: vec![key.clone()],
+            keyring_path: None,
+            artifact_name: Some(UrlSegment::Parts {
+                parts: vec![
+                    UrlPart::Literal {
+                        value: "zlib-".to_string(),
+                    },
+                    UrlPart::ComponentField {
+                        component,
+                        field: ProjectionField::ComparisonVersion,
+                    },
+                    UrlPart::Literal {
+                        value: ".tar.xz".to_string(),
+                    },
+                ],
+            }),
+        };
+
+        let intent = render_verification(&spec, &targets)?;
+        let unit_id = UnitId::parse("zlib-1")?;
+        validate_verification_intent(&intent, &unit_id)?;
+        assert_eq!(
+            intent,
+            SourceVerificationIntent::SignedSha256Sums {
+                manifest_urls: vec!["https://releases.example.org/v1.3.2/SHA256SUMS".to_string()],
+                signature_urls: vec![
+                    "https://releases.example.org/v1.3.2/SHA256SUMS.sshsig".to_string()
+                ],
+                signature_format: ManifestSignatureFormat::Sshsig,
+                namespace: Some("file".to_string()),
+                trusted_keys: vec![key],
+                keyring_path: None,
+                artifact_name: Some("zlib-1.3.2.tar.xz".to_string()),
+            }
+        );
+
+        // Plain HTTP signature URL must fail closed.
+        let unsafe_intent = SourceVerificationIntent::DetachedEd25519 {
+            signature_urls: vec!["http://releases.example.org/zlib.sig".to_string()],
+            trusted_keys: vec!["ed25519:deadbeef".to_string()],
+        };
+        assert!(validate_verification_intent(&unsafe_intent, &unit_id).is_err());
+
+        // Traversal in artifact_name must fail closed.
+        assert!(validate_artifact_name("../zlib.tar.xz").is_err());
         Ok(())
     }
 }

@@ -9,11 +9,17 @@
 //! - `check`: enforces live UTC wall-clock snapshot freshness and exception
 //!   expiry alongside native-inventory version/patch SHA-256 verification and
 //!   (unless `--offline`) `nix-build -A checks.advisories --no-out-link`.
+//! - `scan`: scans an SPDX JSON SBOM or `native-inventory.json` against offline
+//!   reports or live OSV/GHSA vulnerability databases.
 //! - `refresh-inventory`: recomputes native component versions and patch
 //!   SHA-256 digests from repository `.nix` recipes and `Cargo.lock` files.
+//! - `refresh-snapshot`: validates and updates `security/advisories/snapshot.json`
+//!   metadata against commit SHA format, UTC date, native inventory, and
+//!   exception expiry bounds.
 //! - `generate-disposition`: produces a canonical
 //!   `aos.release.advisory-disposition/v1` document bound to an exact release
-//!   plan and SPDX SBOM for `aos maintain release assemble`.
+//!   plan and SPDX SBOM (optionally merging offline or `--live` OSV/GHSA scans)
+//!   for `aos maintain release assemble`.
 //! - `verify-disposition`: validates an existing `advisory-disposition.json`
 //!   offline against a release plan, SBOM digest, and registry tier policy.
 //!
@@ -50,9 +56,14 @@ use sha2::{Digest as _, Sha256};
 use crate::cli::{
     Cli, MaintainAdvisoryArgs, MaintainAdvisoryCheckArgs, MaintainAdvisoryCommand,
     MaintainAdvisoryGenerateDispositionArgs, MaintainAdvisoryRefreshInventoryArgs,
-    MaintainAdvisoryStatusArgs, MaintainAdvisoryVerifyDispositionArgs, MaintainArgs,
+    MaintainAdvisoryRefreshSnapshotArgs, MaintainAdvisoryStatusArgs,
+    MaintainAdvisoryVerifyDispositionArgs, MaintainArgs,
 };
 
+use super::advisory_scan::{
+    self, LiveQueryConfig, evaluate_findings_with_exceptions, extract_packages_from_sbom_file,
+    query_live_advisories, render_osv_report_bytes,
+};
 use super::{completion, current_store, diagnostic, write_json};
 
 const ADVISORY_CLI_SCHEMA: &str = "aos.maintain.advisory/v1";
@@ -61,7 +72,7 @@ const EXCEPTIONS_SCHEMA: &str = "aos.advisory-exceptions/v1";
 const NATIVE_INVENTORY_SCHEMA: &str = "aos.native-advisory-inventory/v1";
 const ADVISORY_DISPOSITION_V1: &str = "aos.release.advisory-disposition/v1";
 
-const MAX_EXCEPTION_DAYS: i64 = 90;
+pub(super) const MAX_EXCEPTION_DAYS: i64 = 90;
 const EXPIRING_SOON_DAYS: i64 = 14;
 
 const SNAPSHOT_REL_PATH: &str = "security/advisories/snapshot.json";
@@ -90,14 +101,14 @@ pub(crate) struct AdvisorySource {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct CalendarDate {
+pub(super) struct CalendarDate {
     year: i32,
     month: u8,
     day: u8,
 }
 
 impl CalendarDate {
-    fn parse_iso(value: &str) -> Result<Self> {
+    pub(super) fn parse_iso(value: &str) -> Result<Self> {
         let bytes = value.as_bytes();
         if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
             bail!("invalid ISO calendar date {value:?}; expected YYYY-MM-DD");
@@ -162,7 +173,7 @@ impl CalendarDate {
         }
     }
 
-    fn days_since(self, earlier: Self) -> i64 {
+    pub(super) fn days_since(self, earlier: Self) -> i64 {
         self.days_since_epoch() - earlier.days_since_epoch()
     }
 
@@ -196,7 +207,7 @@ fn days_in_month(year: i32, month: u8) -> u8 {
     }
 }
 
-fn parse_today(override_today: Option<&str>) -> Result<CalendarDate> {
+pub(super) fn parse_today(override_today: Option<&str>) -> Result<CalendarDate> {
     match override_today {
         Some(raw) => CalendarDate::parse_iso(raw),
         None => CalendarDate::today_utc(),
@@ -205,77 +216,77 @@ fn parse_today(override_today: Option<&str>) -> Result<CalendarDate> {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AdvisorySnapshotFile {
-    schema: String,
-    generated_on: String,
-    maximum_age_days: i64,
-    rustsec_revision: String,
-    native_findings: Vec<NativeFindingFile>,
+pub(super) struct AdvisorySnapshotFile {
+    pub(super) schema: String,
+    pub(super) generated_on: String,
+    pub(super) maximum_age_days: i64,
+    pub(super) rustsec_revision: String,
+    pub(super) native_findings: Vec<NativeFindingFile>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct NativeFindingFile {
-    id: String,
-    component: String,
-    fixed_version: String,
-    source: String,
+pub(super) struct NativeFindingFile {
+    pub(super) id: String,
+    pub(super) component: String,
+    pub(super) fixed_version: String,
+    pub(super) source: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AdvisoryExceptionsFile {
-    schema: String,
-    exceptions: Vec<AdvisoryExceptionFile>,
+pub(super) struct AdvisoryExceptionsFile {
+    pub(super) schema: String,
+    pub(super) exceptions: Vec<AdvisoryExceptionFile>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AdvisoryExceptionFile {
-    id: String,
-    component: String,
-    owner: String,
-    reason: String,
-    remediation: String,
-    expires_on: String,
+pub(super) struct AdvisoryExceptionFile {
+    pub(super) id: String,
+    pub(super) component: String,
+    pub(super) owner: String,
+    pub(super) reason: String,
+    pub(super) remediation: String,
+    pub(super) expires_on: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct NativeInventoryFile {
-    schema: String,
-    components: Vec<NativeComponentFile>,
+pub(super) struct NativeInventoryFile {
+    pub(super) schema: String,
+    pub(super) components: Vec<NativeComponentFile>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct NativeComponentFile {
-    name: String,
-    version: String,
-    kind: String,
+pub(super) struct NativeComponentFile {
+    pub(super) name: String,
+    pub(super) version: String,
+    pub(super) kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
+    pub(super) path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    field: Option<String>,
+    pub(super) field: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    occurrence: Option<usize>,
+    pub(super) occurrence: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    lock: Option<String>,
+    pub(super) lock: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    package: Option<String>,
+    pub(super) package: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    package_version: Option<String>,
+    pub(super) package_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    patches: Vec<NativePatchFile>,
+    pub(super) patches: Vec<NativePatchFile>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct NativePatchFile {
-    identity: String,
+pub(super) struct NativePatchFile {
+    pub(super) identity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-    sha256: String,
+    pub(super) path: Option<String>,
+    pub(super) sha256: String,
 }
 
 #[derive(Clone, Debug)]
@@ -443,13 +454,35 @@ struct VerifyDispositionReport {
     error: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct SnapshotRefreshReport {
+    check_only: bool,
+    changed: bool,
+    updated: bool,
+    generated_on: String,
+    rustsec_revision: String,
+    maximum_age_days: i64,
+    changes: Vec<SnapshotFieldChange>,
+    warnings: Vec<String>,
+    issues: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct SnapshotFieldChange {
+    field: String,
+    previous: String,
+    updated: String,
+}
+
 /// Returns the stable maintenance command name for an advisory invocation.
 #[must_use]
 pub(super) const fn command_name(command: &MaintainAdvisoryArgs) -> &'static str {
     match command.command {
         MaintainAdvisoryCommand::Status(_) => "advisory-status",
         MaintainAdvisoryCommand::Check(_) => "advisory-check",
+        MaintainAdvisoryCommand::Scan(_) => "advisory-scan",
         MaintainAdvisoryCommand::RefreshInventory(_) => "advisory-refresh-inventory",
+        MaintainAdvisoryCommand::RefreshSnapshot(_) => "advisory-refresh-snapshot",
         MaintainAdvisoryCommand::GenerateDisposition(_) => "advisory-generate-disposition",
         MaintainAdvisoryCommand::VerifyDisposition(_) => "advisory-verify-disposition",
     }
@@ -462,6 +495,12 @@ pub(super) const fn activity_label(command: &MaintainAdvisoryArgs) -> Option<&'s
         MaintainAdvisoryCommand::Check(args) if !args.offline => {
             Some("Running advisory freshness, native inventory, and checks.advisories gate")
         }
+        MaintainAdvisoryCommand::Scan(args) if args.live => {
+            Some("Querying live OSV/GHSA advisory databases")
+        }
+        MaintainAdvisoryCommand::GenerateDisposition(args) if args.live => {
+            Some("Querying live OSV/GHSA advisories and generating canonical disposition")
+        }
         _ => None,
     }
 }
@@ -472,7 +511,7 @@ pub(super) const fn activity_label(command: &MaintainAdvisoryArgs) -> Option<&'s
 ///
 /// Returns an error only when constructing an internally inconsistent
 /// maintenance command completion or when stdout serialization fails.
-pub(super) fn run(
+pub(super) async fn run(
     cli: &Cli,
     args: &MaintainArgs,
     command: &MaintainAdvisoryArgs,
@@ -481,11 +520,17 @@ pub(super) fn run(
     match &command.command {
         MaintainAdvisoryCommand::Status(sub) => run_status(cli, args, sub, printer),
         MaintainAdvisoryCommand::Check(sub) => run_check(cli, args, sub, printer),
+        MaintainAdvisoryCommand::Scan(sub) => {
+            advisory_scan::run_scan(cli, args, sub, printer).await
+        }
         MaintainAdvisoryCommand::RefreshInventory(sub) => {
             run_refresh_inventory(cli, args, sub, printer)
         }
+        MaintainAdvisoryCommand::RefreshSnapshot(sub) => {
+            run_refresh_snapshot(cli, args, sub, printer)
+        }
         MaintainAdvisoryCommand::GenerateDisposition(sub) => {
-            run_generate_disposition(cli, args, sub, printer)
+            run_generate_disposition(cli, args, sub, printer).await
         }
         MaintainAdvisoryCommand::VerifyDisposition(sub) => {
             run_verify_disposition(cli, args, sub, printer)
@@ -750,7 +795,131 @@ fn run_refresh_inventory(
     )
 }
 
-fn run_generate_disposition(
+fn run_refresh_snapshot(
+    cli: &Cli,
+    args: &MaintainArgs,
+    sub: &MaintainAdvisoryRefreshSnapshotArgs,
+    printer: &Printer,
+) -> Result<CommandCompletion> {
+    let today = match parse_today(sub.today.as_deref()) {
+        Ok(date) => date,
+        Err(error) => {
+            return invalid_invocation(
+                "advisory-refresh-snapshot",
+                "maintain.advisory-invalid-date",
+                &error,
+            );
+        }
+    };
+
+    let repo = match locate_repository_root() {
+        Ok(root) => root,
+        Err(error) => {
+            return operation_failed(
+                cli,
+                args,
+                "advisory-refresh-snapshot",
+                "maintain.advisory-repo-not-found",
+                &format!("{error:#}"),
+                Some("Run from inside an AOS repository checkout containing security/advisories/"),
+                printer,
+            );
+        }
+    };
+
+    let report = match refresh_snapshot(
+        &repo,
+        today,
+        sub.rustsec_rev.as_deref(),
+        sub.maximum_age_days,
+        sub.check,
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            return operation_failed(
+                cli,
+                args,
+                "advisory-refresh-snapshot",
+                "maintain.advisory-snapshot-refresh-failed",
+                &format!("{error:#}"),
+                Some(
+                    "Verify security/advisories/{snapshot,exceptions,native-inventory}.json and retry",
+                ),
+                printer,
+            );
+        }
+    };
+
+    let mut values = BTreeMap::new();
+    values.insert("checkOnly".to_string(), report.check_only.to_string());
+    values.insert("changed".to_string(), report.changed.to_string());
+    values.insert("updated".to_string(), report.updated.to_string());
+    values.insert("generatedOn".to_string(), report.generated_on.clone());
+    values.insert(
+        "rustsecRevision".to_string(),
+        report.rustsec_revision.clone(),
+    );
+    values.insert("issueCount".to_string(), report.issues.len().to_string());
+
+    emit_or_mark_rendered(cli, args, "refresh-snapshot", &report, &mut values, || {
+        render_refresh_snapshot_human(&report, args.screen_reader, printer);
+    })?;
+
+    let (disposition, diagnostics) = if !report.issues.is_empty() {
+        (
+            CommandDisposition::OperationFailed,
+            report
+                .issues
+                .iter()
+                .map(|issue| Diagnostic {
+                    code: "maintain.advisory-snapshot-consistency-error".to_string(),
+                    severity: DiagnosticSeverity::Error,
+                    summary: issue.clone(),
+                    detail: None,
+                    span: None,
+                    remediation: Some(
+                        "Resolve native-inventory or exception drift before refreshing snapshot.json"
+                            .to_string(),
+                    ),
+                })
+                .collect(),
+        )
+    } else if report.check_only && report.changed {
+        (
+            CommandDisposition::OperationFailed,
+            vec![Diagnostic {
+                code: "maintain.advisory-snapshot-drift".to_string(),
+                severity: DiagnosticSeverity::Error,
+                summary: format!(
+                    "snapshot.json requires {} metadata updates under --check",
+                    report.changes.len()
+                ),
+                detail: None,
+                span: None,
+                remediation: Some(
+                    "Re-run `aos maintain advisory refresh-snapshot` without --check to write snapshot.json"
+                        .to_string(),
+                ),
+            }],
+        )
+    } else {
+        (CommandDisposition::Success, Vec::new())
+    };
+
+    completion(
+        "advisory-refresh-snapshot",
+        disposition,
+        CommandData {
+            values,
+            ..CommandData::default()
+        },
+        diagnostics,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+async fn run_generate_disposition(
     cli: &Cli,
     args: &MaintainArgs,
     sub: &MaintainAdvisoryGenerateDispositionArgs,
@@ -787,6 +956,15 @@ fn run_generate_disposition(
         None => humantime::format_rfc3339_seconds(SystemTime::now()).to_string(),
     };
 
+    let live_config = sub.live.then(|| {
+        LiveQueryConfig::new(
+            sub.osv_url.as_deref(),
+            sub.ghsa,
+            sub.ghsa_url.as_deref(),
+            &sub.token_env,
+        )
+    });
+
     let report = match generate_disposition(
         &repo,
         &sub.plan,
@@ -796,8 +974,11 @@ fn run_generate_disposition(
         &reviewed_at,
         &sub.authority,
         sub.osv_report.as_deref(),
+        live_config.as_ref(),
         sub.allow_unresolved,
-    ) {
+    )
+    .await
+    {
         Ok(report) => report,
         Err(error) => {
             return operation_failed(
@@ -934,7 +1115,7 @@ fn emit_or_mark_rendered<T: Serialize, F: FnOnce()>(
     Ok(())
 }
 
-fn invalid_invocation(
+pub(super) fn invalid_invocation(
     command: &str,
     code: &str,
     error: &anyhow::Error,
@@ -953,7 +1134,7 @@ fn invalid_invocation(
     )
 }
 
-fn operation_failed(
+pub(super) fn operation_failed(
     cli: &Cli,
     args: &MaintainArgs,
     command: &'static str,
@@ -1007,7 +1188,7 @@ fn operation_failed(
 // Repository & advisory file loading
 // ---------------------------------------------------------------------------
 
-fn locate_repository_root() -> Result<PathBuf> {
+pub(super) fn locate_repository_root() -> Result<PathBuf> {
     let cwd = std::env::current_dir().context("resolving current working directory")?;
     if let Ok(coordinates) = super::inventory::repository_coordinates(&cwd)
         && coordinates.root.join(SNAPSHOT_REL_PATH).is_file()
@@ -1029,7 +1210,7 @@ fn load_cached_discovery(args: &MaintainArgs) -> Option<DiscoverySnapshotV1> {
     store.read_discovery().ok().flatten()
 }
 
-fn load_snapshot(repo: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
+pub(super) fn load_snapshot(repo: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
     let path = repo.join(SNAPSHOT_REL_PATH);
     let bytes =
         fs::read(&path).with_context(|| format!("reading advisory snapshot {}", path.display()))?;
@@ -1048,7 +1229,7 @@ fn load_snapshot(repo: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
     Ok((snapshot, bytes))
 }
 
-fn load_exceptions(repo: &Path) -> Result<AdvisoryExceptionsFile> {
+pub(super) fn load_exceptions(repo: &Path) -> Result<AdvisoryExceptionsFile> {
     let path = repo.join(EXCEPTIONS_REL_PATH);
     let bytes = fs::read(&path)
         .with_context(|| format!("reading advisory exceptions {}", path.display()))?;
@@ -1060,7 +1241,7 @@ fn load_exceptions(repo: &Path) -> Result<AdvisoryExceptionsFile> {
     Ok(file)
 }
 
-fn load_native_inventory(repo: &Path) -> Result<(NativeInventoryFile, Vec<u8>)> {
+pub(super) fn load_native_inventory(repo: &Path) -> Result<(NativeInventoryFile, Vec<u8>)> {
     let path = repo.join(NATIVE_INVENTORY_REL_PATH);
     let bytes = fs::read(&path)
         .with_context(|| format!("reading native advisory inventory {}", path.display()))?;
@@ -2178,12 +2359,160 @@ fn derive_upstream_version(
     obs_meta.strip_prefix(prefix).map(str::to_string)
 }
 
+fn is_lower_hex_sha1(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn refresh_snapshot(
+    repo: &Path,
+    today: CalendarDate,
+    rustsec_rev: Option<&str>,
+    maximum_age_days: Option<i64>,
+    check_only: bool,
+) -> Result<SnapshotRefreshReport> {
+    let (mut snapshot, _) = load_snapshot(repo)?;
+    let exceptions_file = load_exceptions(repo)?;
+    let (inventory, _) = load_native_inventory(repo)?;
+
+    let target_date = today.to_string();
+    let target_rev = match rustsec_rev {
+        Some(rev) => {
+            let trimmed = rev.trim();
+            if !is_lower_hex_sha1(trimmed) {
+                bail!(
+                    "invalid --rustsec-rev {rev:?}: expected a 40-character lowercase hexadecimal Git commit SHA"
+                );
+            }
+            trimmed.to_string()
+        }
+        None => {
+            if !is_lower_hex_sha1(&snapshot.rustsec_revision) {
+                bail!(
+                    "existing snapshot.rustsec_revision {:?} is not a 40-character lowercase hexadecimal Git commit SHA",
+                    snapshot.rustsec_revision
+                );
+            }
+            snapshot.rustsec_revision.clone()
+        }
+    };
+    let target_max_age = match maximum_age_days {
+        Some(days) => {
+            if !(1..=MAX_EXCEPTION_DAYS).contains(&days) {
+                bail!(
+                    "invalid --maximum-age-days {days}: expected an integer between 1 and {MAX_EXCEPTION_DAYS}"
+                );
+            }
+            days
+        }
+        None => snapshot.maximum_age_days,
+    };
+
+    let mut changes = Vec::new();
+    let mut warnings = Vec::new();
+    let mut issues = Vec::new();
+
+    if snapshot.generated_on != target_date {
+        changes.push(SnapshotFieldChange {
+            field: "generated_on".to_string(),
+            previous: snapshot.generated_on.clone(),
+            updated: target_date.clone(),
+        });
+    }
+    let rev_changed = snapshot.rustsec_revision != target_rev;
+    if rev_changed {
+        changes.push(SnapshotFieldChange {
+            field: "rustsec_revision".to_string(),
+            previous: snapshot.rustsec_revision.clone(),
+            updated: target_rev.clone(),
+        });
+        warnings.push(
+            "rustsec_revision changed; update the matching fetchgit hash in tests/advisory-gate/default.nix before running checks.advisories"
+                .to_string(),
+        );
+    }
+    if snapshot.maximum_age_days != target_max_age {
+        changes.push(SnapshotFieldChange {
+            field: "maximum_age_days".to_string(),
+            previous: snapshot.maximum_age_days.to_string(),
+            updated: target_max_age.to_string(),
+        });
+    }
+
+    // Cross-check native inventory integrity & drift.
+    let mut lock_cache = BTreeMap::new();
+    let mut native_coords = BTreeSet::new();
+    for component in &inventory.components {
+        let status = verify_component_integrity(repo, component, &mut lock_cache);
+        if status.issues.is_empty() {
+            native_coords.insert(format!("{}@{}", component.name, component.version));
+        } else {
+            issues.extend(status.issues);
+        }
+    }
+
+    // Warn on native_findings referencing components no longer tracked in native-inventory.json.
+    for finding in &snapshot.native_findings {
+        if !native_coords.contains(&finding.component) {
+            warnings.push(format!(
+                "snapshot native finding {} references {} which is not present in native-inventory.json",
+                finding.id, finding.component
+            ));
+        }
+    }
+
+    // Cross-check exceptions against target generated_on (mirrors hermetic gate bounds).
+    for entry in &exceptions_file.exceptions {
+        let expiry = CalendarDate::parse_iso(&entry.expires_on)?;
+        let remaining = expiry.days_since(today);
+        if remaining < 0 {
+            issues.push(format!(
+                "exception {} for {} expired on {} relative to target snapshot date {today}",
+                entry.id, entry.component, entry.expires_on
+            ));
+        } else if remaining > MAX_EXCEPTION_DAYS {
+            issues.push(format!(
+                "exception {} for {} expires in {remaining} days from {today} (maximum is {MAX_EXCEPTION_DAYS} days)",
+                entry.id, entry.component
+            ));
+        }
+    }
+
+    let changed = !changes.is_empty();
+    let updated = if changed && !check_only && issues.is_empty() {
+        snapshot.generated_on = target_date.clone();
+        snapshot.rustsec_revision = target_rev.clone();
+        snapshot.maximum_age_days = target_max_age;
+        let mut rendered = serde_json::to_string_pretty(&snapshot)
+            .context("serializing refreshed snapshot.json")?;
+        rendered.push('\n');
+        atomic_write_file(&repo.join(SNAPSHOT_REL_PATH), rendered.as_bytes())?;
+        true
+    } else {
+        false
+    };
+
+    Ok(SnapshotRefreshReport {
+        check_only,
+        changed,
+        updated,
+        generated_on: target_date,
+        rustsec_revision: target_rev,
+        maximum_age_days: target_max_age,
+        changes,
+        warnings,
+        issues,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Release advisory-disposition generation & offline verification
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn generate_disposition(
+async fn generate_disposition(
     repo: &Path,
     plan_path: &Path,
     sbom_path: &Path,
@@ -2192,6 +2521,7 @@ fn generate_disposition(
     reviewed_at: &str,
     authority_id: &str,
     osv_report_path: Option<&Path>,
+    live_config: Option<&LiveQueryConfig>,
     allow_unresolved: bool,
 ) -> Result<GenerateDispositionReport> {
     aos_release_format::artifact::require_identifier(
@@ -2303,6 +2633,45 @@ fn generate_disposition(
             name: "osv".to_string(),
             snapshot: osv_digest.to_string(),
         });
+    }
+
+    if let Some(live) = live_config {
+        let sbom_packages = extract_packages_from_sbom_file(sbom_path)?;
+        let live_outcome = query_live_advisories(&sbom_packages, live).await?;
+
+        let evaluated_osv = evaluate_findings_with_exceptions(
+            live_outcome.osv_findings,
+            &exceptions_file.exceptions,
+            today,
+        )?;
+        for finding in &evaluated_osv {
+            if !finding.resolved_by_exception {
+                unresolved.insert(finding.format_unresolved());
+            }
+        }
+        let osv_live_bytes = render_osv_report_bytes(&evaluated_osv)?;
+        sources.push(AdvisorySource {
+            name: "osv-live".to_string(),
+            snapshot: format!("{today}:{}", Sha256Digest::of_bytes(&osv_live_bytes)),
+        });
+
+        if live.query_ghsa {
+            let evaluated_ghsa = evaluate_findings_with_exceptions(
+                live_outcome.ghsa_findings,
+                &exceptions_file.exceptions,
+                today,
+            )?;
+            for finding in &evaluated_ghsa {
+                if !finding.resolved_by_exception {
+                    unresolved.insert(finding.format_unresolved());
+                }
+            }
+            let ghsa_live_bytes = render_osv_report_bytes(&evaluated_ghsa)?;
+            sources.push(AdvisorySource {
+                name: "ghsa-live".to_string(),
+                snapshot: format!("{today}:{}", Sha256Digest::of_bytes(&ghsa_live_bytes)),
+            });
+        }
     }
 
     sources.sort_by(|left, right| left.name.cmp(&right.name));
@@ -2499,11 +2868,11 @@ fn require_utc(value: &str, label: &str) -> Result<SystemTime> {
 // External OSV report parser
 // ---------------------------------------------------------------------------
 
-struct OsvFinding {
-    ecosystem: String,
-    component: String,
-    id: String,
-    aliases: Vec<String>,
+pub(super) struct OsvFinding {
+    pub(super) ecosystem: String,
+    pub(super) component: String,
+    pub(super) id: String,
+    pub(super) aliases: Vec<String>,
 }
 
 impl OsvFinding {
@@ -2516,7 +2885,7 @@ impl OsvFinding {
     }
 }
 
-fn parse_osv_report(bytes: &[u8]) -> Result<Vec<OsvFinding>> {
+pub(super) fn parse_osv_report(bytes: &[u8]) -> Result<Vec<OsvFinding>> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).context("parsing external OSV report JSON")?;
     let object = value
@@ -2634,7 +3003,7 @@ fn parse_osv_report(bytes: &[u8]) -> Result<Vec<OsvFinding>> {
     bail!("unrecognized OSV report structure: expected top-level `results` or `vulnerabilities`");
 }
 
-fn atomic_write_file(destination: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn atomic_write_file(destination: &Path, bytes: &[u8]) -> Result<()> {
     let parent = destination
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -2827,6 +3196,45 @@ fn render_refresh_human(report: &InventoryRefreshReport, _screen_reader: bool, p
     }
     for warning in &report.warnings {
         printer.warning(&escape_terminal(warning, 512));
+    }
+}
+
+fn render_refresh_snapshot_human(
+    report: &SnapshotRefreshReport,
+    _screen_reader: bool,
+    printer: &Printer,
+) {
+    printer.header("AOS Advisory Snapshot Refresh");
+    printer.kv("Target date (UTC)", &report.generated_on);
+    printer.kv("RustSec revision", &report.rustsec_revision);
+    printer.kv("Maximum age (days)", &report.maximum_age_days.to_string());
+
+    if !report.changes.is_empty() {
+        for change in &report.changes {
+            printer.plain(&format!(
+                "  {:<18} {} -> {}",
+                escape_terminal(&change.field, 64),
+                escape_terminal(&change.previous, 128),
+                escape_terminal(&change.updated, 128),
+            ));
+        }
+    }
+
+    for warning in &report.warnings {
+        printer.warning(&escape_terminal(warning, 512));
+    }
+    for issue in &report.issues {
+        printer.error(&escape_terminal(issue, 512));
+    }
+
+    if !report.issues.is_empty() {
+        printer.error("Snapshot consistency check failed; snapshot.json was not modified");
+    } else if !report.changed {
+        printer.success("Advisory snapshot metadata is up to date");
+    } else if report.updated {
+        printer.success("Updated security/advisories/snapshot.json");
+    } else if report.check_only {
+        printer.error("Snapshot changes detected under --check; snapshot.json was not modified");
     }
 }
 
@@ -3451,8 +3859,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn generate_and_verify_disposition_round_trips_canonically() -> Result<()> {
+    #[tokio::test]
+    async fn generate_and_verify_disposition_round_trips_canonically() -> Result<()> {
         let fixture = AdvisoryFixture::new()?;
         let (plan_path, sbom_path, plan_digest, sbom_digest) =
             test_plan_and_sbom(&fixture.root, MAIN_REGISTRY)?;
@@ -3468,8 +3876,10 @@ mod tests {
             "2026-11-30T00:00:00Z",
             "release-security-review",
             None,
+            None,
             false,
-        );
+        )
+        .await;
         assert!(stale_err.is_err());
         assert!(!output_path.exists());
 
@@ -3484,8 +3894,10 @@ mod tests {
             "2026-10-25T00:00:00Z",
             "release-security-review",
             None,
+            None,
             false,
-        )?;
+        )
+        .await?;
         assert_eq!(generated.plan_digest, plan_digest.to_string());
         assert_eq!(generated.sbom_digest, sbom_digest.to_string());
         assert!(generated.unresolved_advisories.is_empty());
@@ -3508,8 +3920,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn unresolved_advisories_fail_closed_unless_allowed_and_tier_enforced() -> Result<()> {
+    #[tokio::test]
+    async fn unresolved_advisories_fail_closed_unless_allowed_and_tier_enforced() -> Result<()> {
         let fixture = AdvisoryFixture::new()?;
         let (prod_plan, sbom_path, _, _) = test_plan_and_sbom(&fixture.root, MAIN_REGISTRY)?;
         let exp_dir = fixture.root.join("exp");
@@ -3548,8 +3960,10 @@ mod tests {
                 "2026-10-25T00:00:00Z",
                 "release-security-review",
                 Some(&osv_path),
+                None,
                 false,
             )
+            .await
             .is_err()
         );
         assert!(!output_path.exists());
@@ -3564,8 +3978,10 @@ mod tests {
             "2026-10-25T00:00:00Z",
             "release-security-review",
             Some(&osv_path),
+            None,
             true,
-        )?;
+        )
+        .await?;
         assert!(draft.draft_with_unresolved);
         assert_eq!(
             draft.unresolved_advisories,
@@ -3592,8 +4008,10 @@ mod tests {
             "2026-10-25T00:00:00Z",
             "release-security-review",
             Some(&osv_path),
+            None,
             true,
-        )?;
+        )
+        .await?;
         let exp_verify = verify_disposition_files(&exp_plan, &exp_sbom, &exp_output);
         assert!(
             exp_verify.valid,
@@ -3607,6 +4025,207 @@ mod tests {
         fs::write(&pretty_path, serde_json::to_vec_pretty(&parsed)?)?;
         assert!(!verify_disposition_files(&exp_plan, &exp_sbom, &pretty_path).valid);
         assert!(!verify_disposition_files(&prod_plan, &exp_sbom, &exp_output).valid);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_snapshot_validates_sha_exceptions_and_writes_cleanly() -> Result<()> {
+        let fixture = AdvisoryFixture::new()?;
+        let new_rev = "1111111111111111111111111111111111111111";
+
+        // Invalid commit SHA fails closed.
+        assert!(
+            refresh_snapshot(
+                &fixture.root,
+                CalendarDate::parse_iso("2026-10-25")?,
+                Some("not-a-sha"),
+                None,
+                true,
+            )
+            .is_err()
+        );
+
+        // --check detects date & rev changes without modifying snapshot.json.
+        let checked = refresh_snapshot(
+            &fixture.root,
+            CalendarDate::parse_iso("2026-10-25")?,
+            Some(new_rev),
+            None,
+            true,
+        )?;
+        assert!(checked.changed);
+        assert!(!checked.updated);
+        assert!(checked.issues.is_empty());
+        assert!(
+            checked
+                .warnings
+                .iter()
+                .any(|w| w.contains("tests/advisory-gate/default.nix"))
+        );
+
+        // Applying refresh updates snapshot.json atomically.
+        let applied = refresh_snapshot(
+            &fixture.root,
+            CalendarDate::parse_iso("2026-10-25")?,
+            Some(new_rev),
+            None,
+            false,
+        )?;
+        assert!(applied.updated);
+        let (reloaded, _) = load_snapshot(&fixture.root)?;
+        assert_eq!(reloaded.generated_on, "2026-10-25");
+        assert_eq!(reloaded.rustsec_revision, new_rev);
+
+        // Target date after an exception's expiry reports consistency issue and refuses write.
+        let conflicted = refresh_snapshot(
+            &fixture.root,
+            CalendarDate::parse_iso("2026-12-20")?,
+            None,
+            None,
+            false,
+        )?;
+        assert!(!conflicted.issues.is_empty());
+        assert!(!conflicted.updated);
+        let (unchanged, _) = load_snapshot(&fixture.root)?;
+        assert_eq!(unchanged.generated_on, "2026-10-25");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generate_disposition_live_merges_osv_and_self_verifies() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let fixture = AdvisoryFixture::new()?;
+        let (plan_path, sbom_path, plan_digest, sbom_digest) =
+            test_plan_and_sbom(&fixture.root, MAIN_REGISTRY)?;
+
+        let report_vuln = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&report_vuln);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let osv_base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = Arc::clone(&flag);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.starts_with("POST /v1/querybatch") {
+                        if flag.load(Ordering::SeqCst) {
+                            serde_json::json!({
+                                "results": [{ "vulns": [{ "id": "OSV-2026-LIVE-1" }] }]
+                            })
+                            .to_string()
+                        } else {
+                            serde_json::json!({ "results": [{}] }).to_string()
+                        }
+                    } else if first.starts_with("GET /v1/vulns/OSV-2026-LIVE-1") {
+                        serde_json::json!({
+                            "id": "OSV-2026-LIVE-1",
+                            "aliases": ["CVE-2026-8888"],
+                            "summary": "Live OSV finding on example@1.0.0",
+                            "database_specific": {"severity": "HIGH"},
+                            "affected": [{
+                                "package": {"name": "example", "ecosystem": "crates.io"},
+                                "ranges": [{"events": [{"fixed": "1.0.1"}]}]
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        let live = LiveQueryConfig::new(Some(&osv_base), false, None, "AOS_GITHUB_READ_TOKEN");
+        let output_path = fixture.root.join("live-disposition.json");
+
+        // 1. Clean live scan generates canonical verified disposition with `osv-live` source.
+        let generated = generate_disposition(
+            &fixture.root,
+            &plan_path,
+            &sbom_path,
+            &output_path,
+            CalendarDate::parse_iso("2026-10-25")?,
+            "2026-10-25T00:00:00Z",
+            "release-security-review",
+            None,
+            Some(&live),
+            false,
+        )
+        .await?;
+        assert_eq!(generated.plan_digest, plan_digest.to_string());
+        assert_eq!(generated.sbom_digest, sbom_digest.to_string());
+        assert!(generated.sources.iter().any(|s| s.name == "osv-live"));
+        let verified = verify_disposition_files(&plan_path, &sbom_path, &output_path);
+        assert!(
+            verified.valid,
+            "unexpected verify error: {:?}",
+            verified.error
+        );
+
+        // 2. Live vulnerability without exception fails closed.
+        report_vuln.store(true, Ordering::SeqCst);
+        let blocked_out = fixture.root.join("blocked-live-disposition.json");
+        assert!(
+            generate_disposition(
+                &fixture.root,
+                &plan_path,
+                &sbom_path,
+                &blocked_out,
+                CalendarDate::parse_iso("2026-10-25")?,
+                "2026-10-25T00:00:00Z",
+                "release-security-review",
+                None,
+                Some(&live),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        assert!(!blocked_out.exists());
+
+        // 3. Adding a bounded exception matching the CVE alias allows generation to pass.
+        fixture.write_exceptions(vec![AdvisoryExceptionFile {
+            id: "CVE-2026-8888".to_string(),
+            component: "example@1.0.0".to_string(),
+            owner: "Security team".to_string(),
+            reason: "Mitigated pending upstream release".to_string(),
+            remediation: "Upgrade example to 1.0.1".to_string(),
+            expires_on: "2026-12-15".to_string(),
+        }])?;
+        let excepted = generate_disposition(
+            &fixture.root,
+            &plan_path,
+            &sbom_path,
+            &blocked_out,
+            CalendarDate::parse_iso("2026-10-25")?,
+            "2026-10-25T00:00:00Z",
+            "release-security-review",
+            None,
+            Some(&live),
+            false,
+        )
+        .await?;
+        assert!(excepted.unresolved_advisories.is_empty());
+        assert!(verify_disposition_files(&plan_path, &sbom_path, &blocked_out).valid);
+
+        server.abort();
         Ok(())
     }
 }

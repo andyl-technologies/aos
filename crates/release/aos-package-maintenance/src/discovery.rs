@@ -725,6 +725,7 @@ mod tests {
                             hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
                             hash_mode: HashMode::Flat,
                             allowed_redirect_hosts: vec!["zlib.net".to_string()],
+                            verification: None,
                         },
                     )]),
                 },
