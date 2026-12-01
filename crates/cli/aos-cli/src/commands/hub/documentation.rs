@@ -13,7 +13,7 @@ use crate::commands::hub::mutation::{
 use crate::commands::hub::output::print_hub_json;
 use crate::commands::input::read_bounded_file;
 use anyhow::{Context as _, Result};
-use aos_cli_ui::output::Printer;
+use aos_cli_ui::output::{OutputMode, Printer};
 use aos_core::Sha256Digest;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 use aos_module_docs::runtime::deployment::{
@@ -51,10 +51,8 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
                 .identity
                 .as_ref()
                 .context("Hub omitted release ability graph identity")?;
-            if print_hub_json(
-                printer,
-                "release_ability_graph",
-                serde_json::json!({
+            if printer.mode() == OutputMode::Json {
+                printer.json(&serde_json::json!({
                     "identity": {
                         "registry_commit": identity.registry_commit,
                         "release": identity.release,
@@ -62,11 +60,10 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
                         "graph_sha256": identity.graph_sha256,
                     },
                     "graph": graph,
-                }),
-            ) {
-                return Ok(());
+                }));
+            } else {
+                print_ability_graph(&graph, identity)?;
             }
-            print_ability_graph(&graph, identity)?;
             Ok(())
         }
         HubDocumentationCmd::Report {
@@ -181,20 +178,20 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
                 accepted.canonical_json == canonical_json,
                 "Hub changed native reporter assertion bytes"
             );
-            let payload = serde_json::json!({
-                "report": report,
-                "authority": accepted.authority,
-                "received_at": accepted.received_at,
-                "expires_at": accepted.expires_at,
-                "live_state_verified": false,
-            });
-            if print_hub_json(printer, "ability_deployment_report", payload.clone()) {
-                return Ok(());
+            if printer.mode() == OutputMode::Json {
+                printer.json(&serde_json::json!({
+                    "report": report,
+                    "authority": accepted.authority,
+                    "receivedAt": accepted.received_at,
+                    "expiresAt": accepted.expires_at,
+                    "liveStateVerified": false,
+                }));
+            } else {
+                printer.success(&format!(
+                    "reported deployment overlay for {deployment} (authority={}, expires_at={})",
+                    accepted.authority, accepted.expires_at
+                ));
             }
-            printer.success(&format!(
-                "reported deployment overlay for {deployment} (authority={}, expires_at={})",
-                accepted.authority, accepted.expires_at
-            ));
             Ok(())
         }
         HubDocumentationCmd::Search {
@@ -597,11 +594,11 @@ fn print_documentation_response(
     response: &hub_types::GetPackageDocumentationResponse,
 ) -> Result<()> {
     let projection = verify_documentation_response(response)?;
-    let document: serde_json::Value = serde_json::from_slice(&response.canonical_json)?;
-    if print_hub_json(printer, "package_documentation", document) {
-        return Ok(());
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::from_slice(&response.canonical_json)?);
+    } else {
+        print!("{}", projection.render_plain());
     }
-    print!("{}", projection.render_plain());
     Ok(())
 }
 

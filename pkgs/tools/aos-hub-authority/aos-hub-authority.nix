@@ -10,6 +10,7 @@
   mkCargoArtifacts,
   mkCargoDummySource,
   aosWorkspaceVendor,
+  libssh2,
   openssl,
   perl,
   pkg-config,
@@ -60,6 +61,7 @@
     OPENSSL_INCLUDE_DIR = "${openssl}/include";
     OPENSSL_NO_VENDOR = "1";
     OPENSSL_STATIC = "0";
+    AOS_LIBSSH2_PREFIX = "${libssh2}";
     LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
     PROTOC = "${buildProtobuf}/bin/protoc";
     AOS_HUB_CONSOLE_JS = "${aos-hub-console-dist}/hub-console.js";
@@ -70,7 +72,7 @@
     family = "aos-hub-authority-native-release";
     targets = ["aos-hub-authority"];
     features = [];
-    nativeInputs = map toString [openssl sqlite buildPkgConfig buildProtobuf aos-hub-console-dist];
+    nativeInputs = map toString [openssl sqlite libssh2 buildPkgConfig buildProtobuf aos-hub-console-dist];
   };
   cargoArtifacts = mkCargoArtifacts {
     pname = "aos-hub-authority-native-artifacts";
@@ -83,7 +85,7 @@
     cargoRoot = "crates";
     cargoFlags = "-p aos-hub-native --bin aos-hub-authority";
     buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf aos-hub-console-dist];
-    runtimeDeps = [openssl sqlite zlib];
+    runtimeDeps = [openssl sqlite libssh2 zlib];
   };
 in
   mkCargoPackage {
@@ -132,7 +134,7 @@ in
 
     buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf];
     # libgit2 still links zlib for compressed Git objects.
-    runtimeDeps = [openssl sqlite zlib];
+    runtimeDeps = [openssl sqlite libssh2 zlib];
 
     # Actual HTTP/persistence tests are qualified separately. Artifact creation
     # alone establishes neither retained-volume ownership nor provider readiness.

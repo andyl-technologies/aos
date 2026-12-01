@@ -72,13 +72,43 @@
     channelKeyId,
     channelSeed,
     endpointId,
-  }:
+  }: let
+    hubRuntimeConfiguration = {
+      aos.security.pki.certificates = [caCertificate];
+      aos.networkPolicy.allowedTCP = [443];
+      aos.registry-hub =
+        fixture.hubSystem.config.aos.registry-hub
+        // {
+          inherit deploymentId externalUrl;
+          listen = "0.0.0.0:443";
+          releaseReceiptKeyId = publicationKeyId;
+          channelReceiptKeyId = channelKeyId;
+          credentials =
+            fixture.hubSystem.config.aos.registry-hub.credentials
+            // {
+              releaseReceiptKey = "release-fleet-publication-seed";
+              channelReceiptKey = "release-fleet-channel-seed";
+              releasePublicationKeys = "release-fleet-publication-keys";
+              qualificationKeys = "release-fleet-qualification-keys";
+              domainProbeSignerManifest = "release-fleet-probe-signers";
+              tlsCertificate = "release-fleet-tls-certificate";
+              tlsPrivateKey = "release-fleet-tls-private-key";
+            };
+        };
+    };
+    hubHostModule = pkgs.writeTextFile {
+      name = "release-pipeline-${deploymentId}-runtime-configuration";
+      destination = "/module.nix";
+      text = "{...}: builtins.fromJSON ${builtins.toJSON (builtins.toJSON hubRuntimeConfiguration)}";
+    };
+  in
     fixture.hubSystem.extendModules {
       modules = [
         ({lib, ...}: {
           aos.registry-hub = {
-            inherit deploymentId externalUrl;
-            listen = "0.0.0.0:443";
+            inherit deploymentId;
+            externalUrl = lib.mkForce externalUrl;
+            listen = lib.mkForce "0.0.0.0:443";
             releaseReceiptKeyId = publicationKeyId;
             channelReceiptKeyId = channelKeyId;
             credentials = {
@@ -91,6 +121,11 @@
               tlsPrivateKey = "release-fleet-tls-private-key";
             };
           };
+          aos.activation.stages.host.configuration = lib.mkForce (
+            lib.remove "${fixture.hubRuntimeModule}/module.nix"
+            fixture.hubSystem.config.aos.activation.stages.host.configuration
+            ++ ["${hubHostModule}/module.nix"]
+          );
           aos.security.pki.certificates = [caCertificate];
           aos.firewall.allowedTCP = [443];
           environment.systemPackages = [releaseTool];
@@ -133,6 +168,13 @@
     channelSeed = "DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw=";
     endpointId = "fleet-production-endpoint";
   };
+  publisherHostModule = pkgs.writeTextFile {
+    name = "release-pipeline-publisher-runtime-configuration";
+    destination = "/module.nix";
+    text = "{...}: builtins.fromJSON ${builtins.toJSON (builtins.toJSON {
+      aos.security.pki.certificates = [caCertificate];
+    })}";
+  };
   publisherSystem = fixture.publisherSystem.extendModules {
     modules = [
       {
@@ -148,6 +190,7 @@
           maxDownloadMiB = lib.mkForce 944;
         };
         aos.security.pki.certificates = [caCertificate];
+        aos.activation.stages.host.configuration = ["${publisherHostModule}/module.nix"];
       }
     ];
   };
@@ -552,7 +595,8 @@ in {
               "--registry andyl/main --version 2026.9.0-rc.1 --release-id aos-2026.9.0-rc.1 "
               f"--images /var/tmp/release-config/images.json --request-only {flags}"
           )
-          status, output = publisher.execute(command + " 2>&1", timeout=300)
+          status, stdout, stderr = publisher.execute(command + " 2>&1", timeout=300)
+          output = (stdout + stderr).decode("utf-8", errors="replace")
           print(output)
           assert (status == 0) == expect_success, output
           return output
@@ -625,7 +669,8 @@ in {
               f"--signed-intent {intent} --approval-key release-evidence-v1={release_key} "
               f"--config {CONFIG} --output {output}"
           )
-          status, printed = publisher.execute(command + " 2>&1", timeout=900)
+          status, stdout, stderr = publisher.execute(command + " 2>&1", timeout=900)
+          printed = (stdout + stderr).decode("utf-8", errors="replace")
           print(printed)
           assert (status == 0) == expect_success, printed
           return printed
@@ -752,7 +797,7 @@ in {
       ))
       assert report["schema_version"] == "aos.release.qualification-report/v1", report
       assert report["destination"] == DESTINATION and report["phase"] == "staging", report
-      assert len(report["evidence"]) == 9, report
+      assert len(report["evidence"]) == 14, report
       assert len(report["claims"]) == 4, report
       assert all(claim["achieved_assurance"] == "A2" and claim["disposition"] == "passed"
                  and claim["environment_digest"] for claim in report["claims"]), report
@@ -765,7 +810,16 @@ in {
       assert rollout_report["destination"] == DESTINATION, rollout_report
       assert rollout_report["phase"] == "rollout", rollout_report
       assert [item["policy_id"] for item in rollout_report["evidence"]] == ["rollout-health"], rollout_report
-      publisher.succeed(f"{CURL} -fsS {PRODUCTION}/andyl/main/channels/candidate/00 >/dev/null")
+      channel_page = publisher.succeed(f"{CURL} -fsS {PRODUCTION}/andyl/main/-/channels/candidate")
+      assert "aos-2026.9.0-rc.1" in channel_page, channel_page
+      channel_rpc = json.loads(publisher.succeed(
+          f"{CURL} -fsS -X POST -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' "
+          f"--data '{{\"slug\":\"andyl/main\",\"name\":\"candidate\"}}' "
+          f"{PRODUCTION}/aos.hub.v1.ChannelService/GetChannel"
+      ))
+      assert channel_rpc["channel"]["name"] == "candidate", channel_rpc
+      assert channel_rpc["channel"]["frontier"] == "aos-2026.9.0-rc.1", channel_rpc
+      assert len(channel_rpc["channel"]["partitions"]) == 256, channel_rpc
 
       # Exercise the new release operational porcelain and bundle-bound
       # journal verification against the live workdir and published artifacts.

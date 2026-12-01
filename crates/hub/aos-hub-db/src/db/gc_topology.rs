@@ -4205,6 +4205,18 @@ impl Database {
         completed_at: i64,
     ) -> Result<()> {
         validate_stable_key(generation_id, "cache GC generation id")?;
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT cutoff_at FROM cache_gc_generations
+                 WHERE cache_id = ?1 AND generation_id = ?2",
+                &vals![cache_id, generation_id],
+            )
+            .await?
+        else {
+            bail!("cache GC generation not found");
+        };
+        let cutoff_at: i64 = row.get(0)?;
         let statements = vec![
             Statement::new(
                 format!(
@@ -4221,6 +4233,7 @@ impl Database {
                      WHERE cache_id = ?1 AND generation_id = ?2),
                    completed_at = ?3
                  WHERE cache_id = ?1 AND generation_id = ?2 AND state = 'building'
+                   AND cutoff_at = ?4
                    AND EXISTS (SELECT 1 FROM cache_gc_state state
                      JOIN cache_gc_policies policy ON policy.cache_id = state.cache_id
                      WHERE state.cache_id = ?1
@@ -4336,10 +4349,10 @@ impl Database {
                      WHERE mark.cache_id = ?1 AND mark.generation_id = ?2
                        AND (referenced.id IS NULL
                          OR referenced_mark.cache_object_id IS NULL))",
-                    staged_seeds = staged_cache_seeds("?1", "cache_gc_generations.cutoff_at"),
-                    staged_closure = staged_store_closure("?1", "cache_gc_generations.cutoff_at"),
+                    staged_seeds = staged_cache_seeds("?1", "?4"),
+                    staged_closure = staged_store_closure("?1", "?4"),
                 ),
-                vals![cache_id, generation_id, completed_at],
+                vals![cache_id, generation_id, completed_at, cutoff_at],
             )
             .expecting(1),
             Statement::new(
@@ -7072,7 +7085,7 @@ impl Database {
                  JOIN cache_gc_state state ON state.cache_id = plan.cache_id
                  JOIN cache_gc_heads head ON head.cache_id = state.cache_id
                  JOIN cache_gc_policies policy ON policy.cache_id = plan.cache_id
-                 WHERE plan.plan_id = ?1 AND plan.applied_at IS NULL
+                 WHERE plan.plan_id = ?1 AND plan.cache_id = ?7 AND plan.applied_at IS NULL
                    AND plan.expires_at > ?5 AND plan.actor_scope_digest = ?3
                    AND plan.confirmation_hash = ?4
                    AND generation.state = 'complete'
@@ -7277,7 +7290,7 @@ impl Database {
                                    AND action.expected_size IS NULL))
                                AND existing.expected_inventory_generation
                                  = action.expected_inventory_generation)))))",
-                    staged_roots = staged_store_closure("plan.cache_id", "?5"),
+                    staged_roots = staged_store_closure("?7", "?5"),
                 ),
                 vals![
                     input.plan_id,
@@ -7285,7 +7298,8 @@ impl Database {
                     input.actor_scope_digest,
                     input.confirmation_hash,
                     input.now,
-                    input.now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS)
+                    input.now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS),
+                    cache_id
                 ],
             )
             .expecting(1),

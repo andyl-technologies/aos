@@ -1825,9 +1825,12 @@ async fn main() -> Result<()> {
                     },
                 );
             }
-            let endpoint = match std::env::var("HUB_DNS_JSON_ENDPOINT") {
-                Ok(value) if !value.trim().is_empty() => value,
-                _ if dev => serve_helpers::spawn_dev_dns_json_stub(supervisor.token()).await?,
+            let (endpoint, dev_loopback_dns) = match std::env::var("HUB_DNS_JSON_ENDPOINT") {
+                Ok(value) if !value.trim().is_empty() => (value, false),
+                _ if dev => (
+                    serve_helpers::spawn_dev_dns_json_stub(supervisor.token()).await?,
+                    true,
+                ),
                 _ => anyhow::bail!("HUB_DNS_JSON_ENDPOINT is required for domain verification"),
             };
             let tls_verifier = aos_hub_service::topology_probe::DomainTlsProbeVerifier::new();
@@ -1856,13 +1859,23 @@ async fn main() -> Result<()> {
                     endpoint.clone(),
                 ),
             ));
-            let mut controller = aos_hub_service::topology_probe::DomainProbeController::new(
-                Arc::clone(&app_state.db),
-                Arc::clone(&route_http),
-                tls_verifier,
-                endpoint,
-                "native-hub",
-            )?;
+            let mut controller = if dev_loopback_dns {
+                aos_hub_service::topology_probe::DomainProbeController::new_dev_loopback(
+                    Arc::clone(&app_state.db),
+                    Arc::clone(&route_http),
+                    tls_verifier,
+                    endpoint,
+                    "native-hub",
+                )?
+            } else {
+                aos_hub_service::topology_probe::DomainProbeController::new(
+                    Arc::clone(&app_state.db),
+                    Arc::clone(&route_http),
+                    tls_verifier,
+                    endpoint,
+                    "native-hub",
+                )?
+            };
             let credential_probe: Arc<
                 dyn aos_hub_service::topology_probe::StorageCredentialProbeProvider,
             > = if let Some((_, _, work)) = &hybrid_runtime {
