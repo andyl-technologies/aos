@@ -17,6 +17,7 @@ use super::copy::{lifetime::Lifetime, stream::Reader};
 use crate::direct_upload::provider_capacity::{self, policy, Class};
 
 mod progress;
+pub(crate) use progress::Settled;
 pub(super) mod raw;
 
 /// Distinguishes legacy forwarding from an installed scoped request.
@@ -169,6 +170,30 @@ impl<'a> Scope<'a> {
     async fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
         self.check()?;
         let seconds = self.remaining()?;
+        progress::run(
+            work,
+            self.stop(seconds),
+            &|| self.check(),
+            worker::Delay::from,
+        )
+        .await
+    }
+
+    /// Runs owned provider work like [`Self::run`], keeping a handled outcome.
+    async fn run_settled<T>(&self, work: impl Future<Output = Result<T>>) -> Result<Settled<T>> {
+        self.check()?;
+        let seconds = self.remaining()?;
+        progress::run_settled(
+            work,
+            self.stop(seconds),
+            &|| self.check(),
+            worker::Delay::from,
+        )
+        .await
+    }
+
+    /// Fails at the original deadline or at the first failed freshness poll.
+    async fn stop<T>(&self, seconds: u64) -> Result<T> {
         let timeout = async {
             worker::Delay::from(Duration::from_secs(seconds)).await;
             anyhow::bail!("configured request original deadline elapsed")
@@ -179,13 +204,10 @@ impl<'a> Scope<'a> {
                 worker::Delay::from(Duration::from_millis(50)).await;
             }
         };
-        let stop = async {
-            futures_util::pin_mut!(timeout, cancellation);
-            match select(timeout, cancellation).await {
-                Either::Left((result, _)) | Either::Right((result, _)) => result,
-            }
-        };
-        progress::run(work, stop, &|| self.check(), worker::Delay::from).await
+        futures_util::pin_mut!(timeout, cancellation);
+        match select(timeout, cancellation).await {
+            Either::Left((result, _)) | Either::Right((result, _)) => result,
+        }
     }
 }
 

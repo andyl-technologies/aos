@@ -100,6 +100,22 @@ impl VisibleReceipt {
 }
 
 impl Head {
+    /// Reports whether every recorded physical effect on this key has settled.
+    ///
+    /// A direct reservation may be admitted or resumed only when no turn is
+    /// pending: only a journaled provider acknowledgement settles a turn, never
+    /// elapsed time, provider HEAD or absence.
+    pub(super) fn direct_effects_settled(&self) -> bool {
+        self.pending.is_none()
+            && self.observation.is_none()
+            && self.copy.is_none()
+            && self.mirror.is_none()
+            && self
+                .stage
+                .as_ref()
+                .is_none_or(|stage| stage.effects_settled())
+    }
+
     /// Checks uncertainty without treating time or provider absence as settlement.
     ///
     /// # Errors
