@@ -99,6 +99,15 @@ Every durable desired-state mutation follows one interaction:
 5. Follow any returned operation to a terminal state.
 6. Reload canonical resource state.
 
+In `aos hub`, every durable mutation exposes this interaction through two
+explicit subcommands:
+
+- `<resource> <action> plan <planning-flags> --idempotency-key <KEY>` creates a
+  reviewed plan and never accepts `--plan-id`, `--confirm-hash`, or `--yes`.
+- `<resource> <action> apply --plan-id <ID> --confirm-hash <HASH> --idempotency-key <KEY> [--yes]`
+  is sealed: it never accepts or requires planning flags and requires interactive
+  confirmation on a TTY or explicit `--yes`.
+
 Stale plans are never silently recomputed during apply. A client may preserve
 the user's draft while requesting a new plan, but it must present the new
 effects for confirmation.
@@ -209,10 +218,11 @@ shortcuts. The sign-in methods themselves are described in
 
 ## CLI authentication and profiles
 
-`aos hub login --hub URL` implements the OAuth 2.0 device authorization grant:
+`aos hub login --hub URL` (or `AOS_HUB`) implements the OAuth 2.0 device
+authorization grant:
 
 1. Request a device and user code.
-2. Display the verification URI and code and optionally open a browser.
+2. Display the verification URI and user code.
 3. Poll the token endpoint at the server-provided interval.
 4. Handle pending, slow-down, denial, and expiry responses.
 5. Store the resulting access JWT and refresh credential for that normalized
@@ -222,11 +232,15 @@ The CLI refreshes an expired access JWT with its refresh credential, which
 rotates on every refresh; their shapes and lifetimes are in
 [tenancy-and-auth.md](tenancy-and-auth.md#credentials). `aos hub logout`
 revokes the refresh-credential family and removes the local profile.
+`aos hub profile {list, show, use, remove}` inspects, switches, and removes
+stored Hub profiles without printing secrets.
 
-Command connection resolution is, in order: explicit `--hub`/`--token`,
-`AOS_HUB`/`AOS_TOKEN`, then the active stored Hub profile. `aos hub whoami`
-shows the resolved origin, principal, credential expiry, memberships, and
-effective grants.
+Command connection resolution selects the origin from explicit `--hub`, then
+`AOS_HUB`, then the active stored profile. Bearer credentials resolve from
+explicit `--token`, then `AOS_HUB_TOKEN`, then `AOS_TOKEN`, and otherwise from
+the stored profile matching the resolved Hub origin (even when another profile
+is active). `aos hub whoami` shows the resolved origin, principal, credential
+expiry, memberships, and effective grants.
 
 Automation that holds an access token exchanges it for an access JWT through
 an explicit token grant: it presents the `aos_` secret as the

@@ -43,6 +43,9 @@ impl HubArgument for str {
 
 /// Resolves the active profile and constructs a client with the selected credentials.
 ///
+/// Precedence is explicit `--token` / `AOS_HUB_TOKEN`, then fallback
+/// `AOS_TOKEN`, then the matching stored Hub profile.
+///
 /// # Errors
 ///
 /// Returns an error if credential resolution or client construction fails.
@@ -50,7 +53,19 @@ pub(super) async fn hub_client<H: HubArgument + ?Sized>(
     hub: &H,
     token: Option<&str>,
 ) -> Result<HubClient> {
-    aos_registry_client::hub_auth::hub_client(hub.as_optional_hub(), token).await
+    let resolved = resolve_token_fallback(token);
+    aos_registry_client::hub_auth::hub_client(hub.as_optional_hub(), resolved.as_deref()).await
+}
+
+fn resolve_token_fallback(token: Option<&str>) -> Option<String> {
+    token
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("AOS_TOKEN")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
 }
 
 /// Resolves the Hub endpoint and credential for one container-admin command.

@@ -22,17 +22,22 @@ in
         name = "check";
         script = ''
           repository="$TMPDIR/repository"
-          mkdir -p "$repository/crates" "$repository/pkgs" "$repository/security/advisories" "$repository/tools" "$repository/tests/advisory-gate"
+          mkdir -p \
+            "$repository/crates" \
+            "$repository/pkgs/security" \
+            "$repository/pkgs/db" \
+            "$repository/pkgs/networking" \
+            "$repository/pkgs/compression" \
+            "$repository/security/advisories" \
+            "$repository/tools" \
+            "$repository/tests/advisory-gate"
           cp -R ${../../crates}/. "$repository/crates/"
-          cp ${../../pkgs/security/openssl.nix} "$repository/pkgs/openssl.nix"
-          cp ${../../pkgs/db/sqlite.nix} "$repository/pkgs/sqlite.nix"
-          cp ${../../pkgs/networking/libssh2.nix} "$repository/pkgs/libssh2.nix"
-          cp ${../../pkgs/compression/zlib.nix} "$repository/pkgs/zlib.nix"
-          mkdir -p "$repository/pkgs/security" "$repository/pkgs/db" "$repository/pkgs/networking" "$repository/pkgs/compression"
-          mv "$repository/pkgs/openssl.nix" "$repository/pkgs/security/openssl.nix"
-          mv "$repository/pkgs/sqlite.nix" "$repository/pkgs/db/sqlite.nix"
-          mv "$repository/pkgs/libssh2.nix" "$repository/pkgs/networking/libssh2.nix"
-          mv "$repository/pkgs/zlib.nix" "$repository/pkgs/compression/zlib.nix"
+          cp ${../../pkgs/security/openssl.nix} "$repository/pkgs/security/openssl.nix"
+          cp ${../../pkgs/db/sqlite.nix} "$repository/pkgs/db/sqlite.nix"
+          cp ${../../pkgs/networking/libssh2.nix} "$repository/pkgs/networking/libssh2.nix"
+          cp ${../../pkgs/networking/libssh2-validate-etm-packet-length.patch} "$repository/pkgs/networking/libssh2-validate-etm-packet-length.patch"
+          cp ${../../pkgs/networking/libssh2-clear-consumed-sftp-response.patch} "$repository/pkgs/networking/libssh2-clear-consumed-sftp-response.patch"
+          cp ${../../pkgs/compression/zlib.nix} "$repository/pkgs/compression/zlib.nix"
           cp ${../../security/advisories/deny.toml} "$repository/security/advisories/deny.toml"
           cp ${../../security/advisories/exceptions.json} "$repository/security/advisories/exceptions.json"
           cp ${../../security/advisories/native-inventory.json} "$repository/security/advisories/native-inventory.json"
@@ -113,6 +118,10 @@ in
           fi
           cargoReports="$cargoReports --cargo-report $report"
 
+          # Run hermetically inside the cached Nix derivation so build results do
+          # not depend on wall-clock time. Live snapshot freshness and exception
+          # expiry against the current UTC date are enforced by
+          # `aos maintain advisory check` (or `tools/advisory-gate.py --today`).
           python3 tools/advisory-gate.py \
             --repository "$repository" \
             --snapshot security/advisories/snapshot.json \
@@ -120,7 +129,7 @@ in
             --native-inventory security/advisories/native-inventory.json \
             --lock crates/Cargo.lock \
             --lock crates/accache/Cargo.lock \
-            --today "$(date -u +%F)" \
+            --hermetic \
             $cargoReports
 
           mkdir -p "$out"

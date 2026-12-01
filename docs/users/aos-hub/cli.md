@@ -48,12 +48,12 @@ installs or updates the Worker application. See the
 
 ## Remote client: `aos hub`
 
-Most changes follow one reviewed plan/apply flow. A planning command prints the
-effects together with a plan ID and confirmation hash; a second command applies
-that exact plan. Depending on the command group, planning is either a `plan`
-subcommand or a `--plan` flag, and applying is either an `apply` subcommand or
-the same command with `--plan-id`, `--confirm-hash`, and `--yes`. Reuse an
-`--idempotency-key` when retrying a request whose response was lost.
+Every durable mutation follows one reviewed plan/apply flow: a `plan`
+subcommand prints the effects together with a plan ID and confirmation hash, and
+a sealed `apply` subcommand applies that exact plan using `--plan-id`,
+`--confirm-hash`, `--idempotency-key`, and `--yes` (or interactive confirmation
+on a TTY). Reuse an `--idempotency-key` when retrying a request whose response
+was lost.
 
 ### Build and sign in
 
@@ -98,9 +98,12 @@ expiry and rotates the stored refresh credential. Sign out and revoke the
 complete refresh-token family with `aos hub logout`; pass `--hub` to remove a
 specific stored origin instead of the active one.
 
-Explicit `--hub` and `--token` values take precedence over `AOS_HUB` and
-`AOS_TOKEN`, which take precedence over the active profile. Public reads may
-still select a Hub explicitly and run without a token.
+Explicit `--hub` takes precedence over `AOS_HUB`, which takes precedence over
+the active profile. Explicit `--token` takes precedence over `AOS_HUB_TOKEN`
+(and `AOS_TOKEN`), which take precedence over the stored profile matching the
+resolved Hub origin. Manage stored profiles across Hubs with
+`aos hub profile {list, show, use, remove}`. Public reads may still select a Hub
+explicitly and run without a token.
 
 For non-interactive bootstrap automation, exchange an administrator-issued
 provisioning secret explicitly. This prints a one-hour access token but does
@@ -219,17 +222,16 @@ deployment can refer directly to one of its R2 bindings; no S3 endpoint or R2
 API token is needed for that provider kind:
 
 ```sh
-aos hub binding create \
+aos hub binding create plan \
   --org acme \
   --name worker-objects \
   --kind deployment-r2 \
   --bucket-binding STORAGE \
-  --plan \
   --idempotency-key plan-worker-objects
 ```
 
-Review the returned effects and apply the exact plan with `--plan-id`,
-`--confirm-hash`, and `--yes`. Use `--kind s3` or `--kind r2` with `--bucket`,
+Review the returned effects and apply the exact plan with
+`aos hub binding create apply --plan-id <id> --confirm-hash <hash> --idempotency-key <key> --yes`. Use `--kind s3` or `--kind r2` with `--bucket`,
 `--endpoint`, `--region`, and `--access` when the Hub reaches storage through
 an HTTP object API, or `--kind local-fs` with an absolute `--root` on a native
 Hub. Credentials are separate purpose-scoped secret-version
@@ -249,7 +251,7 @@ complete initial revision at creation time, including its transport policy and
 the controller location that will verify it:
 
 ```sh
-aos hub network-policy add packages-edge \
+aos hub network-policy add plan packages-edge \
   --kind trusted-ingress \
   --org acme \
   --provider cloudflare \
@@ -257,14 +259,13 @@ aos hub network-policy add packages-edge \
   --listener-id packages-worker \
   --protected-transport required \
   --probe-location cloudflare-worker \
-  --idempotency-key plan-packages-boundary \
-  --plan
+  --idempotency-key plan-packages-boundary
 ```
 
 HTTPS endpoints require an explicit record of where TLS terminates:
 
 ```sh
-aos hub endpoint add https://packages.example.com \
+aos hub endpoint add plan https://packages.example.com \
   --org acme \
   --network-policy instance:public@1 \
   --ingress hub \
@@ -288,10 +289,9 @@ Verify a delivery domain by hostname or stable identity after its endpoint and
 probe signer are configured:
 
 ```sh
-aos hub domain verify packages.example.com \
+aos hub domain verify plan packages.example.com \
   --if-version <domain-resource-version> \
-  --idempotency-key verify-packages-example \
-  --plan
+  --idempotency-key verify-packages-example
 ```
 
 The probe response is signed over the request nonce, hostname, endpoint
@@ -313,9 +313,9 @@ selected for the wrong registry or cache. Deployment settings never synthesize
 routes or advertisements:
 
 ```sh
-aos hub route canonical registry:acme/packages route:packages-public \
+aos hub route canonical plan registry:acme/packages route:packages-public \
   --audience nix_cache \
-  --plan
+  --idempotency-key plan-packages-canonical
 ```
 
 The remote client includes registry, cache, organization, project, binding,
@@ -340,9 +340,9 @@ stable surface-local placement name and reviewed plan:
 
 ```sh
 aos hub placement eviction plan cache:acme/builds primary \
-  --if-version <version> --idempotency-key <key>
-aos hub placement eviction run --plan-id <id> --confirm-hash <hash> \
-  --idempotency-key <key> --yes
+  --if-version <version> --idempotency-key <plan-key>
+aos hub placement eviction apply --plan-id <id> --confirm-hash <hash> \
+  --idempotency-key <apply-key> --yes
 ```
 
 Package and registry producer commands use the same cache upload admission and

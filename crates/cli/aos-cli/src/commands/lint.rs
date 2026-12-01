@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 
+use crate::error::CliError;
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
 
@@ -52,8 +53,11 @@ pub fn run(nix: &NixRunner, printer: &Printer, package: Option<&str>) -> Result<
                 "status": "fail",
                 "error": format!("{err:#}"),
             })) {
-                // Return the error so the exit code is non-zero.
-                return Err(err);
+                // Keep JSON stdout as one checked object; exit with the original code.
+                return Err(CliError::AlreadyReported {
+                    exit_code: crate::error::exit_code(&err),
+                }
+                .into());
             }
 
             printer.error(&format!("Lint failed: {label}"));

@@ -1,10 +1,13 @@
 //! Handles hub cache roots commands and their domain-specific request validation.
 
-use crate::cli::{HubCacheLeaseCmd, HubCacheRootCmd};
-use crate::commands::hub::cache::mutation::cache_plan_mutation;
+use crate::cli::{
+    HubCacheLeaseCmd, HubCacheLeaseRenewCmd, HubCacheLeaseRevokeCmd, HubCacheRootCmd,
+    HubCacheRootCreateCmd, HubCacheRootDeleteCmd,
+};
+use crate::commands::hub::cache::mutation::{apply_cache_mutation, plan_cache_mutation};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_timestamp;
-use crate::commands::hub::mutation::{new_idempotency_key, topology_read};
+use crate::commands::hub::mutation::topology_read;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -51,57 +54,71 @@ pub(super) async fn cache_root(printer: &Printer, command: &HubCacheRootCmd) -> 
             )
             .await
         }
-        HubCacheRootCmd::Create {
-            access,
-            cache,
-            store_hash,
-            reason,
-            lease_until,
-            mutation,
-        } => {
-            cache_plan_mutation::<_, hub_types::RetentionRootResponse>(
-                printer,
-                access,
+        HubCacheRootCmd::Create { command } => match command {
+            HubCacheRootCreateCmd::Plan {
+                request,
                 cache,
-                HubTopologyMethod::PlanCreateManualRetentionRoot,
-                HubTopologyMethod::CreateManualRetentionRoot,
-                &hub_types::PlanManualRetentionRootRequest {
-                    cache_id: cache.clone(),
-                    store_hash: store_hash.clone(),
-                    reason: reason.clone(),
-                    lease_until: lease_until
-                        .as_deref()
-                        .map(|value| parse_timestamp(value, "--lease-until"))
-                        .transpose()?,
-                    idempotency_key: new_idempotency_key(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                },
-                mutation,
-            )
-            .await
-        }
-        HubCacheRootCmd::Delete {
-            access,
-            cache,
-            root_id,
-            mutation,
-        } => {
-            cache_plan_mutation::<_, hub_types::DeleteTopologyResourceResponse>(
-                printer,
-                access,
+                store_hash,
+                reason,
+                lease_until,
+                if_version,
+            } => {
+                plan_cache_mutation(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanCreateManualRetentionRoot,
+                    &hub_types::PlanManualRetentionRootRequest {
+                        cache_id: cache.clone(),
+                        store_hash: store_hash.clone(),
+                        reason: reason.clone(),
+                        lease_until: lease_until
+                            .as_deref()
+                            .map(|value| parse_timestamp(value, "--lease-until"))
+                            .transpose()?,
+                        idempotency_key: request.idempotency_key.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                    },
+                )
+                .await
+            }
+            HubCacheRootCreateCmd::Apply(apply) => {
+                apply_cache_mutation::<hub_types::RetentionRootResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::CreateManualRetentionRoot,
+                )
+                .await
+            }
+        },
+        HubCacheRootCmd::Delete { command } => match command {
+            HubCacheRootDeleteCmd::Plan {
+                request,
                 cache,
-                HubTopologyMethod::PlanDeleteManualRetentionRoot,
-                HubTopologyMethod::DeleteManualRetentionRoot,
-                &hub_types::PlanDeleteManualRetentionRootRequest {
-                    cache_id: cache.clone(),
-                    root_id: root_id.clone(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-            )
-            .await
-        }
+                root_id,
+                if_version,
+            } => {
+                plan_cache_mutation(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanDeleteManualRetentionRoot,
+                    &hub_types::PlanDeleteManualRetentionRootRequest {
+                        cache_id: cache.clone(),
+                        root_id: root_id.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
+            }
+            HubCacheRootDeleteCmd::Apply(apply) => {
+                apply_cache_mutation::<hub_types::DeleteTopologyResourceResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::DeleteManualRetentionRoot,
+                )
+                .await
+            }
+        },
     }
 }
 
@@ -112,52 +129,66 @@ pub(super) async fn cache_root(printer: &Printer, command: &HubCacheRootCmd) -> 
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
 pub(super) async fn cache_lease(printer: &Printer, command: &HubCacheLeaseCmd) -> Result<()> {
     match command {
-        HubCacheLeaseCmd::Renew {
-            access,
-            cache,
-            root_id,
-            expires,
-            mutation,
-        } => {
-            cache_plan_mutation::<_, hub_types::RetentionLeaseResponse>(
-                printer,
-                access,
+        HubCacheLeaseCmd::Renew { command } => match command {
+            HubCacheLeaseRenewCmd::Plan {
+                request,
                 cache,
-                HubTopologyMethod::PlanRenewRetentionLease,
-                HubTopologyMethod::RenewRetentionLease,
-                &hub_types::PlanRetentionLeaseRequest {
-                    cache_id: cache.clone(),
-                    root_id: root_id.clone(),
-                    lease_id: String::new(),
-                    expires_at: Some(parse_timestamp(expires, "--expires")?),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-            )
-            .await
-        }
-        HubCacheLeaseCmd::Revoke {
-            access,
-            cache,
-            lease_id,
-            mutation,
-        } => {
-            cache_plan_mutation::<_, hub_types::RetentionLeaseResponse>(
-                printer,
-                access,
+                root_id,
+                expires,
+                if_version,
+            } => {
+                plan_cache_mutation(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanRenewRetentionLease,
+                    &hub_types::PlanRetentionLeaseRequest {
+                        cache_id: cache.clone(),
+                        root_id: root_id.clone(),
+                        lease_id: String::new(),
+                        expires_at: Some(parse_timestamp(expires, "--expires")?),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
+            }
+            HubCacheLeaseRenewCmd::Apply(apply) => {
+                apply_cache_mutation::<hub_types::RetentionLeaseResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::RenewRetentionLease,
+                )
+                .await
+            }
+        },
+        HubCacheLeaseCmd::Revoke { command } => match command {
+            HubCacheLeaseRevokeCmd::Plan {
+                request,
                 cache,
-                HubTopologyMethod::PlanRevokeRetentionLease,
-                HubTopologyMethod::RevokeRetentionLease,
-                &hub_types::PlanRevokeRetentionLeaseRequest {
-                    cache_id: cache.clone(),
-                    lease_id: lease_id.clone(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-            )
-            .await
-        }
+                lease_id,
+                if_version,
+            } => {
+                plan_cache_mutation(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanRevokeRetentionLease,
+                    &hub_types::PlanRevokeRetentionLeaseRequest {
+                        cache_id: cache.clone(),
+                        lease_id: lease_id.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
+            }
+            HubCacheLeaseRevokeCmd::Apply(apply) => {
+                apply_cache_mutation::<hub_types::RetentionLeaseResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::RevokeRetentionLease,
+                )
+                .await
+            }
+        },
     }
 }

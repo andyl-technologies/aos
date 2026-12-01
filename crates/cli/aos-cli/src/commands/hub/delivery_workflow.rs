@@ -10,7 +10,9 @@ use aos_hub_client::{hub_rpc, hub_types as pb};
 use crate::cli::{HubDeliveryActivationCmd, HubDeliveryCmd, HubReviewedApplyArgs};
 
 use super::client::hub_client;
+use super::input::camel_case_json;
 use super::mutation::{confirm_destructive, topology_read};
+use super::output::print_hub_json;
 use super::route::surface_message;
 
 enum ReviewedStage {
@@ -24,6 +26,14 @@ enum ReviewedStage {
 /// Returns an error for invalid input, unavailable credentials, or a rejected Hub request.
 pub(super) async fn run(printer: &Printer, command: &HubDeliveryCmd) -> Result<()> {
     match command {
+        HubDeliveryCmd::Template => {
+            let template = delivery_intent_template_json();
+            if print_hub_json(printer, "delivery_intent_template", template.clone()) {
+                return Ok(());
+            }
+            printer.plain(&serde_json::to_string_pretty(&template)?);
+            Ok(())
+        }
         HubDeliveryCmd::Plan {
             request,
             intent_file,
@@ -155,6 +165,22 @@ async fn apply_reviewed(
     }
 }
 
+fn delivery_intent_template_json() -> serde_json::Value {
+    serde_json::json!({
+        "surface": { "cacheSlug": "acme/builds" },
+        "ownerScopeKey": "org:0123456789abcdef0123456789abcdef",
+        "existingEndpoint": {
+            "endpointId": "delivery-endpoint:builds-cdn",
+            "generation": "1"
+        },
+        "placementName": "primary",
+        "clientBasePath": "/",
+        "accessPolicy": { "public": true },
+        "capabilities": { "servesCache": true },
+        "audiences": ["nix_cache"]
+    })
+}
+
 fn read_intent(path: &Path) -> Result<pb::DeliveryDestinationIntent> {
     const MAX_BYTES: u64 = 1024 * 1024;
     let file = std::fs::File::open(path)
@@ -165,6 +191,45 @@ fn read_intent(path: &Path) -> Result<pb::DeliveryDestinationIntent> {
         bytes.len() as u64 <= MAX_BYTES,
         "delivery intent exceeds 1 MiB"
     );
-    serde_json::from_slice(&bytes)
+    parse_intent_bytes(&bytes)
         .with_context(|| format!("decoding delivery intent {}", path.display()))
+}
+
+fn parse_intent_bytes(bytes: &[u8]) -> Result<pb::DeliveryDestinationIntent> {
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    let normalized = camel_case_json(raw)?;
+    Ok(serde_json::from_value(normalized)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_intent_accepts_snake_case_and_camel_case_keys() {
+        let snake = br#"{
+          "surface": { "cache_slug": "acme/builds" },
+          "owner_scope_key": "org:0123456789abcdef0123456789abcdef",
+          "existing_endpoint": {
+            "endpoint_id": "delivery-endpoint:builds-cdn",
+            "generation": "1"
+          },
+          "placement_name": "primary",
+          "client_base_path": "/",
+          "access_policy": { "public": true },
+          "capabilities": { "serves_cache": true },
+          "audiences": ["nix_cache"]
+        }"#;
+        let parsed = parse_intent_bytes(snake).unwrap();
+        assert_eq!(
+            parsed.owner_scope_key,
+            "org:0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(parsed.placement_name, "primary");
+        assert_eq!(parsed.audiences, vec!["nix_cache"]);
+
+        let template_bytes = serde_json::to_vec(&delivery_intent_template_json()).unwrap();
+        let template_parsed = parse_intent_bytes(&template_bytes).unwrap();
+        assert_eq!(template_parsed.placement_name, "primary");
+    }
 }

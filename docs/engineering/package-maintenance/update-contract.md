@@ -121,9 +121,9 @@ origin or path structure.
 Artifact slots declare derived fixed-output inputs. Each lists the source or
 artifact it is built from and a materializer of kind `cargo-deps`,
 `cargo-vendor`, `go-modules`, `npm-deps`, or `bazel-deps`, with its source
-root, patches, and builder. Generated repository outputs, such as a rewritten
-`Cargo.lock` or npm lock file, declare their format and transformation so they
-can be compare-and-swap edited like other literals.
+root, patches, and builder. The schema also reserves `outputs` for generated
+repository lockfiles; the local controller currently fails closed if an
+artifact declares non-empty `outputs` until a typed generator supports it.
 
 ## Constructors
 

@@ -1,9 +1,11 @@
-//! `aos show` — display a package's metadata.
+//! `aos show` (alias `aos describe`) — display repository summary or package metadata.
 //!
-//! Evaluates package metadata, the native deployment envelope, and generated
-//! module documentation. JSON includes `deployment` and `documentation` beside
-//! the ordinary metadata; text summarizes their typed declarations. This local
-//! evaluation does not authenticate a publication or inspect live execution.
+//! With a package name, evaluates package metadata, the native deployment
+//! envelope, and generated module documentation. JSON includes `deployment`
+//! and `documentation` beside the ordinary metadata; text summarizes their
+//! typed declarations. With no package name, prints a repository summary
+//! (root path, git commit/branch/dirty state, package count, and optional
+//! repository version when exported by `default.nix`).
 
 use anyhow::{Context, Result};
 use aos_deployment_format::model::Envelope;
@@ -11,6 +13,66 @@ use aos_module_docs::runtime::RuntimeDocument;
 
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
+
+/// `aos show` (no package argument) — display repository summary.
+///
+/// Every probe (git status, Nix package count, optional repository version)
+/// degrades gracefully instead of fabricating a hardcoded version string.
+///
+/// # Errors
+///
+/// Currently infallible in practice — all probes degrade cleanly on failure;
+/// the `Result` only propagates output plumbing errors.
+pub fn run_repo_summary(nix: &NixRunner, printer: &Printer) -> Result<()> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| nix.root().to_path_buf());
+    let (commit, branch, git_dirty) = aos_registry_authoring::local_git_info(&cwd);
+    let git_commit = commit.unwrap_or_else(|| "unknown".to_string());
+    let git_branch = branch.unwrap_or_else(|| "unknown".to_string());
+
+    // Count packages via attrNames so we do not force every derivation to JSON.
+    let pkg_count = serde_json::to_string(&nix.root().to_string_lossy())
+        .ok()
+        .and_then(|root| {
+            let expr = format!(
+                "builtins.length (builtins.attrNames ((import (builtins.toPath {root}) {{}}).pkgs))"
+            );
+            nix.eval_expr_json(&expr).ok()
+        })
+        .and_then(|v| v.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    // Read version only when exported by default.nix; never fabricate "0.1.0".
+    let version = nix
+        .eval_str("version")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+
+    if printer.json_if_active(&serde_json::json!({
+        "version": version,
+        "git_commit": git_commit,
+        "git_branch": git_branch,
+        "git_dirty": git_dirty,
+        "package_count": pkg_count,
+        "root": nix.root().to_string_lossy(),
+    })) {
+        return Ok(());
+    }
+
+    printer.header("AOS Repository");
+    if let Some(version) = &version {
+        printer.kv("Version", version);
+    }
+    printer.kv("Root", &nix.root().to_string_lossy());
+    printer.kv("Git commit", &git_commit);
+    printer.kv("Git branch", &git_branch);
+    if git_dirty {
+        printer.kv("Git status", "dirty (uncommitted changes)");
+    }
+    printer.kv("Packages", &pkg_count);
+
+    Ok(())
+}
 
 /// `aos show <package>` — display package metadata.
 ///

@@ -35,7 +35,7 @@ use super::evidence::{self, EvidenceScope};
 use super::observe::{self, Observation};
 use super::planner::DestinationFacts;
 use super::workdir::{self, Phase};
-use super::{Session, keys, status};
+use super::{Session, confirm_action, keys, status};
 use crate::cli::ReleaseReviewArgs;
 
 /// Public authority identity carried by completion decisions.
@@ -58,12 +58,13 @@ pub(super) enum Pending {
     },
 }
 
-/// Signs the pending decision with the configured reviewer key.
+/// Inspects or signs the pending decision with the configured reviewer key.
 ///
 /// # Errors
-/// Returns an error when nothing awaits this reviewer, the reviewer key is
-/// not a configured release-evidence key, the signer fails, or the output
-/// already exists.
+/// Returns an error when nothing awaits this reviewer, `--to` or `--phase` is
+/// invalid, confirmation is declined or missing `--yes` on a non-TTY (unless
+/// `--dry-run`), the reviewer key is not a configured release-evidence key,
+/// the signer fails, or the output already exists.
 pub(super) async fn run(args: &ReleaseReviewArgs, printer: &Printer) -> Result<()> {
     if args.reject
         && args
@@ -73,11 +74,32 @@ pub(super) async fn run(args: &ReleaseReviewArgs, printer: &Printer) -> Result<(
     {
         bail!("--reject requires --reason TEXT");
     }
-    let session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+    let phase_filter = args.phase.as_deref().map(Phase::parse).transpose()?;
+    let session = if args.dry_run {
+        Session::open_read_only(args.config.as_deref(), args.work.as_deref())?
+    } else {
+        Session::open(args.config.as_deref(), args.work.as_deref())?
+    };
+    if let Some(to) = args.to.as_deref() {
+        session.destination(to)?;
+    }
     let observation = observe::release(&session)?;
     let key = evidence::reviewer_key(&session.config)?;
-    let pending = find_pending(&session, &observation, &key.key_id)?
-        .with_context(|| format!("nothing awaits review by {}", key.key_id))?;
+    let pending = find_pending(
+        &session,
+        &observation,
+        &key.key_id,
+        args.to.as_deref(),
+        phase_filter,
+    )?
+    .with_context(|| match (&args.to, phase_filter) {
+        (Some(to), Some(phase)) => {
+            format!("nothing awaits review by {} for {to} ({phase})", key.key_id)
+        }
+        (Some(to), None) => format!("nothing awaits review by {} for {to}", key.key_id),
+        (None, Some(phase)) => format!("nothing awaits review by {} at {phase}", key.key_id),
+        (None, None) => format!("nothing awaits review by {}", key.key_id),
+    })?;
     match pending {
         Pending::Report { destination, phase } => {
             review_report(&session, &destination, phase, args, printer).await
@@ -88,21 +110,29 @@ pub(super) async fn run(args: &ReleaseReviewArgs, printer: &Printer) -> Result<(
                     "completion decisions are approvals only; withhold approval and record the reason in the operator log"
                 );
             }
-            approve_completion(&session, &observation, &destination, printer).await
+            approve_completion(&session, &observation, &destination, args, printer).await
         }
     }
 }
 
-/// Finds the first decision `key_id` can sign.
+/// Finds the first decision `key_id` can sign matching optional `to` and `phase` filters.
 fn find_pending(
     session: &Session,
     observation: &Observation,
     key_id: &str,
+    to_filter: Option<&str>,
+    phase_filter: Option<Phase>,
 ) -> Result<Option<Pending>> {
     let plan_digest = Sha256Digest::of_bytes(&session.plan_bytes);
     for destination in status::ordered(&session.plan.destinations) {
+        if to_filter.is_some_and(|wanted| wanted != destination.name) {
+            continue;
+        }
         let facts = observe::destination(session, observation, destination)?;
         for (phase, phase_facts) in &facts.phases {
+            if phase_filter.is_some_and(|wanted| wanted != *phase) {
+                continue;
+            }
             let collected = phase_facts.prepared && !phase_facts.signed && !phase_facts.rejected;
             if !collected || phase_facts.accepted_reviews >= facts.review_threshold {
                 continue;
@@ -125,7 +155,10 @@ fn find_pending(
                 }));
             }
         }
-        if awaits_completion(&facts) && !approved_by(session, observation, destination, key_id)? {
+        if phase_filter.is_none()
+            && awaits_completion(&facts)
+            && !approved_by(session, observation, destination, key_id)?
+        {
             return Ok(Some(Pending::Completion {
                 destination: destination.name.clone(),
             }));
@@ -189,9 +222,46 @@ async fn review_report(
     let plan_digest = Sha256Digest::of_bytes(&session.plan_bytes);
     let report_digest = Sha256Digest::of_bytes(&report_bytes);
 
-    for line in report_summary(destination, phase, plan_digest, report_digest, &report) {
-        printer.plain(&line);
+    let lines = report_summary(destination, phase, plan_digest, report_digest, &report);
+    if args.dry_run {
+        if printer.json_if_active(&serde_json::json!({
+            "schema_version": "aos.release.porcelain-review/v1",
+            "kind": "qualification-review",
+            "release_id": session.plan.release_id,
+            "destination": destination,
+            "phase": phase.directory_name(),
+            "plan_digest": plan_digest,
+            "report_digest": report_digest,
+            "reviewer_key_id": key.key_id,
+            "accepted": !args.reject,
+            "reason": args.reason.as_deref().filter(|_| args.reject),
+            "dry_run": true,
+            "signed": false,
+            "output": serde_json::Value::Null,
+            "claims": report.claims,
+        })) {
+            return Ok(());
+        }
+        for line in &lines {
+            printer.plain(line);
+        }
+        printer.info(&format!(
+            "Dry run: would {} the {phase} report of {destination} as {}; nothing was signed",
+            if args.reject { "reject" } else { "approve" },
+            key.key_id
+        ));
+        return Ok(());
     }
+
+    for line in &lines {
+        printer.plain(line);
+    }
+    let verb = if args.reject { "rejection" } else { "approval" };
+    confirm_action(
+        &format!("Sign {verb} for {destination} ({phase}) as {}?", key.key_id),
+        args.yes,
+        "sign review",
+    )?;
 
     let review = QualificationReview {
         schema_version: QUALIFICATION_REVIEW.to_owned(),
@@ -224,11 +294,29 @@ async fn review_report(
         )?;
     }
     workdir::write_new_file(&output, &signed)?;
+    let relative_output = session.work.relative(&output);
+    if printer.json_if_active(&serde_json::json!({
+        "schema_version": "aos.release.porcelain-review/v1",
+        "kind": "qualification-review",
+        "release_id": session.plan.release_id,
+        "destination": destination,
+        "phase": phase.directory_name(),
+        "plan_digest": plan_digest,
+        "report_digest": report_digest,
+        "reviewer_key_id": key.key_id,
+        "accepted": !args.reject,
+        "reason": args.reason.as_deref().filter(|_| args.reject),
+        "dry_run": false,
+        "signed": true,
+        "output": relative_output,
+        "claims": report.claims,
+    })) {
+        return Ok(());
+    }
     printer.success(&format!(
-        "{} the {phase} report of {destination} as {}; wrote {}",
+        "{} the {phase} report of {destination} as {}; wrote {relative_output}",
         if args.reject { "Rejected" } else { "Approved" },
         key.key_id,
-        session.work.relative(&output)
     ));
     Ok(())
 }
@@ -270,11 +358,12 @@ pub(super) fn report_summary(
     lines
 }
 
-/// Signs the completion decision of a destination.
+/// Inspects or signs the completion decision of a destination.
 async fn approve_completion(
     session: &Session,
     observation: &Observation,
     destination: &str,
+    args: &ReleaseReviewArgs,
     printer: &Printer,
 ) -> Result<()> {
     let config = &session.config;
@@ -338,6 +427,42 @@ async fn approve_completion(
     };
     decision.validate()?;
 
+    if args.dry_run {
+        if printer.json_if_active(&serde_json::json!({
+            "schema_version": "aos.release.porcelain-review/v1",
+            "kind": "completion-approval",
+            "release_id": plan.release_id,
+            "destination": destination,
+            "reviewer_key_id": key.key_id,
+            "publication_receipt_digest": decision.production_receipt_digest,
+            "channel_receipt_digests": decision.channel_receipt_digests,
+            "retention_policy_id": decision.retention_policy_id,
+            "retention_policy_digest": decision.retention_policy_digest,
+            "dry_run": true,
+            "signed": false,
+            "output": serde_json::Value::Null,
+        })) {
+            return Ok(());
+        }
+        printer.plain(&format!("Destination: {destination}"));
+        printer.plain(&format!(
+            "Publication receipt: {}",
+            decision.production_receipt_digest
+        ));
+        for digest in &decision.channel_receipt_digests {
+            printer.plain(&format!("Channel receipt: {digest}"));
+        }
+        printer.plain(&format!(
+            "Retention policy: {} {}",
+            decision.retention_policy_id, decision.retention_policy_digest
+        ));
+        printer.info(&format!(
+            "Dry run: would approve completion of {destination} as {}; nothing was signed",
+            key.key_id
+        ));
+        return Ok(());
+    }
+
     printer.plain(&format!("Destination: {destination}"));
     printer.plain(&format!(
         "Publication receipt: {}",
@@ -351,6 +476,15 @@ async fn approve_completion(
         decision.retention_policy_id, decision.retention_policy_digest
     ));
     printer.plain("Approving affirms corresponding-source retention and operational handoff.");
+
+    confirm_action(
+        &format!(
+            "Sign completion approval for {destination} as {}?",
+            key.key_id
+        ),
+        args.yes,
+        "sign completion approval",
+    )?;
 
     let provider_revision = keys::provider_revision(plan, SignerRole::ReleaseEvidence)?;
     let signed = evidence::sign(
@@ -370,10 +504,26 @@ async fn approve_completion(
     .await?;
     let output = session.work.completion_approval(destination, &key.key_id);
     workdir::write_new_file(&output, &signed)?;
+    let relative_output = session.work.relative(&output);
+    if printer.json_if_active(&serde_json::json!({
+        "schema_version": "aos.release.porcelain-review/v1",
+        "kind": "completion-approval",
+        "release_id": plan.release_id,
+        "destination": destination,
+        "reviewer_key_id": key.key_id,
+        "publication_receipt_digest": decision.production_receipt_digest,
+        "channel_receipt_digests": decision.channel_receipt_digests,
+        "retention_policy_id": decision.retention_policy_id,
+        "retention_policy_digest": decision.retention_policy_digest,
+        "dry_run": false,
+        "signed": true,
+        "output": relative_output,
+    })) {
+        return Ok(());
+    }
     printer.success(&format!(
-        "Approved completion of {destination} as {}; wrote {}",
+        "Approved completion of {destination} as {}; wrote {relative_output}",
         key.key_id,
-        session.work.relative(&output)
     ));
     Ok(())
 }

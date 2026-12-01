@@ -18,7 +18,7 @@ use aos_nix::NixCli;
 
 use crate::backend::CacheBackend;
 use crate::bandwidth;
-use crate::compress::streaming_import;
+use crate::compress::streaming_import_with_buffer_size;
 use crate::resolve::resolve_installables;
 
 /// Downloads and imports all closure paths missing from the local store.
@@ -143,14 +143,16 @@ pub async fn run_pull(
         .try_collect::<Vec<_>>()
         .await?;
 
+    let buffer_size = backend.transfer_options().buffer_size;
     for (ni, nar_compressed) in downloads {
-        streaming_import(
+        streaming_import_with_buffer_size(
             &nix,
             &nar_compressed,
             &ni.compression,
             &ni.store_path,
             &ni.references,
             ni.deriver.as_deref(),
+            buffer_size,
         )?;
 
         // Verify the import succeeded.

@@ -1,11 +1,12 @@
 //! Handles hub cache population commands and their domain-specific request validation.
 
-use crate::cli::{HubCacheCoverageCmd, HubCachePopulationCmd, HubMutationArgs, HubOperationArgs};
-use crate::commands::hub::cache::mutation::cache_plan_mutation;
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::{
-    new_idempotency_key, required_plan_version, topology_operation_mutation, topology_read,
+use crate::cli::{
+    HubCacheCoverageCmd, HubCacheCoverageOperationCmd, HubCachePopulationCmd,
+    HubCachePopulationRemoveCmd, HubCachePopulationRunCmd, HubCachePopulationSetCmd,
 };
+use crate::commands::hub::cache::mutation::{apply_cache_mutation, plan_cache_mutation};
+use crate::commands::hub::client::hub_client;
+use crate::commands::hub::mutation::{topology_operation_apply, topology_plan, topology_read};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{HubRpc, hub_rpc as HubTopologyMethod, hub_types};
@@ -38,92 +39,116 @@ pub(super) async fn cache_population(
             )
             .await
         }
-        HubCachePopulationCmd::Set {
-            access,
-            cache,
-            registry,
-            trigger,
-            required,
-            best_effort: _,
-            placement_policy,
-            validation_gate,
-            mutation,
-        } => {
-            cache_plan_mutation::<_, hub_types::PopulationTargetResponse>(
-                printer,
-                access,
+        HubCachePopulationCmd::Set { command } => match command {
+            HubCachePopulationSetCmd::Plan {
+                request,
                 cache,
-                HubTopologyMethod::PlanSetPopulationTarget,
-                HubTopologyMethod::SetPopulationTarget,
-                &hub_types::PlanPopulationTargetRequest {
-                    cache_id: cache.clone(),
-                    registry_id: registry.clone(),
-                    desired: Some(hub_types::PopulationTargetSpec {
-                        trigger: trigger.clone(),
-                        required: *required,
-                        placement_policy_revision_id: placement_policy.clone().unwrap_or_default(),
-                        validation_gate: validation_gate
-                            .clone()
-                            .unwrap_or_else(|| "integrity".into()),
-                    }),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-            )
-            .await
-        }
-        HubCachePopulationCmd::Run {
-            access,
-            cache,
-            registry,
-            release,
-            mutation,
-            operation,
-        } => {
-            if mutation.plan_id.is_none() {
-                required_plan_version(mutation, "population run")?;
+                registry,
+                trigger,
+                required,
+                best_effort: _,
+                placement_policy,
+                validation_gate,
+                if_version,
+            } => {
+                plan_cache_mutation(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanSetPopulationTarget,
+                    &hub_types::PlanPopulationTargetRequest {
+                        cache_id: cache.clone(),
+                        registry_id: registry.clone(),
+                        desired: Some(hub_types::PopulationTargetSpec {
+                            trigger: trigger.clone(),
+                            required: *required,
+                            placement_policy_revision_id: placement_policy
+                                .clone()
+                                .unwrap_or_default(),
+                            validation_gate: validation_gate
+                                .clone()
+                                .unwrap_or_else(|| "integrity".into()),
+                        }),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
             }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_operation_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanRunPopulation,
-                HubTopologyMethod::RunPopulation,
-                &hub_types::PlanRunPopulationRequest {
-                    cache_id: cache.clone(),
-                    registry_id: registry.clone(),
-                    release_tag: release.clone(),
-                    idempotency_key: new_idempotency_key(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                },
-                mutation,
-                operation,
-            )
-            .await
-        }
-        HubCachePopulationCmd::Remove {
-            access,
-            cache,
-            registry,
-            mutation,
-        } => {
-            cache_plan_mutation::<_, hub_types::DeleteTopologyResourceResponse>(
-                printer,
-                access,
+            HubCachePopulationSetCmd::Apply(apply) => {
+                apply_cache_mutation::<hub_types::PopulationTargetResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::SetPopulationTarget,
+                )
+                .await
+            }
+        },
+        HubCachePopulationCmd::Run { command } => match command {
+            HubCachePopulationRunCmd::Plan {
+                request,
                 cache,
-                HubTopologyMethod::PlanDeletePopulationTarget,
-                HubTopologyMethod::DeletePopulationTarget,
-                &hub_types::PlanDeletePopulationTargetRequest {
-                    cache_id: cache.clone(),
-                    registry_id: registry.clone(),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-            )
-            .await
-        }
+                registry,
+                release,
+                if_version,
+            } => {
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "population run requires a non-empty --if-version"
+                );
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanRunPopulation,
+                    &hub_types::PlanRunPopulationRequest {
+                        cache_id: cache.clone(),
+                        registry_id: registry.clone(),
+                        release_tag: release.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        expected_resource_version: if_version.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubCachePopulationRunCmd::Apply(apply) => {
+                let client =
+                    hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref())
+                        .await?;
+                topology_operation_apply(printer, &client, HubTopologyMethod::RunPopulation, apply)
+                    .await
+            }
+        },
+        HubCachePopulationCmd::Remove { command } => match command {
+            HubCachePopulationRemoveCmd::Plan {
+                request,
+                cache,
+                registry,
+                if_version,
+            } => {
+                plan_cache_mutation(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanDeletePopulationTarget,
+                    &hub_types::PlanDeletePopulationTargetRequest {
+                        cache_id: cache.clone(),
+                        registry_id: registry.clone(),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
+            }
+            HubCachePopulationRemoveCmd::Apply(apply) => {
+                apply_cache_mutation::<hub_types::DeleteTopologyResourceResponse>(
+                    printer,
+                    apply,
+                    HubTopologyMethod::DeletePopulationTarget,
+                )
+                .await
+            }
+        },
     }
 }
 
@@ -151,41 +176,21 @@ pub(super) async fn cache_coverage(printer: &Printer, command: &HubCacheCoverage
             )
             .await
         }
-        HubCacheCoverageCmd::Validate {
-            access,
-            cache,
-            registry,
-            mutation,
-            operation,
-        } => {
+        HubCacheCoverageCmd::Validate { command } => {
             run_coverage_operation(
                 printer,
-                access,
-                cache,
-                registry.as_deref(),
+                command,
                 HubTopologyMethod::PlanRunCoverageValidation,
                 HubTopologyMethod::RunCoverageValidation,
-                mutation,
-                operation,
             )
             .await
         }
-        HubCacheCoverageCmd::Repair {
-            access,
-            cache,
-            registry,
-            mutation,
-            operation,
-        } => {
+        HubCacheCoverageCmd::Repair { command } => {
             run_coverage_operation(
                 printer,
-                access,
-                cache,
-                registry.as_deref(),
+                command,
                 HubTopologyMethod::PlanRunCoverageRepair,
                 HubTopologyMethod::RunCoverageRepair,
-                mutation,
-                operation,
             )
             .await
         }
@@ -194,9 +199,7 @@ pub(super) async fn cache_coverage(printer: &Printer, command: &HubCacheCoverage
 
 async fn run_coverage_operation(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
-    cache: &str,
-    registry: Option<&str>,
+    command: &HubCacheCoverageOperationCmd,
     plan_method: impl HubRpc<
         Request = hub_types::PlanCoverageOperationRequest,
         Response = hub_types::TopologyPlanResponse,
@@ -204,27 +207,38 @@ async fn run_coverage_operation(
     apply_method: impl HubRpc<
         Request = hub_types::ApplyTopologyPlanRequest,
         Response = hub_types::OperationResponse,
-    > + Copy,
-    mutation: &HubMutationArgs,
-    operation: &HubOperationArgs,
+    >,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    if mutation.plan_id.is_none() {
-        required_plan_version(mutation, "coverage operation")?;
+    match command {
+        HubCacheCoverageOperationCmd::Plan {
+            request,
+            cache,
+            registry,
+            if_version,
+        } => {
+            anyhow::ensure!(
+                !if_version.is_empty(),
+                "coverage operation requires a non-empty --if-version"
+            );
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            topology_plan(
+                printer,
+                &client,
+                plan_method,
+                &hub_types::PlanCoverageOperationRequest {
+                    cache_id: cache.clone(),
+                    registry_id: registry.clone().unwrap_or_default(),
+                    expected_resource_version: if_version.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubCacheCoverageOperationCmd::Apply(apply) => {
+            let client =
+                hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref()).await?;
+            topology_operation_apply(printer, &client, apply_method, apply).await
+        }
     }
-    topology_operation_mutation(
-        printer,
-        &client,
-        plan_method,
-        apply_method,
-        &hub_types::PlanCoverageOperationRequest {
-            cache_id: cache.into(),
-            registry_id: registry.unwrap_or_default().into(),
-            expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-            idempotency_key: new_idempotency_key(),
-        },
-        mutation,
-        operation,
-    )
-    .await
 }

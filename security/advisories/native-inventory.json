@@ -24,10 +24,12 @@
       "patches": [
         {
           "identity": "aos/validate-etm-packet-length",
+          "path": "pkgs/networking/libssh2-validate-etm-packet-length.patch",
           "sha256": "919563254dfcf57cc4679d6833809259f105dada15ca09e5671537d6090a29ec"
         },
         {
           "identity": "libssh2/5e4776146552d898b9c0e1b313cd093fa8dc92d0",
+          "path": "pkgs/networking/libssh2-clear-consumed-sftp-response.patch",
           "sha256": "e9ab6237b611d1804cef2fdc86e2605fd10d0abf9feec4734294b91db4afc565"
         }
       ]

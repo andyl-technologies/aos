@@ -298,8 +298,9 @@ read-back, or the staging-before-production order.
 
 The plan references each accepted override by digest, so an override changes
 the plan digest: an emergency is planned as such, before any build. A plan that
-references an override may also select a reviewed `dplecki/hotfix-*` source
-branch; see [generate the plan](release-step-commands.md#generate-the-plan). An
+references an override may also select a reviewed `<prefix>hotfix-*` source
+branch using the configured maintainer branch prefix; see
+[generate the plan](release-step-commands.md#generate-the-plan). An
 override offered after the release is built is rejected; start a new release
 instead.
 

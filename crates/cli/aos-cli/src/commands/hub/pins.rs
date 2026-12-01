@@ -1,15 +1,22 @@
-//! Validates versioned pin-resolution documents supplied with reviewed mutations.
+//! Validates versioned pin-resolution documents supplied with reviewed mutations
+//! and prints starter templates.
 //!
-//! The JSON document carries a `schemaVersion` and a list of `resolutions`:
+//! Documents may use either `camelCase` or `snake_case` keys:
 //!
 //! ```json
 //! {"schemaVersion":"aos.hub.pin-resolutions.v1","resolutions":[]}
 //! ```
 
-use crate::cli::HubMutationArgs;
+use std::path::Path;
+
 use anyhow::{Context as _, Result};
+use aos_cli_ui::output::Printer;
 use aos_hub_client::hub_types;
 use serde::Deserialize;
+
+use crate::cli::HubPinResolutionCmd;
+use crate::commands::hub::input::camel_case_json;
+use crate::commands::hub::output::print_hub_json;
 
 const PIN_RESOLUTION_DOCUMENT_SCHEMA: &str = "aos.hub.pin-resolutions.v1";
 
@@ -20,15 +27,48 @@ struct PinResolutionDocument {
     resolutions: Vec<hub_types::PinResolution>,
 }
 
-/// Reads and validates the optional versioned pin-resolution document.
+/// Dispatches `aos hub pin-resolution …` helper subcommands.
+///
+/// # Errors
+///
+/// Returns an error if the template cannot be serialized.
+pub(super) fn run(printer: &Printer, command: &HubPinResolutionCmd) -> Result<()> {
+    match command {
+        HubPinResolutionCmd::Template => {
+            let template = pin_resolution_template_json();
+            if print_hub_json(printer, "pin_resolution_template", template.clone()) {
+                return Ok(());
+            }
+            printer.plain(&serde_json::to_string_pretty(&template)?);
+            Ok(())
+        }
+    }
+}
+
+/// Returns a ready-to-edit starter pin-resolution document.
+fn pin_resolution_template_json() -> serde_json::Value {
+    serde_json::json!({
+        "schemaVersion": PIN_RESOLUTION_DOCUMENT_SCHEMA,
+        "resolutions": [
+            {
+                "pinId": "pin:<pin-id-from-plan>",
+                "release": {
+                    "expectedSourceResourceVersion": "1"
+                }
+            }
+        ]
+    })
+}
+
+/// Reads and validates an optional versioned pin-resolution document.
 ///
 /// # Errors
 ///
 /// Returns an error if the file cannot be read or fails schema and reference validation.
-pub(super) fn read_pin_resolutions(
-    mutation: &HubMutationArgs,
+pub(super) fn read_pin_resolutions_file(
+    path: Option<&Path>,
 ) -> Result<Vec<hub_types::PinResolution>> {
-    let Some(path) = mutation.pin_resolution_file.as_deref() else {
+    let Some(path) = path else {
         return Ok(Vec::new());
     };
     let bytes = std::fs::read(path)
@@ -38,7 +78,9 @@ pub(super) fn read_pin_resolutions(
 }
 
 fn parse_pin_resolution_document(bytes: &[u8]) -> Result<Vec<hub_types::PinResolution>> {
-    let document: PinResolutionDocument = serde_json::from_slice(bytes)?;
+    let raw: serde_json::Value = serde_json::from_slice(bytes)?;
+    let normalized = camel_case_json(raw)?;
+    let document: PinResolutionDocument = serde_json::from_value(normalized)?;
     anyhow::ensure!(
         document.schema_version == PIN_RESOLUTION_DOCUMENT_SCHEMA,
         "unsupported pin-resolution schemaVersion '{}'",
@@ -125,6 +167,37 @@ mod tests {
                 br#"{"schemaVersion":"aos.hub.pin-resolutions.v1","resolutions":[],"extra":true}"#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn pin_resolution_document_accepts_snake_case_keys_and_template_is_valid() {
+        let snake = br#"{
+          "schema_version":"aos.hub.pin-resolutions.v1",
+          "resolutions":[{
+            "pin_id":"pin:one",
+            "move_endpoint":{
+              "expected_source_resource_version":"7",
+              "replacement_endpoint":{
+                "resource_kind":"endpoint",
+                "resource_stable_id":"delivery-endpoint:two",
+                "resource_generation":2,
+                "configuration_digest":"sha256:abc",
+                "expected_resource_version":"3"
+              }
+            }
+          }]
+        }"#;
+        let parsed = parse_pin_resolution_document(snake).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pin_id, "pin:one");
+
+        let template_bytes = serde_json::to_vec(&pin_resolution_template_json()).unwrap();
+        assert_eq!(
+            parse_pin_resolution_document(&template_bytes)
+                .unwrap()
+                .len(),
+            1
         );
     }
 

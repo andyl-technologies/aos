@@ -112,10 +112,192 @@ destination = "oncall@example.org"
 }
 
 /// Returns the repository's current qualification contract fixture.
-pub(super) fn contract() -> Result<QualificationContract> {
+pub(crate) fn contract() -> Result<QualificationContract> {
     let contract = qualification_fixture::contract()?;
     contract.validate()?;
     Ok(contract)
+}
+
+/// Builds a minimal valid frozen [`aos_release_format::plan::ReleasePlan`]
+/// against the repository's qualification contract fixture.
+pub(crate) fn sample_plan(release_id: &str) -> Result<aos_release_format::plan::ReleasePlan> {
+    use aos_release_format::digest::Sha256Digest;
+    use aos_release_format::inventory::{
+        DERIVATION_INVENTORY_V1, DerivationInventoryV1, InventoryDecision, InventoryPackage,
+        InventoryPlatformCell, PACKAGE_INVENTORY_V1, PackageInventoryV1,
+    };
+    use aos_release_format::plan::{
+        ImagePlan, PLAN_REQUEST, PlannedArtifact, PlannedArtifactSet, PlannedSurface,
+        PlanningSource, PlatformCell, ReleaseClass, ReleasePlanRequest, RequestedDestination,
+        RetentionPolicy, SourceIdentity, SurfaceKind, SurfaceRole,
+    };
+    use aos_release_format::platform::{MatrixCell, Platform};
+    use aos_release_format::qualification::change_scope::{CHANGE_SCOPE, ChangeScope};
+    use aos_release_format::release_tests::QualificationPredecessor;
+    use aos_release_format::signing::{SignerRequirement, SignerRole};
+
+    let contract = contract()?;
+    let signers = [
+        SignerRole::Registry,
+        SignerRole::Cache,
+        SignerRole::Provenance,
+        SignerRole::ReleaseEvidence,
+        SignerRole::Qualification,
+        SignerRole::Channel,
+        SignerRole::SurfaceReceipt,
+        SignerRole::TufRoot,
+        SignerRole::TufTargets,
+        SignerRole::TufEdge,
+        SignerRole::TufSnapshot,
+        SignerRole::TufTimestamp,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, role)| SignerRequirement {
+        role,
+        threshold: 1,
+        key_ids: vec![format!("key-{index}")],
+        provider_revision: "provider-v1".to_owned(),
+    })
+    .collect();
+    let images = vec![ImagePlan {
+        system_variant: "server".to_owned(),
+        platforms: Platform::LINUX
+            .into_iter()
+            .map(|platform| PlatformCell {
+                platform,
+                decision: if contract.is_deferred(platform) {
+                    MatrixCell::NotApplicable {
+                        rule: "deferred-platform".to_owned(),
+                        reason: "deferred in contract fixture".to_owned(),
+                    }
+                } else {
+                    MatrixCell::Artifact {
+                        artifact: PlannedArtifactSet {
+                            artifacts: vec![PlannedArtifact {
+                                id: format!("image:server:{platform}"),
+                                derivation: Some(format!(
+                                    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-aos-server-{platform}.drv"
+                                )),
+                                output: Some("out".to_owned()),
+                                store_path: Some(format!(
+                                    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-aos-server-{platform}"
+                                )),
+                                source_store_paths: Vec::new(),
+                            }],
+                        },
+                    }
+                },
+            })
+            .collect(),
+    }];
+    let request = ReleasePlanRequest {
+        schema_version: PLAN_REQUEST.to_owned(),
+        qualification_predecessor: Some(QualificationPredecessor {
+            registry: "andyl/experimental".to_owned(),
+            release_id: "release-2026.9.0-dev.20260928.1".to_owned(),
+            manifest_digest: Sha256Digest::of_bytes("predecessor-manifest"),
+        }),
+        release_id: release_id.to_owned(),
+        version: "2026.9.0-dev.20260929.1".to_owned(),
+        release_class: ReleaseClass::Edge,
+        registry: "andyl/experimental".to_owned(),
+        registry_base_commit: "0".repeat(64),
+        registry_base_generation: 1,
+        first_release: false,
+        source: PlanningSource {
+            protected_branch: "master".to_owned(),
+            source_tag: "release/2026.9.0-dev.20260929.1".to_owned(),
+            contributor_authorization_digest: Sha256Digest::of_bytes("auth"),
+        },
+        images,
+        signers,
+        surfaces: vec![
+            PlannedSurface {
+                role: SurfaceRole::Staging,
+                kind: SurfaceKind::Static,
+                origin: "file:///tmp/staging".to_owned(),
+                readback_origin: None,
+                identity: "staging-id".to_owned(),
+            },
+            PlannedSurface {
+                role: SurfaceRole::Production,
+                kind: SurfaceKind::Static,
+                origin: "file:///tmp/production".to_owned(),
+                readback_origin: None,
+                identity: "prod-id".to_owned(),
+            },
+        ],
+        destinations: vec![
+            RequestedDestination {
+                surface: SurfaceRole::Staging,
+                channel: "edge".to_owned(),
+                effective: None,
+            },
+            RequestedDestination {
+                surface: SurfaceRole::Production,
+                channel: "edge".to_owned(),
+                effective: None,
+            },
+        ],
+        change_scope: Some(ChangeScope {
+            schema_version: CHANGE_SCOPE.to_owned(),
+            predecessor_manifest_digest: Some(Sha256Digest::of_bytes("predecessor-manifest")),
+            image_affecting: true,
+            container_affecting: true,
+            changed_package_cells: Vec::new(),
+            reason: "test fixture".to_owned(),
+        }),
+        profile_overrides: Vec::new(),
+        retention: RetentionPolicy {
+            policy_id: "retention".to_owned(),
+            policy_digest: Sha256Digest::of_bytes("retention"),
+            require_corresponding_source: true,
+        },
+        public_evidence_policy_digest: contract.digest()?,
+        restricted_operator_policy_digest: Sha256Digest::of_bytes("operator"),
+    };
+    let inventory = PackageInventoryV1 {
+        schema_version: PACKAGE_INVENTORY_V1.to_owned(),
+        platforms: Platform::ALL.to_vec(),
+        packages: contract
+            .package_rules
+            .iter()
+            .map(|rule| InventoryPackage {
+                name: rule.name.clone(),
+                platforms: Platform::ALL
+                    .into_iter()
+                    .map(|platform| InventoryPlatformCell {
+                        platform,
+                        decision: InventoryDecision::NotApplicable {
+                            rule: "test-fixture".to_owned(),
+                            reason: "fixture".to_owned(),
+                        },
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    let derivations = Platform::ALL
+        .into_iter()
+        .map(|platform| DerivationInventoryV1 {
+            schema_version: DERIVATION_INVENTORY_V1.to_owned(),
+            platform,
+            packages: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+    request.materialize(
+        &inventory,
+        &derivations,
+        SourceIdentity {
+            commit: "a".repeat(40),
+            tree_digest: Sha256Digest::of_bytes("tree"),
+            protected_branch: "master".to_owned(),
+            source_tag: "release/2026.9.0-dev.20260929.1".to_owned(),
+            contributor_authorization_digest: Sha256Digest::of_bytes("auth"),
+        },
+        contract,
+    )
 }
 
 #[path = "../../../../../../release/aos-release-format/src/test_support/qualification/mod.rs"]

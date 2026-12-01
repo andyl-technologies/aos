@@ -34,24 +34,30 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
+use aos_release_format::canonical;
+use aos_release_format::evidence::{Outcome, QualificationReport};
 use aos_release_format::fitness::signer_roster_digest;
 use aos_release_format::plan::{PlannedDestination, SurfaceRole};
 use aos_release_format::qualification::{
     ClaimSelection, QualificationContract, QualificationPhase,
 };
+use aos_release_format::release_tests::ReleaseTest;
 use aos_release_format::state::ReleaseState;
+use serde::Serialize;
 
+use super::super::capture;
 use super::fitness::{self, KindStatus, format_age};
 use super::planner::{
-    self, DestinationFacts, Next, Options, SurfaceMetadataFacts, TIMESTAMP_RENEWAL_MARGIN,
-    format_time,
+    self, DestinationFacts, Next, Options, PhaseFacts, SurfaceMetadataFacts,
+    TIMESTAMP_RENEWAL_MARGIN, format_time,
 };
-use super::workdir::Phase;
+use super::workdir::{Phase, WorkDir};
 use super::{Session, observe};
 use crate::cli::ReleaseExplainArgs;
 
 /// Status marker of one obligation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(super) enum Mark {
     /// The obligation is met.
     Satisfied,
@@ -71,6 +77,23 @@ impl Mark {
     }
 }
 
+/// One expanded qualification case and its observed status at a hold point.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(super) struct CaseExplanation {
+    /// Obligation status marker.
+    pub(super) mark: Mark,
+    /// Hold point label (for example `staging`, `rollout ring 1`, `complete`).
+    pub(super) phase: String,
+    /// Unique case identifier within the phase.
+    pub(super) case_id: String,
+    /// Shared requirement identifier.
+    pub(super) requirement_id: String,
+    /// Target platform, when platform-specific.
+    pub(super) platform: Option<String>,
+    /// Current evaluation status (for example `passed (signed)` or `not yet evaluated`).
+    pub(super) status: String,
+}
+
 /// Everything `explain` prints for one destination.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Explanation {
@@ -86,6 +109,10 @@ pub(super) struct Explanation {
     pub(super) override_in_force: Option<String>,
     /// Gates as (mark, phase, policy id, blocking).
     pub(super) gates: Vec<(Mark, String, String, bool)>,
+    /// Whether the finalized manifest was available to expand qualification cases.
+    pub(super) manifest_available: bool,
+    /// Applicable qualification cases across phases and their current results.
+    pub(super) cases: Vec<CaseExplanation>,
     /// Reviews per hold point as (mark, phase, present, required).
     pub(super) reviews: Vec<(Mark, String, u16, u16)>,
     /// Fitness kinds as (mark, detail).
@@ -106,7 +133,7 @@ pub(super) struct Explanation {
 /// # Errors
 /// Returns an error for an unknown destination or unreadable release state.
 pub(super) fn run(args: &ReleaseExplainArgs, printer: &Printer) -> Result<()> {
-    let session = Session::open(args.config.as_deref(), args.work.as_deref())?;
+    let session = Session::open_read_only(args.config.as_deref(), args.work.as_deref())?;
     let destination = session.destination(&args.to)?;
     let observation = observe::release(&session)?;
     let facts = observe::destination(&session, &observation, destination)?;
@@ -118,6 +145,7 @@ pub(super) fn run(args: &ReleaseExplainArgs, printer: &Printer) -> Result<()> {
         &Options {
             accept_transaction: false,
             ring_limit: None,
+            allow_uploaded_candidate: false,
             now,
         },
     )? {
@@ -134,10 +162,59 @@ pub(super) fn run(args: &ReleaseExplainArgs, printer: &Printer) -> Result<()> {
         next,
         now,
     )?;
+    if printer.json_if_active(&explanation_json(&session.plan.release_id, &explanation)) {
+        return Ok(());
+    }
     for line in render(&explanation) {
         printer.plain(&line);
     }
     Ok(())
+}
+
+/// Encodes one explanation as stable JSON for `--json`.
+fn explanation_json(release_id: &str, explanation: &Explanation) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": "aos.release.porcelain-explain/v1",
+        "release_id": release_id,
+        "destination": explanation.destination,
+        "profile": explanation.profile.0,
+        "profile_digest": explanation.profile.1,
+        "obligations": explanation.obligations,
+        "change_scope": explanation.change_scope,
+        "override_in_force": explanation.override_in_force,
+        "manifest_available": explanation.manifest_available,
+        "gates": explanation.gates.iter().map(|(mark, phase, policy, blocking)| serde_json::json!({
+            "status": mark,
+            "phase": phase,
+            "policy_id": policy,
+            "blocking": blocking,
+        })).collect::<Vec<_>>(),
+        "cases": explanation.cases,
+        "reviews": explanation.reviews.iter().map(|(mark, phase, present, required)| serde_json::json!({
+            "status": mark,
+            "phase": phase,
+            "present": present,
+            "required": required,
+        })).collect::<Vec<_>>(),
+        "fitness": explanation.fitness.iter().map(|(mark, detail)| serde_json::json!({
+            "status": mark,
+            "detail": detail,
+        })).collect::<Vec<_>>(),
+        "surface_metadata": explanation.surface_metadata.iter().map(|(mark, detail)| serde_json::json!({
+            "status": mark,
+            "detail": detail,
+        })).collect::<Vec<_>>(),
+        "rings": explanation.rings.iter().map(|(mark, detail)| serde_json::json!({
+            "status": mark,
+            "detail": detail,
+        })).collect::<Vec<_>>(),
+        "completion": explanation.completion.map(|(mark, present, required)| serde_json::json!({
+            "status": mark,
+            "present": present,
+            "required": required,
+        })),
+        "next": explanation.next,
+    })
 }
 
 /// Builds the explanation from observed facts.
@@ -215,6 +292,7 @@ fn explain(
         .as_ref()
         .map(|metadata| surface_metadata_lines(metadata, now))
         .unwrap_or_default();
+    let (manifest_available, cases) = expand_cases(session, observation, destination, facts)?;
 
     Ok(Explanation {
         destination: destination.name.clone(),
@@ -240,6 +318,8 @@ fn explain(
         ),
         override_in_force: overridden.map(|reference| reference.override_digest.to_string()),
         gates,
+        manifest_available,
+        cases,
         reviews,
         fitness,
         surface_metadata,
@@ -256,6 +336,115 @@ fn explain(
         }),
         next,
     })
+}
+
+/// Expands applicable qualification cases for every hold point of `destination`
+/// using the frozen plan and manifest, pairing each case with its observed
+/// result from any prepared or signed qualification report.
+fn expand_cases(
+    session: &Session,
+    observation: &observe::Observation,
+    destination: &PlannedDestination,
+    facts: &DestinationFacts,
+) -> Result<(bool, Vec<CaseExplanation>)> {
+    let Some(manifest) = &observation.manifest else {
+        return Ok((false, Vec::new()));
+    };
+    let mut expanded = Vec::new();
+    for (phase, phase_facts) in &facts.phases {
+        let cases = aos_release_format::release_tests::cases(
+            &session.plan,
+            &manifest.payload,
+            Some(&destination.name),
+            phase.qualification_phase(),
+        )?;
+        if cases.is_empty() {
+            continue;
+        }
+        let report = load_phase_report(&session.work, &destination.name, *phase, *phase_facts)?;
+        for case in cases {
+            let (mark, status) = assess_case(&case, report.as_ref(), *phase_facts)?;
+            expanded.push(CaseExplanation {
+                mark,
+                phase: phase.to_string(),
+                case_id: case.id,
+                requirement_id: case.requirement_id,
+                platform: case.platform.map(|platform| platform.to_string()),
+                status,
+            });
+        }
+    }
+    Ok((true, expanded))
+}
+
+/// Loads the signed or prepared qualification report for one phase, if present.
+fn load_phase_report(
+    work: &WorkDir,
+    destination: &str,
+    phase: Phase,
+    phase_facts: PhaseFacts,
+) -> Result<Option<(QualificationReport, bool)>> {
+    let dir = work.phase(destination, phase);
+    let candidates = [
+        (dir.join("signed/qualification-report.json"), true),
+        (dir.join("prepared/qualification-report.json"), false),
+    ];
+    for (path, is_signed) in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = capture::control_file(&path, "qualification report")
+            && let Ok(report) =
+                canonical::from_slice::<QualificationReport>(&bytes, "qualification report")
+        {
+            return Ok(Some((report, is_signed && phase_facts.signed)));
+        }
+    }
+    Ok(None)
+}
+
+/// Computes the mark and status label of one case against an optional phase report.
+fn assess_case(
+    case: &ReleaseTest,
+    report: Option<&(QualificationReport, bool)>,
+    phase_facts: PhaseFacts,
+) -> Result<(Mark, String)> {
+    let Some((report, is_signed)) = report else {
+        return Ok((Mark::Missing, "not yet evaluated".to_owned()));
+    };
+    let digest = case.digest()?;
+    let matched = report.evidence.iter().find(|entry| {
+        entry
+            .qualification
+            .as_ref()
+            .is_some_and(|obs| obs.case_digest == digest)
+            || (entry.policy_id == case.requirement_id
+                && entry.platform == case.platform
+                && entry.subjects == case.subjects)
+    });
+    match matched {
+        Some(entry) if entry.result == Outcome::Passed => {
+            if *is_signed {
+                if phase_facts.stale {
+                    Ok((
+                        Mark::Expired,
+                        "passed (stale, will be recollected)".to_owned(),
+                    ))
+                } else {
+                    Ok((Mark::Satisfied, "passed (signed)".to_owned()))
+                }
+            } else if phase_facts.rejected {
+                Ok((Mark::Expired, "passed (rejected in review)".to_owned()))
+            } else {
+                Ok((
+                    Mark::Missing,
+                    "passed (prepared, awaiting review)".to_owned(),
+                ))
+            }
+        }
+        Some(_) => Ok((Mark::Expired, "failed".to_owned())),
+        None => Ok((Mark::Missing, "not yet evaluated".to_owned())),
+    }
 }
 
 /// Renders the explanation lines.
@@ -279,6 +468,29 @@ pub(super) fn render(explanation: &Explanation) -> Vec<String> {
             mark.glyph(),
             if *blocking { "blocking" } else { "advisory" }
         ));
+    }
+    lines.push("cases:".to_owned());
+    if !explanation.manifest_available {
+        lines.push(
+            "  manifest not finalized yet; cases expand once the bundle is finalized".to_owned(),
+        );
+    } else if explanation.cases.is_empty() {
+        lines.push("  none selected".to_owned());
+    } else {
+        for case in &explanation.cases {
+            let platform = case
+                .platform
+                .as_deref()
+                .map_or(String::new(), |platform| format!(" [{platform}]"));
+            lines.push(format!(
+                "  {} {} {}{platform} ({}): {}",
+                case.mark.glyph(),
+                case.phase,
+                case.case_id,
+                case.requirement_id,
+                case.status
+            ));
+        }
     }
     lines.push("reviews:".to_owned());
     if explanation.reviews.is_empty() {
@@ -568,6 +780,25 @@ mod tests {
                 (Mark::Satisfied, "build".to_owned(), "build-integrity".to_owned(), true),
                 (Mark::Missing, "complete".to_owned(), "rollout-observation".to_owned(), true),
             ],
+            manifest_available: true,
+            cases: vec![
+                CaseExplanation {
+                    mark: Mark::Satisfied,
+                    phase: "staging".to_owned(),
+                    case_id: "install-x86_64".to_owned(),
+                    requirement_id: "install-boot".to_owned(),
+                    platform: Some("x86_64-linux".to_owned()),
+                    status: "passed (signed)".to_owned(),
+                },
+                CaseExplanation {
+                    mark: Mark::Missing,
+                    phase: "complete".to_owned(),
+                    case_id: "soak-check".to_owned(),
+                    requirement_id: "rollout-observation".to_owned(),
+                    platform: None,
+                    status: "not yet evaluated".to_owned(),
+                },
+            ],
             reviews: vec![(Mark::Missing, "staging".to_owned(), 0, 1)],
             fitness: vec![
                 (Mark::Satisfied, "storage-restore: 3d 0h old, max 14d 0h; bindings match".to_owned()),
@@ -591,6 +822,18 @@ mod tests {
         assert!(lines.contains(&"override: sha256:override".to_owned()));
         assert!(lines.contains(&"  [x] build build-integrity (blocking)".to_owned()));
         assert!(lines.contains(&"  [ ] complete rollout-observation (blocking)".to_owned()));
+        assert!(
+            lines.contains(
+                &"  [x] staging install-x86_64 [x86_64-linux] (install-boot): passed (signed)"
+                    .to_owned()
+            )
+        );
+        assert!(lines.contains(
+            &"  [ ] complete soak-check (rollout-observation): not yet evaluated".to_owned()
+        ));
+        let json = explanation_json("release-1", &explanation);
+        assert_eq!(json["schema_version"], "aos.release.porcelain-explain/v1");
+        assert_eq!(json["cases"].as_array().map(Vec::len), Some(2));
         assert!(lines.contains(&"  [ ] staging: 0 of 1".to_owned()));
         assert!(
             lines.contains(
@@ -616,6 +859,8 @@ mod tests {
             change_scope: "not recorded".to_owned(),
             override_in_force: None,
             gates: Vec::new(),
+            manifest_available: true,
+            cases: Vec::new(),
             reviews: Vec::new(),
             fitness: Vec::new(),
             surface_metadata: Vec::new(),

@@ -133,13 +133,24 @@ pub(super) fn assemble(
             expected: Some(expected),
             ..ArtifactAttributes::plain(node.descriptor.media_type.as_str())
         };
-        payload.copy(
-            &node.source,
-            ids[digest].clone(),
-            kind,
-            format!("oci/blobs/sha256/{}", node.descriptor.digest.encoded()),
-            attributes,
-        )?;
+        let blob_relative = format!("oci/blobs/sha256/{}", node.descriptor.digest.encoded());
+        if kind == ArtifactKind::OciBlob {
+            payload.link_immutable(
+                &node.source,
+                ids[digest].clone(),
+                kind,
+                blob_relative,
+                attributes,
+            )?;
+        } else {
+            payload.copy(
+                &node.source,
+                ids[digest].clone(),
+                kind,
+                blob_relative,
+                attributes,
+            )?;
+        }
     }
 
     let release_attributes = ArtifactAttributes {

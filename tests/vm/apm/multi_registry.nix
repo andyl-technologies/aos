@@ -529,7 +529,7 @@ in {
         cat /tmp/priority-registry-list.json
         fail "apr --json list preserves priority and tracking metadata"
       fi
-      ${aosBin} --json package registry list \
+      $APM --json registry list \
         > /tmp/priority-aos-registry-list.json 2>&1 || {
         cat /tmp/priority-aos-registry-list.json
         fail "apm registry list reports configured priority registries"
@@ -580,7 +580,7 @@ in {
         cat /tmp/priority-search.json
         fail "apm --json search deduplicates priority-tool to high priority package"
       fi
-      ${aosBin} --json package search priority-tool \
+      $APM --json search priority-tool \
         > /tmp/priority-aos-package-search.json 2>&1 || {
         cat /tmp/priority-aos-package-search.json
         fail "apm search resolves priority-selected package"

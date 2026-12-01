@@ -112,7 +112,7 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
         .prefix(".aos-release-surface-")
         .tempdir_in(parent)?;
     let surface = temporary.path().join("surface");
-    capture::copy_surface_tree(&args.base_surface, &surface)?;
+    capture::stage_surface_tree(&args.base_surface, &surface)?;
 
     install_immutable(
         &surface.join(format!(

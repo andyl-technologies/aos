@@ -112,9 +112,24 @@ pub struct ControllerIdentity {
     /// Human-readable AOS CLI version.
     pub version: String,
     /// Exact executable bytes when available from the local process image.
+    ///
+    /// Retained as informational provenance; in-flight compatibility checks
+    /// validate `version` and `policy_digest` rather than exact binary hash.
     pub executable_digest: Sha256Digest,
     /// Exact maintenance policy implementation identity.
     pub policy_digest: Sha256Digest,
+}
+
+impl ControllerIdentity {
+    /// Reports whether another controller identity is contract-compatible.
+    ///
+    /// `executable_digest` is informational provenance so rebuilding the `aos`
+    /// binary does not break in-flight plans or runs whose contract version
+    /// and policy digest match.
+    #[must_use]
+    pub fn is_compatible_with(&self, other: &Self) -> bool {
+        self.version == other.version && self.policy_digest == other.policy_digest
+    }
 }
 
 /// Binds one target evaluation to its canonical inventory content.
@@ -337,5 +352,30 @@ mod tests {
         })?;
         assert!(envelope.validate().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn controller_compatibility_ignores_executable_digest_changes() {
+        let base = ControllerIdentity {
+            version: "0.1.0".to_string(),
+            executable_digest: Sha256Digest::of_bytes("build-1"),
+            policy_digest: Sha256Digest::of_bytes("policy-v1"),
+        };
+        let rebuilt = ControllerIdentity {
+            executable_digest: Sha256Digest::of_bytes("build-2"),
+            ..base.clone()
+        };
+        let different_policy = ControllerIdentity {
+            policy_digest: Sha256Digest::of_bytes("policy-v2"),
+            ..base.clone()
+        };
+        let different_version = ControllerIdentity {
+            version: "0.2.0".to_string(),
+            ..base.clone()
+        };
+
+        assert!(base.is_compatible_with(&rebuilt));
+        assert!(!base.is_compatible_with(&different_policy));
+        assert!(!base.is_compatible_with(&different_version));
     }
 }

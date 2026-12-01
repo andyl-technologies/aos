@@ -66,6 +66,61 @@ pub(super) fn publication_request_digest(
     Sha256Digest::of_canonical("aos.package-update-publication-request/v2", &request)
 }
 
+const DEFAULT_AUTHORIZATION_CHECK: &str = "contributor-authorization";
+
+/// Resolves the required contributor-authorization check name.
+///
+/// Priority order:
+/// 1. Explicit `--authorization-check`
+/// 2. `git config --get aos.authorizationCheck`
+/// 3. `"contributor-authorization"`
+///
+/// # Errors
+///
+/// Returns an error if the resolved name is empty, oversized, or Git config
+/// cannot be read.
+pub(super) fn resolve_authorization_check(root: &Path, explicit: Option<&str>) -> Result<String> {
+    resolve_authorization_check_with(explicit, || git_config_get(root, "aos.authorizationCheck"))
+}
+
+fn resolve_authorization_check_with(
+    explicit: Option<&str>,
+    lookup: impl FnOnce() -> Result<Option<String>>,
+) -> Result<String> {
+    let check = match explicit {
+        Some(value) => value.to_string(),
+        None => lookup()?.unwrap_or_else(|| DEFAULT_AUTHORIZATION_CHECK.to_string()),
+    };
+    if check.is_empty() || check.len() > 256 || check.bytes().any(|byte| byte.is_ascii_control()) {
+        bail!("authorization check name is empty, oversized, or contains control characters");
+    }
+    Ok(check)
+}
+
+fn git_config_get(root: &Path, key: &str) -> Result<Option<String>> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["config", "--get", key])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .with_context(|| format!("reading git config {key}"))?;
+    match output.status.code() {
+        Some(0) => {
+            let value = String::from_utf8(output.stdout)
+                .with_context(|| format!("git config {key} is not UTF-8"))?;
+            let trimmed = value.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(1) => Ok(None),
+        _ => bail!(
+            "Git could not read config key {key}: {}",
+            sanitized_git_stderr(&output.stderr, None)
+        ),
+    }
+}
+
 pub(super) fn default_branch(coordinates: &RepositoryCoordinates) -> Result<String> {
     let output = sanitized_git(&coordinates.root)?
         .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
@@ -104,11 +159,11 @@ pub(super) async fn publish(
         );
     }
     if !already_published && let Some(previous) = &actual_remote_head {
-        let status = sanitized_git(Path::new(&run.worktree))?
+        let output = sanitized_git(Path::new(&run.worktree))?
             .args(["merge-base", "--is-ancestor", previous, &draft.head])
-            .status()
+            .output()
             .context("verifying publication is fast-forward")?;
-        if !status.success() {
+        if !output.status.success() {
             bail!("candidate is not a fast-forward of the expected remote branch");
         }
     }
@@ -119,7 +174,7 @@ pub(super) async fn publish(
             None => format!("--force-with-lease=refs/heads/{}:", run.branch),
         };
         let refspec = format!("{}:refs/heads/{}", draft.head, run.branch);
-        let status = authenticated_git(
+        let output = authenticated_git(
             Path::new(&run.worktree),
             &coordinates.canonical_remote,
             &token,
@@ -132,10 +187,13 @@ pub(super) async fn publish(
             &coordinates.canonical_remote,
             &refspec,
         ])
-        .status()
+        .output()
         .context("publishing exact candidate branch")?;
-        if !status.success() {
-            bail!("Git could not atomically publish the exact candidate branch");
+        if !output.status.success() {
+            bail!(
+                "Git could not atomically publish the exact candidate branch: {}",
+                sanitized_git_stderr(&output.stderr, Some(&token))
+            );
         }
     }
     if remote_head(coordinates, &run.branch, &token)?.as_deref() != Some(draft.head.as_str()) {
@@ -258,6 +316,7 @@ pub(super) async fn observe(
         approvals,
         changes_requested,
         mergeable: pull.mergeable.unwrap_or(false),
+        mergeable_computing: pull.mergeable.is_none(),
         checks_succeeded,
         merged: pull.merged,
         merge_commit,
@@ -333,7 +392,10 @@ fn remote_head(
         .output()
         .context("querying exact remote branch")?;
     if !output.status.success() {
-        bail!("Git could not query the exact remote branch");
+        bail!(
+            "Git could not query the exact remote branch: {}",
+            sanitized_git_stderr(&output.stderr, Some(token))
+        );
     }
     let value = String::from_utf8(output.stdout).context("remote branch response is not UTF-8")?;
     let mut lines = value.lines();
@@ -350,6 +412,20 @@ fn remote_head(
         bail!("remote returned an unexpected branch");
     }
     Ok(Some(head.to_string()))
+}
+
+fn sanitized_git_stderr(stderr: &[u8], secret: Option<&str>) -> String {
+    let mut text = String::from_utf8_lossy(stderr).trim().to_string();
+    if let Some(secret) = secret
+        && !secret.is_empty()
+    {
+        text = text.replace(secret, "[redacted]");
+    }
+    if text.is_empty() {
+        "no stderr captured".to_string()
+    } else {
+        text.chars().take(2048).collect()
+    }
 }
 
 fn git_text_without(root: &Path, arguments: &[&str]) -> Result<String> {
@@ -795,5 +871,36 @@ mod tests {
         ];
 
         assert_eq!(latest_review_counts(reviews).unwrap(), (1, 0));
+    }
+
+    #[test]
+    fn authorization_check_defaults_from_git_config_then_standard_name() -> Result<()> {
+        assert_eq!(
+            resolve_authorization_check_with(Some("custom-check"), || Ok(Some(
+                "git-check".to_string()
+            )))?,
+            "custom-check"
+        );
+        assert_eq!(
+            resolve_authorization_check_with(None, || Ok(Some("git-check".to_string())))?,
+            "git-check"
+        );
+        assert_eq!(
+            resolve_authorization_check_with(None, || Ok(None))?,
+            "contributor-authorization"
+        );
+        assert!(resolve_authorization_check_with(Some(""), || Ok(None)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sanitized_git_stderr_surfaces_errors_and_redacts_tokens() {
+        let msg = sanitized_git_stderr(
+            b"fatal: authentication failed for token ghp_secret123\n",
+            Some("ghp_secret123"),
+        );
+        assert!(msg.contains("authentication failed"));
+        assert!(!msg.contains("ghp_secret123"));
+        assert!(msg.contains("[redacted]"));
     }
 }

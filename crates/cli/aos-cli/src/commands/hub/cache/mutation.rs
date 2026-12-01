@@ -1,78 +1,59 @@
-//! Handles hub cache mutation commands and their domain-specific request validation.
+//! Handles hub cache mutation helpers for reviewed plan/apply RPCs.
 
-use crate::cli::HubMutationArgs;
+use crate::cli::{HubReviewedApplyArgs, HubReviewedPlanArgs};
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::{confirm_destructive, topology_mutation, topology_read};
+use crate::commands::hub::mutation::{topology_apply, topology_plan};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{HubRpc, hub_types};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Executes the reviewed plan/apply protocol for a cache mutation.
+/// Plans one cache control-plane mutation.
 ///
 /// # Errors
 ///
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(super) async fn cache_plan_mutation<PlanReq, Resp>(
+pub(super) async fn plan_cache_mutation<PlanReq>(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
-    _cache_id: &str,
+    request: &HubReviewedPlanArgs,
     plan_method: impl HubRpc<Request = PlanReq, Response = hub_types::TopologyPlanResponse>,
-    apply_method: impl HubRpc<Request = hub_types::ApplyCachePlanRequest, Response = Resp> + Copy,
-    request: &PlanReq,
-    mutation: &HubMutationArgs,
+    plan_request: &PlanReq,
 ) -> Result<()>
 where
     PlanReq: Serialize + DeserializeOwned,
-    Resp: DeserializeOwned + Serialize,
 {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_mutation::<_, hub_types::ApplyCachePlanRequest, Resp, _>(
+    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    topology_plan(
         printer,
         &client,
         plan_method,
-        apply_method,
-        request,
-        mutation,
-        |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyCachePlanRequest {
-            plan_id: plan_id.into(),
-            confirmation_hash: confirmation_hash.into(),
-            idempotency_key: idempotency_key.into(),
-        },
+        plan_request,
+        &request.idempotency_key,
     )
     .await
 }
 
-/// Applies a retained cache plan with its confirmation hash and idempotency key.
+/// Applies one reviewed cache plan with sealed confirmation.
 ///
 /// # Errors
 ///
-/// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(super) async fn apply_reviewed_cache_plan<Resp>(
+/// Returns an error if confirmation, credential resolution, or a hub API call fails.
+pub(super) async fn apply_cache_mutation<Resp>(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
-    _cache_id: &str,
-    plan_id: &str,
-    confirmation_hash: &str,
-    idempotency_key: &str,
-    yes: bool,
-    method: impl HubRpc<Request = hub_types::ApplyCachePlanRequest, Response = Resp>,
-    action: &str,
+    apply: &HubReviewedApplyArgs,
+    apply_method: impl HubRpc<Request = hub_types::ApplyCachePlanRequest, Response = Resp>,
 ) -> Result<()>
 where
     Resp: DeserializeOwned + Serialize,
 {
-    if !confirm_destructive(yes, action)? {
-        printer.info(&format!("{action} cancelled"));
-        return Ok(());
-    }
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, Resp>(
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply::<_, Resp, _>(
         printer,
         &client,
-        method,
-        &hub_types::ApplyCachePlanRequest {
+        apply_method,
+        apply,
+        |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyCachePlanRequest {
             plan_id: plan_id.into(),
             confirmation_hash: confirmation_hash.into(),
             idempotency_key: idempotency_key.into(),

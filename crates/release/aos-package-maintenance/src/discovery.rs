@@ -318,6 +318,33 @@ pub fn select_unit(
     now_unix: u64,
     observation_max_age_seconds: u64,
 ) -> Result<UnitDiscovery> {
+    select_unit_expedited(
+        unit,
+        observations,
+        now_unix,
+        observation_max_age_seconds,
+        false,
+    )
+}
+
+/// Selects one complete unit result, optionally bypassing `minimumAgeDays`.
+///
+/// Expedited selection is intended for urgent security or CVE updates and
+/// skips only the `minimumAgeDays` stabilization delay; freshness, coverage
+/// completeness, yanked exclusion, prerelease rules, version ordering, and
+/// series bounds remain enforced.
+///
+/// # Errors
+///
+/// Returns an error when an observation is malformed or version policy cannot
+/// interpret the unit's current version.
+pub fn select_unit_expedited(
+    unit: &UpdateUnit,
+    observations: &BTreeMap<String, UpstreamObservationV1>,
+    now_unix: u64,
+    observation_max_age_seconds: u64,
+    bypass_minimum_age: bool,
+) -> Result<UnitDiscovery> {
     let mut components = Vec::with_capacity(unit.components.len());
     for (component_id, component) in &unit.components {
         let result = match observations.get(component_id.as_str()) {
@@ -327,6 +354,7 @@ pub fn select_unit(
                 observation,
                 now_unix,
                 observation_max_age_seconds,
+                bypass_minimum_age,
             )?,
             None => ComponentDiscovery {
                 component: component_id.to_string(),
@@ -383,6 +411,7 @@ fn select_component(
     observation: &UpstreamObservationV1,
     now_unix: u64,
     observation_max_age_seconds: u64,
+    bypass_minimum_age: bool,
 ) -> Result<ComponentDiscovery> {
     observation.validate()?;
     if now_unix < observation.retrieved_at_unix
@@ -398,7 +427,11 @@ fn select_component(
         component.release_policy.version_scheme,
         &component.current.comparison_version,
     )?;
-    let minimum_age = u64::from(component.release_policy.minimum_age_days) * 86_400;
+    let minimum_age = if bypass_minimum_age {
+        0
+    } else {
+        u64::from(component.release_policy.minimum_age_days) * 86_400
+    };
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     for candidate in &observation.candidates {
@@ -823,12 +856,28 @@ mod tests {
         let stabilizing = observation(vec![candidate("v1.3.2", "1.3.2", 999_999)]);
         let result = select_unit(
             &unit(3)?,
-            &BTreeMap::from([("main".to_string(), stabilizing)]),
+            &BTreeMap::from([("main".to_string(), stabilizing.clone())]),
             1_000_100,
             3_600,
         )?;
         assert_eq!(result.decision, DiscoveryDecision::Current);
         assert_eq!(result.components[0].rejected[0].reason, "stabilizing");
+
+        let expedited = select_unit_expedited(
+            &unit(3)?,
+            &BTreeMap::from([("main".to_string(), stabilizing)]),
+            1_000_100,
+            3_600,
+            true,
+        )?;
+        assert_eq!(expedited.decision, DiscoveryDecision::UpdateAvailable);
+        assert_eq!(
+            expedited.components[0]
+                .selected
+                .as_ref()
+                .map(|version| version.comparison_version.as_str()),
+            Some("1.3.2")
+        );
         Ok(())
     }
 

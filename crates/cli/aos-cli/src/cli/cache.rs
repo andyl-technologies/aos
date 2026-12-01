@@ -182,8 +182,8 @@ pub enum CacheCmd {
 #[derive(Args)]
 pub struct CacheAuthArgs {
     // --- HTTP ---
-    /// AOS provisioning token (AOS_TOKEN env)
-    #[arg(long, env = "AOS_TOKEN")]
+    /// AOS provisioning token (AOS_CACHE_TOKEN or AOS_TOKEN env)
+    #[arg(long, env = "AOS_CACHE_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     /// AOS cache view (default: "default", AOS_VIEW env)
     #[arg(long, env = "AOS_VIEW", default_value = "default")]
@@ -192,7 +192,7 @@ pub struct CacheAuthArgs {
     #[arg(long)]
     pub http_user: Option<String>,
     /// Basic auth password (AOS_HTTP_PASSWORD env)
-    #[arg(long, env = "AOS_HTTP_PASSWORD")]
+    #[arg(long, env = "AOS_HTTP_PASSWORD", hide_env_values = true)]
     pub http_password: Option<String>,
     /// Arbitrary HTTP header (repeatable, e.g. "Authorization: Bearer ...")
     #[arg(long)]
@@ -214,7 +214,7 @@ pub struct CacheAuthArgs {
     #[arg(long)]
     pub ssh_key: Option<String>,
     /// SSH password (AOS_SSH_PASSWORD env)
-    #[arg(long, env = "AOS_SSH_PASSWORD")]
+    #[arg(long, env = "AOS_SSH_PASSWORD", hide_env_values = true)]
     pub ssh_password: Option<String>,
     /// Prompt for SSH password interactively
     #[arg(long)]

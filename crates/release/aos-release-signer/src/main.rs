@@ -56,6 +56,9 @@ enum Command {
     /// Serve one framed signing request from standard input (coordinator protocol)
     #[command(name = "sign-exchange-v1")]
     SignExchangeV1,
+    /// Serve one framed batch of detached Ed25519 signing requests from standard input
+    #[command(name = "sign-ed25519-batch")]
+    SignEd25519Batch,
     /// Sign a canonical approval payload into a release-evidence envelope
     SignEvidence {
         /// Configured Ed25519 key id that approves the payload
@@ -87,6 +90,7 @@ fn run(cli: Cli) -> Result<()> {
     let config = SignerConfigV1::load(cli.config.as_deref())?;
     match cli.command {
         Command::SignExchangeV1 => sign_exchange(&config),
+        Command::SignEd25519Batch => sign_ed25519_batch(&config),
         Command::SignEvidence {
             key_id,
             payload,
@@ -108,6 +112,22 @@ fn sign_exchange(config: &SignerConfigV1) -> Result<()> {
 
     let mut stdout = io::stdout().lock();
     exchange::write_response(&mut stdout, &response, &signed.output)
+}
+
+/// Reads one framed batch, signs every detached Ed25519 item, and writes all responses.
+///
+/// Every response is computed before anything reaches standard output, so any
+/// authorization or validation error leaves the output stream empty.
+fn sign_ed25519_batch(config: &SignerConfigV1) -> Result<()> {
+    let mut stdin = io::stdin().lock();
+    let requests = exchange::read_batch_request(&mut stdin)?;
+    let responses = sign::sign_ed25519_batch(config, &requests)?
+        .into_iter()
+        .map(|response| canonical::to_vec(&response))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut stdout = io::stdout().lock();
+    exchange::write_batch_response(&mut stdout, &responses)
 }
 
 fn sign_evidence(

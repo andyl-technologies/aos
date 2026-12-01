@@ -274,30 +274,28 @@ orientation map of the top-level commands.
 
 | Command | Description |
 | --- | --- |
-| `aos fmt` | Format all `.nix` files with the embedded alejandra |
+| `aos fmt` | Format repository `.nix` files (embedded alejandra) and Rust (`--rust` / `--all`) |
 | `aos fmt --check` | Check formatting without modifying files |
 | `aos build` | Build a package from source |
-| `aos system` | System operations (build, image, eval) |
 | `aos test` | Run tests: `eval`, `rust`, `build`, `vm`, `fleet`, or all layers |
-| `aos show` | Show package metadata |
-| `aos describe` | Show repository or package info |
+| `aos show` | Show repository summary or package metadata (alias: `describe`) |
 | `aos graph` | Show the dependency graph |
 | `aos why-depends` | Debug dependency chains |
 | `aos lint` | Validate package definitions |
 | `aos profile` | Profile a closure for leaked build/dev artifacts |
 | `aos prefetch` | Prefetch source hashes |
-| `aos gc` | Garbage collection |
+| `aos gc` | Garbage collection (`host`, `generations`, `view`, `remote`) |
 | `aos repl` | Interactive Nix REPL |
 | `aos ability` | Inspect native declarations, desired effects, and retained outputs |
 | `aos maintain` | Package maintenance and canonical releases (`aos maintain release`) |
 | `aos hub` | Registry hub client |
 | `aos cache` | Binary cache client (push, pull, prefetch, list) |
 | `aos serve` | Start the HTTP binary cache server |
-| `aos token` | Manage provisioning tokens |
+| `aos token` | Manage local `aos serve` provisioning tokens |
 | `aos image` | Discover and download signed AOS system images |
 | `aos container` | Build, inspect, and transfer OCI container images |
-| `aos vm` | Run downloaded AOS images locally with QEMU |
-| `aos doc` | Browse documentation |
+| `aos vm` | Run and manage downloaded AOS images locally with QEMU (`run`, `list`, `stop`, `rm`) |
+| `aos doc` | Browse documentation (`repo`, `package`, `hub`, `runtime`; alias: `docs`) |
 | `aos language-server` | Serve package option hints over Language Server Protocol stdio |
 | `aos completions` | Generate shell completions |
 
