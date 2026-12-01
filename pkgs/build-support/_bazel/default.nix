@@ -31,6 +31,19 @@
       };
     };
   };
+  aosBazelRuntimeTools = pkgs.runCommand "aos-bazel-runtime-tools" {} ''
+    mkdir -p "$out"
+    cat > "$out/configuration_image.env" <<'ENV'
+    AOS_MKFS_EROFS=${pkgs.erofs-utils}/bin/mkfs.erofs
+    AOS_FSCK_EROFS=${pkgs.erofs-utils}/bin/fsck.erofs
+    AOS_MOUNT=${pkgs.util-linux}/bin/mount
+    AOS_UMOUNT=${pkgs.util-linux}/bin/umount
+    ENV
+    cat > "$out/BUILD.bazel" <<'BUILD'
+    exports_files(["configuration_image.env"], visibility = ["//visibility:public"])
+    BUILD
+    touch "$out/REPO.bazel"
+  '';
   aosBazelRepositories =
     (import ./repositories.nix {
       inherit pkgs lib;
@@ -39,6 +52,7 @@
     // {
       aos_crates = aosBazelCrates;
       aos_native = aosBazelNativeLibraries;
+      aos_runtime_tools = aosBazelRuntimeTools;
     };
   mkAosBazelWorkspace = import ./workspace.nix {
     inherit pkgs lib;
