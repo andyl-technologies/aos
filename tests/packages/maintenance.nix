@@ -121,12 +121,72 @@
   invalidContract = builtins.tryEval (
     (pkgs.mkUpstream (canarySpec // {unknownField = true;})).version
   );
+  verifiedUpstream = pkgs.mkUpstream (
+    lib.recursiveUpdate canarySpec {
+      components.main.sources.source.verification = {
+        kind = "detached-sshsig";
+        signatureUrlTemplates = [
+          {
+            scheme = "https";
+            authority = "example.invalid";
+            path = [
+              {
+                parts = [
+                  {literal = "maintenance-fixture-";}
+                  {
+                    componentField = {
+                      component = "main";
+                      field = "comparisonVersion";
+                    };
+                  }
+                  {literal = ".tar.xz.sshsig";}
+                ];
+              }
+            ];
+          }
+        ];
+        namespace = "file";
+        trustedKeys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey0123456789"];
+      };
+    }
+  );
+  invalidVerification = builtins.tryEval (
+    builtins.toJSON (
+      (pkgs.mkUpstream (
+        lib.recursiveUpdate canarySpec {
+          components.main.sources.source.verification = {
+            kind = "detached-sshsig";
+            signatureUrlTemplates = [];
+            namespace = "file";
+            trustedKeys = [];
+          };
+        }
+      ))
+      .forPackage {
+        member = "maintenance-fixture";
+        artifacts.goModules = fixtureArtifact;
+      }
+    )
+  );
   inventoryJson = builtins.toJSON pkgs.maintenanceInventory;
   zlibUnit = builtins.head (
     builtins.filter (unit: unit.unitId == "zlib-1") pkgs.maintenanceInventory.units
   );
 in
   assert !invalidContract.success;
+  assert !invalidVerification.success;
+  assert verifiedUpstream.version == "1.2.3";
+  assert (verifiedUpstream.forPackage {
+    member = "maintenance-fixture";
+    artifacts.goModules = fixtureArtifact;
+  })
+  .components
+  .main
+  .sources
+  .source
+  .verification
+  .kind
+  == "detached-sshsig";
   assert baseline.drvPath == annotated.drvPath;
   assert !(builtins.hasAttr "update" annotated);
   assert annotated.passthru.aos.maintenance.unitId == "maintenance-fixture-1";
