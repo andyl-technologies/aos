@@ -635,3 +635,75 @@ async fn failed_metadata_completion_drains_neighbors_before_returning_or_dispatc
     drop(coordinator);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test]
+async fn unavailable_item_replies_stay_pending_until_a_later_pass_commits() {
+    let Fixture {
+        directory,
+        checkpoint,
+        listener,
+        hub,
+        profile,
+        capabilities,
+    } = fixture();
+    let coordinator =
+        DirectUploadCoordinator::open(&hub, capabilities, &checkpoint, ProviderOptions::default())
+            .await
+            .unwrap();
+    let (original, status) = retain_completion(
+        &coordinator,
+        &profile,
+        "content-unavailable",
+        1,
+        "releases/1.0.0/release.json",
+        DirectDependencyPhase::Content,
+    )
+    .await;
+
+    let worker = std::thread::spawn(move || {
+        // One whole retry budget of Unavailable item replies, then the next
+        // barrier pass resends the exact original and it commits.
+        let mut arrivals = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, batch) = request(&listener);
+            arrivals.push(std::time::Instant::now());
+            assert_eq!(batch.items, vec![original.clone()]);
+            let body = encode_direct_control(&DirectUploadResponse {
+                operation_id: batch.operation_id,
+                sessions: Vec::new(),
+                grants: Vec::new(),
+                errors: vec![DirectItemError {
+                    item_id: original.operation_id.clone(),
+                    code: DirectItemErrorCode::Unavailable,
+                }],
+            })
+            .unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(&body).unwrap();
+        }
+        let (mut stream, batch) = request(&listener);
+        assert_eq!(batch.items, vec![original.clone()]);
+        reply(
+            &mut stream,
+            &batch,
+            DirectSessionStatus {
+                state: DirectSessionState::Committed,
+                resource_version: WireInteger::new(2),
+                ..status
+            },
+        );
+        arrivals
+    });
+
+    coordinator
+        .finish_staged_content(Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    // Replays of the same Complete pause instead of landing back to back.
+    let arrivals = worker.join().unwrap();
+    assert!(arrivals[1] - arrivals[0] >= Duration::from_millis(200));
+    assert!(arrivals[2] - arrivals[1] >= Duration::from_millis(450));
+    drop(coordinator);
+    std::fs::remove_dir_all(directory).unwrap();
+}

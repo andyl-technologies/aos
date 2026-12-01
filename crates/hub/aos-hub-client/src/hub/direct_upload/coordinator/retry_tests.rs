@@ -90,7 +90,7 @@ async fn run(
     assert_eq!(control.calls.load(Ordering::SeqCst), expected_calls);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unavailable_item_and_lost_reply_replay_the_exact_complete() {
     run(
         vec![
@@ -104,7 +104,7 @@ async fn unavailable_item_and_lost_reply_replay_the_exact_complete() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unavailable_items_exhaust_the_same_three_attempt_budget() {
     run(
         vec![Ok(reply(&[DirectItemErrorCode::Unavailable])); 3],
@@ -140,4 +140,30 @@ async fn an_uncorrelated_reply_never_authorizes_a_retry() {
     let mut changed = reply(&[DirectItemErrorCode::Unavailable]);
     changed.operation_id = "ba".repeat(32);
     run(vec![Ok(changed)], Err(DirectClientError::Invalid), 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replays_back_off_before_each_attempt() {
+    let started = tokio::time::Instant::now();
+
+    run(
+        vec![Ok(reply(&[DirectItemErrorCode::Unavailable])); 3],
+        Err(DirectClientError::ControlUnavailable),
+        3,
+    )
+    .await;
+
+    // The first attempt is immediate; the two replays wait 250 ms and 500 ms.
+    assert_eq!(started.elapsed(), Duration::from_millis(750));
+}
+
+#[test]
+fn retry_delay_doubles_from_its_initial_pause_up_to_its_cap() {
+    let delays: Vec<_> = (1..6).map(retry_delay).collect();
+
+    assert_eq!(
+        delays,
+        [250, 500, 1000, 2000, 2000].map(Duration::from_millis)
+    );
+    assert_eq!(retry_delay(u32::MAX), RETRY_MAXIMUM_DELAY);
 }

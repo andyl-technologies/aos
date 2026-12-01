@@ -19,7 +19,8 @@
 //! - Background work runs only inside a staging call. When staging ends, for
 //!   success or failure, no new page starts and every dispatched page drains
 //!   before the call returns. Background failures never change the staging
-//!   result: a transient failure leaves its originals to the barrier, and any
+//!   result: an unavailable control or item reply requeues its originals with
+//!   the pump's backoff, a page timeout leaves them to the barrier, and any
 //!   other failure stops background work for this coordinator so the barrier
 //!   reports it authoritatively.
 

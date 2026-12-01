@@ -455,6 +455,19 @@ fn now() -> Result<u64, DirectClientError> {
         .map_err(|_| DirectClientError::Invalid)
 }
 
+/// First pause before replaying an unavailable Complete; later pauses double.
+const RETRY_INITIAL_DELAY: Duration = Duration::from_millis(250);
+
+/// Cap on one pause between replays of the same Complete.
+const RETRY_MAXIMUM_DELAY: Duration = Duration::from_secs(2);
+
+/// Returns the pause before replay `attempt`, counting the first replay as 1.
+fn retry_delay(attempt: u32) -> Duration {
+    RETRY_INITIAL_DELAY
+        .saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
+        .min(RETRY_MAXIMUM_DELAY)
+}
+
 async fn execute_retry(
     control: &impl DirectUploadControl,
     request: &DirectUploadRequest,
@@ -463,6 +476,11 @@ async fn execute_retry(
         return Err(DirectClientError::Invalid);
     };
     for attempt in 0..3 {
+        // An unavailable control or item rarely recovers within milliseconds;
+        // pause so the replay does not land in the same overloaded window.
+        if attempt > 0 {
+            tokio::time::sleep(retry_delay(attempt)).await;
+        }
         let response = match control.execute(request).await {
             Err(DirectClientError::ControlUnavailable) if attempt < 2 => continue,
             result => result?,
