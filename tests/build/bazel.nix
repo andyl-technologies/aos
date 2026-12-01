@@ -7,9 +7,27 @@
     root = ../..;
     sourceDirectories = ["tools/bazel/toolchains" "tools/bazel/rules" "tools/bazel/tests/fixture"];
   };
+  rustWorkspace = pkgs.mkAosBazelWorkspace {
+    root = ../..;
+    sourceDirectories = [
+      "tools/bazel/toolchains"
+      "tools/bazel/rules"
+      "crates/core/aos-core"
+      "crates/boot/aos-boot-identity"
+      "crates/linux/aos-linux-project-quota"
+      "crates/artifacts/aos-nar"
+    ];
+    analysisTargets = [
+      "//crates/core/aos-core:aos_core"
+      "//crates/boot/aos-boot-identity:package"
+      "//crates/linux/aos-linux-project-quota:aos_linux_project_quota"
+      "//crates/artifacts/aos-nar:aos_nar"
+    ];
+  };
 in
   rec {
     toolchains = pkgs.aosBazelToolchains;
+    crates = pkgs.aosBazelCrates;
     fixtures = pkgs.mkAosBazelBuild {
       pname = "aos-bazel-fixtures";
       inherit workspace;
@@ -33,6 +51,91 @@ in
       inherit workspace;
       targets = ["//tools/bazel/tests/fixture:rust_test"];
     };
+    rust-tests = pkgs.mkAosBazelCheck {
+      pname = "aos-bazel-rust-workspace-tests";
+      workspace = rustWorkspace;
+      targets = [
+        "//crates/core/aos-core:aos_core_test"
+        "//crates/boot/aos-boot-identity:aos_boot_identity_test"
+        "//crates/linux/aos-linux-project-quota:aos_linux_project_quota_test"
+        "//crates/artifacts/aos-nar:aos_nar_test"
+      ];
+    };
+    boot-identity-build = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-boot-identity-build";
+      workspace = rustWorkspace;
+      targets = ["//crates/boot/aos-boot-identity:package"];
+    };
+    boot-identity-package = pkgs.mkAosBazelPackage {
+      pname = "aos-boot-identity";
+      version = "0.1.0";
+      build = boot-identity-build;
+      packageLabel = "//crates/boot/aos-boot-identity:package";
+      runtimeDeps = [pkgs.gcc-libs];
+    };
+    # Verify real first-party Rust crates compile, pass unit tests, install via
+    # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
+    workspace-rust =
+      pkgs.runCommand "aos-bazel-rust-workspace-check" {
+        buildDeps = [pkgs.bazel pkgs.openjdk pkgs.python3 rust-tests];
+      } ''
+        if ${boot-identity-package}/bin/aos-boot-identity unexpected extra 2>"$TMPDIR/boot-id.err"; then
+          echo "aos-boot-identity unexpectedly accepted invalid arguments" >&2
+          exit 1
+        fi
+        grep -Fq 'usage:' "$TMPDIR/boot-id.err"
+
+        mkdir -p "$TMPDIR/disk-cache" "$TMPDIR/ws-a" "$TMPDIR/ws-b"
+        cp -a ${rustWorkspace.source}/. "$TMPDIR/ws-a/"
+        cp -a ${rustWorkspace.source}/. "$TMPDIR/ws-b/"
+        chmod -R u+w "$TMPDIR/ws-a" "$TMPDIR/ws-b"
+        cp ${rustWorkspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/ws-a/MODULE.bazel.lock"
+        cp ${rustWorkspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/ws-b/MODULE.bazel.lock"
+
+        # Touch a first-party Rust source file; third-party @aos_crates compile
+        # actions must still hit the shared disk cache in a fresh output base.
+        printf '\n// cache reuse probe\n' >> "$TMPDIR/ws-b/crates/core/aos-core/src/lib.rs"
+
+        ${pkgs.python3}/bin/python3 ${../../tools/bazel/launcher.py} \
+          --config ${rustWorkspace.configuration} --workspace "$TMPDIR/ws-a" \
+          --output-base "$TMPDIR/out-a" --nix-sandbox --cache "$TMPDIR/disk-cache" \
+          -- build //crates/core/aos-core:aos_core \
+          --execution_log_json_file="$TMPDIR/exec-a.json"
+
+        ${pkgs.python3}/bin/python3 ${../../tools/bazel/launcher.py} \
+          --config ${rustWorkspace.configuration} --workspace "$TMPDIR/ws-b" \
+          --output-base "$TMPDIR/out-b" --nix-sandbox --cache "$TMPDIR/disk-cache" \
+          -- build //crates/core/aos-core:aos_core \
+          --execution_log_json_file="$TMPDIR/exec-b.json"
+
+        ${pkgs.python3}/bin/python3 - "$TMPDIR/exec-b.json" <<'PY'
+        import json, sys
+        from pathlib import Path
+
+        text = Path(sys.argv[1]).read_text()
+        decoder = json.JSONDecoder()
+        events = []
+        while text.strip():
+            text = text.lstrip()
+            event, length = decoder.raw_decode(text)
+            events.append(event)
+            text = text[length:]
+
+        rustc = [e for e in events if e.get("mnemonic") == "Rustc"]
+        aos_core = [e for e in rustc if e.get("targetLabel") == "//crates/core/aos-core:aos_core"]
+        external = [e for e in rustc if "aos_crates" in e.get("targetLabel", "")]
+        if len(aos_core) != 1 or aos_core[0].get("cacheHit"):
+            raise SystemExit(f"expected edited aos-core to recompile, got {aos_core}")
+        if not external:
+            raise SystemExit("expected third-party @aos_crates Rustc actions in execution log")
+        misses = [e["targetLabel"] for e in external if not e.get("cacheHit")]
+        if misses:
+            raise SystemExit(f"expected all @aos_crates Rustc actions to hit disk cache, misses: {misses}")
+        PY
+
+        mkdir -p "$out"
+        printf 'PASS\n' > "$out/result"
+      '';
     # Self-contained cross-output-base disk cache proof that runs inside a
     # single offline Nix check without requiring host sandbox cache mounts.
     disk-cache =
@@ -107,7 +210,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';

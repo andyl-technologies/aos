@@ -24,6 +24,12 @@ network-isolated Nix sandboxes and in direct host development builds.
 - `pkgs/build-support/_bazel/rust-helper.nix` builds the pinned `rules_rust`
   `cargo_toml_variable_extractor` helper once in Nix rather than rebuilding it
   in every empty output base.
+- `pkgs/build-support/_bazel/cargo-deps.nix` (`mkAosBazelCargoDeps`) renders
+  the entire external Rust crate dependency graph (`@aos_crates`) offline at
+  Nix build time from `crates/Cargo.lock`, manifest skeletons, and
+  `aosWorkspaceVendor`, using the source-built `cargo-bazel` generator. No
+  generated third-party `BUILD` files or per-profile lockfiles are committed to
+  Git, and `.rs` implementation edits never invalidate `@aos_crates`.
 - `tools/bazel/rules/` wraps Rust and C/C++ compilation with explicit AOS
   license-domain enforcement (`apache-host`, `permissive-protocol`, `gpl-qemu`)
   and versioned `aos_package` export manifests verified by `mkAosBazelPackage`.
@@ -64,6 +70,8 @@ aos-dev bazel build //tools/bazel/tests/fixture:package
 
 `checks.build.bazel.all` runs offline fixture compilation and execution
 (`runtime`), Rust unit tests (`unit`), self-contained cross-output-base disk
-cache reuse verification (`disk-cache`), and launcher/package policy tests
-(`policy`). When `sharedBazelCacheDir` is configured, `checks.build.bazel.cache`
-also proves cache reuse across separate Nix derivations.
+cache reuse verification (`disk-cache`), real first-party Rust workspace tests
+and `@aos_crates` cache reuse (`workspace-rust`), and launcher/package/renderer
+policy tests (`policy`). When `sharedBazelCacheDir` is configured,
+`checks.build.bazel.cache` also proves cache reuse across separate Nix
+derivations.

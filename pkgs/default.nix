@@ -1929,7 +1929,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     else package;
 
   bazelSupport = import ./build-support/_bazel {
-    inherit lib sharedBazelCacheDir sharedBazelRemoteSocket sharedBazelRemoteExec;
+    inherit lib aosWorkspaceVendor sharedBazelCacheDir sharedBazelRemoteSocket sharedBazelRemoteExec;
     pkgs = self;
   };
 
@@ -1942,8 +1942,8 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       inherit maintenanceInventory;
       inherit platformSupport targetPackageNamesFor targetPackagesFor;
       inherit mkAccacheEnvironment;
-      inherit (bazelSupport) mkAosBazelToolchains mkAosBazelNativeLibraries mkAosBazelStaticLibraries;
-      inherit (bazelSupport) aosBazelModules aosBazelToolchains aosBazelRepositories;
+      inherit (bazelSupport) mkAosBazelToolchains mkAosBazelNativeLibraries mkAosBazelStaticLibraries mkAosBazelCargoDeps;
+      inherit (bazelSupport) aosBazelModules aosBazelToolchains aosBazelCrates aosBazelNativeLibraries aosBazelRepositories;
       inherit (bazelSupport) mkAosBazelWorkspace mkAosBazelBuild mkAosBazelPackage mkAosBazelCheck;
       inherit (bazelSupport) aosBazelWorkspace mkAosBazelShell aosBazelLauncher;
       inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage;

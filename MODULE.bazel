@@ -12,5 +12,7 @@ rust.toolchain(versions = [])
 
 aos_tools = use_repo_rule("//tools/bazel/toolchains:repositories.bzl", "aos_tools_repository")
 aos_tools(name = "aos_tools")
+aos_tools(name = "aos_crates")
+aos_tools(name = "aos_native")
 
-register_toolchains("@aos_tools//:rust_registered", "@aos_tools//:cc_registered")
+register_toolchains("@aos_tools//:all")
