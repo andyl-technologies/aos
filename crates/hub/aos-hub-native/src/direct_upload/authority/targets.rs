@@ -671,6 +671,8 @@ impl NativeDirectUploadAuthority {
             maximum_control_bytes: MAX_DIRECT_CONTROL_BYTES as u32,
             maximum_batch_items: reply_budget.maximum_items()?,
             maximum_batch_parts: MAX_DIRECT_BATCH_PARTS as u32,
+            maximum_inline_items: 0,
+            maximum_inline_object_bytes: WireInteger::new(0),
             minimum_object_bytes: WireInteger::new(minimum_object_bytes),
             maximum_object_bytes: WireInteger::new(
                 profiles

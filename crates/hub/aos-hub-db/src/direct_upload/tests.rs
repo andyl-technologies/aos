@@ -56,7 +56,7 @@ fn placement() -> DirectPlacement {
     }
 }
 
-fn admission() -> DirectUploadAdmission {
+pub(super) fn admission() -> DirectUploadAdmission {
     let actor_slot = DirectActorSlot {
         kind: DirectActorKind::User,
         numeric_id: WireInteger::new(7),
@@ -125,7 +125,7 @@ fn actor_incarnation_separates_recycled_slots_and_binds_protected_admission() {
     }
 }
 
-fn context(path: &str) -> DirectRequestContext {
+pub(super) fn context(path: &str) -> DirectRequestContext {
     DirectRequestContext {
         deployment_id: "deployment".into(),
         executor_public_origin: "https://executor.test".into(),

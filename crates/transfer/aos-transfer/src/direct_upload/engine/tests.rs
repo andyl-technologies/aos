@@ -594,6 +594,8 @@ fn discovery(destinations: &[DirectPlacementRef]) -> DirectUploadCapabilities {
         maximum_control_bytes: MAX_DIRECT_CONTROL_BYTES as u32,
         maximum_batch_items: MAX_DIRECT_BATCH_ITEMS as u32,
         maximum_batch_parts: MAX_DIRECT_BATCH_PARTS as u32,
+        maximum_inline_items: 0,
+        maximum_inline_object_bytes: WireInteger::new(0),
         maximum_object_bytes: WireInteger::new(MAX_DIRECT_OBJECT_BYTES),
         minimum_object_bytes: WireInteger::new(0),
         minimum_part_bytes: WireInteger::new(MIN_DIRECT_PART_BYTES),

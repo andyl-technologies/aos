@@ -6271,6 +6271,9 @@ message DirectUploadCapabilities {
   // Required external placements reject empty objects until exact-incarnation
   // empty-object deletion is independently qualified. Managed placements use 0.
   uint64 minimum_object_bytes = 17;
+  // Inline Visibility pointer limits; zero when PublishInlineBatch is unavailable.
+  uint32 maximum_inline_items = 18;
+  uint64 maximum_inline_object_bytes = 19;
 }
 
 // Shared bounded direct_upload projection; server validates closed semantics.

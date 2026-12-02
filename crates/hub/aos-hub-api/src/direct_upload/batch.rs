@@ -213,6 +213,11 @@ pub enum DirectItemErrorCode {
     BlockedUnknown,
     /// A control dependency is temporarily unavailable.
     Unavailable,
+    /// The inline path cannot publish this item; publish it through staging.
+    ///
+    /// Only `PublishInlineBatch` returns this code. No provider effect remains
+    /// for the item, and its staged publication observes the actual destination.
+    StagedRequired,
 }
 
 /// Independent per-item error; no other item becomes committed by this failure.

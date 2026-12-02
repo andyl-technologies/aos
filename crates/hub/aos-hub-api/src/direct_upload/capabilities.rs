@@ -166,6 +166,12 @@ pub struct DirectUploadCapabilities {
     pub maximum_batch_items: u32,
     /// Aggregate provider parts/grants per batch after placement fanout.
     pub maximum_batch_parts: u32,
+    /// Maximum pointers per `PublishInlineBatch`; zero when inline publication is unavailable.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub maximum_inline_items: u32,
+    /// Maximum bytes of one inline pointer; zero when inline publication is unavailable.
+    #[serde(default, skip_serializing_if = "is_zero_integer")]
+    pub maximum_inline_object_bytes: WireInteger,
     /// Minimum complete object size; one when any required external destination cannot abort empty puts.
     #[serde(default)]
     pub minimum_object_bytes: WireInteger,
@@ -337,6 +343,18 @@ impl DirectUploadCapabilities {
                 && self.minimum_part_bytes.get() <= self.maximum_part_bytes.get(),
             "invalid direct-upload advertised limits",
         )?;
+        // Inline publication is advertised as a pair, and only for Direct-required
+        // owners; zero in both fields keeps every object on the staged lifecycle.
+        let inline_disabled =
+            self.maximum_inline_items == 0 && self.maximum_inline_object_bytes.get() == 0;
+        let inline_enabled = self.transfer_mode == DirectAdvertisedTransferMode::DirectRequired
+            && (1..=MAX_DIRECT_INLINE_ITEMS).contains(&(self.maximum_inline_items as usize))
+            && (1..=MAX_DIRECT_INLINE_OBJECT_BYTES)
+                .contains(&self.maximum_inline_object_bytes.get());
+        require(
+            inline_disabled || inline_enabled,
+            "invalid direct-upload inline limits",
+        )?;
         require(
             self.profiles.len() <= MAX_DIRECT_PLACEMENTS
                 && (self.transfer_mode == DirectAdvertisedTransferMode::Legacy)
@@ -407,4 +425,12 @@ impl DirectProviderProfile {
             "direct capability placement profile mismatch",
         )
     }
+}
+
+fn is_zero_count(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_zero_integer(value: &WireInteger) -> bool {
+    value.get() == 0
 }
