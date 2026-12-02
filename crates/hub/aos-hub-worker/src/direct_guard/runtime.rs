@@ -437,6 +437,8 @@ async fn reserve(
             .is_none(),
         "direct guard provider effect remains unknown"
     );
+    // An unresolved inline pointer write fences the key like a staged one.
+    super::inline::ensure_settled(storage).await?;
     if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
         crate::external_object::check_direct_available(
             env,
@@ -856,8 +858,11 @@ pub(super) fn placement_evidence(
 
 /// Excludes legacy operations while an unacknowledged direct owner is retained.
 ///
+/// An unresolved inline pointer write excludes them in the same way.
+///
 /// # Errors
-/// Returns an error for a held owner or unreadable durable reservation.
+/// Returns an error for a held owner, an unknown inline write or an
+/// unreadable durable record.
 pub(crate) async fn deny_legacy(storage: &Storage) -> Result<()> {
     ensure!(
         read::<Reservation>(storage, OWNER)
@@ -865,7 +870,7 @@ pub(crate) async fn deny_legacy(storage: &Storage) -> Result<()> {
             .is_none_or(|owner| owner.native_committed),
         "direct publication reservation remains held"
     );
-    Ok(())
+    super::inline::ensure_settled(storage).await
 }
 
 #[derive(Serialize, Deserialize)]

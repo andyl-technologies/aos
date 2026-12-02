@@ -27,6 +27,9 @@ pub(super) use super::control::LogicalReply;
 pub(crate) use super::effects::{created, AbortPlacementReceipt};
 
 pub(crate) async fn fetch(mut request: Request, env: &Env) -> worker::Result<Response> {
+    if request.path() == DIRECT_INLINE_PUBLIC_PATH {
+        return super::inline::fetch(request, env).await;
+    }
     match execute(&mut request, env).await {
         Ok(response) => Response::from_json(&response),
         Err(error) if error.is::<control::BeginReplyExpiredBeforeEffects>() => {
@@ -53,16 +56,7 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
         request.method() == Method::Post,
         "direct public method invalid"
     );
-    let entry = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
-    let foreground = DirectForegroundBudget {
-        invocation_id: journal::digest(&uuid::Uuid::new_v4().to_string())?,
-        issued_at: WireInteger::new(entry),
-        expires_at: WireInteger::new(
-            entry
-                .checked_add(30)
-                .ok_or_else(|| anyhow::anyhow!("direct foreground clock overflow"))?,
-        ),
-    };
+    let foreground = foreground_budget()?;
     // The fixed entry budget precedes the first body read and all durable/queue waits.
     let bytes = crate::hybrid::read_bounded_body(request, MAX_DIRECT_CONTROL_BYTES)
         .await?
@@ -421,6 +415,20 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
     Ok(response)
 }
 
+/// Starts the fixed foreground budget of one public request at its entry.
+pub(super) fn foreground_budget() -> Result<DirectForegroundBudget> {
+    let entry = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
+    Ok(DirectForegroundBudget {
+        invocation_id: journal::digest(&uuid::Uuid::new_v4().to_string())?,
+        issued_at: WireInteger::new(entry),
+        expires_at: WireInteger::new(
+            entry
+                .checked_add(30)
+                .ok_or_else(|| anyhow::anyhow!("direct foreground clock overflow"))?,
+        ),
+    })
+}
+
 /// Reads the retained freeze after acknowledged creation, including exact Begin replay.
 async fn retained_created_state(
     env: &Env,
@@ -695,7 +703,7 @@ impl Transport for WorkerTransport<'_> {
     }
 }
 
-fn context(
+pub(super) fn context(
     request: &Request,
     env: &Env,
     body: &[u8],

@@ -105,6 +105,13 @@ impl DurableObject for ExternalObjectGuard {
             let _gate = self.gate.lock().await;
             return crate::direct_guard::physical_fetch(&mut request, &self.env, &self.state).await;
         }
+        if path == crate::direct_guard::INLINE_TURN_PATH {
+            // External inline dispatch is not implemented yet; the handler
+            // authenticates the turn and refuses before any effect.
+            let _gate = self.gate.lock().await;
+            return crate::direct_guard::inline_physical_fetch(&mut request, &self.env, &self.state)
+                .await;
+        }
         if matches!(
             path.as_str(),
             aos_hub_db::direct_upload::DIRECT_FINAL_GUARD_PATH

@@ -13,6 +13,7 @@ use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use worker::{Env, Response, ResponseBody};
 
+pub(crate) mod conditional;
 mod stream;
 
 pub(crate) type ObjectReceipt = DirectHostedSdkObjectReceipt;

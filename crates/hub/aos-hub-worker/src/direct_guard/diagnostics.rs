@@ -28,6 +28,11 @@ pub(super) fn refusal_reason(error: &anyhow::Error) -> &'static str {
         "direct guard original admission expired" => "admission_expired",
         "original renewal window expired" => "renewal_expired",
         "original renewal window expired or rolled back" => "renewal_clock",
+        "direct inline original changed" => "inline_original_changed",
+        "direct inline write excluded by a held reservation" => "inline_reservation_held",
+        "direct inline write excluded by a staged effect" => "inline_staged_effect",
+        "direct inline external placement unsupported" => "inline_external",
+        "direct inline dispatch authorization expired" => "inline_expired",
         _ => "other",
     }
 }
