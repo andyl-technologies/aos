@@ -37,7 +37,7 @@ const encode = value => encodeURIComponent(value).replace(/[!'()*]/g,
 const pause = millis => new Promise(done => setTimeout(done, millis));
 const xml = body => new Response(body, { headers: { "content-type": "application/xml" } });
 const uploads = new Map(), objects = new Map();
-const counters = { signatures: 0, creates: 0, parts: 0, completes: 0, reads: 0 };
+const counters = { signatures: 0, creates: 0, parts: 0, completes: 0, reads: 0, finalWrites: 0 };
 
 // The overload profile replaces the drain checks with a timed two-publisher
 // load, so it also accepts a slower provider than the drain profile does.
@@ -105,7 +105,7 @@ async function provider(request) {
   if (latency) await pause(latency);
   await chargeLink(body.length);
   const key = decodeURIComponent(url.pathname.replace(/^\/fixture-bucket\//, ""));
-  assert(key.startsWith(b.staging_prefix + "/"), "provider escaped private fixture namespace");
+  if (!key.startsWith(b.staging_prefix + "/")) return finalKey(request, url, key, body);
   if (request.method === "POST" && url.searchParams.has("uploads")) {
     const id = nonce();
     uploads.set(id, { key, parts: new Map(), closed: false });
@@ -150,6 +150,45 @@ async function provider(request) {
       { headers: { etag: object.etag, "content-length": String(object.bytes.length) } });
   }
   throw new Error("unexpected provider operation");
+}
+
+// Final keys of the fixture placement accept only the inline pointer protocol:
+// a whole-object PUT conditional on the destination identity and bound to its
+// SHA-256 checksum, and a HEAD that reports the retained checksum. Latency and
+// link emulation have already been charged by the caller.
+function finalKey(request, url, key, body) {
+  const prefix = b.selector.association.binding_prefix;
+  assert(!prefix || key.startsWith(prefix + "/"), "provider escaped fixture placement");
+  assert(!url.searchParams.has("uploadId") && !url.searchParams.has("uploads"),
+    "final keys accept no multipart operation");
+  const object = objects.get(key);
+  if (request.method === "PUT") {
+    const absent = request.headers.get("if-none-match");
+    const match = request.headers.get("if-match");
+    assert((absent === "*") !== (match !== null), "final-key PUT must carry one destination condition");
+    if (absent === "*" ? object : object?.etag !== match) {
+      return new Response(null, { status: 412 });
+    }
+    const checksum = request.headers.get("x-amz-checksum-sha256");
+    assert(checksum, "final-key PUT must carry its SHA-256 checksum");
+    if (createHash("sha256").update(body).digest("base64") !== checksum) {
+      return new Response("<Error><Code>BadDigest</Code></Error>",
+        { status: 400, headers: { "content-type": "application/xml" } });
+    }
+    const etag = `"${createHash("md5").update(body).digest("hex")}"`;
+    objects.set(key, { bytes: body, etag, checksum });
+    counters.finalWrites++;
+    return new Response(null, { headers: { etag, "x-amz-checksum-sha256": checksum } });
+  }
+  if (request.method === "HEAD" && request.headers.get("x-amz-checksum-mode") === "ENABLED") {
+    if (!object) return new Response(null, { status: 404 });
+    counters.reads++;
+    return new Response(null, { headers: {
+      etag: object.etag, "content-length": String(object.bytes.length),
+      ...(object.checksum ? { "x-amz-checksum-sha256": object.checksum } : {}),
+    } });
+  }
+  throw new Error("unexpected final-key provider operation");
 }
 
 // The fleet issuer is Native with PostgreSQL, whose replies slow under load;
@@ -215,7 +254,7 @@ const domain = {
   provider_contract: { contract_id: "emulated-controlled-provider-development-only", evidence_digest: "7".repeat(64),
     private_completed_stage: true, completed_upload_id_rejects_late_parts: true,
     multipart_abort_closes_upload_id: true, multipart_copy_from_immutable_source: true,
-    upload_part_checksum_enforced: true },
+    upload_part_checksum_enforced: true, conditional_put_enforced: true },
 };
 const bindings = {
   HUB_TOPOLOGY: "hybrid", HUB_DEPLOYMENT_ID: b.deployment_id,

@@ -9,6 +9,8 @@
 mod closed;
 mod config;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod inline;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod diagnostics;
 #[cfg(all(feature = "do-e2e", any(test, target_arch = "wasm32")))]
 pub(super) mod lease_scale;
@@ -31,6 +33,9 @@ pub(in crate::external_object) mod planning;
 mod profiles;
 #[cfg(target_arch = "wasm32")]
 mod storage;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use inline::{InlineWrite, PreparedInlineWrite};
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use direct_guard::{

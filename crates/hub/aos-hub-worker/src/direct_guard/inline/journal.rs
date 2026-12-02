@@ -274,6 +274,33 @@ pub(crate) struct Observed {
     pub(crate) byte_size: u64,
 }
 
+/// Reports whether a turn must refuse before any journal write or provider
+/// request because its provider is not qualified for conditional writes.
+///
+/// A retained record still settles through the journal, so a write begun
+/// while the provider was qualified is never abandoned as unknown.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn refuses_unqualified(retained: Option<&InlineEffect>, qualified: bool) -> bool {
+    retained.is_none() && !qualified
+}
+
+/// Provider-neutral result of one dispatched conditional write.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// The provider positively applied the write and acknowledged this object.
+    Applied {
+        /// Strong quoted ETag of the written object.
+        final_etag: String,
+        /// Provider object version, when the provider reports one.
+        provider_version: Option<String>,
+    },
+    /// The provider definitively refused the condition; nothing was written.
+    PreconditionFailed,
+    /// The write was dispatched but no complete acknowledgement was observed.
+    Unknown,
+}
+
 /// Settles a pending record whose repeated conditional write was refused.
 ///
 /// The destination is accepted as this effect's write only when the provider

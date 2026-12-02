@@ -80,11 +80,9 @@ async fn handle(request: &mut Request, env: &Env, state: &State) -> Result<Inlin
             super::managed::publish(env, &storage, &turn, &authorized, &qualified, &deployment)
                 .await
         }
-        // TODO(inline-external): dispatch the conditional PUT through the
-        // external object authority. The journal, fence and receipt helpers
-        // are provider-neutral; only the dispatch and checksum read differ.
         DirectPhysicalContext::External { .. } => {
-            anyhow::bail!("direct inline external placement unsupported")
+            super::external::publish(env, &storage, &turn, &authorized, &qualified, &deployment)
+                .await
         }
     }
 }

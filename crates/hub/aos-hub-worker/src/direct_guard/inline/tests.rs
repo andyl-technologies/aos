@@ -174,6 +174,24 @@ fn intent_digest_ignores_permission_renewal_but_binds_the_condition() {
 }
 
 #[test]
+fn unqualified_provider_refuses_only_before_any_record() {
+    let admission = admission();
+    let signed = permission(&admission, DirectInlineCondition::Absent {}, NOW + 30);
+    let pending = InlineEffect::pending(&admission, &signed.permission).unwrap();
+
+    // Without a reviewed conditional-PUT contract, a fresh item is refused
+    // before the journal is touched; the broker folds that precondition
+    // failure into `staged_required`.
+    assert!(journal::refuses_unqualified(None, false));
+    assert!(!journal::refuses_unqualified(None, true));
+
+    // A write begun earlier still settles, or stays unknown, through the journal.
+    assert!(!journal::refuses_unqualified(Some(&pending), false));
+    let refused = pending.precondition_failed().unwrap();
+    assert!(!journal::refuses_unqualified(Some(&refused), false));
+}
+
+#[test]
 fn journal_transitions_settle_only_pending_records() {
     let admission = admission();
     let signed = permission(&admission, DirectInlineCondition::Absent {}, NOW + 30);

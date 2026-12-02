@@ -19,8 +19,11 @@
 //! a staged pending effect. A terminal record is never retired, so a replay of
 //! the same original and placement performs no further provider request.
 //!
-//! `journal` and `checks` are pure and unit tested; `runtime`, `managed` and
-//! `transport` own the Durable Object storage, provider SDK and internal hop.
+//! `journal` and `checks` are pure and unit tested. `flow` owns the journal
+//! protocol shared by every provider; `managed` (R2 binding) and `external`
+//! (conditional SigV4 PUT through the external object authority) supply only
+//! dispatch and the checksum read. `runtime` and `transport` own the Durable
+//! Object entry point and the internal hop.
 
 use aos_hub_db::direct_upload::*;
 use serde::{Deserialize, Serialize};
@@ -29,6 +32,10 @@ pub(crate) mod checks;
 pub(crate) mod journal;
 pub(crate) mod order;
 
+#[cfg(target_arch = "wasm32")]
+mod external;
+#[cfg(target_arch = "wasm32")]
+mod flow;
 #[cfg(target_arch = "wasm32")]
 mod managed;
 #[cfg(target_arch = "wasm32")]

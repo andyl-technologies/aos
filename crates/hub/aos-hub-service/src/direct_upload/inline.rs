@@ -273,16 +273,19 @@ impl DirectUploadService {
                 && resolved.admission.principal_id == request.principal,
             "direct inline resolved original mismatch"
         );
-        // External destinations have no inline conditional write yet.
+        // Managed and external destinations both take a conditional,
+        // checksum-bound write. External targets advertise a one-byte
+        // minimum object, so an empty pointer never publishes inline there.
         ensure!(
-            resolved
-                .admission
-                .placements
-                .iter()
-                .all(|placement| matches!(
-                    placement.physical,
-                    DirectPhysicalContext::DeploymentR2 { .. }
-                )),
+            resolved.admission.intent.byte_size.get() > 0
+                || resolved
+                    .admission
+                    .placements
+                    .iter()
+                    .all(|placement| matches!(
+                        placement.physical,
+                        DirectPhysicalContext::DeploymentR2 { .. }
+                    )),
             refusal(DirectItemErrorCode::StagedRequired)
         );
         let conditions = self

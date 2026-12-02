@@ -651,13 +651,12 @@ impl NativeDirectUploadAuthority {
         }
         self.require_permission(claims, permission, &Scope::parse(&scope))
             .await?;
-        // Inline pointers publish only to publication targets whose every
-        // required destination is a managed deployment bucket: external
-        // destinations have no inline conditional write. A reply budget too
-        // small for one item leaves the pair at zero.
-        let inline_items = if matches!(target, DirectCapabilitiesTarget::Publication { .. })
-            && minimum_object_bytes == 0
-        {
+        // Inline pointers publish only to publication targets. Managed and
+        // external destinations both take a conditional, checksum-bound
+        // write; an external minimum object size still keeps empty pointers
+        // off every Direct path. A reply budget too small for one item leaves
+        // the pair at zero.
+        let inline_items = if matches!(target, DirectCapabilitiesTarget::Publication { .. }) {
             reply_budget.maximum_inline_items()?
         } else {
             0

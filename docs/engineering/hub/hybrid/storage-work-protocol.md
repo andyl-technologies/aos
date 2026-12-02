@@ -191,11 +191,32 @@ state. Their publication copies carry no staged source session.
 The guard holds the provider slot before it journals the pending write, so a
 slot wait or capacity refusal never leaves a durable pending record behind.
 
-Native currently advertises inline limits only for publication targets whose
-required placements are all deployment R2. External placements need a
-conditional, checksum-bound SigV4 PUT and a checksum-mode HEAD; until that
-signer exists, the Worker and Native refuse external inline items with
-`staged_required`, and they keep the staged lifecycle.
+Native advertises inline limits for every publication target, including those
+with external placements; an external target's one-byte minimum object keeps
+empty pointers off the inline path. An external placement is written by the
+external object guard of its final key while it holds the key's gate:
+
+```text
+settled guard record -> write lease (Put) -> provider slot
+  -> pending record + marker -> lease floor retained -> SigV4 PUT
+PUT  If-None-Match: * | If-Match: "<etag>", x-amz-checksum-sha256 (all signed)
+HEAD x-amz-checksum-mode: ENABLED          (resolving a refused repeat only)
+```
+
+The guard refuses while the key has a pending object turn, observation,
+copy, OCI or mirror owner, an active stage session, or an OCI or mirror
+incarnation. A 2xx with a strong ETag is applied; the guard then gives its
+record a fresh incarnation and no current visible receipt, so no older staged
+final can be confirmed and a later staged baseline observes the object. A 412
+of a first dispatch is a definitive refusal. A 409 conditional conflict, any
+other status and a transport failure keep the effect unknown, as does a
+refusal after the request left the Worker.
+
+S3-compatible providers that ignore `If-Match` or `If-None-Match` on PUT would
+apply an unconditional replacement. The guard therefore writes inline only
+when the domain's reviewed provider contract sets `conditional_put_enforced`;
+otherwise it answers a precondition failure before any durable record, and
+the item takes the staged lifecycle.
 
 Inline publication spends one provider request and one guard turn per pointer
 and placement, two Native controls and two SQL transactions per batch, and no

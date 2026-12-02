@@ -120,18 +120,10 @@ fn select<'a>(
 ) -> Result<Vec<&'a DirectSignedInlinePermission>, DirectItemErrorCode> {
     // The Worker hashed the public bytes against the public intent; Native's
     // admission must name exactly that declaration.
+    // Managed and external placements alike take one guard turn each; the
+    // guard selects the provider's conditional write from the placement.
     if admission.intent != *intent || admission.placements.is_empty() {
         return Err(DirectItemErrorCode::Unavailable);
-    }
-    // TODO(inline-external): external placements need their own conditional
-    // write through the external object authority. Until then such items take
-    // the staged lifecycle before any guard turn.
-    if admission
-        .placements
-        .iter()
-        .any(|placement| matches!(placement.physical, DirectPhysicalContext::External { .. }))
-    {
-        return Err(DirectItemErrorCode::StagedRequired);
     }
 
     admission

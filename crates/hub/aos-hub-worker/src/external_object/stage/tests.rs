@@ -372,6 +372,7 @@ fn staging(object: &Config, context: &ExternalStageContext) -> StageConfig {
                 multipart_abort_closes_upload_id: true,
                 multipart_copy_from_immutable_source: true,
                 upload_part_checksum_enforced: true,
+                conditional_put_enforced: false,
             },
         }],
     };
