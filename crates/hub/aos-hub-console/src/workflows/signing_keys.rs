@@ -12,8 +12,10 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{EmptyState, HashValue, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::components::{
+    CopyButton, EmptyState, HashValue, InlineError, ReviewedPlanCard, StatusBadge,
+};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::transport::{ApiClient, TransportError};
 
 /// Identifies the resource whose signing settings are being edited.
@@ -325,7 +327,10 @@ fn SigningKeyCard(signing_key: aos_hub_api::SigningKey) -> impl IntoView {
             </div>
             <details>
                 <summary>"Public key"</summary>
-                <code>{generation.public_key}</code>
+                <div class="copy-row">
+                    <code>{generation.public_key.clone()}</code>
+                    <CopyButton value=generation.public_key label="Copy key" aria_label="Copy signing public key"/>
+                </div>
             </details>
         </article>
     }
@@ -337,19 +342,60 @@ fn EnrollKey(client: ApiClient, context: SigningContext) -> impl IntoView {
     let name = RwSignal::new(String::new());
     let public_key = RwSignal::new(String::new());
     let fingerprint = RwSignal::new(String::new());
+    let key_hint = RwSignal::new(None::<String>);
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = scope.get();
+            let _ = name.get();
+            let _ = public_key.get();
+            let _ = fingerprint.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
+
+    let on_key_input = move |value: String| {
+        public_key.set(value.clone());
+        if value.trim().is_empty() {
+            fingerprint.set(String::new());
+            key_hint.set(None);
+            return;
+        }
+        match crate::formatting::compute_ed25519_fingerprint(&value) {
+            Ok((_, computed)) => {
+                fingerprint.set(computed);
+                key_hint.set(None);
+            }
+            Err(detail) => {
+                key_hint.set(Some(detail));
+            }
+        }
+    };
 
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
+        let raw_key = public_key.get_untracked();
+        let (canonical_key, computed_fp) = match crate::formatting::compute_ed25519_fingerprint(&raw_key) {
+            Ok(pair) => pair,
+            Err(detail) => {
+                error.set(Some(detail));
+                return;
+            }
+        };
+        let submitted_fp = {
+            let current = fingerprint.get_untracked().trim().to_ascii_lowercase();
+            if current.is_empty() { computed_fp } else { current }
+        };
         let key = idempotency_key("signing-key-enroll");
         let request = aos_hub_api::PlanSigningKeyMutationRequest {
             scope_key: scope.get_untracked(),
             name: name.get_untracked().trim().to_string(),
-            public_key: public_key.get_untracked().trim().to_string(),
-            public_key_fingerprint: fingerprint.get_untracked().trim().to_string(),
+            public_key: canonical_key,
+            public_key_fingerprint: submitted_fp,
             custody: "external".to_string(),
             expected_resource_version: String::new(),
             idempotency_key: key.clone(),
@@ -362,6 +408,7 @@ fn EnrollKey(client: ApiClient, context: SigningContext) -> impl IntoView {
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let apply = apply::<aos_hub_api::SigningKeyResponse>(
@@ -397,20 +444,22 @@ fn EnrollKey(client: ApiClient, context: SigningContext) -> impl IntoView {
                     />
                 </label>
                 <label>
-                    <span>"Canonical unpadded-base64 Ed25519 public key"</span>
+                    <span>"Ed25519 public key (base64)"</span>
                     <textarea
                         required
                         prop:value=move || public_key.get()
-                        on:input=move |event| public_key.set(event_target_value(&event))
+                        on:input=move |event| on_key_input(event_target_value(&event))
                     ></textarea>
+                    {move || key_hint.get().map(|detail| view! { <small>{detail}</small> })}
                 </label>
                 <label>
-                    <span>"SHA-256 fingerprint of public-key bytes"</span>
+                    <span>"SHA-256 fingerprint (auto-computed)"</span>
                     <input
                         required
                         prop:value=move || fingerprint.get()
                         on:input=move |event| fingerprint.set(event_target_value(&event))
                     />
+                    <small>"Calculated automatically from the pasted Ed25519 public key bytes."</small>
                 </label>
                 <button class="secondary-button" type="submit" disabled=move || busy.get()>
                     "Review enrollment"
@@ -440,10 +489,45 @@ fn KeyLifecycle(client: ApiClient, keys: Vec<aos_hub_api::SigningKey>) -> impl I
     let selected = RwSignal::new(active[0].stable_id.clone());
     let public_key = RwSignal::new(String::new());
     let fingerprint = RwSignal::new(String::new());
+    let key_hint = RwSignal::new(None::<String>);
     let rotate_pending = RwSignal::new(None::<PendingPlan>);
     let retire_pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let rotate_epoch = watch_draft(
+        move || {
+            let _ = selected.get();
+            let _ = public_key.get();
+            let _ = fingerprint.get();
+        },
+        rotate_pending,
+        error,
+    );
+    let retire_epoch = watch_draft(
+        move || {
+            let _ = selected.get();
+        },
+        retire_pending,
+        error,
+    );
+
+    let on_rotate_key_input = move |value: String| {
+        public_key.set(value.clone());
+        if value.trim().is_empty() {
+            fingerprint.set(String::new());
+            key_hint.set(None);
+            return;
+        }
+        match crate::formatting::compute_ed25519_fingerprint(&value) {
+            Ok((_, computed)) => {
+                fingerprint.set(computed);
+                key_hint.set(None);
+            }
+            Err(detail) => {
+                key_hint.set(Some(detail));
+            }
+        }
+    };
 
     let rotate_client = client.clone();
     let rotate_keys = active.clone();
@@ -453,12 +537,28 @@ fn KeyLifecycle(client: ApiClient, keys: Vec<aos_hub_api::SigningKey>) -> impl I
             error.set(Some("Select an active signing key".to_string()));
             return;
         };
+        let (canonical_key, computed_fp) =
+            match crate::formatting::compute_ed25519_fingerprint(&public_key.get_untracked()) {
+                Ok(pair) => pair,
+                Err(detail) => {
+                    error.set(Some(detail));
+                    return;
+                }
+            };
+        let submitted_fp = {
+            let current_fp = fingerprint.get_untracked().trim().to_ascii_lowercase();
+            if current_fp.is_empty() {
+                computed_fp
+            } else {
+                current_fp
+            }
+        };
         let key = idempotency_key("signing-key-rotate");
         let request = aos_hub_api::PlanSigningKeyMutationRequest {
             scope_key: current.scope_key.clone(),
             name: current.name.clone(),
-            public_key: public_key.get_untracked().trim().to_string(),
-            public_key_fingerprint: fingerprint.get_untracked().trim().to_string(),
+            public_key: canonical_key,
+            public_key_fingerprint: submitted_fp,
             custody: "external".to_string(),
             expected_resource_version: current.resource_version.clone(),
             idempotency_key: key.clone(),
@@ -472,6 +572,7 @@ fn KeyLifecycle(client: ApiClient, keys: Vec<aos_hub_api::SigningKey>) -> impl I
             rotate_pending,
             error,
             busy,
+            Some(rotate_epoch),
         );
     };
 
@@ -498,6 +599,7 @@ fn KeyLifecycle(client: ApiClient, keys: Vec<aos_hub_api::SigningKey>) -> impl I
             retire_pending,
             error,
             busy,
+            Some(retire_epoch),
         );
     };
 
@@ -532,15 +634,16 @@ fn KeyLifecycle(client: ApiClient, keys: Vec<aos_hub_api::SigningKey>) -> impl I
             </label>
             <form class="editor-form" on:submit=on_plan_rotate>
                 <label>
-                    <span>"Successor public key"</span>
+                    <span>"Successor public key (Ed25519 base64)"</span>
                     <textarea
                         required
                         prop:value=move || public_key.get()
-                        on:input=move |event| public_key.set(event_target_value(&event))
+                        on:input=move |event| on_rotate_key_input(event_target_value(&event))
                     ></textarea>
+                    {move || key_hint.get().map(|detail| view! { <small>{detail}</small> })}
                 </label>
                 <label>
-                    <span>"Successor SHA-256 fingerprint"</span>
+                    <span>"Successor SHA-256 fingerprint (auto-computed)"</span>
                     <input
                         required
                         prop:value=move || fingerprint.get()
@@ -670,6 +773,14 @@ fn SigningUsageEditor(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = selected.get();
+            let _ = state.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let plan_keys = active.clone();
 
@@ -703,6 +814,7 @@ fn SigningUsageEditor(
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let apply = apply::<aos_hub_api::SigningKeyUsageResponse>(
@@ -770,6 +882,7 @@ fn SigningUsageEditor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_plan<RequestMessage>(
     client: ApiClient,
     path: &'static str,
@@ -778,9 +891,11 @@ fn begin_plan<RequestMessage>(
     pending: RwSignal<Option<PendingPlan>>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    draft_epoch: Option<RwSignal<u64>>,
 ) where
     RequestMessage: serde::Serialize + 'static,
 {
+    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
     error.set(None);
     pending.set(None);
     busy.set(true);
@@ -791,9 +906,14 @@ fn begin_plan<RequestMessage>(
             .await
             .map_err(|failure| failure.to_string())
             .and_then(|response| PendingPlan::from_response(response, key));
-        match result {
-            Ok(reviewed) => pending.set(Some(reviewed)),
-            Err(detail) => error.set(Some(detail)),
+        let is_current = draft_epoch
+            .zip(planned_epoch)
+            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
+        if is_current {
+            match result {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
         }
         busy.set(false);
     });

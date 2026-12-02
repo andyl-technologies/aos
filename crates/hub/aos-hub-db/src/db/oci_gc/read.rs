@@ -11,7 +11,8 @@ use super::{
     OciGcPlacementActionRecord, OciOperationsMetrics, OciRegistryPurgeBlockers,
     OCI_GC_MAX_INVENTORY_AGE_SECONDS, OCI_GC_MAX_PAGE_SIZE, OCI_OPERATIONS_STUCK_SECONDS,
 };
-use crate::db::{validate_key_bytes, Database};
+use crate::db::validate_key_bytes;
+use crate::db::Database;
 use crate::value::Row;
 
 const CURSOR_VERSION: u8 = 1;
@@ -141,7 +142,7 @@ impl Database {
                 .query(
                     &format!(
                         "SELECT {GC_RUN_COLUMNS} FROM oci_gc_runs
-                         WHERE registry_id = ?1 AND (?2 IS NULL OR state = ?2)
+                         WHERE registry_id = ?1 AND (CAST(?2 AS VARCHAR) IS NULL OR state = ?2)
                            AND (created_at < ?3 OR (created_at = ?3 AND id < ?4))
                          ORDER BY created_at DESC, id DESC LIMIT ?5"
                     ),
@@ -153,7 +154,7 @@ impl Database {
                 .query(
                     &format!(
                         "SELECT {GC_RUN_COLUMNS} FROM oci_gc_runs
-                         WHERE registry_id = ?1 AND (?2 IS NULL OR state = ?2)
+                         WHERE registry_id = ?1 AND (CAST(?2 AS VARCHAR) IS NULL OR state = ?2)
                          ORDER BY created_at DESC, id DESC LIMIT ?3"
                     ),
                     &vals![registry_id, state, sql_limit],
@@ -238,29 +239,50 @@ impl Database {
         let mut items = Vec::with_capacity(rows.len());
         for row in &rows {
             let mut item = row_to_candidate(row)?;
-            let repository_rows = self
-                .backend
-                .query(
-                    "SELECT repository_name
-                     FROM oci_gc_candidate_repositories
-                     WHERE run_id = ?1 AND digest = ?2
-                     ORDER BY repository_name, repository_id LIMIT ?3",
-                    &vals![
-                        item.generation_id,
-                        item.digest.to_string(),
-                        i64::try_from(super::OCI_GC_MAX_OBJECTS + 1)?
-                    ],
-                )
-                .await?;
-            if repository_rows.len() > super::OCI_GC_MAX_OBJECTS {
-                bail!("OCI GC candidate repository set exceeds the bounded read limit");
+            let mut repositories = Vec::new();
+            let mut repo_cursor: Option<(String, i64)> = None;
+            let repo_page_limit = i64::try_from(super::OCI_GC_SCAN_PAGE_SIZE)?;
+            loop {
+                let (after_name, after_id) = match &repo_cursor {
+                    Some((name, id)) => (Some(name.as_str()), Some(*id)),
+                    None => (None, None),
+                };
+                let repository_rows = self
+                    .backend
+                    .query(
+                        "SELECT repository_name, repository_id
+                         FROM oci_gc_candidate_repositories
+                         WHERE run_id = ?1 AND digest = ?2
+                           AND (CAST(?3 AS VARCHAR) IS NULL
+                             OR repository_name > ?3
+                             OR (repository_name = ?3 AND repository_id > ?4))
+                         ORDER BY repository_name, repository_id LIMIT ?5",
+                        &vals![
+                            item.generation_id,
+                            item.digest.to_string(),
+                            after_name,
+                            after_id,
+                            repo_page_limit
+                        ],
+                    )
+                    .await?;
+                if repository_rows.is_empty() {
+                    break;
+                }
+                for repository in &repository_rows {
+                    let repo_name: String = repository.get(0)?;
+                    let repo_id: i64 = repository.get(1)?;
+                    repo_cursor = Some((repo_name.clone(), repo_id));
+                    repositories.push(RepositoryName::parse(&repo_name)?);
+                    if repositories.len() > super::OCI_GC_MAX_OBJECTS {
+                        bail!("OCI GC candidate repository set exceeds the bounded read limit");
+                    }
+                }
+                if repository_rows.len() < super::OCI_GC_SCAN_PAGE_SIZE {
+                    break;
+                }
             }
-            item.repositories = repository_rows
-                .iter()
-                .map(|repository| -> Result<_> {
-                    RepositoryName::parse(&repository.get::<String>(0)?).map_err(Into::into)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            item.repositories = repositories;
             items.push(item);
         }
         finish_page(items, limit, &context, |item| {
@@ -296,7 +318,7 @@ impl Database {
                            ON snapshot.run_id = action.run_id
                           AND snapshot.placement_id = action.placement_id
                          WHERE action.run_id = ?1
-                           AND (?2 IS NULL OR action.state = ?2) AND action.id > ?3
+                           AND (CAST(?2 AS VARCHAR) IS NULL OR action.state = ?2) AND action.id > ?3
                          ORDER BY action.id LIMIT ?4"
                     ),
                     &vals![generation_id, state, after, sql_limit],
@@ -311,7 +333,7 @@ impl Database {
                            ON snapshot.run_id = action.run_id
                           AND snapshot.placement_id = action.placement_id
                          WHERE action.run_id = ?1
-                           AND (?2 IS NULL OR action.state = ?2)
+                           AND (CAST(?2 AS VARCHAR) IS NULL OR action.state = ?2)
                          ORDER BY action.id LIMIT ?3"
                     ),
                     &vals![generation_id, state, sql_limit],
@@ -700,7 +722,7 @@ pub(super) const GC_ACTION_COLUMNS: &str = "action.id, action.run_id,
     snapshot.delete_capability_fingerprint,
     snapshot.delete_capability_resource_version, action.state,
     action.attempt_count, action.max_attempts, action.next_attempt_at,
-    action.last_error, action.confirmed_at, action.resource_version";
+    action.last_error, action.confirmed_at, action.resource_version, action.expected_provider_version";
 
 fn row_to_generation(row: &Row) -> Result<OciGcGenerationRecord> {
     Ok(OciGcGenerationRecord {
@@ -775,6 +797,7 @@ pub(super) fn row_to_action(row: &Row) -> Result<OciGcPlacementActionRecord> {
         expected_hash: Sha256Digest::parse(&row.get::<String>(5)?)?,
         expected_size: count(row, 6, "placement action expected byte")?,
         expected_strong_etag: row.get(7)?,
+        expected_provider_version: row.get(32)?,
         inventory_entry_present: row.get::<i64>(8)? == 1,
         inventory_generation_id: row.get(9)?,
         inventory_digest: Sha256Digest::parse(&row.get::<String>(10)?)?,

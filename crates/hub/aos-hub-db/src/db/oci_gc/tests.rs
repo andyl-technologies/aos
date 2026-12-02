@@ -13,13 +13,25 @@ use aos_oci_types::{
     Annotations, Descriptor, ImageManifest, MediaType, RepositoryName, Sha256Digest, Tag,
 };
 
-use crate::db::{
-    oci_catalog_declaration_digest, AddOciPublicationObject, AppendOciUploadChunk,
-    BeginOciPublication, BeginOciUpload, ClaimOciUpload, CompleteOciUpload, Database,
-    IndexOciRepositoryCatalog, NewBindingWriteRevision, NewSurfacePlacementSpec,
-    OciBlobClaimOutcome, OciCatalogObject, OciCatalogProjection, OciPublicationRequiredPlacement,
-    OciSha256State, OciUploadChunkRecord, SurfaceTarget, MIGRATIONS,
-};
+use crate::db::oci_catalog_declaration_digest;
+use crate::db::AddOciPublicationObject;
+use crate::db::AppendOciUploadChunk;
+use crate::db::BeginOciPublication;
+use crate::db::BeginOciUpload;
+use crate::db::ClaimOciUpload;
+use crate::db::CompleteOciUpload;
+use crate::db::Database;
+use crate::db::IndexOciRepositoryCatalog;
+use crate::db::NewBindingWriteRevision;
+use crate::db::NewSurfacePlacementSpec;
+use crate::db::OciBlobClaimOutcome;
+use crate::db::OciCatalogObject;
+use crate::db::OciCatalogProjection;
+use crate::db::OciPublicationRequiredPlacement;
+use crate::db::OciSha256State;
+use crate::db::OciUploadChunkRecord;
+use crate::db::SurfaceTarget;
+use crate::db::MIGRATIONS;
 use crate::dialect::Dialect;
 
 #[test]
@@ -367,6 +379,7 @@ async fn seal_inventory_for_digests(
     let mut entries = digests
         .iter()
         .map(|(digest, byte_size)| OciProviderInventoryEntryInput {
+            provider_version: None,
             object_key: crate::db::oci_blob_object_key(*digest),
             object_digest: *digest,
             observed_hash: *digest,
@@ -644,6 +657,7 @@ async fn purge_requires_post_fence_empty_head_and_rejects_failed_newer_scan() {
             next_provider_cursor: None,
             last_listed_key: Some(crate::db::oci_blob_object_key(untracked)),
             entries: vec![OciProviderInventoryEntryInput {
+                provider_version: None,
                 object_key: crate::db::oci_blob_object_key(untracked),
                 object_digest: untracked,
                 observed_hash: untracked,
@@ -2646,6 +2660,7 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
     let untracked = Sha256Digest::digest(b"untracked");
     let mut entries = vec![
         OciProviderInventoryEntryInput {
+            provider_version: Some("inventory-upload-v1".into()),
             object_key: crate::db::oci_blob_object_key(tracked),
             object_digest: tracked,
             observed_hash: tracked,
@@ -2653,6 +2668,7 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
             strong_etag: "\"tracked-etag\"".to_string(),
         },
         OciProviderInventoryEntryInput {
+            provider_version: Some("inventory-upload-v1".into()),
             object_key: crate::db::oci_blob_object_key(untracked),
             object_digest: untracked,
             observed_hash: untracked,
@@ -2703,6 +2719,13 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         "committed provider page did not replay exactly"
     );
 
+    let mut recreated_page = terminal_page.clone();
+    recreated_page.entries[0].provider_version = Some("inventory-upload-v2".into());
+    assert!(database
+        .append_oci_provider_inventory_page(&recreated_page)
+        .await
+        .is_err());
+
     let complete = database
         .complete_oci_provider_inventory(&CompleteOciProviderInventory {
             generation_id: generation.id.clone(),
@@ -2723,6 +2746,14 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         ),
         ("complete", 2, 16, 1)
     );
+    let expected_digest_entries = &terminal_page.entries;
+    assert_eq!(
+        complete.inventory_digest,
+        Some(Sha256Digest::digest(
+            &serde_json::to_vec(&expected_digest_entries).unwrap()
+        ))
+    );
+
     let classifications = database
         .backend
         .query(
@@ -3192,6 +3223,7 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
             next_provider_cursor: None,
             last_listed_key: Some(crate::db::oci_blob_object_key(digest)),
             entries: vec![OciProviderInventoryEntryInput {
+                provider_version: Some("lifecycle-upload-v1".into()),
                 object_key: crate::db::oci_blob_object_key(digest),
                 object_digest: digest,
                 observed_hash: digest,
@@ -3238,6 +3270,7 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
             next_provider_cursor: None,
             last_listed_key: Some(crate::db::oci_blob_object_key(digest)),
             entries: vec![OciProviderInventoryEntryInput {
+                provider_version: Some("lifecycle-upload-v1".into()),
                 object_key: crate::db::oci_blob_object_key(digest),
                 object_digest: digest,
                 observed_hash: digest,
@@ -3614,6 +3647,98 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         ),
         (digest, true, placement.id)
     );
+    assert_eq!(
+        primary_claim.expected_provider_version.as_deref(),
+        Some("lifecycle-upload-v1")
+    );
+    let action = database
+        .oci_gc_placement_action(&primary_claim.action_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        action.expected_provider_version,
+        primary_claim.expected_provider_version
+    );
+    // Re-admission uses the retained generation after head and capability rotation.
+    assert_eq!(
+        database
+            .active_oci_gc_placement_action_claim(
+                &primary_claim.action_id,
+                &primary_claim.claim_token,
+                999_997,
+            )
+            .await
+            .unwrap(),
+        Some(primary_claim.clone()),
+    );
+    assert!(database
+        .active_oci_gc_placement_action_claim(&primary_claim.action_id, "wrong-token", 999_997,)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(database
+        .active_oci_gc_placement_action_claim(
+            &primary_claim.action_id,
+            &primary_claim.claim_token,
+            primary_claim.lease_expires_at,
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+    database
+        .backend
+        .execute(
+            "UPDATE binding_credential_revisions SET validation_state = 'invalid'
+         WHERE binding_id = ?1 AND purpose = 'delete' AND generation = ?2",
+            &vals![
+                primary_claim.binding_id,
+                primary_claim.delete_credential_generation
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(database
+        .active_oci_gc_placement_action_claim(
+            &primary_claim.action_id,
+            &primary_claim.claim_token,
+            999_997,
+        )
+        .await
+        .unwrap()
+        .is_none());
+    database
+        .backend
+        .execute(
+            "UPDATE binding_credential_revisions SET validation_state = 'valid'
+         WHERE binding_id = ?1 AND purpose = 'delete' AND generation = ?2",
+            &vals![
+                primary_claim.binding_id,
+                primary_claim.delete_credential_generation
+            ],
+        )
+        .await
+        .unwrap();
+
+    database.backend.execute(
+        "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1 WHERE registry_id = ?1",
+        &vals![registry_id],
+    ).await.unwrap();
+    assert!(database
+        .active_oci_gc_placement_action_claim(
+            &primary_claim.action_id,
+            &primary_claim.claim_token,
+            999_997,
+        )
+        .await
+        .unwrap()
+        .is_none());
+    database.backend.execute(
+        "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch - 1 WHERE registry_id = ?1",
+        &vals![registry_id],
+    ).await.unwrap();
+
     for (ordinal, (claim, claim_token)) in [
         (replica_claim, "degraded-claim"),
         (primary_claim, "gc-claim"),
@@ -4410,10 +4535,10 @@ async fn expired_plans_stop_blocking_while_applying_work_still_blocks() {
 
 #[tokio::test]
 async fn registry_deletion_abandons_plans_and_ignores_their_frozen_actions() {
-    use crate::db::{
-        PrepareRegistryDeletion, RegistryDeletionCommit, RegistryDeletionOutcome,
-        RegistryDeletionVerdict,
-    };
+    use crate::db::PrepareRegistryDeletion;
+    use crate::db::RegistryDeletionCommit;
+    use crate::db::RegistryDeletionOutcome;
+    use crate::db::RegistryDeletionVerdict;
 
     let database = Database::open_in_memory().await.unwrap();
     seed_registry(&database).await;
@@ -4469,9 +4594,10 @@ async fn registry_deletion_abandons_plans_and_ignores_their_frozen_actions() {
 
 #[tokio::test]
 async fn registry_deletion_retires_delivery_setup_workflows() {
-    use crate::db::{
-        PrepareRegistryDeletion, RegistryDeletionCommit, RegistryDeletionOutcome, SurfaceTarget,
-    };
+    use crate::db::PrepareRegistryDeletion;
+    use crate::db::RegistryDeletionCommit;
+    use crate::db::RegistryDeletionOutcome;
+    use crate::db::SurfaceTarget;
 
     let database = Database::open_in_memory().await.unwrap();
     seed_registry(&database).await;
@@ -4601,4 +4727,215 @@ async fn cancelling_a_terminal_run_returns_it_unchanged() {
             .unwrap();
         assert_eq!(replayed, before, "{state}");
     }
+}
+
+#[tokio::test]
+async fn provider_inventory_and_gc_plan_exceed_old_2000_blob_cliff() {
+    use crate::backend::Statement;
+    use crate::db::oci_blob_object_key;
+    use sha2::Digest as _;
+
+    let database = Database::open_in_memory().await.unwrap();
+    let (registry_id, placement) = seed_inventory_topology(&database).await;
+    let now = 1_000_000_i64;
+    let total_blobs = 2_050_usize;
+
+    // Build 2,050 sorted canonical OCI blobs (> old 2,000 synchronous cliff).
+    let mut entries = (0..total_blobs)
+        .map(|index| {
+            let payload = format!("scale-blob-{index:05}");
+            let digest = Sha256Digest::digest(payload.as_bytes());
+            OciProviderInventoryEntryInput {
+                object_key: oci_blob_object_key(digest),
+                object_digest: digest,
+                observed_hash: digest,
+                byte_size: payload.len() as u64,
+                strong_etag: format!("\"etag-{index:05}\""),
+                provider_version: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.object_key.cmp(&right.object_key));
+
+    // Seed active catalog rows for all 2,050 blobs so GC planning must also
+    // traverse beyond the old 2,000-object cap.
+    let mut seed_statements = Vec::with_capacity(total_blobs * 2);
+    for (idx, entry) in entries.iter().enumerate() {
+        let surface_id = 10_000 + idx as i64;
+        seed_statements.push(
+            Statement::new(
+                "INSERT INTO surface_objects
+                   (id, registry_id, object_key, object_kind, partition_key,
+                    content_hash, size, lifecycle_state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'immutable', ?4, ?5, ?6, 'active', 1, 1)",
+                vals![
+                    surface_id,
+                    registry_id,
+                    entry.object_key,
+                    sha2::Sha256::digest(entry.object_key.as_bytes()).to_vec(),
+                    entry.object_digest.encoded(),
+                    entry.byte_size as i64
+                ],
+            )
+            .expecting(1),
+        );
+        seed_statements.push(
+            Statement::new(
+                "INSERT INTO oci_blobs
+                   (registry_id, digest, media_type, byte_size, surface_object_id,
+                    quota_bytes, lifecycle_state, unreferenced_since, created_at, updated_at)
+                 VALUES (?1, ?2, 'application/octet-stream', ?3, ?4, ?3, 'active', 1, 1, 1)",
+                vals![
+                    registry_id,
+                    entry.object_digest.to_string(),
+                    entry.byte_size as i64,
+                    surface_id
+                ],
+            )
+            .expecting(1),
+        );
+    }
+    for chunk in seed_statements.chunks(400) {
+        database.backend.checked_batch(chunk).await.unwrap();
+    }
+
+    // Record a fresh valid conditional-delete capability so planning succeeds.
+    let delete_credential = database
+        .set_binding_credential_revision(
+            placement.binding_id,
+            "delete",
+            "secret://oci-gc/scale-delete/v1",
+            0,
+            &"7".repeat(64),
+            "test",
+        )
+        .await
+        .unwrap();
+    let delete_credential = database
+        .validate_binding_credential_revision(
+            placement.binding_id,
+            "delete",
+            delete_credential.generation,
+            "valid",
+            None,
+            delete_credential.head_resource_version,
+        )
+        .await
+        .unwrap();
+    let write_revision = database
+        .binding_write_state(placement.binding_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .current_write_revision
+        .unwrap();
+    let binding = database
+        .binding(placement.binding_id)
+        .await
+        .unwrap()
+        .unwrap();
+    database
+        .record_oci_conditional_delete_capability(&RecordOciConditionalDeleteCapability {
+            binding_id: placement.binding_id,
+            binding_write_revision: write_revision,
+            binding_resource_version: binding.resource_version,
+            delete_credential_purpose: Some("delete".into()),
+            delete_credential_generation: Some(delete_credential.generation),
+            capability_fingerprint: "scale-test-delete-cap".into(),
+            state: "valid".into(),
+            expected_resource_version: None,
+            observed_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Append the 2,050 entries in 5 chunked pages of 410 entries and seal.
+    let mut gen = database
+        .begin_oci_provider_inventory(&BeginOciProviderInventory {
+            registry_id,
+            placement_id: placement.id,
+            expected_placement_resource_version: placement.resource_version,
+            expected_placement_observation_version: placement.observation_version.unwrap(),
+            collector_id: "scale-collector".into(),
+            collector_claim_token: "scale-claim-token".into(),
+            collector_lease_seconds: 600,
+            idempotency_key: "scale-2050-inventory".into(),
+            now,
+        })
+        .await
+        .unwrap();
+    let chunks = entries.chunks(410).collect::<Vec<_>>();
+    for (page_idx, chunk) in chunks.iter().enumerate() {
+        let next_cursor =
+            (page_idx + 1 < chunks.len()).then(|| format!("oci-blobs-v1:page-{}", page_idx + 1));
+        gen = database
+            .append_oci_provider_inventory_page(&AppendOciProviderInventoryPage {
+                generation_id: gen.id.clone(),
+                collector_id: "scale-collector".into(),
+                collector_claim_token: "scale-claim-token".into(),
+                expected_checkpoint_ordinal: gen.checkpoint_ordinal,
+                expected_provider_cursor: gen.provider_cursor.clone(),
+                next_provider_cursor: next_cursor,
+                last_listed_key: chunk.last().map(|entry| entry.object_key.clone()),
+                entries: chunk.to_vec(),
+                now,
+                lease_seconds: 600,
+            })
+            .await
+            .unwrap();
+    }
+    let sealed = database
+        .complete_oci_provider_inventory(&CompleteOciProviderInventory {
+            generation_id: gen.id.clone(),
+            collector_id: "scale-collector".into(),
+            collector_claim_token: "scale-claim-token".into(),
+            expected_checkpoint_ordinal: gen.checkpoint_ordinal,
+            observed_at: now,
+            now,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sealed.state, "complete");
+    assert_eq!(sealed.object_count, total_blobs as u64);
+    assert_eq!(sealed.untracked_object_count, 0);
+
+    // Verify chunked streaming digest matches the canonical JSON array digest.
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ExpectedEntry<'a> {
+        object_key: &'a str,
+        object_digest: String,
+        observed_hash: String,
+        byte_size: u64,
+        strong_etag: &'a str,
+    }
+    let expected_entries = entries
+        .iter()
+        .map(|entry| ExpectedEntry {
+            object_key: &entry.object_key,
+            object_digest: entry.object_digest.to_string(),
+            observed_hash: entry.observed_hash.to_string(),
+            byte_size: entry.byte_size,
+            strong_etag: &entry.strong_etag,
+        })
+        .collect::<Vec<_>>();
+    let expected_digest = Sha256Digest::digest(&serde_json::to_vec(&expected_entries).unwrap());
+    assert_eq!(sealed.inventory_digest, Some(expected_digest));
+
+    // Verify GC planning succeeds across >2,000 objects and selects a bounded
+    // 100-candidate frontier instead of deadlocking.
+    let plan = database
+        .plan_oci_gc(&PlanOciGc {
+            registry_id,
+            actor_id: "scale-operator".into(),
+            idempotency_key: "scale-plan-1".into(),
+            expected_resource_version: 0,
+            now,
+            retire_registry: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(plan.state, "planned");
+    assert_eq!(plan.inventory_object_count, total_blobs as u64);
+    assert_eq!(plan.planned_objects, super::OCI_GC_MAX_CANDIDATES as u64);
 }

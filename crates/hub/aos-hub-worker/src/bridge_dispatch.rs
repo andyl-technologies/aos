@@ -14,7 +14,8 @@ use axum::response::{IntoResponse, Response};
 use tower::ServiceExt;
 
 use aos_hub_service::service::RpcService;
-use aos_hub_service::web::console::{dispatch_nested, ConsoleDeps};
+use aos_hub_service::web::console::dispatch_nested;
+use aos_hub_service::web::console::ConsoleDeps;
 
 /// Classifies a potentially streaming upload without reading its body.
 ///
@@ -125,7 +126,9 @@ pub(crate) async fn dispatch_converted_request(
                 .split_once("/-/")
                 .is_some_and(|(_, rest)| !rest.starts_with("api/")));
     if browser_read || console_route {
-        match console_deps.db.instance_settings().await {
+        // Read through the `cfg:instance` KV hot cache (falling back to SQL on
+        // miss) so browser GET/HEAD routes avoid a remote HubDb SQL round-trip.
+        match svc.instance_settings_cached().await {
             Ok(settings) => {
                 aos_hub_service::web::console_render::apply_instance_settings(&settings)
             }
@@ -180,9 +183,10 @@ mod tests {
     use aos_hub_service::reindex::Reindexer;
     use aos_hub_service::surface_write::SurfaceWriteProvider;
     use aos_hub_service::topology_probe::DatabaseTopologyProbeScheduler;
-    use aos_hub_service::web::console::{
-        console_router, route_manifest, ConsoleRouteMatched, RouteMethods,
-    };
+    use aos_hub_service::web::console::console_router;
+    use aos_hub_service::web::console::route_manifest;
+    use aos_hub_service::web::console::ConsoleRouteMatched;
+    use aos_hub_service::web::console::RouteMethods;
     use axum::http::StatusCode;
     use tokio::sync::Mutex;
 
@@ -232,8 +236,11 @@ mod tests {
     async fn worker_bridge_service_enforces_every_disabled_container_capability() {
         use aos_hub_api as pb;
         use aos_hub_db::db::TokenAuth;
-        use aos_hub_model::domain::{Permission, Principal, Scope};
-        use aos_hub_service::oci::{OciRequest, ResolvedOciRoute};
+        use aos_hub_model::domain::Permission;
+        use aos_hub_model::domain::Principal;
+        use aos_hub_model::domain::Scope;
+        use aos_hub_service::oci::OciRequest;
+        use aos_hub_service::oci::ResolvedOciRoute;
         use aos_oci_types::{RepositoryName, Sha256Digest};
 
         let _presentation = SITE_PRESENTATION.lock().await;
@@ -270,24 +277,23 @@ mod tests {
             .registry_authorization_scope(registry_id)
             .await
             .unwrap();
-        let token = state
-            .auth
-            .jwt_keys
-            .mint_browser_session(
-                &TokenAuth {
-                    token_id: "worker-rollout".to_string(),
-                    owner: Principal::user(user_id),
-                    scope: Scope::parse(&scope),
-                    permissions: vec![
-                        Permission::Read,
-                        Permission::Publish,
-                        Permission::RegistryConfigure,
-                    ],
-                    expires_at: None,
-                },
-                900,
+        let (_, secret) = state
+            .db
+            .create_token(
+                Principal::user(user_id),
+                (Scope::parse(&scope)).as_str(),
+                &vec![
+                    Permission::Read,
+                    Permission::Publish,
+                    Permission::RegistryConfigure,
+                ],
+                Some("current fixture bearer"),
+                None,
             )
+            .await
             .unwrap();
+        let token_authority = state.db.validate_token(&secret).await.unwrap().unwrap();
+        let token = state.auth.jwt_keys.mint(&token_authority, 900).unwrap();
         let bearer = format!("Bearer {token}");
         let service = Arc::new(worker_rpc_service(&state));
 
@@ -524,7 +530,8 @@ mod tests {
 
     #[tokio::test]
     async fn unreadable_settings_render_browser_pages_without_masking_api_failures() {
-        use aos_hub_db::backend::{Backend as _, SqlxBackend};
+        use aos_hub_db::backend::Backend as _;
+        use aos_hub_db::backend::SqlxBackend;
 
         let _presentation = SITE_PRESENTATION.lock().await;
 
@@ -584,7 +591,9 @@ mod tests {
     async fn branding_apply_and_warm_worker_reads_use_current_settings() {
         use aos_hub_api as pb;
         use aos_hub_db::db::TokenAuth;
-        use aos_hub_model::domain::{Permission, Principal, Scope};
+        use aos_hub_model::domain::Permission;
+        use aos_hub_model::domain::Principal;
+        use aos_hub_model::domain::Scope;
 
         let _presentation = SITE_PRESENTATION.lock().await;
 
@@ -601,20 +610,19 @@ mod tests {
             .await,
         );
         let svc = worker_rpc_service(&state);
-        let token = state
-            .auth
-            .jwt_keys
-            .mint_browser_session(
-                &TokenAuth {
-                    token_id: "branding-test".into(),
-                    owner: Principal::user(user_id),
-                    scope: Scope::root(),
-                    permissions: vec![Permission::IamAdmin],
-                    expires_at: None,
-                },
-                900,
+        let (_, secret) = state
+            .db
+            .create_token(
+                Principal::user(user_id),
+                (Scope::root()).as_str(),
+                &vec![Permission::IamAdmin],
+                Some("current fixture bearer"),
+                None,
             )
+            .await
             .unwrap();
+        let token_authority = state.db.validate_token(&secret).await.unwrap().unwrap();
+        let token = state.auth.jwt_keys.mint(&token_authority, 900).unwrap();
         let bearer = format!("Bearer {token}");
         let deps = aos_hub_native::server::console_deps_for_worker_test(&state);
         let router = console_router(deps.clone());
@@ -934,10 +942,12 @@ mod tests {
         oci_route_enabled: bool,
         external_url: &str,
     ) -> Arc<aos_hub_native::server::AppState> {
-        use aos_hub_db::db::{
-            EndpointHostInput, EndpointRevisionSpec, GrantResource, NewSurfacePlacementSpec,
-            RouteSpec, SurfaceTarget,
-        };
+        use aos_hub_db::db::EndpointHostInput;
+        use aos_hub_db::db::EndpointRevisionSpec;
+        use aos_hub_db::db::GrantResource;
+        use aos_hub_db::db::NewSurfacePlacementSpec;
+        use aos_hub_db::db::RouteSpec;
+        use aos_hub_db::db::SurfaceTarget;
         use sha2::{Digest as _, Sha256};
 
         let db = Arc::new(aos_hub_db::db::Database::open_in_memory().await.unwrap());
@@ -1290,5 +1300,60 @@ mod tests {
                 &path.parse().unwrap()
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn browser_get_reads_instance_settings_through_kv_hot_cache_before_sql() {
+        use aos_hub_service::kv::{InMemoryKv, KvStore as _};
+
+        let _presentation = SITE_PRESENTATION.lock().await;
+
+        let db = Arc::new(aos_hub_db::db::Database::open_in_memory().await.unwrap());
+        let state = Arc::new(
+            aos_hub_native::server::AppState::new(
+                Arc::clone(&db),
+                "http://worker.test".to_string(),
+            )
+            .await,
+        );
+        let kv = Arc::new(InMemoryKv::new());
+        let svc = worker_rpc_service(&state)
+            .with_kv(Arc::clone(&kv) as Arc<dyn aos_hub_service::kv::KvStore>);
+
+        // Pre-populate KV `cfg:instance` with a distinct title so we can verify
+        // browser GET serves from KV rather than bypassing to SQL.
+        let mut cached = db.instance_settings().await.unwrap();
+        cached.site_title = Some("Cached Edge Hub Title".to_string());
+        kv.put(
+            "cfg:instance",
+            &serde_json::to_vec(&cached).unwrap(),
+            Some(60),
+        )
+        .await
+        .unwrap();
+
+        let deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        let router = console_router(deps.clone());
+        let response =
+            worker_console_request(router, &svc, deps, converted_request(Method::GET, "/login"))
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("— Cached Edge Hub Title</title>"), "{html}");
+
+        // After KV eviction, `instance_settings_cached` falls back to SQL and repopulates KV.
+        kv.delete("cfg:instance").await.unwrap();
+        let fallback = svc.instance_settings_cached().await.unwrap();
+        assert_ne!(
+            fallback.site_title.as_deref(),
+            Some("Cached Edge Hub Title")
+        );
+        assert!(kv.get("cfg:instance").await.unwrap().is_some());
     }
 }

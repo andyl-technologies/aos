@@ -112,11 +112,14 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?;
         let baseline_resource_version = current.as_ref().map(|record| record.resource_version);
-        match (current.as_ref(), req.expected_resource_version.is_empty()) {
+        match (
+            current.as_ref(),
+            is_absent_resource_version(&req.expected_resource_version),
+        ) {
             (None, true) => {}
             (None, false) => {
                 return Err(RpcError::invalid(
-                    "new canonical selections forbid expectedResourceVersion",
+                    "new canonical selections require an empty or \"absent\" expectedResourceVersion",
                 ));
             }
             (Some(record), false)

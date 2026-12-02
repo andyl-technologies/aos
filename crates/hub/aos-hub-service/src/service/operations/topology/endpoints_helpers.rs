@@ -427,7 +427,7 @@ impl RpcService {
         } else {
             self.require_delivery_scope(auth, &req.owner_scope_key, Permission::EndpointManage)
                 .await?;
-            if !req.expected_resource_version.is_empty()
+            if !is_absent_resource_version(&req.expected_resource_version)
                 || !req.update_mask.is_empty()
                 || !req.carry_forward_consumer_scopes.is_empty()
             {

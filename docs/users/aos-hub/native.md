@@ -1,8 +1,10 @@
 # Deploy AOS Hub as a native service
 
-The native server keeps its system of record in SQLite and serves registry and
-cache bytes from local or S3-compatible storage. For internet-facing use,
-terminate TLS in the Hub or in a reverse proxy in front of it.
+The native server keeps its system of record in local SQLite or an external
+PostgreSQL database (`--database-url-file`) and serves registry and cache bytes
+from local or S3-compatible storage. For internet-facing use, terminate TLS in
+the Hub or in a reverse proxy in front of it, or front it with the Cloudflare
+Worker in [hybrid mode](direct-upload.md).
 
 Before choosing where keys and credentials live, read [Trust an internal AOS
 Hub deployment](trust.md).
@@ -29,7 +31,21 @@ printf '%s\n' "$ROOT_PASSWORD" | \
 at the instance root. It is safe to run schema migration again after an update.
 Do not put passwords directly on the command line.
 
-Start the server:
+For jobs without stdin, supply an owner-private credential file instead:
+
+```sh
+./result/bin/aos-hub --root ./hub-state init \
+  --root-email ops@example.com \
+  --root-password-file /run/credentials/hub-root-password
+```
+
+The file must contain UTF-8 and pass the Native credential ownership, permission,
+link and size checks. Use mode `0400` or `0600` in a directory that other users
+cannot modify. Trailing CR/LF terminators are removed; other whitespace is
+preserved. Choose exactly one password source. Native recovery also accepts
+`reset-root --email ops@example.com --password-file PATH`.
+
+Start the server with local SQLite:
 
 ```sh
 ./result/bin/aos-hub --root ./hub-state serve \
@@ -37,8 +53,23 @@ Start the server:
   --external-url https://hub.example.com
 ```
 
-Keep the listener on localhost when a reverse proxy owns the public address.
-`--external-url` must be the URL that users and API clients open.
+Or connect to PostgreSQL by passing an owner-private (`0400`/`0600`) file
+containing the `postgres://` connection URL:
+
+```sh
+./result/bin/aos-hub --root ./hub-state --database-url-file /run/credentials/hub-database-url init \
+  --root-email ops@example.com \
+  --root-password-file /run/credentials/hub-root-password
+
+./result/bin/aos-hub --root ./hub-state --database-url-file /run/credentials/hub-database-url serve \
+  --listen 127.0.0.1:8420 \
+  --external-url https://hub.example.com
+```
+
+Never pass database credentials directly on the command line; always supply
+them via `--database-url-file`. Keep the listener on localhost when a reverse
+proxy owns the public address. `--external-url` must be the URL that users and
+API clients open.
 
 The local `aos-hub` command only starts, initializes, recovers, and re-indexes
 the instance. After the server is running, sign in as the instance owner and
@@ -147,18 +178,19 @@ The backup procedure, the recovery set beyond the state root, and the effect
 of a restart on access tokens are described once in
 [Back up a native Hub](production.md#back-up-a-native-hub).
 
-## Add registry storage
+## Add organizations, storage bindings, and registries
 
-Managed registries use named bindings. Create them through the console or the
-remote client after signing in as the instance owner:
+Managed registries use named bindings. Control-plane mutations go through the
+authenticated public Connect API, the web console, or the remote `aos hub`
+client using the reviewed plan/apply workflow:
 
 ```sh
 aos hub login --hub https://hub.example.com
 ```
 
 The simplest native binding is a directory writable by the service account.
-Plan the organization and the binding, review the printed effects, then apply
-each plan:
+Plan the organization, binding, and registry, review the printed effects, then
+apply each plan:
 
 ```sh
 aos hub org create plan --slug acme --display-name "Acme" \
@@ -173,24 +205,33 @@ aos hub binding create plan --org acme --name primary \
 aos hub binding create apply \
   --plan-id '<plan-id>' --confirm-hash '<hash>' \
   --idempotency-key apply-binding-primary --yes
+
+aos hub registry create plan --org acme --name cdn --visibility public \
+  --trust-key 'maintainer:Ed25519:<base64-public-key>' \
+  --idempotency-key plan-registry-cdn
+aos hub registry create apply \
+  --plan-id '<plan-id>' --confirm-hash '<hash>' \
+  --idempotency-key apply-registry-cdn --yes
 ```
 
 The AOS service sandbox can write under `/var/lib/aos-hub`. A binding elsewhere
 needs a matching systemd write-path override as well as filesystem ownership.
 
 For S3-compatible storage, create the binding from the organization's storage
-page in the console, or with `aos hub binding create --kind s3`. Supply the
-bucket and optional prefix, endpoint, signing region, access mode, and
-credentials. Private credentials are sealed with the instance key; include
-that key in every backup.
+page in the console, or with `aos hub binding create plan --kind s3` (or
+`--kind r2`). Supply the bucket and optional prefix, endpoint, signing region,
+access mode, and purpose-scoped credentials. Private credentials are sealed
+with the instance key; include that key in every backup.
 
-Create the registry itself with `aos hub registry create`, passing each pinned
-trust anchor as `--trust-key 'name:Ed25519:<base64-public-key>'`, then publish
-to it as described in [Host a registry](../registry/hosting.md#aos-hub). The
-Hub verifies signed registry data and fails closed. There is no local
-`aos-hub` command for adding a registry; `aos hub registry mirror` manages a
-registry that follows an existing external source. Run
-`aos hub registry mirror --help` for its options.
+For repeatable setup combining binding, registry, placement, and delivery, use
+`aos hub setup plan -f setup.toml` and `aos hub setup apply -f setup.toml`.
+Publish to the created registry as described in
+[Host a registry](../registry/hosting.md#aos-hub). The Hub verifies signed
+registry data and fails closed; production outbound HTTP rejects loopback,
+private, link-local, and metadata addresses. There is no local `aos-hub`
+command for adding a registry; `aos hub registry mirror` manages a registry
+that follows an existing external source. Run `aos hub registry mirror --help`
+for its options.
 
 The local `index` command re-indexes one registry, or all of them when the
 slug is omitted, directly against the state root:
@@ -204,7 +245,7 @@ slug is omitted, directly against the state root:
 Probe liveness and database access at:
 
 ```sh
-curl -fsS http://127.0.0.1:8420/healthz
+curl -fsS http://127.0.0.1:8420/-/health
 ```
 
 Prometheus metrics are served at `/metrics`. They cover indexing, webhooks,
@@ -218,7 +259,7 @@ For an AOS module deployment, update the containing system variant or sysroot
 generation and deploy it through the normal AOS image or userspace-generation
 workflow. The unit remains pinned to its old Nix store path until that system
 generation changes. After either update path, watch `aos-hub.service` and verify
-`/healthz` before returning traffic.
+`/-/health` before returning traffic.
 
 Native magic-link mail currently writes links to the service log rather than
 delivering mail. Use password, passkey, or OIDC sign-in for production until an

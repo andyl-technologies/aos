@@ -322,15 +322,126 @@ impl Database {
             )
             .unchecked(),
         );
-        statements.push(
-            Statement::new(
-                "DELETE FROM orgs WHERE id = ?1 AND stable_id = ?2 AND deleted_at IS NOT NULL
+        use crate::db::direct_upload::cleanup;
+
+        let active_direct = self
+            .backend
+            .query_opt(
+                &format!(
+                    "SELECT 1 FROM direct_upload_sessions s
+                     WHERE s.state NOT IN ('committed', 'aborted')
+                       AND ({})
+                     LIMIT 1",
+                    cleanup::ORG_SESSION_FILTER
+                ),
+                &vals![org_id],
+            )
+            .await?
+            .is_some();
+        if active_direct {
+            bail!("cannot purge organization while direct upload sessions are active");
+        }
+
+        let no_active_direct =
+            cleanup::no_active_direct_sessions_guard(cleanup::ORG_SESSION_FILTER);
+        let org_purge_guard = format!(
+            "id = ?1 AND stable_id = ?2 AND deleted_at IS NOT NULL
                AND purge_after IS NOT NULL AND purge_after <= ?3
                AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                  JOIN binary_caches cache ON cache.id = ticket.cache_id
                  WHERE cache.org_id = ?1 AND (ticket.active_cache_slot = 1 OR
                    (ticket.state = 'completed'
-                     AND ticket.covered_inventory_generation IS NULL)))",
+                     AND ticket.covered_inventory_generation IS NULL)))
+               AND {no_active_direct}
+               AND NOT EXISTS (SELECT 1 FROM native_direct_uploads n
+                 WHERE n.state NOT IN ('committed', 'aborted')
+                   AND (n.oci_upload_id IN (
+                     SELECT u.id FROM oci_upload_sessions u
+                     JOIN registries r ON r.id = u.registry_id
+                     WHERE r.org_id = ?1)
+                     OR n.session_id IN (
+                       SELECT t.ticket_id FROM cache_write_tickets t
+                       JOIN binary_caches c ON c.id = t.cache_id
+                       WHERE c.org_id = ?1)
+                     OR n.materialization_placement_id IN (
+                       SELECT sp.id FROM surface_placements sp
+                       LEFT JOIN binary_caches c ON c.id = sp.cache_id
+                       LEFT JOIN registries r ON r.id = sp.registry_id
+                       WHERE c.org_id = ?1 OR r.org_id = ?1)))"
+        );
+        // Lock the organization row and reassert quiescence before retiring
+        // terminal direct-upload history and cascading the org delete.
+        statements.push(
+            Statement::new(
+                format!("UPDATE orgs SET deleted_at = deleted_at WHERE {org_purge_guard}"),
+                vals![org_id, scope, now],
+            )
+            .expecting(1),
+        );
+        statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
+            cleanup::ORG_SESSION_FILTER,
+            None,
+            &vals![org_id],
+        ));
+        statements.push(
+            Statement::new(
+                "DELETE FROM direct_oci_allocations
+                 WHERE registry_id IN (SELECT id FROM registries WHERE org_id = ?1)",
+                vals![org_id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                "DELETE FROM native_direct_uploads
+                 WHERE state IN ('committed', 'aborted')
+                   AND (oci_upload_id IN (
+                     SELECT u.id FROM oci_upload_sessions u
+                     JOIN registries r ON r.id = u.registry_id
+                     WHERE r.org_id = ?1)
+                     OR session_id IN (
+                       SELECT t.ticket_id FROM cache_write_tickets t
+                       JOIN binary_caches c ON c.id = t.cache_id
+                       WHERE c.org_id = ?1)
+                     OR materialization_placement_id IN (
+                       SELECT sp.id FROM surface_placements sp
+                       LEFT JOIN binary_caches c ON c.id = sp.cache_id
+                       LEFT JOIN registries r ON r.id = sp.registry_id
+                       WHERE c.org_id = ?1 OR r.org_id = ?1))",
+                vals![org_id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                "DELETE FROM cache_write_tickets
+                 WHERE active_cache_slot IS NULL
+                   AND (quota_org_id = ?1
+                     OR cache_id IN (SELECT id FROM binary_caches WHERE org_id = ?1))",
+                vals![org_id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                "DELETE FROM surface_write_authorities
+                 WHERE cache_id IN (SELECT id FROM binary_caches WHERE org_id = ?1)
+                    OR registry_id IN (SELECT id FROM registries WHERE org_id = ?1)",
+                vals![org_id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                "DELETE FROM surface_placements
+                 WHERE cache_id IN (SELECT id FROM binary_caches WHERE org_id = ?1)",
+                vals![org_id],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!("DELETE FROM orgs WHERE {org_purge_guard}"),
                 vals![org_id, scope, now],
             )
             .expecting(1),

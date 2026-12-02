@@ -1,6 +1,6 @@
 //! Dispatches Hub publication commands through shared registry adapters.
 
-use crate::cli::{HubAccessArgs, HubPublishCmd};
+use crate::cli::{HubAccessArgs, HubDirectUploadArgs, HubPublishCmd};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::topology_read;
 use crate::commands::hub::output::print_topology_message;
@@ -11,6 +11,8 @@ use aos_registry_authoring::registry::hub_publication::{
     self, PublicationAccess, begin_registry_publication_chunked,
 };
 use inventory::publication_manifest_request;
+
+mod direct_upload;
 
 /// Handles the hub publish command family through the public API.
 ///
@@ -44,13 +46,20 @@ pub(in crate::commands::hub) async fn publish(
         }
         HubPublishCmd::Upload {
             access,
+            direct_upload,
             registry,
             manifest,
             root,
         } => {
-            let committed =
-                upload_registry_publication(access, registry, manifest.as_deref(), root, printer)
-                    .await?;
+            let committed = upload_registry_publication(
+                access,
+                direct_upload,
+                registry,
+                manifest.as_deref(),
+                root,
+                printer,
+            )
+            .await?;
             print_topology_message(printer, &committed)
         }
         HubPublishCmd::Begin {
@@ -118,12 +127,13 @@ pub(in crate::commands::hub) async fn publish(
 /// Returns an error for credential, inventory, transfer, or publication failures.
 pub(crate) async fn upload_registry_publication(
     access: &HubAccessArgs,
+    direct_upload: &HubDirectUploadArgs,
     registry: &str,
     manifest: Option<&std::path::Path>,
     root: &std::path::Path,
     printer: &Printer,
 ) -> Result<hub_types::RegistryPublication> {
-    hub_publication::upload_registry_publication(
+    hub_publication::upload_registry_publication_with_options(
         &PublicationAccess {
             hub: access.hub.clone(),
             token: access.token.clone(),
@@ -132,6 +142,7 @@ pub(crate) async fn upload_registry_publication(
         manifest,
         root,
         printer,
+        direct_upload::options(access, direct_upload),
     )
     .await
 }
@@ -143,12 +154,13 @@ pub(crate) async fn upload_registry_publication(
 /// Returns an error for credential, inventory, transfer, or publication failures.
 pub(crate) async fn prepare_registry_publication(
     access: &HubAccessArgs,
+    direct_upload: &HubDirectUploadArgs,
     registry: &str,
     manifest: Option<&std::path::Path>,
     root: &std::path::Path,
     printer: &Printer,
 ) -> Result<hub_types::RegistryPublication> {
-    hub_publication::prepare_registry_publication(
+    hub_publication::prepare_registry_publication_with_options(
         &PublicationAccess {
             hub: access.hub.clone(),
             token: access.token.clone(),
@@ -157,9 +169,13 @@ pub(crate) async fn prepare_registry_publication(
         manifest,
         root,
         printer,
+        direct_upload::options(access, direct_upload),
     )
     .await
 }
 
 /// Re-exports shared descriptor-pinned inventory helpers for command consumers.
 pub(crate) use aos_registry_authoring::registry::hub_publication::inventory;
+
+#[cfg(test)]
+mod transport_tests;

@@ -205,6 +205,15 @@ fn auth_from_args(args: &CacheAuthArgs) -> AuthOptions {
         .clone()
         .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
     AuthOptions {
+        hub_origin: None,
+        hub_registry: None,
+        #[cfg(unix)]
+        direct_upload: aos_hub_client::DirectUploadOptions {
+            journal: args.direct_upload_journal.clone(),
+            provider_policy: args.direct_provider_policy.clone(),
+            new_run: args.new_direct_upload_run,
+            ..aos_hub_client::DirectUploadOptions::default()
+        },
         token,
         view: args.view.clone(),
         http_user: args.http_user.clone(),

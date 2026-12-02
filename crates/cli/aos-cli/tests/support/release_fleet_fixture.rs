@@ -229,7 +229,8 @@ fn prepare(arguments: &[String]) -> Result<()> {
         bail!("fixture outputs must not already exist");
     }
 
-    copy_tree(base, output)?;
+    fs::create_dir_all(output)?;
+    copy_tree(base, &output.join("registry"))?;
     fs::create_dir_all(trust)?;
     write_public_key(
         trust.join("release.pub"),
@@ -280,7 +281,7 @@ fn prepare(arguments: &[String]) -> Result<()> {
 
         let narinfo_bytes = fixture_narinfo(*platform, &package_bytes)?.into_bytes();
         let narinfo_relative =
-            format!("releases/candidate/{RELEASE_VERSION}/packages/{platform}.narinfo");
+            format!("cache/narinfo/{}.narinfo", fixture_store_hash(*platform));
         write_new(output.join(&narinfo_relative), &narinfo_bytes)?;
         artifacts.push(record(
             narinfo_id(*platform),
@@ -939,7 +940,15 @@ fn fixture_evidence(
     nonce: Option<String>,
     finish: &str,
 ) -> Result<TestResult> {
-    use aos_release_format::release_tests::{CheckResult, QualificationObservation};
+    use aos_release_format::release_tests::{
+        CheckResult, NATIVE_ADAPTER_MATRIX_CHECK, NATIVE_ADAPTER_MATRIX_OBSERVATION_V1,
+        NATIVE_ADAPTER_MATRIX_REQUIREMENT, NativeAdapterCellObservation,
+        NativeAdapterMatrixComponentIdentity, NativeAdapterMatrixEnvironment,
+        NativeAdapterMatrixEnvironmentStatus, NativeAdapterMatrixObservation,
+        NativeAdapterPostconditionProbe, QualificationObservation,
+        native_adapter_applicable_cells, native_adapter_expected_disposition,
+        native_adapter_matrix_check, validate_native_adapter_matrix_observation,
+    };
 
     let seconds = if case.phase == aos_release_format::qualification::QualificationPhase::Complete {
         14 * 24 * 60 * 60
@@ -949,12 +958,13 @@ fn fixture_evidence(
     let finished = humantime::parse_rfc3339(finish)?;
     let environment = qualification_fixture::environment(case)?;
     let capabilities = qualification_fixture::capabilities(case)?;
-    let environment_digest = environment
+    let executor_digest = digest("synthetic-protocol-executor");
+    let mut environment_digest = environment
         .as_ref()
         .map(|environment| environment.digest())
         .transpose()?
         .unwrap_or(digest("synthetic-protocol-environment"));
-    let checks = case
+    let mut checks = case
         .checks
         .iter()
         .map(|id| {
@@ -966,20 +976,185 @@ fn fixture_evidence(
                 },
             )
         })
-        .collect();
-    let operations = if case.target.is_some() {
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut operations = if case.target.is_some() {
         qualification_fixture::measurements()
     } else {
         std::collections::BTreeMap::from([("synthetic-requests".into(), 1)])
+    };
+    let native_adapter_matrix = if case.requirement_id == NATIVE_ADAPTER_MATRIX_REQUIREMENT {
+        let authored = &case
+            .native_operation_spec
+            .as_ref()
+            .context("matrix fixture case lacks its exact specification")?
+            .cohorts[0];
+        let spec = authored.matrix_spec.clone();
+        let component = |name: &str, component_digest: Sha256Digest| {
+            NativeAdapterMatrixComponentIdentity {
+                name: name.into(),
+                version: "fixture-v1".into(),
+                digest: component_digest,
+            }
+        };
+        let matrix_environment = NativeAdapterMatrixEnvironment {
+            schema_version: "aos.release.native-adapter-matrix-environment/v1".into(),
+            status: NativeAdapterMatrixEnvironmentStatus::Production,
+            platform: case.platform.unwrap_or(Platform::X86_64Linux),
+            scenario_registry_digest: executor_digest,
+            candidate_subjects_digest: case.subjects_digest,
+            predecessor_manifest_digest: case
+                .predecessor
+                .as_ref()
+                .context("matrix fixture case lacks its predecessor")?
+                .manifest_digest,
+            unqualified_reason: None,
+            cohort: Some("fixture-cohort".into()),
+            qemu: Some(component("qemu", digest("qemu"))),
+            firmware: Some(component("firmware", digest("firmware"))),
+            guest_kernel: Some(component("guest-kernel", digest("guest kernel"))),
+            fault_injection_tool: Some(component("fault-injection-tool", digest("fault tool"))),
+            harness: Some(component("matrix-harness", digest("harness closure"))),
+        };
+        environment_digest = Sha256Digest::of_bytes(canonical::to_vec(&matrix_environment)?);
+        let probe_kind = |postcondition: &str| -> Result<&'static str> {
+            Ok(match postcondition {
+                "durable-attempt-state-classified" => "journal-timeline",
+                "at-most-one-resource-owner" => "ownership-inventory",
+                "foreign-resources-unchanged" => "foreign-resource-snapshot",
+                "dependent-effects-not-executed" => "dependency-barrier",
+                "fresh-receiving-authority" => "authority-incarnation",
+                "compatible-state-adopted" => "state-adoption",
+                "exactly-one-resource-owner" => "exact-ownership-inventory",
+                "transfer-rejected-before-candidate-effect" => "transfer-rejection",
+                "predecessor-remains-sole-owner" => "predecessor-ownership",
+                "current-grants-reauthorized" => "authority-grants",
+                "retained-target-identity-preserved" => "target-identity",
+                "prerequisite-failure-recorded" => "prerequisite-failure",
+                "foreign-attempt-rejected-before-mutation" => "foreign-attempt-rejection",
+                _ => bail!("matrix fixture has an unknown postcondition '{postcondition}'"),
+            })
+        };
+        let cells = native_adapter_applicable_cells(&spec)
+            .into_iter()
+            .map(|cell| {
+                let cell_digest = Sha256Digest::of_bytes(canonical::to_vec(cell)?);
+                let disposition = native_adapter_expected_disposition(cell)
+                    .ok_or_else(|| anyhow::anyhow!("matrix fixture has an unknown scenario"))?;
+                let cohort_subject = json!({
+                    "schema": "aos.release.native-adapter-cell-cohort-subject/v1",
+                    "cell_id": cell.id,
+                    "cell_digest": cell_digest,
+                    "boundary": cell.boundary,
+                    "failure": cell.failure,
+                    "candidate": cell.candidate,
+                    "predecessor": cell.predecessor,
+                    "subject": {
+                        "schema": "aos.test.native-adapter-cohort-subject/v1",
+                        "operation": cell.id,
+                    },
+                });
+                let cohort_subject_digest =
+                    Sha256Digest::of_bytes(canonical::to_vec(&cohort_subject)?);
+                let probes = cell
+                    .postconditions
+                    .iter()
+                    .map(|postcondition| {
+                        let observations = std::collections::BTreeMap::from([(
+                            "fixture-observation".into(),
+                            json!(format!("{}:{postcondition}", cell.id)),
+                        )]);
+                        let observation_digest =
+                            Sha256Digest::of_bytes(canonical::to_vec(&observations)?);
+                        Ok((
+                            postcondition.clone(),
+                            NativeAdapterPostconditionProbe {
+                                schema_version:
+                                    "aos.release.native-adapter-postcondition-probe/v1".into(),
+                                kind: probe_kind(postcondition)?.into(),
+                                cell_id: cell.id.clone(),
+                                cell_digest,
+                                disposition: disposition.into(),
+                                subject_digest: case.subjects_digest,
+                                cohort_subject_digest,
+                                observation_digest,
+                                observations,
+                            },
+                        ))
+                    })
+                    .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+                Ok(NativeAdapterCellObservation {
+                    id: cell.id.clone(),
+                    cell_digest,
+                    environment_digest,
+                    cohort_subject: Some(cohort_subject),
+                    postconditions: cell
+                        .postconditions
+                        .iter()
+                        .map(|postcondition| {
+                            (
+                                postcondition.clone(),
+                                CheckResult {
+                                    passed: true,
+                                    detail: "fixture postcondition".into(),
+                                },
+                            )
+                        })
+                        .collect(),
+                    probes,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let matrix = NativeAdapterMatrixObservation {
+            schema_version: NATIVE_ADAPTER_MATRIX_OBSERVATION_V1.into(),
+            environment: matrix_environment,
+            cohorts: vec![qualification_fixture::native_cohort_observation(
+                authored, cells,
+            )],
+        };
+        let passed = validate_native_adapter_matrix_observation(
+            case,
+            environment_digest,
+            executor_digest,
+            &matrix,
+        )?;
+        let matrix_check = case
+            .checks
+            .iter()
+            .find(|check| check.as_str() == NATIVE_ADAPTER_MATRIX_CHECK)
+            .context("matrix fixture case lacks its policy check")?;
+        checks.insert(
+            matrix_check.clone(),
+            native_adapter_matrix_check(&matrix, passed)?,
+        );
+        operations = std::collections::BTreeMap::from([
+            (
+                "matrix_cells_reported".into(),
+                u64::try_from(matrix.cohorts[0].cells.len())?,
+            ),
+            (
+                "matrix_postconditions_reported".into(),
+                matrix.cohorts[0]
+                    .cells
+                    .iter()
+                    .try_fold(0_u64, |count, cell| {
+                        Ok::<_, std::num::TryFromIntError>(
+                            count + u64::try_from(cell.postconditions.len())?,
+                        )
+                    })?,
+            ),
+        ]);
+        Some(matrix)
+    } else {
+        None
     };
     Ok(TestResult {
         qualification: Some(QualificationObservation {
             environment,
             capabilities,
             assessment: qualification_fixture::assessment(case)?,
-            native_adapter_matrix: None,
+            native_adapter_matrix,
             case_digest: case.digest()?,
-            executor_digest: digest("synthetic-protocol-executor"),
+            executor_digest,
             environment_digest,
             checks,
             observed_seconds: seconds,
@@ -1296,8 +1471,20 @@ fn fixture_nar_url(platform: Platform, nar_bytes: &[u8]) -> Result<String> {
     nar_url(&fixture_store_path(platform), &digest, NarCompression::None)
 }
 
+fn fixture_store_hash(platform: Platform) -> &'static str {
+    match platform {
+        Platform::X86_64Linux => "00000000000000000000000000000001",
+        Platform::Aarch64Linux => "00000000000000000000000000000002",
+        Platform::X86_64Darwin => "00000000000000000000000000000003",
+        Platform::Aarch64Darwin => "00000000000000000000000000000004",
+    }
+}
+
 fn fixture_store_path(platform: Platform) -> String {
-    format!("/nix/store/00000000000000000000000000000000-release-fleet-{platform}")
+    format!(
+        "/nix/store/{}-release-fleet-{platform}",
+        fixture_store_hash(platform)
+    )
 }
 
 fn digest(value: &str) -> Sha256Digest {

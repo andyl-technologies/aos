@@ -1,14 +1,16 @@
-//! Cross-resource cache integration preview editor.
+//! Cross-resource cache integration preview and reviewed step-by-step apply.
 //!
 //! Publication, retention, and population remain separate durable resources.
-//! This editor previews their combined topology effects without creating an
-//! unsigned aggregate or implying that one relationship owns the others.
+//! This workflow previews their combined topology effects and lets operators
+//! review and apply each selected step inline through its owning Plan -> Apply
+//! boundary without creating an unsigned aggregate.
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
-use crate::components::{HelpTooltip, InlineError};
+use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::transport::ApiClient;
 
 #[derive(Clone, Copy)]
@@ -23,11 +25,11 @@ struct PreviewSignals {
 }
 
 impl PreviewSignals {
-    fn new() -> Self {
+    fn new(initial_registry: Option<String>) -> Self {
         Self {
-            registry_id: RwSignal::new(String::new()),
-            use_for_clients: RwSignal::new(false),
-            retain_current: RwSignal::new(false),
+            registry_id: RwSignal::new(initial_registry.unwrap_or_default()),
+            use_for_clients: RwSignal::new(true),
+            retain_current: RwSignal::new(true),
             retain_recent: RwSignal::new(String::new()),
             retain_all: RwSignal::new(false),
             population_mode: RwSignal::new("none".to_string()),
@@ -39,9 +41,9 @@ impl PreviewSignals {
         self,
         cache_id: &str,
     ) -> Result<aos_hub_api::PreviewCacheIntegrationRequest, String> {
-        let registry_id = required(self.registry_id.get_untracked(), "Registry stable ID")?;
+        let registry_id = required(self.registry_id.get_untracked(), "Registry")?;
         let publication = self.use_for_clients.get_untracked().then(|| {
-            let entry_id = crate::mutation::idempotency_key("cache-stack-entry");
+            let entry_id = idempotency_key("cache-stack-entry");
             aos_hub_api::ConsumerCacheChange {
                 operation: "add".to_string(),
                 entry_id: String::new(),
@@ -96,7 +98,7 @@ impl PreviewSignals {
                 semver: None,
                 all_releases,
             }),
-            removal_grace_seconds: 0,
+            removal_grace_seconds: 86_400,
         }))
     }
 
@@ -111,36 +113,88 @@ impl PreviewSignals {
     }
 }
 
-/// Renders a preview-only editor for all cache-to-registry relationships.
+#[derive(Clone)]
+struct PreviewSnapshot {
+    request: aos_hub_api::PreviewCacheIntegrationRequest,
+    response: aos_hub_api::PreviewCacheIntegrationResponse,
+}
+
+/// Renders a preview and reviewed step-by-step apply editor for cache-to-registry relationships.
 #[component]
-pub(super) fn CacheIntegrationPreview(client: ApiClient, cache_id: String) -> impl IntoView {
-    let fields = PreviewSignals::new();
-    let result = RwSignal::new(None::<aos_hub_api::PreviewCacheIntegrationResponse>);
+pub(super) fn CacheIntegrationPreview(
+    client: ApiClient,
+    cache_id: String,
+    #[prop(default = None)] initial_registry: Option<String>,
+) -> impl IntoView {
+    let locked_registry = initial_registry.is_some();
+    let fields = PreviewSignals::new(initial_registry);
+    let result = RwSignal::new(None::<PreviewSnapshot>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let list_client = client.clone();
+    let registries = LocalResource::new(move || {
+        let client = list_client.clone();
+        async move {
+            if locked_registry {
+                return Ok(Vec::new());
+            }
+            client
+                .collect_pages::<_, aos_hub_api::ListRegistriesResponse, _, _, _>(
+                    aos_hub_api::REGISTRY_SERVICE_LIST_REGISTRIES_PATH,
+                    |page_token| aos_hub_api::ListRegistriesRequest {
+                        page_size: 200,
+                        page_token,
+                    },
+                    |response| (response.registries, response.next_page_token),
+                )
+                .await
+        }
+    });
 
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = (
+                fields.registry_id.get(),
+                fields.use_for_clients.get(),
+                fields.retain_current.get(),
+                fields.retain_recent.get(),
+                fields.retain_all.get(),
+                fields.population_mode.get(),
+                fields.population_trigger.get(),
+            );
+        },
+        result,
+        error,
+    );
+
+    let preview_client = client.clone();
+    let preview_cache = cache_id.clone();
     let on_submit = move |event: SubmitEvent| {
         event.prevent_default();
-        let request = match fields.request(&cache_id) {
+        let request = match fields.request(&preview_cache) {
             Ok(request) => request,
             Err(detail) => {
                 error.set(Some(detail));
                 return;
             }
         };
-        let client = client.clone();
+        let planned_epoch = draft_epoch.get_untracked();
+        let client = preview_client.clone();
         error.set(None);
         result.set(None);
         busy.set(true);
         spawn_local(async move {
             match client
-                .call(
+                .call::<_, aos_hub_api::PreviewCacheIntegrationResponse>(
                     aos_hub_api::CACHE_INTEGRATION_SERVICE_PREVIEW_CACHE_INTEGRATION_PATH,
                     &request,
                 )
                 .await
             {
-                Ok(response) => result.set(Some(response)),
+                Ok(response) if draft_epoch.get_untracked() == planned_epoch => {
+                    result.set(Some(PreviewSnapshot { request, response }));
+                }
+                Ok(_) => {}
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -151,19 +205,56 @@ pub(super) fn CacheIntegrationPreview(client: ApiClient, cache_id: String) -> im
         <section class="panel resource-panel">
             <div class="section-heading">
                 <div>
-                    <p class="section-kicker">"Cross-resource preview"</p>
-                    <h2>"Plan an integration"<HelpTooltip term="Plan an integration" summary="Preview publication, retention roots, and proactive population together. Apply each relationship from its owning settings page."/></h2>
+                    <p class="section-kicker">"Cross-resource integration"</p>
+                    <h2>"Plan & apply cache integration"<HelpTooltip term="Plan & apply cache integration" summary="Preview client stack publication, retention roots, and proactive population together, then review and apply each selected step inline through its owning Plan/Apply API."/></h2>
                 </div>
             </div>
             <form class="editor-form" on:submit=on_submit>
-                <label>
-                    <span>"Registry stable ID"</span>
-                    <input
-                        required
-                        prop:value=move || fields.registry_id.get()
-                        on:input=move |event| fields.registry_id.set(event_target_value(&event))
-                    />
-                </label>
+                {if locked_registry {
+                    view! {
+                        <label>
+                            <span>"Target registry"</span>
+                            <input disabled prop:value=move || fields.registry_id.get()/>
+                        </label>
+                    }.into_any()
+                } else {
+                    view! {
+                        <label>
+                            <span>"Target registry"</span>
+                            <Suspense fallback=move || view! { <select disabled><option>"Loading registries…"</option></select> }>
+                                {move || Suspend::new(async move {
+                                    match registries.await.as_ref() {
+                                        Ok(items) if !items.is_empty() => view! {
+                                            <select
+                                                required
+                                                prop:value=move || fields.registry_id.get()
+                                                on:change=move |event| fields.registry_id.set(event_target_value(&event))
+                                            >
+                                                <option value="">"Choose a registry…"</option>
+                                                {items.iter().cloned().map(|registry| {
+                                                    let label = if registry.name.is_empty() || registry.name == registry.slug {
+                                                        registry.slug.clone()
+                                                    } else {
+                                                        format!("{} ({})", registry.slug, registry.name)
+                                                    };
+                                                    view! { <option value=registry.slug>{label}</option> }
+                                                }).collect_view()}
+                                            </select>
+                                        }.into_any(),
+                                        _ => view! {
+                                            <input
+                                                required
+                                                placeholder="org/registry"
+                                                prop:value=move || fields.registry_id.get()
+                                                on:input=move |event| fields.registry_id.set(event_target_value(&event))
+                                            />
+                                        }.into_any(),
+                                    }
+                                })}
+                            </Suspense>
+                        </label>
+                    }.into_any()
+                }}
                 <label class="checkbox-row">
                     <input
                         type="checkbox"
@@ -223,42 +314,418 @@ pub(super) fn CacheIntegrationPreview(client: ApiClient, cache_id: String) -> im
                         <option value="manual">"Manual"</option>
                     </select>
                 </label>
-                <button class="secondary-button" type="submit" disabled=move || busy.get()>
-                    {move || if busy.get() { "Previewing…" } else { "Preview integration" }}
-                </button>
+                <div class="form-actions">
+                    <button class="button" type="submit" disabled=move || busy.get()>
+                        {move || if busy.get() { "Previewing…" } else { "Preview integration steps" }}
+                    </button>
+                </div>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || result.get().map(|response| view! {
-                <div class="review-columns">
-                    <PlanSummary title="Publication" plan=response.publication_plan/>
-                    <PlanSummary title="Retention" plan=response.retention_plan/>
-                    <PlanSummary title="Population" plan=response.population_plan/>
-                </div>
-            })}
+            {move || {
+                let apply_client = client.clone();
+                result.get().map(move |snapshot| {
+                    let req = snapshot.request;
+                    let resp = snapshot.response;
+                    view! {
+                        <div class="review-columns">
+                            <PublicationStepCard
+                                client=apply_client.clone()
+                                registry_id=req.registry_id.clone()
+                                change=req.publication
+                                plan=resp.publication_plan
+                            />
+                            <RetentionStepCard
+                                client=apply_client.clone()
+                                cache_id=req.cache_id.clone()
+                                registry_id=req.registry_id.clone()
+                                desired=req.retention
+                                plan=resp.retention_plan
+                            />
+                            <PopulationStepCard
+                                client=apply_client
+                                cache_id=req.cache_id
+                                registry_id=req.registry_id
+                                desired=req.population
+                                plan=resp.population_plan
+                            />
+                        </div>
+                    }
+                })
+            }}
         </section>
     }
 }
 
 #[component]
-fn PlanSummary(title: &'static str, plan: Option<aos_hub_api::TopologyPlan>) -> impl IntoView {
+fn PublicationStepCard(
+    client: ApiClient,
+    registry_id: String,
+    change: Option<aos_hub_api::ConsumerCacheChange>,
+    plan: Option<aos_hub_api::TopologyPlan>,
+) -> impl IntoView {
+    let can_manage = client.allows("registry.configure");
+    let pending = RwSignal::new(None::<PendingPlan>);
+    let completed = RwSignal::new(None::<String>);
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let changes_href = format!("/{registry_id}/-/settings/change-requests");
+
+    let plan_client = client.clone();
+    let plan_registry = registry_id.clone();
+    let plan_change = change.clone();
+    let on_plan = move |_| {
+        let Some(change) = plan_change.clone() else {
+            return;
+        };
+        let client = plan_client.clone();
+        let registry_id = plan_registry.clone();
+        let key = idempotency_key("integration-cache-stack");
+        error.set(None);
+        pending.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            let stack_version = match client
+                .call::<_, aos_hub_api::ConsumerCacheStackResponse>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_GET_CONSUMER_CACHE_STACK_PATH,
+                    &aos_hub_api::GetConsumerCacheStackRequest {
+                        registry_id: registry_id.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(response) => response
+                    .stack
+                    .map(|stack| stack.resource_version)
+                    .unwrap_or_default(),
+                Err(failure) => {
+                    error.set(Some(failure.to_string()));
+                    busy.set(false);
+                    return;
+                }
+            };
+            let request = aos_hub_api::PlanCreateConsumerCacheChangesetRequest {
+                registry_id,
+                change: Some(change),
+                expected_resource_version: stack_version,
+                idempotency_key: key.clone(),
+            };
+            let planned = client
+                .call::<_, aos_hub_api::TopologyPlanResponse>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_PLAN_CREATE_CONSUMER_CACHE_CHANGESET_PATH,
+                    &request,
+                )
+                .await
+                .map_err(|failure| failure.to_string())
+                .and_then(|response| PendingPlan::from_response(response, key));
+            match planned {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
+            busy.set(false);
+        });
+    };
+
+    let apply_client = client;
+    let on_apply = Callback::new(move |()| {
+        let Some(reviewed) = pending.get_untracked() else {
+            return;
+        };
+        let client = apply_client.clone();
+        error.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            match client
+                .call::<_, aos_hub_api::ConsumerCacheChangesetResponse>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_CREATE_CONSUMER_CACHE_CHANGESET_PATH,
+                    &reviewed.topology_apply(),
+                )
+                .await
+            {
+                Ok(response) => {
+                    pending.set(None);
+                    completed.set(Some(format!(
+                        "Change request {} created ({}).",
+                        response.change_id, response.state
+                    )));
+                }
+                Err(failure) => error.set(Some(failure.to_string())),
+            }
+            busy.set(false);
+        });
+    });
+
+    let has_step = change.is_some();
     view! {
         <div class="revision-card">
-            <h3>{title}</h3>
-            {match plan {
-                Some(plan) => view! {
-                    <ul>
-                        {plan.effects.into_iter().map(|effect| view! { <li>{effect}</li> }).collect_view()}
-                    </ul>
-                    {(!plan.warnings.is_empty()).then(|| view! {
-                        <div class="warning-list">
-                            {plan.warnings.into_iter().map(|warning| view! { <p>{warning}</p> }).collect_view()}
-                        </div>
-                    })}
-                }
-                .into_any(),
-                None => view! { <p class="muted">"No change selected."</p> }.into_any(),
-            }}
+            <h3>"1. Client stack publication"</h3>
+            <PlanEffects plan=plan/>
+            {(has_step && can_manage).then(|| view! {
+                <div class="form-actions">
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        disabled=move || busy.get() || completed.get().is_some()
+                        on:click=on_plan
+                    >
+                        {move || if completed.get().is_some() { "Change request created" } else { "Review stack change" }}
+                    </button>
+                </div>
+            })}
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || completed.get().map(|message| view! {
+                <div role="status">
+                    <StatusBadge state="applied".to_string() positive=true/>
+                    <p>{message}</p>
+                    <a href=changes_href.clone()>"Review & merge change request"</a>
+                </div>
+            })}
+            {move || pending.get().map(|reviewed| view! {
+                <ReviewedPlanCard
+                    plan=reviewed.plan
+                    applying=busy.get()
+                    on_apply=on_apply
+                    on_cancel=Callback::new(move |()| pending.set(None))
+                />
+            })}
         </div>
+    }
+}
+
+#[component]
+fn RetentionStepCard(
+    client: ApiClient,
+    cache_id: String,
+    registry_id: String,
+    desired: Option<aos_hub_api::RetentionSubscriptionSpec>,
+    plan: Option<aos_hub_api::TopologyPlan>,
+) -> impl IntoView {
+    let can_manage = client.allows("cache.retention.manage");
+    let pending = RwSignal::new(None::<PendingPlan>);
+    let completed = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+
+    let plan_client = client.clone();
+    let plan_desired = desired.clone();
+    let on_plan = move |_| {
+        let Some(spec) = plan_desired.clone() else {
+            return;
+        };
+        let client = plan_client.clone();
+        let cache_id = cache_id.clone();
+        let registry_id = registry_id.clone();
+        let key = idempotency_key("integration-retention");
+        error.set(None);
+        pending.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            let request = aos_hub_api::PlanRetentionSubscriptionRequest {
+                cache_id,
+                registry_id,
+                desired: Some(spec),
+                expected_resource_version: String::new(),
+                idempotency_key: key.clone(),
+            };
+            let planned = client
+                .call::<_, aos_hub_api::TopologyPlanResponse>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_PLAN_SET_RETENTION_SUBSCRIPTION_PATH,
+                    &request,
+                )
+                .await
+                .map_err(|failure| failure.to_string())
+                .and_then(|response| PendingPlan::from_response(response, key));
+            match planned {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
+            busy.set(false);
+        });
+    };
+
+    let apply_client = client;
+    let on_apply = Callback::new(move |()| {
+        let Some(reviewed) = pending.get_untracked() else {
+            return;
+        };
+        let client = apply_client.clone();
+        error.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            match client
+                .call::<_, aos_hub_api::RetentionSubscriptionResponse>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_SET_RETENTION_SUBSCRIPTION_PATH,
+                    &reviewed.cache_plan_apply(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    pending.set(None);
+                    completed.set(true);
+                }
+                Err(failure) => error.set(Some(failure.to_string())),
+            }
+            busy.set(false);
+        });
+    });
+
+    let has_step = desired.is_some();
+    view! {
+        <div class="revision-card">
+            <h3>"2. Retention subscription"</h3>
+            <PlanEffects plan=plan/>
+            {(has_step && can_manage).then(|| view! {
+                <div class="form-actions">
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        disabled=move || busy.get() || completed.get()
+                        on:click=on_plan
+                    >
+                        {move || if completed.get() { "Retention applied" } else { "Review retention" }}
+                    </button>
+                </div>
+            })}
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || completed.get().then(|| view! {
+                <StatusBadge state="retention subscription active".to_string() positive=true/>
+            })}
+            {move || pending.get().map(|reviewed| view! {
+                <ReviewedPlanCard
+                    plan=reviewed.plan
+                    applying=busy.get()
+                    on_apply=on_apply
+                    on_cancel=Callback::new(move |()| pending.set(None))
+                />
+            })}
+        </div>
+    }
+}
+
+#[component]
+fn PopulationStepCard(
+    client: ApiClient,
+    cache_id: String,
+    registry_id: String,
+    desired: Option<aos_hub_api::PopulationTargetSpec>,
+    plan: Option<aos_hub_api::TopologyPlan>,
+) -> impl IntoView {
+    let can_manage = client.allows("registry.configure");
+    let pending = RwSignal::new(None::<PendingPlan>);
+    let completed = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+
+    let plan_client = client.clone();
+    let plan_desired = desired.clone();
+    let on_plan = move |_| {
+        let Some(spec) = plan_desired.clone() else {
+            return;
+        };
+        let client = plan_client.clone();
+        let cache_id = cache_id.clone();
+        let registry_id = registry_id.clone();
+        let key = idempotency_key("integration-population");
+        error.set(None);
+        pending.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            let request = aos_hub_api::PlanPopulationTargetRequest {
+                cache_id,
+                registry_id,
+                desired: Some(spec),
+                expected_resource_version: String::new(),
+                idempotency_key: key.clone(),
+            };
+            let planned = client
+                .call::<_, aos_hub_api::TopologyPlanResponse>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_PLAN_SET_POPULATION_TARGET_PATH,
+                    &request,
+                )
+                .await
+                .map_err(|failure| failure.to_string())
+                .and_then(|response| PendingPlan::from_response(response, key));
+            match planned {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
+            busy.set(false);
+        });
+    };
+
+    let apply_client = client;
+    let on_apply = Callback::new(move |()| {
+        let Some(reviewed) = pending.get_untracked() else {
+            return;
+        };
+        let client = apply_client.clone();
+        error.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            match client
+                .call::<_, aos_hub_api::PopulationTargetResponse>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_SET_POPULATION_TARGET_PATH,
+                    &reviewed.cache_plan_apply(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    pending.set(None);
+                    completed.set(true);
+                }
+                Err(failure) => error.set(Some(failure.to_string())),
+            }
+            busy.set(false);
+        });
+    });
+
+    let has_step = desired.is_some();
+    view! {
+        <div class="revision-card">
+            <h3>"3. Proactive population"</h3>
+            <PlanEffects plan=plan/>
+            {(has_step && can_manage).then(|| view! {
+                <div class="form-actions">
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        disabled=move || busy.get() || completed.get()
+                        on:click=on_plan
+                    >
+                        {move || if completed.get() { "Population applied" } else { "Review population" }}
+                    </button>
+                </div>
+            })}
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || completed.get().then(|| view! {
+                <StatusBadge state="population target configured".to_string() positive=true/>
+            })}
+            {move || pending.get().map(|reviewed| view! {
+                <ReviewedPlanCard
+                    plan=reviewed.plan
+                    applying=busy.get()
+                    on_apply=on_apply
+                    on_cancel=Callback::new(move |()| pending.set(None))
+                />
+            })}
+        </div>
+    }
+}
+
+#[component]
+fn PlanEffects(plan: Option<aos_hub_api::TopologyPlan>) -> impl IntoView {
+    match plan {
+        Some(plan) => view! {
+            <ul>
+                {plan.effects.into_iter().map(|effect| view! { <li>{effect}</li> }).collect_view()}
+            </ul>
+            {(!plan.warnings.is_empty()).then(|| view! {
+                <div class="warning-list">
+                    {plan.warnings.into_iter().map(|warning| view! { <p>{warning}</p> }).collect_view()}
+                </div>
+            })}
+        }
+        .into_any(),
+        None => view! { <p class="muted">"No change selected."</p> }.into_any(),
     }
 }
 

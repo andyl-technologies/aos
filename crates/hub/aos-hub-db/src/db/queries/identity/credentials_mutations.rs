@@ -274,6 +274,64 @@ impl Database {
             .transpose()
     }
 
+    /// Lists all `org_idp_configs` rows carrying a sealed `client_secret_enc`.
+    ///
+    /// Returns `(org_id, client_secret_enc, resource_version)` tuples ordered by
+    /// `org_id` for offline or online sealing-key rotation (`aos-hub re-seal`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn list_sealed_idp_secrets(&self) -> Result<Vec<(i64, String, i64)>> {
+        let rows = self
+            .backend
+            .query(
+                "SELECT org_id, client_secret_enc, resource_version
+                 FROM org_idp_configs
+                 WHERE client_secret_enc IS NOT NULL
+                 ORDER BY org_id",
+                &[],
+            )
+            .await
+            .context("listing sealed org idp client secrets")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((row.get(0)?, row.get(1)?, row.get(2)?));
+        }
+        Ok(out)
+    }
+
+    /// Atomically updates one `org_idp_configs.client_secret_enc` row guarded by
+    /// its expected `resource_version`.
+    ///
+    /// Returns `Ok(true)` when the row was updated or `Ok(false)` when a
+    /// concurrent mutation already advanced `resource_version`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn reseal_idp_secret(
+        &self,
+        org_id: i64,
+        expected_resource_version: i64,
+        sealed_secret: &str,
+    ) -> Result<bool> {
+        let now = unix_now();
+        let updated = self
+            .backend
+            .execute(
+                "UPDATE org_idp_configs
+                 SET client_secret_enc = ?1,
+                     resource_version = resource_version + 1,
+                     updated_at = ?2
+                 WHERE org_id = ?3 AND resource_version = ?4",
+                &vals![sealed_secret, now, org_id, expected_resource_version],
+            )
+            .await
+            .context("updating re-sealed org idp client secret")?;
+        Ok(updated == 1)
+    }
+
     /// Record an in-flight OIDC authorization-code request.
     ///
     /// Stores the opaque `state`, the verifier configuration, the `nonce` the

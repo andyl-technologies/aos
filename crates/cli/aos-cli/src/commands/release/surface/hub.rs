@@ -25,7 +25,7 @@ use super::{
     ChannelAdvance, ChannelExpectation, PublicationRequest, PublishedSurface, SignedReceipt,
     StagedSurface, SurfaceClient, SurfaceObject, TimestampPublication, TimestampReceipt,
 };
-use crate::cli::HubAccessArgs;
+use crate::cli::{HubAccessArgs, HubDirectUploadArgs};
 use aos_release_coordinator::readback;
 
 /// Path of the only mutable TUF pointer.
@@ -36,6 +36,7 @@ pub(super) struct HubSurface {
     planned: PlannedSurface,
     registry: String,
     token: Option<String>,
+    direct_upload: HubDirectUploadArgs,
     public: reqwest::Client,
 }
 
@@ -45,11 +46,13 @@ impl HubSurface {
         planned: PlannedSurface,
         registry: &str,
         token: Option<String>,
+        direct_upload: HubDirectUploadArgs,
     ) -> Result<Self> {
         Ok(Self {
             planned,
             registry: registry.to_owned(),
             token,
+            direct_upload,
             public: readback::public_client()?,
         })
     }
@@ -98,6 +101,7 @@ impl SurfaceClient for HubSurface {
     ) -> Result<PublishedSurface> {
         let publication = crate::commands::hub::upload_registry_publication(
             &self.access(),
+            &self.direct_upload,
             &self.registry,
             None,
             root,
@@ -362,6 +366,7 @@ impl SurfaceClient for HubSurface {
         }
         let publication = crate::commands::hub::upload_registry_publication(
             &self.access(),
+            &self.direct_upload,
             &self.registry,
             None,
             root,
@@ -389,6 +394,7 @@ impl SurfaceClient for HubSurface {
         let snapshot_path = format!("tuf/{}.snapshot.json", request.snapshot_version);
         let prepared = crate::commands::hub::prepare_registry_publication(
             &self.access(),
+            &self.direct_upload,
             &self.registry,
             None,
             root,

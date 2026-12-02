@@ -133,6 +133,8 @@ struct Session {
     /// Whether the request planned a registry's first release, whose base
     /// `step bootstrap` must install on each surface before publication.
     first_release: bool,
+    /// Optional Hub direct-upload policy/journal overrides for publication steps.
+    direct_upload: crate::cli::HubDirectUploadArgs,
 }
 
 impl Session {
@@ -201,6 +203,7 @@ impl Session {
             plan_bytes,
             plan,
             first_release,
+            direct_upload: crate::cli::HubDirectUploadArgs::default(),
         })
     }
 

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{bail, Context as _, Result};
 use aos_hub_db::db::oci_blob_object_key;
 use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
@@ -22,15 +22,15 @@ use aos_hub_native::db::{
     Database, EndpointHostInput, EndpointRevisionSpec, NewBindingWriteRevision,
     NewSurfacePlacementSpec, RegistryRecord, RouteSpec, SurfacePlacementRecord, SurfaceTarget,
 };
-use aos_hub_native::domain::{Permission, Principal, iam};
+use aos_hub_native::domain::{iam, Permission, Principal};
 use aos_hub_native::fetch::LocalFsFetch;
-use aos_hub_native::server::{AppState, router};
+use aos_hub_native::server::{router, AppState};
 use aos_oci::{PullOptions, RegistryClient, RegistryReference};
 use aos_oci_types::{
-    CONTAINER_DSSE_SIGNATURE_NAMESPACE, CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
-    CONTAINER_SIGNATURE_INPUT_SCHEMA, ContainerDsseEnvelope, ContainerDsseSignature,
-    ContainerRelease, ContainerSignatureInput, ContainerSignatureInputEvidence, MediaType,
-    RepositoryName, Sha256Digest, Tag, to_canonical_json,
+    to_canonical_json, ContainerDsseEnvelope, ContainerDsseSignature, ContainerRelease,
+    ContainerSignatureInput, ContainerSignatureInputEvidence, MediaType, RepositoryName,
+    Sha256Digest, Tag, CONTAINER_DSSE_SIGNATURE_NAMESPACE, CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
+    CONTAINER_SIGNATURE_INPUT_SCHEMA,
 };
 use aos_registry_client::security::parse_signing_key;
 use axum::body::Body;
@@ -245,13 +245,12 @@ async fn signed_apr_release_admits_and_publishes_the_staged_graph() -> Result<()
     }
     let stage_path = workspace.path().join("registry-stage.json");
     fs::write(&stage_path, serde_json::to_vec(&prepared)?)?;
-    assert!(
-        hub.db
-            .list_releases(hub.registry.id)
-            .await?
-            .iter()
-            .all(|release| release.semver != RELEASE)
-    );
+    assert!(hub
+        .db
+        .list_releases(hub.registry.id)
+        .await?
+        .iter()
+        .all(|release| release.semver != RELEASE));
 
     let reference = format!("{}/aos:{TARGET_TAG}", hub.authority);
     let staged = run_publish(
@@ -448,11 +447,9 @@ async fn signed_apr_release_admits_and_publishes_the_staged_graph() -> Result<()
     assert_eq!(published["target_tag"], TARGET_TAG);
     assert_eq!(published["source_kind"], "channel");
     assert_eq!(published["required_placement_count"], 2);
-    assert!(
-        published["topology_digest"]
-            .as_str()
-            .is_some_and(|value| { Sha256Digest::parse(value).is_ok() })
-    );
+    assert!(published["topology_digest"]
+        .as_str()
+        .is_some_and(|value| { Sha256Digest::parse(value).is_ok() }));
     assert_control_sequence(&hub, None, release.oci.index.digest);
     assert_tag(&hub.db, repository.id, Some(release.oci.index.digest)).await?;
 
@@ -547,6 +544,7 @@ fn signature_input(release: &ContainerRelease) -> ContainerSignatureInput {
         oci: release.oci.clone(),
         nix: release.nix.clone(),
         evidence: ContainerSignatureInputEvidence {
+            deployment: release.evidence.deployment.clone(),
             abilities: release.evidence.abilities.clone(),
             sbom: release.evidence.sbom.clone(),
             source: release.evidence.source.clone(),
@@ -582,16 +580,18 @@ fn signed_container_envelope(
 }
 
 fn release_roots(release: &ContainerRelease) -> Vec<aos_oci_types::Descriptor> {
-    vec![
+    let mut roots = vec![
         release.oci.index.clone(),
         release.nix.closure.clone(),
-        release.evidence.abilities.clone(),
         release.evidence.sbom.clone(),
         release.evidence.source.clone(),
         release.evidence.license.clone(),
         release.evidence.provenance.clone(),
         release.evidence.signature.clone(),
-    ]
+    ];
+    roots.extend(release.evidence.abilities.clone());
+    roots.extend(release.evidence.deployment.clone());
+    roots
 }
 
 async fn assert_local_publication_rejections(
@@ -947,6 +947,8 @@ async fn spawn_hub(workspace: &Path, trust_key: &str) -> Result<RunningHub> {
         route_reservation_keyring: None,
         container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
         release_evidence: None,
+        maintenance_jobs: None,
+        supervisor: None,
     });
     let observations = Arc::new(Mutex::new(Vec::new()));
     let git_surface = surface.clone();

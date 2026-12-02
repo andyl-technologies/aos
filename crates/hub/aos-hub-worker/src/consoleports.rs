@@ -31,15 +31,21 @@
 //! Worker's key *sourcing* (a Wrangler secret) is platform-specific.
 
 use anyhow::{bail, Context, Result};
-use aos_hub_db::db::{Database, RegistryRecord, SurfacePlacementRecord};
-use aos_hub_model::auth::seal::{parse_key, AesGcmSealer, SecretSealer};
-use aos_hub_model::secret_version::{verify_secret_fingerprint, SecretVersionResolver};
+use aos_hub_db::db::Database;
+use aos_hub_db::db::RegistryRecord;
+use aos_hub_db::db::SurfacePlacementRecord;
+use aos_hub_model::auth::seal::parse_key;
+use aos_hub_model::auth::seal::AesGcmSealer;
+use aos_hub_model::auth::seal::SecretSealer;
+use aos_hub_model::secret_version::verify_secret_fingerprint;
+use aos_hub_model::secret_version::SecretVersionResolver;
 use aos_hub_model::url_guard;
 use aos_hub_service::auth::magic::Mailer;
 use aos_hub_service::email::EmailContent;
 use aos_hub_service::fetch::SurfaceProvider as _;
 use aos_hub_service::reindex::Reindexer;
-use aos_hub_service::s3surface::{Method as S3Method, S3Surface};
+use aos_hub_service::s3surface::Method as S3Method;
+use aos_hub_service::s3surface::S3Surface;
 use aos_hub_service::web::console::ports::HttpClient;
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -79,8 +85,9 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
         &self,
         binding: &aos_hub_db::db::BindingRecord,
         credential: &aos_hub_db::db::BindingCredentialRevisionRecord,
+        _operation_id: &str,
         probe_token: &str,
-    ) -> Result<aos_hub_service::topology_probe::StorageCredentialProbeResult> {
+    ) -> Result<aos_hub_model::storage::StorageCredentialProbeResult> {
         anyhow::ensure!(
             credential.binding_id == binding.id,
             "credential probe binding identity is inconsistent"
@@ -93,143 +100,278 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
         verify_secret_fingerprint(&secret, &credential.credential_fingerprint)?;
         let surface = S3Surface::from_binding(binding, "", Some(secret.expose_utf8()?))?
             .context("credential probe requires an external S3-compatible binding")?;
-        let now = aos_hub_model::clock::now_unix_secs();
-        let path = format!(
-            ".aos/credential-probes/{}/{}/{}",
-            credential.purpose, credential.generation, probe_token
-        );
-        let mut statuses = serde_json::Map::new();
-        let valid = match credential.purpose.as_str() {
-            "read" | "presign" => {
-                let url = surface.object_url(S3Method::Get, &path, now)?;
-                let response = self
-                    .egress
-                    .send(&url, "GET", None, None, None, None, None)
-                    .await?;
-                let status = response.status_code();
-                statuses.insert("getStatus".into(), status.into());
-                status == 404 || (200..300).contains(&status)
-            }
-            "list" => {
-                let url = surface.list_url("", None, 1, now)?;
-                let response = self
-                    .egress
-                    .send(&url, "GET", None, None, None, None, None)
-                    .await?;
-                let status = response.status_code();
-                statuses.insert("listStatus".into(), status.into());
-                (200..300).contains(&status)
-            }
-            "delete" => {
-                let url = surface.object_url(S3Method::Delete, &path, now)?;
-                let response = self
-                    .egress
-                    .send(&url, "DELETE", None, None, None, None, None)
-                    .await?;
-                let status = response.status_code();
-                statuses.insert("deleteStatus".into(), status.into());
-                (200..300).contains(&status)
-            }
-            "write" => {
-                let recovery_url = surface.list_multipart_uploads_url(&path, now)?;
-                let mut recovery = self
-                    .egress
-                    .send(&recovery_url, "GET", None, None, None, None, None)
-                    .await?;
-                let recovery_status = recovery.status_code();
-                statuses.insert("multipartRecoveryListStatus".into(), recovery_status.into());
-                anyhow::ensure!(
-                    (200..300).contains(&recovery_status),
-                    "multipart recovery listing was rejected"
-                );
-                let recovery_body = read_response_capped(
-                    &mut recovery,
-                    1024 * 1024,
-                    "credential multipart recovery listing",
-                )
-                .await?;
-                let recovery_xml = std::str::from_utf8(&recovery_body)
-                    .context("credential multipart recovery listing is not UTF-8")?;
-                let abandoned = surface.parse_exact_multipart_uploads(&path, recovery_xml)?;
-                statuses.insert("recoveredMultipartUploads".into(), abandoned.len().into());
-                for upload_id in abandoned {
-                    let abort_url = surface.multipart_url(
-                        "abort",
-                        &path,
-                        Some(&upload_id),
-                        None,
-                        aos_hub_model::clock::now_unix_secs(),
-                    )?;
-                    let abort = self
-                        .egress
-                        .send(&abort_url, "DELETE", None, None, None, None, None)
-                        .await?;
-                    anyhow::ensure!(
-                        (200..300).contains(&abort.status_code()),
-                        "multipart recovery abort was rejected"
-                    );
-                }
-                let create_url = surface.multipart_url("create", &path, None, None, now)?;
-                let mut response = self
-                    .egress
-                    .send(
-                        &create_url,
-                        "POST",
-                        Some(Vec::new()),
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await?;
-                let create_status = response.status_code();
-                statuses.insert("multipartCreateStatus".into(), create_status.into());
-                if (200..300).contains(&create_status) {
-                    let body = read_response_capped(
-                        &mut response,
-                        1024 * 1024,
-                        "credential multipart-create probe",
-                    )
-                    .await?;
-                    let upload_id = aos_hub_service::s3surface::parse_multipart_upload_id(
-                        std::str::from_utf8(&body)
-                            .context("credential multipart-create response is not UTF-8")?,
-                    )?;
-                    let abort_url = surface.multipart_url(
-                        "abort",
-                        &path,
-                        Some(&upload_id),
-                        None,
-                        aos_hub_model::clock::now_unix_secs(),
-                    )?;
-                    let abort = self
-                        .egress
-                        .send(&abort_url, "DELETE", None, None, None, None, None)
-                        .await?;
-                    let abort_status = abort.status_code();
-                    statuses.insert("multipartAbortStatus".into(), abort_status.into());
-                    (200..300).contains(&abort_status)
-                } else {
-                    false
-                }
-            }
-            _ => anyhow::bail!("credential probe purpose is not supported"),
-        };
-        let error = (!valid).then(|| {
-            format!(
-                "{} capability probe was rejected by origin",
-                credential.purpose
-            )
-        });
-        Ok(
-            aos_hub_service::topology_probe::StorageCredentialProbeResult {
-                valid,
-                conditional_writes_supported: false,
-                error,
-                evidence: serde_json::Value::Object(statuses),
-            },
+        probe_storage_credential(
+            &self.egress,
+            &surface,
+            &credential.purpose,
+            credential.generation,
+            probe_token,
         )
+        .await
     }
+}
+
+/// Exercises one purpose beside storage and returns only bounded status evidence.
+pub(crate) async fn probe_storage_credential(
+    egress: &WorkerEgressClient,
+    surface: &S3Surface,
+    purpose: &str,
+    generation: i64,
+    probe_token: &str,
+) -> Result<aos_hub_model::storage::StorageCredentialProbeResult> {
+    let now = aos_hub_model::clock::now_unix_secs();
+    let path = format!(
+        ".aos/credential-probes/{}/{}/{}",
+        purpose, generation, probe_token
+    );
+    let mut statuses = serde_json::Map::new();
+    let mut conditional_writes_supported = false;
+    let valid = match purpose {
+        "read" | "presign" => {
+            let url = surface.object_url(S3Method::Get, &path, now)?;
+            let response = egress
+                .send(&url, "GET", None, None, None, None, None)
+                .await?;
+            let status = response.status_code();
+            statuses.insert("getStatus".into(), status.into());
+            status == 404 || (200..300).contains(&status)
+        }
+        "list" => {
+            let url = surface.list_url("", None, 1, now)?;
+            let response = egress
+                .send(&url, "GET", None, None, None, None, None)
+                .await?;
+            let status = response.status_code();
+            statuses.insert("listStatus".into(), status.into());
+            (200..300).contains(&status)
+        }
+        "delete" => {
+            let url = surface.object_url(S3Method::Delete, &path, now)?;
+            let response = egress
+                .send(&url, "DELETE", None, None, None, None, None)
+                .await?;
+            let status = response.status_code();
+            statuses.insert("deleteStatus".into(), status.into());
+            (200..300).contains(&status)
+        }
+        "write" => {
+            let recovery_url = surface
+                .list_multipart_uploads_url(&path, now)
+                .context("multipart recovery URL construction failed")?;
+            let mut recovery = egress
+                .send(&recovery_url, "GET", None, None, None, None, None)
+                .await
+                .context("multipart recovery request failed")?;
+            let recovery_status = recovery.status_code();
+            statuses.insert("multipartRecoveryListStatus".into(), recovery_status.into());
+            anyhow::ensure!(
+                (200..300).contains(&recovery_status),
+                "multipart recovery listing was rejected"
+            );
+            let recovery_body = read_response_capped(
+                &mut recovery,
+                1024 * 1024,
+                "credential multipart recovery listing",
+            )
+            .await
+            .context("multipart recovery response failed")?;
+            let recovery_xml = std::str::from_utf8(&recovery_body)
+                .context("credential multipart recovery listing is not UTF-8")?;
+            let abandoned = surface
+                .parse_exact_multipart_uploads(&path, recovery_xml)
+                .context("multipart recovery listing parse failed")?;
+            statuses.insert("recoveredMultipartUploads".into(), abandoned.len().into());
+            for upload_id in abandoned {
+                let abort_url = surface
+                    .multipart_url(
+                        "abort",
+                        &path,
+                        Some(&upload_id),
+                        None,
+                        aos_hub_model::clock::now_unix_secs(),
+                    )
+                    .context("multipart recovery abort URL construction failed")?;
+                let abort = egress
+                    .send(&abort_url, "DELETE", None, None, None, None, None)
+                    .await
+                    .context("multipart recovery abort request failed")?;
+                anyhow::ensure!(
+                    (200..300).contains(&abort.status_code()),
+                    "multipart recovery abort was rejected"
+                );
+            }
+            let create_url = surface
+                .multipart_url("create", &path, None, None, now)
+                .context("multipart create URL construction failed")?;
+            let mut response = egress
+                .send(
+                    &create_url,
+                    "POST",
+                    Some(Vec::new()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .context("multipart create request failed")?;
+            let create_status = response.status_code();
+            statuses.insert("multipartCreateStatus".into(), create_status.into());
+            if (200..300).contains(&create_status) {
+                let body = read_response_capped(
+                    &mut response,
+                    1024 * 1024,
+                    "credential multipart-create probe",
+                )
+                .await
+                .context("multipart create response failed")?;
+                let upload_id = aos_hub_service::s3surface::parse_multipart_upload_id(
+                    std::str::from_utf8(&body)
+                        .context("credential multipart-create response is not UTF-8")?,
+                )
+                .context("multipart create response parse failed")?;
+                let abort_url = surface
+                    .multipart_url(
+                        "abort",
+                        &path,
+                        Some(&upload_id),
+                        None,
+                        aos_hub_model::clock::now_unix_secs(),
+                    )
+                    .context("multipart probe abort URL construction failed")?;
+                let abort = egress
+                    .send(&abort_url, "DELETE", None, None, None, None, None)
+                    .await
+                    .context("multipart probe abort request failed")?;
+                let abort_status = abort.status_code();
+                statuses.insert("multipartAbortStatus".into(), abort_status.into());
+                let multipart_ok = (200..300).contains(&abort_status);
+                if multipart_ok {
+                    conditional_writes_supported = probe_conditional_write_support(
+                        egress,
+                        surface,
+                        generation,
+                        probe_token,
+                        &mut statuses,
+                    )
+                    .await;
+                }
+                multipart_ok
+            } else {
+                false
+            }
+        }
+        _ => anyhow::bail!("credential probe purpose is not supported"),
+    };
+    let error = (!valid).then(|| format!("{} capability probe was rejected by origin", purpose));
+    Ok(aos_hub_model::storage::StorageCredentialProbeResult {
+        valid,
+        conditional_writes_supported,
+        error,
+        evidence: serde_json::Value::Object(statuses),
+    })
+}
+
+/// Evaluates an S3 `If-None-Match: *` two-PUT probe pair.
+///
+/// The first `PUT` must succeed (`2xx`) to establish the probe object, and the
+/// second `PUT` to the identical key with `If-None-Match: *` must be rejected
+/// with `412 Precondition Failed` to prove the origin actually enforces
+/// conditional writes rather than silently overwriting.
+#[must_use]
+fn evaluate_conditional_write_probe(first_status: u16, second_status: Option<u16>) -> bool {
+    (200..300).contains(&first_status) && second_status == Some(412)
+}
+
+/// Exercises S3 `PUT` with `If-None-Match: *` twice against a probe key and
+/// cleans up best-effort, returning `true` only when the origin enforces `412`.
+async fn probe_conditional_write_support(
+    egress: &WorkerEgressClient,
+    surface: &S3Surface,
+    generation: i64,
+    probe_token: &str,
+    statuses: &mut serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    if !egress.supports_if_none_match() {
+        statuses.insert(
+            "conditionalWriteProbeSkipped".into(),
+            "gateway_transport_omits_if_none_match".into(),
+        );
+        return false;
+    }
+
+    let cond_path = format!(
+        ".aos/credential-probes/conditional/{}/{}",
+        generation, probe_token
+    );
+    let now = aos_hub_model::clock::now_unix_secs();
+    let Ok(put_url) = surface.object_url(S3Method::Put, &cond_path, now) else {
+        return false;
+    };
+    let payload = b"aos-conditional-write-probe".to_vec();
+    let first = match egress
+        .send_conditional_put(&put_url, payload.clone(), "application/octet-stream", "*")
+        .await
+    {
+        Ok(resp) => resp,
+        Err(_) => {
+            statuses.insert(
+                "conditionalWriteProbeError".into(),
+                "first_put_failed".into(),
+            );
+            return false;
+        }
+    };
+    let first_status = first.status_code();
+    statuses.insert("conditionalWriteCreateStatus".into(), first_status.into());
+
+    let second_status = if (200..300).contains(&first_status) {
+        let now2 = aos_hub_model::clock::now_unix_secs();
+        match surface.object_url(S3Method::Put, &cond_path, now2) {
+            Ok(put_url_2) => match egress
+                .send_conditional_put(&put_url_2, payload, "application/octet-stream", "*")
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status_code();
+                    statuses.insert("conditionalWriteConflictStatus".into(), status.into());
+                    Some(status)
+                }
+                Err(_) => {
+                    statuses.insert(
+                        "conditionalWriteProbeError".into(),
+                        "second_put_failed".into(),
+                    );
+                    None
+                }
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    // Best-effort cleanup of the temporary probe object (a write-only credential
+    // without s3:DeleteObject will return 403, which does not invalidate the probe).
+    if (200..300).contains(&first_status) {
+        if let Ok(delete_url) = surface.object_url(
+            S3Method::Delete,
+            &cond_path,
+            aos_hub_model::clock::now_unix_secs(),
+        ) {
+            if let Ok(resp) = egress
+                .send(&delete_url, "DELETE", None, None, None, None, None)
+                .await
+            {
+                statuses.insert(
+                    "conditionalWriteCleanupStatus".into(),
+                    resp.status_code().into(),
+                );
+            }
+        }
+    }
+
+    evaluate_conditional_write_probe(first_status, second_status)
 }
 
 /// Drains one gateway response with both declared-length and streaming caps.
@@ -310,6 +452,17 @@ mod capped_response_tests {
     fn rejects_future_gateway_evidence() {
         assert!(require_fresh_gateway_timestamp(101, 100).is_err());
         assert!(require_fresh_gateway_timestamp(100, 100).is_ok());
+    }
+
+    #[test]
+    fn conditional_write_probe_requires_2xx_create_and_412_conflict() {
+        assert!(super::evaluate_conditional_write_probe(200, Some(412)));
+        assert!(super::evaluate_conditional_write_probe(201, Some(412)));
+        // Origin that silently overwrites (200 on second PUT) does NOT support If-None-Match: *.
+        assert!(!super::evaluate_conditional_write_probe(200, Some(200)));
+        assert!(!super::evaluate_conditional_write_probe(200, Some(501)));
+        assert!(!super::evaluate_conditional_write_probe(200, None));
+        assert!(!super::evaluate_conditional_write_probe(403, Some(412)));
     }
 }
 
@@ -649,6 +802,49 @@ impl WorkerEgressClient {
         .await
     }
 
+    /// Reports whether the active egress transport can forward `If-None-Match`.
+    #[must_use]
+    pub(crate) fn supports_if_none_match(&self) -> bool {
+        matches!(self.transport, WorkerEgressTransport::Direct)
+    }
+
+    /// Sends a conditional `PUT` with an `If-None-Match` precondition header
+    /// over the direct Worker egress transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target URL is unsafe, non-HTTPS, or the active
+    /// transport is the v3 hardened-egress gateway (which does not forward
+    /// `If-None-Match`).
+    pub(crate) async fn send_conditional_put(
+        &self,
+        target: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        if_none_match: &str,
+    ) -> Result<worker::Response> {
+        url_guard::is_safe_remote_url(target)?;
+        match &self.transport {
+            WorkerEgressTransport::Direct => {
+                self.send_direct(
+                    target,
+                    "PUT",
+                    Some(body),
+                    Some(content_type),
+                    None,
+                    None,
+                    Some(if_none_match),
+                    None,
+                    None,
+                )
+                .await
+            }
+            WorkerEgressTransport::Gateway { .. } => {
+                bail!("hardened-egress v3 gateway does not forward If-None-Match")
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn send_with_webhook(
         &self,
@@ -671,6 +867,7 @@ impl WorkerEgressClient {
                     content_type,
                     range,
                     if_match,
+                    None,
                     authorization,
                     webhook,
                 )
@@ -708,6 +905,7 @@ impl WorkerEgressClient {
         content_type: Option<&str>,
         range: Option<&str>,
         if_match: Option<&str>,
+        if_none_match: Option<&str>,
         authorization: Option<&str>,
         webhook: Option<(&str, &str, &str)>,
     ) -> Result<worker::Response> {
@@ -725,6 +923,7 @@ impl WorkerEgressClient {
             ("content-type", content_type),
             ("range", range),
             ("if-match", if_match),
+            ("if-none-match", if_none_match),
             ("authorization", authorization),
             ("x-aos-event", webhook.map(|value| value.0)),
             ("x-aos-signature", webhook.map(|value| value.1)),

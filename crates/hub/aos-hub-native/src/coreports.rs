@@ -29,18 +29,20 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 
-use aos_hub_db::db::{Database, RegistryRecord, SurfacePlacementRecord};
+use aos_hub_db::db::Database;
+use aos_hub_db::db::RegistryRecord;
+use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_model::binding::BindingKind;
-use aos_hub_model::secret_version::{
-    validate_secret_version_ref, ResolvedSecretVersion, SecretVersionResolver,
-};
+use aos_hub_model::secret_version::validate_secret_version_ref;
+use aos_hub_model::secret_version::ResolvedSecretVersion;
+use aos_hub_model::secret_version::SecretVersionResolver;
 use aos_hub_service::fetch as core_fetch;
 use aos_hub_service::ratelimit as core_rl;
 use aos_hub_service::reindex as core_reindex;
-use aos_hub_service::s3surface::{Method as S3Method, S3Surface};
-use aos_hub_service::storage_credential::{
-    DatabaseStorageCredentialResolver, StorageCredentialResolver,
-};
+use aos_hub_service::s3surface::Method as S3Method;
+use aos_hub_service::s3surface::S3Surface;
+use aos_hub_service::storage_credential::DatabaseStorageCredentialResolver;
+use aos_hub_service::storage_credential::StorageCredentialResolver;
 use aos_hub_service::surface_write as core_sw;
 use aos_hub_service::web::console::ports as console_ports;
 
@@ -123,8 +125,9 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
         &self,
         binding: &aos_hub_db::db::BindingRecord,
         credential: &aos_hub_db::db::BindingCredentialRevisionRecord,
+        _operation_id: &str,
         probe_token: &str,
-    ) -> Result<aos_hub_service::topology_probe::StorageCredentialProbeResult> {
+    ) -> Result<aos_hub_model::storage::StorageCredentialProbeResult> {
         anyhow::ensure!(
             credential.binding_id == binding.id,
             "credential probe binding identity is inconsistent"
@@ -153,7 +156,7 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
             credential.purpose, credential.generation, probe_token
         );
         let mut statuses = serde_json::Map::new();
-        let conditional_writes_supported = false;
+        let mut conditional_writes_supported = false;
         let valid = match credential.purpose.as_str() {
             "read" | "presign" => {
                 let url = surface.object_url(S3Method::Get, &probe_path, now)?;
@@ -235,7 +238,71 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
                     )?;
                     let abort = self.send(reqwest::Method::DELETE, &abort_url).await?;
                     statuses.insert("multipartAbortStatus".into(), abort.as_u16().into());
-                    abort.is_success()
+                    let multipart_ok = abort.is_success();
+                    if multipart_ok {
+                        // Exercise actual S3 `If-None-Match: *` conditional create:
+                        // first PUT creates the probe key (`2xx`), second PUT to the
+                        // same key with `If-None-Match: *` must fail with `412`.
+                        let cond_path = format!("{probe_path}.if-none-match");
+                        let probe_now = aos_hub_model::clock::now_unix_secs();
+                        if let Ok(cond_url) = surface.conditional_create_url(&cond_path, probe_now)
+                        {
+                            if let Ok(first) = send_without_request_url(
+                                self.client
+                                    .put(&cond_url)
+                                    .header(reqwest::header::IF_NONE_MATCH, "*")
+                                    .body(b"aos-conditional-write-probe".to_vec()),
+                            )
+                            .await
+                            {
+                                let first_status = first.status();
+                                statuses.insert(
+                                    "conditionalWriteCreateStatus".into(),
+                                    first_status.as_u16().into(),
+                                );
+                                if first_status.is_success() {
+                                    let second_now = aos_hub_model::clock::now_unix_secs();
+                                    if let Ok(second_url) =
+                                        surface.conditional_create_url(&cond_path, second_now)
+                                    {
+                                        if let Ok(second) = send_without_request_url(
+                                            self.client
+                                                .put(&second_url)
+                                                .header(reqwest::header::IF_NONE_MATCH, "*")
+                                                .body(b"aos-conditional-write-probe-2".to_vec()),
+                                        )
+                                        .await
+                                        {
+                                            let second_status = second.status();
+                                            statuses.insert(
+                                                "conditionalWriteConflictStatus".into(),
+                                                second_status.as_u16().into(),
+                                            );
+                                            conditional_writes_supported = second_status
+                                                == reqwest::StatusCode::PRECONDITION_FAILED;
+                                        }
+                                    }
+                                    // Best-effort cleanup; write-only credentials may lack
+                                    // DELETE permission, so cleanup status is informational.
+                                    if let Ok(delete_url) = surface.object_url(
+                                        S3Method::Delete,
+                                        &cond_path,
+                                        aos_hub_model::clock::now_unix_secs(),
+                                    ) {
+                                        if let Ok(cleanup_status) =
+                                            self.send(reqwest::Method::DELETE, &delete_url).await
+                                        {
+                                            statuses.insert(
+                                                "conditionalWriteCleanupStatus".into(),
+                                                cleanup_status.as_u16().into(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    multipart_ok
                 } else {
                     false
                 }
@@ -248,14 +315,114 @@ impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
                 credential.purpose
             )
         });
-        Ok(
-            aos_hub_service::topology_probe::StorageCredentialProbeResult {
-                valid,
-                conditional_writes_supported,
-                error,
-                evidence: serde_json::Value::Object(statuses),
-            },
-        )
+        Ok(aos_hub_model::storage::StorageCredentialProbeResult {
+            valid,
+            conditional_writes_supported,
+            error,
+            evidence: serde_json::Value::Object(statuses),
+        })
+    }
+}
+
+/// Native HTTP email-relay [`Mailer`](aos_hub_service::auth::magic::Mailer).
+///
+/// Mirrors the Worker HTTP relay wire contract: `POST`s a JSON object
+/// `{from, to, subject, html, text}` to the configured relay URL with an
+/// optional `Authorization: Bearer <token>` header.
+pub struct HttpRelayMailer {
+    client: reqwest::Client,
+    url: String,
+    api_token: Option<zeroize::Zeroizing<String>>,
+    from: Option<String>,
+}
+
+impl HttpRelayMailer {
+    /// Builds a validated HTTP email-relay mailer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `url` is not a valid `http://` or `https://` URL.
+    pub fn new(
+        client: reqwest::Client,
+        url: String,
+        api_token: Option<String>,
+        from: Option<String>,
+    ) -> Result<Self> {
+        let parsed = url::Url::parse(&url).context("parsing email relay URL")?;
+        anyhow::ensure!(
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+            "email relay URL must be an http(s) URL with a host"
+        );
+        Ok(Self {
+            client,
+            url,
+            api_token: api_token.map(zeroize::Zeroizing::new),
+            from,
+        })
+    }
+}
+
+#[async_trait]
+impl aos_hub_service::auth::magic::Mailer for HttpRelayMailer {
+    async fn send_email(
+        &self,
+        to: &str,
+        content: &aos_hub_service::email::EmailContent,
+    ) -> Result<()> {
+        let payload = serde_json::json!({
+            "from": self.from,
+            "to": to,
+            "subject": content.subject,
+            "html": content.html,
+            "text": content.text,
+        });
+        let mut request = self.client.post(&self.url).json(&payload);
+        if let Some(token) = &self.api_token {
+            request = request.bearer_auth(token.as_str());
+        }
+        let response = send_without_request_url(request)
+            .await
+            .context("sending email via HTTP relay")?;
+        let status = response.status();
+        anyhow::ensure!(
+            status.is_success(),
+            "email relay returned HTTP {}",
+            status.as_u16()
+        );
+        Ok(())
+    }
+}
+
+/// Native in-process bounded [`Queue`](aos_hub_service::jobs::Queue) backing
+/// `TriggerInstanceMaintenance`.
+///
+/// Enqueued [`Job`](aos_hub_service::jobs::Job) items are forwarded over a
+/// bounded Tokio channel to the supervised maintenance dispatcher task in
+/// `aos-hub serve`.
+pub struct NativeMaintenanceQueue {
+    sender: tokio::sync::mpsc::Sender<aos_hub_service::jobs::Job>,
+}
+
+impl NativeMaintenanceQueue {
+    /// Creates a `(queue, receiver)` pair bounded to `capacity` pending jobs.
+    #[must_use]
+    pub fn bounded(
+        capacity: usize,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::Receiver<aos_hub_service::jobs::Job>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(capacity.max(1));
+        (Self { sender }, receiver)
+    }
+}
+
+#[async_trait]
+impl aos_hub_service::jobs::Queue for NativeMaintenanceQueue {
+    async fn enqueue(&self, job: &aos_hub_service::jobs::Job) -> Result<()> {
+        self.sender
+            .try_send(job.clone())
+            .map_err(|err| anyhow::anyhow!("maintenance job queue rejected job: {err}"))
     }
 }
 
@@ -454,6 +621,9 @@ impl core_fetch::SurfaceFetch for crate::fetch::LocalFsFetch {
         } else {
             root.join(prefix_directory)
         };
+        crate::fetch::ensure_within_root(&root, &walk_root)
+            .await
+            .map_err(native_placement_read_error)?;
         let mut pending = vec![walk_root];
         let mut paths = std::collections::BTreeSet::new();
         let mut has_more = false;
@@ -847,7 +1017,7 @@ impl core_fetch::SurfaceProvider for HubSurfaceProvider {
 
     async fn frozen_placement_fetcher(
         &self,
-        access: &core_sw::FrozenSurfaceAccess,
+        access: &aos_hub_model::storage::FrozenSurfaceAccess,
     ) -> Result<Box<dyn core_fetch::SurfaceFetch>> {
         let binding = frozen_access_binding(&self.db, access).await?;
         match BindingKind::parse(&binding.kind) {
@@ -1074,7 +1244,7 @@ impl core_sw::SurfaceWriteProvider for HubSurfaceWriteProvider {
 
     async fn frozen_placement_deleter(
         &self,
-        access: &core_sw::FrozenSurfaceAccess,
+        access: &aos_hub_model::storage::FrozenSurfaceAccess,
     ) -> Result<Box<dyn core_sw::SurfaceWrite>> {
         let binding = frozen_access_binding(&self.db, access).await?;
         match BindingKind::parse(&binding.kind) {
@@ -1120,7 +1290,7 @@ impl core_sw::SurfaceWriteProvider for HubSurfaceWriteProvider {
 
 async fn frozen_access_binding(
     db: &Database,
-    access: &core_sw::FrozenSurfaceAccess,
+    access: &aos_hub_model::storage::FrozenSurfaceAccess,
 ) -> Result<aos_hub_db::db::BindingRecord> {
     access.validate()?;
     let binding = db
@@ -1139,7 +1309,7 @@ async fn frozen_access_binding(
 
 async fn frozen_delete_credential(
     resolver: Option<&dyn StorageCredentialResolver>,
-    access: &core_sw::FrozenSurfaceAccess,
+    access: &aos_hub_model::storage::FrozenSurfaceAccess,
     operation: &str,
 ) -> Result<Option<aos_hub_service::storage_credential::ResolvedStorageCredential>> {
     match (
@@ -1255,14 +1425,14 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
         upload_id: &str,
         part_number: u32,
         bytes: &[u8],
-    ) -> Result<core_sw::PartTag> {
+    ) -> Result<aos_hub_model::storage::PartTag> {
         let dir = self.parts_dir(&validate_upload_id(upload_id)?);
         if !tokio::fs::try_exists(&dir).await.unwrap_or(false) {
             bail!("unknown multipart upload id");
         }
         // Each part is its own staged file; peak memory is a single part.
         write_atomic(&dir.join(format!("part-{part_number:08}")), bytes).await?;
-        Ok(core_sw::PartTag {
+        Ok(aos_hub_model::storage::PartTag {
             part_number,
             etag: hex::encode(Sha256::digest(bytes)),
         })
@@ -1272,7 +1442,7 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
         &self,
         path: &str,
         upload_id: &str,
-        parts: &[core_sw::PartTag],
+        parts: &[aos_hub_model::storage::PartTag],
     ) -> Result<String> {
         let upload_id = validate_upload_id(upload_id)?;
         let dir = self.parts_dir(&upload_id);
@@ -1291,7 +1461,7 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
         // Concatenate the staged parts in `part_number` order into a temp file,
         // then atomic-rename into place: a reader never sees a partial object,
         // and memory stays bounded to the copy buffer (no part is held whole).
-        let mut ordered: Vec<&core_sw::PartTag> = parts.iter().collect();
+        let mut ordered: Vec<&aos_hub_model::storage::PartTag> = parts.iter().collect();
         ordered.sort_by_key(|part| part.part_number);
         let tmp = contained.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
         {
@@ -1353,22 +1523,22 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
         &self,
         _path: &str,
         upload_id: &str,
-    ) -> Result<core_sw::MultipartAbortOutcome> {
+    ) -> Result<aos_hub_model::storage::MultipartAbortOutcome> {
         let upload_id = validate_upload_id(upload_id)?;
         if tokio::fs::try_exists(self.multipart_terminal_marker(&upload_id))
             .await
             .unwrap_or(false)
         {
-            return Ok(core_sw::MultipartAbortOutcome::PossiblyCompleted);
+            return Ok(aos_hub_model::storage::MultipartAbortOutcome::PossiblyCompleted);
         }
         let directory = self.parts_dir(&upload_id);
         match tokio::fs::remove_dir_all(&directory).await {
             Ok(()) => {
                 sync_parent_directory(&directory).await?;
-                Ok(core_sw::MultipartAbortOutcome::Aborted)
+                Ok(aos_hub_model::storage::MultipartAbortOutcome::Aborted)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(core_sw::MultipartAbortOutcome::Absent)
+                Ok(aos_hub_model::storage::MultipartAbortOutcome::Absent)
             }
             Err(error) => Err(error).context("aborting local multipart upload"),
         }
@@ -2048,7 +2218,7 @@ impl core_fetch::SurfaceFetch for S3Fetch {
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .map(str::to_string)
-            .filter(|value| aos_hub_service::surface_write::strong_if_match_etag(value).is_ok());
+            .filter(|value| aos_hub_model::delivery_http::strong_if_match_etag(value).is_ok());
         Ok(Some(core_fetch::StreamedRead {
             body: axum::body::Body::from_stream(resp.bytes_stream()),
             total,
@@ -2116,6 +2286,10 @@ impl core_fetch::SurfaceFetch for S3Fetch {
         for key in keys {
             if let Some(relative) = self.surface.relative_from_key(&key) {
                 if !relative.is_empty() {
+                    anyhow::ensure!(
+                        relative.starts_with(prefix),
+                        "S3 listing returned an object outside the requested prefix"
+                    );
                     paths.push(relative);
                     anyhow::ensure!(
                         paths.len() <= limit,
@@ -2160,11 +2334,7 @@ impl core_fetch::SurfaceFetch for S3Fetch {
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .map(str::to_string);
-        Ok(
-            etag.filter(|value| {
-                aos_hub_service::surface_write::strong_if_match_etag(value).is_ok()
-            }),
-        )
+        Ok(etag.filter(|value| aos_hub_model::delivery_http::strong_if_match_etag(value).is_ok()))
     }
 
     fn describe(&self) -> String {
@@ -2296,7 +2466,7 @@ impl core_sw::SurfaceWrite for S3Write {
         upload_id: &str,
         part_number: u32,
         bytes: &[u8],
-    ) -> Result<core_sw::PartTag> {
+    ) -> Result<aos_hub_model::storage::PartTag> {
         let url = self.surface.multipart_url(
             "part",
             path,
@@ -2326,14 +2496,14 @@ impl core_sw::SurfaceWrite for S3Write {
             .to_str()
             .context("S3 upload-part ETag is not text")?
             .to_string();
-        Ok(core_sw::PartTag { part_number, etag })
+        Ok(aos_hub_model::storage::PartTag { part_number, etag })
     }
 
     async fn complete_multipart(
         &self,
         path: &str,
         upload_id: &str,
-        parts: &[core_sw::PartTag],
+        parts: &[aos_hub_model::storage::PartTag],
     ) -> Result<String> {
         let url = self.surface.multipart_url(
             "complete",
@@ -2368,7 +2538,7 @@ impl core_sw::SurfaceWrite for S3Write {
         &self,
         path: &str,
         upload_id: &str,
-    ) -> Result<core_sw::MultipartAbortOutcome> {
+    ) -> Result<aos_hub_model::storage::MultipartAbortOutcome> {
         let url = self.surface.multipart_url(
             "abort",
             path,
@@ -2380,14 +2550,14 @@ impl core_sw::SurfaceWrite for S3Write {
             .await
             .with_context(|| format!("s3 abort multipart {path}"))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(core_sw::MultipartAbortOutcome::Absent);
+            return Ok(aos_hub_model::storage::MultipartAbortOutcome::Absent);
         }
         anyhow::ensure!(
             response.status().is_success(),
             "s3 abort multipart failed: {}",
             response.status()
         );
-        Ok(core_sw::MultipartAbortOutcome::Aborted)
+        Ok(aos_hub_model::storage::MultipartAbortOutcome::Aborted)
     }
 }
 
@@ -2484,7 +2654,8 @@ mod multipart_tests {
 
     #[test]
     fn native_placement_io_retries_only_known_transient_kinds() {
-        use aos_hub_service::placement_read::{classify_read_error, ReadFailureClass};
+        use aos_hub_service::placement_read::classify_read_error;
+        use aos_hub_service::placement_read::ReadFailureClass;
 
         for kind in [
             std::io::ErrorKind::Interrupted,
@@ -2549,12 +2720,12 @@ mod multipart_tests {
         assert!(!dir.path().join(".uploads").join(&upload_id).exists());
         assert_eq!(
             w.abort_multipart(path, &upload_id).await.unwrap(),
-            core_sw::MultipartAbortOutcome::PossiblyCompleted
+            aos_hub_model::storage::MultipartAbortOutcome::PossiblyCompleted
         );
         w.settle_multipart(path, &upload_id).await.unwrap();
         assert_eq!(
             w.abort_multipart(path, &upload_id).await.unwrap(),
-            core_sw::MultipartAbortOutcome::Absent
+            aos_hub_model::storage::MultipartAbortOutcome::Absent
         );
     }
 
@@ -2574,11 +2745,11 @@ mod multipart_tests {
         let upload_id = w.create_multipart("nar/x").await.unwrap();
         assert_eq!(
             w.abort_multipart("nar/x", &upload_id).await.unwrap(),
-            core_sw::MultipartAbortOutcome::Aborted
+            aos_hub_model::storage::MultipartAbortOutcome::Aborted
         );
         assert_eq!(
             w.abort_multipart("nar/x", &upload_id).await.unwrap(),
-            core_sw::MultipartAbortOutcome::Absent
+            aos_hub_model::storage::MultipartAbortOutcome::Absent
         );
     }
 
@@ -2602,7 +2773,7 @@ mod multipart_tests {
         assert!(w.multipart_terminal_marker(&upload_id).exists());
         assert_eq!(
             w.abort_multipart(path, &upload_id).await.unwrap(),
-            core_sw::MultipartAbortOutcome::PossiblyCompleted
+            aos_hub_model::storage::MultipartAbortOutcome::PossiblyCompleted
         );
     }
 
@@ -2628,5 +2799,200 @@ mod multipart_tests {
         );
         assert!(w.multipart_terminal_marker(&upload_id).exists());
         assert!(w.parts_dir(&upload_id).exists());
+    }
+
+    #[tokio::test]
+    async fn http_relay_mailer_posts_json_and_bearer_token() {
+        use aos_hub_service::auth::magic::Mailer as _;
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::Mutex;
+
+        let captured = Arc::new(Mutex::new(Vec::<(Option<String>, serde_json::Value)>::new()));
+        let app = Router::new()
+            .route(
+                "/send",
+                post(
+                    |State(captured): State<
+                        Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>>,
+                    >,
+                     headers: HeaderMap,
+                     axum::Json(payload): axum::Json<serde_json::Value>| async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        captured.lock().unwrap().push((auth, payload));
+                        StatusCode::ACCEPTED
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&captured));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mailer = HttpRelayMailer::new(
+            reqwest::Client::new(),
+            format!("http://{addr}/send"),
+            Some("relay-secret-token".into()),
+            Some("noreply@hub.example".into()),
+        )
+        .unwrap();
+        mailer
+            .send_magic_link("alice@example.com", "https://hub.example/login?token=abc")
+            .await
+            .unwrap();
+
+        let entries = captured.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.as_deref(), Some("Bearer relay-secret-token"));
+        assert_eq!(entries[0].1["from"], "noreply@hub.example");
+        assert_eq!(entries[0].1["to"], "alice@example.com");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn native_maintenance_queue_enqueues_and_delivers_jobs() {
+        use aos_hub_service::jobs::{Job, Queue as _};
+
+        let (queue, mut rx) = NativeMaintenanceQueue::bounded(4);
+        queue.enqueue(&Job::RunTopologyProbes).await.unwrap();
+        queue.enqueue(&Job::RunCacheGc).await.unwrap();
+        assert_eq!(rx.recv().await, Some(Job::RunTopologyProbes));
+        assert_eq!(rx.recv().await, Some(Job::RunCacheGc));
+    }
+
+    #[tokio::test]
+    async fn s3_credential_probe_detects_if_none_match_conditional_write_support() {
+        use aos_hub_service::topology_probe::StorageCredentialProbeProvider as _;
+        use axum::extract::{Request, State};
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::Router;
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        struct MockS3 {
+            enforce_if_none_match: bool,
+            objects: Mutex<HashSet<String>>,
+        }
+
+        async fn handler(State(s3): State<Arc<MockS3>>, req: Request) -> impl IntoResponse {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let query = req.uri().query().unwrap_or_default().to_string();
+            let if_none_match = req
+                .headers()
+                .get(axum::http::header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+
+            match method {
+                axum::http::Method::GET if query.contains("uploads") => (
+                    StatusCode::OK,
+                    r#"<ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"#,
+                )
+                    .into_response(),
+                axum::http::Method::POST if query.contains("uploads") => (
+                    StatusCode::OK,
+                    r#"<InitiateMultipartUploadResult><UploadId>up-123</UploadId></InitiateMultipartUploadResult>"#,
+                )
+                    .into_response(),
+                axum::http::Method::DELETE => {
+                    s3.objects.lock().unwrap().remove(&path);
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                axum::http::Method::PUT => {
+                    let mut guard = s3.objects.lock().unwrap();
+                    let exists = guard.contains(&path);
+                    if s3.enforce_if_none_match && if_none_match.as_deref() == Some("*") && exists {
+                        return StatusCode::PRECONDITION_FAILED.into_response();
+                    }
+                    guard.insert(path);
+                    StatusCode::OK.into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        struct FixedSecret(String);
+        #[async_trait]
+        impl SecretVersionResolver for FixedSecret {
+            async fn resolve(&self, _version_ref: &str) -> Result<ResolvedSecretVersion> {
+                Ok(ResolvedSecretVersion::from_zeroizing(
+                    zeroize::Zeroizing::new(self.0.as_bytes().to_vec()),
+                ))
+            }
+        }
+
+        let secret_text = "AKIAEXAMPLE:secretkeyvalue:us-east-1".to_string();
+        let fingerprint = hex::encode(Sha256::digest(secret_text.as_bytes()));
+
+        for enforce in [true, false] {
+            let mock = Arc::new(MockS3 {
+                enforce_if_none_match: enforce,
+                objects: Mutex::new(HashSet::new()),
+            });
+            let app = Router::new()
+                .fallback(handler)
+                .with_state(Arc::clone(&mock));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let binding = aos_hub_db::db::BindingRecord {
+                id: 1,
+                org_id: Some(1),
+                name: "s3-test".into(),
+                kind: "s3".into(),
+                is_instance_default: false,
+                stable_id: "bind-1".into(),
+                owner_scope_key: "org:1".into(),
+                local_root_path: None,
+                object_bucket: Some("bucket".into()),
+                object_prefix: Some("prefix".into()),
+                endpoint_scheme: Some("http".into()),
+                endpoint_host_kind: Some("ipv4".into()),
+                endpoint_host_bytes: Some(vec![127, 0, 0, 1]),
+                endpoint_port: Some(i64::from(addr.port())),
+                signing_region: Some("us-east-1".into()),
+                access_mode: Some("private".into()),
+                resource_version: 1,
+                created_at: 1,
+                updated_at: 1,
+            };
+            let cred = aos_hub_db::db::BindingCredentialRevisionRecord {
+                binding_id: 1,
+                purpose: "write".into(),
+                generation: 1,
+                secret_version_ref: "file://cred-v1".into(),
+                validation_state: "pending".into(),
+                validated_at: None,
+                validation_error: None,
+                credential_fingerprint: fingerprint.clone(),
+                created_by: "test".into(),
+                created_at: 1,
+                head_resource_version: 1,
+            };
+
+            let provider = NativeStorageCredentialProbeProvider::new(
+                reqwest::Client::new(),
+                Arc::new(FixedSecret(secret_text.clone())),
+            );
+            let result = provider
+                .probe(&binding, &cred, "op-1", "tok-1")
+                .await
+                .unwrap();
+            assert!(result.valid, "write probe must succeed: {result:?}");
+            assert_eq!(result.conditional_writes_supported, enforce);
+            server.abort();
+        }
     }
 }

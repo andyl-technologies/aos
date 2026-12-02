@@ -31,7 +31,9 @@ impl RpcService {
             .service_account_by_name(org.id, &req.name)
             .await
             .map_err(RpcError::internal)?;
-        if baseline_principal_id.is_some() || !req.expected_resource_version.is_empty() {
+        if baseline_principal_id.is_some()
+            || !is_absent_resource_version(&req.expected_resource_version)
+        {
             return Err(RpcError::AlreadyExists(
                 "service account already exists or creation version is not empty".into(),
             ));

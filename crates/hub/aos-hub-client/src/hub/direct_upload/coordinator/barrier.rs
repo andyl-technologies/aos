@@ -1,0 +1,458 @@
+//! Replays bounded completion pages while preserving original dependency phases.
+//!
+//! Independent single-part metadata pages overlap: a new page starts as soon as
+//! any in-flight page replies, so one slow page never idles the others. Content
+//! and multipart originals are split from each page and retain serial
+//! completion among themselves: at most one such page is in flight, alongside
+//! the metadata pages. The server owns the dependency checks between phases,
+//! so content never needs to wait for metadata. After any error no further
+//! page starts, and every dispatched neighbor drains before the error returns;
+//! only validated Committed replies enter the coordinator's committed set.
+//!
+//! The first pass reads every retained original from the journal and resends
+//! each one this coordinator has not yet seen Committed, whether from staging,
+//! background completion or an earlier barrier. Later passes resend only the
+//! originals whose last reply was still pending, in journal order, instead of
+//! rereading and revalidating every committed original. An unavailable control
+//! or item reply leaves its originals pending for a later pass; passes without
+//! a new commit back off up to a few seconds, always within the deadline.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use aos_transfer::direct_upload::DirectRetainedCompletion;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
+
+use super::*;
+
+// One admitted descriptor wave also bounds retained completion work. Final
+// promotion has its own server-owned dependency checks and shared provider pool.
+const MAX_PARALLEL_COMPLETION_BATCHES: usize = 8;
+
+/// Pause between passes that still made progress.
+const PASS_INITIAL_DELAY: Duration = Duration::from_millis(250);
+
+/// Cap on the pause after repeated passes without a new commit.
+const PASS_MAXIMUM_DELAY: Duration = Duration::from_secs(4);
+
+/// Returns the pause after `idle_passes` consecutive passes without a commit.
+fn pass_delay(idle_passes: u32) -> Duration {
+    PASS_INITIAL_DELAY
+        .saturating_mul(1u32 << idle_passes.min(16))
+        .min(PASS_MAXIMUM_DELAY)
+}
+
+/// Validated outcome of one completion page.
+pub(super) struct Progress {
+    /// Fingerprints of originals whose validated reply was Committed.
+    pub(super) confirmed: Vec<String>,
+    /// Originals whose validated reply was not yet Committed.
+    pub(super) unconfirmed: Vec<DirectRetainedCompletion>,
+}
+
+/// One dispatched completion page, its originals and whether it is serial.
+type InFlightWave<'a> =
+    Pin<Box<dyn Future<Output = (usize, bool, Result<Progress, DirectClientError>)> + Send + 'a>>;
+
+/// Completion pages currently dispatched by one barrier pass.
+///
+/// Results fold into the pass as each page replies. The first error stops new
+/// dispatch; [`Self::drain`] still observes every neighbor before returning it.
+struct InFlight<'a> {
+    waves: FuturesUnordered<InFlightWave<'a>>,
+    queued: usize,
+    /// Content or multipart pages in flight; never more than one.
+    serial: usize,
+    failure: Option<DirectClientError>,
+}
+
+impl<'a> InFlight<'a> {
+    fn new() -> Self {
+        Self {
+            waves: FuturesUnordered::new(),
+            queued: 0,
+            serial: 0,
+            failure: None,
+        }
+    }
+
+    fn push(&mut self, items: usize, serial: bool, wave: InFlightWave<'a>) {
+        self.queued += items;
+        self.serial += usize::from(serial);
+        self.waves.push(wave);
+    }
+
+    /// Waits for one dispatched page and folds its result into the pass.
+    async fn next(
+        &mut self,
+        confirmed: &mut BTreeSet<String>,
+        pending: &mut Vec<DirectRetainedCompletion>,
+    ) {
+        let Some((items, serial, result)) = self.waves.next().await else {
+            return;
+        };
+        self.queued -= items;
+        self.serial -= usize::from(serial);
+        match result {
+            Ok(progress) => {
+                confirmed.extend(progress.confirmed);
+                pending.extend(progress.unconfirmed);
+            }
+            Err(error) => {
+                self.failure.get_or_insert(error);
+            }
+        }
+    }
+
+    /// Makes room for another page of `items` within the item and page bounds.
+    ///
+    /// A serial page also waits for the previous serial page to reply.
+    async fn reserve(
+        &mut self,
+        items: usize,
+        serial: bool,
+        confirmed: &mut BTreeSet<String>,
+        pending: &mut Vec<DirectRetainedCompletion>,
+    ) -> Result<(), DirectClientError> {
+        while self.failure.is_none()
+            && !self.waves.is_empty()
+            && (self.waves.len() == MAX_PARALLEL_COMPLETION_BATCHES
+                || self.queued + items > MAX_DIRECT_BATCH_ITEMS
+                || (serial && self.serial > 0))
+        {
+            self.next(confirmed, pending).await;
+        }
+        if self.failure.is_some() {
+            return self.drain(confirmed, pending).await;
+        }
+
+        Ok(())
+    }
+
+    /// Observes every dispatched page, then returns the first error, if any.
+    async fn drain(
+        &mut self,
+        confirmed: &mut BTreeSet<String>,
+        pending: &mut Vec<DirectRetainedCompletion>,
+    ) -> Result<(), DirectClientError> {
+        while !self.waves.is_empty() {
+            self.next(confirmed, pending).await;
+        }
+        self.failure.take().map_or(Ok(()), Err)
+    }
+}
+
+impl DirectUploadCoordinator {
+    pub(super) async fn finish_phase(
+        &self,
+        timeout: Duration,
+        phase: Option<DirectDependencyPhase>,
+    ) -> Result<(), DirectClientError> {
+        let _phase_clock = PhaseClock {
+            started: std::time::Instant::now(),
+            total: &self.barrier_millis,
+        };
+        if timeout.is_zero() || timeout > Duration::from_secs(60 * 60) {
+            return Err(DirectClientError::Invalid);
+        }
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(DirectClientError::Invalid)?;
+
+        // Confirmation is shared only within this coordinator: validated
+        // Committed replies from staging, background pages and earlier
+        // barriers. A reopened coordinator starts empty and independently
+        // rechecks every original, including already committed content.
+        let mut confirmed = self.background.committed();
+        let result = self.replay_phase(deadline, phase, &mut confirmed).await;
+        self.background.record_committed(confirmed);
+
+        // Every Content original of this run has now committed, which is
+        // when Native admits Visibility, so background pages may re-drive it.
+        if result.is_ok() {
+            self.background.open_visibility();
+        }
+        result
+    }
+
+    /// Replays every retained original of `phase` until each is Committed.
+    async fn replay_phase(
+        &self,
+        deadline: tokio::time::Instant,
+        phase: Option<DirectDependencyPhase>,
+        confirmed: &mut BTreeSet<String>,
+    ) -> Result<(), DirectClientError> {
+        let mut retained: Option<Vec<DirectRetainedCompletion>> = None;
+        let mut idle_passes = 0u32;
+        loop {
+            let committed_before = confirmed.len();
+            let mut pending = Vec::new();
+            let mut in_flight = InFlight::new();
+            match retained.take() {
+                None => {
+                    self.first_pass(deadline, phase, &mut in_flight, confirmed, &mut pending)
+                        .await?;
+                }
+                Some(originals) => {
+                    let page = (self.capabilities.maximum_batch_items as usize).max(1);
+                    let mut originals = originals.into_iter().peekable();
+                    while originals.peek().is_some() {
+                        let items: Vec<_> = originals.by_ref().take(page).collect();
+                        self.dispatch(deadline, &mut in_flight, items, confirmed, &mut pending)
+                            .await?;
+                        if tokio::time::Instant::now() >= deadline {
+                            in_flight.drain(confirmed, &mut pending).await?;
+                            return Err(DirectClientError::ControlUnavailable);
+                        }
+                    }
+                }
+            }
+            in_flight.drain(confirmed, &mut pending).await?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DirectClientError::ControlUnavailable);
+            }
+            // Pages may reply in any order; resend in the journal's order.
+            pending.sort_by(|left, right| {
+                left.request
+                    .session
+                    .session_id
+                    .cmp(&right.request.session.session_id)
+            });
+            retained = Some(pending);
+
+            // A pass that committed nothing backs off; any progress resets it.
+            idle_passes = if confirmed.len() > committed_before {
+                0
+            } else {
+                idle_passes.saturating_add(1)
+            };
+            let next = tokio::time::Instant::now()
+                .checked_add(pass_delay(idle_passes))
+                .unwrap_or(deadline)
+                .min(deadline);
+            tokio::time::sleep_until(next).await;
+        }
+    }
+
+    /// Reads every retained original of `phase` once and dispatches its pages.
+    async fn first_pass<'a>(
+        &'a self,
+        deadline: tokio::time::Instant,
+        phase: Option<DirectDependencyPhase>,
+        in_flight: &mut InFlight<'a>,
+        confirmed: &mut BTreeSet<String>,
+        pending: &mut Vec<DirectRetainedCompletion>,
+    ) -> Result<(), DirectClientError> {
+        let mut after = None;
+        let mut count = 0u64;
+        loop {
+            let page = match before_deadline(
+                deadline,
+                self.store.completion_page(
+                    after.as_deref(),
+                    self.capabilities.maximum_batch_items as usize,
+                ),
+            )
+            .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    in_flight.drain(confirmed, pending).await?;
+                    return Err(error);
+                }
+            };
+            let mut items = Vec::new();
+            for item in page.items {
+                if phase.is_some_and(|phase| item.intent.dependency_phase != phase) {
+                    continue;
+                }
+                let checked = count.checked_add(1).zip(item.request.fingerprint().ok());
+                let Some((next_count, fingerprint)) = checked else {
+                    in_flight.drain(confirmed, pending).await?;
+                    return Err(DirectClientError::Invalid);
+                };
+                count = next_count;
+                if !confirmed.contains(&fingerprint) {
+                    items.push(item);
+                }
+            }
+            if !items.is_empty() {
+                self.dispatch(deadline, in_flight, items, confirmed, pending)
+                    .await?;
+            }
+            let Some(next) = page.next_after else {
+                break;
+            };
+            after = Some(next);
+            if tokio::time::Instant::now() >= deadline {
+                in_flight.drain(confirmed, pending).await?;
+                return Err(DirectClientError::ControlUnavailable);
+            }
+        }
+        if count == 0 {
+            in_flight.drain(confirmed, pending).await?;
+            return Err(DirectClientError::Invalid);
+        }
+
+        Ok(())
+    }
+
+    /// Starts one page, split into overlapping metadata and a serial remainder.
+    async fn dispatch<'a>(
+        &'a self,
+        deadline: tokio::time::Instant,
+        in_flight: &mut InFlight<'a>,
+        items: Vec<DirectRetainedCompletion>,
+        confirmed: &mut BTreeSet<String>,
+        pending: &mut Vec<DirectRetainedCompletion>,
+    ) -> Result<(), DirectClientError> {
+        let (metadata, serial): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
+            item.intent.dependency_phase != DirectDependencyPhase::Content
+                && item.intent.byte_size.get() <= item.intent.part_size.get()
+        });
+        for (items, serial) in [(serial, true), (metadata, false)] {
+            if items.is_empty() {
+                continue;
+            }
+            in_flight
+                .reserve(items.len(), serial, confirmed, pending)
+                .await?;
+            in_flight.push(
+                items.len(),
+                serial,
+                Box::pin(async move {
+                    let count = items.len();
+                    (count, serial, self.complete_wave(deadline, items).await)
+                }),
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Resends one page of retained originals and validates every reply.
+    ///
+    /// The barrier and the background pump share this exact request shape.
+    pub(super) async fn complete_wave(
+        &self,
+        deadline: tokio::time::Instant,
+        items: Vec<DirectRetainedCompletion>,
+    ) -> Result<Progress, DirectClientError> {
+        let mut confirmed = Vec::new();
+        let mut waiting = std::collections::BTreeSet::new();
+        let discovery = before_deadline(deadline, self.control.snapshot()).await?;
+        let mut requests = Vec::with_capacity(items.len());
+        for item in &items {
+            let placements: Vec<_> = item
+                .request
+                .manifests
+                .iter()
+                .map(|manifest| manifest.placement.clone())
+                .collect();
+            discovery
+                .validate_placements_for(&discovery_target(&discovery), &placements, now()?)
+                .map_err(|_| DirectClientError::Invalid)?;
+            requests.push(item.request.clone());
+        }
+        let members: Vec<_> = requests
+            .iter()
+            .map(|request| request.operation_id.as_bytes())
+            .collect();
+        let batch = DirectBatch {
+            operation_id: commitment("completion-barrier-wave", &members),
+            items: requests,
+        };
+        if encode_direct_control(&batch)
+            .map_err(|_| DirectClientError::Invalid)?
+            .len()
+            > self.capabilities.maximum_control_bytes as usize
+        {
+            return Err(DirectClientError::Invalid);
+        }
+        let request = DirectUploadRequest::CompleteBatch(batch);
+        let response = match before_deadline(deadline, execute_retry(&self.control, &request)).await
+        {
+            Ok(response) => response,
+            // Unavailable means a control dependency is temporarily down,
+            // not that an original failed. The originals stay pending so
+            // the caller resends them after its backoff, within its own
+            // deadline; blocked, denied and invalid replies stay fatal.
+            Err(DirectClientError::ControlUnavailable)
+                if tokio::time::Instant::now() < deadline =>
+            {
+                return Ok(Progress {
+                    confirmed: Vec::new(),
+                    unconfirmed: items,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        if response.sessions.len() != items.len() || !response.grants.is_empty() {
+            return Err(DirectClientError::Invalid);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for status in &response.sessions {
+            if !seen.insert(&status.session.session_id) {
+                return Err(DirectClientError::Invalid);
+            }
+            let item = items
+                .iter()
+                .find(|item| item.request.session == status.session)
+                .ok_or(DirectClientError::Invalid)?;
+            let placements: Vec<_> = item
+                .request
+                .manifests
+                .iter()
+                .map(|manifest| manifest.placement.clone())
+                .collect();
+            status
+                .validate_for(&item.request.session, &item.intent, &placements)
+                .map_err(|_| DirectClientError::Invalid)?;
+            match status.state {
+                DirectSessionState::Committed => {
+                    confirmed.push(
+                        item.request
+                            .fingerprint()
+                            .map_err(|_| DirectClientError::Invalid)?,
+                    );
+                }
+                DirectSessionState::Freezing
+                | DirectSessionState::CompletingStaging
+                | DirectSessionState::StagedVerified => {
+                    waiting.insert(status.session.session_id.clone());
+                }
+                _ => return Err(DirectClientError::Blocked),
+            }
+        }
+        // Every original has exactly one validated status above.
+        let unconfirmed = items
+            .into_iter()
+            .filter(|item| waiting.contains(&item.request.session.session_id))
+            .collect();
+        Ok(Progress {
+            confirmed,
+            unconfirmed,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_passes_back_off_up_to_the_cap_and_progress_resets() {
+        let delays: Vec<_> = (0..6).map(pass_delay).collect();
+
+        assert_eq!(
+            delays,
+            [250, 500, 1000, 2000, 4000, 4000].map(Duration::from_millis)
+        );
+        assert_eq!(pass_delay(u32::MAX), PASS_MAXIMUM_DELAY);
+    }
+}

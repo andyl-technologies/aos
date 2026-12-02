@@ -14,6 +14,7 @@ use self::auth::{login, profile};
 use self::binding::binding;
 use self::cache::cache;
 use self::client::hub_client;
+use self::doctor::doctor;
 use self::documentation::documentation;
 use self::domain::domain;
 use self::endpoint::endpoint;
@@ -28,7 +29,9 @@ use self::placement::placement;
 use self::placement::policy::placement_policy;
 use self::registry::registry;
 use self::route::route;
+use self::setup::setup;
 use self::signing_key::signing_key;
+use self::storage_authority::storage_authority;
 use self::surface::surface;
 use crate::cli::{HubCmd, HubTopologyCmd, HubTopologyCutoverCmd};
 use anyhow::Result;
@@ -38,6 +41,7 @@ pub(super) use client::container_hub_client;
 pub(super) use client::release_hub_client;
 pub(super) use input::parse_duration_seconds;
 pub(super) use mutation::{confirm_destructive, topology_apply, topology_plan, topology_read};
+pub(super) use operation::print_or_wait_operation;
 pub(super) use output::print_topology_message;
 pub(crate) use publication::{prepare_registry_publication, upload_registry_publication};
 
@@ -50,6 +54,7 @@ mod cache;
 mod client;
 mod config;
 mod delivery_workflow;
+mod doctor;
 mod documentation;
 mod domain;
 mod endpoint;
@@ -68,7 +73,9 @@ pub(crate) mod publication;
 mod registry;
 mod registry_delete;
 mod route;
+mod setup;
 mod signing_key;
+mod storage_authority;
 mod surface;
 mod webhook;
 
@@ -93,14 +100,19 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
             )
             .await
         }
-        HubCmd::Logout { hub } => {
-            let origin = crate::commands::hub_auth::logout(hub.as_deref()).await?;
+        HubCmd::Logout { hub, local } => {
+            let (origin, revoked) =
+                crate::commands::hub_auth::logout_with_options(hub.as_deref(), *local).await?;
             if !print_hub_json(
                 printer,
                 "logout",
-                serde_json::json!({ "hub": origin, "revoked": true }),
+                serde_json::json!({ "hub": origin, "revoked": revoked }),
             ) {
-                printer.success(&format!("signed out of {origin}"));
+                if revoked {
+                    printer.success(&format!("signed out of {origin}"));
+                } else {
+                    printer.success(&format!("removed local Hub profile for {origin}"));
+                }
             }
             Ok(())
         }
@@ -116,6 +128,9 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
             )
             .await
         }
+        HubCmd::Doctor { access } => doctor(printer, access).await,
+        HubCmd::Setup { command } => setup(printer, command).await,
+        HubCmd::StorageAuthority { command } => storage_authority(printer, command).await,
         HubCmd::AccessToken { command } => access_token(printer, command).await,
         HubCmd::Delivery { command } => delivery_workflow::run(printer, command).await,
         HubCmd::Topology { command } => match command {

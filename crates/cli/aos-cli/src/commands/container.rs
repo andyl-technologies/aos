@@ -116,6 +116,7 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
             .await
         }
         ContainerCommand::Push {
+            direct,
             source,
             reference,
             platform,
@@ -131,6 +132,7 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
                 mount_from,
                 hub.as_deref(),
                 resolved_token.as_deref(),
+                direct,
                 verbose,
                 printer,
             )
@@ -146,6 +148,7 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
             output,
         } => finalize_signature(inputs, signer, signature, output, printer),
         ContainerCommand::Publish {
+            direct,
             name,
             reference,
             release,
@@ -165,6 +168,7 @@ pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> 
         } => {
             publish(
                 PublishInput {
+                    direct,
                     name,
                     reference,
                     release_path: release,
@@ -553,6 +557,7 @@ async fn push(
     mount_from: &[String],
     hub: Option<&str>,
     token: Option<&str>,
+    direct: &crate::cli::ContainerDirectUploadArgs,
     verbose: u8,
     printer: &Printer,
 ) -> Result<()> {
@@ -569,6 +574,7 @@ async fn push(
             &mount_from,
             hub,
             token,
+            direct,
             printer,
         )
         .await?;
@@ -593,6 +599,7 @@ async fn push(
         &mount_from,
         hub,
         token,
+        direct,
         printer,
     )
     .await?;
@@ -600,6 +607,7 @@ async fn push(
 }
 
 struct PublishInput<'a> {
+    direct: &'a crate::cli::ContainerDirectUploadArgs,
     name: &'a str,
     reference: &'a str,
     release_path: &'a Path,
@@ -620,6 +628,7 @@ struct PublishInput<'a> {
 
 async fn publish(input: PublishInput<'_>, printer: &Printer) -> Result<()> {
     let PublishInput {
+        direct,
         name,
         reference,
         release_path,
@@ -790,6 +799,8 @@ async fn publish(input: PublishInput<'_>, printer: &Printer) -> Result<()> {
         Some(registry_origin),
         Some(registry_token.clone()),
     )?;
+    #[cfg(unix)]
+    let registry_client = registry_client.with_direct_upload_options(direct.options());
     let cancellation = CancellationToken::new();
     let signal = cancellation_on_signal(cancellation.clone());
     let (events, reporter) = progress_reporter(
@@ -837,12 +848,12 @@ async fn publish(input: PublishInput<'_>, printer: &Printer) -> Result<()> {
             container,
             &object_directory,
         )?;
-        aos_registry_authoring::registry::container_stage::upload_container_stage_with_options(
+        aos_registry_authoring::registry::container_stage::upload_container_stage_with_client(
             &record.revision,
             &object_directory,
             registry_origin,
             namespace,
-            Some(registry_token),
+            &registry_client,
             &options,
             &mount_from,
         )
@@ -1392,9 +1403,12 @@ async fn push_layout(
     mount_from: &[RepositoryName],
     hub: Option<&str>,
     token: Option<&str>,
+    direct: &crate::cli::ContainerDirectUploadArgs,
     printer: &Printer,
 ) -> Result<aos_oci::PushResult> {
     let client = registry_client(reference, hub, token)?;
+    #[cfg(unix)]
+    let client = client.with_direct_upload_options(direct.options());
     let cancellation = CancellationToken::new();
     let signal = cancellation_on_signal(cancellation.clone());
     let (events, reporter) = progress_reporter(printer, "Pushing");
@@ -2470,7 +2484,11 @@ mod tests {
                 closure: evidence_descriptor(MediaType::AosNixClosure, "closure"),
             },
             evidence: ContainerReferrers {
-                abilities: evidence_descriptor(MediaType::AosContainerStaticAbilities, "abilities"),
+                deployment: None,
+                abilities: Some(evidence_descriptor(
+                    MediaType::AosContainerStaticAbilities,
+                    "abilities",
+                )),
                 sbom: evidence_descriptor(MediaType::SpdxJson, "sbom"),
                 source: evidence_descriptor(MediaType::AosSourceClosure, "source"),
                 license: evidence_descriptor(MediaType::AosLicenseReport, "license"),

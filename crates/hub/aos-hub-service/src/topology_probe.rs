@@ -5,6 +5,7 @@
 //! operations and report measured state through the corresponding reconcile
 //! RPC; scheduling never mutates an observation inline.
 
+use aos_hub_model::storage::StorageCredentialProbeResult;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -14,13 +15,17 @@ use serde::Deserialize;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::jobs::{Job, Queue};
+use crate::jobs::Job;
+use crate::jobs::Queue;
 use crate::web::console::ports::HttpClient;
 use aos_hub_db::backend::BackendBounds;
-use aos_hub_db::db::{
-    Database, NetworkPolicyCoordinationRevisionSeal, NetworkPolicyDefaultCas, NewTopologyOperation,
-    NewTopologyOperationTarget, NewTopologyOperationTargetRef, TopologyOperationRecord,
-};
+use aos_hub_db::db::Database;
+use aos_hub_db::db::NetworkPolicyCoordinationRevisionSeal;
+use aos_hub_db::db::NetworkPolicyDefaultCas;
+use aos_hub_db::db::NewTopologyOperation;
+use aos_hub_db::db::NewTopologyOperationTarget;
+use aos_hub_db::db::NewTopologyOperationTargetRef;
+use aos_hub_db::db::TopologyOperationRecord;
 use aos_hub_model::clock;
 use aos_hub_model::domain::Permission;
 
@@ -155,27 +160,17 @@ pub trait RouteObservationProvider: aos_hub_db::backend::BackendBounds {
     ) -> Result<RouteProbeResult>;
 }
 
-/// Outcome of a controller-owned, purpose-specific storage credential probe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StorageCredentialProbeResult {
-    /// Whether the exact credential generation exercised its declared purpose.
-    pub valid: bool,
-    /// Whether a write probe proved create-if-absent semantics.
-    pub conditional_writes_supported: bool,
-    /// Sanitized failure classification when `valid` is false.
-    pub error: Option<String>,
-    /// Provider-neutral evidence safe to retain in operation detail.
-    pub evidence: serde_json::Value,
-}
-
 /// Controller-owned adapter for real, purpose-specific storage probes.
 ///
-/// Implementations own secret resolution and provider transport. Public RPC
-/// callers never supply validation results or credential material.
+/// Implementations own the configured execution boundary and provider transport.
+/// Native-only adapters resolve local material; Hybrid adapters authenticate
+/// Worker custody without receiving material. Public RPC callers never supply
+/// validation results or credential material.
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait StorageCredentialProbeProvider: aos_hub_db::backend::BackendBounds {
     /// Exercises one exact credential revision against its configured origin.
+    /// The operation identity and token name the original controller-owned task.
     ///
     /// # Errors
     ///
@@ -184,6 +179,7 @@ pub trait StorageCredentialProbeProvider: aos_hub_db::backend::BackendBounds {
         &self,
         binding: &aos_hub_db::db::BindingRecord,
         credential: &aos_hub_db::db::BindingCredentialRevisionRecord,
+        operation_id: &str,
         probe_token: &str,
     ) -> Result<StorageCredentialProbeResult>;
 }
@@ -197,6 +193,7 @@ impl StorageCredentialProbeProvider for UnavailableStorageCredentialProbeProvide
         &self,
         _binding: &aos_hub_db::db::BindingRecord,
         _credential: &aos_hub_db::db::BindingCredentialRevisionRecord,
+        _operation_id: &str,
         _probe_token: &str,
     ) -> Result<StorageCredentialProbeResult> {
         anyhow::bail!("no controller-owned storage credential probe adapter is configured")
@@ -445,7 +442,7 @@ struct SignedPublicationManifestEnvelope {
     signature: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PublicationManifestSet {
     version: u8,
@@ -471,6 +468,25 @@ struct PublicationManifestRoute {
 /// Longest validity window a signed publication manifest may declare.
 const MAX_PUBLICATION_MANIFEST_VALIDITY_SECS: i64 = 24 * 60 * 60;
 
+/// Source of verified signed publication manifests.
+///
+/// Static deployments (such as Worker bindings) embed a single parsed manifest.
+/// Native file-backed deployments supply a reloadable loader so 24-hour
+/// operator manifests can be refreshed on disk without restarting the server.
+enum RouteManifestSource {
+    Static(PublicationManifestSet),
+    Reloadable {
+        verifying_key: String,
+        loader: Arc<dyn Fn() -> Result<Option<(String, String)>> + Send + Sync>,
+        cached: std::sync::Mutex<CachedRouteManifest>,
+    },
+}
+
+struct CachedRouteManifest {
+    fingerprint: String,
+    manifest: PublicationManifestSet,
+}
+
 /// Direct-route adapter backed by a controller-pinned signed publication manifest.
 ///
 /// The manifest is controller configuration, not content read from the probed
@@ -478,28 +494,12 @@ const MAX_PUBLICATION_MANIFEST_VALIDITY_SECS: i64 = 24 * 60 * 60;
 /// signed and bytes fetched from that route match the signed liveness digest.
 pub struct SignedManifestRouteObservationProvider {
     http: Arc<dyn HttpClient>,
-    manifest: PublicationManifestSet,
+    source: RouteManifestSource,
 }
 
 impl SignedManifestRouteObservationProvider {
-    /// Verifies and loads a signed direct-publication manifest.
-    ///
-    /// Loading checks authenticity and structure only. The validity window is
-    /// evaluated by [`RouteObservationProvider::observe`] against the probe
-    /// time, so an operator proof that has lapsed makes direct routes
-    /// unobservable without failing the runtime that is built around it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for malformed or non-canonical base64url, an invalid
-    /// Ed25519 signature, an unsupported version, a validity window that is
-    /// inverted or longer than one day, duplicate route generations, or
-    /// invalid bounds.
-    pub fn from_signed_json(
-        json: &str,
-        verifying_key: &str,
-        http: Arc<dyn HttpClient>,
-    ) -> Result<Self> {
+    /// Verifies and parses a signed direct-publication manifest envelope.
+    fn parse_signed_json(json: &str, verifying_key: &str) -> Result<PublicationManifestSet> {
         anyhow::ensure!(
             json.len() <= 1024 * 1024,
             "publication manifest exceeds 1 MiB"
@@ -565,7 +565,111 @@ impl SignedManifestRouteObservationProvider {
                 "publication manifest contains a duplicate route generation"
             );
         }
-        Ok(Self { http, manifest })
+        Ok(manifest)
+    }
+
+    /// Verifies and loads a static signed direct-publication manifest.
+    ///
+    /// Loading checks authenticity and structure only. The validity window is
+    /// evaluated by [`RouteObservationProvider::observe`] against the probe
+    /// time, so an operator proof that has lapsed makes direct routes
+    /// unobservable without failing the runtime that is built around it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed or non-canonical base64url, an invalid
+    /// Ed25519 signature, an unsupported version, a validity window that is
+    /// inverted or longer than one day, duplicate route generations, or
+    /// invalid bounds.
+    pub fn from_signed_json(
+        json: &str,
+        verifying_key: &str,
+        http: Arc<dyn HttpClient>,
+    ) -> Result<Self> {
+        let manifest = Self::parse_signed_json(json, verifying_key)?;
+        Ok(Self {
+            http,
+            source: RouteManifestSource::Static(manifest),
+        })
+    }
+
+    /// Creates a dynamically reloadable signed direct-publication manifest
+    /// provider.
+    ///
+    /// `loader` returns `Ok(Some((fingerprint, json)))` when the underlying
+    /// manifest source is readable (e.g., `(mtime+size, contents)` from a
+    /// secure secret-file reader), or `Ok(None)` when unchanged. The initial
+    /// manifest is validated eagerly at construction; subsequent reloads occur
+    /// automatically when `fingerprint` changes so 24-hour manifests can rotate
+    /// without restarting the process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the initial manifest cannot be read, parsed, or
+    /// verified.
+    pub fn from_reloadable_loader(
+        verifying_key: String,
+        http: Arc<dyn HttpClient>,
+        loader: Arc<dyn Fn() -> Result<Option<(String, String)>> + Send + Sync>,
+    ) -> Result<Self> {
+        let (fingerprint, json) = loader()?
+            .context("reloadable route publication manifest loader returned empty initial state")?;
+        let manifest = Self::parse_signed_json(&json, &verifying_key)?;
+        Ok(Self {
+            http,
+            source: RouteManifestSource::Reloadable {
+                verifying_key,
+                loader,
+                cached: std::sync::Mutex::new(CachedRouteManifest {
+                    fingerprint,
+                    manifest,
+                }),
+            },
+        })
+    }
+
+    fn current_manifest(&self) -> Result<PublicationManifestSet> {
+        match &self.source {
+            RouteManifestSource::Static(manifest) => Ok(manifest.clone()),
+            RouteManifestSource::Reloadable {
+                verifying_key,
+                loader,
+                cached,
+            } => {
+                let mut guard = cached
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("route publication manifest cache poisoned"))?;
+                match loader() {
+                    Ok(Some((fingerprint, json))) if fingerprint != guard.fingerprint => {
+                        match Self::parse_signed_json(&json, verifying_key) {
+                            Ok(fresh) => {
+                                tracing::info!(
+                                    routes = fresh.routes.len(),
+                                    expires_at = fresh.expires_at,
+                                    "reloaded signed route publication manifest"
+                                );
+                                guard.fingerprint = fingerprint;
+                                guard.manifest = fresh;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "ignoring invalid updated route publication manifest; retaining prior verified manifest"
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "failed reading updated route publication manifest; retaining prior verified manifest"
+                        );
+                    }
+                }
+                Ok(guard.manifest.clone())
+            }
+        }
     }
 }
 
@@ -580,13 +684,13 @@ impl RouteObservationProvider for SignedManifestRouteObservationProvider {
             target.mode == "direct",
             "signed publication adapter only observes direct routes"
         );
+        let manifest = self.current_manifest()?;
         let now = clock::now_unix_secs();
         anyhow::ensure!(
-            self.manifest.issued_at <= now && self.manifest.expires_at >= now,
+            manifest.issued_at <= now && manifest.expires_at >= now,
             "signed publication manifest is not currently valid"
         );
-        let route = self
-            .manifest
+        let route = manifest
             .routes
             .iter()
             .find(|route| {
@@ -800,22 +904,109 @@ pub trait DomainProbeTerminatorProvider: aos_hub_db::backend::BackendBounds {
     ) -> Result<DomainProbeTerminatorMaterial>;
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DomainProbeTerminatorManifestEntry {
-    endpoint_id: String,
-    endpoint_generation: i64,
+    /// Specific endpoint ID, `"*"`, or omitted for a deployment/scope-level fallback.
+    #[serde(default)]
+    endpoint_id: Option<String>,
+    /// Specific endpoint generation, or omitted for a cross-generation fallback.
+    #[serde(default)]
+    endpoint_generation: Option<i64>,
+    /// Optional descriptive deployment or scope tag (for example `"deployment"`).
+    #[serde(default)]
+    scope: Option<String>,
+    /// Exact signer secret reference, or `"*"` for a deployment-level default fallback.
     signer_secret_ref: String,
     signing_seed: String,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TerminatorLookupKey {
+    /// Exact `(endpoint_id, endpoint_generation, signer_secret_ref)` match.
+    Exact(String, i64, String),
+    /// Endpoint-wide `(endpoint_id, signer_secret_ref)` fallback across generations.
+    Endpoint(String, String),
+    /// Deployment/scope-level fallback keyed by `signer_secret_ref` (or `"*"` default).
+    Deployment(String),
+}
+
+enum TerminatorManifestSource {
+    Static(std::collections::BTreeMap<TerminatorLookupKey, [u8; 32]>),
+    Reloadable {
+        loader: Arc<dyn Fn() -> Result<Option<(String, String)>> + Send + Sync>,
+        cached: std::sync::Mutex<(
+            String,
+            std::collections::BTreeMap<TerminatorLookupKey, [u8; 32]>,
+        )>,
+    },
+}
+
 /// In-memory provider loaded from an operator-managed secret manifest.
+///
+/// Supports exact `(endpointId, endpointGeneration, signerSecretRef)` entries
+/// as well as endpoint-level (omitting `endpointGeneration`) and
+/// deployment/scope-level fallbacks (omitting both `endpointId` and
+/// `endpointGeneration`, or setting `endpointId` to `"*"`). Cryptographic
+/// public-key pinning against the endpoint's recorded `public_key` is still
+/// enforced on every probe response.
 pub struct ManifestDomainProbeTerminatorProvider {
     provider_kind: String,
-    entries: std::collections::BTreeMap<(String, i64, String), DomainProbeTerminatorManifestEntry>,
+    source: TerminatorManifestSource,
 }
 
 impl ManifestDomainProbeTerminatorProvider {
+    fn parse_entries(
+        json: &str,
+    ) -> Result<std::collections::BTreeMap<TerminatorLookupKey, [u8; 32]>> {
+        let entries: Vec<DomainProbeTerminatorManifestEntry> =
+            serde_json::from_str(json).context("decoding domain probe terminator manifest")?;
+        let mut indexed = std::collections::BTreeMap::new();
+        for entry in entries {
+            anyhow::ensure!(
+                !entry.signer_secret_ref.is_empty(),
+                "domain probe signer_secret_ref must not be empty"
+            );
+            let _ = &entry.scope;
+            let seed: [u8; 32] = URL_SAFE_NO_PAD
+                .decode(&entry.signing_seed)
+                .context("domain probe signing seed is not base64url")?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("domain probe signing seed must contain 32 bytes"))?;
+            let _ = ed25519_dalek::SigningKey::from_bytes(&seed);
+
+            let normalized_endpoint = entry
+                .endpoint_id
+                .as_deref()
+                .filter(|id| !id.is_empty() && *id != "*")
+                .map(str::to_owned);
+            let key = match (normalized_endpoint, entry.endpoint_generation) {
+                (Some(endpoint_id), Some(endpoint_generation)) => {
+                    anyhow::ensure!(endpoint_generation > 0, "invalid endpoint generation");
+                    TerminatorLookupKey::Exact(
+                        endpoint_id,
+                        endpoint_generation,
+                        entry.signer_secret_ref,
+                    )
+                }
+                (Some(endpoint_id), None) => {
+                    TerminatorLookupKey::Endpoint(endpoint_id, entry.signer_secret_ref)
+                }
+                (None, None) => TerminatorLookupKey::Deployment(entry.signer_secret_ref),
+                (None, Some(_)) => {
+                    anyhow::bail!(
+                        "domain probe manifest entry with endpointGeneration requires endpointId"
+                    );
+                }
+            };
+            anyhow::ensure!(
+                indexed.insert(key, seed).is_none(),
+                "duplicate terminator identity"
+            );
+        }
+        Ok(indexed)
+    }
+
     /// Loads a secret manifest supplied by a native file or Worker secret.
     ///
     /// # Errors
@@ -827,31 +1018,69 @@ impl ManifestDomainProbeTerminatorProvider {
             matches!(provider_kind, "native_file" | "worker_secret"),
             "manifest responder provider must be native_file or worker_secret"
         );
-        let entries: Vec<DomainProbeTerminatorManifestEntry> =
-            serde_json::from_str(json).context("decoding domain probe terminator manifest")?;
-        let mut indexed = std::collections::BTreeMap::new();
-        for entry in entries {
-            anyhow::ensure!(entry.endpoint_generation > 0, "invalid endpoint generation");
-            let seed: [u8; 32] = URL_SAFE_NO_PAD
-                .decode(&entry.signing_seed)
-                .context("domain probe signing seed is not base64url")?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("domain probe signing seed must contain 32 bytes"))?;
-            let _ = ed25519_dalek::SigningKey::from_bytes(&seed);
-            let key = (
-                entry.endpoint_id.clone(),
-                entry.endpoint_generation,
-                entry.signer_secret_ref.clone(),
-            );
-            anyhow::ensure!(
-                indexed.insert(key, entry).is_none(),
-                "duplicate terminator identity"
-            );
-        }
+        let indexed = Self::parse_entries(json)?;
         Ok(Self {
             provider_kind: provider_kind.to_string(),
-            entries: indexed,
+            source: TerminatorManifestSource::Static(indexed),
         })
+    }
+
+    /// Loads a dynamically reloadable domain-probe signer manifest.
+    ///
+    /// `loader` returns `Ok(Some((fingerprint, json)))` when the underlying
+    /// file changes. Invalid updates are ignored while retaining the last valid
+    /// manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `provider_kind` is unsupported or the initial
+    /// manifest cannot be read or parsed.
+    pub fn from_reloadable_loader(
+        provider_kind: &str,
+        loader: Arc<dyn Fn() -> Result<Option<(String, String)>> + Send + Sync>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            matches!(provider_kind, "native_file" | "worker_secret"),
+            "manifest responder provider must be native_file or worker_secret"
+        );
+        let (fingerprint, json) = loader()?.context(
+            "reloadable domain-probe signer manifest loader returned empty initial state",
+        )?;
+        let indexed = Self::parse_entries(&json)?;
+        Ok(Self {
+            provider_kind: provider_kind.to_string(),
+            source: TerminatorManifestSource::Reloadable {
+                loader,
+                cached: std::sync::Mutex::new((fingerprint, indexed)),
+            },
+        })
+    }
+
+    fn lookup_seed(
+        entries: &std::collections::BTreeMap<TerminatorLookupKey, [u8; 32]>,
+        endpoint_id: &str,
+        endpoint_generation: i64,
+        signer_secret_ref: &str,
+    ) -> Option<[u8; 32]> {
+        entries
+            .get(&TerminatorLookupKey::Exact(
+                endpoint_id.to_string(),
+                endpoint_generation,
+                signer_secret_ref.to_string(),
+            ))
+            .or_else(|| {
+                entries.get(&TerminatorLookupKey::Endpoint(
+                    endpoint_id.to_string(),
+                    signer_secret_ref.to_string(),
+                ))
+            })
+            .or_else(|| {
+                entries.get(&TerminatorLookupKey::Deployment(
+                    signer_secret_ref.to_string(),
+                ))
+            })
+            .or_else(|| entries.get(&TerminatorLookupKey::Deployment("*".to_string())))
+            .copied()
     }
 }
 
@@ -866,18 +1095,49 @@ impl DomainProbeTerminatorProvider for ManifestDomainProbeTerminatorProvider {
             identity.provider == self.provider_kind,
             "endpoint-generation probe provider is not owned by this runtime"
         );
-        let entry = self
-            .entries
-            .get(&(
-                endpoint_id.to_string(),
-                endpoint_generation,
-                identity.signer_secret_ref.clone(),
-            ))
-            .context("terminator manifest has no exact endpoint-generation secret reference")?;
-        let seed: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(&entry.signing_seed)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("domain probe signing seed must contain 32 bytes"))?;
+        let seed = match &self.source {
+            TerminatorManifestSource::Static(entries) => {
+                Self::lookup_seed(entries, endpoint_id, endpoint_generation, &identity.signer_secret_ref)
+            }
+            TerminatorManifestSource::Reloadable { loader, cached } => {
+                let mut guard = cached
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("domain probe signer manifest cache poisoned"))?;
+                match loader() {
+                    Ok(Some((fingerprint, json))) if fingerprint != guard.0 => {
+                        match Self::parse_entries(&json) {
+                            Ok(fresh) => {
+                                tracing::info!(
+                                    entries = fresh.len(),
+                                    "reloaded domain-probe signer manifest"
+                                );
+                                *guard = (fingerprint, fresh);
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "ignoring invalid updated domain-probe signer manifest; retaining prior verified manifest"
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %format!("{error:#}"),
+                            "failed reading updated domain-probe signer manifest; retaining prior verified manifest"
+                        );
+                    }
+                }
+                Self::lookup_seed(
+                    &guard.1,
+                    endpoint_id,
+                    endpoint_generation,
+                    &identity.signer_secret_ref,
+                )
+            }
+        }
+        .context("terminator manifest has no matching endpoint or deployment secret reference")?;
         Ok(DomainProbeTerminatorMaterial {
             signing_key: ed25519_dalek::SigningKey::from_bytes(&seed),
         })
@@ -1213,6 +1473,12 @@ impl TopologyProbeScheduler for DatabaseTopologyProbeScheduler {
                 generation,
                 credential_head_resource_version,
             } => {
+                self.db.ensure_binding_write_state(binding_id).await?;
+                let write_state = self
+                    .db
+                    .binding_write_state(binding_id)
+                    .await?
+                    .context("storage credential probe write state absent")?;
                 let probe_token = hex::encode(Sha256::digest(
                     format!("storage-probe-token-v1\0{operation_id}\0{stable_id}").as_bytes(),
                 ));
@@ -1229,6 +1495,8 @@ impl TopologyProbeScheduler for DatabaseTopologyProbeScheduler {
                         "purpose": purpose,
                         "credentialGeneration": generation,
                         "credentialHeadResourceVersion": credential_head_resource_version,
+                        "bindingWriteStateResourceVersion": write_state.resource_version,
+                        "bindingWriteRevision": write_state.current_write_revision.unwrap_or(0),
                         "probeToken": probe_token,
                     }),
                 )
@@ -1361,6 +1629,50 @@ impl DomainProbeController {
         })
     }
 
+    /// Creates a development-only controller bound to an explicit loopback
+    /// HTTP DNS-JSON stub (`http://127.0.0.1:<port>/...`).
+    ///
+    /// Production callers MUST use [`DomainProbeController::new`], which
+    /// enforces HTTPS and remote-URL SSRF checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint is not an IPv4 loopback HTTP URL with
+    /// no credentials, query, or fragment, or if `probe_location` is empty.
+    pub fn new_dev_loopback(
+        db: Arc<Database>,
+        http: Arc<dyn HttpClient>,
+        tls_verifier: DomainTlsProbeVerifier,
+        dns_json_endpoint: impl Into<String>,
+        probe_location: impl Into<String>,
+    ) -> Result<Self> {
+        let dns_json_endpoint = dns_json_endpoint.into();
+        let endpoint = url::Url::parse(&dns_json_endpoint)
+            .context("invalid dev domain-probe DNS JSON endpoint")?;
+        anyhow::ensure!(
+            endpoint.scheme() == "http" && endpoint.host_str() == Some("127.0.0.1"),
+            "dev loopback DNS JSON endpoint must use http://127.0.0.1"
+        );
+        anyhow::ensure!(
+            endpoint.username().is_empty()
+                && endpoint.password().is_none()
+                && endpoint.query().is_none()
+                && endpoint.fragment().is_none(),
+            "DNS JSON endpoint cannot contain credentials, query, or fragment"
+        );
+        let probe_location = probe_location.into();
+        anyhow::ensure!(!probe_location.is_empty(), "domain probe location is empty");
+        Ok(Self {
+            db,
+            http,
+            tls_verifier,
+            dns_json_endpoint,
+            probe_location,
+            route_observer: Arc::new(UnavailableRouteObservationProvider),
+            storage_credential_probe: Arc::new(UnavailableStorageCredentialProbeProvider),
+        })
+    }
+
     /// Installs the controller-owned direct/CDN observation adapter.
     ///
     /// Without this explicit port, non-Hub route probes fail closed. Runtime
@@ -1457,7 +1769,13 @@ impl DomainProbeController {
             else {
                 continue;
             };
-            self.run_route_claimed(&claimed).await?;
+            if let Err(error) = self.run_route_claimed(&claimed).await {
+                tracing::warn!(
+                    operation_id = %claimed.operation_id,
+                    error = %format!("{error:#}"),
+                    "route probe operation failed; continuing controller pass"
+                );
+            }
             completed += 1;
         }
         let remaining = limit.saturating_sub(completed);
@@ -1482,29 +1800,35 @@ impl DomainProbeController {
             };
             if let Err(error) = self.run_storage_credential_claimed(&claimed).await {
                 let now = clock::now_unix_secs();
-                let current = self
-                    .db
-                    .topology_operation(&claimed.operation_id)
-                    .await?
-                    .context("claimed storage credential operation disappeared")?;
-                if current.state != "running" {
-                    completed += 1;
-                    continue;
-                }
                 let message = crate::jobs::redacted_operation_failure(&format!("{error:#}"));
-                self.db
+                let failure_update = self
+                    .db
                     .update_topology_operation(
-                        &current.operation_id,
-                        current.resource_version,
+                        &claimed.operation_id,
+                        claimed.resource_version,
                         "failed",
                         0,
                         Some(1),
-                        &current.detail_json,
+                        &claimed.detail_json,
                         Some(&message),
-                        current.started_at.or(Some(now)),
+                        claimed.started_at.or(Some(now)),
                         Some(now),
                     )
-                    .await?;
+                    .await;
+                if let Err(update_error) = failure_update {
+                    let current = self.db.topology_operation(&claimed.operation_id).await?;
+                    if current.as_ref().is_some_and(|current| {
+                        current.resource_version != claimed.resource_version
+                            || current.state != "running"
+                    }) {
+                        tracing::info!(
+                            operation_id = %claimed.operation_id,
+                            "storage credential probe lease was superseded before failure recording"
+                        );
+                    } else {
+                        return Err(update_error);
+                    }
+                }
             }
             completed += 1;
         }
@@ -1528,7 +1852,13 @@ impl DomainProbeController {
             else {
                 continue;
             };
-            self.run_boundary_coordination_claimed(&claimed).await?;
+            if let Err(error) = self.run_boundary_coordination_claimed(&claimed).await {
+                tracing::warn!(
+                    operation_id = %claimed.operation_id,
+                    error = %format!("{error:#}"),
+                    "boundary coordination operation failed; continuing controller pass"
+                );
+            }
             completed += 1;
         }
         let remaining = limit.saturating_sub(completed);
@@ -1628,7 +1958,7 @@ impl DomainProbeController {
         let (evidence, checkpoint) = if credential.head_resource_version == expected_head_version {
             let evidence = self
                 .storage_credential_probe
-                .probe(&binding, &credential, probe_token)
+                .probe(&binding, &credential, &operation.operation_id, probe_token)
                 .await?;
             anyhow::ensure!(
                 evidence.valid == evidence.error.is_none(),
@@ -1643,6 +1973,8 @@ impl DomainProbeController {
                 "purpose": purpose,
                 "credentialGeneration": generation,
                 "credentialHeadResourceVersion": expected_head_version,
+                "bindingWriteStateResourceVersion": detail.get("bindingWriteStateResourceVersion"),
+                "bindingWriteRevision": detail.get("bindingWriteRevision"),
                 "probeToken": probe_token,
                 "probeResult": if evidence.valid { "valid" } else { "invalid" },
                 "probeError": probe_error.as_deref(),
@@ -1666,17 +1998,43 @@ impl DomainProbeController {
                 .await?;
             let state = if evidence.valid { "valid" } else { "invalid" };
             self.db
-                .validate_binding_credential_revision(
-                    binding.id,
-                    &purpose,
-                    generation,
+                .validate_probed_binding_credential_revision(
+                    &binding,
+                    &credential,
+                    &checkpoint,
                     state,
                     probe_error.as_deref(),
-                    expected_head_version,
                 )
                 .await?;
-            (evidence, checkpoint)
+            let committed = self
+                .db
+                .topology_operation(&checkpoint.operation_id)
+                .await?
+                .context("validated probe checkpoint disappeared")?;
+            anyhow::ensure!(
+                committed.resource_version == checkpoint.resource_version + 1
+                    && committed.state == "running",
+                "validated probe claim changed"
+            );
+            (evidence, committed)
         } else if credential.head_resource_version == expected_head_version + 1 {
+            anyhow::ensure!(
+                detail
+                    .get("validationCommitted")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    && detail
+                        .get("validatedCredentialHeadResourceVersion")
+                        .and_then(serde_json::Value::as_i64)
+                        == Some(credential.head_resource_version)
+                    && self
+                        .db
+                        .current_binding_credential(binding.id, &purpose)
+                        .await?
+                        .is_some_and(|head| head.generation == generation
+                            && head.head_resource_version == credential.head_resource_version),
+                "credential head advanced without this original committed validation"
+            );
             let state = detail
                 .get("probeResult")
                 .and_then(serde_json::Value::as_str)
@@ -1723,6 +2081,7 @@ impl DomainProbeController {
             self.record_storage_write_evidence(
                 &binding,
                 &credential,
+                &checkpoint,
                 evidence.conditional_writes_supported,
             )
             .await?;
@@ -1732,6 +2091,10 @@ impl DomainProbeController {
             "purpose": purpose,
             "credentialGeneration": generation,
             "credentialHeadResourceVersion": expected_head_version,
+            "bindingWriteStateResourceVersion": detail.get("bindingWriteStateResourceVersion"),
+            "bindingWriteRevision": detail.get("bindingWriteRevision"),
+            "validationCommitted": true,
+            "validatedCredentialHeadResourceVersion": expected_head_version + 1,
             "probeToken": probe_token,
             "result": state,
             "conditionalWritesSupported": evidence.conditional_writes_supported,
@@ -1758,6 +2121,7 @@ impl DomainProbeController {
         &self,
         binding: &aos_hub_db::db::BindingRecord,
         credential: &aos_hub_db::db::BindingCredentialRevisionRecord,
+        claim: &TopologyOperationRecord,
         conditional_writes_supported: bool,
     ) -> Result<()> {
         let capability_fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&(
@@ -1806,11 +2170,7 @@ impl DomainProbeController {
             .context("binding write state is missing")?;
         if write_state.current_write_revision != Some(revision.revision) {
             self.db
-                .set_current_binding_write_revision(
-                    binding.id,
-                    revision.revision,
-                    write_state.resource_version,
-                )
+                .select_probed_binding_write_revision(binding, credential, claim, revision.revision)
                 .await?;
         }
         Ok(())
@@ -3230,4 +3590,114 @@ mod tests {
         )
         .is_ok());
     }
+
+    #[tokio::test]
+    async fn reloadable_publication_manifest_picks_up_refreshed_window_without_restart() {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[19_u8; 32]);
+        let verifying_key = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().as_bytes());
+        let edge_body = b"live-object".to_vec();
+        let now = clock::now_unix_secs();
+
+        let expired_json =
+            signed_publication_manifest(&signing_key, now - 7200, now - 3600, &edge_body);
+        let refreshed_json =
+            signed_publication_manifest(&signing_key, now - 60, now + 3600, &edge_body);
+
+        let slot = Arc::new(std::sync::Mutex::new(("fp-v1".to_string(), expired_json)));
+        let loader_slot = Arc::clone(&slot);
+        let provider = SignedManifestRouteObservationProvider::from_reloadable_loader(
+            verifying_key,
+            Arc::new(MockRouteHttp {
+                url: "https://cache.example/cache/live-object".to_string(),
+                body: edge_body,
+            }),
+            Arc::new(move || Ok(Some(loader_slot.lock().unwrap().clone()))),
+        )
+        .unwrap();
+
+        // Initially expired -> observation fails.
+        assert!(provider.observe(&route_target()).await.is_err());
+
+        // Refresh the manifest on disk without restarting -> observation succeeds.
+        *slot.lock().unwrap() = ("fp-v2".to_string(), refreshed_json);
+        let observed = provider.observe(&route_target()).await.unwrap();
+        assert_eq!(
+            observed.publication_manifest_id.as_deref(),
+            Some("manifest:4")
+        );
+
+        // Corrupt updated manifest -> ignored; prior verified manifest stays active.
+        *slot.lock().unwrap() = ("fp-v3-bad".to_string(), "{not-json".to_string());
+        let still_ok = provider.observe(&route_target()).await.unwrap();
+        assert_eq!(
+            still_ok.publication_manifest_id.as_deref(),
+            Some("manifest:4")
+        );
+    }
+
+    #[test]
+    fn domain_probe_terminator_supports_deployment_and_endpoint_fallbacks() {
+        let exact_seed = [1_u8; 32];
+        let endpoint_seed = [2_u8; 32];
+        let deployment_seed = [3_u8; 32];
+        let wildcard_seed = [4_u8; 32];
+
+        let manifest = serde_json::json!([
+            {
+                "endpointId": "ep-exact",
+                "endpointGeneration": 2,
+                "signerSecretRef": "secret://exact",
+                "signingSeed": URL_SAFE_NO_PAD.encode(exact_seed),
+            },
+            {
+                "endpointId": "ep-exact",
+                "signerSecretRef": "secret://endpoint-wide",
+                "signingSeed": URL_SAFE_NO_PAD.encode(endpoint_seed),
+            },
+            {
+                "scope": "deployment",
+                "signerSecretRef": "secret://shared-ref",
+                "signingSeed": URL_SAFE_NO_PAD.encode(deployment_seed),
+            },
+            {
+                "endpointId": "*",
+                "signerSecretRef": "*",
+                "signingSeed": URL_SAFE_NO_PAD.encode(wildcard_seed),
+            }
+        ])
+        .to_string();
+
+        let provider =
+            ManifestDomainProbeTerminatorProvider::from_json(&manifest, "native_file").unwrap();
+
+        let identity = |secret_ref: &str| aos_hub_db::db::EndpointProbeSigningIdentity {
+            provider: "native_file".into(),
+            signer_secret_ref: secret_ref.into(),
+            public_key: String::new(),
+        };
+
+        let m_exact = provider
+            .resolve("ep-exact", 2, &identity("secret://exact"))
+            .unwrap();
+        assert_eq!(m_exact.signing_key.to_bytes(), exact_seed);
+
+        let m_ep = provider
+            .resolve("ep-exact", 9, &identity("secret://endpoint-wide"))
+            .unwrap();
+        assert_eq!(m_ep.signing_key.to_bytes(), endpoint_seed);
+
+        let m_dep = provider
+            .resolve("ep-brand-new", 1, &identity("secret://shared-ref"))
+            .unwrap();
+        assert_eq!(m_dep.signing_key.to_bytes(), deployment_seed);
+
+        let m_wild = provider
+            .resolve("ep-brand-new", 1, &identity("secret://unlisted-ref"))
+            .unwrap();
+        assert_eq!(m_wild.signing_key.to_bytes(), wildcard_seed);
+    }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "topology_probe/credential_fence_tests.rs"]
+mod credential_fence_tests;

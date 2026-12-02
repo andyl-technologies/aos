@@ -9,7 +9,9 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::app::navigate;
-use crate::components::{EmptyState, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{
+    CopyButton, EmptyState, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge,
+};
 use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::route::{ConsoleRoute, ConsoleScope};
 use crate::transport::ApiClient;
@@ -18,6 +20,7 @@ use crate::workflows::infrastructure::InfrastructureWorkflow;
 use super::organization_scope::organization_authorization_scope;
 use super::registry_delete::RegistryDelete;
 use super::registry_metadata::RegistryMetadata;
+use super::setup_wizard::SetupWizard;
 
 /// Renders the typed resource adapter owned by the current canonical page.
 #[component]
@@ -56,6 +59,9 @@ pub(crate) fn ResourceWorkflow(route: ConsoleRoute, client: ApiClient) -> impl I
         (ConsoleScope::Organization { slug }, "caches-new") => {
             view! { <OrganizationCacheInventory client=client organization=slug.clone() creation_only=true/> }
                 .into_any()
+        }
+        (ConsoleScope::Organization { slug }, "setup") => {
+            view! { <SetupWizard client=client organization=slug.clone()/> }.into_any()
         }
         (ConsoleScope::Organization { slug }, "danger") => {
             view! { <OrganizationDanger client=client slug=slug.clone()/> }.into_any()
@@ -252,10 +258,20 @@ fn OrganizationCreate(client: ApiClient) -> impl IntoView {
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = slug.get();
+            let _ = display_name.get();
+        },
+        pending,
+        error,
+    );
 
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
+        pending.set(None);
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("organization-create");
         let request = aos_hub_api::PlanCreateOrganizationRequest {
@@ -276,7 +292,10 @@ fn OrganizationCreate(client: ApiClient) -> impl IntoView {
                 .map_err(|error| error.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
             match result {
-                Ok(plan) => pending.set(Some(plan)),
+                Ok(plan) if draft_epoch.get_untracked() == planned_epoch => {
+                    pending.set(Some(plan));
+                }
+                Ok(_) => {}
                 Err(detail) => error.set(Some(detail)),
             }
             busy.set(false);
@@ -369,9 +388,10 @@ fn OrganizationOverview(client: ApiClient, slug: String) -> impl IntoView {
             {move || {
                 let client = client.clone();
                 Suspend::new(async move {
+                    let can_setup = client.allows("registry.configure");
                     match snapshot.await.as_ref() {
                         Ok(snapshot) => view! {
-                            <OrganizationSnapshotView snapshot=snapshot.clone()/>
+                            <OrganizationSnapshotView snapshot=snapshot.clone() can_setup=can_setup/>
                             <OrganizationEditor client=client organization=snapshot.organization.clone()/>
                         }.into_any(),
                         Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
@@ -473,7 +493,7 @@ async fn load_organization_snapshot(
 }
 
 #[component]
-fn OrganizationSnapshotView(snapshot: OrganizationSnapshot) -> impl IntoView {
+fn OrganizationSnapshotView(snapshot: OrganizationSnapshot, can_setup: bool) -> impl IntoView {
     let slug = snapshot.organization.slug.clone();
     let healthy_bindings = snapshot.bindings.as_ref().map(|bindings| {
         bindings
@@ -490,7 +510,18 @@ fn OrganizationSnapshotView(snapshot: OrganizationSnapshot) -> impl IntoView {
 
     view! {
         <section class="panel resource-panel">
-            <div class="section-heading"><div><p class="section-kicker">"Organization scope"</p><h2>{snapshot.organization.display_name}</h2><p>"Resources and infrastructure owned by this organization."</p></div></div>
+            <div class="section-heading">
+                <div>
+                    <p class="section-kicker">"Organization scope"</p>
+                    <h2>{snapshot.organization.display_name}</h2>
+                    <p>"Resources and infrastructure owned by this organization."</p>
+                </div>
+                {can_setup.then(|| view! {
+                    <a class="button" href=format!("/-/org/{slug}/setup")>
+                        "New Registry & Frontend Wizard"
+                    </a>
+                })}
+            </div>
             <div class="resource-identity">
                 <div><span>"Projects"</span><strong>{snapshot.projects.len()}</strong></div>
                 <div><span>"Registries"</span><strong>{snapshot.registries.len()}</strong></div>
@@ -647,11 +678,21 @@ fn ProjectInventory(client: ApiClient, organization: String, creation_only: bool
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = path.get();
+            let _ = name.get();
+        },
+        pending,
+        error,
+    );
 
     let plan_client = client.clone();
     let plan_org = organization.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
+        pending.set(None);
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("project-create");
         let request = aos_hub_api::PlanCreateProjectRequest {
@@ -673,7 +714,10 @@ fn ProjectInventory(client: ApiClient, organization: String, creation_only: bool
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
             match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
+                Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
+                    pending.set(Some(reviewed));
+                }
+                Ok(_) => {}
                 Err(detail) => error.set(Some(detail)),
             }
             busy.set(false);
@@ -841,6 +885,28 @@ fn RegistryInventory(
                 .await
         }
     });
+    let projects_client = client.clone();
+    let projects_org = organization.clone();
+    let projects = LocalResource::new(move || {
+        let client = projects_client.clone();
+        let org_slug = projects_org.clone();
+        async move {
+            if !creation_only {
+                return Ok(Vec::new());
+            }
+            client
+                .collect_pages::<_, aos_hub_api::ListProjectsResponse, _, _, _>(
+                    aos_hub_api::PROJECT_SERVICE_LIST_PROJECTS_PATH,
+                    move |page_token| aos_hub_api::ListProjectsRequest {
+                        org_slug: org_slug.clone(),
+                        page_size: 100,
+                        page_token,
+                    },
+                    |response| (response.projects, response.next_page_token),
+                )
+                .await
+        }
+    });
     let project_path = RwSignal::new(String::new());
     let name = RwSignal::new(String::new());
     let visibility = RwSignal::new("private".to_string());
@@ -927,10 +993,11 @@ fn RegistryInventory(
         });
     });
 
+    let wizard_href = format!("/-/org/{organization}/setup");
     view! {
         <div class="workflow-stack">
             {(!creation_only).then(|| view! { <section class="panel resource-panel">
-                <div class="section-heading"><div><p class="section-kicker">"Signed package surfaces"</p><div class="section-title"><h2>"Registries"</h2><HelpTooltip term="Registries" summary="A registry owns signed releases and consumer configuration; placements and cache stacks are configured separately."/></div></div>{can_create.then(|| view! { <a class="button" href=format!("/-/org/{organization}/registries/new")>"Create registry"</a> })}</div>
+                <div class="section-heading"><div><p class="section-kicker">"Signed package surfaces"</p><div class="section-title"><h2>"Registries"</h2><HelpTooltip term="Registries" summary="A registry owns signed releases and consumer configuration; placements and cache stacks are configured separately."/></div></div>{can_create.then(|| view! { <div class="form-actions"><a class="button" href=wizard_href.clone()>"New Registry & Frontend Wizard"</a><a class="secondary-button" href=format!("/-/org/{organization}/registries/new")>"Create registry"</a></div> })}</div>
                 <Suspense fallback=move || view! { <p class="loading-row">"Loading registries…"</p> }>{move || {
                     let prefix = prefix.clone();
                     Suspend::new(async move { match inventory.await.as_ref() {
@@ -940,7 +1007,30 @@ fn RegistryInventory(
                 }}</Suspense>
             </section> })}
             {creation_only.then(|| view! { <section class="panel editor-panel"><h2>"Create registry"</h2><form class="editor-form compact-form" on:submit=on_plan>
-                <label><span>"Project path"</span><input placeholder="Optional; for example platform/runtime" prop:value=move || project_path.get() on:input=move |event| project_path.set(event_target_value(&event))/></label>
+                <label><span>"Project"</span>
+                    <Suspense fallback=move || view! { <select disabled><option>"Loading projects…"</option></select> }>
+                        {move || Suspend::new(async move {
+                            match projects.await.as_ref() {
+                                Ok(list) => view! {
+                                    <select prop:value=move || project_path.get() on:change=move |event| project_path.set(event_target_value(&event))>
+                                        <option value="">"Organization root (no project)"</option>
+                                        {list.iter().cloned().map(|project| {
+                                            let label = if project.name.is_empty() {
+                                                project.path.clone()
+                                            } else {
+                                                format!("{} ({})", project.path, project.name)
+                                            };
+                                            view! { <option value=project.path>{label}</option> }
+                                        }).collect_view()}
+                                    </select>
+                                }.into_any(),
+                                Err(_) => view! {
+                                    <input placeholder="Optional; for example platform/runtime" prop:value=move || project_path.get() on:input=move |event| project_path.set(event_target_value(&event))/>
+                                }.into_any(),
+                            }
+                        })}
+                    </Suspense>
+                </label>
                 <label><span>"Registry name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label>
                 <label><span>"Visibility"</span><select prop:value=move || visibility.get() on:change=move |event| visibility.set(event_target_value(&event))><VisibilityOptions value=visibility/></select></label>
                 <label class="full-field"><span>"Pinned trust anchors (optional)"</span>
@@ -1022,11 +1112,23 @@ fn CacheInventory(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = cache_name.get();
+            let _ = display_name.get();
+            let _ = visibility.get();
+            let _ = compression.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let plan_org = organization.clone();
     let plan_scope = owner_scope_key;
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
+        pending.set(None);
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("cache-create");
         let stable_id = format!("{}/{}", plan_org, cache_name.get_untracked().trim());
@@ -1065,7 +1167,10 @@ fn CacheInventory(
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
             match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
+                Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
+                    pending.set(Some(reviewed));
+                }
+                Ok(_) => {}
                 Err(detail) => error.set(Some(detail)),
             };
             busy.set(false);
@@ -1134,6 +1239,8 @@ fn RegistryEditor(
     topology: aos_hub_api::GetSurfaceTopologyResponse,
 ) -> impl IntoView {
     let can_manage = client.allows("registry.configure");
+    let has_indexed_publication = !registry.last_indexed_commit.is_empty();
+
     let visibility = RwSignal::new(registry.visibility.clone());
     let trust_keys = RwSignal::new(registry.trust_keys.join("\n"));
     let crawl_policy = RwSignal::new(registry.crawl_policy.clone());
@@ -1252,7 +1359,7 @@ fn RegistryEditor(
             busy.set(false);
         });
     });
-    view! { <div class="workflow-stack"><section class="panel effective-overview"><div class="section-heading"><div><p class="section-kicker">"Effective registry"</p><h2>{if registry.name.is_empty() { registry.slug.clone() } else { registry.name.clone() }}</h2><p>{if registry.description.is_empty() { "Registry publication and delivery status".to_string() } else { registry.description.clone() }}</p></div><StatusBadge state=registry.index_state.clone() positive=registry.index_state == "fresh"/></div><div class="resource-identity"><div><span>"Registry"</span><code>{slug.clone()}</code></div><div><span>"Visibility"</span><strong>{registry.visibility.clone()}</strong></div><div><span>"Infrastructure owner"</span><code>{registry.owner_scope_key.clone()}</code></div><div><span>"Consumer caches"</span><strong>{registry.consumer_cache_stack.len()}</strong></div><div><span>"Trust keys"</span><strong>{registry.trust_keys.len()}</strong></div><div><span>"Version"</span><code>{registry.resource_version.clone()}</code></div></div><EffectiveDelivery routes=topology.routes advertisements=topology.route_advertisements/>{(!registry.index_error.is_empty()).then(|| view! { <InlineError detail=registry.index_error.clone()/> })}<div class="overview-actions"><a class="secondary-button" href=format!("/{slug}/-/packages")>"Browse packages"</a><a class="secondary-button" href=format!("/{slug}/-/docs")>"Browse documentation"</a><a class="secondary-button" href=format!("/{slug}/-/images")>"Browse images"</a><a class="secondary-button" href=format!("/{slug}/-/channels")>"Browse channels"</a></div><div class="overview-actions">{can_publish.then(|| view! { <a class="button" href=format!("/{slug}/-/settings/staged-releases")>"Staged releases"</a> })}<a class="button" href=format!("/{slug}/-/settings/delivery")>"View delivery"</a><a class="secondary-button" href=format!("/{slug}/-/settings/placements")>"View storage & replicas"</a><a class="secondary-button" href=format!("/{slug}/-/settings/caches")>"View binary caches"</a>{can_view_containers.then(|| view! { <a class="secondary-button" href=containers_href>"View containers"</a> })}</div></section><RegistryMetadata client=metadata_client slug=metadata_slug/><details class="panel advanced-controls"><summary>"Edit registry policy"</summary>{if can_manage { view! { <form class="editor-form" on:submit=on_plan><label><span>"Visibility"</span><select prop:value=move || visibility.get() on:change=move |event| visibility.set(event_target_value(&event))><VisibilityOptions value=visibility/></select></label><label><span>"Crawler policy"</span><select prop:value=move || crawl_policy.get() on:change=move |event| crawl_policy.set(event_target_value(&event))><option value="allow_all">"Allow all"</option><option value="allow_no_ai">"Allow search; deny AI crawlers"</option><option value="deny_all">"Deny all"</option></select></label><fieldset class="full-field choice-field"><legend>"llms.txt"</legend><label class="choice-row"><input type="radio" name="llms-mode" value="automatic" prop:checked=move || llms_mode.get() == LlmsMode::Automatic on:change=move |_| llms_mode.set(LlmsMode::Automatic)/><span><strong>"Automatic"</strong>" — generated from the signed package and channel index."</span></label><label class="choice-row"><input type="radio" name="llms-mode" value="custom" prop:checked=move || llms_mode.get() == LlmsMode::Custom on:change=move |_| llms_mode.set(LlmsMode::Custom)/><span><strong>"Custom override"</strong>" — serve operator-authored Markdown verbatim."</span></label>{move || (llms_mode.get() == LlmsMode::Custom).then(|| view! { <label class="llms-custom"><span>"Custom Markdown"</span><textarea rows="8" required prop:value=move || llms.get() on:input=move |event| llms.set(event_target_value(&event))></textarea></label> })}{move || (visibility.get() == "public").then(|| view! { <p class="field-note">"Public document: "<a href=llms_url.clone() target="_blank">{llms_url.clone()}</a></p> })}</fieldset><label class="full-field"><span>"Pinned trust anchors"</span>
+    view! { <div class="workflow-stack"><section class="panel effective-overview"><div class="section-heading"><div><p class="section-kicker">"Effective registry"</p><h2>{if registry.name.is_empty() { registry.slug.clone() } else { registry.name.clone() }}</h2><p>{if registry.description.is_empty() { "Registry publication and delivery status".to_string() } else { registry.description.clone() }}</p></div><StatusBadge state=registry.index_state.clone() positive=registry.index_state == "fresh"/></div><div class="resource-identity"><div><span>"Registry"</span><code>{slug.clone()}</code></div><div><span>"Visibility"</span><strong>{registry.visibility.clone()}</strong></div><div><span>"Infrastructure owner"</span><code>{registry.owner_scope_key.clone()}</code></div><div><span>"Consumer caches"</span><strong>{registry.consumer_cache_stack.len()}</strong></div><div><span>"Trust keys"</span><strong>{registry.trust_keys.len()}</strong></div><div><span>"Version"</span><code>{registry.resource_version.clone()}</code></div></div><EffectiveDelivery routes=topology.routes advertisements=topology.route_advertisements/>{(!registry.index_error.is_empty()).then(|| view! { <InlineError detail=registry.index_error.clone()/> })}<div class="overview-actions"><a class="secondary-button" href=format!("/{slug}/-/packages")>"Browse packages"</a><a class="secondary-button" href=format!("/{slug}/-/docs")>"Browse documentation"</a><a class="secondary-button" href=format!("/{slug}/-/images")>"Browse images"</a><a class="secondary-button" href=format!("/{slug}/-/channels")>"Browse channels"</a></div><div class="overview-actions">{can_publish.then(|| view! { <a class="button" href=format!("/{slug}/-/settings/staged-releases")>"Staged releases"</a> })}<a class="button" href=format!("/{slug}/-/settings/delivery")>"View delivery"</a><a class="secondary-button" href=format!("/{slug}/-/settings/placements")>"View storage & replicas"</a><a class="secondary-button" href=format!("/{slug}/-/settings/caches")>"View binary caches"</a>{can_view_containers.then(|| view! { <a class="secondary-button" href=containers_href>"View containers"</a> })}</div></section><RegistryMetadata client=metadata_client slug=metadata_slug has_indexed_publication=has_indexed_publication/><details class="panel advanced-controls"><summary>"Edit registry policy"</summary>{if can_manage { view! { <form class="editor-form" on:submit=on_plan><label><span>"Visibility"</span><select prop:value=move || visibility.get() on:change=move |event| visibility.set(event_target_value(&event))><VisibilityOptions value=visibility/></select></label><label><span>"Crawler policy"</span><select prop:value=move || crawl_policy.get() on:change=move |event| crawl_policy.set(event_target_value(&event))><option value="allow_all">"Allow all"</option><option value="allow_no_ai">"Allow search; deny AI crawlers"</option><option value="deny_all">"Deny all"</option></select></label><fieldset class="full-field choice-field"><legend>"llms.txt"</legend><label class="choice-row"><input type="radio" name="llms-mode" value="automatic" prop:checked=move || llms_mode.get() == LlmsMode::Automatic on:change=move |_| llms_mode.set(LlmsMode::Automatic)/><span><strong>"Automatic"</strong>" — generated from the signed package and channel index."</span></label><label class="choice-row"><input type="radio" name="llms-mode" value="custom" prop:checked=move || llms_mode.get() == LlmsMode::Custom on:change=move |_| llms_mode.set(LlmsMode::Custom)/><span><strong>"Custom override"</strong>" — serve operator-authored Markdown verbatim."</span></label>{move || (llms_mode.get() == LlmsMode::Custom).then(|| view! { <label class="llms-custom"><span>"Custom Markdown"</span><textarea rows="8" required prop:value=move || llms.get() on:input=move |event| llms.set(event_target_value(&event))></textarea></label> })}{move || (visibility.get() == "public").then(|| view! { <p class="field-note">"Public document: "<a href=llms_url.clone() target="_blank">{llms_url.clone()}</a></p> })}</fieldset><label class="full-field"><span>"Pinned trust anchors"</span>
         <textarea rows="4" spellcheck="false" placeholder="key-name:Ed25519:base64-public-key"
             prop:value=move || trust_keys.get()
             on:input=move |event| trust_keys.set(event_target_value(&event))/>
@@ -1475,6 +1582,13 @@ fn OrganizationDelete(client: ApiClient, organization: aos_hub_api::Organization
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = confirmation.get();
+        },
+        pending,
+        error,
+    );
     let slug = organization.slug.clone();
     let version = organization.resource_version.clone();
     let plan_client = client.clone();
@@ -1483,10 +1597,12 @@ fn OrganizationDelete(client: ApiClient, organization: aos_hub_api::Organization
     let confirmation_target = slug.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
+        pending.set(None);
         if confirmation.get_untracked() != required {
             error.set(Some("Type the exact organization slug to continue".into()));
             return;
         }
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("organization-delete");
         let request = aos_hub_api::PlanDeleteOrganizationRequest {
@@ -1506,7 +1622,10 @@ fn OrganizationDelete(client: ApiClient, organization: aos_hub_api::Organization
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
             match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
+                Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
+                    pending.set(Some(reviewed));
+                }
+                Ok(_) => {}
                 Err(detail) => error.set(Some(detail)),
             };
             busy.set(false);
@@ -1552,7 +1671,7 @@ fn RegistryDanger(client: ApiClient, slug: String) -> impl IntoView {
                 .await
         }
     });
-    view! { <Suspense fallback=move || view! { <p class="loading-row">"Loading deletion preconditions…"</p> }>{move || { let client = client.clone(); Suspend::new(async move { match resource.await.as_ref() { Ok(response) => match response.registry.clone() { Some(registry) => view! { <RegistryDelete client=client stable_id=registry.stable_id resource_version=registry.resource_version return_path=format!("/-/org/{}/registries", registry.slug.split('/').next().unwrap_or_default())/> }.into_any(), None => view! { <InlineError detail="The Hub omitted the registry.".to_string()/> }.into_any() }, Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense> }
+    view! { <Suspense fallback=move || view! { <p class="loading-row">"Loading deletion preconditions…"</p> }>{move || { let client = client.clone(); Suspend::new(async move { match resource.await.as_ref() { Ok(response) => match response.registry.clone() { Some(registry) => view! { <RegistryDelete client=client stable_id=registry.stable_id slug=registry.slug.clone() resource_version=registry.resource_version return_path=format!("/-/org/{}/registries", registry.slug.split('/').next().unwrap_or_default())/> }.into_any(), None => view! { <InlineError detail="The Hub omitted the registry.".to_string()/> }.into_any() }, Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense> }
 }
 
 #[component]
@@ -1571,7 +1690,7 @@ fn CacheDanger(client: ApiClient, stable_id: String) -> impl IntoView {
                 .await
         }
     });
-    view! { <Suspense fallback=move || view! { <p class="loading-row">"Loading deletion preconditions…"</p> }>{move || { let client = client.clone(); Suspend::new(async move { match resource.await.as_ref() { Ok(response) => match response.cache.clone() { Some(cache) => { let return_path = cache_inventory_path(&cache.slug); view! { <TopologyDelete client=client kind="binary cache" stable_id=cache.stable_id resource_version=cache.resource_version plan_path=aos_hub_api::BINARY_CACHE_SERVICE_PLAN_DELETE_BINARY_CACHE_PATH apply_path=aos_hub_api::BINARY_CACHE_SERVICE_DELETE_BINARY_CACHE_PATH return_path=return_path/> }.into_any() }, None => view! { <InlineError detail="The Hub omitted the binary cache.".to_string()/> }.into_any() }, Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense> }
+    view! { <Suspense fallback=move || view! { <p class="loading-row">"Loading deletion preconditions…"</p> }>{move || { let client = client.clone(); Suspend::new(async move { match resource.await.as_ref() { Ok(response) => match response.cache.clone() { Some(cache) => { let return_path = cache_inventory_path(&cache.slug); view! { <TopologyDelete client=client kind="binary cache" stable_id=cache.stable_id slug=Some(cache.slug.clone()) resource_version=cache.resource_version plan_path=aos_hub_api::BINARY_CACHE_SERVICE_PLAN_DELETE_BINARY_CACHE_PATH apply_path=aos_hub_api::BINARY_CACHE_SERVICE_DELETE_BINARY_CACHE_PATH return_path=return_path/> }.into_any() }, None => view! { <InlineError detail="The Hub omitted the binary cache.".to_string()/> }.into_any() }, Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense> }
 }
 
 #[component]
@@ -1579,6 +1698,7 @@ fn TopologyDelete(
     client: ApiClient,
     kind: &'static str,
     stable_id: String,
+    #[prop(default = None)] slug: Option<String>,
     resource_version: String,
     plan_path: &'static str,
     apply_path: &'static str,
@@ -1588,16 +1708,36 @@ fn TopologyDelete(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
-    let required = stable_id.clone();
-    let confirmation_target = stable_id.clone();
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = confirmation.get();
+        },
+        pending,
+        error,
+    );
+    let required_id = stable_id.clone();
+    let required_slug = slug.clone();
+    let display_target = slug.clone().unwrap_or_else(|| stable_id.clone());
+    let check_id = stable_id.clone();
+    let check_slug = slug.clone();
+    let matches_target = move |typed: &str| {
+        let trimmed = typed.trim();
+        trimmed == check_id || check_slug.as_deref().is_some_and(|s| trimmed == s)
+    };
     let request_id = stable_id.clone();
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        if confirmation.get_untracked() != required {
-            error.set(Some(format!("Type the exact {kind} stable ID to continue")));
+        pending.set(None);
+        let typed = confirmation.get_untracked();
+        let trimmed = typed.trim();
+        if trimmed != required_id && required_slug.as_deref() != Some(trimmed) {
+            error.set(Some(format!(
+                "Type the exact {kind} slug or stable ID to continue"
+            )));
             return;
         }
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("topology-delete");
         let request = aos_hub_api::PlanDeleteTopologyResourceRequest {
@@ -1614,7 +1754,10 @@ fn TopologyDelete(
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
             match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
+                Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
+                    pending.set(Some(reviewed));
+                }
+                Ok(_) => {}
                 Err(detail) => error.set(Some(detail)),
             };
             busy.set(false);
@@ -1642,7 +1785,30 @@ fn TopologyDelete(
             busy.set(false);
         });
     });
-    view! { <section class="panel danger-panel"><p class="section-kicker">"Destructive operation"</p><h2>{format!("Delete {kind}")}</h2><p>"The server plan enumerates dependent placements, routes, grants, integrations, and retention roots. No dependent resource is silently removed."</p><form class="editor-form" on:submit=on_plan><label class="full-field"><span>"Type "<code>{stable_id}</code>" to continue"</span><input autocomplete="off" prop:value=move || confirmation.get() on:input=move |event| confirmation.set(event_target_value(&event))/></label><div class="form-actions"><button class="danger-button" type="submit" disabled=move || busy.get() || confirmation.get() != confirmation_target>"Review deletion"</button></div></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    let stable_id_copy = stable_id.clone();
+    view! {
+        <section class="panel danger-panel">
+            <p class="section-kicker">"Destructive operation"</p>
+            <h2>{format!("Delete {kind}")}</h2>
+            <p>"The server plan enumerates dependent placements, routes, grants, integrations, and retention roots. No dependent resource is silently removed."</p>
+            <div class="resource-identity">
+                <div><span>"Stable ID"</span><code>{stable_id}</code><CopyButton value=stable_id_copy label="Copy ID"/></div>
+            </div>
+            <form class="editor-form" on:submit=on_plan>
+                <label class="full-field">
+                    <span>"Type "<code>{display_target}</code>" to continue"</span>
+                    <input autocomplete="off" prop:value=move || confirmation.get() on:input=move |event| confirmation.set(event_target_value(&event))/>
+                </label>
+                <div class="form-actions">
+                    <button class="danger-button" type="submit" disabled=move || busy.get() || !matches_target(&confirmation.get())>"Review deletion"</button>
+                </div>
+            </form>
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || pending.get().map(|reviewed| view! {
+                <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+            })}
+        </section>
+    }
 }
 
 fn cache_path(slug: &str) -> String {

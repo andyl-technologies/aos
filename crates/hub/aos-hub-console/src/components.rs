@@ -58,6 +58,161 @@ pub fn HashValue(
     }
 }
 
+/// Renders a compact reusable clipboard copy button backed by `app.js`.
+#[component]
+pub fn CopyButton(
+    /// Exact text copied to the clipboard when clicked.
+    value: String,
+    /// Visible button text before copying.
+    #[prop(default = "Copy")]
+    label: &'static str,
+    /// Accessible label describing what is copied.
+    #[prop(default = "Copy value")]
+    aria_label: &'static str,
+) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            class="hash-copy copy-btn"
+            data-copy-value=value
+            aria-label=aria_label
+            title=aria_label
+        >
+            {label}
+        </button>
+    }
+}
+
+/// Renders a structured endpoint probe configuration editor with an optional
+/// raw JSON toggle for custom provider inspection.
+#[component]
+pub fn ProviderProbeEditor(
+    /// Canonical JSON probe string synced with the parent form.
+    probe_ref: RwSignal<String>,
+    /// Whether the probe is required before review.
+    #[prop(default = false)]
+    required: bool,
+) -> impl IntoView {
+    let initial = crate::formatting::decode_provider_probe(&probe_ref.get_untracked());
+    let has_unparsed_raw = initial.is_none() && !probe_ref.get_untracked().trim().is_empty();
+    let provider = RwSignal::new(
+        initial
+            .as_ref()
+            .map(|draft| draft.provider.clone())
+            .unwrap_or_else(|| "native_file".to_string()),
+    );
+    let signer_secret_ref = RwSignal::new(
+        initial
+            .as_ref()
+            .map(|draft| draft.signer_secret_ref.clone())
+            .unwrap_or_default(),
+    );
+    let public_key = RwSignal::new(
+        initial
+            .as_ref()
+            .map(|draft| draft.public_key.clone())
+            .unwrap_or_default(),
+    );
+    let advanced_json = RwSignal::new(has_unparsed_raw);
+
+    let sync_from_structured = move || {
+        let secret = signer_secret_ref.get_untracked();
+        let pubkey = public_key.get_untracked();
+        if secret.trim().is_empty() && pubkey.trim().is_empty() {
+            probe_ref.set(String::new());
+            return;
+        }
+        let draft = crate::formatting::ProviderProbeDraft {
+            provider: provider.get_untracked(),
+            signer_secret_ref: secret,
+            public_key: pubkey,
+        };
+        if let Ok(encoded) = crate::formatting::encode_provider_probe(&draft) {
+            probe_ref.set(encoded);
+        }
+    };
+
+    view! {
+        <fieldset class="choice-field full-field">
+            <legend>"Provider probe"</legend>
+            <label class="checkbox-field">
+                <input
+                    type="checkbox"
+                    prop:checked=move || advanced_json.get()
+                    on:change=move |event| {
+                        let checked = event_target_checked(&event);
+                        if !checked {
+                            if let Some(parsed) = crate::formatting::decode_provider_probe(&probe_ref.get_untracked()) {
+                                provider.set(parsed.provider);
+                                signer_secret_ref.set(parsed.signer_secret_ref);
+                                public_key.set(parsed.public_key);
+                            }
+                        }
+                        advanced_json.set(checked);
+                    }
+                />
+                <span>"Edit raw probe JSON (advanced)"</span>
+            </label>
+            {move || if advanced_json.get() {
+                view! {
+                    <label class="full-field">
+                        <span>"Probe configuration JSON"</span>
+                        <textarea
+                            rows="3"
+                            required=required
+                            placeholder=r#"{"provider":"native_file","signerSecretRef":"probe-key","publicKey":"..."}"#
+                            prop:value=move || probe_ref.get()
+                            on:input=move |event| probe_ref.set(event_target_value(&event))
+                        ></textarea>
+                    </label>
+                }.into_any()
+            } else {
+                view! {
+                    <label>
+                        <span>"Probe signer provider"</span>
+                        <select
+                            prop:value=move || provider.get()
+                            on:change=move |event| {
+                                provider.set(event_target_value(&event));
+                                sync_from_structured();
+                            }
+                        >
+                            <option value="native_file">"Native file signer (native_file)"</option>
+                            <option value="worker_secret">"Worker secret signer (worker_secret)"</option>
+                            <option value="external">"External signer (external)"</option>
+                        </select>
+                    </label>
+                    <label>
+                        <span>"Signer secret reference"</span>
+                        <input
+                            required=required
+                            placeholder="probe-signing-key"
+                            prop:value=move || signer_secret_ref.get()
+                            on:input=move |event| {
+                                signer_secret_ref.set(event_target_value(&event));
+                                sync_from_structured();
+                            }
+                        />
+                    </label>
+                    <label class="full-field">
+                        <span>"Probe Ed25519 public key (base64url)"</span>
+                        <input
+                            required=required
+                            placeholder="Unpadded base64url 32-byte Ed25519 public key"
+                            prop:value=move || public_key.get()
+                            on:input=move |event| {
+                                public_key.set(event_target_value(&event));
+                                sync_from_structured();
+                            }
+                        />
+                        <small>"Encoded automatically into the exact canonical probe JSON Hub verifies."</small>
+                    </label>
+                }.into_any()
+            }}
+        </fieldset>
+    }
+}
+
 /// Renders a complete shell command with the shared clipboard enhancement.
 #[component]
 pub fn CopyableCommand(
