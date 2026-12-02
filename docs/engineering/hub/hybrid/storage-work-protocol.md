@@ -184,6 +184,19 @@ that Native never commits leaves the destination ahead of Native's record; the
 next conditional write then fails closed to the staged path, whose baseline
 observes the actual object.
 
+Inline originals live in their own `direct_inline_objects` table rather than
+in the staged session lifecycle, so neither path can advance the other's
+state. Their publication copies carry no staged source session.
+
+The guard holds the provider slot before it journals the pending write, so a
+slot wait or capacity refusal never leaves a durable pending record behind.
+
+Native currently advertises inline limits only for publication targets whose
+required placements are all deployment R2. External placements need a
+conditional, checksum-bound SigV4 PUT and a checksum-mode HEAD; until that
+signer exists, the Worker and Native refuse external inline items with
+`staged_required`, and they keep the staged lifecycle.
+
 Inline publication spends one provider request and one guard turn per pointer
 and placement, two Native controls and two SQL transactions per batch, and no
 private session, multipart upload, queue message or Worker journal turn. The
