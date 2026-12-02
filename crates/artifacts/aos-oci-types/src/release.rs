@@ -50,7 +50,8 @@
 use std::collections::BTreeSet;
 
 use base64::Engine as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeStruct as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::annotations::Annotations;
 use crate::canonical::{parse_bounded, to_canonical_json};
@@ -459,27 +460,82 @@ fn decode_canonical_base64(value: &str, field: &'static str) -> Result<Vec<u8>> 
 }
 
 /// Evidence descriptors present before an external signer adds DSSE evidence.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerSignatureInputEvidence {
-    /// OCI referrer manifest retaining static abilities and launch obligations.
+    /// OCI referrer manifest retaining either the native deployment contract
+    /// (`deployment`) or legacy static abilities (`abilities`).
     ///
     /// This descriptor is archival evidence. It does not itself grant an
     /// ability or prove that a launch environment discharged its obligations.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub abilities: Descriptor,
     /// OCI referrer manifest for the SPDX 2.3 JSON SBOM.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub sbom: Descriptor,
     /// OCI referrer manifest for the corresponding-source closure.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub source: Descriptor,
     /// OCI referrer manifest for the full-closure license report.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub license: Descriptor,
     /// OCI referrer manifest for the versioned in-toto provenance statement.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub provenance: Descriptor,
+}
+
+impl Serialize for ContainerSignatureInputEvidence {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("ContainerSignatureInputEvidence", 5)?;
+        let key = if self.abilities.artifact_type == Some(MediaType::AosArtifactDeployment) {
+            "deployment"
+        } else {
+            "abilities"
+        };
+        state.serialize_field(key, &self.abilities)?;
+        state.serialize_field("sbom", &self.sbom)?;
+        state.serialize_field("source", &self.source)?;
+        state.serialize_field("license", &self.license)?;
+        state.serialize_field("provenance", &self.provenance)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ContainerSignatureInputEvidence {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawEvidence {
+            #[serde(default, deserialize_with = "deserialize_optional_strict_descriptor")]
+            abilities: Option<Descriptor>,
+            #[serde(default, deserialize_with = "deserialize_optional_strict_descriptor")]
+            deployment: Option<Descriptor>,
+            #[serde(deserialize_with = "deserialize_strict_descriptor")]
+            sbom: Descriptor,
+            #[serde(deserialize_with = "deserialize_strict_descriptor")]
+            source: Descriptor,
+            #[serde(deserialize_with = "deserialize_strict_descriptor")]
+            license: Descriptor,
+            #[serde(deserialize_with = "deserialize_strict_descriptor")]
+            provenance: Descriptor,
+        }
+
+        let raw = RawEvidence::deserialize(deserializer)?;
+        let abilities = resolve_abilities_or_deployment_field(
+            raw.abilities,
+            raw.deployment,
+            "container signature input evidence",
+        )
+        .map_err(serde::de::Error::custom)?;
+
+        Ok(Self {
+            abilities,
+            sbom: raw.sbom,
+            source: raw.source,
+            license: raw.license,
+            provenance: raw.provenance,
+        })
+    }
 }
 
 impl ContainerSignatureInputEvidence {
@@ -490,10 +546,9 @@ impl ContainerSignatureInputEvidence {
     /// Returns an error unless every descriptor is a correctly typed OCI
     /// referrer manifest.
     pub fn validate(&self) -> Result<()> {
-        validate_evidence_descriptor(
+        validate_abilities_or_deployment_descriptor(
             &self.abilities,
             "container signature input abilities",
-            MediaType::AosContainerStaticAbilities,
         )?;
         validate_evidence_descriptor(
             &self.sbom,
@@ -722,30 +777,88 @@ impl NixOutputIdentity {
 }
 
 /// Referrer descriptors required for a signed AOS container release.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerReferrers {
-    /// OCI referrer manifest retaining static abilities and launch obligations.
+    /// OCI referrer manifest retaining either the native deployment contract
+    /// (`deployment`) or legacy static abilities (`abilities`).
     ///
     /// This descriptor is archival evidence. It does not itself grant an
     /// ability or prove that a launch environment discharged its obligations.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub abilities: Descriptor,
     /// OCI referrer manifest for the SPDX 2.3 JSON software bill of materials.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub sbom: Descriptor,
     /// OCI referrer manifest for the corresponding-source closure.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub source: Descriptor,
     /// OCI referrer manifest for the full-closure license report.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub license: Descriptor,
     /// OCI referrer manifest for the versioned AOS in-toto provenance statement.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub provenance: Descriptor,
     /// OCI referrer manifest for the DSSE signature envelope.
-    #[serde(deserialize_with = "deserialize_strict_descriptor")]
     pub signature: Descriptor,
+}
+
+impl Serialize for ContainerReferrers {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("ContainerReferrers", 6)?;
+        let key = if self.abilities.artifact_type == Some(MediaType::AosArtifactDeployment) {
+            "deployment"
+        } else {
+            "abilities"
+        };
+        state.serialize_field(key, &self.abilities)?;
+        state.serialize_field("sbom", &self.sbom)?;
+        state.serialize_field("source", &self.source)?;
+        state.serialize_field("license", &self.license)?;
+        state.serialize_field("provenance", &self.provenance)?;
+        state.serialize_field("signature", &self.signature)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ContainerReferrers {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct RawReferrers {
+            #[serde(default, deserialize_with = "deserialize_optional_strict_descriptor")]
+            abilities: Option<Descriptor>,
+            #[serde(default, deserialize_with = "deserialize_optional_strict_descriptor")]
+            deployment: Option<Descriptor>,
+            #[serde(deserialize_with = "deserialize_strict_descriptor")]
+            sbom: Descriptor,
+            #[serde(deserialize_with = "deserialize_strict_descriptor")]
+            source: Descriptor,
+            #[serde(deserialize_with = "deserialize_strict_descriptor")]
+            license: Descriptor,
+            #[serde(deserialize_with = "deserialize_strict_descriptor")]
+            provenance: Descriptor,
+            #[serde(deserialize_with = "deserialize_strict_descriptor")]
+            signature: Descriptor,
+        }
+
+        let raw = RawReferrers::deserialize(deserializer)?;
+        let abilities = resolve_abilities_or_deployment_field(
+            raw.abilities,
+            raw.deployment,
+            "container release evidence",
+        )
+        .map_err(serde::de::Error::custom)?;
+
+        Ok(Self {
+            abilities,
+            sbom: raw.sbom,
+            source: raw.source,
+            license: raw.license,
+            provenance: raw.provenance,
+            signature: raw.signature,
+        })
+    }
 }
 
 impl ContainerReferrers {
@@ -756,10 +869,9 @@ impl ContainerReferrers {
     /// Returns an error unless every field is an OCI referrer-manifest
     /// descriptor whose `artifactType` exactly matches its required role.
     pub fn validate(&self) -> Result<()> {
-        validate_evidence_descriptor(
+        validate_abilities_or_deployment_descriptor(
             &self.abilities,
             "container release abilities",
-            MediaType::AosContainerStaticAbilities,
         )?;
         validate_evidence_descriptor(&self.sbom, "container release SBOM", MediaType::SpdxJson)?;
         validate_evidence_descriptor(
@@ -835,6 +947,51 @@ fn validate_document_descriptor(
         (PlatformRequirement::Forbidden, None) | (PlatformRequirement::Required, Some(_)) => {}
     }
     validate_descriptor_json_size(descriptor, field)
+}
+
+fn resolve_abilities_or_deployment_field(
+    abilities: Option<Descriptor>,
+    deployment: Option<Descriptor>,
+    context: &'static str,
+) -> std::result::Result<Descriptor, String> {
+    match (abilities, deployment) {
+        (Some(_), Some(_)) => Err(format!(
+            "{context} cannot specify both `abilities` and `deployment`"
+        )),
+        (None, None) => Err(format!(
+            "{context} requires either `deployment` or `abilities`"
+        )),
+        (Some(descriptor), None) => {
+            if descriptor.artifact_type == Some(MediaType::AosArtifactDeployment) {
+                return Err(format!(
+                    "{context} field `abilities` cannot carry artifactType {}",
+                    MediaType::AosArtifactDeployment
+                ));
+            }
+            Ok(descriptor)
+        }
+        (None, Some(descriptor)) => {
+            if descriptor.artifact_type != Some(MediaType::AosArtifactDeployment) {
+                return Err(format!(
+                    "{context} field `deployment` requires artifactType {}",
+                    MediaType::AosArtifactDeployment
+                ));
+            }
+            Ok(descriptor)
+        }
+    }
+}
+
+fn validate_abilities_or_deployment_descriptor(
+    descriptor: &Descriptor,
+    field: &'static str,
+) -> Result<()> {
+    let expected = if descriptor.artifact_type == Some(MediaType::AosArtifactDeployment) {
+        MediaType::AosArtifactDeployment
+    } else {
+        MediaType::AosContainerStaticAbilities
+    };
+    validate_evidence_descriptor(descriptor, field, expected)
 }
 
 fn validate_evidence_descriptor(
@@ -1200,6 +1357,16 @@ impl From<StrictPlatform> for Platform {
     }
 }
 
+fn deserialize_optional_strict_descriptor<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Descriptor>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<StrictDescriptor>::deserialize(deserializer)
+        .map(|descriptor| descriptor.map(Descriptor::from))
+}
+
 fn deserialize_strict_descriptor<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Descriptor, D::Error>
@@ -1329,6 +1496,47 @@ mod tests {
         let mut mismatched = release;
         mismatched.identity.package_version = "0.1.1".to_string();
         assert!(input.validate_final_release(&mismatched).is_err());
+    }
+
+    #[test]
+    fn deployment_evidence_round_trips_canonically_and_rejects_mismatched_keys() {
+        let mut release = release_fixture();
+        release.evidence.abilities =
+            evidence_descriptor(MediaType::AosArtifactDeployment, "deployment");
+        let mut input = signature_input_fixture();
+        input.evidence.abilities = release.evidence.abilities.clone();
+
+        let input_bytes = to_canonical_json(&input).expect("canonical deployment input");
+        let input_json = String::from_utf8(input_bytes.clone()).expect("utf-8 input");
+        assert!(input_json.contains(r#""deployment":"#));
+        assert!(!input_json.contains(r#""abilities":"#));
+        assert_eq!(
+            ContainerSignatureInput::from_canonical_json(&input_bytes)
+                .expect("strict deployment input"),
+            input
+        );
+
+        let release_bytes = to_canonical_json(&release).expect("canonical deployment release");
+        let release_json = String::from_utf8(release_bytes.clone()).expect("utf-8 release");
+        assert!(release_json.contains(r#""deployment":"#));
+        assert!(!release_json.contains(r#""abilities":"#));
+        assert_eq!(
+            ContainerRelease::from_json(&release_bytes).expect("strict deployment release"),
+            release
+        );
+        input
+            .validate_final_release(&release)
+            .expect("deployment release matches input");
+
+        let wrong_key = input_json.replacen(r#""deployment":"#, r#""abilities":"#, 1);
+        assert!(ContainerSignatureInput::from_json(wrong_key.as_bytes()).is_err());
+
+        let mut both_keys: serde_json::Value =
+            serde_json::from_slice(&input_bytes).expect("parse input json");
+        let deployment_value = both_keys["evidence"]["deployment"].clone();
+        both_keys["evidence"]["abilities"] = deployment_value;
+        let both_bytes = serde_json::to_vec(&both_keys).expect("serialize duplicate keys");
+        assert!(ContainerSignatureInput::from_json(&both_bytes).is_err());
     }
 
     #[test]

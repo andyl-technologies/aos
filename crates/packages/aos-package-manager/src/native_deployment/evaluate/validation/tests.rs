@@ -437,3 +437,50 @@ fn projects_original_recipe_policy_for_moduleless_payload_releases() {
         .unwrap();
     assert_eq!(provider.version_requirement, None);
 }
+
+#[test]
+fn allows_distinct_moduleless_runtime_versions_for_one_package_name() {
+    let mut low = envelope("priority-tool", "9.0.0", 'a');
+    low.module = None;
+    let mut high = envelope("priority-tool", "2.0.0", 'b');
+    high.module = None;
+
+    let low_companion = PathBuf::from(format!("/nix/store/{}-low-envelope", "c".repeat(32)));
+    let high_companion = PathBuf::from(format!("/nix/store/{}-high-envelope", "d".repeat(32)));
+    let descriptor = EvaluationInput {
+        os_release: None,
+        package_envelopes: BTreeMap::from([
+            (low.package.path.clone(), low_companion.clone()),
+            (high.package.path.clone(), high_companion.clone()),
+        ]),
+        schema: "aos.package.evaluation-input".into(),
+        library: PathBuf::from(format!("/nix/store/{}-library/default.nix", "f".repeat(32))),
+        library_nar_hash: Sha256Digest::of_bytes(b"library"),
+        scope: vec!["profile".into(), "user".into()],
+        packages: ResolvedPackages {
+            system: "x86_64-linux".into(),
+            artifacts: vec![low.package.clone(), high.package.clone()],
+            modules: Vec::new(),
+        },
+        module_envelopes: BTreeMap::new(),
+        resolution_lock: None,
+        configuration: Vec::new(),
+        runtime_configuration: Vec::new(),
+        supplemental_inputs: Vec::new(),
+    };
+    let companions = BTreeMap::from([(low_companion, low), (high_companion, high)]);
+
+    let declarations = validate_with(&descriptor, |path| {
+        Ok(serde_json::to_vec(&companions[path.parent().unwrap()])?)
+    })
+    .unwrap();
+    let versions: BTreeSet<_> = declarations
+        .package_releases
+        .iter()
+        .map(|release| (release.name.as_str(), release.version.as_str()))
+        .collect();
+    assert_eq!(
+        versions,
+        BTreeSet::from([("priority-tool", "2.0.0"), ("priority-tool", "9.0.0")])
+    );
+}

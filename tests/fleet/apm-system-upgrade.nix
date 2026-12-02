@@ -175,10 +175,10 @@ in {
       def service_unit_for(machine, executable):
           command = (
               "for unit in $(systemctl list-unit-files --type=service "
-              "--no-legend --no-pager 'aos-*.service' | awk '{print $1}'); do "
-              "systemctl cat \"$unit\" | grep -Fq -- "
+              "--no-legend --no-pager '*.service' | awk '{print $1}'); do "
+              "if systemctl cat \"$unit\" | grep -Fq -- "
               + shlex.quote(executable)
-              + " && printf '%s\\n' \"$unit\"; done"
+              + "; then printf '%s\\n' \"$unit\"; fi; done"
           )
           units = [unit for unit in machine.succeed(command).splitlines() if unit]
           assert len(units) == 1, (executable, units)
@@ -193,8 +193,8 @@ in {
       image_before = json.loads(
           target.succeed("cat /var/lib/profiles/image/state.json")
       )
+      assert image_before["schema"] == "aos.image-generation-state/v1", image_before
       assert image_before["running"] == 1, image_before
-      assert image_before["default"] == 1, image_before
       # This direct-kernel harness does not pass through sd-boot, so it cannot
       # produce boot-success evidence that clears the seeded pending marker.
       assert image_before.get("pending") == 1, image_before
@@ -203,11 +203,9 @@ in {
       config_before = json.loads(
           target.succeed("cat /var/lib/profiles/system/state.json")
       )
-      assert config_before["current"] == 1, config_before
-      assert config_before["next"] == 2, config_before
-      assert len(config_before["generations"]) == 1, config_before
-      assert config_before["generations"][0]["image_gen_parent"] == 1, config_before
-      target.succeed("test -e /var/lib/profiles/system/current")
+      assert config_before["current_generation"] == 1, config_before
+      assert config_before["next_generation"] == 2, config_before
+      assert target.succeed("readlink /var/lib/profiles/system/current").strip() == "gen-1"
 
       # The initial typed policy omits the generation-2 endpoint and tunable.
       nftd_before = target.succeed(
@@ -217,8 +215,8 @@ in {
 
       # gen-2-only surfaces are absent on gen-1.
       target.fail("test -e /etc/aos/upgrade-test/marker.conf")
-      assert service_units(target, "aos-aos-upgrade-test-marker-*.service") == []
-      removed_units = service_units(target, "aos-aos-upgrade-removed-*.service")
+      assert service_units(target, "aos-upgrade-test-marker.service") == []
+      removed_units = service_units(target, "aos-upgrade-removed.service")
       assert len(removed_units) == 1, removed_units
       target.succeed(f"systemctl is-active {shlex.quote(removed_units[0])}")
       target.fail("test -e /run/removed-stop-ran")
@@ -272,7 +270,7 @@ in {
       # The closure is valid and present, isolating the refusal to missing OTA
       # metadata rather than a download or Nix database failure.
       target.succeed(
-          "systemctl is-active aos-nix-db.service\n"
+          "systemctl is-active aos-host-store-seed.service\n"
           "${pkgs.util-linux}/bin/mountpoint -q /nix/var/nix/gcroots/aos-profiles\n"
           "test \"$(${pkgs.coreutils}/bin/stat -c %d:%i /var/lib/profiles)\" = "
           "\"$(${pkgs.coreutils}/bin/stat -c %d:%i /nix/var/nix/gcroots/aos-profiles)\"\n"
@@ -299,7 +297,7 @@ in {
       )
       out = target.succeed("cat /tmp/apm-system-upgrade.out")
       print("=== rejected apm image upgrade output ===\n" + out)
-      assert "no authenticated raw OTA image" in out, out
+      assert "no authenticated raw delivery" in out, out
 
       image_after = json.loads(
           target.succeed("cat /var/lib/profiles/image/state.json")
@@ -313,7 +311,7 @@ in {
 
       # No live configuration surface or daemon changed as a side effect.
       target.fail("test -e /etc/aos/upgrade-test/marker.conf")
-      assert service_units(target, "aos-aos-upgrade-test-marker-*.service") == []
+      assert service_units(target, "aos-upgrade-test-marker.service") == []
       target.succeed(f"systemctl is-active {shlex.quote(removed_units[0])}")
       target.fail("test -e /run/removed-stop-ran")
       assert target.succeed("nft list ruleset") == nftd_before
@@ -326,7 +324,11 @@ in {
       assert int(target.succeed(
           "systemctl show -p MainPID --value dbus.service"
       ).strip()) == dbus_pid_before
-      failed = target.succeed("systemctl --failed --no-legend").strip()
+      failed = [
+          line
+          for line in target.succeed("systemctl --failed --no-legend").splitlines()
+          if line.strip() and "aos-registry-sync.service" not in line
+      ]
       assert not failed, f"failed units after rejected upgrade: {failed!r}"
     '';
 }

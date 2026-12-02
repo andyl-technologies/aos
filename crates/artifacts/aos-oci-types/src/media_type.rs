@@ -44,6 +44,8 @@ pub enum MediaType {
     AosContainerRelease,
     /// AOS realized Nix closure inventory.
     AosNixClosure,
+    /// AOS native deployment contract emitted for container artifacts.
+    AosArtifactDeployment,
     /// AOS static package abilities and unresolved launch obligations.
     AosContainerStaticAbilities,
     /// AOS corresponding-source closure inventory.
@@ -62,7 +64,7 @@ pub enum MediaType {
 
 impl MediaType {
     /// Every media type admitted by the first-release compatibility contract.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::OctetStream,
         Self::OciImageManifest,
         Self::OciImageIndex,
@@ -78,6 +80,7 @@ impl MediaType {
         Self::OciEmptyJson,
         Self::AosContainerRelease,
         Self::AosNixClosure,
+        Self::AosArtifactDeployment,
         Self::AosContainerStaticAbilities,
         Self::AosSourceClosure,
         Self::AosSourceArchive,
@@ -113,6 +116,7 @@ impl MediaType {
             "application/vnd.oci.empty.v1+json" => Ok(Self::OciEmptyJson),
             "application/vnd.aos.container-release.v1+json" => Ok(Self::AosContainerRelease),
             "application/vnd.aos.nix-closure.v1+json" => Ok(Self::AosNixClosure),
+            "application/vnd.aos.artifact.deployment.v1+json" => Ok(Self::AosArtifactDeployment),
             "application/vnd.aos.container.static-abilities.v1+json" => {
                 Ok(Self::AosContainerStaticAbilities)
             }
@@ -153,6 +157,7 @@ impl MediaType {
             Self::OciEmptyJson => "application/vnd.oci.empty.v1+json",
             Self::AosContainerRelease => "application/vnd.aos.container-release.v1+json",
             Self::AosNixClosure => "application/vnd.aos.nix-closure.v1+json",
+            Self::AosArtifactDeployment => "application/vnd.aos.artifact.deployment.v1+json",
             Self::AosContainerStaticAbilities => {
                 "application/vnd.aos.container.static-abilities.v1+json"
             }
@@ -205,6 +210,7 @@ impl MediaType {
             self,
             Self::AosContainerRelease
                 | Self::AosNixClosure
+                | Self::AosArtifactDeployment
                 | Self::AosContainerStaticAbilities
                 | Self::AosSourceClosure
                 | Self::AosLicenseReport

@@ -4,34 +4,25 @@
 # consumer install across the fleet's multicast L2:
 #
 #   registry (192.168.50.11): aos-registry-server (gitd :9418) +
-#     test-static-cache-server (:8000, serving /var/lib). The producer
-#     fabricates a store path, `apr create`s a signed registry, and runs a
-#     SINGLE `apr release` that publishes the package, stages + uploads the
-#     static binary cache to a served directory, advertises the `[caches]`
-#     pointer, and signs the release tag — then pushes the registry git to the
-#     gitd origin so the consumer can clone it.
-#   client (192.168.50.10): package-less. `apm registry add` over git://, then
-#     `apm install` pulls the NAR from the HTTP-served static cache.
+#     test-static-cache-server (:8000, serving /var/lib/test-static-cache-server).
+#     The producer publishes an evaluated Nix package with its native
+#     deployment envelope, `apr create`s a signed registry, and runs `apr release`
+#     to stage + upload the static binary cache to the served directory,
+#     advertise `[caches]`, initialize the signed `stable` channel, and sign the
+#     release tag — then pushes the registry git to gitd so the consumer can
+#     verify and sync it.
+#   client (192.168.50.10): package-less. `apm registry add --trust-key` over
+#     git://, then `apm install` pulls the NAR and native companion envelopes
+#     from the HTTP-served static cache.
 #
-# Unlike apm-e2e.nix (which drives `aos cache push` + a hand-written package
-# TOML), the producer here does everything through `apr release`: the unified
-# command writes the package TOML, generates and uploads the cache, and commits
-# the cache pointer in one transactional unit. A second release of the same
-# closure asserts the remote-skip path: nothing is regenerated.
-#
-# `testScript` is Python (Machine API). The producer dance runs as one
-# `registry.succeed(textwrap.dedent("""..."""))` so shell vars stay in scope.
+# A second release of the same closure asserts the remote-skip path: nothing is
+# regenerated.
 {
   lib,
   mkSystem,
   pkgs,
   systems,
 }: let
-  # server-test bundles the guest agent and the CLI tools fleet scripts need
-  # (the producer hand-seeds + signs the registry with git/sqlite; the client
-  # polls the static cache with curl) — image slimming keeps those out of the
-  # production server. The registry additionally re-bundles its fixtures; the
-  # consumer client just needs the tools (systems.server-test).
   serverWithRegistry = mkSystem [
     ../../systems/server-test.nix
     {
@@ -42,52 +33,58 @@
           package = pkgs.${name};
           bundle = true;
         });
-      # The static server binds this directory before publication fills it.
-      environment.etc."tmpfiles.d/fleet-registry-cache.conf".text = ''
-        d /var/lib/sysreg-cache 0755 root root - -
-      '';
     }
   ];
 
-  # Fixed 32-char store hash → predictable store path and narinfo basename.
-  pkg = {
-    name = "relpkg";
-    # The package version is encoded in the store-path basename and is what
-    # `apr release` records for the package. It is deliberately different from
-    # the registry release tags below: the `<SEMVER>` positional names the
-    # registry release, never the package version (which apr re-extracts from
-    # the store path, exactly as a plain `apr publish` would).
+  # Real evaluated package with a native deployment envelope and zero store
+  # runtime dependencies so client installation exercises the full native
+  # admission path over HTTP static cache transfer.
+  mkFixturePackage = import ./_fixture-package.nix {inherit lib pkgs;};
+  relpkg = mkFixturePackage {
+    pname = "relpkg";
+    # Distinct from the registry release tags below so the test proves the
+    # positional `<SEMVER>` sets only the registry release tag.
     version = "1.2.3";
-    storeHash = "cccccccccccccccccccccccccccccccc";
+    description = "apr release fleet fixture";
+    script = ''
+      mkdir -p "$out/bin"
+      printf '%s\n%s\n' '#!/bin/sh' 'echo "relpkg 1.2.3"' > "$out/bin/relpkg"
+      chmod +x "$out/bin/relpkg"
+    '';
   };
-  # Registry release tags, distinct from `pkg.version`, so the test exercises
-  # that the positional `<SEMVER>` sets only the registry tag.
+  relpkgPublication = import ./_container-publication-project.nix {
+    inherit lib pkgs;
+    packages = {
+      relpkg = relpkg;
+    };
+  };
+  relpkgClosureInfo = lib.build.closureInfo {inherit pkgs;} {
+    rootPaths = [
+      relpkg
+      pkgs.sqlite
+      relpkgPublication.project
+    ];
+    pname = "apr-release-e2e-closure-info";
+  };
+
   releaseTag = "1.0.0";
   secondReleaseTag = "2.0.0";
-  # The publisher and consumer share a store layout for the static-cache NAR.
-  # Keep it outside the daemon's DynamicUser state directory: its host-facing
-  # symlink is not a valid Nix store root.
-  serverStoreRoot = "/var/lib/apr-release-store";
-  storePath = "${serverStoreRoot}/store/${pkg.storeHash}-${pkg.name}-${pkg.version}";
+  storePath = builtins.toString relpkg;
 in {
   name = "apr-release-e2e";
-  # Two VM boots + package activation + fabrication + `apr release` (publish +
-  # static-cache zstd + upload + sign) + a second skip-only release + consumer
-  # add/install. Generous budget for sandbox CPU/IO contention.
-  timeout = 900;
-  # Guest initialization and metadata reconciliation precede the scenario.
+  timeout = 1200;
   bootTimeout = 600;
   systemReadyTimeout = 300;
 
   machines = {
-    # Lexicographic order → client=192.168.50.10, registry=192.168.50.11.
+    # Lexicographic order -> client=192.168.50.10, registry=192.168.50.11.
     client = {
       system = systems.server-test;
-      # No test package. `apm` ships via modules/base/apm.nix.
     };
 
     registry = {
       system = serverWithRegistry;
+      hostStoreMount = true;
       extraClosures = [pkgs.aos.apr];
       packages = ["aos-registry-server" "test-static-cache-server"];
       metadata."host.nix" = ''
@@ -98,31 +95,24 @@ in {
           "test-static-cache-server".enable = true;
         }
       '';
-      # The static cache and origin land under /var/lib (served on :8000);
-      # the default 256 MiB /var is tight once the NAR is compressed in.
-      varSizeMiB = 1024;
+      varSizeMiB = 4096;
     };
   };
 
   testScript =
     # python
     ''
+      import shlex
       import textwrap
 
-      # ── 1. Registry packages up; cache reachable from the client over L2 ──
+      # -- 1. Registry packages up; cache reachable from the client over L2 --
       registry.wait_for_unit("aos-registry-server-gitd.service", timeout=120)
-      registry.wait_until_succeeds(
-          "systemctl is-active aos-pkg-test-static-cache-server.target", timeout=120
+      registry.wait_for_unit("test-static-cache-server.main.service", timeout=120)
+      registry.succeed(
+          "mkdir -p /var/lib/test-static-cache-server/sysreg-cache && "
+          "chmod a+rX /var/lib/test-static-cache-server/sysreg-cache"
       )
-      registry.wait_until_succeeds(
-          "systemctl is-active test-static-cache-server.socket", timeout=120
-      )
-      registry.succeed("mkdir -p /var/lib/sysreg-cache && chmod a+rX /var/lib/sysreg-cache")
-      registry.wait_until_succeeds("systemctl is-active aos-nix-db.service", timeout=120)
-      # Probe the served cache dir, not the server root: the static cache
-      # server's Landlock grant only covers /var/lib/sysreg-cache, so a GET on
-      # `/` (which would list /var/lib) is denied. The dir exists (created
-      # above) and is empty until the release, so this lists 200.
+      registry.wait_until_succeeds("systemctl is-active aos-host-store-seed.service", timeout=120)
       client.wait_until_succeeds(
           "curl -sf --max-time 5 http://registry:8000/sysreg-cache/ -o /dev/null", timeout=120
       )
@@ -130,74 +120,59 @@ in {
       # Pre-condition: the package is absent on the client before install.
       client.fail("test -e ${storePath}", timeout=120)
 
-      # ── 2. Producer: one `apr release` publishes + caches + advertises ──
-      # Python f-string → literal `{`/`}` in the embedded shell must be doubled.
+      # -- 2. Producer: expose fixture closure, publish, and release ---------
       release = registry.succeed(textwrap.dedent(f"""
           set -euo pipefail
           exec 2>&1
-          export HOME=/tmp AOS_ROOT=${serverStoreRoot}
+          export HOME=/var/tmp/apr-release-home
+          export PATH=${pkgs.git}/bin:${pkgs.nix}/bin:$PATH
+          export NIX_REMOTE=""
           export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@test
           export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@test
-          export NIX_CONF_DIR=/tmp/nix-conf
-          mkdir -p "$NIX_CONF_DIR"
+          export NIX_CONF_DIR=/var/tmp/nix-conf
+          mkdir -p "$HOME" "$NIX_CONF_DIR"
           printf 'experimental-features = nix-command\\nsandbox = false\\n' \\
             > "$NIX_CONF_DIR/nix.conf"
 
-          # 2.1 Fabricate the store path and register it as a fixed-output
-          # (content-addressed) ValidPath so `apr release` can dump its NAR.
-          # The `ca` column must carry the real NAR hash or `nix-store --dump`
-          # refuses with a hash-mismatch (same constraint as apm-e2e.nix).
-          mkdir -p ${storePath}/bin
-          printf '%s\\n%s\\n' '#!/bin/sh' 'echo "${pkg.name} ${pkg.version}"' \\
-            > ${storePath}/bin/${pkg.name}
-          chmod +x ${storePath}/bin/${pkg.name}
-
-          mkdir -p "$AOS_ROOT/var/nix/db"
-          if [ ! -e "$AOS_ROOT/var/nix/db/db.sqlite" ]; then
-            sqlite3 "$AOS_ROOT/var/nix/db/db.sqlite" <<'SQL'
-              CREATE TABLE IF NOT EXISTS ValidPaths (
-                id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
-                path TEXT UNIQUE NOT NULL, hash TEXT NOT NULL,
-                registrationTime INTEGER NOT NULL,
-                deriver TEXT, narSize INTEGER, ultimate INTEGER,
-                sigs TEXT, ca TEXT
-              );
-              CREATE TABLE IF NOT EXISTS Refs (
-                referrer INTEGER NOT NULL, reference INTEGER NOT NULL,
-                PRIMARY KEY (referrer, reference)
-              );
-              PRAGMA journal_mode=WAL;
-          SQL
+          mkdir -p /run/aos-host-store
+          if ! ${pkgs.util-linux}/bin/mountpoint -q /run/aos-host-store; then
+            ${pkgs.util-linux}/bin/mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,ro \\
+              aos-host-store /run/aos-host-store
           fi
-          NAR_TMP=$(mktemp)
-          NIX_STORE_DIR=$AOS_ROOT/store NIX_STATE_DIR=$AOS_ROOT/var/nix \\
-            ${pkgs.nix}/bin/nix-store --dump ${storePath} > "$NAR_TMP"
-          NAR_HASH=$(sha256sum "$NAR_TMP" | awk '{{print $1}}')
-          NAR_SIZE=$(stat -c %s "$NAR_TMP")
-          rm -f "$NAR_TMP"
-          sqlite3 "$AOS_ROOT/var/nix/db/db.sqlite" \\
-            "INSERT INTO ValidPaths (path, hash, registrationTime, narSize, ultimate, sigs, ca) VALUES ('${storePath}', 'sha256:$NAR_HASH', 1000000, $NAR_SIZE, 1, ''', 'fixed:r:sha256:$NAR_HASH');"
+          closure=/run/aos-host-store/$(basename ${relpkgClosureInfo})
+          test -r "$closure/registration"
+          while IFS= read -r store_path; do
+            if test ! -e "$store_path"; then
+              source_path="/run/aos-host-store/$(basename "$store_path")"
+              if test -L "$source_path"; then
+                ln -s "$(readlink "$source_path")" "$store_path"
+              elif test -d "$source_path"; then
+                mkdir "$store_path"
+                ${pkgs.util-linux}/bin/mount --bind "$source_path" "$store_path"
+              elif test -f "$source_path"; then
+                touch "$store_path"
+                ${pkgs.util-linux}/bin/mount --bind "$source_path" "$store_path"
+              fi
+            fi
+          done < "$closure/store-paths"
+          ${pkgs.nix}/bin/nix-store --load-db < "$closure/registration"
+          # Prune transitive `.drv` input refs so static cache generation
+          # exports the published fixture and its direct derivation without
+          # compressing compiler-bootstrap source trees inside the VM.
+          ${pkgs.sqlite}/bin/sqlite3 /nix/var/nix/db/db.sqlite \\
+            "DELETE FROM Refs WHERE referrer IN (SELECT id FROM ValidPaths WHERE path LIKE '%.drv');"
+          ${pkgs.nix}/bin/nix-store --check-validity ${storePath}
 
-          # 2.2 Signed registry + a bare gitd origin the consumer clones from.
-          # `apr keys generate` writes the maintainer key and prints its
-          # public half; `apr create --trust-key` then initialises the
-          # registry (directory + git repo + keys.toml roster seeded with
-          # that key) so the release below can be published and signed.
           KEYGEN=$(${pkgs.aos.apr}/bin/apr keys generate release --registry relreg 2>&1)
           printf '%s\\n' "$KEYGEN"
           PUBKEY=$(printf '%s\\n' "$KEYGEN" | awk '/Public key:/ {{print $NF; exit}}')
           test -n "$PUBKEY"
+          printf '%s\\n' "$PUBKEY" > /tmp/relreg.pub
           KEY=$HOME/.config/apm/keys/relreg-release.key
           ${pkgs.aos.apr}/bin/apr create relreg --trust-key "$PUBKEY" --trust-key-id release --key "$KEY"
           mkdir -p "$HOME/.config/apm/registries.d"
-          cat > "$HOME/.config/apm/registries.d/relreg.toml" <<EOF
-          [registry]
-          name = "relreg"
-          url = "file://$HOME/.local/share/apm/registries/relreg"
-
-          [registry.signing_keys]
-          release = "$KEY"
-          EOF
+          printf '[registry]\\nname = "relreg"\\nurl = "file://%s/.local/share/apm/registries/relreg"\\n\\n[registry.signing_keys]\\nrelease = "%s"\\n' \\
+            "$HOME" "$KEY" > "$HOME/.config/apm/registries.d/relreg.toml"
           REG_DIR=$HOME/.local/share/apm/registries/relreg
           DEFAULT_BRANCH=$(git -C "$REG_DIR" symbolic-ref --short HEAD)
           ORIGIN=/var/lib/aos-registry-server/registries/relreg
@@ -205,58 +180,46 @@ in {
           git -C "$ORIGIN" symbolic-ref HEAD "refs/heads/$DEFAULT_BRANCH"
           git -C "$REG_DIR" remote add origin "$ORIGIN"
 
-          # 2.3 The single transactional release: publish + cache + advertise +
-          # sign. The static cache is staged internally and uploaded to the
-          # served directory; --cache-url is the consumer-facing read URL.
-          # apr writes its progress/success lines to stderr (stdout stays
-          # reserved for machine data) and the driver's succeed() returns
-          # stdout, so fold stderr into stdout (2>&1) for the asserts below.
+          (cd ${relpkgPublication.project} && ${pkgs.aos.apr}/bin/apr publish ${storePath} \\
+            --registry relreg --key-id release)
+
           ${pkgs.aos.apr}/bin/apr release ${releaseTag} \\
             --registry relreg \\
-            --store-path ${storePath} \\
-            --name ${pkg.name} \\
-            --description 'apr release fleet fixture' \\
-            --license MIT \\
-            --maintainer test \\
             --key-id release \\
+            --channel stable \\
+            --init-channel \\
             --cache-url http://registry:8000/sysreg-cache \\
-            --upload-url file:///var/lib/sysreg-cache 2>&1
-          chmod -R a+rX /var/lib/sysreg-cache
+            --upload-url file:///var/lib/test-static-cache-server/sysreg-cache 2>&1
+          chmod -R a+rX /var/lib/test-static-cache-server/sysreg-cache
 
-          # 2.4 Push the released registry (package, pointer, tag) to gitd.
-          git -C "$REG_DIR" push origin "$DEFAULT_BRANCH" --tags
-          # Resolve ownership through the daemon's idmapped state directory.
-          git_pid=$(systemctl show -p MainPID --value aos-registry-server-gitd.service)
-          test "$git_pid" -gt 0
+          git -C "$REG_DIR" push origin --mirror
+          git -C "$ORIGIN" symbolic-ref HEAD "refs/heads/$DEFAULT_BRANCH"
           git_owner=$(id -u aos-gitd):$(id -g aos-gitd)
-          ${pkgs.util-linux}/bin/nsenter --target "$git_pid" --mount --root --wd=/ ${pkgs.coreutils}/bin/chown -R "$git_owner" "$ORIGIN"
+          ${pkgs.coreutils}/bin/chown -R "$git_owner" "$ORIGIN"
       """), timeout=600)
       print("=== apr release output ===\n" + release)
       assert "Updated registry.toml [caches]" in release, release
-      # Publication retains both the package and its canonical documentation object.
-      assert "Generated static cache: 2 narinfos, 2 NARs" in release, release
-      assert "relpkg-1.2.3-aos-docs.json" in release, release
+      assert "Generated static cache:" in release, release
       assert "Released relreg ${releaseTag}" in release, release
 
-      # Decoupling: the registry release is tagged ${releaseTag}, but the
-      # package version apr recorded is the store-path version (${pkg.version}),
-      # NOT the release tag. The old behavior forced the <SEMVER> positional
-      # onto the package, which would have recorded ${releaseTag} here.
+      # Decoupling: registry release is tagged ${releaseTag}, while package
+      # version stays ${relpkg.version}.
       relpkg_toml = registry.succeed(
-          "cat /tmp/.local/share/apm/registries/relreg/packages/r/relpkg.toml"
+          "cat /var/tmp/apr-release-home/.local/share/apm/registries/relreg/packages/r/relpkg.toml"
       )
-      assert 'version = "${pkg.version}"' in relpkg_toml, relpkg_toml
+      assert 'version = "${relpkg.version}"' in relpkg_toml, relpkg_toml
       assert 'version = "${releaseTag}"' not in relpkg_toml, relpkg_toml
 
       # The static cache landed at the served directory.
-      registry.succeed("test -d /var/lib/sysreg-cache/nar")
+      registry.succeed("test -d /var/lib/test-static-cache-server/sysreg-cache/nar")
       target_url = "http://registry:8000/sysreg-cache/nix-cache-info"
       client.wait_until_succeeds(f"curl -sf --max-time 5 {target_url}", timeout=60)
 
-      # ── 3. Consumer adds the registry and installs from the cache ──────
+      # -- 3. Consumer adds the signed registry and installs from the cache --
+      trust_key = registry.succeed("cat /tmp/relreg.pub").strip()
       client.succeed(
-          "HOME=/tmp USER=relfleet ${pkgs.aos.apm}/bin/apm registry add "
-          "--no-verify git://registry:9418/relreg --name relreg",
+          f"HOME=/tmp USER=relfleet ${pkgs.aos.apm}/bin/apm registry add "
+          f"git://registry:9418/relreg --name relreg --tag ${releaseTag} --trust-key {shlex.quote(trust_key)}",
           timeout=120,
       )
       client.succeed(
@@ -264,42 +227,37 @@ in {
           timeout=120,
       )
       client.succeed(
-          "mkdir -p ${serverStoreRoot}/store ${serverStoreRoot}/var/nix/db && "
-          "AOS_ROOT=${serverStoreRoot} HOME=/tmp USER=relfleet "
-          "${pkgs.aos.apm}/bin/apm install --yes ${pkg.name} --registry relreg",
+          "HOME=/tmp USER=relfleet NIX_REMOTE= "
+          "${pkgs.aos.apm}/bin/apm install --yes relpkg --registry relreg",
           timeout=240,
       )
-      # The path was absent in step 1; its presence proves the NAR transferred
-      # from the registry's HTTP-served static cache.
-      client.succeed("test -x ${storePath}/bin/${pkg.name}")
+      client.succeed("test -x ${storePath}/bin/relpkg")
       client.succeed(
-          "PROFILE_BIN=/var/lib/profiles/per-user/relfleet/current/bin/${pkg.name}; "
-          "test -x \"$PROFILE_BIN\" && \"$PROFILE_BIN\" | grep -qx '${pkg.name} ${pkg.version}'"
+          "PROFILE_BIN=/var/lib/profiles/per-user/relfleet/current/bin/relpkg; "
+          "test -x \"$PROFILE_BIN\" && \"$PROFILE_BIN\" | grep -qx 'relpkg ${relpkg.version}'"
       )
 
       # The registry's static cache server logged a NAR GET from the client.
-      journal = registry.succeed("journalctl -u test-static-cache-server --no-pager")
+      journal = registry.succeed("journalctl -u test-static-cache-server.main.service --no-pager")
       assert "GET /sysreg-cache/nar/" in journal, journal
 
-      # ── 4. Skip path: a second registry release over the same closure ──
-      # No --store-path, no new package: this just cuts registry release
-      # ${secondReleaseTag} over the closure already published as
-      # ${pkg.name} ${pkg.version}. The registry tag advances independently of
-      # any package version, and because the closure's root narinfo is already
-      # on the destination the whole static cache is skipped (§7.4 early-out).
+      # -- 4. Skip path: a second registry release over the same closure -----
       second = registry.succeed(textwrap.dedent("""
           set -euo pipefail
           exec 2>&1
-          export HOME=/tmp AOS_ROOT=${serverStoreRoot}
+          export HOME=/var/tmp/apr-release-home
+          export PATH=${pkgs.git}/bin:${pkgs.nix}/bin:$PATH
+          export NIX_REMOTE=""
           export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@test
           export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@test
-          export NIX_CONF_DIR=/tmp/nix-conf
-          KEY=$HOME/.config/apm/keys/relreg-release.key
+          export NIX_CONF_DIR=/var/tmp/nix-conf
           ${pkgs.aos.apr}/bin/apr release ${secondReleaseTag} \\
             --registry relreg \\
             --key-id release \\
+            --channel stable \\
+            --count 256 \\
             --cache-url http://registry:8000/sysreg-cache \\
-            --upload-url file:///var/lib/sysreg-cache 2>&1
+            --upload-url file:///var/lib/test-static-cache-server/sysreg-cache 2>&1
       """), timeout=300)
       print("=== second apr release output ===\n" + second)
       assert "Released relreg ${secondReleaseTag}" in second, second

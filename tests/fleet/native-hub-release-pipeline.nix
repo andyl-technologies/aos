@@ -72,15 +72,17 @@
     channelKeyId,
     channelSeed,
     endpointId,
-  }:
-    fixture.hubSystem.extendModules {
-      modules = [
-        ({lib, ...}: {
+  }: let
+    hubHostConfiguration = pkgs.writeTextFile {
+      name = "aos-native-hub-release-${deploymentId}-host-configuration.nix";
+      text = ''
+        {lib, ...}: {
           aos.registry-hub = {
-            inherit deploymentId externalUrl;
-            listen = "0.0.0.0:443";
-            releaseReceiptKeyId = publicationKeyId;
-            channelReceiptKeyId = channelKeyId;
+            deploymentId = ${builtins.toJSON deploymentId};
+            externalUrl = lib.mkForce ${builtins.toJSON externalUrl};
+            listen = lib.mkForce "0.0.0.0:443";
+            releaseReceiptKeyId = ${builtins.toJSON publicationKeyId};
+            channelReceiptKeyId = ${builtins.toJSON channelKeyId};
             credentials = {
               releaseReceiptKey = "release-fleet-publication-seed";
               channelReceiptKey = "release-fleet-channel-seed";
@@ -91,8 +93,17 @@
               tlsPrivateKey = "release-fleet-tls-private-key";
             };
           };
+          aos.networkPolicy.allowedTCP = [443];
+          aos.security.pki.certificates = [${builtins.toJSON caCertificate}];
+        }
+      '';
+    };
+  in
+    fixture.hubSystem.extendModules {
+      modules = [
+        {
+          aos.activation.stages.host.configuration = [(builtins.toString hubHostConfiguration)];
           aos.security.pki.certificates = [caCertificate];
-          aos.firewall.allowedTCP = [443];
           environment.systemPackages = [releaseTool];
           environment.etc."tmpfiles.d/native-hub-release-credentials.conf".text = ''
             d /run/credentials/@system 0700 root root -
@@ -111,7 +122,7 @@
               }
             ])}/value
           '';
-        })
+        }
       ];
     };
 
@@ -133,9 +144,18 @@
     channelSeed = "DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw=";
     endpointId = "fleet-production-endpoint";
   };
+  publisherPkiHostConfiguration = pkgs.writeTextFile {
+    name = "aos-native-hub-release-publisher-pki-host-configuration.nix";
+    text = ''
+      {...}: {
+        aos.security.pki.certificates = [${builtins.toJSON caCertificate}];
+      }
+    '';
+  };
   publisherSystem = fixture.publisherSystem.extendModules {
     modules = [
       {
+        aos.activation.stages.host.configuration = [(builtins.toString publisherPkiHostConfiguration)];
         # The canonical release publisher exercises the complete AOS CLI and
         # APR surface. Keep the closure audit enforced with narrow headroom
         # above the measured ~1110 MiB closure with qualification adapters and
@@ -552,7 +572,8 @@ in {
               "--registry andyl/main --version 2026.9.0-rc.1 --release-id aos-2026.9.0-rc.1 "
               f"--images /var/tmp/release-config/images.json --request-only {flags}"
           )
-          status, output = publisher.execute(command + " 2>&1", timeout=300)
+          status, output, _stderr = publisher.execute(command + " 2>&1", timeout=300)
+          output = output.decode("utf-8", errors="replace")
           print(output)
           assert (status == 0) == expect_success, output
           return output
@@ -625,7 +646,8 @@ in {
               f"--signed-intent {intent} --approval-key release-evidence-v1={release_key} "
               f"--config {CONFIG} --output {output}"
           )
-          status, printed = publisher.execute(command + " 2>&1", timeout=900)
+          status, printed, _stderr = publisher.execute(command + " 2>&1", timeout=900)
+          printed = printed.decode("utf-8", errors="replace")
           print(printed)
           assert (status == 0) == expect_success, printed
           return printed
@@ -752,7 +774,7 @@ in {
       ))
       assert report["schema_version"] == "aos.release.qualification-report/v1", report
       assert report["destination"] == DESTINATION and report["phase"] == "staging", report
-      assert len(report["evidence"]) == 9, report
+      assert len(report["evidence"]) == 14, report
       assert len(report["claims"]) == 4, report
       assert all(claim["achieved_assurance"] == "A2" and claim["disposition"] == "passed"
                  and claim["environment_digest"] for claim in report["claims"]), report
@@ -765,7 +787,15 @@ in {
       assert rollout_report["destination"] == DESTINATION, rollout_report
       assert rollout_report["phase"] == "rollout", rollout_report
       assert [item["policy_id"] for item in rollout_report["evidence"]] == ["rollout-health"], rollout_report
-      publisher.succeed(f"{CURL} -fsS {PRODUCTION}/andyl/main/channels/candidate/00 >/dev/null")
+      channels = json.loads(publisher.succeed(
+          f"{CURL} -fsS {PRODUCTION}/andyl/main/-/api/channels"
+      ))
+      candidate = next(item for item in channels if item["name"] == "candidate")
+      assert candidate["frontier"] == "aos-2026.9.0-rc.1", candidate
+      channel_page = publisher.succeed(
+          f"{CURL} -fsS '{PRODUCTION}/andyl/main/-/channels/candidate?bucket=00'"
+      )
+      assert "aos-2026.9.0-rc.1" in channel_page, channel_page
 
       # Exercise the new release operational porcelain and bundle-bound
       # journal verification against the live workdir and published artifacts.

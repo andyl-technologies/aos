@@ -112,7 +112,12 @@ def command(value):
 
 def unit_ref(value):
     value = checked_text(value)
-    if value.startswith(("/", "configuration:")) or "#" in value:
+    if (
+        value.startswith(("/", "configuration:"))
+        or "#" in value
+        or ":" in value
+        or (len(value) == 64 and all(ch in "0123456789abcdef" for ch in value))
+    ):
         return None
     if value.endswith((".target", ".service", ".socket", ".mount", ".swap", ".timer", ".path")):
         return token(value)

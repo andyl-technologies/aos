@@ -47,7 +47,10 @@ pub async fn run(printer: &Printer, config_path: &Path) -> Result<()> {
     let cfg = config::load_config(config_path).context("loading server configuration")?;
 
     let root = aos_build_server::aos_root();
-    let store_dir = root.join("store").to_string_lossy().to_string();
+    let store_dir = cfg
+        .store_dir
+        .clone()
+        .unwrap_or_else(|| root.join("store").to_string_lossy().to_string());
     let db_path = root.join("var/nix/db/db.sqlite");
 
     printer.info(&format!("Opening Nix store DB at {}", db_path.display()));

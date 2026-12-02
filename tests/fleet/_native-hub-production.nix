@@ -18,7 +18,18 @@
     pkgs.mkDerivation {
       inherit pname version;
       src = null;
-      runtimeDeps = lib.optional (dependency != null) dependency;
+      runtimeDeps = [pkgs.bash] ++ lib.optional (dependency != null) dependency;
+      platformSupport = {
+        build = [{os = ["linux"];}];
+        host = [{os = ["linux"];}];
+        target = [];
+        role = "public-package";
+      };
+      meta = {
+        description = "Native Hub production fixture (${pname})";
+        license = "MIT";
+        maintainers = ["publisher@example.test"];
+      };
       phases = [
         {
           name = "install";
@@ -155,6 +166,33 @@
     };
   };
 
+  # Host-stage activation replays `aos.activation.stages.host.configuration` at
+  # boot, so native Hub service and network policy must live in a source-backed
+  # module rather than an inline image-assembly block.
+  hubHostConfiguration = pkgs.writeTextFile {
+    name = "aos-native-hub-host-configuration.nix";
+    text = ''
+      {lib, ...}: {
+        aos.registry-hub = {
+          enable = true;
+          # The cleartext listener is deliberate in the first qualification
+          # layer: the topology records and explicitly acknowledges it.  A
+          # separate TLS-edge suite fronts this loopback listener.
+          listen = lib.mkDefault "0.0.0.0:8420";
+          externalUrl = lib.mkDefault "http://hub:8420";
+          credentials = {
+            jwtSecret = lib.mkDefault "native-hub-jwt-secret";
+            routeReservationKeys = lib.mkDefault "native-hub-route-reservation-keys";
+            domainProbeSignerManifest = lib.mkDefault "native-hub-probe-signers";
+          };
+        };
+        # The server profile is default-deny. A production operator must admit
+        # the native listener explicitly when it is bound beyond loopback.
+        aos.networkPolicy.allowedTCP = [8420];
+      }
+    '';
+  };
+
   hubSystem = mkSystem [
     ../../systems/server-test.nix
     qualificationImage
@@ -163,22 +201,7 @@
         package = pkgs.aos-hub;
         bundle = true;
       };
-      aos.registry-hub = {
-        enable = true;
-        # The cleartext listener is deliberate in the first qualification
-        # layer: the topology records and explicitly acknowledges it.  A
-        # separate TLS-edge suite fronts this loopback listener.
-        listen = "0.0.0.0:8420";
-        externalUrl = "http://hub:8420";
-        credentials = {
-          jwtSecret = "native-hub-jwt-secret";
-          routeReservationKeys = "native-hub-route-reservation-keys";
-          domainProbeSignerManifest = "native-hub-probe-signers";
-        };
-      };
-      # The server profile is default-deny. A production operator must admit
-      # the native listener explicitly when it is bound beyond loopback.
-      aos.firewall.allowedTCP = [8420];
+      aos.activation.stages.host.configuration = [(builtins.toString hubHostConfiguration)];
       # Deterministic fixture bytes are copied into the platform credential
       # namespace at boot. The hub module owns the LoadCredential bindings and
       # file-environment contract exactly as it does in production.
