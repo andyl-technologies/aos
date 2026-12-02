@@ -16,6 +16,22 @@
   pkgs,
 }: let
   fixture = import ./_native-hub-production.nix {inherit lib mkSystem pkgs;};
+  publicationV1 = import ./_container-publication-project.nix {
+    inherit lib pkgs;
+    packages = {
+      hub-helper = fixture.helperV1;
+      hub-tool = fixture.toolV1;
+      nginx = pkgs.nginx;
+      aos-hub = pkgs.aos-hub;
+    };
+  };
+  publicationV2 = import ./_container-publication-project.nix {
+    inherit lib pkgs;
+    packages = {
+      hub-helper = fixture.helperV2;
+      hub-tool = fixture.toolV2;
+    };
+  };
   upgradeToplevel = fixture.consumerUpgradeSystem.config.system.build.toplevel;
   upgradeImage = fixture.consumerUpgradeSystem.config.system.build.image.raw;
   upgradeImageDisk = fixture.consumerUpgradeSystem.config.system.build.imageArtifacts.raw.disk;
@@ -24,6 +40,8 @@
     rootPaths = [
       fixture.toolV1
       fixture.toolV2
+      publicationV1.project
+      publicationV2.project
       upgradeToplevel
       upgradeImage
       upgradeImageDisk
@@ -32,6 +50,7 @@
       pkgs.aos-hub
       pkgs.binutils
       pkgs.sbsigntools
+      pkgs.sqlite
       pkgs.systemd
     ];
     pname = "native-hub-publisher-closure-info";
@@ -99,6 +118,8 @@ in {
       HELPER_V1 = "${fixture.helperV1}"
       TOOL_V2 = "${fixture.toolV2}"
       HELPER_V2 = "${fixture.helperV2}"
+      PUBLICATION_V1 = "${publicationV1.project}"
+      PUBLICATION_V2 = "${publicationV2.project}"
       NGINX = "${pkgs.nginx}"
       AOS_HUB_PACKAGE = "${pkgs.aos-hub}"
       UPGRADE_TOPLEVEL = "${upgradeToplevel}"
@@ -321,6 +342,11 @@ in {
           done < "/run/aos-host-store/$(basename {CLOSURE_INFO})/store-paths"
           {NIX_STORE} --load-db \\
             < "/run/aos-host-store/$(basename {CLOSURE_INFO})/registration"
+          # Prune transitive `.drv` input refs so static cache generation
+          # exports the published fixtures and their direct derivations without
+          # compressing compiler-bootstrap source trees inside the VM.
+          ${pkgs.sqlite}/bin/sqlite3 /nix/var/nix/db/db.sqlite \\
+            "DELETE FROM Refs WHERE referrer IN (SELECT id FROM ValidPaths WHERE path LIKE '%.drv');"
           {NIX_STORE} --check-validity {TOOL_V1}
           {NIX_STORE} --check-validity {HELPER_V1}
           {NIX_STORE} --check-validity {TOOL_V2}
@@ -611,33 +637,15 @@ in {
           [registry.signing_keys]
           initial = "$key"
           EOF
-          {APR} publish {HELPER_V1} --registry production \\
-            --name hub-helper --version 1.0.0 \\
-            --description 'Native Hub helper fixture' --license MIT \\
-            --maintainer publisher@example.test \\
-            --key-id initial
-          {APR} publish {NGINX} --registry production \\
-            --name nginx --version '${pkgs.nginx.version}' \\
-            --description 'nginx — high-performance HTTP and reverse proxy server' \\
-            --license BSD-2-Clause --maintainer publisher@example.test \\
-            --key-id initial
-          {APR} publish {AOS_HUB_PACKAGE} --registry production \\
-            --name aos-hub --version '${pkgs.aos-hub.version}' \\
-            --description 'Native and Worker registry Hub service.' \\
-            --license Apache-2.0 --maintainer publisher@example.test \\
-            --key-id initial
+          (cd {PUBLICATION_V1} && {APR} publish {HELPER_V1} --registry production --key-id initial)
+          (cd {PUBLICATION_V1} && {APR} publish {TOOL_V1} --registry production --key-id initial)
+          (cd {PUBLICATION_V1} && {APR} publish {NGINX} --registry production --key-id initial)
+          (cd {PUBLICATION_V1} && {APR} publish {AOS_HUB_PACKAGE} --registry production --key-id initial)
           {APR} release 1.0.0 --registry production \\
-            --store-path {TOOL_V1} --name hub-tool \\
-            --description 'Native Hub production fixture' --license MIT \\
-            --maintainer publisher@example.test --key-id initial \\
+            --key-id initial \\
             --channel stable --init-channel --cache-url {REGISTRY} \\
             --upload-url file:///var/tmp/aos-publication-v1
           {APR} verify --registry production
-          # The release catalogs the image against the provider contract that
-          # binds the candidate's metadata document.
-          package="$HOME/.local/share/apm/registries/production/packages/a/aos.toml"
-          grep -q 'schema = "aos.image.metadata/v1"' "$package"
-          grep -q "$(basename {UPGRADE_IMAGE_INFO})" "$package"
           {AOS} --json hub registry publish upload acme/production \\
             --hub {HUB} --token {shlex.quote(token)} \\
             --root /var/tmp/aos-publication-v1
@@ -902,15 +910,10 @@ in {
           export NIX_CONF_DIR="$HOME/.config/nix"
           rm -rf /var/tmp/aos-publication-v2
           mkdir -p /var/tmp/aos-publication-v2
-          {APR} publish {HELPER_V2} --registry production \\
-            --name hub-helper --version 2.0.0 --previous 1.0.0 \\
-            --description 'Native Hub helper fixture update' --license MIT \\
-            --maintainer publisher@example.test --key-id initial
+          (cd {PUBLICATION_V2} && {APR} publish {HELPER_V2} --registry production --previous 1.0.0 --key-id initial)
+          (cd {PUBLICATION_V2} && {APR} publish {TOOL_V2} --registry production --previous 1.0.0 --key-id initial)
           {APR} release 2.0.0 --registry production \\
-            --store-path {TOOL_V2} --name hub-tool --version 2.0.0 \\
-            --previous 1.0.0 \\
-            --description 'Native Hub production fixture update' --license MIT \\
-            --maintainer publisher@example.test --key-id initial \\
+            --key-id initial \\
             --channel stable --count 256 --cache-url {REGISTRY} \\
             --upload-url file:///var/tmp/aos-publication-v2
           {APR} verify --registry production
@@ -1008,6 +1011,11 @@ in {
             --channel stable --count 256 --cache-url {REGISTRY} \\
             --upload-url file:///var/tmp/aos-publication-system
           {APR} verify --registry production
+          # The release catalogs the image against the provider contract that
+          # binds the candidate's metadata document.
+          package="$HOME/.local/share/apm/registries/production/packages/a/aos.toml"
+          grep -q 'schema = "aos.image.metadata/v1"' "$package"
+          grep -q "$(basename {UPGRADE_IMAGE_INFO})" "$package"
           {AOS} --json hub registry publish upload acme/production \\
             --hub {HUB} --token {shlex.quote(token)} \\
             --root /var/tmp/aos-publication-system

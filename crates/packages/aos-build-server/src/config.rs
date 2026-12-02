@@ -98,6 +98,11 @@ pub struct ServerConfig {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
 
+    /// Optional advertised Nix `StoreDir` for `nix-cache-info` and narinfo
+    /// responses. When omitted, defaults to `$AOS_ROOT/store`.
+    #[serde(default)]
+    pub store_dir: Option<String>,
+
     /// `[build]` section.
     #[serde(default)]
     pub build: BuildConfig,
@@ -337,6 +342,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: default_listen(),
+            store_dir: None,
             build: BuildConfig::default(),
             signing: SigningConfig::default(),
             compression: CompressionConfig::default(),

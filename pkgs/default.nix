@@ -246,7 +246,8 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
       (deploymentLib.evalPackageModules {
         scope = ["package" packageName];
         packages = [package];
-      }).documentation;
+      })
+      .documentation;
     documentationSources =
       builtins.map (record: record.configRoot)
       (deploymentLib.packageModules.closure [package]);
@@ -1500,7 +1501,8 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
   outputPackageDeclarations = import ../lib/packages/discover-output-packages.nix {root = ./.;};
   outputPackages = builtins.mapAttrs (name: declaration: let
     package = self.${declaration.owner};
-    definition = package.outputPackages.${name}
+    definition =
+      package.outputPackages.${name}
       or (throw "Package '${declaration.owner}' lacks declared subpackage '${name}'.");
   in
     if discoveredPackages ? ${name} || definition.output != declaration.output
@@ -2939,7 +2941,20 @@ assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null); let
       # only through buildPackages and build-dependency splicing.
       # The bootstrap shell serves builders; interactive shells use the public
       # recipe with ncurses terminal support on both native and cross targets.
-      bash = withDefaultMaintainers discoveredPackages.bash;
+      bash = let
+        publicBash = withDefaultMaintainers discoveredPackages.bash;
+      in
+        publicBash
+        // lib.optionalAttrs (!stdenv.isCross && stdenv ? bash) {
+          passthru =
+            (publicBash.passthru or {})
+            // {
+              # Native bootstrap tools retain shebang references to stdenv.bash.
+              evidenceRuntimePackages =
+                (publicBash.passthru.evidenceRuntimePackages or [])
+                ++ [stdenv.bash];
+            };
+        };
       coreutils = withPlatformSupport discoveredPackages.coreutils (withDefaultMaintainers (
         if stdenv.isCross
         then discoveredPackages.coreutils

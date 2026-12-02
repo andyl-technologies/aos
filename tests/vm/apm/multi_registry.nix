@@ -36,6 +36,11 @@
     pkgs.zlib
   ];
   nixLibPath = builtins.concatStringsSep ":" (map (pkg: "${pkg}/lib") nixRuntimeDeps);
+  setupPublicationStorage = ''
+    mount -o remount,rw /
+    mkdir -p /var/tmp/multi-registry
+    mount --bind /var/tmp/multi-registry /tmp
+  '';
   setupNixEnv = ''
     export NIX_REMOTE=""
     export NIX_CONF_DIR=/tmp/nix-conf
@@ -48,6 +53,12 @@
     nix-store --init || true
     nix-store --load-db < /usr/lib/aos/nix-registration
   '';
+  fixturePlatformSupport = {
+    build = [{os = ["linux"];}];
+    host = [{os = ["linux"];}];
+    target = [];
+    role = "public-package";
+  };
   mkPriorityTool = {
     version,
     origin,
@@ -56,6 +67,12 @@
       pname = "priority-tool";
       inherit version;
       src = null;
+      platformSupport = fixturePlatformSupport;
+      meta = {
+        description = "Priority-selected package from ${origin}";
+        license = "MIT";
+        maintainers = ["priority@example.invalid"];
+      };
       buildDeps = [
         pkgs.coreutils
         pkgs.bash
@@ -66,7 +83,7 @@
           script = ''
             mkdir -p "$out/bin" "$out/share/priority-tool"
             printf '%s\n' \
-              '#!${pkgs.bash}/bin/bash' \
+              '#!/bin/sh' \
               "printf 'priority-tool ${version} from ${origin}\\n'" \
               > "$out/bin/priority-tool"
             chmod +x "$out/bin/priority-tool"
@@ -93,6 +110,12 @@
       pname = "same-version-tool";
       version = "1.0.0";
       src = null;
+      platformSupport = fixturePlatformSupport;
+      meta = {
+        description = "Same-version package from ${origin}";
+        license = "MIT";
+        maintainers = ["priority@example.invalid"];
+      };
       buildDeps = [
         pkgs.coreutils
         pkgs.bash
@@ -103,7 +126,7 @@
           script = ''
             mkdir -p "$out/bin" "$out/share/same-version-tool"
             printf '%s\n' \
-              '#!${pkgs.bash}/bin/bash' \
+              '#!/bin/sh' \
               "printf 'same-version-tool 1.0.0 from ${origin}\\n'" \
               > "$out/bin/same-version-tool"
             chmod +x "$out/bin/same-version-tool"
@@ -120,6 +143,12 @@
       pname = "switch-tool";
       version = "1.0.0";
       src = null;
+      platformSupport = fixturePlatformSupport;
+      meta = {
+        description = "Source-switch package from ${origin}";
+        license = "MIT";
+        maintainers = ["priority@example.invalid"];
+      };
       buildDeps = [
         pkgs.coreutils
         pkgs.bash
@@ -130,7 +159,7 @@
           script = ''
             mkdir -p "$out/bin" "$out/share/switch-tool"
             printf '%s\n' \
-              '#!${pkgs.bash}/bin/bash' \
+              '#!/bin/sh' \
               "printf 'switch-tool 1.0.0 from ${origin}\\n'" \
               > "$out/bin/switch-tool"
             chmod +x "$out/bin/switch-tool"
@@ -146,6 +175,12 @@
     pname = "priority-client";
     version = "1.0.0";
     src = null;
+    platformSupport = fixturePlatformSupport;
+    meta = {
+      description = "Client package depending on low-priority priority-tool";
+      license = "MIT";
+      maintainers = ["priority@example.invalid"];
+    };
     buildDeps = [
       pkgs.coreutils
       pkgs.bash
@@ -160,7 +195,7 @@
         script = ''
           mkdir -p "$out/bin" "$out/share/priority-client"
           printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
+            '#!/bin/sh' \
             '"$(dirname "$0")/priority-tool"' \
             > "$out/bin/priority-client"
           chmod +x "$out/bin/priority-client"
@@ -169,6 +204,25 @@
         '';
       }
     ];
+  };
+  publicationFor = packages:
+    import ../../fleet/_container-publication-project.nix {
+      lib = pkgs.lib;
+      inherit pkgs packages;
+    };
+  lowPriorityPublication = publicationFor {
+    priority-tool = priorityLowTool;
+    priority-client = priorityLowClient;
+    same-version-tool = sameVersionLowTool;
+    switch-tool = switchLowTool;
+  };
+  highPriorityPublication = publicationFor {
+    priority-tool = priorityHighTool;
+    same-version-tool = sameVersionHighTool;
+    switch-tool = switchHighTool;
+  };
+  highUpgradePublication = publicationFor {
+    priority-tool = priorityHighUpgradeTool;
   };
 
   mkStoreDb = dir: ''
@@ -218,6 +272,9 @@
       sameVersionHighTool
       switchLowTool
       switchHighTool
+      lowPriorityPublication.project
+      highPriorityPublication.project
+      highUpgradePublication.project
     ];
 in {
   # ---------------------------------------------------------------------------
@@ -227,7 +284,9 @@ in {
     name = "multi-registry-priority";
     rootfsDeps = realPriorityDeps;
     memory = 2048;
+    headlessVcpuCount = 4;
     testScript = ''
+      ${setupPublicationStorage}
       ${fixtures.setupPreamble}
       ${setupNixEnv}
 
@@ -236,7 +295,12 @@ in {
       delete_store_path() {
         path="$1"
         label="$2"
-        nix-store --delete --ignore-liveness "$path" > "/tmp/delete-$label.out" 2>&1 || {
+        local -a referring_paths
+        local referrers_file="/tmp/priority-referrers-$label"
+        nix-store --query --referrers-closure "$path" > "$referrers_file"
+        mapfile -t referring_paths < "$referrers_file"
+        rm -f "$referrers_file"
+        nix-store --delete --ignore-liveness "''${referring_paths[@]}" > "/tmp/delete-$label.out" 2>&1 || {
           cat "/tmp/delete-$label.out"
           fail "deleted $label before apm download"
           return
@@ -270,9 +334,68 @@ in {
       }
 
       maintainer_publish() {
+        local project="$1"
+        shift
+        (
+          cd "$project"
+          HOME=/tmp USER=root \
+          XDG_DATA_HOME=/tmp/.local/share XDG_CACHE_HOME=/tmp/.cache \
+            publish_vm_package "$@"
+        )
+      }
+
+      commit_registry_if_dirty() {
+        local reg_dir="$1"
+        local message="$2"
+        git -C "$reg_dir" add -A
+        if ! git -C "$reg_dir" diff --cached --quiet; then
+          git -C "$reg_dir" commit -m "$message"
+        fi
+      }
+
+      maintainer_release_and_push() {
+        local registry="$1"
+        local reg_dir="$REG_STORAGE/$registry"
+        local counter_file="/tmp/$registry-release-counter"
+        local seq=0
+        if [ -f "$counter_file" ]; then
+          seq=$(cat "$counter_file")
+        fi
+        local -a channel_options=(--channel stable)
+        if [ "$seq" -eq 0 ]; then
+          channel_options+=(--init-channel)
+        else
+          channel_options+=(--count 256)
+        fi
+        local release_ver="1.$seq.0"
+        echo $((seq + 1)) > "$counter_file"
         HOME=/tmp USER=root \
         XDG_DATA_HOME=/tmp/.local/share XDG_CACHE_HOME=/tmp/.cache \
-          publish_vm_package "$@"
+          release_vm_package "$release_ver" --registry "$registry" "''${channel_options[@]}"
+        local branch
+        branch=$(git -C "$reg_dir" symbolic-ref --short HEAD)
+        git -C "/tmp/$registry-origin.git" symbolic-ref HEAD "refs/heads/$branch"
+        git -C "$reg_dir" push origin --mirror
+        git -C "/tmp/$registry-origin.git" symbolic-ref HEAD "refs/heads/$branch"
+        rm -rf "/tmp/$registry-origin.git/channels"
+        if [ -d "$reg_dir/.git/channels" ]; then
+          cp -r "$reg_dir/.git/channels" "/tmp/$registry-origin.git/channels"
+        fi
+      }
+
+      registry_trust_key() {
+        local registry="$1"
+        local pubkey
+        pubkey=$(cut -d ' ' -f2 < "/tmp/vm-publish-keys/$registry.pub")
+        printf '%s:Ed25519:%s\n' "$registry" "$pubkey"
+      }
+
+      project_for_registry() {
+        case "$1" in
+          low-priority) printf '%s\n' "${lowPriorityPublication.project}" ;;
+          high-priority) printf '%s\n' "${highPriorityPublication.project}" ;;
+          *) echo "unknown priority registry: $1" >&2; return 1 ;;
+        esac
       }
 
       publish_priority_registry() {
@@ -286,26 +409,19 @@ in {
         XDG_CONFIG_HOME=/tmp/.config XDG_DATA_HOME=/tmp/.local/share \
           create_publish_registry "$registry"
         reg_dir="$REG_STORAGE/$registry"
-        maintainer_publish "$store_path" \
-          --name priority-tool \
-          --version "$version" \
-          --description "Priority-selected package from $registry" \
-          --license MIT \
-          --maintainer priority@example.invalid \
-          --registry "$registry" \
-          --no-commit
+        project=$(project_for_registry "$registry")
+        maintainer_publish "$project" "$store_path" \
+          --registry "$registry"
         maintainer_apr cache generate \
           --registry "$registry" \
           --output "$cache_dir" \
           --cache-url "$cache_url" \
           --priority 45 \
           --no-commit
-        git -C "$reg_dir" add -A
-        git -C "$reg_dir" commit -m "release: priority-tool $version"
+        commit_registry_if_dirty "$reg_dir" "release: priority-tool $version"
         git init --bare --object-format=sha256 "/tmp/$registry-origin.git"
         git -C "$reg_dir" remote add origin "/tmp/$registry-origin.git"
-        branch=$(git -C "$reg_dir" symbolic-ref --short HEAD)
-        git -C "$reg_dir" push origin "$branch"
+        maintainer_release_and_push "$registry"
       }
 
       publish_priority_tool_update() {
@@ -316,24 +432,16 @@ in {
         cache_url="$5"
 
         reg_dir="$REG_STORAGE/$registry"
-        maintainer_publish "$store_path" \
-          --name priority-tool \
-          --version "$version" \
-          --description "Priority-selected package from $registry" \
-          --license MIT \
-          --maintainer priority@example.invalid \
-          --registry "$registry" \
-          --no-commit
+        maintainer_publish "${highUpgradePublication.project}" "$store_path" \
+          --registry "$registry"
         maintainer_apr cache generate \
           --registry "$registry" \
           --output "$cache_dir" \
           --cache-url "$cache_url" \
           --priority 45 \
           --no-commit
-        git -C "$reg_dir" add -A
-        git -C "$reg_dir" commit -m "release: priority-tool $version"
-        branch=$(git -C "$reg_dir" symbolic-ref --short HEAD)
-        git -C "$reg_dir" push origin "$branch"
+        commit_registry_if_dirty "$reg_dir" "release: priority-tool $version"
+        maintainer_release_and_push "$registry"
       }
 
       publish_priority_client() {
@@ -343,24 +451,17 @@ in {
         cache_url="$4"
 
         reg_dir="$REG_STORAGE/$registry"
-        maintainer_publish "$store_path" \
-          --name priority-client \
-          --version 1.0.0 \
-          --description "Client package depending on $registry priority-tool" \
-          --license MIT \
-          --maintainer priority@example.invalid \
-          --registry "$registry" \
-          --no-commit
+        project=$(project_for_registry "$registry")
+        maintainer_publish "$project" "$store_path" \
+          --registry "$registry"
         maintainer_apr cache generate \
           --registry "$registry" \
           --output "$cache_dir" \
           --cache-url "$cache_url" \
           --priority 45 \
           --no-commit
-        git -C "$reg_dir" add -A
-        git -C "$reg_dir" commit -m "release: priority-client 1.0.0"
-        branch=$(git -C "$reg_dir" symbolic-ref --short HEAD)
-        git -C "$reg_dir" push origin "$branch"
+        commit_registry_if_dirty "$reg_dir" "release: priority-client 1.0.0"
+        maintainer_release_and_push "$registry"
       }
 
       publish_same_version_tool() {
@@ -370,24 +471,17 @@ in {
         cache_url="$4"
 
         reg_dir="$REG_STORAGE/$registry"
-        maintainer_publish "$store_path" \
-          --name same-version-tool \
-          --version 1.0.0 \
-          --description "Same-version package from $registry" \
-          --license MIT \
-          --maintainer priority@example.invalid \
-          --registry "$registry" \
-          --no-commit
+        project=$(project_for_registry "$registry")
+        maintainer_publish "$project" "$store_path" \
+          --registry "$registry"
         maintainer_apr cache generate \
           --registry "$registry" \
           --output "$cache_dir" \
           --cache-url "$cache_url" \
           --priority 45 \
           --no-commit
-        git -C "$reg_dir" add -A
-        git -C "$reg_dir" commit -m "release: same-version-tool 1.0.0"
-        branch=$(git -C "$reg_dir" symbolic-ref --short HEAD)
-        git -C "$reg_dir" push origin "$branch"
+        commit_registry_if_dirty "$reg_dir" "release: same-version-tool 1.0.0"
+        maintainer_release_and_push "$registry"
       }
 
       publish_switch_tool() {
@@ -397,24 +491,17 @@ in {
         cache_url="$4"
 
         reg_dir="$REG_STORAGE/$registry"
-        maintainer_publish "$store_path" \
-          --name switch-tool \
-          --version 1.0.0 \
-          --description "Source-switch package from $registry" \
-          --license MIT \
-          --maintainer priority@example.invalid \
-          --registry "$registry" \
-          --no-commit
+        project=$(project_for_registry "$registry")
+        maintainer_publish "$project" "$store_path" \
+          --registry "$registry"
         maintainer_apr cache generate \
           --registry "$registry" \
           --output "$cache_dir" \
           --cache-url "$cache_url" \
           --priority 45 \
           --no-commit
-        git -C "$reg_dir" add -A
-        git -C "$reg_dir" commit -m "release: switch-tool 1.0.0"
-        branch=$(git -C "$reg_dir" symbolic-ref --short HEAD)
-        git -C "$reg_dir" push origin "$branch"
+        commit_registry_if_dirty "$reg_dir" "release: switch-tool 1.0.0"
+        maintainer_release_and_push "$registry"
       }
 
       LOW_STORE="${priorityLowTool}"
@@ -496,13 +583,18 @@ in {
       mkdir -p "$HOME"
       APM_CONFIG="$HOME/.config/apm"
 
-      $APM registry add --no-verify file:///tmp/low-priority-origin.git \
+      LOW_TRUST_KEY=$(registry_trust_key low-priority)
+      HIGH_TRUST_KEY=$(registry_trust_key high-priority)
+
+      $APM registry add file:///tmp/low-priority-origin.git \
         --name low-priority \
-        --branch "$LOW_BRANCH" \
+        --trust-key "$LOW_TRUST_KEY" \
+        --channel stable \
         --priority 100
-      $APM registry add --no-verify file:///tmp/high-priority-origin.git \
+      $APM registry add file:///tmp/high-priority-origin.git \
         --name high-priority \
-        --branch "$HIGH_BRANCH" \
+        --trust-key "$HIGH_TRUST_KEY" \
+        --channel stable \
         --priority 900
 
       $APR list > /tmp/priority-registry-list.out 2>&1
@@ -518,11 +610,11 @@ in {
         (map(select(.name == "high-priority"
           and .priority == 900
           and .status == "enabled"
-          and .tracking == "branch:'"$HIGH_BRANCH"'")) | length == 1)
+          and .tracking == "channel:stable")) | length == 1)
         and (map(select(.name == "low-priority"
           and .priority == 100
           and .status == "enabled"
-          and .tracking == "branch:'"$LOW_BRANCH"'")) | length == 1)
+          and .tracking == "channel:stable")) | length == 1)
       ' /tmp/priority-registry-list.json >/dev/null; then
         pass "apr --json list preserves priority and tracking metadata"
       else
@@ -538,11 +630,11 @@ in {
         (map(select(.name == "high-priority"
           and .priority == 900
           and .status == "enabled"
-          and .tracking == "branch:'"$HIGH_BRANCH"'")) | length == 1)
+          and .tracking == "channel:stable")) | length == 1)
         and (map(select(.name == "low-priority"
           and .priority == 100
           and .status == "enabled"
-          and .tracking == "branch:'"$LOW_BRANCH"'")) | length == 1)
+          and .tracking == "channel:stable")) | length == 1)
       ' /tmp/priority-aos-registry-list.json >/dev/null; then
         pass "apm registry list preserves priority and tracking metadata"
       else
@@ -556,7 +648,7 @@ in {
       }
       cat /tmp/priority-search.out
       assert_file_contains /tmp/priority-search.out \
-        "priority-tool/high-priority 2.0.0" \
+        "priority-tool 2.0.0 \[registry: high-priority\]" \
         "search returns the high priority package"
       if grep -q "priority-tool/low-priority" /tmp/priority-search.out; then
         cat /tmp/priority-search.out
@@ -664,13 +756,15 @@ in {
       mkdir -p "$HOME"
       APM_CONFIG="$HOME/.config/apm"
 
-      $APM registry add --no-verify file:///tmp/low-priority-origin.git \
+      $APM registry add file:///tmp/low-priority-origin.git \
         --name low-priority \
-        --branch "$LOW_BRANCH" \
+        --trust-key "$LOW_TRUST_KEY" \
+        --channel stable \
         --priority 100
-      $APM registry add --no-verify file:///tmp/high-priority-origin.git \
+      $APM registry add file:///tmp/high-priority-origin.git \
         --name high-priority \
-        --branch "$HIGH_BRANCH" \
+        --trust-key "$HIGH_TRUST_KEY" \
+        --channel stable \
         --priority 900
 
       mount -o remount,rw / || true
@@ -1027,7 +1121,8 @@ in {
           and .status == "rolled_back"
           and .from_generation == $from
           and .to_generation == $to
-          and .generation == $to
+          and .requested_generation == $to
+          and .generation > $from
           and (.restored
             | map(select(.store_path == $restored_store))
             | length == 1)
@@ -1040,6 +1135,8 @@ in {
         cat /tmp/priority-client-rollback-pre-upgrade.json
         fail "duplicate-name rollback should switch back to the pre-upgrade root"
       fi
+      ROLLED_BACK_DUPLICATE_GENERATION=$(${jqBin} -r '.generation' \
+        /tmp/priority-client-rollback-pre-upgrade.json)
       assert_file_contains "$CURRENT_PROFILE/meta/$LOW_HASH.json" \
         '"explicit": false' "duplicate-name rollback keeps low dependency automatic"
       assert_file_contains "$CURRENT_PROFILE/meta/$HIGH_HASH.json" \
@@ -1063,7 +1160,7 @@ in {
         fail "apm --json rollback restores upgraded duplicate generation"
       }
       if ${jqBin} -e \
-        --argjson from "$PRE_UPGRADE_DUPLICATE_GENERATION" \
+        --argjson from "$ROLLED_BACK_DUPLICATE_GENERATION" \
         --argjson to "$UPGRADED_DUPLICATE_GENERATION" \
         --arg restored_store "$HIGH_UPGRADE_STORE" \
         --arg removed_store "$HIGH_STORE" \
@@ -1071,7 +1168,8 @@ in {
           and .status == "rolled_back"
           and .from_generation == $from
           and .to_generation == $to
-          and .generation == $to
+          and .requested_generation == $to
+          and .generation > $from
           and (.restored
             | map(select(.store_path == $restored_store))
             | length == 1)
@@ -1393,13 +1491,15 @@ in {
       mkdir -p "$HOME"
       APM_CONFIG="$HOME/.config/apm"
 
-      $APM registry add --no-verify file:///tmp/low-priority-origin.git \
+      $APM registry add file:///tmp/low-priority-origin.git \
         --name low-priority \
-        --branch "$LOW_BRANCH" \
+        --trust-key "$LOW_TRUST_KEY" \
+        --channel stable \
         --priority 100
-      $APM registry add --no-verify file:///tmp/high-priority-origin.git \
+      $APM registry add file:///tmp/high-priority-origin.git \
         --name high-priority \
-        --branch "$HIGH_BRANCH" \
+        --trust-key "$HIGH_TRUST_KEY" \
+        --channel stable \
         --priority 900
       rm -rf "$HOME/.cache/apm"
       mkdir -p "$HOME/.cache/apm"

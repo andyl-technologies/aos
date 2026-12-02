@@ -94,6 +94,8 @@ in {
         --license MIT \
         --maintainer anchor@example.invalid \
         --key-id initial \
+        --channel stable \
+        --init-channel \
         --cache-url http://127.0.0.1:18095 \
         --upload-url file:///tmp/anchor-cache \
         > /tmp/anchor-release.out 2>&1 || {

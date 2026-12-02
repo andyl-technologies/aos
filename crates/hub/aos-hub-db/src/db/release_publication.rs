@@ -788,13 +788,13 @@ impl Database {
         )];
         statements.push(CheckedStatement::exact(
             format!(
-                "UPDATE channels
-                    SET frontier = (SELECT release_id FROM release_bundles
-                        WHERE registry_id = ?1 AND manifest_digest = ?3), active = 1
-                  WHERE registry_id = ?1 AND name = ?2
-                    AND EXISTS (SELECT 1 FROM release_bundles bundle
-                       WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
-                         AND {CHANNEL_ADVANCE_EVIDENCE})"
+                "INSERT INTO channels (registry_id, name, frontier, active)
+                 SELECT bundle.registry_id, ?2, bundle.release_id, 1
+                   FROM release_bundles bundle
+                  WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
+                    AND {CHANNEL_ADVANCE_EVIDENCE}
+                 ON CONFLICT(registry_id, name) DO UPDATE SET
+                   frontier = excluded.frontier, active = 1"
             ),
             vals![
                 input.registry_id,
@@ -1892,6 +1892,39 @@ mod tests {
         db.advance_release_channel(&promoted, 16).await.unwrap();
         assert_eq!(
             frontier(&db, bundle.registry_id, "stable").await.as_deref(),
+            Some("2026.03.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn first_channel_advance_initializes_channel_row_only_with_valid_evidence() {
+        let db = Database::open_in_memory().await.unwrap();
+        let bundle = admitted_bundle(&db, "first-release-channel").await;
+        commit_staging(&db, &bundle, "first-release-channel").await;
+
+        let unpromoted = advance(
+            &bundle,
+            "production-deployment",
+            "candidate",
+            PRODUCTION_RECEIPT,
+        );
+        assert!(
+            db.advance_release_channel(&unpromoted, 14).await.is_err(),
+            "unauthorized advance must fail without creating a channel row"
+        );
+        assert!(db
+            .list_channels(bundle.registry_id)
+            .await
+            .unwrap()
+            .is_empty());
+
+        promote(&db, &bundle, "first-release-channel").await;
+        db.advance_release_channel(&unpromoted, 16).await.unwrap();
+        db.advance_release_channel(&unpromoted, 16).await.unwrap();
+        assert_eq!(
+            frontier(&db, bundle.registry_id, "candidate")
+                .await
+                .as_deref(),
             Some("2026.03.0")
         );
     }

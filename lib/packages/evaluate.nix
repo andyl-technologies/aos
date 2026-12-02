@@ -26,6 +26,11 @@ in
     checkDefinitions ? true,
   }: let
     records = moduleLib.canonicalize packageModules;
+    moduleNames = map (record: record.name) records;
+    releaseKey = identity:
+      if builtins.elem identity.name moduleNames
+      then identity.name
+      else "${identity.name}@${identity.version}";
     # Retained envelope metadata supplies policy for payloads without modules too.
     releaseIdentities = packageReleases ++ map artifactLib.releaseIdentity records;
     selectedIdentities =
@@ -33,15 +38,16 @@ in
       (packageArtifacts ++ map (record: record.artifacts.package) records);
     releaseMetadata = builtins.foldl' (result: identity: let
       coordinate = {inherit (identity) name version;};
+      key = releaseKey identity;
       canonical = artifactLib.releaseIdentity identity;
     in
       if !(builtins.elem coordinate selectedIdentities)
       then throw "Package '${identity.name}' release metadata does not match a selected artifact."
       else if builtins.removeAttrs identity ["name" "version" "versionRequirement"] != {}
       then throw "Package '${identity.name}' release metadata is not canonical."
-      else if result ? ${identity.name} && result.${identity.name} != canonical
+      else if result ? ${key} && result.${key} != canonical
       then throw "Package '${identity.name}' has conflicting release requirements."
-      else result // {${identity.name} = canonical;}) {}
+      else result // {${key} = canonical;}) {}
     releaseIdentities;
     releaseRequirements = lib.unique (osRequirements
       ++ builtins.concatLists (map (record:
@@ -99,11 +105,18 @@ in
           schema = "aos.module.documentation";
           inherit scope system;
           packages = builtins.attrValues (builtins.foldl' (result: artifact: let
-            identity = releaseMetadata.${artifact.name} or (artifactLib.releaseIdentity artifact);
+            key = releaseKey artifact;
+            hasReleaseForName = builtins.any (identity: identity.name == artifact.name) releaseIdentities;
+            identity =
+              if releaseMetadata ? ${key}
+              then releaseMetadata.${key}
+              else if hasReleaseForName
+              then throw "Package '${artifact.name}' has conflicting documentation identities."
+              else artifactLib.releaseIdentity artifact;
           in
-            if identity.version != artifact.version || (result ? ${artifact.name} && result.${artifact.name} != identity)
+            if identity.version != artifact.version || (result ? ${key} && result.${key} != identity)
             then throw "Package '${artifact.name}' has conflicting documentation identities."
-            else result // {${artifact.name} = identity;}) {}
+            else result // {${key} = identity;}) {}
           (packageArtifacts ++ builtins.map (record: record.artifacts.package) records));
           options = declarations;
           abilities = documentation.abilities evaluated.config.aos.abilities;

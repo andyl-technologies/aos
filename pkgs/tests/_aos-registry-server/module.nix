@@ -23,6 +23,18 @@
     ignore_failure = false;
   };
   selfCommand = entryPoint: arguments: command package entryPoint arguments;
+  hasServerRegistryIdentity =
+    (config.aos.abilities ? identity)
+    && (config.aos.abilities.identity.operations.principal.effects ? server-registry)
+    && (config.aos.abilities.identity.operations.group.effects ? server-registry);
+  servicePrincipal =
+    if hasServerRegistryIdentity
+    then config.aos.abilities.identity.operations.principal.effects.server-registry.outputs.name
+    else "aos-gitd";
+  serviceGroup =
+    if hasServerRegistryIdentity
+    then config.aos.abilities.identity.operations.group.effects.server-registry.outputs.name
+    else "aos-gitd";
   serviceFor = name: lifecycle: features:
     {
       service = name;
@@ -44,8 +56,10 @@
         }
         // lifecycle;
       identity = {
+        principal = servicePrincipal;
+        primary_group = serviceGroup;
         supplementary_groups = [];
-        ephemeral = true;
+        ephemeral = false;
         file_creation_mask = "0022";
       };
       isolation = {
@@ -62,6 +76,7 @@
     }
     // features;
 
+  registryRootStorage = config.aos.abilities.filesystem.operations.persistentAllocate.effects.registry-root;
   registryStorage = config.aos.abilities.filesystem.operations.persistentAllocate.effects.registry-storage;
   cacheStorage = config.aos.abilities.filesystem.operations.persistentAllocate.effects.registry-cache;
   storeStorage = config.aos.abilities.filesystem.operations.persistentAllocate.effects.registry-store;
@@ -76,7 +91,7 @@
   files = config.aos.abilities.configuration.operations.file.effects;
 
   gitService =
-    serviceFor "git" {
+    serviceFor "aos-registry-server-gitd" {
       description = "Git daemon serving AOS registries";
       execution_model = "foreground";
       start = [
@@ -85,6 +100,9 @@
         ])
       ];
     } {
+      activationAfter = [
+        registryStorage.outputs.resource
+      ];
       activationInputs = [files.registry-git-env-file.outputs.resource];
       dependencies.prerequisites = [
         ingress.outputs.resource
@@ -105,7 +123,7 @@
       ];
     };
   cacheService =
-    serviceFor "cache" {
+    serviceFor "aos-registry-server-cache" {
       description = "AOS binary cache server";
       execution_model = "foreground";
       pre_start = [(selfCommand "bin/aos-registry-server-init-db" [storePath])];
@@ -117,6 +135,11 @@
         ])
       ];
     } {
+      activationAfter = [
+        cacheStorage.outputs.resource
+        storeStorage.outputs.resource
+        runtimeStorage.outputs.resource
+      ];
       activationInputs = [
         files.registry-cache-env-file.outputs.resource
         files.serve-configuration.outputs.resource
@@ -252,6 +275,17 @@ in {
         "aos-registry-server.cache" = cacheService // {enable = cfg.enable && cfg.cache.enable;};
       };
     }
+    (lib.mkIf (cfg.enable && (cfg.git.enable || cfg.cache.enable)) {
+      aos.abilities.filesystem.operations.persistentAllocate.effects.registry-root = {
+        lifetime = "persistent";
+        input = {
+          path = "/var/lib/aos-registry-server";
+          mode = "0755";
+          owner = servicePrincipal;
+          group = serviceGroup;
+        };
+      };
+    })
     (lib.mkIf (cfg.enable && cfg.git.enable) {
       aos.networkPolicy = {
         enable = true;
@@ -267,6 +301,9 @@ in {
         input = {
           path = "/var/lib/aos-registry-server/registries";
           mode = "0755";
+          parentResource = registryRootStorage.outputs.resource;
+          owner = servicePrincipal;
+          group = serviceGroup;
         };
       };
       aos.abilities.configuration.operations.file.effects.registry-git-env-file.input = {
@@ -300,6 +337,9 @@ in {
             input = {
               path = "/var/lib/aos-registry-server/cache";
               mode = "0755";
+              parentResource = registryRootStorage.outputs.resource;
+              owner = servicePrincipal;
+              group = serviceGroup;
             };
           };
           registry-store = {
@@ -307,12 +347,17 @@ in {
             input = {
               path = "/var/lib/aos-registry-server/store-root";
               mode = "0755";
+              parentResource = registryRootStorage.outputs.resource;
+              owner = servicePrincipal;
+              group = serviceGroup;
             };
           };
         };
         directory.effects.registry-runtime.input = {
           path = "/run/aos-registry-server";
           mode = "0755";
+          owner = servicePrincipal;
+          group = serviceGroup;
         };
         view.effects.registry-bootstrap-socket.input = {
           sourcePath = runtimePath;
@@ -327,21 +372,23 @@ in {
       aos.abilities.configuration.operations.file.effects."serve-configuration".input = {
         path = "/run/aos/fixtures/serve-configuration";
         fragments = [
-          (literal ''
-            listen = "${cfg.cache.listenAddress}:${builtins.toString cfg.cache.port}"
+          (
+            literal ''
+              listen = "${cfg.cache.listenAddress}:${builtins.toString cfg.cache.port}"
+              store_dir = "/nix/store"
 
-            [[views]]
-            name = "default"
-            anonymous_read = ${
-              if cfg.cache.anonymousRead
-              then "true"
-              else "false"
-            }
-            max_concurrent_builds = ${builtins.toString cfg.cache.maxConcurrentBuilds}
+              [[views]]
+              name = "default"
+              anonymous_read = ${
+                if cfg.cache.anonymousRead
+                then "true"
+                else "false"
+              }
+              max_concurrent_builds = ${builtins.toString cfg.cache.maxConcurrentBuilds}
 
-            [bootstrap]
-            socket = "
-          '')
+              [bootstrap]
+              socket = "''
+          )
           (executionPath bootstrapSocket)
           (literal ''
             "
