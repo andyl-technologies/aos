@@ -192,6 +192,45 @@ pub struct DirectInlineReplyEnvelope {
     pub reply: DirectInlineLogicalReply,
 }
 
+impl DirectInlineRequestEnvelope {
+    /// Checks the authenticated private transport against the signed context.
+    ///
+    /// The Worker forwards the original public method, path and authority with
+    /// the private phase header. Each must equal the signed context and the
+    /// signed request arm, so a phase header cannot select another arm. Item
+    /// counts are bounded before any SQL read.
+    ///
+    /// # Errors
+    /// Returns an error for another method, path, authority or phase, or an
+    /// empty or oversized item list.
+    pub fn validate_transport(
+        &self,
+        method: &str,
+        path: &str,
+        authority: &str,
+        phase: &str,
+    ) -> Result<()> {
+        validate_inline_context(&self.context)?;
+        ensure!(
+            self.context.public_method == method
+                && self.context.public_path == path
+                && self.context.public_authority == authority
+                && self.request.phase() == phase,
+            "inline transport phase mismatch"
+        );
+        let items = match &self.request {
+            DirectInlineLogicalRequest::Authorize { intents } => {
+                (1..=MAX_DIRECT_INLINE_ITEMS).contains(&intents.len())
+            }
+            DirectInlineLogicalRequest::Commit { receipts } => {
+                (1..=MAX_DIRECT_INLINE_ITEMS * MAX_DIRECT_PLACEMENTS).contains(&receipts.len())
+            }
+        };
+        ensure!(items, "inline item count outside bounds");
+        Ok(())
+    }
+}
+
 impl DirectInlineCondition {
     /// Checks the condition's closed shape.
     ///

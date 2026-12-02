@@ -14,6 +14,7 @@ pub(super) mod plan_scope;
 mod provenance;
 mod publication;
 pub use provenance::{validate_direct_presence_provenance, DirectPresenceProvenance};
+pub(crate) use publication::DirectPublicationCopy;
 
 impl Database {
     /// Resolves the current placement-local immutable writer revision.

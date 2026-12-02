@@ -29,11 +29,13 @@ mod tests;
 mod abort;
 mod baseline;
 mod commit;
+mod inline;
 mod load;
 
 pub use baseline::DirectBaselineRetention;
-pub use commit::DirectCommit;
 use commit::validate_final_guards;
+pub use commit::DirectCommit;
+pub use inline::*;
 
 /// Canonical SQL owner resolved by current target authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]

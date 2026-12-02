@@ -20,6 +20,8 @@ use aos_hub_model::auth::jwt::AUTHORIZATION_CLAIMS_VERSION;
 use aos_hub_model::domain::Permission;
 use aos_hub_model::domain::Principal;
 
+#[path = "concurrency_tests/inline_pointers.rs"]
+mod inline_pointers;
 #[path = "concurrency_tests/pointer_groups.rs"]
 mod pointer_groups;
 #[path = "concurrency_tests/progress.rs"]
@@ -703,6 +705,23 @@ async fn admit_publication_object(
     cache: &DirectUploadSessionRecord,
     target: PublicationObject<'_>,
 ) -> DirectUploadSessionRecord {
+    let admission = publication_admission(cache, target);
+    db.admit_direct_upload(
+        "deployment",
+        &admission,
+        "registry:00000000000000000000000000000001",
+        &DirectSqlOwner::Publication,
+        10,
+    )
+    .await
+    .unwrap()
+}
+
+/// Builds the admission of `target` with the external writer fixture.
+fn publication_admission(
+    cache: &DirectUploadSessionRecord,
+    target: PublicationObject<'_>,
+) -> DirectUploadAdmission {
     let mut admission = cache.admission.clone();
     admission.session_id = target.session_id.into();
     admission.intent.client_operation_id = target.operation_id;
@@ -730,15 +749,7 @@ async fn admit_publication_object(
         cohort.admitted_prefix = "registry".into();
     }
     admission.logical_fingerprint = admission.fingerprint("deployment").unwrap();
-    db.admit_direct_upload(
-        "deployment",
-        &admission,
-        "registry:00000000000000000000000000000001",
-        &DirectSqlOwner::Publication,
-        10,
-    )
-    .await
-    .unwrap()
+    admission
 }
 
 /// A publication original staged with matching positive final receipts.

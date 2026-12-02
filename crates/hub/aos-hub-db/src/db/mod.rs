@@ -548,6 +548,7 @@ pub fn portable_relational_id(incarnation: uuid::Uuid) -> i64 {
 /// authentication evidence, membership incarnations, browser binding, flow retention,
 /// and indexed documentation lookup. Versions 26 and 27 append non-reusable
 /// topology binding ids and OCI deletion rows without a derived digest column.
+/// Version 28 appends retained inline Visibility pointer originals.
 pub const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("002-r2-gc-incarnation.sql"),
@@ -576,13 +577,14 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migration-0017-native-documentation-lookup.sql"),
     include_str!("migration-0018-binding-id-tombstones.sql"),
     include_str!("migration-0019-oci-deletion-evidence-fields.sql"),
+    include_str!("migration-0020-direct-inline-objects.sql"),
 ];
 
 /// Identifies the production migration lineage independently of its version.
 ///
 /// Historical development ledgers are incompatible even when their integer
 /// version happens to match a production migration.
-pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/27";
+pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/28";
 
 /// Returns every migration's individual SQL statements, in order.
 ///
@@ -2132,7 +2134,8 @@ pub fn snapshot_schema_identity(generation: usize) -> Result<&'static str> {
         13 => Ok(SNAPSHOT_SCHEMA_IDENTITY_13),
         16 => Ok("aos-hub/canonical-serving/16"),
         25 => Ok("aos-hub/canonical-serving/25"),
-        27 => Ok(SCHEMA_IDENTITY),
+        27 => Ok("aos-hub/canonical-serving/27"),
+        28 => Ok(SCHEMA_IDENTITY),
         _ => anyhow::bail!("unsupported snapshot schema generation"),
     }
 }

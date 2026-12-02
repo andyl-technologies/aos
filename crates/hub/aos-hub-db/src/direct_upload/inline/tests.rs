@@ -162,3 +162,45 @@ fn envelopes_are_signed_correlated_and_path_bound() {
     staged.context.public_path = "/aos.hub.v1.DirectUploadService/BeginBatch".into();
     assert!(sign_direct_inline_request(&storage, &staged).is_err());
 }
+
+#[test]
+fn transport_binds_method_path_authority_phase_and_item_bounds() {
+    let mut context = context("PublishInlineBatch");
+    context.public_path = DIRECT_INLINE_PUBLIC_PATH.into();
+    let authority = context.public_authority.clone();
+    let mut envelope = DirectInlineRequestEnvelope {
+        context,
+        request: DirectInlineLogicalRequest::Authorize {
+            intents: vec![admission().intent],
+        },
+    };
+    let check = |envelope: &DirectInlineRequestEnvelope, path: &str, phase: &str| {
+        envelope.validate_transport("POST", path, &authority, phase)
+    };
+
+    assert!(check(&envelope, DIRECT_INLINE_PUBLIC_PATH, "inline-authorize").is_ok());
+    assert!(check(&envelope, DIRECT_INLINE_PUBLIC_PATH, "inline-commit").is_err());
+    assert!(check(
+        &envelope,
+        "/aos.hub.v1.DirectUploadService/BeginBatch",
+        "inline-authorize"
+    )
+    .is_err());
+    assert!(envelope
+        .validate_transport(
+            "POST",
+            DIRECT_INLINE_PUBLIC_PATH,
+            "other.test",
+            "inline-authorize"
+        )
+        .is_err());
+
+    envelope.request = DirectInlineLogicalRequest::Authorize {
+        intents: vec![admission().intent; MAX_DIRECT_INLINE_ITEMS + 1],
+    };
+    assert!(check(&envelope, DIRECT_INLINE_PUBLIC_PATH, "inline-authorize").is_err());
+    envelope.request = DirectInlineLogicalRequest::Commit {
+        receipts: Vec::new(),
+    };
+    assert!(check(&envelope, DIRECT_INLINE_PUBLIC_PATH, "inline-commit").is_err());
+}
