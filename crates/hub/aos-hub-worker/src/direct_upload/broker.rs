@@ -33,9 +33,17 @@ pub(crate) async fn fetch(mut request: Request, env: &Env) -> worker::Result<Res
             worker::console_error!("direct_upload_begin_reply_expired_before_effects");
             Response::error("direct upload control unavailable", 503)
         }
-        Err(_) => {
-            worker::console_error!("direct_upload_request_refused");
-            Response::error("direct upload control unavailable", 409)
+        Err(error) => {
+            // An unanswered Native exchange settled nothing; the client replays
+            // the same retained operation instead of stopping for reconciliation.
+            let status = control::public_refusal_status(&error);
+            let reason = if status == 503 {
+                "native_unavailable"
+            } else {
+                "other"
+            };
+            worker::console_error!("direct_upload_request_refused reason={reason}");
+            Response::error("direct upload control unavailable", status)
         }
     }
 }
@@ -672,10 +680,7 @@ impl Transport for WorkerTransport<'_> {
             ))));
         let internal = Request::new_with_init(self.request.url()?.as_str(), &init)?;
         let response = crate::hybrid::proxy_upload_phase(internal, self.env, phase).await?;
-        ensure!(
-            response.status_code() == 200,
-            "direct Native logical authorization refused"
-        );
+        control::native_reply_status(response.status_code())?;
         let signature = response
             .headers()
             .get(DIRECT_LOGICAL_SIGNATURE_HEADER)?

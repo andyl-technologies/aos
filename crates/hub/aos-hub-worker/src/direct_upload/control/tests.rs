@@ -166,3 +166,78 @@ async fn expired_unauthenticated_or_changed_context_reply_never_becomes_retryabl
         assert_eq!(transport.calls.get(), 1);
     }
 }
+
+/// Answers every exchange with one fixed origin status, like the Worker proxy.
+struct OriginStatus(u16);
+
+#[async_trait(?Send)]
+impl Transport for OriginStatus {
+    async fn post(&self, _: &str, _: SignedDirectControl) -> Result<SignedDirectControl> {
+        native_reply_status(self.0)?;
+        anyhow::bail!("fixture answers only refusals")
+    }
+}
+
+#[tokio::test]
+async fn unanswered_native_exchange_is_a_retryable_public_failure() {
+    for status in [429, 500, 502, 503, 504] {
+        let key = StorageWorkKey::new([7; 32]).unwrap();
+
+        let error = exchange(
+            &OriginStatus(status),
+            &key,
+            &context(100, "aa"),
+            admission(),
+            || Ok(100),
+        )
+        .await
+        .err()
+        .unwrap();
+
+        assert_eq!(public_refusal_status(&error), 503, "origin status {status}");
+        assert_eq!(
+            super::super::batches::item_error("item", &error).code,
+            DirectItemErrorCode::Unavailable,
+            "an unanswered exchange settled nothing and never blocks an item"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_refusals_and_unauthenticated_replies_remain_conflicts() {
+    for status in [400, 403, 409, 412] {
+        let key = StorageWorkKey::new([7; 32]).unwrap();
+
+        let error = exchange(
+            &OriginStatus(status),
+            &key,
+            &context(100, "aa"),
+            admission(),
+            || Ok(100),
+        )
+        .await
+        .err()
+        .unwrap();
+
+        assert_eq!(public_refusal_status(&error), 409, "origin status {status}");
+    }
+
+    let clock = Rc::new(Cell::new(100));
+    let forged = NativeReply {
+        clock: Rc::clone(&clock),
+        elapsed: 0,
+        wrong_key: true,
+        changed_context: false,
+        calls: Cell::new(0),
+    };
+    let key = StorageWorkKey::new([7; 32]).unwrap();
+
+    let error = exchange(&forged, &key, &context(100, "aa"), admission(), || {
+        Ok(clock.get())
+    })
+    .await
+    .err()
+    .unwrap();
+
+    assert_eq!(public_refusal_status(&error), 409);
+}
