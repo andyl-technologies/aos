@@ -160,7 +160,15 @@ async fn actual_process_lock_reviewed_successor_and_sigkill_preserve_cold_refusa
     let mut process = IssuerProcess::start(&config_path, None);
     assert!(journal.inspect_clock_session(&policy()).is_err());
     assert!(AuthorityServer::open(&configuration).is_err());
+    // Clean SIGTERM persists a single-use clean-shutdown marker so routine
+    // restarts resume automatically without offline recovery.
     process.stop(true);
+    let mut restarted = IssuerProcess::start(&config_path, None);
+    assert!(journal.inspect_clock_session(&policy()).is_err());
+    assert!(AuthorityServer::open(&configuration).is_err());
+    // Unclean SIGKILL leaves no clean-shutdown marker and fails closed into
+    // the 3-step manual signed offline recovery ceremony.
+    restarted.stop(false);
     assert!(AuthorityServer::open(&configuration).is_err());
     let after_stop = journal.load().unwrap();
     assert_eq!(after_stop.publication, original.publication);

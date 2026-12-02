@@ -950,6 +950,8 @@ async fn spawn_hub(workspace: &Path, trust_key: &str) -> Result<RunningHub> {
         route_reservation_keyring: None,
         container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
         release_evidence: None,
+        maintenance_jobs: None,
+        supervisor: None,
     });
     let observations = Arc::new(Mutex::new(Vec::new()));
     let git_surface = surface.clone();

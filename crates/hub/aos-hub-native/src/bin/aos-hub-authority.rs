@@ -79,6 +79,22 @@ enum Operation {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Print the deterministic journal UUID for an authority configuration.
+    JournalUuid {
+        /// Read exact installation configuration.
+        #[arg(long)]
+        configuration: PathBuf,
+    },
+    /// Explicitly rebind a migrated journal file to its new filesystem
+    /// `(st_dev, st_ino)` after disk or host migration.
+    RebindJournal {
+        /// Read exact installation configuration pointing at the migrated journal file.
+        #[arg(long)]
+        configuration: PathBuf,
+        /// Expected deterministic journal UUID verifying installation identity.
+        #[arg(long)]
+        expected_journal_uuid: String,
+    },
 }
 
 #[tokio::main]
@@ -145,6 +161,22 @@ async fn main() -> Result<()> {
                 &review,
                 &output,
             )?;
+        }
+        Operation::JournalUuid { configuration } => {
+            let configuration = AuthorityConfiguration::read(&configuration)
+                .context("loading explicit authority configuration")?;
+            println!("{}", configuration.journal_uuid()?);
+        }
+        Operation::RebindJournal {
+            configuration,
+            expected_journal_uuid,
+        } => {
+            let configuration = AuthorityConfiguration::read(&configuration)
+                .context("loading explicit authority configuration")?;
+            let record = configuration
+                .rebind_journal(&expected_journal_uuid)
+                .context("rebinding migrated private authority journal")?;
+            println!("{}", serde_json::to_string_pretty(&record)?);
         }
     }
     Ok(())

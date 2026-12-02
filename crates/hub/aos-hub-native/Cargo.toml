@@ -118,5 +118,9 @@ path = "src/bin/aos-hub-direct-review.rs"
 name = "aos-hub-provider-conformance"
 path = "src/bin/aos-hub-provider-conformance.rs"
 
+[[bin]]
+name = "aos-hub-provider-readback"
+path = "src/bin/aos-hub-provider-readback.rs"
+
 [package.metadata.aos]
 test_source_inputs = ["tests/vm/hub-native-operations.nix"]

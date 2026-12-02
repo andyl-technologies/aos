@@ -241,4 +241,34 @@ impl AuthorityConfiguration {
         );
         Ok(journal)
     }
+
+    /// Returns the deterministic journal UUID derived from this configuration's
+    /// immutable [`IssuerInstallation`].
+    ///
+    /// # Errors
+    /// Returns an error if the installation fails validation or encoding.
+    pub fn journal_uuid(&self) -> Result<String> {
+        self.validate()?;
+        crate::authority_journal::recovery::journal_uuid(&self.installation)
+    }
+
+    /// Explicitly rebinds a migrated journal file to its new filesystem
+    /// `(st_dev, st_ino)` after verifying `expected_uuid` against the
+    /// journal's immutable `installation_marker`.
+    ///
+    /// # Errors
+    /// Returns an error for active owners, UUID/installation mismatch, or
+    /// insecure/unavailable files.
+    pub fn rebind_journal(
+        &self,
+        expected_uuid: &str,
+    ) -> Result<crate::authority_journal::recovery::JournalRebindRecord> {
+        self.validate()?;
+        AuthorityJournal::rebind_journal(
+            &self.journal_file,
+            &self.boundary(),
+            self.installation.clone(),
+            expected_uuid,
+        )
+    }
 }

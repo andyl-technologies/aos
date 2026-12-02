@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "aos-hub-direct-review")]
+#[command(name = "aos-hub-direct-review", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

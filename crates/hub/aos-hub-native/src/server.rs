@@ -120,6 +120,10 @@ pub struct AppState {
     /// Deployment-owned release receipt authority.
     pub release_evidence:
         Option<Arc<dyn aos_hub_service::release_receipt_signer::ReleaseEvidenceAuthority>>,
+    /// Background task supervisor inspected by `/healthz` and `/-/health`.
+    pub supervisor: Option<Arc<crate::supervisor::TaskSupervisor>>,
+    /// In-process maintenance job queue backing `TriggerInstanceMaintenance`.
+    pub maintenance_jobs: Option<Arc<dyn aos_hub_service::jobs::Queue>>,
 }
 
 impl AppState {
@@ -162,6 +166,8 @@ impl AppState {
             route_reservation_keyring: None,
             container_rollout: aos_hub_service::container_rollout::ContainerRollout::default(),
             release_evidence: None,
+            supervisor: None,
+            maintenance_jobs: None,
         }
     }
 
@@ -668,6 +674,9 @@ async fn router_with_ports(
     if let Some(authority) = &state.release_evidence {
         rpc_service = rpc_service.with_release_evidence(Arc::clone(authority));
     }
+    if let Some(queue) = &state.maintenance_jobs {
+        rpc_service = rpc_service.with_maintenance_jobs(Arc::clone(queue));
+    }
     let rpc_service = Arc::new(rpc_service);
     let native_direct = if !hybrid_delivery {
         let maximum_parallel = std::env::var("HUB_NATIVE_VERIFY_CONCURRENCY")
@@ -989,23 +998,33 @@ async fn inject_client_ip(
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {
-    match state.db.list_registries().await {
-        Ok(regs) => {
-            let body = format!("ok ({} registries)\n", regs.len());
-            let evidence = aos_hub_db::application_body_observation::produced_evidence(
-                body.as_bytes(),
-                "health_registry_count",
-                include_bytes!("server.rs"),
-                "current_sql_registry_count",
-            );
-            let mut response = (StatusCode::OK, body).into_response();
-            if let Some(evidence) = evidence {
-                response.extensions_mut().insert(evidence);
-            }
-            response
-        }
-        Err(err) => internal(err),
+    if let Err(err) = state.db.ping().await {
+        return internal(err);
     }
+    let body = if let Some(supervisor) = &state.supervisor {
+        let report = supervisor.health(aos_hub_model::clock::now_unix_secs());
+        if !report.healthy {
+            let body = format!(
+                "degraded (unhealthy tasks: {})\n",
+                report.unhealthy_tasks.join(", ")
+            );
+            return (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+        }
+        format!("ok ({} tasks)\n", report.total_tasks)
+    } else {
+        "ok\n".to_string()
+    };
+    let evidence = aos_hub_db::application_body_observation::produced_evidence(
+        body.as_bytes(),
+        "health_db_ping",
+        include_bytes!("server.rs"),
+        "lightweight_sql_ping_and_supervisor_liveness",
+    );
+    let mut response = (StatusCode::OK, body).into_response();
+    if let Some(evidence) = evidence {
+        response.extensions_mut().insert(evidence);
+    }
+    response
 }
 
 async fn deployment_identity(State(state): State<Arc<AppState>>) -> Response {
@@ -1552,7 +1571,7 @@ mod hybrid_ingress_tests {
             let body = axum::body::to_bytes(response.into_body(), 1024)
                 .await
                 .unwrap();
-            assert_eq!(body.as_ref(), b"ok (0 registries)\n");
+            assert_eq!(body.as_ref(), b"ok\n");
         }
 
         let unsigned = axum::http::Request::builder()

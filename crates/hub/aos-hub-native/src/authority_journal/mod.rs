@@ -13,13 +13,16 @@
 //! ```
 //!
 //! Actual SQLite transactions serialize lease issuance with publication/denial.
-//! Acknowledgment follows an EXTRA-synchronous commit (stronger than FULL).
+//! A persistent SQLite connection in WAL mode with `synchronous = FULL`
+//! handles RPCs without reopening the database per request, running
+//! `PRAGMA quick_check` on open and periodically thereafter.
 //! Cancellation or lost acknowledgment cannot undo a possibly committed write.
 //! Operators must preserve the complete file and immutable installation identity;
-//! rollback restoration or copying a used installation into a fresh namespace
-//! is unsupported. File existence alone proves no provider/namespace novelty.
+//! disk/host migrations require an explicit operator `rebind-journal` step bound
+//! to the journal UUID. File existence alone proves no provider/namespace novelty.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use aos_hub_db::storage_authority::control::StorageAuthorityDeniedTransition;
@@ -55,17 +58,28 @@ pub struct HubDataBoundary {
     pub hub_sqlite_file: Option<PathBuf>,
 }
 
-/// Existing private per-authority SQLite installation, with no cached head.
+/// Existing private per-authority SQLite installation, with a persistent WAL
+/// connection and no cached head.
 ///
-/// Clones retain only immutable coordinates and file identity. Every operation
-/// reloads and validates actual SQLite state; the complete expected journal is
-/// compared inside the write transaction. The future separate authority process
-/// must independently verify publication provenance and confine issuer keys.
-#[derive(Debug, Clone)]
+/// Clones share the underlying persistent SQLite connection handle while
+/// retaining immutable coordinates and file identity. Every operation reads
+/// and validates actual SQLite state; the complete expected journal is
+/// compared inside the write transaction.
+#[derive(Clone)]
 pub struct AuthorityJournal {
     file: filesystem::PrivateFile,
     marker: IssuerInstallation,
     observation: Option<crate::authority_server::observation::Observation>,
+    connection: Arc<Mutex<sqlite::CachedConnection>>,
+}
+
+impl std::fmt::Debug for AuthorityJournal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorityJournal")
+            .field("file", &self.file)
+            .field("marker", &self.marker)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AuthorityJournal {
@@ -77,6 +91,7 @@ impl AuthorityJournal {
             file: self.file.clone(),
             marker: self.marker.clone(),
             observation,
+            connection: Arc::clone(&self.connection),
         }
     }
 
@@ -161,6 +176,7 @@ impl AuthorityJournal {
             file,
             marker,
             observation: None,
+            connection: Arc::new(Mutex::new(sqlite::CachedConnection::default())),
         };
         match recovery {
             Some(policy) => sqlite::initialize_with_policy(&adapter, &snapshot, Some(policy))?,
@@ -185,6 +201,7 @@ impl AuthorityJournal {
             file: filesystem::PrivateFile::existing(path, boundary)?,
             marker: expected,
             observation: None,
+            connection: Arc::new(Mutex::new(sqlite::CachedConnection::default())),
         };
         adapter.load()?;
         Ok(adapter)
@@ -209,11 +226,42 @@ impl AuthorityJournal {
             file: filesystem::PrivateFile::existing(path, boundary)?,
             marker: expected,
             observation: None,
+            connection: Arc::new(Mutex::new(sqlite::CachedConnection::default())),
         };
         let _lock = adapter.file.lock_exclusive()?;
         adapter.load()?;
         adapter.verify_recovery_policy(Some(policy))?;
         Ok(adapter)
+    }
+
+    /// Explicitly rebinds a migrated journal file to its new filesystem
+    /// `(st_dev, st_ino)` after verifying its immutable installation identity
+    /// and deterministic journal UUID.
+    ///
+    /// # Errors
+    /// Returns an error if the journal is currently locked by an active
+    /// process, does not match `expected` or `expected_uuid`, or cannot write
+    /// its owner-private `.rebind` attestation sidecar.
+    pub fn rebind_journal(
+        path: &Path,
+        boundary: &HubDataBoundary,
+        expected: IssuerInstallation,
+        expected_uuid: &str,
+    ) -> Result<recovery::JournalRebindRecord> {
+        expected.validate()?;
+        let computed_uuid = recovery::journal_uuid(&expected)?;
+        anyhow::ensure!(
+            computed_uuid == expected_uuid,
+            "expected journal UUID does not match configured installation"
+        );
+        let adapter = Self {
+            file: filesystem::PrivateFile::existing(path, boundary)?,
+            marker: expected,
+            observation: None,
+            connection: Arc::new(Mutex::new(sqlite::CachedConnection::default())),
+        };
+        let _lock = adapter.file.lock_exclusive()?;
+        sqlite::recovery::rebind(&adapter, expected_uuid)
     }
 
     /// Reloads a complete validated current snapshot from the actual file.
@@ -271,9 +319,8 @@ impl AuthorityJournal {
                 receipt.review.plan.successor_session.clone()
             }
             None => {
-                let session = hex::encode(random);
-                sqlite::begin_clock_session(self, &session)?;
-                session
+                let candidate = hex::encode(random);
+                sqlite::begin_or_resume_clock_session(self, &candidate)?
             }
         };
         Ok(AuthorityClockSession {
@@ -413,5 +460,19 @@ impl AuthorityClockSession {
     /// permanently retained unresolved-session marker.
     pub fn retain_ceiling(&self, clock: LeaseClock) -> Result<LeaseClock> {
         sqlite::observe_clock(&self.journal, &self.session, clock)
+    }
+
+    /// Flushes WAL state and persists a single-use clean-shutdown attestation
+    /// bound to this active session, head, floor, and ceiling.
+    ///
+    /// Called only after an orderly `SIGTERM`/`SIGINT` drain when clock
+    /// continuity remained intact so routine restarts resume automatically
+    /// without manual offline recovery.
+    ///
+    /// # Errors
+    /// Returns an error if the session no longer matches, WAL checkpointing
+    /// fails, or the owner-private clean-shutdown marker cannot be synced.
+    pub fn mark_clean_shutdown(&self) -> Result<()> {
+        sqlite::mark_clean_shutdown(&self.journal, &self.session)
     }
 }
