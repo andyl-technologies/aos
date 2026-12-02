@@ -370,6 +370,9 @@ pub enum RegistryCommand {
         command: ChangeCommand,
     },
     /// Static Nix-cache operations
+    #[command(
+        after_help = "Related commands:\n  aos cache      Push or pull Nix store closures to/from a binary cache URL\n  aos hub cache  Inspect or administer Hub-hosted cache entries and origins"
+    )]
     Cache {
         /// The cache operation to run
         #[command(subcommand)]
@@ -850,7 +853,7 @@ pub enum ChangeCommand {
     },
 }
 
-/// `store/` realisation-graph subcommands (RFC-0005).
+/// `store/` realisation-graph subcommands.
 #[derive(Subcommand)]
 pub enum StoreCommand {
     /// Bless a store path's local content (whole closure) into the graph
@@ -989,7 +992,7 @@ pub enum CacheCommand {
 
 /// Static web-surface subcommands.
 ///
-/// The web surface is RFC-0004's on-CDN, no-JS browse tier: a registry
+/// The web surface is the registry's on-CDN, no-JS browse tier: a registry
 /// serves content-bearing `index.html`, JSON snapshots under `web/`, and
 /// `browse/<name>.html` pages from its own bucket, with zero hub in the
 /// serving path. `apr web generate` is the producer-side analogue of
@@ -1155,8 +1158,8 @@ pub struct CacheUploadAuthArgs {
     /// Use a new direct upload run while preserving prior journals
     #[arg(long)]
     pub new_direct_upload_run: bool,
-    /// AOS provisioning token (AOS_TOKEN env)
-    #[arg(long, env = "AOS_TOKEN")]
+    /// AOS provisioning token (AOS_CACHE_TOKEN or AOS_TOKEN env)
+    #[arg(long, env = "AOS_CACHE_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     /// AOS cache view (default: "default", AOS_VIEW env)
     #[arg(long, env = "AOS_VIEW")]
@@ -1165,7 +1168,7 @@ pub struct CacheUploadAuthArgs {
     #[arg(long)]
     pub http_user: Option<String>,
     /// Basic auth password (AOS_HTTP_PASSWORD env)
-    #[arg(long, env = "AOS_HTTP_PASSWORD")]
+    #[arg(long, env = "AOS_HTTP_PASSWORD", hide_env_values = true)]
     pub http_password: Option<String>,
     /// Arbitrary HTTP header (repeatable, e.g. "Authorization: Bearer ...")
     #[arg(long)]
@@ -1183,7 +1186,7 @@ pub struct CacheUploadAuthArgs {
     #[arg(long)]
     pub ssh_key: Option<String>,
     /// SSH password (AOS_SSH_PASSWORD env)
-    #[arg(long, env = "AOS_SSH_PASSWORD")]
+    #[arg(long, env = "AOS_SSH_PASSWORD", hide_env_values = true)]
     pub ssh_password: Option<String>,
     /// Prompt for SSH password interactively
     #[arg(long)]
@@ -1234,8 +1237,12 @@ impl CacheUploadAuthArgs {
             }
             auth.direct_upload.new_run = self.new_direct_upload_run;
         }
-        if let Some(token) = &self.token {
-            auth.token = Some(token.clone());
+        let resolved_token = self
+            .token
+            .clone()
+            .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+        if let Some(token) = resolved_token {
+            auth.token = Some(token);
         }
         if let Some(view) = &self.view {
             auth.view = view.clone();

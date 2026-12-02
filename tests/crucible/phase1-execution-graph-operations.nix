@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.executionGraphOperations",
-  taskIds ? ["T-EXEC-13"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -10,7 +9,7 @@
   model = import ./_crucible-model-source.nix {inherit lib;};
   crateRoot = import ./_crucible-tests-source.nix {inherit lib;};
   defaultChecks = builtins.readFile ./default.nix;
-  rfc = builtins.readFile ../../docs/rfcs/0010-crucible/05-execution-model.md;
+  executionModelDoc = builtins.readFile ../../docs/engineering/crucible/execution-model.md;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -101,10 +100,10 @@
         needle = "executionGraphOperations = import ./phase1-execution-graph-operations.nix";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/05-execution-model.md" rfc [
+    ++ failuresFor "docs/engineering/crucible/execution-model.md" executionModelDoc [
       {
-        label = "T-EXEC-13 completion note";
-        needle = "Completed by `crates/crucible/crucible-engine/src/model.rs`: `TemporalGraph::save_checkpoint`";
+        label = "save operation entry point";
+        needle = "`TemporalGraph::save_checkpoint`";
       }
     ];
 in
@@ -177,7 +176,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             save=fat-checkpoint-keyed-by-configuration-id
             replay=on-demand-thin-replay-oracle
             search=frontier-step-enumeration

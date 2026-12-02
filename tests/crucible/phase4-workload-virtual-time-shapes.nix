@@ -2,18 +2,15 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.workloadVirtualTimeShapes",
-  taskIds ? ["T-WL-5"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  workloadDoc = builtins.readFile ../../docs/rfcs/0010-crucible/33-examples-and-workloads.md;
+  workloadsDoc = builtins.readFile ../../docs/engineering/crucible/workloads.md;
   engineModel = import ./_crucible-model-source.nix {inherit lib;};
   engineLib = builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs;
   loadPatternTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/workload_load_patterns.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -25,18 +22,14 @@
   ];
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/33-examples-and-workloads.md" workloadDoc [
+    failuresFor "docs/engineering/crucible/workloads.md" workloadsDoc [
       {
-        label = "T-WL-5 completion note";
-        needle = "Completed by `checks.crucible.phase4.workloadVirtualTimeShapes`";
-      }
-      {
-        label = "WL-8 virtual time requirement";
-        needle = "derive its variation from **virtual time**";
+        label = "virtual time variation requirement";
+        needle = "derive their variation from virtual time";
       }
       {
         label = "no host wall clock requirement";
-        needle = "never from host";
+        needle = "`WORKLOAD_HOST_WALL_CLOCK_LOAD_SHAPES_ALLOWED` is `false`";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" engineModel [
@@ -161,10 +154,6 @@
         label = "phase4 workload virtual-time shapes attr path";
         needle = "checks.crucible.phase4.workloadVirtualTimeShapes";
       }
-      {
-        label = "phase4 workload virtual-time shapes task id";
-        needle = "taskIds = [\"T-WL-5\"]";
-      }
     ];
 in
   if failures != []
@@ -274,7 +263,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             time_source=virtual_time
             host_wall_clock_load_shapes=false
             spike_reproducible=true

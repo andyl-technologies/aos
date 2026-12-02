@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.eventLogTracingBridge",
-  taskIds ? ["T-OBS-12"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -19,20 +18,15 @@
   };
   bridge = builtins.readFile ../../crates/crucible/crucible-engine/src/tracing_bridge.rs;
   bridgeTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/event_log_tracing_bridge.rs;
-  observabilityDoc = builtins.readFile ../../docs/rfcs/0010-crucible/19-observability-event-log.md;
+  eventLogDoc = builtins.readFile ../../docs/engineering/crucible/event-log.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/19-observability-event-log.md" observabilityDoc [
+    failuresFor "docs/engineering/crucible/event-log.md" eventLogDoc [
       {
-        label = "T-OBS-12 completion note";
-        needle = "Completed by `checks.crucible.phase4.eventLogTracingBridge`";
-      }
-      {
-        label = "subscriber modes completion note";
+        label = "subscriber modes";
         needle = "filtering subscriber modes";
       }
     ]
@@ -184,10 +178,6 @@
         label = "phase4 event-log tracing bridge attr path";
         needle = "checks.crucible.phase4.eventLogTracingBridge";
       }
-      {
-        label = "phase4 event-log tracing bridge task id";
-        needle = "taskIds = [\"T-OBS-12\"]";
-      }
     ];
 in
   if failures != []
@@ -259,7 +249,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             tracing_bridge=opt-in
             default=off
             class=observational

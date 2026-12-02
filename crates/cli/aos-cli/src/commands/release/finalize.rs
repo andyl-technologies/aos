@@ -79,7 +79,7 @@ pub(super) async fn run(
     let sealed = temporary.path().join("sealed");
     fs::create_dir(&sealed)?;
     let bundle = sealed.join("bundle");
-    let mut captured = capture::copy_payload_tree(&args.payload, &bundle)?;
+    let mut captured = capture::stage_payload_tree(&args.payload, &bundle)?;
     write_new(&bundle.join("release-plan.json"), &plan_bytes)?;
     captured.push(CapturedFile {
         path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,

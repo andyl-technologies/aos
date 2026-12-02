@@ -2,20 +2,16 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuPluginNinePIo",
-  taskIds ? [],
-  openTaskIds ? ["T-PLUG-13"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
   pluginLib = builtins.readFile ../../crates/crucible/crucible-qemu-plugin/src/lib.rs;
   pluginNinePIo = builtins.readFile ../../crates/crucible/crucible-qemu-plugin/src/ninep_io.rs;
-  pluginSpec = builtins.readFile ../../docs/rfcs/0010-crucible/12-qemu-plugin.md;
+  pluginSpec = builtins.readFile ../../docs/engineering/crucible/qemu-plugin.md;
   shmemSources = import ./_crucible-shmem-source.nix {inherit lib;};
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -47,14 +43,14 @@
     forbiddenCallbackApis;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/12-qemu-plugin.md" pluginSpec [
+    failuresFor "docs/engineering/crucible/qemu-plugin.md" pluginSpec [
       {
-        label = "9p callback wording";
-        needle = "Implement the 9p submit/poll/burst-done callbacks against the";
+        label = "9p burst-done callback";
+        needle = "burst-done callback";
       }
       {
-        label = "whole burst wording";
-        needle = "holding the freeze for the whole burst";
+        label = "hold covers the whole burst";
+        needle = "the hold covers the whole burst";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-plugin/src/lib.rs" pluginLib [
@@ -390,8 +386,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=partial
             ninep_rings=vm-slot-to-9p-io-and-return
             submit_icount=stamped-in-request-frame

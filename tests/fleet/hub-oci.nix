@@ -506,26 +506,37 @@ in {
             f"--hub {shlex.quote(HUB)} --token {shlex.quote(token)}{suffix}"
         )
 
-    def reviewed(machine, label, subcommand, token, timeout=180):
+    def reviewed(
+        machine,
+        label,
+        action_path,
+        plan_args,
+        token,
+        apply_args="",
+        timeout=180,
+    ):
         planned = json.loads(machine.succeed(
             hub_command(
-                subcommand,
+                f"{action_path} plan {plan_args}",
                 token,
-                f"--plan --idempotency-key {shlex.quote(label + '-plan')}",
+                f"--idempotency-key {shlex.quote(label + '-plan')}",
             ),
             timeout=timeout,
         ))
         plan = planned["data"]["plan"]
         assert plan["effects"], plan
+        apply_flags = [
+            "--plan-id", shlex.quote(plan["plan_id"]),
+            "--confirm-hash", shlex.quote(plan["confirmation_hash"]),
+            "--yes --idempotency-key", shlex.quote(label + "-apply"),
+        ]
+        if apply_args:
+            apply_flags.append(apply_args)
         return json.loads(machine.succeed(
             hub_command(
-                subcommand,
+                f"{action_path} apply",
                 token,
-                " ".join([
-                    "--plan-id", shlex.quote(plan["plan_id"]),
-                    "--confirm-hash", shlex.quote(plan["confirmation_hash"]),
-                    "--yes --idempotency-key", shlex.quote(label + "-apply"),
-                ]),
+                " ".join(apply_flags),
             ),
             timeout=timeout,
         ))
@@ -746,7 +757,8 @@ in {
     reviewed(
         publisher,
         "oci-org-create",
-        "org create --slug acme --display-name 'Acme OCI qualification'",
+        "org create",
+        "--slug acme --display-name 'Acme OCI qualification'",
         token,
     )
     org = json.loads(
@@ -756,21 +768,22 @@ in {
     reviewed(
         publisher,
         "oci-public-network-grant",
-        "network-policy grant instance:public "
-        f"--consumer-scope {shlex.quote(org_scope)}",
+        "network-policy grant",
+        f"instance:public --consumer-scope {shlex.quote(org_scope)}",
         token,
     )
     reviewed(
         publisher,
         "oci-instance-binding-grant",
-        "binding grant instance:default "
-        f"--consumer-scope {shlex.quote(org_scope)}",
+        "binding grant",
+        f"instance:default --consumer-scope {shlex.quote(org_scope)}",
         token,
     )
     reviewed(
         publisher,
         "oci-public-domain-create",
-        "domain add hub --org acme",
+        "domain add",
+        "hub --org acme",
         token,
     )
 
@@ -828,14 +841,16 @@ in {
         reviewed(
             publisher,
             f"{slug}-registry-create",
-            f"registry create --org acme --name {slug} --visibility {visibility} "
+            "registry create",
+            f"--org acme --name {slug} --visibility {visibility} "
             f"--trust-key {shlex.quote(trust)}",
             token,
         )
         reviewed(
             publisher,
             f"{slug}-placement-create",
-            f"placement add registry:acme/{slug} primary --binding instance-default "
+            "placement add",
+            f"registry:acme/{slug} primary --binding instance-default "
             f"--prefix {prefix} --kind complete --desired-state active --read enabled",
             token,
         )
@@ -845,9 +860,11 @@ in {
         reviewed(
             publisher,
             f"{slug}-placement-scan",
-            f"placement scan registry:acme/{slug} primary --wait --timeout 2m "
+            "placement scan",
+            f"registry:acme/{slug} primary "
             f"--if-version {shlex.quote(placement['resource_version'])}",
             token,
+            apply_args="--wait --timeout 2m",
             timeout=240,
         )
         placement = json.loads(publisher.succeed(
@@ -856,7 +873,8 @@ in {
         reviewed(
             publisher,
             f"{slug}-placement-promote",
-            f"placement promote registry:acme/{slug} primary "
+            "placement promote",
+            f"registry:acme/{slug} primary "
             f"--if-version {shlex.quote(placement['resource_version'])}",
             token,
         )
@@ -912,7 +930,8 @@ in {
     reviewed(
         publisher,
         "unrouted-registry-create",
-        "registry create --org acme --name unrouted --visibility public "
+        "registry create",
+        "--org acme --name unrouted --visibility public "
         f"--trust-key {shlex.quote(unrouted_trust)}",
         token,
     )
@@ -938,7 +957,8 @@ in {
         reviewed(
             publisher,
             f"{stable_id}-endpoint-create",
-            f"endpoint add {origin} --stable-id {stable_id} --org acme "
+            "endpoint add",
+            f"{origin} --stable-id {stable_id} --org acme "
             "--network-policy instance:public@1 --ingress layer7 "
             "--listener-provider layer7 --listener-resource-id aos-hub-oci-tls.service "
             f"--tls-provider external --certificate-ref {certificate_ref} "
@@ -983,7 +1003,8 @@ in {
         reviewed(
             publisher,
             f"{route_id}-create",
-            f"route add registry:acme/{slug} --stable-id {route_id} "
+            "route add",
+            f"registry:acme/{slug} --stable-id {route_id} "
             f"--endpoint {stable_id}@{generation} --base-path "
             + shlex.quote("")
             + " "
@@ -1001,7 +1022,8 @@ in {
         reviewed(
             publisher,
             f"{route_id}-enable",
-            f"route enable {route_id} --if-version {shlex.quote(route['resource_version'])}",
+            "route enable",
+            f"{route_id} --if-version {shlex.quote(route['resource_version'])}",
             token,
         )
         publisher.wait_until_succeeds(
@@ -1101,7 +1123,8 @@ in {
     reviewed(
         publisher,
         "control-endpoint-create",
-        "endpoint add http://hub:8420 --stable-id fleet-native-hub --org acme "
+        "endpoint add",
+        "http://hub:8420 --stable-id fleet-native-hub --org acme "
         "--acknowledge-cleartext --network-policy instance:public@1 --ingress hub "
         "--listener-provider hub-native --listener-resource-id aos-hub.service "
         "--probe-provider native-file --probe-signer-secret-ref fleet-probe-v1 "
@@ -1136,7 +1159,8 @@ in {
     reviewed(
         publisher,
         "containers-git-route-create",
-        "route add registry:acme/containers --stable-id containers-git-route "
+        "route add",
+        "registry:acme/containers --stable-id containers-git-route "
         f"--endpoint fleet-native-hub@{control_generation} "
         "--base-path /acme/containers --mode hub-proxy --placement primary "
         "--serves git --serves cache --access public",
@@ -1152,7 +1176,8 @@ in {
     reviewed(
         publisher,
         "containers-git-route-enable",
-        "route enable containers-git-route "
+        "route enable",
+        "containers-git-route "
         f"--if-version {shlex.quote(git_route['resource_version'])}",
         token,
     )
@@ -1611,7 +1636,8 @@ in {
     reviewed(
         publisher,
         "aos-repository-description",
-        "registry container repository update acme/containers aos "
+        "registry container repository update",
+        "acme/containers aos "
         "--description 'Production AOS base image' "
         f"--if-version {shlex.quote(repository['resource_version'])}",
         token,
@@ -1619,7 +1645,8 @@ in {
     reviewed(
         publisher,
         "empty-repository-create",
-        "registry container repository create acme/containers empty "
+        "registry container repository create",
+        "acme/containers empty "
         "--description 'Delete lifecycle fixture'",
         token,
     )
@@ -1629,7 +1656,8 @@ in {
     reviewed(
         publisher,
         "empty-repository-update",
-        "registry container repository update acme/containers empty "
+        "registry container repository update",
+        "acme/containers empty "
         "--clear-description "
         f"--if-version {shlex.quote(empty_repository['resource_version'])}",
         token,
@@ -1640,7 +1668,8 @@ in {
     reviewed(
         publisher,
         "empty-repository-delete",
-        "registry container repository delete acme/containers empty "
+        "registry container repository delete",
+        "acme/containers empty "
         f"--if-version {shlex.quote(empty_repository['resource_version'])}",
         token,
     )
@@ -1664,21 +1693,22 @@ in {
     )))["data"]["tag"]
     assert stable["digest"] == signed_root, stable
     publisher.fail(hub_command(
-        "registry container tag set acme/containers aos stable "
+        "registry container tag set plan acme/containers aos stable "
         f"--digest {signed_root} --if-version {stable['resource_version']} "
-        "--plan --idempotency-key signed-tag-set-denied",
+        "--idempotency-key signed-tag-set-denied",
         token,
     ))
     publisher.fail(hub_command(
-        "registry container tag unset acme/containers aos stable "
+        "registry container tag unset plan acme/containers aos stable "
         f"--if-digest {signed_root} --if-version {stable['resource_version']} "
-        "--plan --idempotency-key signed-tag-unset-denied",
+        "--idempotency-key signed-tag-unset-denied",
         token,
     ))
     reviewed(
         publisher,
         "candidate-tag-set",
-        "registry container tag set acme/containers aos candidate "
+        "registry container tag set",
+        "acme/containers aos candidate "
         f"--digest {root_digest}",
         token,
     )
@@ -1688,7 +1718,8 @@ in {
     reviewed(
         publisher,
         "candidate-tag-unset",
-        "registry container tag unset acme/containers aos candidate "
+        "registry container tag unset",
+        "acme/containers aos candidate "
         f"--if-digest {root_digest} "
         f"--if-version {shlex.quote(candidate['resource_version'])}",
         token,
@@ -1970,7 +2001,8 @@ in {
     reviewed(
         publisher,
         "container-retention-set",
-        "registry container retention set acme/containers "
+        "registry container retention set",
+        "acme/containers "
         "--untagged-grace 1h --deleted-tag-history 1h "
         "--recent-manual-tag-revisions 2 --retain-referrers enabled",
         token,
@@ -2027,11 +2059,11 @@ in {
     )))["data"]
     assert not untracked.get("objects", []), untracked
     publisher.fail(hub_command(
-        "registry container gc untracked repair acme/containers "
+        "registry container gc untracked repair plan acme/containers "
         "--placement-id 1 --inventory-generation-id missing-generation "
         "--object-key oci/blobs/sha256/"
         "0000000000000000000000000000000000000000000000000000000000000000 "
-        "--if-version 1 --plan --idempotency-key hub-oci-untracked-missing",
+        "--if-version 1 --idempotency-key hub-oci-untracked-missing",
         token,
     ))
     publisher.fail(hub_command(
@@ -2109,13 +2141,15 @@ in {
     reviewed(
         publisher,
         "gc-cancel-registry-create",
-        "registry create --org acme --name gc-cancel --visibility private",
+        "registry create",
+        "--org acme --name gc-cancel --visibility private",
         token,
     )
     reviewed(
         publisher,
         "gc-cancel-placement-create",
-        "placement add registry:acme/gc-cancel primary --binding instance-default "
+        "placement add",
+        "registry:acme/gc-cancel primary --binding instance-default "
         "--prefix gc-cancel --kind complete --desired-state active --read enabled",
         token,
     )
@@ -2125,9 +2159,11 @@ in {
     reviewed(
         publisher,
         "gc-cancel-placement-scan",
-        "placement scan registry:acme/gc-cancel primary --wait --timeout 2m "
+        "placement scan",
+        "registry:acme/gc-cancel primary "
         f"--if-version {shlex.quote(disposable_placement['resource_version'])}",
         token,
+        apply_args="--wait --timeout 2m",
         timeout=240,
     )
     disposable_placement = json.loads(publisher.succeed(
@@ -2136,7 +2172,8 @@ in {
     reviewed(
         publisher,
         "gc-cancel-placement-promote",
-        "placement promote registry:acme/gc-cancel primary "
+        "placement promote",
+        "registry:acme/gc-cancel primary "
         f"--if-version {shlex.quote(disposable_placement['resource_version'])}",
         token,
     )
@@ -2233,9 +2270,10 @@ in {
     reviewed(
         publisher,
         "gc-cancel-registry-delete",
-        "registry delete acme/gc-cancel "
-        f"--if-version {shlex.quote(disposable_version)} --wait --timeout 3m",
+        "registry delete",
+        f"acme/gc-cancel --if-version {shlex.quote(disposable_version)}",
         token,
+        apply_args="--wait --timeout 3m",
         timeout=240,
     )
     publisher.fail(hub_command("registry show acme/gc-cancel", token))
@@ -2256,8 +2294,8 @@ in {
     converted = reviewed(
         publisher,
         "oci-public-convert",
-        "instance oci-route convert oci-public-route "
-        "--stable-id oci-public-instance "
+        "instance oci-route convert",
+        "oci-public-route --stable-id oci-public-instance "
         f"--if-version {shlex.quote(public_route['resource_version'])}",
         token,
     )["data"]["result"]["route"]
@@ -2387,20 +2425,21 @@ in {
     # root URL reservation is burned. Binding it to an instance route is a
     # reviewed instance-administration decision, never an implicit takeover.
     private_generation = endpoint_generations["oci-private"]
-    private_instance_add = (
-        "instance oci-route add --stable-id oci-private-instance "
+    private_instance_add_args = (
+        "--stable-id oci-private-instance "
         f"--endpoint oci-private --endpoint-generation {private_generation} "
         "--access hub-auth --default-registry acme/containers-private --enabled"
     )
     publisher.fail(hub_command(
-        private_instance_add,
+        f"instance oci-route add plan {private_instance_add_args}",
         token,
-        "--plan --idempotency-key oci-private-instance-burned-plan",
+        "--idempotency-key oci-private-instance-burned-plan",
     ))
     private_instance = reviewed(
         publisher,
         "oci-private-instance-create",
-        private_instance_add + " --bind-existing-reservation",
+        "instance oci-route add",
+        private_instance_add_args + " --bind-existing-reservation",
         token,
     )["data"]["result"]["route"]
     assert private_instance["ready"], private_instance
@@ -2408,7 +2447,8 @@ in {
     reviewed(
         publisher,
         "containers-private-namespace-enable",
-        "registry container namespace enable acme/containers-private",
+        "registry container namespace enable",
+        "acme/containers-private",
         token,
     )
     consumer.succeed(
@@ -2457,25 +2497,27 @@ in {
     reviewed(
         publisher,
         "scratch-registry-create",
-        "registry create --org acme --name scratch --visibility public",
+        "registry create",
+        "--org acme --name scratch --visibility public",
         token,
     )
     reviewed(
         publisher,
         "scratch-namespace-enable",
-        "registry container namespace enable acme/scratch",
+        "registry container namespace enable",
+        "acme/scratch",
         token,
     )
     scratch = json.loads(publisher.succeed(
         hub_command("registry show acme/scratch", token)
     ))["data"]["registry"]
     blocked_delete = json.loads(publisher.succeed(hub_command(
-        f"registry delete acme/scratch --if-version {shlex.quote(scratch['resource_version'])}",
+        f"registry delete plan acme/scratch --if-version {shlex.quote(scratch['resource_version'])}",
         token,
-        "--plan --idempotency-key scratch-delete-blocked-plan",
+        "--idempotency-key scratch-delete-blocked-plan",
     )))["data"]["plan"]
     publisher.fail(hub_command(
-        f"registry delete acme/scratch --if-version {shlex.quote(scratch['resource_version'])}",
+        "registry delete apply",
         token,
         f"--plan-id {shlex.quote(blocked_delete['plan_id'])} "
         f"--confirm-hash {shlex.quote(blocked_delete['confirmation_hash'])} "
@@ -2485,7 +2527,8 @@ in {
     reviewed(
         publisher,
         "scratch-namespace-disable",
-        "registry container namespace disable acme/scratch",
+        "registry container namespace disable",
+        "acme/scratch",
         token,
     )
     scratch = json.loads(publisher.succeed(
@@ -2512,9 +2555,10 @@ in {
     reviewed(
         publisher,
         "scratch-registry-delete",
-        f"registry delete acme/scratch --if-version {shlex.quote(scratch['resource_version'])} "
-        "--wait --timeout 3m",
+        "registry delete",
+        f"acme/scratch --if-version {shlex.quote(scratch['resource_version'])}",
         token,
+        apply_args="--wait --timeout 3m",
         timeout=240,
     )
     publisher.fail(hub_command("registry show acme/scratch", token))
@@ -2542,15 +2586,16 @@ in {
         hub_command("instance oci-route show oci-private-instance", token)
     ))["data"]["route"]
     publisher.fail(hub_command(
-        "instance oci-route remove oci-private-instance "
+        "instance oci-route remove plan oci-private-instance "
         f"--if-version {shlex.quote(private_instance['resource_version'])}",
         token,
-        "--plan --idempotency-key oci-private-instance-remove-enabled-plan",
+        "--idempotency-key oci-private-instance-remove-enabled-plan",
     ))
     private_instance = reviewed(
         publisher,
         "oci-private-instance-disable",
-        "instance oci-route update oci-private-instance --disable "
+        "instance oci-route update",
+        "oci-private-instance --disable "
         f"--if-version {shlex.quote(private_instance['resource_version'])}",
         token,
     )["data"]["result"]["route"]
@@ -2567,25 +2612,26 @@ in {
     reviewed(
         publisher,
         "oci-private-instance-remove",
-        "instance oci-route remove oci-private-instance "
+        "instance oci-route remove",
+        "oci-private-instance "
         f"--if-version {shlex.quote(private_instance['resource_version'])}",
         token,
     )
     publisher.fail(hub_command("instance oci-route show oci-private-instance", token))
     publisher.fail(hub_command(
-        "instance oci-route add --stable-id oci-private-instance-again "
+        "instance oci-route add plan --stable-id oci-private-instance-again "
         f"--endpoint oci-private --endpoint-generation {private_generation} "
         "--access hub-auth",
         token,
-        "--plan --idempotency-key oci-private-instance-again-plan",
+        "--idempotency-key oci-private-instance-again-plan",
     ))
 
     # The published registry's deletion review reports its structured
     # blockers, and the apply is refused with the same breakdown.
     blocked = json.loads(publisher.succeed(hub_command(
-        f"registry delete acme/containers --if-version {shlex.quote(registry_version)}",
+        f"registry delete plan acme/containers --if-version {shlex.quote(registry_version)}",
         token,
-        "--plan --idempotency-key hub-oci-delete-blocked-plan",
+        "--idempotency-key hub-oci-delete-blocked-plan",
     )))["data"]
     readiness = blocked["readiness"]
     assert readiness["verdict"] == "blocked", readiness
@@ -2594,7 +2640,7 @@ in {
         "OCI repositories" in reason for reason in readiness["blocking_reasons"]
     ), readiness
     status, refused_stdout, refused_stderr = publisher.execute(hub_command(
-        "registry delete acme/containers",
+        "registry delete apply",
         token,
         " ".join([
             "--plan-id", shlex.quote(blocked["plan"]["plan_id"]),
@@ -2613,13 +2659,15 @@ in {
     reviewed(
         publisher,
         "oneclick-registry-create",
-        "registry create --org acme --name oneclick --visibility public",
+        "registry create",
+        "--org acme --name oneclick --visibility public",
         token,
     )
     reviewed(
         publisher,
         "oneclick-placement-create",
-        "placement add registry:acme/oneclick primary --binding instance-default "
+        "placement add",
+        "registry:acme/oneclick primary --binding instance-default "
         "--prefix oneclick --kind complete --desired-state active --read enabled",
         token,
     )
@@ -2627,15 +2675,15 @@ in {
         hub_command("registry show acme/oneclick", token)
     ))["data"]["registry"]
     planned = json.loads(publisher.succeed(hub_command(
-        "registry delete acme/oneclick "
+        "registry delete plan acme/oneclick "
         f"--if-version {shlex.quote(oneclick['resource_version'])}",
         token,
-        "--plan --idempotency-key hub-oci-delete-oneclick-plan",
+        "--idempotency-key hub-oci-delete-oneclick-plan",
     )))["data"]
     assert planned["readiness"]["verdict"] == "automatic", planned
     assert not planned["readiness"].get("blocking_reasons"), planned
     deleted = json.loads(publisher.succeed(hub_command(
-        "registry delete acme/oneclick",
+        "registry delete apply",
         token,
         " ".join([
             "--plan-id", shlex.quote(planned["plan"]["plan_id"]),

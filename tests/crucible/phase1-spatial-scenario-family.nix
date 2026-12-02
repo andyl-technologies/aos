@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.spatialScenarioFamily",
-  taskIds ? ["T-SPAT-17"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -11,18 +10,18 @@
   crateRoot = import ./_crucible-tests-source.nix {inherit lib;};
   familyTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_coverage_guided_fuzzing.rs;
   defaultChecks = builtins.readFile ./default.nix;
-  spatialGraph = builtins.readFile ../../docs/rfcs/0010-crucible/06-spatial-graph.md;
+  scenarioModelDoc = builtins.readFile ../../docs/engineering/crucible/scenario-model.md;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/06-spatial-graph.md" spatialGraph [
+    failuresFor "docs/engineering/crucible/scenario-model.md" scenarioModelDoc [
       {
-        label = "T-SPAT-17 completion names ScenarioFamily";
+        label = "scenario family";
         needle = "`ScenarioFamily`";
       }
       {
-        label = "T-SPAT-17 completion names gate";
+        label = "scenario family check";
         needle = "`checks.crucible.phase1.spatialScenarioFamily`";
       }
     ]
@@ -204,7 +203,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             component=scenario-family
             deterministic_sampling=true
             pinned_instance_only=true

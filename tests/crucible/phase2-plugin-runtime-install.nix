@@ -2,8 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuPluginRuntimeInstall",
-  taskIds ? ["T-PLUG-1"],
-  openTaskIds ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -18,11 +16,9 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-plugin/src/abi/tests.rs;
   };
-  pluginSpec = builtins.readFile ../../docs/rfcs/0010-crucible/12-qemu-plugin.md;
+  pluginSpec = builtins.readFile ../../docs/engineering/crucible/qemu-plugin.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -33,18 +29,18 @@
         needle = "crate-type = [\"cdylib\"]";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/12-qemu-plugin.md" pluginSpec [
+    ++ failuresFor "docs/engineering/crucible/qemu-plugin.md" pluginSpec [
       {
-        label = "plugin owns callbacks";
-        needle = "The plugin MUST own the device and channel callbacks";
+        label = "plugin owns device interception";
+        needle = "intercepts device I/O, and injects cross-node inputs";
       }
       {
         label = "single-threaded RR model";
-        needle = "single-threaded round-robin TCG";
+        needle = "QEMU drives all vCPUs on one host thread";
       }
       {
         label = "reentrant callback state partition";
-        needle = "device-callback pointers fixed once at";
+        needle = "device-callback state (ring pointers, slot, sequence counters) fixed at";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-plugin/src/lib.rs" pluginLib [
@@ -235,8 +231,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=complete
             crate_type=cdylib
             qemu_plugin_api_version=7

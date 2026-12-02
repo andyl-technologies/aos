@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.eventGraphSerialization",
-  taskIds ? ["T-TRIG-18"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -11,7 +10,6 @@
   model = import ./_crucible-model-source.nix {inherit lib;};
   libRs = builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs;
   serializationTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/event_graph_serialization.rs;
-  triggerDoc = builtins.readFile ../../docs/rfcs/0010-crucible/17a-conditions-and-triggers.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
@@ -24,7 +22,6 @@
   # stack on large sources.
   scrubCommentsAndStrings = import ./_rust-scrub.nix {inherit lib;};
 
-  taskList = builtins.concatStringsSep "," taskIds;
   serializationSources = builtins.concatStringsSep "\n" [
     (scrubCommentsAndStrings trigger)
     (scrubCommentsAndStrings model)
@@ -32,17 +29,7 @@
     (scrubCommentsAndStrings serializationTest)
   ];
   failures =
-    failuresFor "docs/rfcs/0010-crucible/17a-conditions-and-triggers.md" triggerDoc [
-      {
-        label = "T-TRIG-18 completion note";
-        needle = "Completed by `checks.crucible.phase4.eventGraphSerialization`";
-      }
-      {
-        label = "event graph replay gate complete";
-        needle = "Completed by `checks.crucible.phase4.gates.replayOracle`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/trigger.rs" trigger [
+    failuresFor "crates/crucible/crucible-engine/src/trigger.rs" trigger [
       {
         label = "event graph builder type";
         needle = "pub struct EventGraphBuilder";
@@ -184,12 +171,6 @@
         needle = "eventGraphSerialization = import ./phase4-event-graph-serialization.nix";
       }
     ]
-    ++ forbiddenFor "docs/rfcs/0010-crucible/17a-conditions-and-triggers.md" triggerDoc [
-      {
-        label = "stale T-TRIG-18 remaining-work prose";
-        needle = "remain T-TRIG-18";
-      }
-    ]
     ++ forbiddenFor "event graph serialization sources" serializationSources [
       {
         label = "trigger action decision variant";
@@ -283,10 +264,9 @@ in
             mkdir -p "$out/nix-support"
             {
               echo "attr=${attrPath}"
-              echo "tasks=${taskList}"
               echo "gate=phase4-event-graph-serialization"
-              echo "event_graph_builder=implemented-T-TRIG-18"
-              echo "plan_component_event_graph=implemented-T-TRIG-18"
+              echo "event_graph_builder=implemented"
+              echo "plan_component_event_graph=implemented"
               echo "canonical_toml_round_trip=true"
               echo "compact_binary_round_trip=true"
               echo "component_orthogonality=true"

@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.shmemGeneratedHeader",
-  taskIds ? ["T-SHM-3"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -12,10 +11,8 @@
   generatorBin = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/examples/crucible-shmem-abi-header.rs;
   generatedHeader = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/include/crucible_shmem_abi.h;
   headerTest = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/generated_abi_header.rs;
-  shmemSpec = builtins.readFile ../../docs/rfcs/0010-crucible/13-shmem-abi.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -152,8 +149,6 @@
         needle = "implementation is pending";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/13-shmem-abi.md" shmemSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes shmem generated header check";
@@ -262,7 +257,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:abi-conformance
             generated_header=crucible_shmem_abi.h
             committed_header_diff=checked

@@ -2,14 +2,14 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.gates.campaignContinuity",
-  taskIds ? ["T-DCE-9"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  dceDoc = builtins.readFile ../../docs/rfcs/0010-crucible/35-distributed-continuous-exploration.md;
-  harnessTesting = builtins.readFile ../../docs/rfcs/0010-crucible/24-determinism-harness-testing.md;
+  distributedExplorationDoc = builtins.readFile ../../docs/engineering/crucible/distributed-exploration.md;
+  packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
+  testingAndGatesDoc = builtins.readFile ../../docs/engineering/crucible/testing-and-gates.md;
   casSource =
     builtins.readFile ../../crates/crucible/crucible-store/src/lib.rs
     + builtins.readFile ../../crates/crucible/crucible-store/src/cas/campaign_codec.rs
@@ -38,42 +38,26 @@
   campaignContinuityWrapperDependency = "dependencies = [fleetEquivalence phase7.crucibleCampaignManifest phase7.crucibleCampaignSeeding phase7.crucibleCampaignStorageBounding phase7.crucibleCampaignProvenance];";
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/35-distributed-continuous-exploration.md" dceDoc [
-      {
-        label = "T-DCE-9 completion note";
-        needle = "Completed by `checks.crucible.phase7.gates.campaignContinuity`";
-      }
-      {
-        label = "DCE-26 provenance keyed gating";
-        needle = "keyed to the **provenance triple**";
-      }
-      {
-        label = "DCE-27 cross-provenance refusal";
-        needle = "REFUSE reuse; FORK a fresh campaign lineage";
-      }
+    failuresFor "docs/engineering/crucible/distributed-exploration.md" distributedExplorationDoc [
       {
         label = "campaign continuity gate name";
         needle = "`gate:campaign-continuity`";
       }
     ]
-    ++ forbiddenFor "docs/rfcs/0010-crucible/35-distributed-continuous-exploration.md" dceDoc [
+    ++ failuresFor "docs/engineering/crucible/packaging.md" packagingDoc [
       {
-        label = "stale full campaign-continuity remaining note";
-        needle = "full campaign-continuity gate remains T-DCE-9";
-      }
-      {
-        label = "stale campaign-continuity remaining note";
-        needle = "campaign-continuity gate remains T-DCE-9";
-      }
-      {
-        label = "stale campaign continuity remaining note";
-        needle = "Campaign continuity remains T-DCE-9";
+        label = "provenance keyed campaign corpora";
+        needle = "Campaigns key their corpora on this provenance";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/24-determinism-harness-testing.md" harnessTesting [
+    ++ failuresFor "docs/engineering/crucible/testing-and-gates.md" testingAndGatesDoc [
       {
         label = "campaign-continuity catalog entry";
         needle = "`gate:campaign-continuity`";
+      }
+      {
+        label = "cross-provenance refusal";
+        needle = "cross-provenance reuse is refused";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-store/src/lib.rs" casSource [
@@ -301,16 +285,16 @@
     ++ failuresFor "crates/crucible/crucible-test-support/tests/gate_target_mapping.rs" gateTargetMappingTest [
       {
         label = "campaign-continuity target mapping assertion";
-        needle = "\"gate:campaign-continuity\",\n                \"crucible-cas\",\n                \"gate_campaign_continuity\"";
+        needle = "\"gate:campaign-continuity\",\n                \"crucible-store\",\n                \"gate_campaign_continuity\"";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-test-support/tests/testing_standards.rs" testingStandards [
       {
         label = "campaign-continuity testing standard";
-        needle = "gate: \"gate:campaign-continuity\",\n        owner_packages: &[\"crucible-cas\"],\n        layers: &[Layer::L3],\n        shape: TestShape::CampaignContinuity,\n        backend: TestBackend::InProcess,";
+        needle = "gate: \"gate:campaign-continuity\",\n        owner_packages: &[\"crucible-store\"],\n        layers: &[Layer::L3],\n        shape: TestShape::CampaignContinuity,\n        backend: TestBackend::InProcess,";
       }
       {
-        label = "crucible-cas owns campaign continuity";
+        label = "crucible-store owns campaign continuity";
         needle = "package: \"crucible-store\",\n        gates: &[\"gate:campaign-continuity\"],";
       }
     ]
@@ -320,8 +304,8 @@
         needle = "TestShape::CampaignContinuity";
       }
       {
-        label = "crucible-cas layer";
-        needle = "\"crucible\" | \"crucible-cas\" | \"crucible-campaign\" => Some(Layer::L3)";
+        label = "crucible-store layer";
+        needle = "\"crucible-engine\" | \"crucible-store\" | \"crucible-campaign\" => Some(Layer::L3)";
       }
     ]
     ++ failuresFor "tests/crucible/phase1-gate-target-mapping.nix" gateTargetMapping [
@@ -337,7 +321,7 @@
       }
       {
         label = "phase1 testing standards include campaign continuity";
-        needle = "gate = \"gate:campaign-continuity\";\n      ownerPackages = [\"crucible-cas\"];\n      layers = [\"L3\"];\n      shape = \"campaign-continuity\";\n      backend = \"in-process\";";
+        needle = "gate = \"gate:campaign-continuity\";\n      ownerPackages = [\"crucible-store\"];\n      layers = [\"L3\"];\n      shape = \"campaign-continuity\";\n      backend = \"in-process\";";
       }
       {
         label = "phase1 testing standards enforce campaign continuity shape";
@@ -433,10 +417,6 @@
         label = "package validates campaign continuity provenance refusal";
         needle = "grep -q '^campaign_continuity_cross_provenance_refused=true$'";
       }
-      {
-        label = "package records DCE campaign continuity task";
-        needle = "dce_campaign_continuity_task=T-DCE-9";
-      }
     ];
 in
   if failures != []
@@ -512,7 +492,6 @@ in
             PASS
             check=${attrPath}
             gate=gate:campaign-continuity
-            tasks=${builtins.concatStringsSep "," taskIds}
             seed_reproducibility=bit-identical-prior-corpus
             coverage_ratchet=monotone-non-decreasing
             accumulated_coverage=grow-only-union-crdt

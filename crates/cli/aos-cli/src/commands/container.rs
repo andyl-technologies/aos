@@ -34,6 +34,13 @@ use crate::cli::{ContainerCommand, ContainerFormat};
 
 const OUTPUT_SCHEMA: &str = "aos.container.cli/v1";
 
+/// Resolves an explicit or domain-specific token with legacy `AOS_TOKEN` fallback.
+fn resolve_token_with_legacy_fallback(token: Option<&str>) -> Option<String> {
+    token
+        .map(str::to_owned)
+        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()))
+}
+
 /// Dispatches the complete local container command family.
 ///
 /// # Errors
@@ -41,10 +48,10 @@ const OUTPUT_SCHEMA: &str = "aos.container.cli/v1";
 /// Returns an error for invalid names/platforms/references, unavailable Nix on
 /// definition operations, build failure, corrupt OCI content, unsafe output
 /// replacement, authentication/transfer failure, or cancellation.
-pub async fn run(command: &ContainerCommand, printer: &Printer) -> Result<()> {
+pub async fn run(command: &ContainerCommand, verbose: u8, printer: &Printer) -> Result<()> {
     match command {
-        ContainerCommand::List => list(printer),
-        ContainerCommand::Show { name } => show(name, printer),
+        ContainerCommand::List => list(verbose, printer),
+        ContainerCommand::Show { name } => show(name, verbose, printer),
         ContainerCommand::Build {
             name,
             platform,
@@ -62,6 +69,7 @@ pub async fn run(command: &ContainerCommand, printer: &Printer) -> Result<()> {
                 remote.as_deref(),
                 view,
                 token.as_deref(),
+                verbose,
                 printer,
             )
             .await
@@ -73,12 +81,14 @@ pub async fn run(command: &ContainerCommand, printer: &Printer) -> Result<()> {
             hub,
             token,
         } => {
+            let resolved_token = resolve_token_with_legacy_fallback(token.as_deref());
             inspect(
                 target,
                 platform.as_deref(),
                 *raw,
                 hub.as_deref(),
-                token.as_deref(),
+                resolved_token.as_deref(),
+                verbose,
                 printer,
             )
             .await
@@ -92,6 +102,7 @@ pub async fn run(command: &ContainerCommand, printer: &Printer) -> Result<()> {
             hub,
             token,
         } => {
+            let resolved_token = resolve_token_with_legacy_fallback(token.as_deref());
             pull(
                 reference,
                 platform.as_deref(),
@@ -99,7 +110,7 @@ pub async fn run(command: &ContainerCommand, printer: &Printer) -> Result<()> {
                 output.as_deref(),
                 *force,
                 hub.as_deref(),
-                token.as_deref(),
+                resolved_token.as_deref(),
                 printer,
             )
             .await
@@ -113,14 +124,16 @@ pub async fn run(command: &ContainerCommand, printer: &Printer) -> Result<()> {
             hub,
             token,
         } => {
+            let resolved_token = resolve_token_with_legacy_fallback(token.as_deref());
             push(
                 source,
                 reference,
                 platform.as_deref(),
                 mount_from,
                 hub.as_deref(),
-                token.as_deref(),
+                resolved_token.as_deref(),
                 direct,
+                verbose,
                 printer,
             )
             .await
@@ -237,8 +250,8 @@ fn finalize_signature(
     Ok(())
 }
 
-fn list(printer: &Printer) -> Result<()> {
-    let nix = NixRunner::new(0, printer.mode() == OutputMode::Quiet)?;
+fn list(verbose: u8, printer: &Printer) -> Result<()> {
+    let nix = NixRunner::new(verbose, printer.mode() == OutputMode::Quiet)?;
     let definitions = nix
         .eval_json("containerDefinitions")
         .context("evaluating container definitions")?;
@@ -270,9 +283,9 @@ fn list(printer: &Printer) -> Result<()> {
     Ok(())
 }
 
-fn show(name: &str, printer: &Printer) -> Result<()> {
+fn show(name: &str, verbose: u8, printer: &Printer) -> Result<()> {
     validate_definition_name(name)?;
-    let nix = NixRunner::new(0, printer.mode() == OutputMode::Quiet)?;
+    let nix = NixRunner::new(verbose, printer.mode() == OutputMode::Quiet)?;
     let definition = nix
         .eval_json(&format!("containerDefinitions.{name}"))
         .with_context(|| format!("evaluating container definition '{name}'"))?;
@@ -298,13 +311,14 @@ async fn build(
     remote: Option<&str>,
     view: &str,
     token: Option<&str>,
+    verbose: u8,
     printer: &Printer,
 ) -> Result<()> {
     validate_definition_name(name)?;
     let selector = parse_platform(platform)?;
     let format = ArtifactFormat::from(format);
     let attr = build_attr(name, &selector, format)?;
-    let nix = NixRunner::new(0, printer.mode() == OutputMode::Quiet)?;
+    let nix = NixRunner::new(verbose, printer.mode() == OutputMode::Quiet)?;
     if let Some(remote) = remote {
         ensure_definition_platform(&nix, name, &selector)?;
         ensure!(
@@ -333,7 +347,20 @@ async fn build(
             "success": remote_result.success,
             "message": remote_result.message,
         });
-        printer.json_if_active(&response);
+        if printer.json_if_active(&response) {
+            if !remote_result.success {
+                return Err(crate::error::CliError::AlreadyReported { exit_code: 1 }.into());
+            }
+            return Ok(());
+        }
+        if !remote_result.success {
+            let detail = remote_result
+                .message
+                .as_deref()
+                .filter(|msg| !msg.is_empty())
+                .unwrap_or("remote container build failed");
+            bail!("remote container build failed for '{name}': {detail}");
+        }
         return Ok(());
     }
 
@@ -362,6 +389,7 @@ async fn inspect(
     raw: bool,
     hub: Option<&str>,
     token: Option<&str>,
+    verbose: u8,
     printer: &Printer,
 ) -> Result<()> {
     let selector = parse_platform(platform)?;
@@ -385,7 +413,7 @@ async fn inspect(
     validate_definition_name(target).with_context(|| {
         "inspect target is neither an existing path, a registry reference, nor a definition name"
     })?;
-    let nix = NixRunner::new(0, printer.mode() == OutputMode::Quiet)?;
+    let nix = NixRunner::new(verbose, printer.mode() == OutputMode::Quiet)?;
     let produced = build_local(
         &nix,
         target,
@@ -521,6 +549,7 @@ async fn pull(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn push(
     source: &str,
     reference: &str,
@@ -529,6 +558,7 @@ async fn push(
     hub: Option<&str>,
     token: Option<&str>,
     direct: &crate::cli::ContainerDirectUploadArgs,
+    verbose: u8,
     printer: &Printer,
 ) -> Result<()> {
     let reference = RegistryReference::parse(reference)?;
@@ -553,7 +583,7 @@ async fn push(
 
     validate_definition_name(source)
         .with_context(|| "push source is neither an existing OCI artifact nor a definition name")?;
-    let nix = NixRunner::new(0, printer.mode() == OutputMode::Quiet)?;
+    let nix = NixRunner::new(verbose, printer.mode() == OutputMode::Quiet)?;
     let produced = build_local(
         &nix,
         source,

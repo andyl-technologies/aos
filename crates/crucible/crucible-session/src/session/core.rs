@@ -87,7 +87,7 @@ pub fn drive_engine_concurrent_quantum<L: crucible_engine::ConcurrentQuantumLoop
 
 /// Explicit run state for the Crucible engine.
 ///
-/// The closed state set is the control-plane contract from RFC-0010 §10:
+/// The closed state set is the control-plane contract:
 /// configuration loaded, actively running bounded quanta, paused at a quantum
 /// boundary, or terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,8 +226,8 @@ impl From<&PauseReason> for PauseReasonKind {
 
 /// Actor-owned breakpoint registry for a live session.
 ///
-/// This type is intentionally only a registry at the T-SESS-1 layer. Later
-/// command tasks define how breakpoint specifications are added, removed, and
+/// This type is intentionally only a registry at the session layer. Command
+/// handlers define how breakpoint specifications are added, removed, and
 /// evaluated at deterministic event-log boundaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BreakpointSet {

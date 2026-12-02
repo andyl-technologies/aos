@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.guestHostVirtualMemorySpike",
-  taskIds ? ["T-GHC-13"],
   phase0S5 ? import ./phase0-s5.nix {inherit pkgs lib;},
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
@@ -16,23 +15,20 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-plugin/src/whitebox_doorbell.rs;
   };
-  guestHostDoc = builtins.readFile ../../docs/rfcs/0010-crucible/16-guest-host-channel.md;
-  riskDoc = builtins.readFile ../../docs/rfcs/0010-crucible/30-risks-spikes.md;
-  decisionDoc = builtins.readFile ../../docs/rfcs/0010-crucible/31-decision-register.md;
+  guestHostChannelDoc = builtins.readFile ../../docs/engineering/crucible/guest-host-channel.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/16-guest-host-channel.md" guestHostDoc [
+    failuresFor "docs/engineering/crucible/guest-host-channel.md" guestHostChannelDoc [
       {
-        label = "T-GHC-13 completion note";
-        needle = "Completed by `checks.crucible.phase4.guestHostVirtualMemorySpike`";
+        label = "virtual-memory evidence dependency named";
+        needle = "`checks.crucible.phase0.s5VirtualMemory`";
       }
       {
-        label = "S5 dependency named";
-        needle = "`checks.crucible.phase0.s5VirtualMemory`";
+        label = "virtual-memory evidence flags";
+        needle = "paged-mmap reads, reproducible icounts and hashes";
       }
       {
         label = "fallback retained wording";
@@ -41,62 +37,6 @@
       {
         label = "fallback retained condition";
         needle = "retained if that evidence is absent or invalidated";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/30-risks-spikes.md" riskDoc [
-      {
-        label = "RISK-12 retired";
-        needle = "**RISK-12** is retired by `T-RISK-5`";
-      }
-      {
-        label = "S5 check";
-        needle = "`checks.crucible.phase0.s5VirtualMemory`";
-      }
-      {
-        label = "virtual read pass";
-        needle = "`virtual_address_read_result=pass`";
-      }
-      {
-        label = "three placements";
-        needle = "`placements=3`";
-      }
-      {
-        label = "resident read pass";
-        needle = "`resident_read=pass`";
-      }
-      {
-        label = "page spanning read pass";
-        needle = "`page_spanning_read=pass`";
-      }
-      {
-        label = "paged mmap read pass";
-        needle = "`paged_mmap_read=pass`";
-      }
-      {
-        label = "hashes reproducible";
-        needle = "`read_hashes_reproducible=true`";
-      }
-      {
-        label = "fingerprint nonperturbation";
-        needle = "`side_effect_free_fingerprint_match=true`";
-      }
-      {
-        label = "fallback not adopted after pass";
-        needle = "`physical_pinned_fallback_adopted=false`";
-      }
-      {
-        label = "production channel still separate";
-        needle = "`production_whitebox_channel_implemented=false`";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/31-decision-register.md" decisionDoc [
-      {
-        label = "decision register S5 status";
-        needle = "RISK-12 / T-RISK-5";
-      }
-      {
-        label = "decision register fallback scope";
-        needle = "physical / pinned identity-mapped page remains a specified fallback";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-plugin/src/lib.rs" pluginLib [
@@ -115,7 +55,7 @@
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-plugin/src/whitebox_doorbell.rs" pluginWhitebox [
       {
-        label = "S5 check constant";
+        label = "virtual-memory evidence check constant";
         needle = "WHITEBOX_GUEST_MEMORY_VADDR_SPIKE_CHECK";
       }
       {
@@ -131,7 +71,7 @@
         needle = "pub const fn virtual_pointer_length_is_sound";
       }
       {
-        label = "S5 check identity in soundness predicate";
+        label = "virtual-memory evidence check identity in soundness predicate";
         needle = "static_str_eq(self.check, WHITEBOX_GUEST_MEMORY_VADDR_SPIKE_CHECK)";
       }
       {
@@ -147,7 +87,7 @@
         needle = "pub const fn from_default_payload_addressing";
       }
       {
-        label = "supplied S5 pass selects virtual pointer length";
+        label = "supplied virtual-memory evidence selects virtual pointer length";
         needle = "whitebox_guest_memory_addressing_uses_supplied_s5_virtual_pointer_length_evidence";
       }
       {
@@ -155,7 +95,7 @@
         needle = "whitebox_guest_memory_addressing_unresolved_default_is_physical_shared_page";
       }
       {
-        label = "non-S5 evidence falls back";
+        label = "foreign evidence falls back";
         needle = "whitebox_guest_memory_addressing_rejects_non_s5_evidence";
       }
       {
@@ -189,11 +129,7 @@
         needle = "checks.crucible.phase4.guestHostVirtualMemorySpike";
       }
       {
-        label = "phase4 virtual memory spike task id";
-        needle = "taskIds = [\"T-GHC-13\"]";
-      }
-      {
-        label = "phase4 virtual memory spike depends on S5";
+        label = "phase4 virtual memory spike depends on phase0 virtual-memory evidence";
         needle = "phase0S5 = phase0.s5VirtualMemory;";
       }
     ]
@@ -330,12 +266,11 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             spike_dependency=checks.crucible.phase0.s5VirtualMemory
             virtual_pointer_length_default=selected-by-phase0-s5-result
             unresolved_default=physical-shared-page
             app_random_reply_addressing=same-resolution-as-payload
-            physical_pinned_fallback=retained-if-S5-absent-or-invalidated
+            physical_pinned_fallback=retained-if-virtual-memory-evidence-absent-or-invalidated
             qemu_plugin_read_memory_vaddr_available=true
             virtual_address_read_result=pass
             RESULT

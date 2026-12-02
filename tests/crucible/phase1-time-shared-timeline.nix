@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.timeSharedTimeline",
-  taskIds ? ["T-TIME-3"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -11,7 +10,6 @@
   scheduler = import ./_crucible-scheduler-source.nix {inherit lib;};
   crateRoot = builtins.readFile ../../crates/crucible/crucible-engine/src/lib.rs;
   publicTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/time_shared_timeline.rs;
-  timeSpec = builtins.readFile ../../docs/rfcs/0010-crucible/09-virtual-time-icount.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
@@ -173,8 +171,6 @@
         needle = "scheduled_event_keys_consume_shared_timeline_keys";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/09-virtual-time-icount.md" timeSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase1 exposes shared-timeline check";
@@ -257,7 +253,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             node_counter=vm_icount,io_subnode_counter
             shared_axis=virtual_time
             timeline_order=virtual_time,node_id,sequence

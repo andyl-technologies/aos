@@ -2,16 +2,13 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.shmemSpscAbiConformance",
-  taskIds ? ["T-SHM-15"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
   shmemGate = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/gate_layer1_injection.rs;
-  shmemSpec = builtins.readFile ../../docs/rfcs/0010-crucible/13-shmem-abi.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -35,7 +32,7 @@
       }
       {
         label = "actual RingHeader ordering source guard";
-        needle = "assert_ring_header_source_uses_rfc_13_6_orderings";
+        needle = "assert_ring_header_source_uses_acquire_release_orderings";
       }
       {
         label = "function-scoped source order guard";
@@ -116,8 +113,6 @@
         needle = "implementation is pending";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/13-shmem-abi.md" shmemSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes shmem SPSC ABI conformance check";
@@ -191,7 +186,6 @@ in
             PASS
             check=${attrPath}
             gate=gate:abi-conformance
-            tasks=${taskList}
             rust_tests=crucible_qemu_shmem::gate_layer1_injection
             queue=Lamport-SPSC
             memory_ordering=release-acquire

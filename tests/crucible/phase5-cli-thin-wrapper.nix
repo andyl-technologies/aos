@@ -2,14 +2,11 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase5.cliThinWrapper",
-  taskIds ? ["T-CLI-2"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  cliDoc = builtins.readFile ../../docs/rfcs/0010-crucible/23-cli.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
   cliMain = import ./_cli-source.nix {inherit lib;};
   cliProduction = import ./_cli-production-source.nix {inherit lib;};
   cliControl = import ./_rust-module-source.nix {
@@ -26,24 +23,10 @@
   };
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/23-cli.md" cliDoc [
-      {
-        label = "T-CLI-2 completion note";
-        needle = "Completed by `checks.crucible.phase5.cliThinWrapper`";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "phase5 CLI thin-wrapper status note";
-        needle = "`T-CLI-2` is green through `checks.crucible.phase5.cliThinWrapper`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-session/src/validation.rs" sessionValidation [
+    failuresFor "crates/crucible/crucible-session/src/validation.rs" sessionValidation [
       {
         label = "session-owned checkpoint materialization";
         needle = "pub fn recorded_checkpoint_for_configuration(";
@@ -80,7 +63,7 @@
       }
       {
         label = "thin-wrapper proof predicate";
-        needle = "fn proves_t_cli_2";
+        needle = "fn satisfies_thin_wrapper_contract";
       }
       {
         label = "closed CLI subcommand model";
@@ -338,7 +321,6 @@ in
 
     CRUCIBLE_T_CLI_2_FAILURES = failureText;
     ATTR_PATH = attrPath;
-    TASK_IDS = taskList;
     DEPENDENCY_COUNT = toString (builtins.length dependencies);
     DEPENDENCY_PATHS = builtins.concatStringsSep ":" dependencies;
 
@@ -396,9 +378,8 @@ in
     ];
 
     meta = {
-      description = "RFC-0010 phase 5 CLI thin-wrapper gate for ${taskList}";
       passthru = {
-        inherit attrPath taskIds dependencies;
+        inherit attrPath dependencies;
         failureText = failureText;
       };
     };

@@ -152,7 +152,7 @@
         {
           name = "record";
           script = ''
-            cp ${derivation} "$out/derivation"
+            base64 ${derivation} > "$out/derivation.b64"
           '';
         }
       ];
@@ -215,8 +215,8 @@ in {
       FIXTURE_REPOSITORY = "${fixtureRepository}"
       PACKAGE_DERIVATION = "${mountedPackageDerivation}"
       SOURCE_DERIVATION = "${mountedSourceDerivation}"
-      PACKAGE_DERIVATION_RECORD = "${packageDerivationRecord}/derivation"
-      SOURCE_DERIVATION_RECORD = "${sourceDerivationRecord}/derivation"
+      PACKAGE_DERIVATION_RECORD = "${packageDerivationRecord}/derivation.b64"
+      SOURCE_DERIVATION_RECORD = "${sourceDerivationRecord}/derivation.b64"
       REPOSITORY = "/var/lib/aos-maintainer/repository"
       STATE = "/var/lib/aos-maintainer/state"
       HOME = "/var/lib/aos-maintainer/home"
@@ -270,14 +270,17 @@ in {
           register_derivation() {{
             derivation="$1"
             record="$2"
-            source_path="/run/aos-host-store/$(basename "$record")"
-            test -f "$source_path"
-            touch "$derivation"
-            {MOUNT} --bind "$source_path" "$derivation"
+            test -f "$record"
+            ${pkgs.coreutils}/bin/base64 -d "$record" > "$derivation"
+            nar_file="/tmp/$(basename "$derivation").nar"
+            {NIX_STORE} --dump "$derivation" > "$nar_file"
+            nar_hash="$(${pkgs.coreutils}/bin/sha256sum "$nar_file" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+            nar_size="$(${pkgs.coreutils}/bin/wc -c < "$nar_file")"
+            rm -f "$nar_file"
             printf '%s\n%s\n%s\n\n0\n' \
               "$derivation" \
-              "$({NIX_STORE} --query --hash "$record")" \
-              "$({NIX_STORE} --query --size "$record")" \
+              "$nar_hash" \
+              "$nar_size" \
               >> /tmp/derivation-registration
           }}
           register_derivation {SOURCE_DERIVATION} {SOURCE_DERIVATION_RECORD}
@@ -341,6 +344,7 @@ in {
           {GIT} -C {REPOSITORY} init -b main
           {GIT} -C {REPOSITORY} config user.name 'Fleet Maintainer'
           {GIT} -C {REPOSITORY} config user.email maintainer@example.test
+          {GIT} -C {REPOSITORY} config aos.branchPrefix maintainer/
           {GIT} -C {REPOSITORY} remote add origin \
             https://github.com/andyl-technologies/maintain-fixture
           {GIT} -C {REPOSITORY} add --all
@@ -476,9 +480,18 @@ in {
       assert "evidence" not in prepared["data"], prepared
       draft = prepared["data"]["pullRequest"]
       assert draft["baseBranch"] == "main", draft
-      assert draft["head"], draft
+      assert draft["head"].startswith("maintainer/upgrade-"), draft
       assert draft["gateResultsDigest"] == gate_results_digest, draft
       assert "maintain-fixture-1" in draft["title"], draft
+
+      # Cleaning a ready-for-pr run must fail closed so publish-pr still has
+      # its verified worktree.
+      blocked_clean = invoke(
+          "clean " + shlex.quote(run_id) + " --confirm " + shlex.quote(run_id),
+          "action-required",
+      )
+      assert blocked_clean["data"]["run"]["worktreeCleaned"] is False, blocked_clean
+      maintainer.succeed(f"test -d {shlex.quote(worktree)}")
 
       # Repeating preparation re-verifies the same records without a new
       # transition and renders the identical draft.

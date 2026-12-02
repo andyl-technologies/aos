@@ -2,10 +2,8 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.crucibleReleaseManifest",
-  taskIds ? ["T-PKG-19"],
   cruciblePackage ? pkgs.crucible,
 }: let
-  packagingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/26-packaging-aos-integration.md;
   releaseManifestNix = builtins.readFile ../../pkgs/tools/crucible/_release-manifest.nix;
   cruciblePackageNix = builtins.readFile ../../pkgs/tools/crucible/crucible.nix;
   pluginPackageNix = builtins.readFile ../../pkgs/emulation/crucible-qemu-plugin.nix;
@@ -564,20 +562,6 @@
         needle = "crucibleReleaseManifest = import ./phase7-crucible-release-manifest.nix";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
-      {
-        label = "T-PKG-19 completion note";
-        needle = "Completed by `checks.crucible.phase7.crucibleReleaseManifest`";
-      }
-      {
-        label = "PKG-36 release manifest requirement";
-        needle = "[PKG-36]";
-      }
-      {
-        label = "PKG-37 reproducibility requirement";
-        needle = "[PKG-37]";
-      }
-    ]
     ++ timestampFailuresFor "pkgs/tools/crucible/_release-manifest.nix" releaseManifestNix
     ++ timestampFailuresFor "pkgs/tools/crucible/crucible.nix" cruciblePackageNix
     ++ timestampFailuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginPackageNix
@@ -639,7 +623,6 @@ in
           {
             printf '%s\n' 'PASS'
             printf 'check=%s\n' "$ATTR_PATH"
-            printf 'tasks=%s\n' "$TASK_IDS"
             printf 'crucible_version=%s\n' "$CRUCIBLE_VERSION"
             printf 'crucible_source_store_hash=%s\n' "$CRUCIBLE_SOURCE_STORE_HASH"
             printf 'qemu_version=%s\n' "$QEMU_VERSION"
@@ -661,7 +644,6 @@ in
         ''
       ];
       ATTR_PATH = attrPath;
-      TASK_IDS = builtins.concatStringsSep "," taskIds;
       CRUCIBLE_PACKAGE = cruciblePackage;
       CRUCIBLE_VERSION = crucibleVersion;
       CRUCIBLE_SOURCE_STORE_NAME = sourceStoreName;

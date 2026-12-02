@@ -13,10 +13,10 @@
 //!    "verdict":"automatic","blockers":{"repositories":"0"}}}}}
 //! ```
 
-use crate::cli::{HubAccessArgs, HubMutationArgs, HubOperationArgs};
+use crate::cli::{HubRegistryDeleteCmd, HubReviewedOperationApplyArgs, HubReviewedPlanArgs};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_duration_seconds;
-use crate::commands::hub::mutation::{confirm_destructive, new_idempotency_key};
+use crate::commands::hub::mutation::confirm_destructive;
 use crate::commands::hub::output::{print_hub_json, print_topology_message, snake_case_json};
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::{OutputMode, Printer};
@@ -25,7 +25,7 @@ use aos_hub_client::{HubClient, hub_rpc as HubTopologyMethod, hub_types};
 /// Longest single watch request; the Hub answers earlier on any change.
 const WATCH_SECONDS: i64 = 30;
 
-/// Handles `aos hub registry delete`.
+/// Handles `aos hub registry delete {plan, apply}`.
 ///
 /// # Errors
 ///
@@ -33,21 +33,27 @@ const WATCH_SECONDS: i64 = 30;
 /// is refused, or a waited operation does not succeed.
 pub(super) async fn delete_registry(
     printer: &Printer,
-    access: &HubAccessArgs,
-    registry: &str,
-    mutation: &HubMutationArgs,
-    operation: &HubOperationArgs,
+    command: &HubRegistryDeleteCmd,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    let Some(plan_id) = mutation.plan_id.as_deref() else {
-        return plan_registry_deletion(printer, &client, registry, mutation).await;
-    };
+    match command {
+        HubRegistryDeleteCmd::Plan {
+            request,
+            registry,
+            if_version,
+        } => {
+            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+            plan_registry_deletion(printer, &client, request, registry, if_version.as_deref()).await
+        }
+        HubRegistryDeleteCmd::Apply(apply) => apply_registry_deletion(printer, apply).await,
+    }
+}
 
-    let idempotency_key = mutation
-        .idempotency_key
-        .clone()
-        .context("--idempotency-key is required when applying a reviewed plan")?;
-    if !confirm_destructive(mutation.yes, "reviewed registry deletion")? {
+async fn apply_registry_deletion(
+    printer: &Printer,
+    apply: &HubReviewedOperationApplyArgs,
+) -> Result<()> {
+    let client = hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref()).await?;
+    if !confirm_destructive(apply.apply.yes, "reviewed registry deletion")? {
         printer.info("registry deletion cancelled");
         return Ok(());
     }
@@ -55,13 +61,13 @@ pub(super) async fn delete_registry(
         .call_topology(
             HubTopologyMethod::DeleteRegistry,
             &hub_types::ApplyDeleteTopologyResourceRequest {
-                plan_id: plan_id.into(),
-                idempotency_key,
-                confirmation_hash: mutation.confirm_hash.clone().unwrap_or_default(),
+                plan_id: apply.apply.plan_id.clone(),
+                idempotency_key: apply.apply.idempotency_key.clone(),
+                confirmation_hash: apply.apply.confirm_hash.clone(),
             },
         )
         .await?;
-    if !operation.wait {
+    if !apply.operation.wait {
         print_topology_message(printer, &response)?;
         if let Some(started) = response.operation.as_ref() {
             printer.info(&format!(
@@ -81,7 +87,7 @@ pub(super) async fn delete_registry(
         printer,
         &client,
         &operation_id,
-        operation.timeout.as_deref(),
+        apply.operation.timeout.as_deref(),
     )
     .await
 }
@@ -89,24 +95,21 @@ pub(super) async fn delete_registry(
 async fn plan_registry_deletion(
     printer: &Printer,
     client: &HubClient,
+    request: &HubReviewedPlanArgs,
     registry: &str,
-    mutation: &HubMutationArgs,
+    if_version: Option<&str>,
 ) -> Result<()> {
-    let idempotency_key = mutation
-        .idempotency_key
-        .clone()
-        .unwrap_or_else(new_idempotency_key);
     let planned: hub_types::RegistryDeletePlanResponse = client
         .call_topology(
             HubTopologyMethod::PlanDeleteRegistry,
             &hub_types::PlanDeleteTopologyResourceRequest {
                 stable_id: registry.into(),
-                expected_resource_version: mutation.if_version.clone(),
-                idempotency_key: idempotency_key.clone(),
+                expected_resource_version: if_version.map(str::to_string),
+                idempotency_key: request.idempotency_key.clone(),
             },
         )
         .await?;
-    let plan = planned
+    let _plan = planned
         .plan
         .as_ref()
         .context("the Hub returned a deletion plan response without a plan")?;
@@ -117,13 +120,6 @@ async fn plan_registry_deletion(
 
     if let Some(readiness) = planned.readiness.as_ref() {
         print_readiness(printer, readiness);
-    }
-    if !mutation.plan {
-        printer.info(&format!(
-            "review the plan, then apply it with --plan-id {} --confirm-hash {} \
-             --idempotency-key {} --wait",
-            plan.plan_id, plan.confirmation_hash, idempotency_key
-        ));
     }
     Ok(())
 }

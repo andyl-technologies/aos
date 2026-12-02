@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase3.schedulerRunCeiling",
-  taskIds ? ["T-SCHED-14"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -21,25 +20,20 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-qemu-shmem/tests/advance_ceiling_handoff.rs;
   };
-  schedulingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/08-scheduling.md;
+  schedulingDoc = builtins.readFile ../../docs/engineering/crucible/scheduling.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/08-scheduling.md" schedulingDoc [
+    failuresFor "docs/engineering/crucible/scheduling.md" schedulingDoc [
       {
-        label = "T-SCHED-14 completion note";
-        needle = "Completed by `checks.crucible.phase3.schedulerRunCeiling`";
+        label = "single ceiling";
+        needle = "`SchedulerRunCeilingPublication` per RUN";
       }
       {
-        label = "single ceiling requirement";
-        needle = "single per-node max-advance ceiling";
-      }
-      {
-        label = "published once requirement";
-        needle = "published once per quantum";
+        label = "published once";
+        needle = "The ceiling is computed once and never recomputed mid-RUN.";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/scheduler.rs" scheduler [
@@ -242,7 +236,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             component=crucible-scheduler
             run_ceiling=single-max-advance-publication-per-RUN
             shmem_field=max_advance_icount

@@ -2,14 +2,12 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.canonicalDebugBreakpoint",
-  taskIds ? ["T-DBG-3"],
-  openTaskIds ? [],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  debugDoc = builtins.readFile ../../docs/rfcs/0010-crucible/36-time-travel-debugging.md;
+  timeTravelPage = builtins.readFile ../../docs/engineering/crucible/time-travel-debugging.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   engineLib = import ./_rust-module-source.nix {
     inherit lib;
@@ -32,9 +30,6 @@
   };
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
-
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   forbiddenFailuresFor = fileLabel: content: forbidden:
@@ -47,11 +42,7 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/36-time-travel-debugging.md" debugDoc [
-      {
-        label = "T-DBG-3 partial-evidence note";
-        needle = "Completed under `checks.crucible.phase6.canonicalDebugBreakpoint`";
-      }
+    failuresFor "docs/engineering/crucible/time-travel-debugging.md" timeTravelPage [
       {
         label = "hardware/out-of-band spec";
         needle = "Canonical breakpoints are hardware/out-of-band";
@@ -227,10 +218,6 @@
         needle = "canonicalDebugBreakpoint = greenBeforeAdvance";
       }
       {
-        label = "explicit task id";
-        needle = "taskIds = [\"T-DBG-3\"]";
-      }
-      {
         label = "read-only debug raw dependency";
         needle = "phase6.readOnlyDebugInspection.rawGate";
       }
@@ -351,8 +338,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=complete
             evidence_scope=canonical-breakpoint-model-and-gateway
             gate=gate:canonical-debug-breakpoint

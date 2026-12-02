@@ -2,8 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuPluginFailLoud",
-  taskIds ? [],
-  openTaskIds ? ["T-PLUG-22"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -47,11 +45,9 @@
       entry = ../../crates/crucible/crucible-qemu-plugin/src/coverage/tests.rs;
     })
   ];
-  pluginSpec = builtins.readFile ../../docs/rfcs/0010-crucible/12-qemu-plugin.md;
+  pluginSpec = builtins.readFile ../../docs/engineering/crucible/qemu-plugin.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -143,14 +139,14 @@
     failLoudSources;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/12-qemu-plugin.md" pluginSpec [
+    failuresFor "docs/engineering/crucible/qemu-plugin.md" pluginSpec [
       {
-        label = "PLUG-48 wording";
-        needle = "Any failure of the determinism-critical machinery MUST fail loud";
+        label = "determinism-critical fail-loud wording";
+        needle = "Determinism-critical failures stop the node with a distinct diagnostic";
       }
       {
-        label = "diagnosable divergence wording";
-        needle = "distinct, diagnosable failure";
+        label = "live callback fatal diagnostic";
+        needle = "fatal live";
       }
       {
         label = "no wall-clock fallback wording";
@@ -608,8 +604,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=partial
             evidence_scope=source-and-unit
             broken_ipc=step-scoped-diagnostic

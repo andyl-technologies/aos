@@ -1,10 +1,14 @@
 //! Handles hub endpoint commands and their domain-specific request validation.
 
-use crate::cli::HubEndpointCmd;
+use crate::cli::{
+    HubEndpointActivateCmd, HubEndpointAddCmd, HubEndpointCmd, HubEndpointGrantCmd,
+    HubEndpointRemoveCmd, HubEndpointRevokeCmd, HubEndpointStageCmd,
+};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    consumer_scope_mutation, delete_topology_resource, new_idempotency_key, topology_mutation,
-    topology_read, topology_stable_id,
+    apply_consumer_scope_mutation, apply_delete_topology_resource, plan_consumer_scope_mutation,
+    plan_delete_topology_resource, topology_apply, topology_plan, topology_read,
+    topology_stable_id,
 };
 use crate::commands::hub::organization::organization_scope_key;
 use anyhow::{Context as _, Result};
@@ -117,7 +121,7 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
             )
             .await
         }
-        HubEndpointCmd::Show { access, endpoint } | HubEndpointCmd::Status { access, endpoint } => {
+        HubEndpointCmd::Show { access, endpoint } => {
             let client = hub_client(&access.hub, access.token.as_deref()).await?;
             topology_read::<_, hub_types::EndpointResponse>(
                 printer,
@@ -164,138 +168,230 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
             )
             .await
         }
-        HubEndpointCmd::Add {
-            access,
-            origin,
-            stable_id,
-            org,
-            acknowledge_cleartext,
-            network_policy,
-            ingress,
-            listener_provider,
-            listener_resource_id,
-            tls_provider,
-            certificate_ref,
-            probe_provider,
-            probe_signer_secret_ref,
-            probe_public_key,
-            mutation,
-        } => {
-            let (scheme, mut host, effective_port) = parse_delivery_origin(origin)?;
-            if scheme == "http" && !acknowledge_cleartext {
-                anyhow::bail!("http endpoints require --acknowledge-cleartext");
+        HubEndpointCmd::Add { command } => match command {
+            HubEndpointAddCmd::Plan {
+                request,
+                origin,
+                stable_id,
+                org,
+                acknowledge_cleartext,
+                network_policy,
+                ingress,
+                listener_provider,
+                listener_resource_id,
+                tls_provider,
+                certificate_ref,
+                probe_provider,
+                probe_signer_secret_ref,
+                probe_public_key,
+            } => {
+                let (scheme, mut host, effective_port) = parse_delivery_origin(origin)?;
+                if scheme == "http" && !acknowledge_cleartext {
+                    anyhow::bail!("http endpoints require --acknowledge-cleartext");
+                }
+                if scheme == "http" && (tls_provider.is_some() || certificate_ref.is_some()) {
+                    anyhow::bail!("http endpoints reject TLS options");
+                }
+                if scheme == "https" && tls_provider.is_none() {
+                    anyhow::bail!("https endpoints require --tls-provider");
+                }
+                if certificate_ref.is_some() && tls_provider.is_none() {
+                    anyhow::bail!("--certificate-ref requires --tls-provider");
+                }
+                if tls_provider.as_deref() == Some("external") && certificate_ref.is_none() {
+                    anyhow::bail!("external TLS requires --certificate-ref");
+                }
+                let tls = tls_provider
+                    .as_ref()
+                    .map(|provider| hub_types::TlsConfiguration {
+                        provider: provider.clone(),
+                        certificate_ref: certificate_ref.clone().unwrap_or_default(),
+                        ..Default::default()
+                    });
+                let probe_configuration_ref = endpoint_probe_configuration(
+                    Some(probe_provider),
+                    Some(probe_signer_secret_ref),
+                    Some(probe_public_key),
+                )?
+                .context("endpoint creation requires probe signing identity")?;
+                let (boundary_id, boundary_revision) = network_policy
+                    .rsplit_once('@')
+                    .map(|(id, revision)| {
+                        Ok::<_, anyhow::Error>((id.to_string(), revision.parse::<i64>()?))
+                    })
+                    .transpose()?
+                    .unwrap_or_else(|| (network_policy.clone(), 0));
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                if let Some(hub_types::endpoint_host::Host::DomainId(hostname)) = host.host.as_mut()
+                {
+                    let response: hub_types::DomainResponse = client
+                        .call_topology(
+                            HubTopologyMethod::GetDomain,
+                            &hub_types::GetTopologyResourceRequest {
+                                stable_id: hostname.clone(),
+                            },
+                        )
+                        .await
+                        .with_context(|| format!("resolving endpoint domain '{hostname}'"))?;
+                    *hostname = response
+                        .domain
+                        .context("the Hub returned no domain while resolving endpoint origin")?
+                        .stable_id;
+                }
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanCreateEndpoint,
+                    &hub_types::PlanEndpointMutationRequest {
+                        stable_id: topology_stable_id(stable_id.as_deref(), "delivery-endpoint"),
+                        owner_scope_key: organization_scope_key(&client, org.as_deref()).await?,
+                        scheme,
+                        host: Some(host),
+                        effective_port,
+                        network_policy_id: boundary_id,
+                        revision: Some(hub_types::EndpointRevisionSpec {
+                            boundary_revision,
+                            ingress_kind: endpoint_ingress_kind(ingress)?,
+                            listener_configuration_ref: format!(
+                                "{listener_provider}:{listener_resource_id}"
+                            ),
+                            tls,
+                            probe_configuration_ref,
+                        }),
+                        idempotency_key: request.idempotency_key.clone(),
+                        ..Default::default()
+                    },
+                    &request.idempotency_key,
+                )
+                .await
             }
-            if scheme == "http" && (tls_provider.is_some() || certificate_ref.is_some()) {
-                anyhow::bail!("http endpoints reject TLS options");
+            HubEndpointAddCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::EndpointResponse, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::CreateEndpoint,
+                    apply,
+                    |plan_id, idempotency_key, confirmation_hash| {
+                        hub_types::ApplyEndpointMutationRequest {
+                            plan_id: plan_id.into(),
+                            idempotency_key: idempotency_key.into(),
+                            confirmation_hash: confirmation_hash.into(),
+                        }
+                    },
+                )
+                .await
             }
-            if scheme == "https" && tls_provider.is_none() {
-                anyhow::bail!("https endpoints require --tls-provider");
-            }
-            if certificate_ref.is_some() && tls_provider.is_none() {
-                anyhow::bail!("--certificate-ref requires --tls-provider");
-            }
-            if tls_provider.as_deref() == Some("external") && certificate_ref.is_none() {
-                anyhow::bail!("external TLS requires --certificate-ref");
-            }
-            let tls = tls_provider
-                .as_ref()
-                .map(|provider| hub_types::TlsConfiguration {
-                    provider: provider.clone(),
-                    certificate_ref: certificate_ref.clone().unwrap_or_default(),
-                    ..Default::default()
-                });
-            let probe_configuration_ref = endpoint_probe_configuration(
-                Some(probe_provider),
-                Some(probe_signer_secret_ref),
-                Some(probe_public_key),
-            )?
-            .context("endpoint creation requires probe signing identity")?;
-            let (boundary_id, boundary_revision) = network_policy
-                .rsplit_once('@')
-                .map(|(id, revision)| {
-                    Ok::<_, anyhow::Error>((id.to_string(), revision.parse::<i64>()?))
-                })
-                .transpose()?
-                .unwrap_or_else(|| (network_policy.clone(), 0));
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            if let Some(hub_types::endpoint_host::Host::DomainId(hostname)) = host.host.as_mut() {
-                let response: hub_types::DomainResponse = client
-                    .call_topology(
-                        HubTopologyMethod::GetDomain,
-                        &hub_types::GetTopologyResourceRequest {
-                            stable_id: hostname.clone(),
-                        },
-                    )
-                    .await
-                    .with_context(|| format!("resolving endpoint domain '{hostname}'"))?;
-                *hostname = response
-                    .domain
-                    .context("the Hub returned no domain while resolving endpoint origin")?
-                    .stable_id;
-            }
-            topology_mutation::<
-                _,
-                hub_types::ApplyEndpointMutationRequest,
-                hub_types::EndpointResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanCreateEndpoint,
-                HubTopologyMethod::CreateEndpoint,
-                &hub_types::PlanEndpointMutationRequest {
-                    stable_id: topology_stable_id(stable_id.as_deref(), "delivery-endpoint"),
-                    owner_scope_key: organization_scope_key(&client, org.as_deref()).await?,
-                    scheme,
-                    host: Some(host),
-                    effective_port,
-                    network_policy_id: boundary_id,
-                    revision: Some(hub_types::EndpointRevisionSpec {
-                        boundary_revision,
-                        ingress_kind: endpoint_ingress_kind(ingress)?,
-                        listener_configuration_ref: format!(
-                            "{listener_provider}:{listener_resource_id}"
-                        ),
-                        tls,
-                        probe_configuration_ref,
-                    }),
-                    idempotency_key: new_idempotency_key(),
-                    ..Default::default()
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyEndpointMutationRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
-            )
-            .await
-        }
-        HubEndpointCmd::Stage {
-            access,
-            endpoint,
-            ingress,
-            boundary_revision,
-            listener_provider,
-            listener_resource_id,
-            tls_provider,
-            certificate_ref,
-            probe_provider,
-            probe_signer_secret_ref,
-            probe_public_key,
-            mutation,
-        } => {
-            if mutation.plan_id.is_some() {
-                let client = hub_client(&access.hub, access.token.as_deref()).await?;
-                return topology_mutation(
+        },
+        HubEndpointCmd::Stage { command } => match command {
+            HubEndpointStageCmd::Plan {
+                request,
+                endpoint,
+                ingress,
+                boundary_revision,
+                listener_provider,
+                listener_resource_id,
+                tls_provider,
+                certificate_ref,
+                probe_provider,
+                probe_signer_secret_ref,
+                probe_public_key,
+                if_version,
+            } => {
+                if ingress.is_none()
+                    && boundary_revision.is_none()
+                    && listener_provider.is_none()
+                    && listener_resource_id.is_none()
+                    && tls_provider.is_none()
+                    && certificate_ref.is_none()
+                    && probe_provider.is_none()
+                    && probe_signer_secret_ref.is_none()
+                    && probe_public_key.is_none()
+                {
+                    anyhow::bail!("endpoint stage requires at least one changed field");
+                }
+                let listener_configuration_ref = match (listener_provider, listener_resource_id) {
+                    (Some(provider), Some(resource)) => format!("{provider}:{resource}"),
+                    (Some(_), None) | (None, Some(_)) => anyhow::bail!(
+                        "--listener-provider and --listener-resource-id must be supplied together"
+                    ),
+                    (None, None) => String::new(),
+                };
+                if certificate_ref.is_some() && tls_provider.is_none() {
+                    anyhow::bail!("--certificate-ref requires --tls-provider");
+                }
+                if tls_provider.as_deref() == Some("external") && certificate_ref.is_none() {
+                    anyhow::bail!("external TLS requires --certificate-ref");
+                }
+                let tls = tls_provider
+                    .as_ref()
+                    .map(|provider| hub_types::TlsConfiguration {
+                        provider: provider.clone(),
+                        certificate_ref: certificate_ref.clone().unwrap_or_default(),
+                        ..Default::default()
+                    });
+                let probe_configuration_ref = endpoint_probe_configuration(
+                    probe_provider.as_deref(),
+                    probe_signer_secret_ref.as_deref(),
+                    probe_public_key.as_deref(),
+                )?;
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
                     printer,
                     &client,
                     HubTopologyMethod::PlanStageEndpointGeneration,
+                    &hub_types::PlanStageEndpointGenerationRequest {
+                        endpoint_id: endpoint.clone(),
+                        revision: Some(hub_types::EndpointRevisionSpec {
+                            boundary_revision: boundary_revision
+                                .map(i64::try_from)
+                                .transpose()?
+                                .unwrap_or_default(),
+                            ingress_kind: ingress
+                                .as_deref()
+                                .map(endpoint_ingress_kind)
+                                .transpose()?
+                                .unwrap_or_default(),
+                            listener_configuration_ref,
+                            tls,
+                            probe_configuration_ref: probe_configuration_ref
+                                .clone()
+                                .unwrap_or_default(),
+                        }),
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                        update_mask: [
+                            boundary_revision
+                                .as_ref()
+                                .map(|_| "revision.boundary_revision"),
+                            ingress.as_ref().map(|_| "revision.ingress_kind"),
+                            listener_provider
+                                .as_ref()
+                                .map(|_| "revision.listener_configuration_ref"),
+                            tls_provider.as_ref().map(|_| "revision.tls"),
+                            probe_configuration_ref
+                                .as_ref()
+                                .map(|_| "revision.probe_configuration_ref"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(str::to_string)
+                        .collect(),
+                        carry_forward_consumer_scopes: Vec::new(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubEndpointStageCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::EndpointGenerationResponse, _>(
+                    printer,
+                    &client,
                     HubTopologyMethod::StageEndpointGeneration,
-                    &hub_types::PlanStageEndpointGenerationRequest::default(),
-                    mutation,
+                    apply,
                     |plan_id, idempotency_key, confirmation_hash| {
                         hub_types::ApplyEndpointGenerationRequest {
                             plan_id: plan_id.into(),
@@ -304,193 +400,126 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
                         }
                     },
                 )
-                .await;
+                .await
             }
-            if ingress.is_none()
-                && boundary_revision.is_none()
-                && listener_provider.is_none()
-                && listener_resource_id.is_none()
-                && tls_provider.is_none()
-                && certificate_ref.is_none()
-                && probe_provider.is_none()
-                && probe_signer_secret_ref.is_none()
-                && probe_public_key.is_none()
-            {
-                anyhow::bail!("endpoint stage requires at least one changed field");
-            }
-            let listener_configuration_ref = match (listener_provider, listener_resource_id) {
-                (Some(provider), Some(resource)) => format!("{provider}:{resource}"),
-                (Some(_), None) | (None, Some(_)) => anyhow::bail!(
-                    "--listener-provider and --listener-resource-id must be supplied together"
-                ),
-                (None, None) => String::new(),
-            };
-            if certificate_ref.is_some() && tls_provider.is_none() {
-                anyhow::bail!("--certificate-ref requires --tls-provider");
-            }
-            if tls_provider.as_deref() == Some("external") && certificate_ref.is_none() {
-                anyhow::bail!("external TLS requires --certificate-ref");
-            }
-            let tls = tls_provider
-                .as_ref()
-                .map(|provider| hub_types::TlsConfiguration {
-                    provider: provider.clone(),
-                    certificate_ref: certificate_ref.clone().unwrap_or_default(),
-                    ..Default::default()
-                });
-            let probe_configuration_ref = endpoint_probe_configuration(
-                probe_provider.as_deref(),
-                probe_signer_secret_ref.as_deref(),
-                probe_public_key.as_deref(),
-            )?;
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyEndpointGenerationRequest,
-                hub_types::EndpointGenerationResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanStageEndpointGeneration,
-                HubTopologyMethod::StageEndpointGeneration,
-                &hub_types::PlanStageEndpointGenerationRequest {
-                    endpoint_id: endpoint.clone(),
-                    revision: Some(hub_types::EndpointRevisionSpec {
-                        boundary_revision: boundary_revision
-                            .map(|value| i64::try_from(value))
-                            .transpose()?
-                            .unwrap_or_default(),
-                        ingress_kind: ingress
-                            .as_deref()
-                            .map(endpoint_ingress_kind)
-                            .transpose()?
-                            .unwrap_or_default(),
-                        listener_configuration_ref,
-                        tls,
-                        probe_configuration_ref: probe_configuration_ref
-                            .clone()
-                            .unwrap_or_default(),
-                    }),
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                    update_mask: [
-                        boundary_revision
-                            .as_ref()
-                            .map(|_| "revision.boundary_revision"),
-                        ingress.as_ref().map(|_| "revision.ingress_kind"),
-                        listener_provider
-                            .as_ref()
-                            .map(|_| "revision.listener_configuration_ref"),
-                        tls_provider.as_ref().map(|_| "revision.tls"),
-                        probe_configuration_ref
-                            .as_ref()
-                            .map(|_| "revision.probe_configuration_ref"),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .map(str::to_string)
-                    .collect(),
-                    carry_forward_consumer_scopes: Vec::new(),
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyEndpointGenerationRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
-            )
-            .await
-        }
-        HubEndpointCmd::Activate {
-            access,
-            endpoint,
-            generation,
-            mutation,
-        } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyEndpointGenerationRequest,
-                hub_types::EndpointResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanActivateEndpointGeneration,
-                HubTopologyMethod::ActivateEndpointGeneration,
-                &hub_types::PlanActivateEndpointGenerationRequest {
-                    endpoint_id: endpoint.clone(),
-                    generation: *generation,
-                    expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-                    idempotency_key: new_idempotency_key(),
-                },
-                mutation,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyEndpointGenerationRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
-            )
-            .await
-        }
-        HubEndpointCmd::Grant {
-            access,
-            endpoint,
-            consumer_scope,
-            mutation,
-        } => {
-            consumer_scope_mutation(
-                printer,
-                access,
-                "endpoint",
+        },
+        HubEndpointCmd::Activate { command } => match command {
+            HubEndpointActivateCmd::Plan {
+                request,
                 endpoint,
-                0,
+                generation,
+                if_version,
+            } => {
+                let client =
+                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+                topology_plan(
+                    printer,
+                    &client,
+                    HubTopologyMethod::PlanActivateEndpointGeneration,
+                    &hub_types::PlanActivateEndpointGenerationRequest {
+                        endpoint_id: endpoint.clone(),
+                        generation: *generation,
+                        expected_resource_version: if_version.clone().unwrap_or_default(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                    &request.idempotency_key,
+                )
+                .await
+            }
+            HubEndpointActivateCmd::Apply(apply) => {
+                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+                topology_apply::<_, hub_types::EndpointResponse, _>(
+                    printer,
+                    &client,
+                    HubTopologyMethod::ActivateEndpointGeneration,
+                    apply,
+                    |plan_id, idempotency_key, confirmation_hash| {
+                        hub_types::ApplyEndpointGenerationRequest {
+                            plan_id: plan_id.into(),
+                            idempotency_key: idempotency_key.into(),
+                            confirmation_hash: confirmation_hash.into(),
+                        }
+                    },
+                )
+                .await
+            }
+        },
+        HubEndpointCmd::Grant { command } => match command {
+            HubEndpointGrantCmd::Plan {
+                request,
+                endpoint,
                 consumer_scope,
-                mutation,
-                HubTopologyMethod::PlanGrantEndpointScope,
-                HubTopologyMethod::GrantEndpointScope,
-            )
-            .await
-        }
-        HubEndpointCmd::Revoke {
-            access,
-            endpoint,
-            consumer_scope,
-            mutation,
-        } => {
-            consumer_scope_mutation(
-                printer,
-                access,
-                "endpoint",
+                if_version,
+                pin_resolution_file,
+            } => {
+                plan_consumer_scope_mutation(
+                    printer,
+                    request,
+                    "endpoint",
+                    endpoint,
+                    0,
+                    consumer_scope,
+                    if_version.as_deref(),
+                    pin_resolution_file.as_deref(),
+                    HubTopologyMethod::PlanGrantEndpointScope,
+                )
+                .await
+            }
+            HubEndpointGrantCmd::Apply(apply) => {
+                apply_consumer_scope_mutation(printer, apply, HubTopologyMethod::GrantEndpointScope)
+                    .await
+            }
+        },
+        HubEndpointCmd::Revoke { command } => match command {
+            HubEndpointRevokeCmd::Plan {
+                request,
                 endpoint,
-                0,
                 consumer_scope,
-                mutation,
-                HubTopologyMethod::PlanRevokeEndpointScope,
-                HubTopologyMethod::RevokeEndpointScope,
-            )
-            .await
-        }
-        HubEndpointCmd::Remove {
-            access,
-            endpoint,
-            mutation,
-        } => {
-            delete_topology_resource(
-                printer,
-                access,
+                if_version,
+                pin_resolution_file,
+            } => {
+                plan_consumer_scope_mutation(
+                    printer,
+                    request,
+                    "endpoint",
+                    endpoint,
+                    0,
+                    consumer_scope,
+                    if_version.as_deref(),
+                    pin_resolution_file.as_deref(),
+                    HubTopologyMethod::PlanRevokeEndpointScope,
+                )
+                .await
+            }
+            HubEndpointRevokeCmd::Apply(apply) => {
+                apply_consumer_scope_mutation(
+                    printer,
+                    apply,
+                    HubTopologyMethod::RevokeEndpointScope,
+                )
+                .await
+            }
+        },
+        HubEndpointCmd::Remove { command } => match command {
+            HubEndpointRemoveCmd::Plan {
+                request,
                 endpoint,
-                mutation,
-                HubTopologyMethod::PlanDeleteEndpoint,
-                HubTopologyMethod::DeleteEndpoint,
-            )
-            .await
-        }
+                if_version,
+            } => {
+                plan_delete_topology_resource(
+                    printer,
+                    request,
+                    endpoint,
+                    if_version,
+                    HubTopologyMethod::PlanDeleteEndpoint,
+                )
+                .await
+            }
+            HubEndpointRemoveCmd::Apply(apply) => {
+                apply_delete_topology_resource(printer, apply, HubTopologyMethod::DeleteEndpoint)
+                    .await
+            }
+        },
     }
 }
 

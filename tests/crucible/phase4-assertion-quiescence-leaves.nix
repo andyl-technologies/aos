@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.assertionQuiescenceLeaves",
-  taskIds ? ["T-TRIG-7"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -14,24 +13,12 @@
     entry = ../../crates/crucible/crucible-engine/src/lib.rs;
   };
   assertionTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/assertion_quiescence_leaves.rs;
-  triggerDoc = builtins.readFile ../../docs/rfcs/0010-crucible/17a-conditions-and-triggers.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/17a-conditions-and-triggers.md" triggerDoc [
-      {
-        label = "T-TRIG-7 completion note";
-        needle = "Completed by `checks.crucible.phase4.assertionQuiescenceLeaves`";
-      }
-      {
-        label = "event graph replay gate complete";
-        needle = "Completed by `checks.crucible.phase4.gates.replayOracle`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" model [
+    failuresFor "crates/crucible/crucible-engine/src/model.rs" model [
       {
         label = "AssertionPhase type";
         needle = "pub enum AssertionPhase";
@@ -296,7 +283,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             component=crucible-trigger
             assertion_state_source=causal-assertion-state-changed-event
             quiescence_source=scheduler-quiescence-evidence

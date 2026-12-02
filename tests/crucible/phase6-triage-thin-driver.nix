@@ -3,7 +3,6 @@
   dependencies ? [],
   lib,
   pkgs,
-  taskIds ? ["T-TRI-7"],
 }: let
   # Substring scan by index. The regex form (builtins.match ".*needle.*")
   # overflows the Nix regex engine's stack on large haystacks such as the CLI
@@ -22,8 +21,7 @@
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  triageDoc = builtins.readFile ../../docs/rfcs/0010-crucible/34-failure-triage.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
+  failureTriagePage = builtins.readFile ../../docs/engineering/crucible/failure-triage.md;
   modelSource = import ./_crucible-model-source.nix {inherit lib;};
   libSource = import ./_rust-module-source.nix {
     inherit lib;
@@ -32,31 +30,16 @@
   cliSource = import ./_cli-source.nix {inherit lib;};
   signatureTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_failure_signature.rs;
   defaultChecks = builtins.readFile ./default.nix;
-  taskList = builtins.concatStringsSep "," taskIds;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/34-failure-triage.md" triageDoc [
-      {
-        label = "T-TRI-7 completion note";
-        needle = "Completed by `checks.crucible.phase6.triageThinDriver`";
-      }
+    failuresFor "docs/engineering/crucible/failure-triage.md" failureTriagePage [
       {
         label = "content-addressed triage result";
         needle = "content-addressed triage result in the DagStore";
       }
       {
         label = "self-check wording";
-        needle = "recomputed signatures equal discovery-time signatures byte-for-byte";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "T-TRI-7 plan summary";
-        needle = "checks.crucible.phase6.triageThinDriver";
-      }
-      {
-        label = "downstream triage CLI surface gate";
-        needle = "checks.crucible.phase6.triageCliSurface";
+        needle = "recomputed signatures equal discovery-time signatures";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" modelSource [
@@ -298,7 +281,7 @@
       }
       {
         label = "thin-driver proof";
-        needle = "fn proves_t_tri_7";
+        needle = "fn satisfies_triage_surface";
       }
       {
         label = "uniform triage failure exit";
@@ -350,7 +333,7 @@
     ++ failuresFor "crates/crucible/crucible-cli/src/main.rs" cliSource [
       {
         label = "triage CLI surface regression";
-        needle = "cli_triage_surface_parses_full_t_tri_7_flags_and_pipeline";
+        needle = "cli_triage_surface_parses_full_flags_and_pipeline";
       }
       {
         label = "triage runner regression";
@@ -398,7 +381,6 @@
 in
   pkgs.runCommand "crucible-phase6-triage-thin-driver-0" {
     nativeBuildInputs = dependencies;
-    CRUCIBLE_TASK_IDS = taskList;
     CRUCIBLE_ATTR_PATH = attrPath;
     CRUCIBLE_CARGO_DEPS = cargoDeps;
     inherit failureText;
@@ -412,7 +394,6 @@ in
     {
       echo "crucible_gate=phase6-triage-thin-driver"
       echo "attr_path=$CRUCIBLE_ATTR_PATH"
-      echo "task_ids=$CRUCIBLE_TASK_IDS"
       echo "cargo_deps=$CRUCIBLE_CARGO_DEPS"
     } > "$out/nix-support/hydra-build-products"
   ''

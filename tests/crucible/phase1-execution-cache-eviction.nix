@@ -2,14 +2,13 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.executionCacheEviction",
-  taskIds ? ["T-EXEC-16"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
   session = import ./_crucible-session-source.nix {inherit lib;};
   defaultChecks = builtins.readFile ./default.nix;
-  rfc = builtins.readFile ../../docs/rfcs/0010-crucible/05-execution-model.md;
+  executionModelDoc = builtins.readFile ../../docs/engineering/crucible/execution-model.md;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -82,10 +81,10 @@
         needle = "executionCacheEviction = import ./phase1-execution-cache-eviction.nix";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/05-execution-model.md" rfc [
+    ++ failuresFor "docs/engineering/crucible/execution-model.md" executionModelDoc [
       {
-        label = "T-EXEC-16 completion note";
-        needle = "Completed by `crates/crucible/crucible-session/src/lib.rs`: `Engine::evict_runtime_cache`";
+        label = "runtime cache eviction entry point";
+        needle = "`Engine::evict_runtime_cache` drops it";
       }
     ];
 in
@@ -157,7 +156,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             gate=gate:replay-oracle
             cache=runtime-state
             source_of_truth=configuration

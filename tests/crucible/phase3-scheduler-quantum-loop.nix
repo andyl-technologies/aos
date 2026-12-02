@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase3.schedulerQuantumLoop",
-  taskIds ? ["T-SCHED-12"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -13,7 +12,7 @@
     entry = ../../crates/crucible/crucible-engine/src/lib.rs;
   };
   quantumTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/scheduler_quantum_loop.rs;
-  schedulingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/08-scheduling.md;
+  schedulingDoc = builtins.readFile ../../docs/engineering/crucible/scheduling.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
@@ -60,19 +59,14 @@
   in
     missing ++ outOfOrder;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/08-scheduling.md" schedulingDoc [
+    failuresFor "docs/engineering/crucible/scheduling.md" schedulingDoc [
       {
-        label = "T-SCHED-12 completion note";
-        needle = "Completed by `checks.crucible.phase3.schedulerQuantumLoop`";
-      }
-      {
-        label = "quantum phase requirement";
+        label = "quantum phases";
         needle = "PICK, RUN, RESOLVE, EMIT, STEP";
       }
       {
-        label = "pure sequence requirement";
+        label = "pure sequence";
         needle = "pure function of `(ScenarioDef, Seed, Schedule)`";
       }
     ]
@@ -305,12 +299,11 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             component=crucible-scheduler
             quantum=PICK-RUN-RESOLVE-decision-EMIT-STEP-boundary
             pure_sequence=true
             step_equivalence=true
-            full_event_log_emit=deferred-to-T-SCHED-19
+            full_event_log_emit=deferred
             frontier_guard=true
             RESULT
           '';

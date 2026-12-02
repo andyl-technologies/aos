@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.gates.fleetEquivalence",
-  taskIds ? ["T-DCE-8"],
   dependencies ? [],
   campaignComposition ? null,
   e2eDeterminism ? null,
@@ -12,8 +11,8 @@
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  dceDoc = builtins.readFile ../../docs/rfcs/0010-crucible/35-distributed-continuous-exploration.md;
-  harnessTesting = builtins.readFile ../../docs/rfcs/0010-crucible/24-determinism-harness-testing.md;
+  distributedExplorationDoc = builtins.readFile ../../docs/engineering/crucible/distributed-exploration.md;
+  testingAndGatesDoc = builtins.readFile ../../docs/engineering/crucible/testing-and-gates.md;
   crucibleManifest = builtins.readFile ../../crates/crucible/crucible-engine/Cargo.toml;
   modelRust = import ./_crucible-model-source.nix {inherit lib;};
   libRust = import ./_rust-module-source.nix {
@@ -38,43 +37,29 @@
   fleetEquivalenceWrapperDependency = "dependencies = [phase2.gates.singleVmFingerprint e2eDeterminism phase7.crucibleFleetStore phase7.crucibleSharedDagStore phase7.crucibleFrontierLeases phase7.crucibleFourLayerDedup phase7.crucibleDeterminismGuardrail phase7.crucibleCasFleetRatchetSeam];";
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/35-distributed-continuous-exploration.md" dceDoc [
+    failuresFor "docs/engineering/crucible/distributed-exploration.md" distributedExplorationDoc [
       {
-        label = "T-DCE-8 completion note";
-        needle = "Completed by `checks.crucible.phase7.gates.fleetEquivalence`";
+        label = "fleet equivalence gate";
+        needle = "`gate:fleet-equivalence` is the runtime proof of the determinism boundary";
       }
       {
-        label = "DCE-20 fleet equivalence requirement";
-        needle = "**[DCE-20]** Crucible MUST define and maintain **`gate:fleet-equivalence`**";
+        label = "pure check requirement";
+        needle = "The gate is a pure check";
       }
       {
-        label = "DCE-21 pure check requirement";
-        needle = "**[DCE-21]** `gate:fleet-equivalence` MUST be a **pure check**";
+        label = "divergence localization";
+        needle = "divergence-bisection";
       }
       {
-        label = "DCE-25 divergence localization";
-        needle = "divergence-bisection localization";
-      }
-      {
-        label = "DCE-33 work-stealing/real-QEMU coverage";
+        label = "work-stealing adversarial coverage";
         needle = "work-stealing fleet under adversarial host conditions";
       }
       {
-        label = "DCE-33 real-QEMU slice coverage";
-        needle = "a real-QEMU slice";
+        label = "real-QEMU slice coverage";
+        needle = "real-QEMU slice";
       }
     ]
-    ++ forbiddenFor "docs/rfcs/0010-crucible/35-distributed-continuous-exploration.md" dceDoc [
-      {
-        label = "stale fleet equivalence remaining note";
-        needle = "Full fleet equivalence remains T-DCE-8";
-      }
-      {
-        label = "stale divergence localization remaining note";
-        needle = "divergence localization remain T-DCE-3/T-DCE-8";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/24-determinism-harness-testing.md" harnessTesting [
+    ++ failuresFor "docs/engineering/crucible/testing-and-gates.md" testingAndGatesDoc [
       {
         label = "fleet-equivalence catalog entry";
         needle = "`gate:fleet-equivalence`";
@@ -247,13 +232,13 @@
     ++ failuresFor "crates/crucible/crucible-test-support/tests/gate_target_mapping.rs" gateTargetMappingTest [
       {
         label = "fleet equivalence target mapping assertion";
-        needle = "\"gate:fleet-equivalence\",\n                \"crucible\",\n                \"gate_fleet_equivalence\"";
+        needle = "\"gate:fleet-equivalence\",\n                \"crucible-engine\",\n                \"gate_fleet_equivalence\"";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-test-support/tests/testing_standards.rs" testingStandards [
       {
         label = "fleet equivalence testing standard";
-        needle = "gate: \"gate:fleet-equivalence\",\n        owner_packages: &[\"crucible\"],\n        layers: &[Layer::L3],\n        shape: TestShape::FleetEquivalence,\n        backend: TestBackend::Mixed,";
+        needle = "gate: \"gate:fleet-equivalence\",\n        owner_packages: &[\"crucible-engine\"],\n        layers: &[Layer::L3],\n        shape: TestShape::FleetEquivalence,\n        backend: TestBackend::Mixed,";
       }
       {
         label = "crucible owns fleet equivalence";
@@ -273,7 +258,7 @@
       }
       {
         label = "phase1 testing standards include fleet equivalence";
-        needle = "gate = \"gate:fleet-equivalence\";\n      ownerPackages = [\"crucible\"];\n      layers = [\"L3\"];\n      shape = \"fleet-equivalence\";\n      backend = \"mixed\";";
+        needle = "gate = \"gate:fleet-equivalence\";\n      ownerPackages = [\"crucible-engine\"];\n      layers = [\"L3\"];\n      shape = \"fleet-equivalence\";\n      backend = \"mixed\";";
       }
       {
         label = "phase1 testing ownership includes fleet equivalence";
@@ -366,7 +351,7 @@ in
           test "$(grep -Fxc PASS "$e2e_result")" -eq 1
           test "$(grep -Fxc 'gate=gate:e2e-determinism' "$e2e_result")" -eq 1
           test "$(grep -Fxc 'campaign_mode=${campaignComposition.mode}' "$e2e_result")" -eq 1
-          test "$(grep -Fxc 'campaign_configuration_identity=${campaignComposition.system.config.aos.services.crucibleCampaign._runtimeIdentity}' "$e2e_result")" -eq 1
+          test "$(grep -Fxc 'campaign_configuration_identity=${campaignComposition.system.config.aos.crucible.campaign._runtimeIdentity}' "$e2e_result")" -eq 1
           test "$(grep -Fxc 'campaign_toplevel=${campaignComposition.system.config.system.build.toplevel}' "$e2e_result")" -eq 1
           test "$(grep -Fxc 'native_qemu_execution=true' "$e2e_result")" -eq 1
           test "$(grep -Fxc 'artifact_replay=true' "$e2e_result")" -eq 1
@@ -402,7 +387,6 @@ in
           PASS
           check=${attrPath}
           gate=gate:fleet-equivalence
-          tasks=${builtins.concatStringsSep "," taskIds}
           single_host_search=exhaustive-breadth-first
           fleet_search=shared-worklist-work-stealing
           work_stealing_fleet=host-profile-matrix
@@ -500,7 +484,6 @@ in
             status=component-only
             evidence_scope=simdouble-fleet
             live_qemu_acceptance=not-established-by-this-check
-            tasks=${builtins.concatStringsSep "," taskIds}
             single_host_search=exhaustive-breadth-first
             fleet_search=shared-worklist-work-stealing
             work_stealing_fleet=host-profile-matrix

@@ -2,18 +2,17 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.crucibleLinuxKernel",
-  taskIds ? ["T-PKG-12"],
   linuxCrucible ? pkgs.linux-crucible,
   anyGuestGate ? throw "crucible phase7 linux-crucible check requires checks.crucible.phase2.gates.anyGuest",
 }: let
-  packagingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/26-packaging-aos-integration.md;
+  packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
   pkgsDefault = builtins.readFile ../../pkgs/default.nix;
   linuxCrucibleNix = builtins.readFile ../../pkgs/kernel/linux-crucible.nix;
   linuxNix = builtins.readFile ../../pkgs/kernel/linux.nix;
   baseBuildModule = builtins.readFile ../../modules/base/build.nix;
+  systemKernelSelection = builtins.readFile ../../systems/_kernel.nix;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   linuxFixtureWithMetadataProbe = extraConfig: let
     base = {
       pname = "linux";
@@ -175,11 +174,7 @@
     ++ lib.optionals (linuxCrucibleConsole != fixtureConsole) [
       "pkgs.linux-crucible: expected native console ${fixtureConsole}, got ${linuxCrucibleConsole}"
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
-      {
-        label = "T-PKG-12 completion note";
-        needle = "Completed by `checks.crucible.phase7.crucibleLinuxKernel`";
-      }
+    ++ failuresFor "docs/engineering/crucible/packaging.md" packagingDoc [
       {
         label = "linux-crucible package reference";
         needle = "`pkgs.linux-crucible`";
@@ -316,16 +311,24 @@
         needle = "if gawk '/^CONFIG_MODULES=y$/ { found = 1 } END { exit found ? 0 : 1 }' .config; then\n            make modules_install";
       }
     ]
+    # System compositions select the kernel provider; the base build module
+    # only publishes that selection as system.build.kernel.
     ++ failuresFor "modules/base/build.nix" baseBuildModule [
       {
-        label = "generic system kernel remains default";
-        needle = "system.build.kernel = pkgs.linux;";
+        label = "system kernel follows the selected provider";
+        needle = "system.build.kernel = config.aos.kernel.packageRoot;";
       }
     ]
-    ++ forbiddenFor "modules/base/build.nix" baseBuildModule [
+    ++ failuresFor "systems/_kernel.nix" systemKernelSelection [
+      {
+        label = "generic system kernel remains default";
+        needle = "aos.kernel.packageRoot = pkgs.linux;";
+      }
+    ]
+    ++ forbiddenFor "systems/_kernel.nix" systemKernelSelection [
       {
         label = "linux-crucible as default system kernel";
-        needle = "system.build.kernel = pkgs.linux-crucible;";
+        needle = "aos.kernel.packageRoot = pkgs.linux-crucible;";
       }
     ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
@@ -431,7 +434,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
             package=linux-crucible
             package_passthru=pkgs.linux-crucible
             kernel_builder=pkgs.linuxWith

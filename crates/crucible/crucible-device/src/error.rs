@@ -200,11 +200,11 @@ pub enum DeviceError {
 
     /// A computed completion would land in the consumer's past.
     ///
-    /// The fail-loud guard of RFC §15.1.1: a response whose `delivery_icount` is
+    /// This is the fail-loud guard: a response whose `delivery_icount` is
     /// strictly below the sub-node's current icount can never be delivered at
-    /// its exact icount and would corrupt the global `delivery_icount` order
-    /// ([IO-31], [IO-34]). The sub-node MUST fail loudly here rather than
-    /// enqueue a past-dated response.
+    /// its exact icount and would corrupt the global `delivery_icount` order.
+    /// The sub-node MUST fail loudly here rather than enqueue a past-dated
+    /// response.
     #[error(
         "computed delivery icount {delivery_icount} is in the consumer's past (current {current_icount})"
     )]
@@ -218,9 +218,9 @@ pub enum DeviceError {
     /// A read or write range extends past the device length.
     ///
     /// The block sub-node rejects an out-of-bounds range rather than silently
-    /// truncating or extending it ([IO-6]). It is surfaced in band as an
-    /// error-status response when a request is served, and out of band (this
-    /// error) when the overlay API is called directly.
+    /// truncating or extending it. It is surfaced in band as an error-status
+    /// response when a request is served, and out of band (this error) when the
+    /// overlay API is called directly.
     #[error("range [{offset}, {offset}+{len}) extends past device length {device_len}")]
     OutOfRange {
         /// The byte offset of the rejected range.
@@ -233,10 +233,10 @@ pub enum DeviceError {
 
     /// A restore was handed a base image whose hash differs from the snapshot's.
     ///
-    /// The block snapshot never carries the base image bytes ([TEMP-9]); restore
+    /// The block snapshot never carries the base image bytes; restore
     /// re-supplies the content-addressed base and verifies its BLAKE3 hash
-    /// matches the recorded `base_hash` ([IO-11]). A mismatch means the wrong
-    /// parent World was supplied.
+    /// matches the recorded `base_hash`. A mismatch means the wrong parent
+    /// World was supplied.
     #[error("restore base hash mismatch")]
     BaseMismatch {
         /// The BLAKE3 hash the snapshot recorded for its base.
@@ -248,19 +248,19 @@ pub enum DeviceError {
     /// A block wire message failed to decode at the device boundary.
     ///
     /// Hostile request bytes are answered in band with an error-status response
-    /// rather than this error ([IO-8]); this variant surfaces only when the
-    /// device's own re-encoded response fails to decode, which indicates an
-    /// internal encoding bug, not external input.
+    /// rather than this error; this variant surfaces only when the device's own
+    /// re-encoded response fails to decode, which indicates an internal
+    /// encoding bug, not external input.
     #[error("block wire codec error: {0}")]
     Codec(#[from] BlockCodecError),
 
     /// A 9p wire message failed to encode at the device boundary.
     ///
     /// Hostile request bytes are answered in band with an `Rlerror` response
-    /// rather than this error ([IO-17], [IO-18]); this variant surfaces only when
-    /// the device's own re-encoded response fails to encode (for example a
-    /// `readdir` payload that overflows the negotiated `msize`), which indicates
-    /// an internal encoding bug, not external input.
+    /// rather than this error; this variant surfaces only when the device's own
+    /// re-encoded response fails to encode (for example a `readdir` payload
+    /// that overflows the negotiated `msize`), which indicates an internal
+    /// encoding bug, not external input.
     #[error("9p wire codec error: {0}")]
     NinepCodec(#[from] NinepCodecError),
 
@@ -300,13 +300,13 @@ pub enum DeviceError {
 
     /// A network link's base latency is not strictly positive.
     ///
-    /// RFC §15.4.2 / [IO-33]: a link's base latency MUST be strictly positive and
-    /// at or above the configured minimum link-latency floor, because the base
-    /// latency is exactly what supplies the conservative lookahead bound to the
-    /// scheduler ([SCHED-6], [SCHED-20]). A zero-latency link would give a peer
-    /// zero lookahead and collapse the system to single-instruction lockstep, so
-    /// it is rejected at construction rather than silently accepted. The floor
-    /// itself must also be strictly positive for the same reason.
+    /// A link's base latency MUST be strictly positive and at or above the
+    /// configured minimum link-latency floor, because the base latency is
+    /// exactly what supplies the conservative lookahead bound to the scheduler.
+    /// A zero-latency link would give a peer zero lookahead and collapse the
+    /// system to single-instruction lockstep, so it is rejected at construction
+    /// rather than silently accepted. The floor itself must also be strictly
+    /// positive for the same reason.
     #[error(
         "link base latency {base_latency_ticks} ticks is below the strictly-positive floor {floor_ticks} ticks"
     )]
@@ -319,15 +319,14 @@ pub enum DeviceError {
 
     /// A reorder/jitter shift would deliver a frame into the consumer's past.
     ///
-    /// The fail-loud path of RFC §15.4.2 / [IO-34]: a reorder fault is a
-    /// per-frame seeded delivery-icount shift that may move one frame's delivery
-    /// past another's, but every resulting `delivery_icount` MUST stay within the
-    /// consumer's future at the instant the frame is enqueued ([SHM-35]). A
-    /// modeled shift that would land at or before the consumer's current frontier
-    /// can never be delivered at its exact icount; rather than silently deliver
-    /// late, the link either clamps to a deliverable future icount (the
-    /// caller-selected policy) or fails loudly with this error via the divergence
-    /// path ([INV-10]).
+    /// This is the link's fail-loud path: a reorder fault is a per-frame seeded
+    /// delivery-icount shift that may move one frame's delivery past another's,
+    /// but every resulting `delivery_icount` MUST stay within the consumer's
+    /// future at the instant the frame is enqueued. A modeled shift that would
+    /// land at or before the consumer's current frontier can never be delivered
+    /// at its exact icount; rather than silently deliver late, the link either
+    /// clamps to a deliverable future icount (the caller-selected policy) or
+    /// fails loudly with this error via the divergence path.
     #[error(
         "reorder/jitter shift moved frame delivery to icount {delivery_icount}, in the consumer's past (frontier {consumer_frontier})"
     )]
@@ -340,10 +339,11 @@ pub enum DeviceError {
 
     /// A backpressured ring is full and cannot accept the producer's frame.
     ///
-    /// This is the deterministic block-and-wait signal of [IO-32]: the producer
-    /// blocks at its current boundary until the consumer frees a slot. It is
-    /// never a drop — the caller retries after the consumer drains. It is also
-    /// reused as the capacity-shape rejection for a non-power-of-two ring size.
+    /// This is the deterministic block-and-wait backpressure signal: the
+    /// producer blocks at its current boundary until the consumer frees a slot.
+    /// It is never a drop — the caller retries after the consumer drains. It is
+    /// also reused as the capacity-shape rejection for a non-power-of-two ring
+    /// size.
     #[error("ring is full at capacity {capacity}; producer must block until space frees")]
     RingFull {
         /// The fixed ring capacity in entries.

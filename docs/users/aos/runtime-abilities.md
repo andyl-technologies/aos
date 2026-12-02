@@ -1,5 +1,12 @@
 # Runtime abilities: modules, packages, and execution
 
+This page is for people who write AOS package modules or need to understand
+how a package's configuration becomes changes on a host. Operators who only
+install and configure packages can stay with [Manage packages](packages.md)
+and [Configure an AOS host](configuration.md). Implementation internals are in
+the [abilities engineering pages](../../engineering/abilities/README.md) and
+the [handler process protocol](../../engineering/abilities/execution.md#handler-process-protocol).
+
 An AOS package can carry both built software and a configuration module. Modules
 compose through Nix's recursive `options`/`config` fixed point. Ability operations
 add typed, deferred host modifications to that configuration. Evaluation produces
@@ -7,8 +14,9 @@ data; the Rust runtime executes the selected handlers later.
 
 This guide describes the native package and runtime interface. The examples
 introduce the machinery with a small service contract; production domain
-contracts are documented from their actual module declarations. Implementation
-and qualification progress are tracked in the [migration checklist](../../rfcs/0022-abilities-and-effects/consumer-migration.md).
+contracts are documented from their actual module declarations. The
+[engineering notes](../../engineering/abilities/README.md) describe the
+implementation behind this interface.
 
 ```mermaid
 flowchart LR
@@ -661,7 +669,7 @@ is limited to 64 MiB.
 A process handler implements `apply`, `remove`, and `observe`, accepting a JSON
 invocation on stdin. Apply returns the declared result object; remove returns
 an empty object. Observe reports current results, absence, a safe retry, or an
-indeterminate outcome. See the [execution contract](../../rfcs/0022-abilities-and-effects/execution-contract.md)
+indeterminate outcome. See the [handler process protocol](../../engineering/abilities/execution.md#handler-process-protocol)
 for the wire boundary and source locations.
 
 Logical effect identity includes the installation scope, declaring package,

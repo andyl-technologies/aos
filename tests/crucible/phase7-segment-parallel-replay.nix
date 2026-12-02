@@ -2,12 +2,10 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.segmentParallelReplay",
-  taskIds ? ["T-PERF-33"],
   dependencies ? [],
   campaignComposition ? null,
   testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
-  taskList = lib.concatStringsSep "," taskIds;
   segmentReplaySource = builtins.path {
     path = ../../crates/crucible/crucible-test-support/src/segment_replay.rs;
     name = "crucible-segment-replay.rs";
@@ -29,7 +27,7 @@
   modeDependencyAuthentication = lib.optionalString (campaignComposition != null) ''
     for binding in \
       ${lib.escapeShellArg "campaign_mode=${campaignComposition.mode}"} \
-      ${lib.escapeShellArg "campaign_configuration_identity=${campaignComposition.system.config.aos.services.crucibleCampaign._runtimeIdentity}"} \
+      ${lib.escapeShellArg "campaign_configuration_identity=${campaignComposition.system.config.aos.crucible.campaign._runtimeIdentity}"} \
       ${lib.escapeShellArg "campaign_toplevel=${campaignComposition.system.config.system.build.toplevel}"}; do
       grep -Fxq "$binding" ${divergenceResult}
       grep -Fxq "$binding" ${replayResult}
@@ -59,7 +57,6 @@
     check=${attrPath}
     gate=gate:segment-parallel-replay
     proving_gates=gate:replay-oracle,gate:divergence-bisect
-    tasks=${taskList}
     status=complete
     admission_class=A
     replay_split=realizable-checkpoint-coordinates

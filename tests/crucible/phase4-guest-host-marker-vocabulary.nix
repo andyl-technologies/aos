@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.guestHostMarkerVocabulary",
-  taskIds ? ["T-GHC-8"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -46,21 +45,15 @@
   };
   appRandomGate = builtins.readFile ./phase2-plugin-app-random-doorbell.nix;
   abiConformanceGate = builtins.readFile ./phase2-abi-conformance.nix;
-  guestHostDoc = builtins.readFile ../../docs/rfcs/0010-crucible/16-guest-host-channel.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
+  guestHostChannelDoc = builtins.readFile ../../docs/engineering/crucible/guest-host-channel.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/16-guest-host-channel.md" guestHostDoc [
+    failuresFor "docs/engineering/crucible/guest-host-channel.md" guestHostChannelDoc [
       {
-        label = "T-GHC-8 completion note";
-        needle = "Completed by `checks.crucible.phase4.guestHostMarkerVocabulary`";
-      }
-      {
-        label = "marker module implementation note";
+        label = "marker vocabulary module";
         needle = "`crucible_qemu_protocol::doorbell_marker`";
       }
     ]
@@ -320,12 +313,6 @@
         needle = "GOLDEN_WHITEBOX_MARKER_PAYLOAD_VECTORS";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "guest-host phase4 task range";
-        needle = "channel + optional agent";
-      }
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase4 marker vocabulary import";
@@ -334,10 +321,6 @@
       {
         label = "phase4 marker vocabulary attr path";
         needle = "checks.crucible.phase4.guestHostMarkerVocabulary";
-      }
-      {
-        label = "phase4 marker vocabulary task id";
-        needle = "taskIds = [\"T-GHC-8\"]";
       }
     ]
     ++ forbiddenFor "crates/crucible/crucible-qemu-plugin/src/whitebox_doorbell.rs" pluginWhitebox [
@@ -468,7 +451,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:abi-conformance
             marker_vocabulary=WHITEBOX_DOORBELL_KIND_ASSERTION..WHITEBOX_DOORBELL_KIND_RANDOM_REQUEST
             golden_vectors=GOLDEN_WHITEBOX_MARKER_PAYLOAD_VECTORS

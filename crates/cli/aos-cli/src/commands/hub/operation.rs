@@ -244,11 +244,15 @@ fn operation_list_target(value: &str) -> Result<hub_types::OperationResourceRef>
         "cache" => hub_types::operation_resource_ref::Target::BinaryCacheId(stable_id.into()),
         "placement" => hub_types::operation_resource_ref::Target::PlacementId(stable_id.into()),
         "domain" => hub_types::operation_resource_ref::Target::DomainId(stable_id.into()),
-        "boundary" => hub_types::operation_resource_ref::Target::NetworkPolicyId(stable_id.into()),
+        "network-policy" | "boundary" => {
+            hub_types::operation_resource_ref::Target::NetworkPolicyId(stable_id.into())
+        }
         "endpoint" => hub_types::operation_resource_ref::Target::EndpointId(stable_id.into()),
         "gateway" => hub_types::operation_resource_ref::Target::GatewayId(stable_id.into()),
         "route" => hub_types::operation_resource_ref::Target::RouteId(stable_id.into()),
-        "policy" => hub_types::operation_resource_ref::Target::PlacementPolicyId(stable_id.into()),
+        "placement-policy" | "policy" => {
+            hub_types::operation_resource_ref::Target::PlacementPolicyId(stable_id.into())
+        }
         "retention" => {
             hub_types::operation_resource_ref::Target::RetentionSubscriptionId(stable_id.into())
         }
@@ -258,9 +262,11 @@ fn operation_list_target(value: &str) -> Result<hub_types::OperationResourceRef>
         "gc-generation" => {
             hub_types::operation_resource_ref::Target::CacheGcGenerationId(stable_id.into())
         }
-        "storage-binding" => hub_types::operation_resource_ref::Target::BindingId(stable_id.into()),
+        "binding" | "storage-binding" => {
+            hub_types::operation_resource_ref::Target::BindingId(stable_id.into())
+        }
         _ => anyhow::bail!(
-            "unknown operation target kind '{kind}'; expected registry, cache, placement, domain, boundary, endpoint, gateway, route, policy, retention, population, gc-generation, or storage-binding"
+            "unknown operation target kind '{kind}'; expected registry, cache, placement, domain, network-policy, endpoint, gateway, route, placement-policy, retention, population, gc-generation, or binding"
         ),
     };
     Ok(hub_types::OperationResourceRef {
@@ -295,5 +301,46 @@ mod tests {
         assert!(failed.contains("copy rejected"));
         assert!(terminal_operation_status(&response("cancelled", "")).is_err());
         assert!(terminal_operation_status(&response("running", "")).is_err());
+    }
+
+    #[test]
+    fn operation_list_target_accepts_current_and_legacy_resource_nouns() {
+        assert_eq!(
+            operation_list_target("binding:primary").unwrap().target,
+            Some(hub_types::operation_resource_ref::Target::BindingId(
+                "primary".into()
+            ))
+        );
+        assert_eq!(
+            operation_list_target("storage-binding:primary")
+                .unwrap()
+                .target,
+            Some(hub_types::operation_resource_ref::Target::BindingId(
+                "primary".into()
+            ))
+        );
+        assert_eq!(
+            operation_list_target("network-policy:corp").unwrap().target,
+            Some(hub_types::operation_resource_ref::Target::NetworkPolicyId(
+                "corp".into()
+            ))
+        );
+        assert_eq!(
+            operation_list_target("boundary:corp").unwrap().target,
+            Some(hub_types::operation_resource_ref::Target::NetworkPolicyId(
+                "corp".into()
+            ))
+        );
+        assert_eq!(
+            operation_list_target("placement-policy:failover")
+                .unwrap()
+                .target,
+            Some(hub_types::operation_resource_ref::Target::PlacementPolicyId("failover".into()))
+        );
+        assert_eq!(
+            operation_list_target("policy:failover").unwrap().target,
+            Some(hub_types::operation_resource_ref::Target::PlacementPolicyId("failover".into()))
+        );
+        assert!(operation_list_target("unknown:id").is_err());
     }
 }

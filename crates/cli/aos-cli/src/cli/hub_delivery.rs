@@ -8,6 +8,8 @@ use super::{HubAccessArgs, HubPaginationArgs, HubReviewedApplyArgs, HubReviewedP
 
 #[derive(Subcommand)]
 pub enum HubDeliveryCmd {
+    /// Print a ready-to-edit DeliveryDestinationIntent JSON template.
+    Template,
     /// Review a complete delivery destination from a typed JSON intent.
     Plan {
         #[command(flatten)]
@@ -74,6 +76,19 @@ mod tests {
 
     use super::*;
     use crate::cli::{Cli, Commands, HubCmd};
+
+    #[test]
+    fn delivery_template_subcommand_parses() {
+        let parsed = Cli::try_parse_from(["aos", "hub", "delivery", "template"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Hub {
+                command: HubCmd::Delivery {
+                    command: HubDeliveryCmd::Template,
+                },
+            }
+        ));
+    }
 
     #[test]
     fn delivery_setup_and_activation_keep_review_separate_from_apply() {

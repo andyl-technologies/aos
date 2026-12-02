@@ -10,22 +10,38 @@ agreement.
 Project contributors must read
 [the repository license map](docs/legal/licensing.md) before opening a change.
 
+## Development setup
+
+The [development builds guide](docs/engineering/build/development-builds.md)
+covers the development shell, the `aos-dev` entry point, and the build caches.
+AOS is built hermetically from source: add new dependencies to the AOS package
+graph instead of importing them from nixpkgs.
+
 ## Code style
 
 New Rust and Nix code follows the repository's
-[code style guide](docs/code-style.md). Existing difficult code is context, not
+[code style guide](docs/engineering/code-style.md). Existing difficult code is context, not
 a precedent. Feature contributions should leave the local design no worse and
 improve it where that is safe and proportionate. Keep formatting,
 documentation-only work, behavior-preserving refactors, and behavior changes
 reviewable as distinct changes whenever practical.
 
+## Design documentation
+
+A pull request that makes or changes a design decision records it in the
+relevant page under [`docs/engineering/`](docs/engineering/README.md), in the
+same pull request. Engineering pages describe the code as it is and the reasons
+for its shape; they change with the code instead of accumulating proposals
+beside it. AOS has no separate design-record or proposal process, and new
+documents must not cite the retired RFC series. The
+[code style guide](docs/engineering/code-style.md#documentation) gives the exact
+rule and how it distinguishes external standards such as IETF RFCs.
+
 ## Rust workspace ownership
 
 Before adding or splitting a crate, read the
-[workspace organization](docs/architecture/crate-workspace.md) and check the
-[active](docs/architecture/crate-inventory.md) and
-[unmerged](docs/architecture/unmerged-crates.md) inventories for existing reusable
-code and name collisions. A directory hierarchy does not scope Cargo names.
+[Rust workspace guide](docs/engineering/rust-workspace.md) and check its
+inventory for existing reusable code and name collisions. A directory hierarchy does not scope Cargo names.
 Use a full package name that identifies its capability or owning subsystem, and
 keep its leaf directory consistent with that name. Add a crate for a justified
 consumer, dependency, platform, packaging, or license boundary; otherwise use
@@ -87,8 +103,8 @@ for the complete intake and record-handling requirements.
 
 - Original AOS files use Apache-2.0 unless a more specific notice applies.
 - `crucible-qemu-protocol` and `crucible-qemu-shmem` use `MIT OR Apache-2.0`.
-- `crucible-qemu-plugin` and `crucible-qemu-trace-plugin` use
-  `GPL-2.0-only`.
+- `crucible-qemu-plugin`, `crucible-qemu-trace-plugin`, and
+  `crucible-qemu-debug-gateway` use `GPL-2.0-only`.
 - Existing QEMU files and patches to them retain the applicable upstream file
   license. Never replace a more specific upstream notice with a blanket notice.
 - New QEMU files follow an explicit compatible file notice when present.
@@ -123,7 +139,10 @@ Do not add automated-tool attribution or non-human co-author trailers.
 
 ## Crucible boundary checklist
 
-A change that touches the Crucible/QEMU boundary must demonstrate that:
+The normative boundary policy is the
+[Crucible/QEMU process boundary](docs/legal/licensing.md#crucibleqemu-process-boundary)
+section of the license map. A change that touches the Crucible/QEMU boundary
+must demonstrate that:
 
 - the host and QEMU remain separate processes;
 - socket control and shared-memory data paths use the versioned public ABI;

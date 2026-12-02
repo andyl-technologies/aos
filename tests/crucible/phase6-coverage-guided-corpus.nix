@@ -2,13 +2,12 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.coverageGuidedCorpus",
-  taskIds ? ["T-ADV-13"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  advancedDoc = builtins.readFile ../../docs/rfcs/0010-crucible/22-advanced-features.md;
+  explorationPage = builtins.readFile ../../docs/engineering/crucible/exploration.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   libRs = import ./_rust-module-source.nix {
     inherit lib;
@@ -16,8 +15,6 @@
   };
   corpusTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_coverage_guided_corpus.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -31,18 +28,14 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/22-advanced-features.md" advancedDoc [
+    failuresFor "docs/engineering/crucible/exploration.md" explorationPage [
       {
-        label = "T-ADV-13 completion note";
-        needle = "Completed by `checks.crucible.phase6.coverageGuidedCorpus`";
+        label = "corpus requirement";
+        needle = "runs the same sampler against a content-addressed corpus held in a";
       }
       {
-        label = "ADV-26 corpus requirement";
-        needle = "The fuzzer MUST manage a content-addressed corpus stored in the\n  `DagStore`";
-      }
-      {
-        label = "ADV-27 throughput requirement";
-        needle = "Throughput MUST be measured in deterministic work\n  units";
+        label = "throughput requirement";
+        needle = "measures throughput in deterministic work";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
@@ -145,10 +138,6 @@
         needle = "coverageGuidedCorpus = greenBeforeAdvance";
       }
       {
-        label = "explicit task id";
-        needle = "taskIds = [\"T-ADV-13\"]";
-      }
-      {
         label = "fuzzing raw dependency";
         needle = "phase6.coverageGuidedFuzzing.rawGate";
       }
@@ -240,7 +229,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:coverage-guided-corpus
             corpus=dag-store-reproduction-artifacts
             admission=first-seen-coverage

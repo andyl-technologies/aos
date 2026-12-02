@@ -50,7 +50,7 @@
     direct ++ target;
 
   allowedEntrypoints = ["crucible-control-api" "crucible-control-client" "crucible-control-server" "crucible-session" "crucible-daemon"];
-  # RFC-0020 04a: the daemon owns the sole-writer actor and the local
+  # The daemon owns the campaign sole-writer actor and the local
   # executor, so it hosts the engine directly like the session actor.
   engineHosts = ["crucible-session" "crucible-control-server" "crucible-daemon"];
   # Crates below the engine: data models, stores, protocols, and QEMU
@@ -198,7 +198,6 @@ in
             PASS
             check=checks.crucible.phase1.controlPlaneBoundary
             gate=gate:control-responsive
-            tasks=T-CRATE-9
             rust_test=crucible_test_support::control_plane_boundary
             RESULT
           '';

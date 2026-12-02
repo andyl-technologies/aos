@@ -3,10 +3,12 @@
   lib,
   mkAosCargoPackage,
   aosWorkspaceVendor,
+  libssh2,
   openssl,
   perl,
   pkg-config,
   protobuf,
+  sqlite,
   zlib,
 }: let
   version = "0.1.0";
@@ -90,10 +92,13 @@ in
       perl
       pkg-config
       openssl
+      sqlite
       protobuf
     ];
     runtimeDeps = [
       openssl
+      sqlite
+      libssh2
       zlib
     ];
     installBins = false;
@@ -105,6 +110,8 @@ in
       export OPENSSL_INCLUDE_DIR="${openssl}/include"
       export OPENSSL_NO_VENDOR=1
       export OPENSSL_STATIC=0
+      export AOS_LIBSSH2_PREFIX="${libssh2}"
+      export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
       export PROTOC="${protobuf}/bin/protoc"
     '';
 

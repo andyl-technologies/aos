@@ -1498,7 +1498,7 @@ impl DebugNonCanonicalBranchReport {
         self.branch.inside_virtual_time_single_execution_path()
     }
 
-    /// Returns whether all T-DBG-6 invariants are satisfied.
+    /// Returns whether all report invariants are satisfied.
     #[must_use]
     pub fn proves_non_canonical_debug_branch(&self) -> bool {
         self.canonical_run_bit_identical()
@@ -1703,7 +1703,7 @@ impl DebugTargetResolverReport {
             && self.target_configuration != ContentHash::default()
     }
 
-    /// Returns whether this report satisfies the T-DBG-7 target resolver contract.
+    /// Returns whether this report satisfies the target resolver contract.
     #[must_use]
     pub fn proves_debug_target_resolution(&self) -> bool {
         self.delegates_to_goto()
@@ -1728,7 +1728,7 @@ pub struct DebugSymbolResolutionPolicy {
 }
 
 impl DebugSymbolResolutionPolicy {
-    /// Builds the RFC-0010 no-symbol-server policy.
+    /// Builds the no-symbol-server policy.
     #[must_use]
     pub const fn no_symbol_server() -> Self {
         Self {
@@ -1765,7 +1765,7 @@ pub struct DebugMultiVcpuPolicy {
 }
 
 impl DebugMultiVcpuPolicy {
-    /// Builds the RFC-0010 multi-vCPU debug policy.
+    /// Builds the multi-vCPU debug policy.
     #[must_use]
     pub const fn coherent_round_robin_threads() -> Self {
         Self {
@@ -1804,7 +1804,7 @@ pub struct DebugReadMutationBoundaryPolicy {
 }
 
 impl DebugReadMutationBoundaryPolicy {
-    /// Builds the RFC-0010 read/mutate boundary policy.
+    /// Builds the read/mutate boundary policy.
     #[must_use]
     pub const fn read_only_default_with_explicit_branching() -> Self {
         Self {
@@ -1839,7 +1839,7 @@ pub struct DebugReverseLatencyPolicy {
 }
 
 impl DebugReverseLatencyPolicy {
-    /// Builds the RFC-0010 reverse-latency risk policy.
+    /// Builds the reverse-latency risk policy.
     #[must_use]
     pub const fn performance_only_checkpoint_cadence() -> Self {
         Self {
@@ -1884,9 +1884,9 @@ pub struct DebugCliSurfaceContract {
 }
 
 impl DebugCliSurfaceContract {
-    /// Builds the RFC-0010 `crucible debug` surface contract.
+    /// Builds the canonical `crucible debug` surface contract.
     #[must_use]
-    pub fn rfc0010() -> Self {
+    pub fn canonical() -> Self {
         Self {
             coordinate_flags: vec!["--at", "--at-event", "--at-failure", "--at-checkpoint"],
             control_flags: vec![
@@ -1959,9 +1959,9 @@ impl DebugCliSurfaceContract {
         )
     }
 
-    /// Returns whether this surface satisfies the T-DBG-8 contract.
+    /// Returns whether this surface satisfies its contract.
     #[must_use]
-    pub fn proves_t_dbg_8(&self) -> bool {
+    pub fn satisfies_debug_surface_contract(&self) -> bool {
         self.has_required_coordinate_flags()
             && self.has_required_control_flags()
             && self.has_required_interactive_verbs()

@@ -104,7 +104,7 @@ pub async fn prepare_image(
         return Ok(None);
     }
     if !options.yes && !config.settings.assume_yes {
-        crate::install::confirm(printer)?;
+        crate::confirm::confirm()?;
     }
 
     // Staging serializes physical writes with its candidate lock. Admitted

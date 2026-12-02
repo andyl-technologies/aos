@@ -37,7 +37,6 @@
   upgradeImage = fixture.consumerUpgradeSystem.config.system.build.image.raw;
   upgradeImageDisk = fixture.consumerUpgradeSystem.config.system.build.imageArtifacts.raw.disk;
   upgradeImageInfo = fixture.consumerUpgradeSystem.config.system.build.imageArtifacts.raw.info;
-  upgradeUki = fixture.consumerUpgradeSystem.config.system.build.initialBootExecutable;
   publisherClosureInfo = lib.build.closureInfo {inherit pkgs;} {
     rootPaths = [
       fixture.toolV1
@@ -46,7 +45,6 @@
       upgradeImage
       upgradeImageDisk
       upgradeImageInfo
-      upgradeUki
       pkgs.nginx
       pkgs.aos-hub
       pkgs.binutils
@@ -134,7 +132,6 @@ in {
       UPGRADE_IMAGE = "${upgradeImage}"
       UPGRADE_IMAGE_DISK = "${upgradeImageDisk}"
       UPGRADE_IMAGE_INFO = "${upgradeImageInfo}"
-      UPGRADE_UKI = "${upgradeUki}"
       CLOSURE_INFO = "${publisherClosureInfo}"
       OPERATOR_PATH = ":".join(
           [
@@ -175,13 +172,21 @@ in {
           )
 
 
-      def reviewed(machine, label, subcommand, token, timeout=120):
+      def reviewed(
+          machine,
+          label,
+          action_path,
+          plan_args,
+          token,
+          apply_args="",
+          timeout=120,
+      ):
           """Plan and apply one Hub mutation through the public CLI."""
           planned = machine.succeed(
               hub_command(
-                  subcommand,
+                  f"{action_path} plan {plan_args}",
                   token,
-                  f"--plan --idempotency-key {shlex.quote(label + '-plan')}",
+                  f"--idempotency-key {shlex.quote(label + '-plan')}",
               ),
               timeout=timeout,
           )
@@ -189,20 +194,21 @@ in {
           assert envelope["schema_version"] == "aos.hub.cli/v1", envelope
           plan = envelope["data"]["plan"]
           assert plan["effects"], plan
+          apply_flags = [
+              "--plan-id",
+              shlex.quote(plan["plan_id"]),
+              "--confirm-hash",
+              shlex.quote(plan["confirmation_hash"]),
+              "--yes --idempotency-key",
+              shlex.quote(label + "-apply"),
+          ]
+          if apply_args:
+              apply_flags.append(apply_args)
           applied = machine.succeed(
               hub_command(
-                  subcommand,
+                  f"{action_path} apply",
                   token,
-                  " ".join(
-                      [
-                          "--plan-id",
-                          shlex.quote(plan["plan_id"]),
-                          "--confirm-hash",
-                          shlex.quote(plan["confirmation_hash"]),
-                          "--yes --idempotency-key",
-                          shlex.quote(label + "-apply"),
-                      ]
-                  ),
+                  " ".join(apply_flags),
               ),
               timeout=timeout,
           )
@@ -357,7 +363,6 @@ in {
           {NIX_STORE} --check-validity {UPGRADE_IMAGE}
           {NIX_STORE} --check-validity {UPGRADE_IMAGE_DISK}
           {NIX_STORE} --check-validity {UPGRADE_IMAGE_INFO}
-          {NIX_STORE} --check-validity {UPGRADE_UKI}
           {FINDMNT} -rn -t 9p -o OPTIONS /run/aos-host-store | grep -qw ro
           ! touch {TOOL_V1}/share/hub-tool/host-store-write-must-fail
       """), timeout=180)
@@ -380,7 +385,8 @@ in {
       reviewed(
           publisher,
           "org-create",
-          "org create --slug acme --display-name 'Acme production qualification'",
+          "org create",
+          "--slug acme --display-name 'Acme production qualification'",
           token,
       )
       org = json.loads(
@@ -390,15 +396,15 @@ in {
       reviewed(
           publisher,
           "public-network-grant",
-          "network-policy grant instance:public "
-          f"--consumer-scope {shlex.quote(org_scope)}",
+          "network-policy grant",
+          f"instance:public --consumer-scope {shlex.quote(org_scope)}",
           token,
       )
       reviewed(
           publisher,
           "instance-binding-grant",
-          "binding grant instance:default "
-          f"--consumer-scope {shlex.quote(org_scope)}",
+          "binding grant",
+          f"instance:default --consumer-scope {shlex.quote(org_scope)}",
           token,
       )
       public_boundary = json.loads(
@@ -473,14 +479,16 @@ in {
       reviewed(
           publisher,
           "registry-create",
-          "registry create --org acme --name production --visibility public "
+          "registry create",
+          "--org acme --name production --visibility public "
           f"--trust-key {shlex.quote(trust)}",
           token,
       )
       reviewed(
           publisher,
           "placement-create",
-          "placement add registry:acme/production primary --binding instance-default "
+          "placement add",
+          "registry:acme/production primary --binding instance-default "
           "--prefix registries/production --kind complete "
           "--desired-state active --read enabled",
           token,
@@ -493,9 +501,11 @@ in {
       reviewed(
           publisher,
           "placement-scan",
-          "placement scan registry:acme/production primary --wait --timeout 2m "
+          "placement scan",
+          "registry:acme/production primary "
           f"--if-version {shlex.quote(placement['resource_version'])}",
           token,
+          apply_args="--wait --timeout 2m",
           timeout=180,
       )
       placement = json.loads(
@@ -507,7 +517,8 @@ in {
       reviewed(
           publisher,
           "placement-promote",
-          "placement promote registry:acme/production primary "
+          "placement promote",
+          "registry:acme/production primary "
           f"--if-version {shlex.quote(placement['resource_version'])}",
           token,
       )
@@ -518,7 +529,8 @@ in {
       reviewed(
           publisher,
           "endpoint-create",
-          "endpoint add http://192.168.50.11:8420 "
+          "endpoint add",
+          "http://192.168.50.11:8420 "
           "--stable-id fleet-native-hub --org acme --acknowledge-cleartext "
           "--network-policy instance:public@1 --ingress hub "
           "--listener-provider hub-native --listener-resource-id aos-hub.service "
@@ -564,7 +576,8 @@ in {
       reviewed(
           publisher,
           "route-create",
-          "route add registry:acme/production --stable-id fleet-production "
+          "route add",
+          "registry:acme/production --stable-id fleet-production "
           f"--endpoint fleet-native-hub@{endpoint_generation} "
           "--base-path /acme/production "
           "--mode hub-proxy --placement primary --serves git --serves cache "
@@ -584,7 +597,8 @@ in {
       reviewed(
           publisher,
           "route-enable",
-          "route enable fleet-production "
+          "route enable",
+          "fleet-production "
           f"--if-version {shlex.quote(route['resource_version'])}",
           token,
       )
@@ -599,7 +613,8 @@ in {
           reviewed(
               publisher,
               f"route-canonical-{audience}",
-              "route canonical registry:acme/production fleet-production "
+              "route canonical",
+              "registry:acme/production fleet-production "
               f"--audience {audience}",
               token,
           )
@@ -1052,9 +1067,6 @@ in {
           fi
           rm -rf /var/tmp/aos-publication-system
           mkdir -p /var/tmp/aos-publication-system
-          set -- {UPGRADE_UKI}/*.efi
-          test "$#" -eq 1
-          test -s "$1"
           {APR} release 3.0.0 --registry production \\
             --store-path {UPGRADE_TOPLEVEL} --name aos --version 0.2.0 \\
             --sysroot --previous 0.1.0 \\
@@ -1067,6 +1079,11 @@ in {
             --channel stable --count 256 --cache-url {REGISTRY} \\
             --upload-url file:///var/tmp/aos-publication-system
           {APR} verify --registry production
+          # The release catalogs the image against the provider contract that
+          # binds the candidate's metadata document.
+          package="$HOME/.local/share/apm/registries/production/packages/a/aos.toml"
+          grep -q 'schema = "aos.image.metadata/v1"' "$package"
+          grep -q "$(basename {UPGRADE_IMAGE_INFO})" "$package"
       """), timeout=1800)
       # Image preparation can consume most of an API bearer's lifetime.
       # Mint the upload credential after compression and signature checks.

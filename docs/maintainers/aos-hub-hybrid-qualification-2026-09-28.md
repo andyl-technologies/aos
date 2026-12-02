@@ -666,7 +666,7 @@ in this test fixture.
 Frozen external S3 physical GC, safe retirement of obsolete object coordination
 state, and whole-Hub snapshot/restore also remain to be implemented. These SQL
 and focused API results are acceptance checkpoints; they do not complete
-RFC-0023.
+the hybrid Hub topology work.
 
 ### Worker authority journal and SQL publication
 
@@ -768,7 +768,7 @@ authenticity, archive encryption, SQL import or activation. See the
 [capture contract](../plans/hub-snapshot-private-capture-foundation.md).
 
 See the [deployment procedure](aos-hub-hybrid-deployment.md) and
-[RFC acceptance gates](../rfcs/0023-hub-hybrid-topology/06-implementation-and-validation.md).
+[hybrid acceptance gates](../engineering/hub/hybrid/implementation-and-validation.md).
 
 ## Bounded OCI HEAD transport recovery
 

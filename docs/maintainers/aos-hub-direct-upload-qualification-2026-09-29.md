@@ -638,7 +638,7 @@ copy, OCI composition and staging cleanup, cache GC and OCI GC have connected
 remote adapters and controller paths. Their presence does not qualify their
 deployed execution. Unsupported external-provider copy, OCI composition and
 conditional deletion remain explicit per-binding capability restrictions under
-[RFC0023's workflow contract](../rfcs/0023-hub-hybrid-topology/04-workflows.md).
+[the hybrid workflow contract](../engineering/hub/hybrid/workflows.md).
 Whole-Hub PostgreSQL/Worker capture and restore remain the later portability
 phase; the current snapshot CLI exposes SQLite capture and verification.
 

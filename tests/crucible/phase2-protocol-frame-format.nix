@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.protocolFrameFormat",
-  taskIds ? ["T-PROTO-1"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -10,10 +9,7 @@
   protocolLib = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/src/lib.rs;
   frameFormatTest = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/tests/frame_format.rs;
   protocolAbiGate = builtins.readFile ../../crates/crucible/crucible-qemu-protocol/tests/gate_abi_conformance.rs;
-  protocolSpec = builtins.readFile ../../docs/rfcs/0010-crucible/14-protocol.md;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -87,7 +83,7 @@
       }
       {
         label = "closed registry test";
-        needle = "closed_tag_registry_matches_rfc_14_table";
+        needle = "closed_tag_registry_matches_wire_tag_table";
       }
       {
         label = "unknown tag rejection test";
@@ -112,8 +108,6 @@
         needle = "protocol_golden_vectors_freeze_literal_frame_bytes";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/14-protocol.md" protocolSpec [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase2 exposes protocol frame-format check";
@@ -122,10 +116,6 @@
       {
         label = "canonical ABI conformance gate is implemented";
         needle = "abiConformance = import ./phase2-abi-conformance.nix";
-      }
-      {
-        label = "canonical ABI conformance task list";
-        needle = "taskIds = [\"T-HARN-17\" \"T-API-11\" \"T-API-12\" \"T-PAT-8\"]";
       }
     ];
 in
@@ -194,7 +184,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:abi-conformance
             rust_tests=crucible_qemu_protocol::frame_format
             frame=[u32-be-length][u8-tag][payload]

@@ -2,15 +2,12 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.debugNonCanonicalBranch",
-  taskIds ? ["T-DBG-6"],
-  openTaskIds ? [],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  debugDoc = builtins.readFile ../../docs/rfcs/0010-crucible/36-time-travel-debugging.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
+  timeTravelPage = builtins.readFile ../../docs/engineering/crucible/time-travel-debugging.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   scheduler = import ./_crucible-scheduler-source.nix {inherit lib;};
   engineLib = import ./_rust-module-source.nix {
@@ -19,9 +16,6 @@
   };
   branchTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_debug_non_canonical_branch.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -35,24 +29,14 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/36-time-travel-debugging.md" debugDoc [
-      {
-        label = "T-DBG-6 completion note";
-        needle = "Completed by `checks.crucible.phase6.debugNonCanonicalBranch`";
-      }
+    failuresFor "docs/engineering/crucible/time-travel-debugging.md" timeTravelPage [
       {
         label = "debug-edit script wording";
-        needle = "debug-edit script";
+        needle = "`DebugEditScript`";
       }
       {
         label = "non-canonical branch wording";
         needle = "non-canonical debug branch";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "T-DBG-6 plan summary";
-        needle = "`T-DBG-6` is green through `checks.crucible.phase6.debugNonCanonicalBranch`";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
@@ -201,10 +185,6 @@
         needle = "debugNonCanonicalBranch = greenBeforeAdvance";
       }
       {
-        label = "explicit task id";
-        needle = "taskIds = [\"T-DBG-6\"]";
-      }
-      {
         label = "scoped time-travel raw dependency";
         needle = "phase6.debugScopedTimeTravel.rawGate";
       }
@@ -296,8 +276,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             gate=gate:debug-non-canonical-branch
             branch=non-canonical-visible
             replay_oracle=excluded

@@ -2,8 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.gates.replayOracle",
-  taskIds ? ["T-DET-18" "T-DET-21" "T-DET-27" "T-HARN-12" "T-HARN-13" "T-EXEC-4" "T-EXEC-11" "T-PAT-4" "T-TEMP-3" "T-TEMP-4" "T-TEMP-5" "T-TEMP-7" "T-TEMP-9" "T-TEMP-11"],
-  openTaskIds ? [],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
@@ -28,10 +26,9 @@
   gateCatalogTest = builtins.readFile ../../crates/crucible/crucible-test-support/tests/gate_catalog.rs;
   gateTargetMapping = builtins.readFile ./phase1-gate-target-mapping.nix;
   defaultChecks = builtins.readFile ./default.nix;
-  determinismContract = builtins.readFile ../../docs/rfcs/0010-crucible/04-determinism-contract.md;
-  harnessTesting = builtins.readFile ../../docs/rfcs/0010-crucible/24-determinism-harness-testing.md;
-  executionModel = builtins.readFile ../../docs/rfcs/0010-crucible/05-execution-model.md;
-  patternsAndSketches = builtins.readFile ../../docs/rfcs/0010-crucible/29-patterns-and-sketches.md;
+  testingAndGatesDoc = builtins.readFile ../../docs/engineering/crucible/testing-and-gates.md;
+  executionGraphDoc = builtins.readFile ../../docs/engineering/crucible/execution-graph.md;
+  executionModelDoc = builtins.readFile ../../docs/engineering/crucible/execution-model.md;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
@@ -731,153 +728,73 @@
         label = "phase1 replay-oracle attr path";
         needle = "attrPath = \"checks.crucible.phase1.gates.replayOracle\"";
       }
-      {
-        label = "phase1 replay-oracle lists T-DET-18";
-        needle = "\"T-DET-18\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-DET-21";
-        needle = "\"T-DET-21\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-DET-27";
-        needle = "\"T-DET-27\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-HARN-12";
-        needle = "\"T-HARN-12\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-HARN-13";
-        needle = "\"T-HARN-13\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-EXEC-4";
-        needle = "\"T-EXEC-4\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-EXEC-11";
-        needle = "\"T-EXEC-11\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-PAT-4";
-        needle = "\"T-PAT-4\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-TEMP-3";
-        needle = "\"T-TEMP-3\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-TEMP-4";
-        needle = "\"T-TEMP-4\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-TEMP-5";
-        needle = "\"T-TEMP-5\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-TEMP-9";
-        needle = "\"T-TEMP-9\"";
-      }
-      {
-        label = "phase1 replay-oracle lists T-TEMP-11";
-        needle = "\"T-TEMP-11\"";
-      }
     ]
     ++ forbiddenFor "tests/crucible/default.nix" defaultChecks [
       {
-        label = "phase6 still marks T-HARN-13 pending";
-        needle = "taskIds = [\"T-HARN-12\" \"T-HARN-13\"];\n        reason = \"search-time replay oracle gate is intentionally pending\";";
+        label = "phase6 still marks the search-time replay oracle gate pending";
+        needle = "reason = \"search-time replay oracle gate is intentionally pending\";";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/04-determinism-contract.md" determinismContract [
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/24-determinism-harness-testing.md" harnessTesting [
+    ++ failuresFor "docs/engineering/crucible/testing-and-gates.md" testingAndGatesDoc [
       {
-        label = "T-HARN-13 completion names sampling config";
-        needle = "`ReplayOracleSamplingConfig`";
+        label = "sampling config";
+        needle = "`ReplayOracleSamplingConfig::new`";
       }
       {
-        label = "T-HARN-13 completion names active search config";
+        label = "active search config";
         needle = "`SearchReplayOracleSamplingConfig`";
       }
       {
-        label = "T-HARN-13 completion names active search API";
+        label = "active search API";
         needle = "`TemporalGraph::search_with_replay_oracle_sampling`";
       }
       {
-        label = "T-HARN-13 completion names sampled mismatch error";
+        label = "sampled mismatch error";
         needle = "`EngineError::SearchReplayOracleMismatch`";
       }
       {
-        label = "T-HARN-13 completion names sampling checker";
+        label = "sampling checker";
         needle = "`check_sampled_search_replay_oracle`";
       }
       {
-        label = "T-HARN-13 completion names bisection checker";
+        label = "bisection checker";
         needle = "`check_sampled_search_replay_oracle_with_bisection`";
       }
       {
-        label = "T-HARN-13 completion names replay-oracle gate";
+        label = "replay-oracle gate";
         needle = "`checks.crucible.phase1.gates.replayOracle`";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/29-patterns-and-sketches.md" patternsAndSketches [
+    ++ failuresFor "docs/engineering/crucible/execution-graph.md" executionGraphDoc [
       {
-        label = "T-PAT-4 completion names materialization policy";
-        needle = "`crucible_engine::MaterializationPolicy`";
+        label = "materialization policy";
+        needle = "`MaterializationPolicy { max_fat_checkpoints }`";
       }
       {
-        label = "T-PAT-4 completion names fat eviction";
-        needle = "`TemporalGraph::evict_fat_checkpoint_to_thin`";
-      }
-      {
-        label = "T-PAT-4 completion says materialization is cache policy";
-        needle = "materialization a cache policy rather than identity";
-      }
-      {
-        label = "T-PAT-4 completion names replay-oracle gate";
-        needle = "`checks.crucible.phase1.gates.replayOracle`";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/05-execution-model.md" executionModel [
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/07-temporal-graph.md" (builtins.readFile ../../docs/rfcs/0010-crucible/07-temporal-graph.md) [
-      {
-        label = "T-TEMP-3 completion names replay-oracle gate";
-        needle = "`checks.crucible.phase1.gates.replayOracle`";
-      }
-      {
-        label = "T-TEMP-4 completion names materialization policy";
-        needle = "`crucible_engine::MaterializationPolicy`";
-      }
-      {
-        label = "T-TEMP-4 completion names eviction API";
+        label = "fat checkpoint eviction";
         needle = "`evict_fat_checkpoint_to_thin`";
       }
       {
-        label = "T-TEMP-7 names cached snapshot admission";
-        needle = "`TemporalGraph::replay_oracle_admit_cached_snapshot`";
+        label = "materialization is a cache policy";
+        needle = "performance choice; correctness never depends on it";
+      }
+    ]
+    ++ failuresFor "docs/engineering/crucible/execution-model.md" executionModelDoc [
+      {
+        label = "cached snapshot admission";
+        needle = "`replay_oracle_admit_cached_snapshot`";
       }
       {
-        label = "T-TEMP-7 names whole-cache invariant";
-        needle = "`TemporalGraph::validate_cached_snapshots_with_replay_oracle`";
+        label = "whole-cache replay-oracle invariant";
+        needle = "`validate_cached_snapshots_with_replay_oracle`";
       }
       {
-        label = "T-TEMP-9 completion names replay-oracle gate";
-        needle = "`checks.crucible.phase1.gates.replayOracle`";
-      }
-      {
-        label = "T-TEMP-11 completion names replay operation";
+        label = "replay operation";
         needle = "`TemporalGraph::replay`";
       }
       {
-        label = "T-TEMP-11 completion names search operation";
+        label = "search operation";
         needle = "`TemporalGraph::search`";
-      }
-      {
-        label = "T-TEMP-11 completion names replay-oracle gate";
-        needle = "`checks.crucible.phase1.gates.replayOracle`";
       }
     ];
 in
@@ -1006,7 +923,6 @@ in
             require_leaf ${guestNonModification} \
               "gate=gate:replay-oracle" \
               "required_gates=gate:any-guest,gate:replay-oracle" \
-              "tasks=T-DET-21" \
               "guest_writes=copy-on-write-overlay" \
               "guest_backing_state=byte-identical-genesis" \
               "guest_on_disk_mutation_policy=forbidden-by-launch-profile" \
@@ -1016,7 +932,6 @@ in
             PASS
             check=${attrPath}
             gate=gate:replay-oracle
-            tasks=${builtins.concatStringsSep "," taskIds}
             rust_test=crucible_engine::gate_replay_oracle
             harness_rust_test=crucible_test_support::replay_oracle
             qemu_rust_test=crucible_qemu_host::realization::replay_oracle

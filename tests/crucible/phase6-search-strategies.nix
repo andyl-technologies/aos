@@ -2,18 +2,14 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.searchStrategies",
-  taskIds ? ["T-ADV-8"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  advancedDoc = builtins.readFile ../../docs/rfcs/0010-crucible/22-advanced-features.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   strategyGateTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_search_strategies.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -65,13 +61,7 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/22-advanced-features.md" advancedDoc [
-      {
-        label = "T-ADV-8 completion note";
-        needle = "Completed by `checks.crucible.phase6.searchStrategies`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
+    failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
       {
         label = "search strategy enum";
         needle = "pub enum SearchStrategy";
@@ -251,10 +241,6 @@
         needle = "checks.crucible.phase6.searchStrategies";
       }
       {
-        label = "phase6 search strategies task id";
-        needle = ''taskIds = ["T-ADV-8"]'';
-      }
-      {
         label = "phase4 replay oracle raw dependency";
         needle = "\n          phase4.gates.replayOracle.rawGate\n";
       }
@@ -360,7 +346,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:search-strategies
             strategy=bfs,dfs,priority,coverage-guided
             rust_test=crucible_engine::gate_search_strategies

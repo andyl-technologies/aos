@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuLaunchValidation",
-  taskIds ? ["T-QEMU-2"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -13,22 +12,21 @@
   launchTest =
     builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/deterministic_launch.rs
     + builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/deterministic_launch/launch_artifacts.rs;
-  qemuSpec = builtins.readFile ../../docs/rfcs/0010-crucible/10-qemu-integration.md;
+  qemuSpec = builtins.readFile ../../docs/engineering/crucible/qemu-integration.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/10-qemu-integration.md" qemuSpec [
+    failuresFor "docs/engineering/crucible/qemu-integration.md" qemuSpec [
       {
-        label = "QEMU-2 launch-configuration rejection";
-        needle = "before spawning any child";
+        label = "pre-spawn launch rejection";
+        needle = "`validate_pre_spawn_qemu_launch_args` checks the final argv before spawning";
       }
       {
-        label = "QEMU-43 RR validation";
-        needle = "Round-robin single-thread launch validation";
+        label = "RR single-thread validation";
+        needle = "`thread=multi` (`MultiThreadTcg`) or a missing `thread=single`";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-host/src/lib.rs" qemuLib [
@@ -265,7 +263,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             check_scope=task-level
             related_gates=gate:layer0-determinism,gate:single-vm-fingerprint
             rust_test=crucible_qemu_host::deterministic_launch

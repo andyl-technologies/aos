@@ -32,7 +32,7 @@ case " $* " in
     [[ ${AOS_DEV_TEST_SCOPED_CHECK_ONLY:-0} != 1 ]] || exit 1
     printf 'eval\nbuild'
     ;;
-  *' category images '*) printf 'server:qcow2' ;;
+  *' category images '*) printf 'server:qcow2\nserver-secureboot:installer' ;;
   *' category containers '*) printf 'aos:oci' ;;
   *' category builds '*)
     [[ ${AOS_DEV_TEST_BLOCK_BUILD_LIST:-0} != 1 ]] || exit 19
@@ -167,6 +167,10 @@ fi
 AOS_DEV_SYSTEM=x86_64-linux bash "$root/tools/dev/aos-dev" --release all builds --dry-run >/dev/null
 grep -Fq -- '-A allPackages --no-out-link --dry-run' "$AOS_DEV_TEST_LOG"
 grep -Fq -- '-A systems.server.build.image.qcow2 --no-out-link --dry-run' "$AOS_DEV_TEST_LOG"
+grep -Fq -- '-A systems.server-secureboot.installerMedia --no-out-link --dry-run' "$AOS_DEV_TEST_LOG"
+bash "$root/tools/dev/aos-dev" --release build image server-secureboot:installer \
+  --arg hostConfiguration ./host.nix --no-out-link >/dev/null
+grep -Fq -- '-A systems.server-secureboot.installerMedia --arg hostConfiguration ./host.nix --no-out-link' "$AOS_DEV_TEST_LOG"
 grep -Fq -- '-A containerImages.aos.platforms.x86_64-linux.ociLayout --no-out-link --dry-run' "$AOS_DEV_TEST_LOG"
 grep -Fq -- '-A systems.server.build.toplevel --no-out-link --dry-run' "$AOS_DEV_TEST_LOG"
 bash "$root/tools/dev/aos-dev" release plan --dry-run
@@ -455,3 +459,29 @@ grep -Fq "would remove $AOS_DEV_CACHE_DIR/bazel/large-entry" "$scratch/size-prev
 test -f "$AOS_DEV_CACHE_DIR/bazel/large-entry"
 bash "$root/tools/dev/aos-dev" cache prune --days 999 --max-gib 1 >/dev/null
 test ! -e "$AOS_DEV_CACHE_DIR/bazel/large-entry"
+
+# Ignore rules must not hide source files that path-based builds still copy.
+sources=$scratch/source-tracking
+mkdir -p "$sources/src/result"
+printf 'result\n' > "$sources/.gitignore"
+printf '// module\n' > "$sources/src/result/operations.rs"
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$sources" init --quiet
+
+if (
+  aos_dev_root=$sources
+  source "$root/tools/dev/lib/common.bash"
+  source "$root/tools/dev/lib/commands.bash"
+  aos_dev_check_sources
+) 2> "$scratch/sources.err"; then
+  echo 'ignored source file was accepted' >&2
+  exit 1
+fi
+grep -Fxq '  src/result/operations.rs' "$scratch/sources.err"
+
+printf 'result\n!result/\n' > "$sources/.gitignore"
+(
+  aos_dev_root=$sources
+  source "$root/tools/dev/lib/common.bash"
+  source "$root/tools/dev/lib/commands.bash"
+  aos_dev_check_sources
+)

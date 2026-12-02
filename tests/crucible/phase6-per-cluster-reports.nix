@@ -3,7 +3,6 @@
   dependencies ? [],
   lib,
   pkgs,
-  taskIds ? ["T-TRI-6"],
 }: let
   # Substring scan by index. The regex form (builtins.match ".*needle.*")
   # overflows the Nix regex engine's stack on large haystacks such as the CLI
@@ -22,8 +21,7 @@
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  triageDoc = builtins.readFile ../../docs/rfcs/0010-crucible/34-failure-triage.md;
-  planDoc = builtins.readFile ../../docs/rfcs/0010-crucible/32-implementation-plan.md;
+  failureTriagePage = builtins.readFile ../../docs/engineering/crucible/failure-triage.md;
   modelSource = import ./_crucible-model-source.nix {inherit lib;};
   reportMaterial = builtins.readFile ../../crates/crucible/crucible-engine/src/model/failure/material.rs;
   reportRenderer = builtins.readFile ../../crates/crucible/crucible-engine/src/model/failure/model/reporting.rs;
@@ -36,27 +34,12 @@
     entry = ../../crates/crucible/crucible-engine/tests/gate_failure_signature.rs;
   };
   defaultChecks = builtins.readFile ./default.nix;
-  taskList = builtins.concatStringsSep "," taskIds;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/34-failure-triage.md" triageDoc [
-      {
-        label = "T-TRI-6 completion note";
-        needle = "Completed by `checks.crucible.phase6.perClusterReports`";
-      }
+    failuresFor "docs/engineering/crucible/failure-triage.md" failureTriagePage [
       {
         label = "rendering note";
         needle = "deterministic `json`, `jsonl`, `table`, and `markdown` renderings";
-      }
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/32-implementation-plan.md" planDoc [
-      {
-        label = "T-TRI-6 plan summary";
-        needle = "checks.crucible.phase6.perClusterReports";
-      }
-      {
-        label = "downstream triage thin-driver gate";
-        needle = "checks.crucible.phase6.triageThinDriver";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" modelSource [
@@ -291,10 +274,6 @@
         needle = "checks.crucible.phase6.perClusterReports";
       }
       {
-        label = "explicit task id";
-        needle = "taskIds = [\"T-TRI-6\"]";
-      }
-      {
         label = "signature minimization raw dependency";
         needle = "phase6.signaturePreservingMinimization.rawGate";
       }
@@ -328,7 +307,6 @@
 in
   pkgs.runCommand "crucible-phase6-per-cluster-reports-0" {
     nativeBuildInputs = dependencies;
-    CRUCIBLE_TASK_IDS = taskList;
     CRUCIBLE_ATTR_PATH = attrPath;
     CRUCIBLE_CARGO_DEPS = cargoDeps;
     inherit failureText;
@@ -342,7 +320,6 @@ in
     {
       echo "crucible_gate=phase6-per-cluster-reports"
       echo "attr_path=$CRUCIBLE_ATTR_PATH"
-      echo "task_ids=$CRUCIBLE_TASK_IDS"
       echo "cargo_deps=$CRUCIBLE_CARGO_DEPS"
     } > "$out/nix-support/hydra-build-products"
   ''

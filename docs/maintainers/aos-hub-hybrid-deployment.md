@@ -8,7 +8,7 @@ it does not convert an existing Worker HubDb or Native SQLite database.
 
 Use one reviewed source commit for both artifacts. Keep the public origin,
 Native origin, PostgreSQL instance, R2 bucket, deployment ID, and credentials
-distinct for each environment. See [RFC-0023](../rfcs/0023-hub-hybrid-topology/README.md)
+distinct for each environment. See [hybrid Hub engineering docs](../engineering/hub/hybrid/README.md)
 for the routing and storage contracts.
 
 Concurrent OCI manifest uploads share one finalization claim per registry and
@@ -275,7 +275,7 @@ exercise the same browser, CLI, Nix cache, publication, OCI, parallel upload,
 inventory, and failure paths with representative release data. Record
 p50/p95/p99 page time to first byte, upload impact, Worker and Native request
 counts, SQL pool use, and cross-cloud bytes. The
-[RFC acceptance gates](../rfcs/0023-hub-hybrid-topology/06-implementation-and-validation.md)
+[hybrid acceptance gates](../engineering/hub/hybrid/implementation-and-validation.md)
 apply before promoting the environment.
 
 The [2026-09-28 fleet qualification](aos-hub-hybrid-qualification-2026-09-28.md)

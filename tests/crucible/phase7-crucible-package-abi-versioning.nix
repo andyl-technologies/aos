@@ -2,9 +2,8 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.cruciblePackageAbiVersioning",
-  taskIds ? ["T-PKG-10"],
 }: let
-  packagingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/26-packaging-aos-integration.md;
+  packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
   qemuPackageNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
   pluginPackageNix = builtins.readFile ../../pkgs/emulation/crucible-qemu-plugin.nix;
   cruciblePackageNix = builtins.readFile ../../pkgs/tools/crucible/crucible.nix;
@@ -146,11 +145,7 @@
     ++ lib.optionals (qemuPackageShmemHeaderInstallPath != "include/aos/crucible/crucible_shmem_abi.h") [
       "pkgs.qemu-crucible: passthru shmem header install path ${qemuPackageShmemHeaderInstallPath} is not the canonical generated header install path"
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
-      {
-        label = "T-PKG-10 completion note";
-        needle = "Completed by `checks.crucible.phase7.cruciblePackageAbiVersioning`";
-      }
+    ++ failuresFor "docs/engineering/crucible/packaging.md" packagingDoc [
       {
         label = "phase1 smoke reference";
         needle = "`checks.crucible.phase1.aosWorkspaceBuild`";
@@ -480,7 +475,6 @@ in
           {
             printf '%s\n' 'PASS'
             printf 'check=%s\n' "$ATTR_PATH"
-            printf 'tasks=%s\n' "$TASK_IDS"
             printf '%s\n' 'package=crucible'
             printf 'shmem_abi=%s\n' "$SHMEM_ABI"
             printf 'guest_host_protocol_abi=%s\n' "$GUEST_HOST_PROTOCOL_ABI"
@@ -496,7 +490,6 @@ in
         ''
       ];
       ATTR_PATH = attrPath;
-      TASK_IDS = builtins.concatStringsSep "," taskIds;
       SHMEM_ABI = shmemAbi;
       GUEST_HOST_PROTOCOL_ABI = guestHostProtocolAbi;
       RPC_ABI_VERSION = rpcAbiVersion;

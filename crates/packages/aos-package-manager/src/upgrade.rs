@@ -19,7 +19,6 @@
 //! atomically. The previous generation remains intact for `apm rollback`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
 
 use anyhow::{Context, Result};
 
@@ -39,7 +38,6 @@ use super::resolve::resolve_multiple;
 use super::store::{closure_paths, create_gc_roots, filter_missing};
 use super::sysroot_lock::{self, IgnoreSysrootLock};
 use super::verify::verify_downloads;
-use crate::error::PackageError;
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
 use aos_registry_format::consumer::PackageMeta;
@@ -150,7 +148,7 @@ pub async fn run(
                 None
             } else {
                 if !yes && !config.settings.assume_yes {
-                    confirm(printer)?;
+                    crate::confirm::confirm()?;
                 }
                 let profile = Profile::open(config.scope)?;
                 Some(module_upgrade::commit(&profile, &installed, prepared, printer)?.number)
@@ -293,7 +291,7 @@ pub async fn run(
         }
     }
 
-    // Trust-graph totality (RFC-0005 §2.6): seed from the WHOLE graph closure
+    // Trust-graph totality: seed from the WHOLE graph closure
     // of each upgraded root, so the check covers every reachable member
     // (including anonymous non-package paths) over the whole closure, not just
     // the missing subset - a stripped/partial graph fails even when the gap is
@@ -385,7 +383,7 @@ pub async fn run(
 
     // Step 7: Prompt for confirmation (unless --yes).
     if !yes && !config.settings.assume_yes {
-        confirm(printer)?;
+        crate::confirm::confirm()?;
     }
 
     // Download missing NARs.
@@ -404,8 +402,8 @@ pub async fn run(
         .await?;
         downloaded_count = results.len();
 
-        // Verify downloads against each path's source-registry store/ graph
-        // (RFC-0005); totality was already enforced above.
+        // Verify downloads against each path's source-registry store/ graph;
+        // totality was already enforced above.
         printer.step(5, 7, "Verifying downloads...");
         verify_downloads(&results, &trust_ctx, printer)?;
         verify_secondary_artifact_downloads(&results, &secondary_artifacts)?;
@@ -838,25 +836,6 @@ fn upgrade_candidate_json(candidate: &UpgradeCandidate) -> serde_json::Value {
 fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
     let reg_configs = config.enabled_registries();
     RegistrySet::load_for_package_operations(&config.cache_path(), &reg_configs, &native_platform())
-}
-
-/// Prompt for confirmation. Returns `Err(UserCancelled)` on "n".
-fn confirm(printer: &Printer) -> Result<()> {
-    printer.plain("Do you want to continue? [Y/n] ");
-
-    let _ = std::io::stderr().flush();
-
-    let mut input = String::new();
-    std::io::stdin()
-        .read_line(&mut input)
-        .context("reading user input")?;
-
-    let trimmed = input.trim().to_lowercase();
-    if trimmed.is_empty() || trimmed == "y" || trimmed == "yes" {
-        Ok(())
-    } else {
-        Err(PackageError::UserCancelled.into())
-    }
 }
 
 /// Format a byte size as a human-readable string.

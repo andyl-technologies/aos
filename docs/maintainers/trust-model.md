@@ -11,10 +11,10 @@ This guide defines the responsibilities attached to those boundaries. It does
 not replace the command-by-command [canonical release
 runbook](canonical-releases.md), the package review guidance in [Review package
 security](package-security.md), or the wire-format reference under
-[`docs/registry`](../registry/README.md).
+[registry engineering documentation](../engineering/registry/README.md).
 
-Canonical production publication remains disabled until the launch gates in
-[RFC-0017](../rfcs/0017-canonical-hub-publishing/README.md) are complete. The
+Canonical production publication remains disabled until its launch gates are
+complete; see [canonical release publishing](../engineering/release-publishing/README.md). The
 checked-in Secure Boot keys are public test fixtures and provide no production
 identity.
 
@@ -73,13 +73,13 @@ the canonical policy uses different keys. A verifier must never count one key
 twice toward a threshold or treat a signature from one role as authorization
 for another.
 
-The current preview TUF implementation assigns its four top-level roles to the
-active registry keys and signs them in one process. That is an implemented test
-and development path, not the production role model in the table. A production
+The registry catalog's own TUF metadata assigns its four top-level roles to the
+active registry keys and signs them in one process. That is separate from the
+release bundle's distribution TUF roles, which use one key per role even on
+`andyl/experimental`, and it is not the production role model in the table. A production
 image must instead carry a threshold-authenticated TUF root in addition to the
 registry continuity anchor, and the launch gate must prove role- and path-aware
-verification. See [RFC-0017's security and key
-architecture](../rfcs/0017-canonical-hub-publishing/03-security-and-keys.md).
+verification. See [canonical release security and keys](../engineering/release-publishing/security-and-keys.md).
 
 Private production keys must not enter:
 
@@ -107,8 +107,9 @@ roles, gates, deployment identities, and channels. The build step must then:
 1. realize exactly the frozen derivations;
 2. reject deriver or output-path drift;
 3. record source and output NAR identities;
-4. repeat builds with Nix `--check`, failing closed for production registries
-   and recording unreproduced outputs for the testing tier; and
+4. repeat builds with Nix `--check` for a production-tier registry, failing
+   closed on any difference; a testing-tier plan skips the repeat build and
+   records every output as `not-checked`; and
 5. produce the SBOM and append-only evidence required by the plan.
 
 Contributor authorization is a separate source-admission prerequisite. Follow
@@ -128,7 +129,7 @@ transition rather than an ordinary configuration edit. The image contains:
 
 - registry bootstrap keys under `/etc/apm/trusted-keys.d`;
 - registry definitions and bootstrap caches under `/etc/apm/registries.d`;
-- Secure Boot catalog certificates under `/etc/apm/trusted-sb-certs.d`; and
+- Secure Boot db certificates under `/etc/apm/trusted-sb-certs.d`; and
 - signed-configuration keys under `/etc/apm/trusted-config-keys.d`.
 
 The first three are authenticated by dm-verity when the root hash is bound by
@@ -137,6 +138,12 @@ overlay under `/var/lib/apm/config`; platform-trusted configuration may do the
 same when the deployment chooses the platform metadata channel as authority.
 Document and review that choice. The baked anchor establishes first contact,
 not an immutable ban on later authorized policy changes.
+
+APM does not currently read `/etc/apm/trusted-sb-certs.d`. Upgrades do not
+check a candidate UKI's Secure Boot signer or SBAT generation; firmware
+enforcement at boot and boot counting cover a rejected candidate, and the
+recovery environment verifies UKIs against the db certificates in its own
+initrd.
 
 Do not use the checked-in test keys for enrollment or storage sealing. A
 production image requires deployment-owned firmware and signing roles,
@@ -180,12 +187,13 @@ Measured boot and package admission answer different questions:
 - PCR 7 records Secure Boot policy state;
 - PCR 11 records UKI measurements and signed boot phases;
 - PCR 12 records external boot inputs; and
-- PCR 15 records activated exposed-package tuples and configuration
-  generations.
+- PCR 15 records committed native package generations.
 
-The package event binds its name, version, root digest, and permission-manifest
-digest. The configuration event binds the evaluated manifest and authenticated
-inputs to the running image. A remote verifier must replay the event log and
+The generation event binds the committed desired deployment, its evaluation
+inputs, and their original admission evidence to the running image. A package
+event binds a package's name, version, root digest, and native companion
+digest. The [package attestation](../engineering/packages/attestation.md) notes
+describe the event log and record formats. A remote verifier must replay the event log and
 check each tuple against the signed registry and image catalog; a PCR value
 without its event log and authorization policy is not meaningful evidence.
 

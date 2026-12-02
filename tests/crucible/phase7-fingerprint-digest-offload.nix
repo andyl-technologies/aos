@@ -3,11 +3,9 @@
   lib,
   productionPluginFlight,
   attrPath ? "checks.crucible.phase7.fingerprintDigestOffload",
-  taskIds ? ["T-PERF-30"],
   campaignComposition ? null,
   testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
-  taskList = builtins.concatStringsSep "," taskIds;
   workerSource = builtins.readFile ../../crates/crucible/crucible-qemu-plugin/src/runtime/live_callbacks/fingerprint_worker.rs;
   callbackSource = builtins.readFile ../../crates/crucible/crucible-qemu-plugin/src/runtime/live_callbacks.rs;
   inherit (import ./_lib.nix {inherit lib;}) failuresFor forbiddenFor;
@@ -51,7 +49,7 @@
     grep -Fxq PASS ${productionPluginFlight}/raw-result
     grep -Fxq 'gate=gate:production-rust-plugin-flight' ${productionPluginFlight}/raw-result
     grep -Fxq ${lib.escapeShellArg "campaign_mode=${campaignComposition.mode}"} ${productionPluginFlight}/raw-result
-    grep -Fxq ${lib.escapeShellArg "campaign_configuration_identity=${campaignComposition.system.config.aos.services.crucibleCampaign._runtimeIdentity}"} ${productionPluginFlight}/raw-result
+    grep -Fxq ${lib.escapeShellArg "campaign_configuration_identity=${campaignComposition.system.config.aos.crucible.campaign._runtimeIdentity}"} ${productionPluginFlight}/raw-result
     grep -Fxq ${lib.escapeShellArg "campaign_toplevel=${campaignComposition.system.config.system.build.toplevel}"} ${productionPluginFlight}/raw-result
   '';
   verifyScript = ''
@@ -72,7 +70,6 @@
     PASS
     check=${attrPath}
     gate=gate:fingerprint-digest-offload
-    tasks=${taskList}
     status=complete
     admission_class=A
     capture=exact-boundary-sealed-descriptor-preimage

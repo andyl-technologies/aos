@@ -2,13 +2,11 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.stateSpaceSearch",
-  taskIds ? ["T-ADV-7"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  advancedDoc = builtins.readFile ../../docs/rfcs/0010-crucible/22-advanced-features.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   scheduler = import ./_crucible-scheduler-source.nix {inherit lib;};
   bindingRuntime = builtins.concatStringsSep "\n" (map builtins.readFile [
@@ -20,8 +18,6 @@
   modelCanonical = builtins.readFile ../../crates/crucible/crucible-engine/src/model/canonical.rs;
   stateSpaceGateTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/gate_state_space_search.rs;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -79,13 +75,7 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/22-advanced-features.md" advancedDoc [
-      {
-        label = "T-ADV-7 completion note";
-        needle = "Completed by `checks.crucible.phase6.stateSpaceSearch`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
+    failuresFor "crates/crucible/crucible-engine/src/model.rs" temporalGraph [
       {
         label = "search API";
         needle = "pub fn search(";
@@ -341,10 +331,6 @@
         needle = "checks.crucible.phase6.stateSpaceSearch";
       }
       {
-        label = "phase6 state-space search task id";
-        needle = ''taskIds = ["T-ADV-7"]'';
-      }
-      {
         label = "phase4 replay oracle raw dependency";
         needle = "\n          phase4.gates.replayOracle.rawGate\n";
       }
@@ -467,7 +453,6 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:state-space-search
             search=frontier-realized,content-address-dedup,budget-materialized
             rust_test=crucible_engine::gate_state_space_search

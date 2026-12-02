@@ -15,7 +15,6 @@
     (builtins.readFile ../../crates/crucible/crucible-qemu-shmem/src/shmem/delivery_errors.rs)
   ];
   shmemTest = builtins.readFile ../../crates/crucible/crucible-qemu-shmem/tests/icount_stamped_injection.rs;
-  determinismContract = builtins.readFile ../../docs/rfcs/0010-crucible/04-determinism-contract.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
@@ -119,8 +118,6 @@
         needle = "#[ignore";
       }
     ]
-    ++ failuresFor "docs/rfcs/0010-crucible/04-determinism-contract.md" determinismContract [
-    ]
     ++ failuresFor "tests/crucible/default.nix" defaultChecks [
       {
         label = "phase1 exposes icount-stamped injection check";
@@ -138,7 +135,7 @@
     ${lib.optionalString (campaignComposition != null) ''
       grep -Fxq 'campaign_mode=${campaignComposition.mode}' "$s4_result"
       grep -Fxq \
-        'campaign_configuration_identity=${campaignComposition.system.config.aos.services.crucibleCampaign._runtimeIdentity}' \
+        'campaign_configuration_identity=${campaignComposition.system.config.aos.crucible.campaign._runtimeIdentity}' \
         "$s4_result"
       grep -Fxq \
         'campaign_toplevel=${campaignComposition.system.config.system.build.toplevel}' \
@@ -156,7 +153,6 @@
     cat > "$out/result" <<'RESULT'
     PASS
     check=checks.crucible.phase1.icountStampedInjection
-    tasks=T-DET-11
     crate=crucible-shmem
     abi_type=FrameEntry
     in_band_delivery_icount=true

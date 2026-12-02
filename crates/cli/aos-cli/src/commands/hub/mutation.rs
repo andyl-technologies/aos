@@ -1,16 +1,28 @@
 //! Executes reviewed plan/apply protocols and shared topology lifecycle mutations.
 
-use crate::cli::{HubMutationArgs, HubOperationArgs, HubReviewedApplyArgs};
+use std::path::Path;
+
+use crate::cli::{HubReviewedApplyArgs, HubReviewedOperationApplyArgs, HubReviewedPlanArgs};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_generation_ref;
 use crate::commands::hub::operation::print_or_wait_operation;
 use crate::commands::hub::output::{print_hub_json, print_topology_message, topology_message_kind};
-use crate::commands::hub::pins::read_pin_resolutions;
+use crate::commands::hub::pins::read_pin_resolutions_file;
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_hub_client::{HubClient, HubRpc, hub_types};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+/// Internal adapter used by retained-control command handlers that share
+/// [`topology_mutation`] while exposing sealed `plan` and `apply` subcommands.
+#[derive(Debug, Clone, Default)]
+pub(super) struct HubMutationArgs {
+    pub idempotency_key: Option<String>,
+    pub plan_id: Option<String>,
+    pub confirm_hash: Option<String>,
+    pub yes: bool,
+}
 
 /// Builds the reviewed topology-plan application request.
 pub(super) fn apply_topology_plan(
@@ -96,12 +108,117 @@ where
     print_topology_message(printer, &response)
 }
 
-/// Executes the shared plan/apply protocol for one topology mutation.
+/// Executes one reviewed plan RPC with a caller-supplied idempotency key.
+///
+/// # Errors
+///
+/// Returns an error if request serialization or the Hub RPC fails, or if the
+/// response omits the immutable plan payload.
+pub(in crate::commands) async fn topology_plan<PlanReq>(
+    printer: &Printer,
+    client: &HubClient,
+    plan_method: impl HubRpc<Request = PlanReq, Response = hub_types::TopologyPlanResponse>,
+    plan_request: &PlanReq,
+    idempotency_key: &str,
+) -> Result<()>
+where
+    PlanReq: Serialize + DeserializeOwned,
+{
+    let mut plan_value = serde_json::to_value(plan_request)?;
+    let plan_object = plan_value
+        .as_object_mut()
+        .context("Hub plan request must serialize as an object")?;
+    plan_object.insert(
+        "idempotencyKey".to_string(),
+        serde_json::Value::String(idempotency_key.to_string()),
+    );
+    let plan_request: PlanReq = serde_json::from_value(plan_value)?;
+    let planned: hub_types::TopologyPlanResponse =
+        client.call_topology(plan_method, &plan_request).await?;
+    let _plan = planned
+        .plan
+        .as_ref()
+        .context("the Hub returned a topology plan response without a plan")?;
+    print_topology_message(printer, &planned)
+}
+
+/// Applies one exact previously reviewed plan with sealed confirmation.
+///
+/// # Errors
+///
+/// Returns an error if interactive confirmation fails or the Hub rejects the apply.
+pub(in crate::commands) async fn topology_apply<ApplyReq, Resp, BuildApply>(
+    printer: &Printer,
+    client: &HubClient,
+    apply_method: impl HubRpc<Request = ApplyReq, Response = Resp>,
+    apply: &HubReviewedApplyArgs,
+    build_apply: BuildApply,
+) -> Result<()>
+where
+    ApplyReq: Serialize,
+    Resp: DeserializeOwned + Serialize,
+    BuildApply: Fn(&str, &str, &str) -> ApplyReq,
+{
+    if !confirm_destructive(apply.yes, "reviewed Hub plan application")? {
+        printer.info("plan application cancelled");
+        return Ok(());
+    }
+    let response: Resp = client
+        .call_topology(
+            apply_method,
+            &build_apply(&apply.plan_id, &apply.idempotency_key, &apply.confirm_hash),
+        )
+        .await?;
+    if printer.mode() == OutputMode::Json {
+        let value = serde_json::json!({
+            "plan_id": apply.plan_id,
+            "applied": true,
+            "result": serde_json::to_value(response)?,
+        });
+        print_hub_json(printer, &topology_message_kind::<Resp>(), value);
+        return Ok(());
+    }
+    print_topology_message(printer, &response)
+}
+
+/// Applies one reviewed plan that starts a long-running Hub operation and
+/// optionally follows it to completion.
+///
+/// # Errors
+///
+/// Returns an error if confirmation, the apply RPC, or operation watching fails.
+pub(super) async fn topology_operation_apply(
+    printer: &Printer,
+    client: &HubClient,
+    apply_method: impl HubRpc<
+        Request = hub_types::ApplyTopologyPlanRequest,
+        Response = hub_types::OperationResponse,
+    >,
+    apply: &HubReviewedOperationApplyArgs,
+) -> Result<()> {
+    if !confirm_destructive(apply.apply.yes, "reviewed Hub plan application")? {
+        printer.info("plan application cancelled");
+        return Ok(());
+    }
+    let response = client
+        .call_topology(
+            apply_method,
+            &hub_types::ApplyTopologyPlanRequest {
+                plan_id: apply.apply.plan_id.clone(),
+                confirmation_hash: apply.apply.confirm_hash.clone(),
+                idempotency_key: apply.apply.idempotency_key.clone(),
+            },
+        )
+        .await?;
+    print_or_wait_operation(printer, client, &response, &apply.operation).await
+}
+
+/// Executes the shared plan/apply protocol for one retained-control mutation.
 ///
 /// # Errors
 ///
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(in crate::commands) async fn topology_mutation<PlanReq, ApplyReq, Resp, BuildApply>(
+pub(super) async fn topology_mutation<PlanReq, ApplyReq, Resp, BuildApply>(
     printer: &Printer,
     client: &HubClient,
     plan_method: impl HubRpc<Request = PlanReq, Response = hub_types::TopologyPlanResponse>,
@@ -125,131 +242,26 @@ where
         mutation
             .idempotency_key
             .clone()
-            .unwrap_or_else(|| format!("aos-cli-{:032x}", rand::random::<u128>()))
-    };
-    if let Some(plan_id) = mutation.plan_id.as_deref() {
-        if !confirm_destructive(mutation.yes, "reviewed Hub plan application")? {
-            printer.info("plan application cancelled");
-            return Ok(());
-        }
-        let response: Resp = client
-            .call_topology(
-                apply_method,
-                &build_apply(
-                    plan_id,
-                    &idempotency_key,
-                    mutation.confirm_hash.as_deref().unwrap_or_default(),
-                ),
-            )
-            .await?;
-        if printer.mode() == OutputMode::Json {
-            let value = serde_json::json!({
-                "plan_id": plan_id,
-                "applied": true,
-                "result": serde_json::to_value(response)?,
-            });
-            print_hub_json(printer, &topology_message_kind::<Resp>(), value);
-            return Ok(());
-        }
-        return print_topology_message(printer, &response);
-    }
-
-    let mut plan_value = serde_json::to_value(plan_request)?;
-    let plan_object = plan_value
-        .as_object_mut()
-        .context("Hub plan request must serialize as an object")?;
-    plan_object.insert(
-        "idempotencyKey".to_string(),
-        serde_json::Value::String(idempotency_key.clone()),
-    );
-    let plan_request: PlanReq = serde_json::from_value(plan_value)?;
-    let planned: hub_types::TopologyPlanResponse =
-        client.call_topology(plan_method, &plan_request).await?;
-    let plan = planned
-        .plan
-        .as_ref()
-        .context("the Hub returned a topology plan response without a plan")?;
-    print_topology_message(printer, &planned)?;
-    if !mutation.plan {
-        printer.info(&format!(
-            "review the plan, then apply it with --plan-id {} --confirm-hash {} --idempotency-key {}",
-            plan.plan_id, plan.confirmation_hash, idempotency_key
-        ));
-    }
-    Ok(())
-}
-
-/// Applies a reviewed topology plan and optionally waits for its operation.
-///
-/// # Errors
-///
-/// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(super) async fn topology_operation_mutation<PlanReq>(
-    printer: &Printer,
-    client: &HubClient,
-    plan_method: impl HubRpc<Request = PlanReq, Response = hub_types::TopologyPlanResponse>,
-    apply_method: impl HubRpc<
-        Request = hub_types::ApplyTopologyPlanRequest,
-        Response = hub_types::OperationResponse,
-    > + Copy,
-    plan_request: &PlanReq,
-    mutation: &HubMutationArgs,
-    operation: &HubOperationArgs,
-) -> Result<()>
-where
-    PlanReq: Serialize + DeserializeOwned,
-{
-    let idempotency_key = if mutation.plan_id.is_some() {
-        mutation
-            .idempotency_key
-            .clone()
-            .context("--idempotency-key is required when applying a reviewed plan")?
-    } else {
-        mutation
-            .idempotency_key
-            .clone()
             .unwrap_or_else(new_idempotency_key)
     };
     if let Some(plan_id) = mutation.plan_id.as_deref() {
-        if !confirm_destructive(mutation.yes, "reviewed Hub plan application")? {
-            printer.info("plan application cancelled");
-            return Ok(());
-        }
-        let response = client
-            .call_topology(
-                apply_method,
-                &hub_types::ApplyTopologyPlanRequest {
-                    plan_id: plan_id.into(),
-                    confirmation_hash: mutation.confirm_hash.clone().unwrap_or_default(),
-                    idempotency_key,
-                },
-            )
-            .await?;
-        return print_or_wait_operation(printer, client, &response, operation).await;
+        let apply = HubReviewedApplyArgs {
+            access: crate::cli::HubAccessArgs {
+                hub: None,
+                token: None,
+                direct_provider_policy: None,
+                direct_upload_journal: None,
+                new_direct_upload_run: false,
+            },
+            plan_id: plan_id.to_string(),
+            confirm_hash: mutation.confirm_hash.clone().unwrap_or_default(),
+            idempotency_key,
+            yes: mutation.yes,
+        };
+        return topology_apply(printer, client, apply_method, &apply, build_apply).await;
     }
-    let mut plan_value = serde_json::to_value(plan_request)?;
-    plan_value
-        .as_object_mut()
-        .context("Hub plan request must serialize as an object")?
-        .insert(
-            "idempotencyKey".to_string(),
-            serde_json::Value::String(idempotency_key.clone()),
-        );
-    let plan_request: PlanReq = serde_json::from_value(plan_value)?;
-    let planned: hub_types::TopologyPlanResponse =
-        client.call_topology(plan_method, &plan_request).await?;
-    let plan = planned
-        .plan
-        .as_ref()
-        .context("the Hub returned a topology plan response without a plan")?;
-    print_topology_message(printer, &planned)?;
-    if !mutation.plan {
-        printer.info(&format!(
-            "review the plan, then apply it with --plan-id {} --confirm-hash {} --idempotency-key {}",
-            plan.plan_id, plan.confirmation_hash, idempotency_key
-        ));
-    }
-    Ok(())
+
+    topology_plan(printer, client, plan_method, plan_request, &idempotency_key).await
 }
 
 /// Creates a fresh idempotency key for a hub mutation.
@@ -265,15 +277,13 @@ pub(super) fn topology_stable_id(explicit: Option<&str>, kind: &str) -> String {
 }
 
 /// Adapts one explicit retained-control plan subcommand to the shared RPC
-/// executor without reintroducing the overloaded mutation flags in clap.
+/// executor without reintroducing overloaded mutation flags in clap.
 pub(super) fn retained_plan_mutation(
     idempotency_key: &str,
-    if_version: Option<&str>,
+    _if_version: Option<&str>,
 ) -> HubMutationArgs {
     HubMutationArgs {
         idempotency_key: Some(idempotency_key.to_string()),
-        plan: true,
-        if_version: if_version.map(str::to_string),
         ..HubMutationArgs::default()
     }
 }
@@ -290,28 +300,12 @@ pub(super) fn retained_apply_mutation(apply: &HubReviewedApplyArgs) -> HubMutati
     }
 }
 
-/// Requires the resource version needed to plan an existing-resource mutation.
-///
-/// # Errors
-///
-/// Returns an error if the required resource version is missing.
-pub(super) fn required_plan_version<'a>(
-    mutation: &'a HubMutationArgs,
-    action: &str,
-) -> Result<&'a str> {
-    mutation
-        .if_version
-        .as_deref()
-        .filter(|version| !version.is_empty())
-        .with_context(|| format!("{action} requires --if-version when creating a plan"))
-}
-
 /// Requests confirmation unless the caller supplied the affirmative CLI flag.
 ///
 /// # Errors
 ///
 /// Returns an error if confirmation requires a terminal or terminal I/O fails.
-pub(super) fn confirm_destructive(yes: bool, action: &str) -> Result<bool> {
+pub(in crate::commands) fn confirm_destructive(yes: bool, action: &str) -> Result<bool> {
     use std::io::{IsTerminal as _, Write as _};
 
     if yes {
@@ -331,49 +325,64 @@ pub(super) fn confirm_destructive(yes: bool, action: &str) -> Result<bool> {
     ))
 }
 
-/// Plans or applies a change to a topology resource consumer scope.
+/// Plans a change to a topology resource consumer scope.
 ///
 /// # Errors
 ///
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(super) async fn consumer_scope_mutation(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn plan_consumer_scope_mutation(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
+    request: &HubReviewedPlanArgs,
     resource_kind: &str,
     resource_id: &str,
     resource_generation: i64,
     consumer_scope: &str,
-    mutation: &HubMutationArgs,
+    if_version: Option<&str>,
+    pin_resolution_file: Option<&Path>,
     plan_method: impl HubRpc<
         Request = hub_types::PlanConsumerScopeGrantRequest,
         Response = hub_types::TopologyPlanResponse,
     >,
-    apply_method: impl HubRpc<
-        Request = hub_types::ApplyConsumerScopeGrantRequest,
-        Response = hub_types::ConsumerScopeGrantResponse,
-    > + Copy,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_mutation::<
-        _,
-        hub_types::ApplyConsumerScopeGrantRequest,
-        hub_types::ConsumerScopeGrantResponse,
-        _,
-    >(
+    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    topology_plan(
         printer,
         &client,
         plan_method,
-        apply_method,
         &hub_types::PlanConsumerScopeGrantRequest {
             resource_kind: resource_kind.into(),
             resource_stable_id: resource_id.into(),
             resource_generation,
             consumer_scope_key: consumer_scope.into(),
-            expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-            idempotency_key: new_idempotency_key(),
-            pin_resolutions: read_pin_resolutions(mutation)?,
+            expected_resource_version: if_version.unwrap_or_default().into(),
+            idempotency_key: request.idempotency_key.clone(),
+            pin_resolutions: read_pin_resolutions_file(pin_resolution_file)?,
         },
-        mutation,
+        &request.idempotency_key,
+    )
+    .await
+}
+
+/// Applies a reviewed consumer-scope grant or revocation plan.
+///
+/// # Errors
+///
+/// Returns an error if confirmation, credential resolution, or the Hub RPC fails.
+pub(super) async fn apply_consumer_scope_mutation(
+    printer: &Printer,
+    apply: &HubReviewedApplyArgs,
+    apply_method: impl HubRpc<
+        Request = hub_types::ApplyConsumerScopeGrantRequest,
+        Response = hub_types::ConsumerScopeGrantResponse,
+    >,
+) -> Result<()> {
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply(
+        printer,
+        &client,
+        apply_method,
+        apply,
         |plan_id, idempotency_key, confirmation_hash| hub_types::ApplyConsumerScopeGrantRequest {
             plan_id: plan_id.into(),
             idempotency_key: idempotency_key.into(),
@@ -383,46 +392,59 @@ pub(super) async fn consumer_scope_mutation(
     .await
 }
 
-/// Plans or applies deletion of a versioned topology resource.
+/// Plans deletion of a versioned topology resource.
 ///
 /// # Errors
 ///
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(super) async fn delete_topology_resource(
+pub(super) async fn plan_delete_topology_resource(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
+    request: &HubReviewedPlanArgs,
     stable_id: &str,
-    mutation: &HubMutationArgs,
+    if_version: &str,
     plan_method: impl HubRpc<
         Request = hub_types::PlanDeleteTopologyResourceRequest,
         Response = hub_types::TopologyPlanResponse,
     >,
-    apply_method: impl HubRpc<
-        Request = hub_types::ApplyDeleteTopologyResourceRequest,
-        Response = hub_types::DeleteTopologyResourceResponse,
-    > + Copy,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_mutation::<
-        _,
-        hub_types::ApplyDeleteTopologyResourceRequest,
-        hub_types::DeleteTopologyResourceResponse,
-        _,
-    >(
+    anyhow::ensure!(
+        !if_version.is_empty(),
+        "topology resource deletion requires a non-empty --if-version"
+    );
+    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    topology_plan(
         printer,
         &client,
         plan_method,
-        apply_method,
         &hub_types::PlanDeleteTopologyResourceRequest {
             stable_id: stable_id.into(),
-            expected_resource_version: if mutation.plan_id.is_some() {
-                None
-            } else {
-                Some(required_plan_version(mutation, "topology resource deletion")?.into())
-            },
-            idempotency_key: new_idempotency_key(),
+            expected_resource_version: Some(if_version.into()),
+            idempotency_key: request.idempotency_key.clone(),
         },
-        mutation,
+        &request.idempotency_key,
+    )
+    .await
+}
+
+/// Applies a reviewed deletion plan for a versioned topology resource.
+///
+/// # Errors
+///
+/// Returns an error if confirmation, credential resolution, or the Hub RPC fails.
+pub(super) async fn apply_delete_topology_resource(
+    printer: &Printer,
+    apply: &HubReviewedApplyArgs,
+    apply_method: impl HubRpc<
+        Request = hub_types::ApplyDeleteTopologyResourceRequest,
+        Response = hub_types::DeleteTopologyResourceResponse,
+    >,
+) -> Result<()> {
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply(
+        printer,
+        &client,
+        apply_method,
+        apply,
         |plan_id, idempotency_key, confirmation_hash| {
             hub_types::ApplyDeleteTopologyResourceRequest {
                 plan_id: plan_id.into(),
@@ -434,50 +456,65 @@ pub(super) async fn delete_topology_resource(
     .await
 }
 
-/// Plans or applies a boundary resource lifecycle transition.
+/// Plans a boundary resource lifecycle transition.
 ///
 /// # Errors
 ///
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(super) async fn boundary_lifecycle_mutation(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn plan_boundary_lifecycle_mutation(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
+    request: &HubReviewedPlanArgs,
     boundary_revision: &str,
     activation_mode: &str,
     default_for_new_plans: bool,
-    mutation: &HubMutationArgs,
+    if_version: Option<&str>,
+    pin_resolution_file: Option<&Path>,
     plan_method: impl HubRpc<
         Request = hub_types::PlanNetworkPolicyLifecycleRequest,
         Response = hub_types::TopologyPlanResponse,
     >,
-    apply_method: impl HubRpc<
-        Request = hub_types::ApplyNetworkPolicyLifecycleRequest,
-        Response = hub_types::NetworkPolicyRevisionResponse,
-    > + Copy,
 ) -> Result<()> {
     let (boundary_id, revision) =
         parse_generation_ref(boundary_revision, "network policy revision")?;
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_mutation::<
-        _,
-        hub_types::ApplyNetworkPolicyLifecycleRequest,
-        hub_types::NetworkPolicyRevisionResponse,
-        _,
-    >(
+    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    topology_plan(
         printer,
         &client,
         plan_method,
-        apply_method,
         &hub_types::PlanNetworkPolicyLifecycleRequest {
             boundary_id,
             revision,
             activation_mode: activation_mode.into(),
             default_for_new_plans,
-            expected_resource_version: mutation.if_version.clone().unwrap_or_default(),
-            idempotency_key: new_idempotency_key(),
-            pin_resolutions: read_pin_resolutions(mutation)?,
+            expected_resource_version: if_version.unwrap_or_default().into(),
+            idempotency_key: request.idempotency_key.clone(),
+            pin_resolutions: read_pin_resolutions_file(pin_resolution_file)?,
         },
-        mutation,
+        &request.idempotency_key,
+    )
+    .await
+}
+
+/// Applies a reviewed boundary lifecycle transition plan.
+///
+/// # Errors
+///
+/// Returns an error if confirmation, credential resolution, or the Hub RPC fails.
+pub(super) async fn apply_boundary_lifecycle_mutation(
+    printer: &Printer,
+    apply: &HubReviewedApplyArgs,
+    apply_method: impl HubRpc<
+        Request = hub_types::ApplyNetworkPolicyLifecycleRequest,
+        Response = hub_types::NetworkPolicyRevisionResponse,
+    >,
+) -> Result<()> {
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply(
+        printer,
+        &client,
+        apply_method,
+        apply,
         |plan_id, idempotency_key, confirmation_hash| {
             hub_types::ApplyNetworkPolicyLifecycleRequest {
                 plan_id: plan_id.into(),
@@ -489,42 +526,59 @@ pub(super) async fn boundary_lifecycle_mutation(
     .await
 }
 
-/// Plans or applies a topology resource state transition.
+/// Plans a topology resource enable/disable state transition.
 ///
 /// # Errors
 ///
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(super) async fn topology_state_mutation<Resp>(
+pub(super) async fn plan_topology_state_mutation(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
+    request: &HubReviewedPlanArgs,
     stable_id: &str,
-    mutation: &HubMutationArgs,
+    if_version: &str,
     plan_method: impl HubRpc<
         Request = hub_types::PlanDeleteTopologyResourceRequest,
         Response = hub_types::TopologyPlanResponse,
     >,
-    apply_method: impl HubRpc<Request = hub_types::ApplyDeleteTopologyResourceRequest, Response = Resp>
-    + Copy,
+) -> Result<()> {
+    anyhow::ensure!(
+        !if_version.is_empty(),
+        "topology state mutation requires a non-empty --if-version"
+    );
+    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    topology_plan(
+        printer,
+        &client,
+        plan_method,
+        &hub_types::PlanDeleteTopologyResourceRequest {
+            stable_id: stable_id.into(),
+            expected_resource_version: Some(if_version.into()),
+            idempotency_key: request.idempotency_key.clone(),
+        },
+        &request.idempotency_key,
+    )
+    .await
+}
+
+/// Applies a reviewed topology resource enable/disable state transition.
+///
+/// # Errors
+///
+/// Returns an error if confirmation, credential resolution, or the Hub RPC fails.
+pub(super) async fn apply_topology_state_mutation<Resp>(
+    printer: &Printer,
+    apply: &HubReviewedApplyArgs,
+    apply_method: impl HubRpc<Request = hub_types::ApplyDeleteTopologyResourceRequest, Response = Resp>,
 ) -> Result<()>
 where
     Resp: DeserializeOwned + Serialize,
 {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_mutation::<_, hub_types::ApplyDeleteTopologyResourceRequest, Resp, _>(
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply(
         printer,
         &client,
-        plan_method,
         apply_method,
-        &hub_types::PlanDeleteTopologyResourceRequest {
-            stable_id: stable_id.into(),
-            expected_resource_version: if mutation.plan_id.is_some() {
-                None
-            } else {
-                Some(required_plan_version(mutation, "topology state mutation")?.into())
-            },
-            idempotency_key: new_idempotency_key(),
-        },
-        mutation,
+        apply,
         |plan_id, idempotency_key, confirmation_hash| {
             hub_types::ApplyDeleteTopologyResourceRequest {
                 plan_id: plan_id.into(),

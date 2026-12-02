@@ -2,11 +2,10 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.crucibleCasFleetRatchetSeam",
-  taskIds ? ["T-PKG-23"],
   dependencies ? [],
 }: let
-  packagingDoc = builtins.readFile ../../docs/rfcs/0010-crucible/26-packaging-aos-integration.md;
-  dceDoc = builtins.readFile ../../docs/rfcs/0010-crucible/35-distributed-continuous-exploration.md;
+  packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
+  distributedExplorationDoc = builtins.readFile ../../docs/engineering/crucible/distributed-exploration.md;
   casSource = builtins.readFile ../../crates/crucible/crucible-store/src/lib.rs;
   casManifest = builtins.readFile ../../crates/crucible/crucible-store/Cargo.toml;
   defaultChecks = builtins.readFile ./default.nix;
@@ -16,25 +15,19 @@
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
+    failuresFor "docs/engineering/crucible/packaging.md" packagingDoc [
       {
-        label = "T-PKG-23 completion note";
-        needle = "Completed by `checks.crucible.phase7.crucibleCasFleetRatchetSeam`";
-      }
-      {
-        label = "PKG-45 same seam text";
-        needle = "fleet-visible store + dependency-gated invalidation as the SAME seam";
+        label = "fleet backend shares the seam";
+        needle = "`SharedDagStore` as the fleet-visible backend of the same seam";
       }
     ]
-    ++ forbiddenFor "docs/rfcs/0010-crucible/26-packaging-aos-integration.md" packagingDoc [
-    ]
-    ++ failuresFor "docs/rfcs/0010-crucible/35-distributed-continuous-exploration.md" dceDoc [
+    ++ failuresFor "docs/engineering/crucible/distributed-exploration.md" distributedExplorationDoc [
       {
-        label = "DCE same ratchet seam section";
+        label = "same ratchet seam section";
         needle = "The fleet-visible content-addressed store is the **same seam**";
       }
       {
-        label = "DCE no RFC-0007 dependency";
+        label = "seam is documentation, not a dependency";
         needle = "documented text, not a";
       }
     ]
@@ -68,8 +61,8 @@
         needle = "gate:e2e-determinism";
       }
       {
-        label = "standalone no RFC dependency";
-        needle = "no RFC-0007 dependency exists";
+        label = "standalone no ratchet dependency";
+        needle = "no `ratchet` dependency exists";
       }
     ]
     ++ forbiddenFor "crates/crucible/crucible-store/Cargo.toml" casManifest [
@@ -140,14 +133,13 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             seam=crucible_store::dag-store
             shared_seam=SharedDagStore+InvalidationQuery::evaluate
             interface=DagStore::put,DagStore::get,DagStore::has,SharedDagStore,InvalidationQuery::evaluate
             merge_plan=thin-adapter-behind-unchanged-interface
             merge_bar=gate:content-address,gate:replay-oracle,gate:e2e-determinism
-            standalone_from_rfc_0007=true
-            no_rfc_0007_dependency=true
+            standalone_from_ratchet=true
+            no_ratchet_dependency=true
             RESULT
           '';
         }

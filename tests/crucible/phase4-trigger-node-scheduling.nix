@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.triggerNodeScheduling",
-  taskIds ? ["T-TRIG-13"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -10,29 +9,17 @@
   scheduler = import ./_crucible-scheduler-source.nix {inherit lib;};
   trigger = import ./_crucible-trigger-source.nix {inherit lib;};
   nodeSchedulingTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/trigger_node_scheduling.rs;
-  triggerDoc = builtins.readFile ../../docs/rfcs/0010-crucible/17a-conditions-and-triggers.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   nodeSchedulingSources = builtins.concatStringsSep "\n" [
     scheduler
     trigger
     nodeSchedulingTest
   ];
   failures =
-    failuresFor "docs/rfcs/0010-crucible/17a-conditions-and-triggers.md" triggerDoc [
-      {
-        label = "T-TRIG-13 completion note";
-        needle = "Completed by `checks.crucible.phase4.triggerNodeScheduling`";
-      }
-      {
-        label = "event graph replay gate complete";
-        needle = "Completed by `checks.crucible.phase4.gates.replayOracle`";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-engine/src/scheduler.rs" scheduler [
+    failuresFor "crates/crucible/crucible-engine/src/scheduler.rs" scheduler [
       {
         label = "scenario carries trigger static topology";
         needle = "pub trigger_static_topology: Option<WorldStaticTopology>";
@@ -266,7 +253,6 @@ in
             mkdir -p "$out/nix-support"
             {
               echo "attr=${attrPath}"
-              echo "tasks=${taskList}"
               echo "gate=phase4-trigger-node-scheduling"
               echo "node_scheduling_uses_world_static_topology=true"
               echo "node_scheduling_does_not_mutate_topology=true"

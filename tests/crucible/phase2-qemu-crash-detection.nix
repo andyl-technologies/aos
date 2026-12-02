@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase2.qemuCrashDetection",
-  taskIds ? ["T-QEMU-9"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -10,18 +9,17 @@
   qemuLib = builtins.readFile ../../crates/crucible/crucible-qemu-host/src/lib.rs;
   crashLib = builtins.readFile ../../crates/crucible/crucible-qemu-host/src/crash_detection.rs;
   crashTest = builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/crash_detection.rs;
-  qemuSpec = builtins.readFile ../../docs/rfcs/0010-crucible/10-qemu-integration.md;
+  qemuSpec = builtins.readFile ../../docs/engineering/crucible/qemu-integration.md;
   defaultChecks = builtins.readFile ./default.nix;
 
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/10-qemu-integration.md" qemuSpec [
+    failuresFor "docs/engineering/crucible/qemu-integration.md" qemuSpec [
       {
-        label = "QEMU-32 crash detection requirement";
-        needle = "**[QEMU-32]** The host MUST detect an unexpected child exit";
+        label = "unexpected child exit cause";
+        needle = "`UnexpectedChildExit`";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-host/src/lib.rs" qemuLib [
@@ -236,7 +234,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             check_scope=task-level
             related_gates=gate:control-responsive,gate:divergence-bisect
             rust_test=crucible_qemu_host::crash_detection

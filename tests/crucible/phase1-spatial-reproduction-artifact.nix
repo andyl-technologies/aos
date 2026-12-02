@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase1.spatialReproductionArtifact",
-  taskIds ? ["T-SPAT-18"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -12,18 +11,18 @@
   artifactTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/event_log_reproduction_artifact.rs;
   workloadTest = builtins.readFile ../../crates/crucible/crucible-engine/tests/workload_parameterization.rs;
   defaultChecks = builtins.readFile ./default.nix;
-  spatialGraph = builtins.readFile ../../docs/rfcs/0010-crucible/06-spatial-graph.md;
+  scenarioModelDoc = builtins.readFile ../../docs/engineering/crucible/scenario-model.md;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/06-spatial-graph.md" spatialGraph [
+    failuresFor "docs/engineering/crucible/scenario-model.md" scenarioModelDoc [
       {
-        label = "T-SPAT-18 completion names reproduction artifact";
+        label = "reproduction artifact";
         needle = "`ReproductionArtifact`";
       }
       {
-        label = "T-SPAT-18 completion names gate";
+        label = "reproduction artifact check";
         needle = "`checks.crucible.phase1.spatialReproductionArtifact`";
       }
     ]
@@ -220,7 +219,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${builtins.concatStringsSep "," taskIds}
             component=reproduction-artifact
             self_contained_tuple=true
             replay_oracle_verified=true

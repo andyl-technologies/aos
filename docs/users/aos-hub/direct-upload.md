@@ -204,7 +204,7 @@ the existing provider credential. It does not deploy another Worker version.
 KV propagation can delay availability; missing or stale records keep new
 dispatch closed. Install the same independent artifact and separately trusted
 reviewer key map into Native's hybrid direct runtime, as described by the
-[hybrid deployment policy](../../rfcs/0023-hub-hybrid-topology/05-state-deployment-and-portability.md).
+[hybrid deployment policy](../../engineering/hub/hybrid/state-deployment-and-portability.md).
 
 Routine `worker deploy-hybrid` updates preserve omitted existing protected
 secrets. Any resulting hosted version needs fresh qualification and acceptance

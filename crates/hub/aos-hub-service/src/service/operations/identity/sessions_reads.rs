@@ -4,7 +4,7 @@ use super::*;
 
 impl RpcService {
     /// Resolves a session from its cookie secret, read-through cached in KV when
-    /// a [`KvStore`](crate::kv::KvStore) is attached (RFC-0004 ch.14 Phase C).
+    /// a [`KvStore`](crate::kv::KvStore) is attached.
     ///
     /// A cache hit reuses presentation and sudo metadata for
     /// [`HOT_TTL_SECS`](crate::cache::HOT_TTL_SECS) and skips the cold loader's

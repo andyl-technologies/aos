@@ -2,8 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.guestHostDoorbellCollisionInertness",
-  taskIds ? ["T-GHC-6"],
-  openTaskIds ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -12,26 +10,20 @@
   pluginWhiteboxDoorbell = builtins.readFile ../../crates/crucible/crucible-qemu-plugin/src/whitebox_doorbell.rs;
   pluginWhiteboxDoorbellTests = builtins.readFile ../../crates/crucible/crucible-qemu-plugin/src/whitebox_doorbell/tests.rs;
   qemuWhiteboxSetup = builtins.readFile ../../crates/crucible/crucible-qemu-host/src/launch/whitebox_setup.rs;
-  guestHostDoc = builtins.readFile ../../docs/rfcs/0010-crucible/16-guest-host-channel.md;
+  guestHostChannelDoc = builtins.readFile ../../docs/engineering/crucible/guest-host-channel.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
-  openTaskList = builtins.concatStringsSep "," openTaskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/16-guest-host-channel.md" guestHostDoc [
-      {
-        label = "T-GHC-6 live-evidence note";
-        needle = "Completed by `checks.crucible.phase4.guestHostDoorbellCollisionInertness`";
-      }
+    failuresFor "docs/engineering/crucible/guest-host-channel.md" guestHostChannelDoc [
       {
         label = "collision setup error";
-        needle = "a collision is a setup error";
+        needle = "a setup error, never a trap that is silently shared";
       }
       {
         label = "disabled inertness";
-        needle = "disabled doorbell remains uninstalled and inert";
+        needle = "uninstalled and inert";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-qemu-plugin/src/lib.rs" pluginLib [
@@ -167,10 +159,6 @@
         label = "phase4 collision inertness attr path";
         needle = "checks.crucible.phase4.guestHostDoorbellCollisionInertness";
       }
-      {
-        label = "phase4 collision inertness task id";
-        needle = "taskIds = [\"T-GHC-6\"]";
-      }
     ]
     ++ forbiddenFor "crates/crucible/crucible-qemu-plugin/src/whitebox_doorbell.rs" pluginWhiteboxDoorbell [
       {
@@ -253,8 +241,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
-            open_tasks=${openTaskList}
             status=complete
             evidence_scope=doorbell-collision-model-plus-live-gate
             gate=gate:any-guest,gate:abi-conformance

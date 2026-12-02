@@ -2,7 +2,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase4.eventLogCoverage",
-  taskIds ? ["T-OBS-9"],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -17,21 +16,16 @@
     inherit lib;
     entry = ../../crates/crucible/crucible-engine/tests/event_graph_replay_oracle.rs;
   };
-  observabilityDoc = builtins.readFile ../../docs/rfcs/0010-crucible/19-observability-event-log.md;
+  eventLogDoc = builtins.readFile ../../docs/engineering/crucible/event-log.md;
   defaultChecks = builtins.readFile ./default.nix;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
 
-  taskList = builtins.concatStringsSep "," taskIds;
   failures =
-    failuresFor "docs/rfcs/0010-crucible/19-observability-event-log.md" observabilityDoc [
+    failuresFor "docs/engineering/crucible/event-log.md" eventLogDoc [
       {
-        label = "T-OBS-9 completion note";
-        needle = "Completed by `checks.crucible.phase4.eventLogCoverage`";
-      }
-      {
-        label = "coverage fingerprint from projection note";
-        needle = "checkpoint coverage fingerprints are derived from that coverage projection";
+        label = "coverage fingerprint from projection";
+        needle = "fingerprints are derived from that coverage projection";
       }
     ]
     ++ failuresFor "crates/crucible/crucible-engine/src/trigger.rs" trigger [
@@ -225,10 +219,6 @@
         label = "phase4 event log coverage attr path";
         needle = "checks.crucible.phase4.eventLogCoverage";
       }
-      {
-        label = "phase4 event log coverage task id";
-        needle = "taskIds = [\"T-OBS-9\"]";
-      }
     ]
     ++ forbiddenFor "crates/crucible/crucible-engine/tests/event_log_coverage.rs" coverageTest [
       {
@@ -315,7 +305,6 @@ in
             cat > "$out/result" <<'RESULT'
             PASS
             check=${attrPath}
-            tasks=${taskList}
             event_log_coverage_projection=true
             checkpoint_coverage_fingerprint=projection-digest
             coverage_determinism_class=observational

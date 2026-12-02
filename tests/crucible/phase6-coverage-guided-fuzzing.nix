@@ -2,13 +2,12 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase6.coverageGuidedFuzzing",
-  taskIds ? ["T-ADV-12"],
   dependencies ? [],
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
 
-  advancedDoc = builtins.readFile ../../docs/rfcs/0010-crucible/22-advanced-features.md;
+  explorationPage = builtins.readFile ../../docs/engineering/crucible/exploration.md;
   temporalGraph = import ./_crucible-model-source.nix {inherit lib;};
   libRs = import ./_rust-module-source.nix {
     inherit lib;
@@ -25,8 +24,6 @@
   searchStrategiesGate = builtins.readFile ./phase6-search-strategies.nix;
   basicBlockCoverageGate = builtins.readFile ./phase6-basic-block-coverage.nix;
   defaultChecks = builtins.readFile ./default.nix;
-
-  taskList = builtins.concatStringsSep "," taskIds;
 
   inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
 
@@ -78,22 +75,18 @@
     forbidden;
 
   failures =
-    failuresFor "docs/rfcs/0010-crucible/22-advanced-features.md" advancedDoc [
+    failuresFor "docs/engineering/crucible/exploration.md" explorationPage [
       {
-        label = "T-ADV-12 completion note";
-        needle = "Completed by `checks.crucible.phase6.coverageGuidedFuzzing`";
+        label = "family fuzzing requirement";
+        needle = "Fuzzing samples the parameter space of a `ScenarioFamily`";
       }
       {
-        label = "ADV-24 family fuzzing requirement";
-        needle = "Fuzzing MUST be coverage-guided sampling/mutation of the schedule";
+        label = "pinned scenario requirement";
+        needle = "A family never runs directly";
       }
       {
-        label = "ADV-24 pinned scenario requirement";
-        needle = "fuzzing MUST NOT execute a family directly";
-      }
-      {
-        label = "ADV-25 deterministic choice requirement";
-        needle = "Every fuzzer choice — corpus-entry selection, mutation, family\n  sampling, and energy assignment — MUST be a deterministic function of a recorded\n  seed";
+        label = "deterministic choice requirement";
+        needle = "inputs reproduce the same";
       }
     ]
     ++ failuresFor "tests/crucible/phase6-coverage-feedback.nix" coverageFeedbackGate [
@@ -298,10 +291,6 @@
         needle = "checks.crucible.phase6.coverageGuidedFuzzing";
       }
       {
-        label = "phase6 coverage-guided fuzzing task id";
-        needle = ''taskIds = ["T-ADV-12"]'';
-      }
-      {
         label = "phase1 content address raw dependency";
         needle = "\n          phase1.gates.contentAddress.rawGate\n";
       }
@@ -447,13 +436,12 @@ in
             cat > "$out/result" <<RESULT
             PASS
             check=${attrPath}
-            tasks=${taskList}
             gate=gate:coverage-guided-fuzzing
             family_execution=pinned-scenario-only
             family_sampler_decision=Decision::Selection
             live_override_gate=checks.crucible.phase5.cliSearchFuzzWorkflow
             coverage_feedback=event-log-projection
-            corpus_storage=deferred-to-T-ADV-13
+            corpus_storage=checks.crucible.phase6.coverageGuidedCorpus
             RESULT
           '';
         }
