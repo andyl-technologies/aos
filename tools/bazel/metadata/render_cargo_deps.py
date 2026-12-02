@@ -20,6 +20,136 @@ import tomllib
 
 EXCLUDED_BAZEL_FILES = {"BUILD", "BUILD.bazel", "WORKSPACE", "WORKSPACE.bazel"}
 
+# GPL-2.0-compatible permissive SPDX license identifiers allowed in the
+# permissive-protocol domain. Apache-2.0 alone is excluded because it is
+# incompatible with GPL-2.0-only.
+PERMISSIVE_SPDX_IDENTIFIERS = frozenset(
+    {
+        "0BSD",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "BSL-1.0",
+        "CC0-1.0",
+        "ISC",
+        "MIT",
+        "MIT-0",
+        "Unicode-3.0",
+        "Unicode-DFS-2016",
+        "Unlicense",
+        "Zlib",
+    }
+)
+
+
+def classify_spdx_license_domain(license_expr: str | None) -> str:
+    """Classifies a Cargo SPDX expression into permissive-protocol or apache-host.
+
+    Evaluates SPDX `OR`, `AND`, `WITH`, `/`, and parentheses conservatively,
+    failing closed to `apache-host` when missing, malformed, or lacking a
+    GPL-2.0-compatible permissive election.
+    """
+    if not license_expr or not license_expr.strip():
+        return "apache-host"
+
+    token_re = re.compile(r"\s*(\(|\)|/|[A-Za-z0-9.+-]+)")
+    tokens: list[str] = []
+    pos = 0
+    while pos < len(license_expr):
+        if license_expr[pos].isspace():
+            pos += 1
+            continue
+        match = token_re.match(license_expr, pos)
+        if not match:
+            return "apache-host"
+        tok = match.group(1)
+        tokens.append("OR" if tok == "/" else tok)
+        pos = match.end()
+
+    if not tokens:
+        return "apache-host"
+
+    index = 0
+
+    def parse_or() -> bool:
+        nonlocal index
+        value = parse_and()
+        while index < len(tokens) and tokens[index] == "OR":
+            index += 1
+            rhs = parse_and()
+            value = value or rhs
+        return value
+
+    def parse_and() -> bool:
+        nonlocal index
+        value = parse_atom()
+        while index < len(tokens) and tokens[index] == "AND":
+            index += 1
+            rhs = parse_atom()
+            value = value and rhs
+        return value
+
+    def parse_atom() -> bool:
+        nonlocal index
+        if index >= len(tokens):
+            raise ValueError("unexpected end of SPDX expression")
+        tok = tokens[index]
+        if tok == "(":
+            index += 1
+            value = parse_or()
+            if index >= len(tokens) or tokens[index] != ")":
+                raise ValueError("unclosed parenthesis in SPDX expression")
+            index += 1
+            return value
+        if tok in {")", "OR", "AND", "WITH"}:
+            raise ValueError(f"unexpected SPDX token: {tok}")
+        index += 1
+        if index < len(tokens) and tokens[index] == "WITH":
+            index += 1
+            if index >= len(tokens) or tokens[index] in {"(", ")", "OR", "AND", "WITH"}:
+                raise ValueError("missing SPDX exception identifier after WITH")
+            index += 1
+            return False
+        return tok in PERMISSIVE_SPDX_IDENTIFIERS
+
+    try:
+        is_permissive = parse_or()
+    except ValueError:
+        return "apache-host"
+    if index != len(tokens):
+        return "apache-host"
+    return "permissive-protocol" if is_permissive else "apache-host"
+
+
+def resolve_spdx_crate_domains(crate_records: dict[str, tuple[str | None, str]]) -> dict[str, str]:
+    """Computes final license domains with transitive promotion to apache-host.
+
+    `crate_records` maps normalized crate directory name -> `(spdx_license, rewritten_build_text)`.
+    Any crate referencing external `@aos_native` or workspace `@@//` targets or
+    transitively depending on an `apache-host` crate is promoted to `apache-host`.
+    """
+    domains: dict[str, str] = {}
+    internal_deps: dict[str, set[str]] = {}
+    dep_pattern = re.compile(r'"//crates/([^/:"]+):')
+    for crate_dir, (license_expr, build_text) in crate_records.items():
+        domain = classify_spdx_license_domain(license_expr)
+        if "@aos_native" in build_text or "@@//" in build_text:
+            domain = "apache-host"
+        domains[crate_dir] = domain
+        internal_deps[crate_dir] = {
+            dep for dep in dep_pattern.findall(build_text) if dep != crate_dir
+        }
+
+    changed = True
+    while changed:
+        changed = False
+        for crate_dir, deps in internal_deps.items():
+            if domains[crate_dir] == "permissive-protocol" and any(
+                domains.get(dep) == "apache-host" for dep in deps
+            ):
+                domains[crate_dir] = "apache-host"
+                changed = True
+    return domains
+
 
 def rewrite_bazel_text(text: str, repository_name: str, license_domain: str | None) -> str:
     """Rewrites multi-repo @<repo>__<crate>//: labels into local //crates/<crate>: labels."""
@@ -281,19 +411,40 @@ def main() -> None:
 
         crates_out = out / "crates"
         crates_out.mkdir(exist_ok=True)
-        crate_count = 0
+        crate_entries: list[tuple[str, Path, str, str | None]] = []
         for build_file in sorted(rendered.glob("BUILD.*.bazel")):
             crate_id = build_file.name[len("BUILD.") : -len(".bazel")]
             source_dir = find_vendored_crate_dir(options.vendor, crate_id)
             # cargo-bazel replaces '+' build metadata with '-' in repository labels.
-            dest_dir = crates_out / crate_id.replace("+", "-")
+            crate_dir_name = crate_id.replace("+", "-")
+            dest_dir = crates_out / crate_dir_name
             materialize_crate_sources(source_dir, dest_dir)
-            rendered_build = rewrite_bazel_text(
+            rewritten = rewrite_bazel_text(
                 build_file.read_text(),
                 options.repository_name,
-                license_domain=options.license_domain,
+                license_domain=None,
             )
-            (dest_dir / "BUILD.bazel").write_text(rendered_build)
+            license_expr: str | None = None
+            manifest_path = source_dir / "Cargo.toml"
+            if manifest_path.is_file():
+                license_expr = tomllib.loads(manifest_path.read_text()).get("package", {}).get("license")
+            crate_entries.append((crate_dir_name, dest_dir, rewritten, license_expr))
+
+        if options.license_domain == "spdx":
+            resolved_domains = resolve_spdx_crate_domains(
+                {name: (lic, text) for name, _, text, lic in crate_entries}
+            )
+        else:
+            resolved_domains = {name: options.license_domain for name, _, _, _ in crate_entries}
+
+        crate_count = 0
+        for crate_dir_name, dest_dir, rewritten, _ in crate_entries:
+            final_build = rewrite_bazel_text(
+                rewritten,
+                options.repository_name,
+                license_domain=resolved_domains[crate_dir_name],
+            )
+            (dest_dir / "BUILD.bazel").write_text(final_build)
             crate_count += 1
 
         (out / "aos-crates-manifest.json").write_text(

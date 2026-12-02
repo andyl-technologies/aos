@@ -1,0 +1,62 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_shared_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "crucible-qemu-plugin",
+    version = "0.1.0",
+    license_expression = "GPL-2.0-only",
+    license_domain = "gpl-qemu",
+    description = "GPL-2.0-only QEMU TCG plugin for Crucible deterministic execution",
+)
+
+PLUGIN_SRCS = glob(["src/**/*.rs"])
+
+rust_shared_library(
+    name = "crucible_qemu_plugin",
+    crate_name = "crucible_qemu_plugin",
+    srcs = PLUGIN_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
+        "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
+        "@aos_crates//:blake3",
+        "@aos_crates//:hex",
+        "@aos_crates//:libc",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+# Test-only cross-check against crucible-engine (mirrors Cargo dev-dependencies).
+# Production plugin outputs remain strictly within the gpl-qemu + permissive-protocol domains.
+rust_test(
+    name = "crucible_qemu_plugin_test",
+    srcs = PLUGIN_SRCS,
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//crates/crucible/crucible-engine:crucible_engine_test_double_support",
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
+        "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
+        "@aos_crates//:blake3",
+        "@aos_crates//:hex",
+        "@aos_crates//:libc",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":crucible_qemu_plugin": "lib/qemu/plugins/crucible-qemu-plugin.so",
+    },
+)

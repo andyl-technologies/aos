@@ -779,6 +779,9 @@ pub(super) fn qemu_artifacts_in_dir(
     let qemu = dir.join("qemu-system-x86_64");
     let plugin = dir.join("crucible-qemu-plugin.so");
     fs::copy(std::env::current_exe()?, &qemu)?;
+    let mut perms = fs::metadata(&qemu)?.permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(&qemu, perms)?;
     fs::write(&plugin, qemu_plugin_elf_fixture())?;
     write_qemu_artifact_markers(dir, qemu_build_id, plugin_abi)?;
     Ok((

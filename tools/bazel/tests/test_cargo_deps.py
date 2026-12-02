@@ -76,6 +76,61 @@ class RenderCargoDepsTests(unittest.TestCase):
             'deps = ["//crates/libgit2-sys-0.18.8-1.9.7:libgit2_sys"]\n',
         )
 
+    def test_classify_spdx_license_domain_and_transitive_promotion(self):
+        self.assertEqual(
+            render_cargo_deps.classify_spdx_license_domain("MIT OR Apache-2.0"),
+            "permissive-protocol",
+        )
+        self.assertEqual(
+            render_cargo_deps.classify_spdx_license_domain("(MIT OR Apache-2.0) AND Unicode-3.0"),
+            "permissive-protocol",
+        )
+        self.assertEqual(
+            render_cargo_deps.classify_spdx_license_domain(
+                "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+            ),
+            "permissive-protocol",
+        )
+        self.assertEqual(
+            render_cargo_deps.classify_spdx_license_domain("Apache-2.0"),
+            "apache-host",
+        )
+        self.assertEqual(
+            render_cargo_deps.classify_spdx_license_domain("MIT AND Apache-2.0"),
+            "apache-host",
+        )
+        self.assertEqual(
+            render_cargo_deps.classify_spdx_license_domain(
+                "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0"
+            ),
+            "apache-host",
+        )
+        self.assertEqual(
+            render_cargo_deps.classify_spdx_license_domain("Apache-2.0 WITH LLVM-exception"),
+            "apache-host",
+        )
+        self.assertEqual(
+            render_cargo_deps.classify_spdx_license_domain("(MIT OR"),
+            "apache-host",
+        )
+        self.assertEqual(
+            render_cargo_deps.classify_spdx_license_domain(None),
+            "apache-host",
+        )
+
+        domains = render_cargo_deps.resolve_spdx_crate_domains(
+            {
+                "leaf-permissive-1.0.0": ("MIT OR Apache-2.0", 'deps = []\n'),
+                "apache-only-1.0.0": ("Apache-2.0", 'deps = []\n'),
+                "bridge-1.0.0": ("MIT", 'deps = ["//crates/apache-only-1.0.0:apache_only"]\n'),
+                "native-1.0.0": ("MIT", 'link_deps = ["@aos_native//:openssl"]\n'),
+            }
+        )
+        self.assertEqual(domains["leaf-permissive-1.0.0"], "permissive-protocol")
+        self.assertEqual(domains["apache-only-1.0.0"], "apache-host")
+        self.assertEqual(domains["bridge-1.0.0"], "apache-host")
+        self.assertEqual(domains["native-1.0.0"], "apache-host")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,6 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "e2e-determinism.scenario.toml",
+    "live-qemu-fuzz.family.toml",
+])

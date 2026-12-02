@@ -27,13 +27,16 @@ network-isolated Nix sandboxes and in direct host development builds.
   `cargo_toml_variable_extractor` helper once in Nix rather than rebuilding it
   in every empty output base.
 - `pkgs/build-support/_bazel/cargo-deps.nix` (`mkAosBazelCargoDeps`) renders
-  external Rust crate dependency graphs (`@aos_crates` for the main workspace
-  and `@accache_crates` for the standalone `crates/accache` workspace) offline
-  at Nix build time from `Cargo.lock`, manifest skeletons, and Nix-vendored
-  Cargo sources (`fetchCargoVendor` or `fetchCargoDeps`), using the
-  source-built `cargo-bazel` generator. No generated third-party `BUILD` files
-  or per-profile lockfiles are committed to Git, and `.rs` implementation edits
-  never invalidate rendered crate repositories.
+  external Rust crate dependency graphs offline at Nix build time from
+  `Cargo.lock`, manifest skeletons, and Nix-vendored Cargo sources
+  (`fetchCargoVendor` or `fetchCargoDeps`), using the source-built
+  `cargo-bazel` generator: `@aos_crates` for the main native workspace (with
+  per-crate SPDX license-domain classification and fail-closed transitive
+  promotion so permissive/GPL targets can only link GPL-compatible permissive
+  third-party crates), `@aos_wasm_crates` for the wasm-clean feature graph, and
+  `@accache_crates` for the standalone `crates/accache` workspace. No generated
+  third-party `BUILD` files or per-profile lockfiles are committed to Git, and
+  `.rs` implementation edits never invalidate rendered crate repositories.
 - `pkgs/build-support/_bazel/native-libraries.nix` (`mkAosBazelNativeLibraries`)
   exposes source-built AOS native C libraries (`openssl`, `libssh2`, `sqlite`,
   `zstd`, and `zlib`) with isolated `pkg-config` wrappers and realized closure
@@ -87,6 +90,8 @@ bindings, CLI crate tests, and `aos`/`apm`/`apr` packaging (`cli-and-native`),
 activation providers and the standalone `accache` workspace
 (`activation-and-accache`), Hub backend/UI crates, `aos-hub-native` packaging,
 and offline `wasm32-unknown-unknown` compilation for Hub/registry web targets
-(`hub-and-web`), and launcher/package/renderer policy tests (`policy`). When
+(`hub-and-web`), Crucible crates, packaged binaries/plugin, negative
+license-boundary checks, and full workspace `BUILD.bazel` completeness
+(`crucible`), and launcher/package/renderer policy tests (`policy`). When
 `sharedBazelCacheDir` is configured, `checks.build.bazel.cache` also proves
 cache reuse across separate Nix derivations.

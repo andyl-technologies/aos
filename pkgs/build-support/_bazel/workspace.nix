@@ -21,9 +21,8 @@
     relative = lib.removePrefix "${rootString}/" absolute;
     base = baseNameOf path;
     excluded =
-      builtins.elem base [".git" ".worktrees" ".claude" ".direnv" "__pycache__" ".pytest_cache" "target" "node_modules" "result"]
-      || lib.hasPrefix "bazel-" base
-      || lib.hasPrefix "result-" base;
+      builtins.elem base [".git" ".worktrees" ".claude" ".direnv" "__pycache__" ".pytest_cache" "target" "node_modules"]
+      || (type == "symlink" && (base == "result" || lib.hasPrefix "result-" base || lib.hasPrefix "bazel-" base));
     selected = builtins.any (input:
       relative == input || lib.hasPrefix "${input}/" relative || lib.hasPrefix "${relative}/" input)
     paths;

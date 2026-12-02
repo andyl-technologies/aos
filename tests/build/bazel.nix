@@ -197,6 +197,49 @@
       "//crates/registry/aos-registry-web:aos_registry_web"
     ];
   };
+  crucibleWorkspace = pkgs.mkAosBazelWorkspace {
+    root = ../..;
+    sourceDirectories = [
+      "tools/bazel/toolchains"
+      "tools/bazel/rules"
+      "tests/crucible/fixtures"
+      "crates/activation/aos-activation"
+      "crates/activation/aos-activation-crucible"
+      "crates/artifacts/aos-artifact-evidence"
+      "crates/core/aos-core"
+      "crates/crucible/crucible-campaign"
+      "crates/crucible/crucible-cli"
+      "crates/crucible/crucible-control-api"
+      "crates/crucible/crucible-control-client"
+      "crates/crucible/crucible-control-server"
+      "crates/crucible/crucible-daemon"
+      "crates/crucible/crucible-determinism"
+      "crates/crucible/crucible-device"
+      "crates/crucible/crucible-engine"
+      "crates/crucible/crucible-guest"
+      "crates/crucible/crucible-qemu-debug-gateway"
+      "crates/crucible/crucible-qemu-host"
+      "crates/crucible/crucible-qemu-plugin"
+      "crates/crucible/crucible-qemu-protocol"
+      "crates/crucible/crucible-qemu-shmem"
+      "crates/crucible/crucible-session"
+      "crates/crucible/crucible-store"
+      "crates/crucible/crucible-store-s3"
+      "crates/crucible/crucible-test-support"
+      "crates/linux/aos-linux-project-quota"
+      "crates/modules/aos-module-format"
+    ];
+    analysisTargets = [
+      "//crates/activation/aos-activation-crucible:package"
+      "//crates/crucible/crucible-cli:package"
+      "//crates/crucible/crucible-guest:package"
+      "//crates/crucible/crucible-qemu-debug-gateway:package"
+      "//crates/crucible/crucible-qemu-plugin:package"
+      "//crates/crucible/crucible-qemu-protocol:license_check"
+      "//crates/crucible/crucible-qemu-shmem:license_check"
+      "//crates/crucible/crucible-store:package"
+    ];
+  };
 in
   rec {
     toolchains = pkgs.aosBazelToolchains;
@@ -480,6 +523,283 @@ in
         mkdir -p "$out"
         cp ${hub-native-package}/nix-support/bazel-package.json "$out/manifest.json"
       '';
+    crucible-tests = pkgs.mkAosBazelCheck {
+      pname = "aos-bazel-crucible-tests";
+      workspace = crucibleWorkspace;
+      bazelFlags = ["-c" "opt"];
+      targets = [
+        "//crates/activation/aos-activation-crucible:aos_activation_crucible_test"
+        "//crates/crucible/crucible-campaign:crucible_campaign_test"
+        "//crates/crucible/crucible-cli:crucible_cli_test"
+        "//crates/crucible/crucible-control-api:crucible_control_api_test"
+        "//crates/crucible/crucible-control-client:crucible_control_client_test"
+        "//crates/crucible/crucible-control-server:crucible_control_server_test"
+        "//crates/crucible/crucible-daemon:crucible_daemon_test"
+        "//crates/crucible/crucible-determinism:crucible_determinism_test"
+        "//crates/crucible/crucible-device:crucible_device_test"
+        "//crates/crucible/crucible-engine:crucible_engine_test"
+        "//crates/crucible/crucible-guest:crucible_guest_test"
+        "//crates/crucible/crucible-qemu-debug-gateway:crucible_debug_gateway_bin_test"
+        "//crates/crucible/crucible-qemu-debug-gateway:crucible_qemu_debug_gateway_test"
+        "//crates/crucible/crucible-qemu-host:crucible_qemu_host_test"
+        "//crates/crucible/crucible-qemu-plugin:crucible_qemu_plugin_test"
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_test"
+        "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem_test"
+        "//crates/crucible/crucible-session:crucible_session_test"
+        "//crates/crucible/crucible-store:crucible_store_test"
+        "//crates/crucible/crucible-store-s3:crucible_store_s3_test"
+        "//crates/crucible/crucible-test-support:crucible_test_support_test"
+      ];
+    };
+    crucible-build = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-crucible-build";
+      workspace = crucibleWorkspace;
+      targets = [
+        "//crates/activation/aos-activation-crucible:package"
+        "//crates/crucible/crucible-cli:package"
+        "//crates/crucible/crucible-guest:package"
+        "//crates/crucible/crucible-qemu-debug-gateway:package"
+        "//crates/crucible/crucible-qemu-plugin:package"
+        "//crates/crucible/crucible-qemu-protocol:license_check"
+        "//crates/crucible/crucible-qemu-shmem:license_check"
+        "//crates/crucible/crucible-store:package"
+      ];
+    };
+    crucible-cli-package = pkgs.mkAosBazelPackage {
+      pname = "crucible-cli";
+      version = "0.1.0";
+      build = crucible-build;
+      packageLabel = "//crates/crucible/crucible-cli:package";
+      runtimeDeps = [
+        pkgs.gcc-libs
+        pkgs.openssl
+        pkgs.sqlite
+        pkgs.zstd
+        pkgs.zlib
+      ];
+    };
+    crucible-guest-package = pkgs.mkAosBazelPackage {
+      pname = "crucible-guest";
+      version = "0.1.0";
+      build = crucible-build;
+      packageLabel = "//crates/crucible/crucible-guest:package";
+      runtimeDeps = [pkgs.gcc-libs];
+    };
+    crucible-fleet-store-package = pkgs.mkAosBazelPackage {
+      pname = "crucible-store";
+      version = "0.1.0";
+      build = crucible-build;
+      packageLabel = "//crates/crucible/crucible-store:package";
+      runtimeDeps = [
+        pkgs.gcc-libs
+        pkgs.sqlite
+        pkgs.zstd
+      ];
+    };
+    crucible-debug-gateway-package = pkgs.mkAosBazelPackage {
+      pname = "crucible-qemu-debug-gateway";
+      version = "0.1.0";
+      build = crucible-build;
+      packageLabel = "//crates/crucible/crucible-qemu-debug-gateway:package";
+      runtimeDeps = [pkgs.gcc-libs];
+    };
+    crucible-qemu-plugin-package = pkgs.mkAosBazelPackage {
+      pname = "crucible-qemu-plugin";
+      version = "0.1.0";
+      build = crucible-build;
+      packageLabel = "//crates/crucible/crucible-qemu-plugin:package";
+      runtimeDeps = [pkgs.gcc-libs];
+    };
+    crucible-license-boundary =
+      pkgs.runCommand "aos-bazel-crucible-license-boundary-check" {
+        buildDeps = [pkgs.bazel pkgs.openjdk pkgs.python3];
+      } ''
+        mkdir -p "$TMPDIR/ws"
+        cp -a ${crucibleWorkspace.source}/. "$TMPDIR/ws/"
+        chmod -R u+w "$TMPDIR/ws"
+        cp ${crucibleWorkspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/ws/MODULE.bazel.lock"
+
+        mkdir -p "$TMPDIR/ws/license_probe"
+        printf 'pub fn probe() {}\n' > "$TMPDIR/ws/license_probe/lib.rs"
+        cat > "$TMPDIR/ws/license_probe/BUILD.bazel" <<'BUILD'
+        load("//tools/bazel/rules:compile.bzl", "rust_library")
+        load("//tools/bazel/rules:license.bzl", "aos_license_check")
+
+        rust_library(
+            name = "apache_links_gpl",
+            srcs = ["lib.rs"],
+            crate_root = "lib.rs",
+            license_domain = "apache-host",
+            deps = ["//crates/crucible/crucible-qemu-debug-gateway:crucible_qemu_debug_gateway"],
+        )
+
+        aos_license_check(
+            name = "check_apache_links_gpl",
+            license_domain = "apache-host",
+            roots = [":apache_links_gpl"],
+        )
+
+        rust_library(
+            name = "permissive_links_apache",
+            srcs = ["lib.rs"],
+            crate_root = "lib.rs",
+            license_domain = "permissive-protocol",
+            deps = ["//crates/crucible/crucible-determinism:crucible_determinism"],
+        )
+
+        aos_license_check(
+            name = "check_permissive_links_apache",
+            license_domain = "permissive-protocol",
+            roots = [":permissive_links_apache"],
+        )
+
+        rust_library(
+            name = "permissive_links_gpl",
+            srcs = ["lib.rs"],
+            crate_root = "lib.rs",
+            license_domain = "permissive-protocol",
+            deps = ["//crates/crucible/crucible-qemu-debug-gateway:crucible_qemu_debug_gateway"],
+        )
+
+        aos_license_check(
+            name = "check_permissive_links_gpl",
+            license_domain = "permissive-protocol",
+            roots = [":permissive_links_gpl"],
+        )
+
+        rust_library(
+            name = "gpl_links_apache",
+            srcs = ["lib.rs"],
+            crate_root = "lib.rs",
+            license_domain = "gpl-qemu",
+            deps = ["//crates/crucible/crucible-determinism:crucible_determinism"],
+        )
+
+        aos_license_check(
+            name = "check_gpl_links_apache",
+            license_domain = "gpl-qemu",
+            roots = [":gpl_links_apache"],
+        )
+
+        rust_library(
+            name = "gpl_links_apache_crate",
+            srcs = ["lib.rs"],
+            crate_root = "lib.rs",
+            license_domain = "gpl-qemu",
+            deps = ["@aos_crates//:ciborium"],
+        )
+
+        aos_license_check(
+            name = "check_gpl_links_apache_crate",
+            license_domain = "gpl-qemu",
+            roots = [":gpl_links_apache_crate"],
+        )
+        BUILD
+
+        for target in \
+          //license_probe:check_apache_links_gpl \
+          //license_probe:check_permissive_links_apache \
+          //license_probe:check_permissive_links_gpl \
+          //license_probe:check_gpl_links_apache \
+          //license_probe:check_gpl_links_apache_crate; do
+          if ${pkgs.python3}/bin/python3 ${../../tools/bazel/launcher.py} \
+            --config ${crucibleWorkspace.configuration} --workspace "$TMPDIR/ws" \
+            --output-base "$TMPDIR/out-license" --nix-sandbox \
+            -- build --nobuild "$target" >"$TMPDIR/probe.out" 2>"$TMPDIR/probe.err"; then
+            echo "license boundary unexpectedly allowed $target" >&2
+            exit 1
+          fi
+          grep -Fq 'AOS license boundary:' "$TMPDIR/probe.err" || {
+            echo "missing license boundary diagnostic for $target:" >&2
+            cat "$TMPDIR/probe.err" >&2
+            exit 1
+          }
+        done
+
+        mkdir -p "$out"
+        printf 'PASS\n' > "$out/result"
+      '';
+    workspace-completeness =
+      pkgs.runCommand "aos-bazel-workspace-completeness-check" {
+        buildDeps = [pkgs.python3];
+        cratesManifests = builtins.path {
+          path = ../../crates;
+          name = "aos-bazel-completeness-manifests";
+          filter = path: type: let
+            base = baseNameOf path;
+          in
+            type
+            == "directory"
+            && !(builtins.elem base ["target" ".git" "node_modules"])
+            || base == "Cargo.toml"
+            || base == "BUILD.bazel";
+        };
+      } ''
+        ${pkgs.python3}/bin/python3 - "$cratesManifests" <<'PY'
+        import sys
+        import tomllib
+        from pathlib import Path
+
+        root = Path(sys.argv[1])
+        main_members = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["members"]
+        missing_main = [m for m in main_members if not (root / m / "BUILD.bazel").is_file()]
+        accache_members = tomllib.loads((root / "accache/Cargo.toml").read_text())["workspace"]["members"]
+        missing_accache = [m for m in accache_members if not (root / "accache" / m / "BUILD.bazel").is_file()]
+        if missing_main or missing_accache:
+            raise SystemExit(f"missing BUILD.bazel files: main={missing_main} accache={missing_accache}")
+        print(f"verified {len(main_members)} workspace crates + {len(accache_members)} accache crates")
+        PY
+        mkdir -p "$out"
+        printf 'PASS\n' > "$out/result"
+      '';
+    crucible =
+      pkgs.runCommand "aos-bazel-crucible-check" {
+        buildDeps = [
+          pkgs.python3
+          crucible-tests
+          crucible-cli-package
+          crucible-guest-package
+          crucible-fleet-store-package
+          crucible-debug-gateway-package
+          crucible-qemu-plugin-package
+          crucible-license-boundary
+          workspace-completeness
+        ];
+      } ''
+        ${crucible-cli-package}/bin/crucible --help > "$TMPDIR/crucible.help"
+        grep -Fq 'Usage:' "$TMPDIR/crucible.help"
+
+        ${crucible-guest-package}/bin/crucible-guest --help > "$TMPDIR/crucible-guest.help"
+        grep -Fq 'verbs:' "$TMPDIR/crucible-guest.help"
+
+        if ${crucible-debug-gateway-package}/bin/crucible-debug-gateway 2>"$TMPDIR/gateway.err"; then
+          echo "crucible-debug-gateway unexpectedly succeeded without arguments" >&2
+          exit 1
+        fi
+        grep -Fq 'crucible-debug-gateway:' "$TMPDIR/gateway.err"
+
+        ${crucible-fleet-store-package}/bin/crucible-fleet-store probe "$TMPDIR/fleet-probe"
+
+        ${pkgs.python3}/bin/python3 - \
+          ${crucible-qemu-plugin-package}/lib/qemu/plugins/crucible-qemu-plugin.so \
+          ${crucible-qemu-plugin-package}/nix-support/bazel-package.json \
+          ${crucible-debug-gateway-package}/nix-support/bazel-package.json \
+          ${crucible-cli-package}/nix-support/bazel-package.json <<'PY'
+        import json
+        import sys
+        from pathlib import Path
+
+        plugin = Path(sys.argv[1]).read_bytes()
+        assert plugin.startswith(b"\x7fELF") and b"qemu_plugin_install" in plugin
+        assert json.loads(Path(sys.argv[2]).read_text())["license_domain"] == "gpl-qemu"
+        assert json.loads(Path(sys.argv[3]).read_text())["license_domain"] == "gpl-qemu"
+        assert json.loads(Path(sys.argv[4]).read_text())["license_domain"] == "apache-host"
+        PY
+
+        mkdir -p "$out"
+        cp ${crucible-cli-package}/nix-support/bazel-package.json "$out/cli-manifest.json"
+        cp ${crucible-qemu-plugin-package}/nix-support/bazel-package.json "$out/plugin-manifest.json"
+      '';
     # Verify real first-party Rust crates compile, pass unit tests, install via
     # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
     workspace-rust =
@@ -617,7 +937,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web crucible policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';
