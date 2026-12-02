@@ -19,7 +19,6 @@ use aos_package_maintenance::plan::{
 };
 use aos_package_maintenance::run::{
     MaterializationRecordV1, MaterializedArtifact, MaterializedSource, PackageUpdateRunV1,
-    SourceAssuranceOutcome,
 };
 use aos_package_maintenance::workflow::{ActorClass, RunState, TaskStatus};
 use base64::Engine as _;
@@ -29,7 +28,7 @@ use url::Url;
 
 use super::confinement::{Backend, ResourceLimits, wait_with_timeout};
 use super::state::{self, MaterializationPreimage, StateStore};
-use super::{inventory, mutation};
+use super::{inventory, mutation, signature};
 
 const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -152,7 +151,7 @@ pub(super) async fn execute(
     )?;
     for (unit_index, unit) in plan.units.iter().enumerate() {
         let activity = printer.activity(&format!("Resolve sources: {}", unit.unit_id));
-        let resolved = resolve_sources(store, unit).await?;
+        let resolved = resolve_sources(store, &root, &scratch, unit).await?;
         activity.finish();
         stream.emit(
             "materialize",
@@ -746,11 +745,13 @@ fn restore_owner_files(originals: &[(std::path::PathBuf, u32, Vec<u8>)]) -> Resu
 
 async fn resolve_sources(
     store: &StateStore,
+    repo_root: &Path,
+    scratch: &Path,
     unit: &PackageUpdateUnitPlan,
 ) -> Result<Vec<MaterializedSource>> {
     let mut output = Vec::with_capacity(unit.sources.len());
     for source in &unit.sources {
-        let materialized = resolve_source(&unit.unit_id, source).await?;
+        let materialized = resolve_source(repo_root, scratch, &unit.unit_id, source).await?;
         let identity = format!(
             "{}\0{}\0{}\0{}",
             unit.unit_id, source.component, source.slot, source.upstream_id
@@ -761,24 +762,55 @@ async fn resolve_sources(
     Ok(output)
 }
 
+struct HashedDownload {
+    sri_hash: String,
+    sha256_hex: String,
+    bytes: u64,
+    final_url: String,
+    payload_file: Option<tempfile::NamedTempFile>,
+}
+
 async fn resolve_source(
+    repo_root: &Path,
+    scratch: &Path,
     unit_id: &aos_package_maintenance::identity::UnitId,
     intent: &SourceIntent,
 ) -> Result<MaterializedSource> {
+    let capture_payload = signature::requires_source_payload(intent.verification.as_ref());
     let mut last_error = None;
     for requested in &intent.urls {
-        match hash_url(requested, &intent.allowed_redirect_hosts).await {
-            Ok((hash, bytes, final_url)) => {
+        match hash_url(
+            requested,
+            &intent.allowed_redirect_hosts,
+            capture_payload.then_some(scratch),
+        )
+        .await
+        {
+            Ok(download) => {
+                // Cryptographic verification is strictly fail-closed: a failure
+                // aborts immediately and never downgrades to OriginIntegrity.
+                let assurance = signature::verify_source(
+                    repo_root,
+                    intent,
+                    requested,
+                    &download.final_url,
+                    &download.sha256_hex,
+                    download
+                        .payload_file
+                        .as_ref()
+                        .map(tempfile::NamedTempFile::path),
+                )
+                .await?;
                 return Ok(MaterializedSource {
                     unit_id: unit_id.clone(),
                     component: intent.component.clone(),
                     slot: intent.slot.clone(),
                     upstream_id: intent.upstream_id.clone(),
                     requested_url: requested.clone(),
-                    final_url,
-                    hash,
-                    bytes,
-                    assurance: SourceAssuranceOutcome::OriginIntegrity,
+                    final_url: download.final_url,
+                    hash: download.sri_hash,
+                    bytes: download.bytes,
+                    assurance,
                 });
             }
             Err(error) => last_error = Some(error),
@@ -787,23 +819,48 @@ async fn resolve_source(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("source intent has no usable URL")))
 }
 
-async fn hash_url(url: &str, redirect_hosts: &[String]) -> Result<(String, u64, String)> {
+fn is_allowed_source_transport(url: &Url) -> bool {
+    if url.scheme() == "https" {
+        return true;
+    }
+    #[cfg(test)]
+    if url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    {
+        return true;
+    }
+    false
+}
+
+async fn hash_url(
+    url: &str,
+    redirect_hosts: &[String],
+    capture_dir: Option<&Path>,
+) -> Result<HashedDownload> {
     let parsed = Url::parse(url).context("parsing planned source URL")?;
+    if !is_allowed_source_transport(&parsed)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        bail!("planned source URL violates HTTPS-only uncredentialed transport policy");
+    }
     let initial_host = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("planned source URL has no host"))?
         .to_ascii_lowercase();
-    let mut hosts = redirect_hosts.iter().cloned().collect::<BTreeSet<_>>();
+    let mut hosts = redirect_hosts
+        .iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
     hosts.insert(initial_host);
     let hosts = Arc::new(hosts);
     let policy_hosts = Arc::clone(&hosts);
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             let target = attempt.url();
             if attempt.previous().len() >= 10 {
                 return attempt.error("source redirect limit exceeded");
             }
-            let safe = target.scheme() == "https"
+            let safe = is_allowed_source_transport(target)
                 && target.username().is_empty()
                 && target.password().is_none()
                 && target
@@ -815,8 +872,14 @@ async fn hash_url(url: &str, redirect_hosts: &[String]) -> Result<(String, u64, 
                 attempt.error("source redirect escaped its planned HTTPS host allowlist")
             }
         }))
-        .user_agent("aos-maintain/0.1 (+https://github.com/andyl-technologies/aos/issues)")
-        .build()?;
+        .user_agent("aos-maintain/0.1 (+https://github.com/andyl-technologies/aos/issues)");
+    #[cfg(test)]
+    let builder = if matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    let client = builder.build()?;
     let response = client.get(parsed).send().await?.error_for_status()?;
     if response
         .content_length()
@@ -825,6 +888,17 @@ async fn hash_url(url: &str, redirect_hosts: &[String]) -> Result<(String, u64, 
         bail!("source response exceeds the materialization byte limit");
     }
     let final_url = response.url().to_string();
+    let mut payload_file = match capture_dir {
+        Some(dir) => {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("creating source staging directory {}", dir.display()))?;
+            Some(
+                tempfile::NamedTempFile::new_in(dir)
+                    .context("creating temporary file for source signature verification")?,
+            )
+        }
+        None => None,
+    };
     let mut stream = response.bytes_stream();
     let mut hasher = Sha256::new();
     let mut bytes = 0_u64;
@@ -837,9 +911,28 @@ async fn hash_url(url: &str, redirect_hosts: &[String]) -> Result<(String, u64, 
             bail!("source response exceeds the materialization byte limit");
         }
         hasher.update(&chunk);
+        if let Some(file) = payload_file.as_mut() {
+            file.write_all(&chunk)
+                .context("staging downloaded source bytes for signature verification")?;
+        }
     }
-    let digest = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
-    Ok((format!("sha256-{digest}"), bytes, final_url))
+    if let Some(file) = payload_file.as_mut() {
+        file.flush()
+            .context("flushing staged source bytes for signature verification")?;
+    }
+    let raw_digest = hasher.finalize();
+    let sri_hash = format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(raw_digest)
+    );
+    let sha256_hex = hex::encode(raw_digest);
+    Ok(HashedDownload {
+        sri_hash,
+        sha256_hex,
+        bytes,
+        final_url,
+        payload_file,
+    })
 }
 
 fn apply_mutations(root: &Path, unit_id: &str, mutations: &[SemanticMutation]) -> Result<()> {
@@ -1513,6 +1606,251 @@ mod tests {
         // Editing an unrelated package file must fail closed.
         std::fs::write(root.join("pkgs/other/curl.nix"), "version = \"8.11.0\";\n")?;
         assert!(super::checked_adopted_patch(root, &plan).is_err());
+        Ok(())
+    }
+
+    async fn spawn_static_http_server(
+        routes: std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<(String, tokio::task::JoinHandle<()>)> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://{addr}");
+        let routes = std::sync::Arc::new(routes);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = std::sync::Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let Ok(read) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..read]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if let Some(body) = routes.get(path) {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+        Ok((base_url, handle))
+    }
+
+    #[tokio::test]
+    async fn resolve_source_records_verified_authentic_or_origin_integrity_and_fails_closed()
+    -> Result<()> {
+        use std::collections::BTreeMap;
+
+        use aos_package_maintenance::identity::{ComponentId, SourceSlotId, UnitId};
+        use aos_package_maintenance::inventory::{
+            HashMode, ManifestSignatureFormat, SourceFetcher,
+        };
+        use aos_package_maintenance::plan::{SourceIntent, SourceVerificationIntent};
+        use aos_package_maintenance::run::SourceAssuranceOutcome;
+        use ed25519_dalek::{Signer as _, SigningKey};
+        use sha2::{Digest as _, Sha256};
+
+        let tarball = b"upstream-release-archive-v1.3.2\n".to_vec();
+        let tarball_sha256_hex = hex::encode(Sha256::digest(&tarball));
+        let tampered_tarball = b"tampered-release-archive-v1.3.2\n".to_vec();
+
+        let signing_key = SigningKey::from_bytes(&[42_u8; 32]);
+        let wrong_key = SigningKey::from_bytes(&[99_u8; 32]);
+        let (pubkey_line, tarball_sshsig) =
+            super::signature::sign_test_sshsig(&signing_key, "file", &tarball);
+        let (wrong_pubkey_line, _) =
+            super::signature::sign_test_sshsig(&wrong_key, "file", &tarball);
+        let raw_ed25519_sig = signing_key.sign(&tarball).to_bytes().to_vec();
+
+        let manifest = format!("{tarball_sha256_hex}  zlib-1.3.2.tar.xz\n").into_bytes();
+        let (_, manifest_sshsig) =
+            super::signature::sign_test_sshsig(&signing_key, "file", &manifest);
+
+        let routes = BTreeMap::from([
+            ("/zlib-1.3.2.tar.xz".to_string(), tarball.clone()),
+            (
+                "/zlib-1.3.2.tar.xz.sshsig".to_string(),
+                tarball_sshsig.into_bytes(),
+            ),
+            ("/zlib-1.3.2.tar.xz.sig".to_string(), raw_ed25519_sig),
+            ("/tampered-1.3.2.tar.xz".to_string(), tampered_tarball),
+            ("/SHA256SUMS".to_string(), manifest),
+            (
+                "/SHA256SUMS.sshsig".to_string(),
+                manifest_sshsig.into_bytes(),
+            ),
+        ]);
+        let (base, server) = spawn_static_http_server(routes).await?;
+
+        let temp = tempfile::tempdir()?;
+        let scratch = temp.path().join("scratch");
+        let unit_id = UnitId::parse("zlib-1")?;
+        let make_intent =
+            |path: &str, verification: Option<SourceVerificationIntent>| SourceIntent {
+                component: ComponentId::parse("main").expect("valid component"),
+                slot: SourceSlotId::parse("source").expect("valid slot"),
+                upstream_id: "v1.3.2".to_string(),
+                fetcher: SourceFetcher::Fetchurl,
+                hash_mode: HashMode::Flat,
+                urls: vec![format!("{base}{path}")],
+                expected_hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+                allowed_redirect_hosts: vec!["127.0.0.1".to_string()],
+                verification,
+            };
+
+        // 1. Missing signature spec -> OriginIntegrity.
+        let unsigned = super::resolve_source(
+            temp.path(),
+            &scratch,
+            &unit_id,
+            &make_intent("/zlib-1.3.2.tar.xz", None),
+        )
+        .await?;
+        assert_eq!(unsigned.assurance, SourceAssuranceOutcome::OriginIntegrity);
+
+        // 2. Valid detached SSHSIG -> VerifiedAuthentic.
+        let sshsig_verified = super::resolve_source(
+            temp.path(),
+            &scratch,
+            &unit_id,
+            &make_intent(
+                "/zlib-1.3.2.tar.xz",
+                Some(SourceVerificationIntent::DetachedSshsig {
+                    signature_urls: vec![format!("{base}/zlib-1.3.2.tar.xz.sshsig")],
+                    namespace: "file".to_string(),
+                    trusted_keys: vec![pubkey_line.clone()],
+                }),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            sshsig_verified.assurance,
+            SourceAssuranceOutcome::VerifiedAuthentic
+        );
+        assert_eq!(sshsig_verified.hash, unsigned.hash);
+
+        // 3. Valid detached Ed25519 -> VerifiedAuthentic.
+        let ed25519_verified = super::resolve_source(
+            temp.path(),
+            &scratch,
+            &unit_id,
+            &make_intent(
+                "/zlib-1.3.2.tar.xz",
+                Some(SourceVerificationIntent::DetachedEd25519 {
+                    signature_urls: vec![format!("{base}/zlib-1.3.2.tar.xz.sig")],
+                    trusted_keys: vec![pubkey_line.clone()],
+                }),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            ed25519_verified.assurance,
+            SourceAssuranceOutcome::VerifiedAuthentic
+        );
+
+        // 4. Valid signed SHA256SUMS manifest -> VerifiedAuthentic.
+        let sums_verified = super::resolve_source(
+            temp.path(),
+            &scratch,
+            &unit_id,
+            &make_intent(
+                "/zlib-1.3.2.tar.xz",
+                Some(SourceVerificationIntent::SignedSha256Sums {
+                    manifest_urls: vec![format!("{base}/SHA256SUMS")],
+                    signature_urls: vec![format!("{base}/SHA256SUMS.sshsig")],
+                    signature_format: ManifestSignatureFormat::Sshsig,
+                    namespace: Some("file".to_string()),
+                    trusted_keys: vec![pubkey_line.clone()],
+                    keyring_path: None,
+                    artifact_name: None,
+                }),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            sums_verified.assurance,
+            SourceAssuranceOutcome::VerifiedAuthentic
+        );
+
+        // 5. Tampered source bytes against SSHSIG -> fail closed (never downgraded).
+        assert!(
+            super::resolve_source(
+                temp.path(),
+                &scratch,
+                &unit_id,
+                &make_intent(
+                    "/tampered-1.3.2.tar.xz",
+                    Some(SourceVerificationIntent::DetachedSshsig {
+                        signature_urls: vec![format!("{base}/zlib-1.3.2.tar.xz.sshsig")],
+                        namespace: "file".to_string(),
+                        trusted_keys: vec![pubkey_line.clone()],
+                    }),
+                ),
+            )
+            .await
+            .is_err()
+        );
+
+        // 6. Tampered source bytes against signed SHA256SUMS -> fail closed.
+        assert!(
+            super::resolve_source(
+                temp.path(),
+                &scratch,
+                &unit_id,
+                &make_intent(
+                    "/tampered-1.3.2.tar.xz",
+                    Some(SourceVerificationIntent::SignedSha256Sums {
+                        manifest_urls: vec![format!("{base}/SHA256SUMS")],
+                        signature_urls: vec![format!("{base}/SHA256SUMS.sshsig")],
+                        signature_format: ManifestSignatureFormat::Sshsig,
+                        namespace: Some("file".to_string()),
+                        trusted_keys: vec![pubkey_line],
+                        keyring_path: None,
+                        artifact_name: Some("zlib-1.3.2.tar.xz".to_string()),
+                    }),
+                ),
+            )
+            .await
+            .is_err()
+        );
+
+        // 7. Wrong pinned key -> fail closed.
+        assert!(
+            super::resolve_source(
+                temp.path(),
+                &scratch,
+                &unit_id,
+                &make_intent(
+                    "/zlib-1.3.2.tar.xz",
+                    Some(SourceVerificationIntent::DetachedSshsig {
+                        signature_urls: vec![format!("{base}/zlib-1.3.2.tar.xz.sshsig")],
+                        namespace: "file".to_string(),
+                        trusted_keys: vec![wrong_pubkey_line],
+                    }),
+                ),
+            )
+            .await
+            .is_err()
+        );
+
+        server.abort();
         Ok(())
     }
 }

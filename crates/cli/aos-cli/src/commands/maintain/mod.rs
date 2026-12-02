@@ -1,6 +1,7 @@
 //! Local foreground package-maintenance controller and process-boundary renderer.
 
 mod advisory;
+mod advisory_scan;
 mod confinement;
 mod discovery;
 mod git;
@@ -12,6 +13,7 @@ mod mutation;
 mod readiness;
 mod remote;
 mod repair;
+mod signature;
 mod state;
 mod tui;
 mod validation;
@@ -355,7 +357,9 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
         }
         Some(MaintainCommand::ObservePr(command)) => observe_pr_command(args, command).await,
         Some(MaintainCommand::Handoff(command)) => handoff_command(cli, args, command, printer),
-        Some(MaintainCommand::Advisory(command)) => advisory::run(cli, args, command, printer),
+        Some(MaintainCommand::Advisory(command)) => {
+            advisory::run(cli, args, command, printer).await
+        }
         Some(MaintainCommand::Migrate(command)) => migrate::run(cli, args, command, printer),
     }
 }

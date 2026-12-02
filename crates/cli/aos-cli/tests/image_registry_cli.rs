@@ -377,7 +377,7 @@ priority = 9999
         Some(cache_server.base_url().trim_end_matches('/'))
     );
     let destination = home.join("selected.qcow2");
-    success(
+    let downloaded = success(
         &home,
         &[
             "--json",
@@ -392,6 +392,40 @@ priority = 9999
         ],
     )
     .await?;
+    assert_eq!(downloaded["status"], "downloaded");
+    assert_eq!(downloaded["byte_size"], expected_bytes.len() as u64);
+    assert!(
+        downloaded["store_path"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        downloaded["nar_hash"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(downloaded["nar_size"].as_u64().is_some_and(|n| n > 0));
+    assert!(
+        downloaded["cache_urls"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    assert_eq!(downloaded["resumed_from"], 0);
+    assert!(downloaded["elapsed_ms"].is_u64());
+    for camel in [
+        "byteSize",
+        "storePath",
+        "narHash",
+        "narSize",
+        "cacheUrls",
+        "resumedFrom",
+        "elapsedMs",
+    ] {
+        assert!(
+            downloaded.get(camel).is_none(),
+            "image download JSON should use snake_case, found {camel}"
+        );
+    }
     assert_eq!(fs::read(&destination)?, expected_bytes);
     let metadata_destination = home.join("image-info.json");
     success(

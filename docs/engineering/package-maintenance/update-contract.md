@@ -109,6 +109,7 @@ version = upstream.version;
 | `releasePolicy.series` | Optional `major` and `minor` bounds |
 | `sources.<slot>.fetcher` | `fetchurl` |
 | `sources.<slot>.hashMode` | `flat` or `recursive` |
+| `sources.<slot>.verification` | Optional upstream cryptographic verification contract (`detached-sshsig`, `detached-ed25519`, `detached-openpgp`, or `signed-sha256-sums`) |
 | `policy.lifecycle` | `supported`, `security-only`, `frozen`, or `retiring` |
 | `policy.riskFloor` | `low`, `normal`, `high`, or `critical` |
 
@@ -117,6 +118,39 @@ authority, and path segments assembled from literals and component fields.
 Candidate-controlled text must stay within one path segment and use only
 unreserved URL characters and `+`, so a hostile upstream tag cannot change the
 origin or path structure.
+
+## Upstream source signature verification
+
+A source slot may optionally declare a `verification` attribute to establish
+`verified-authentic` source assurance during deterministic materialization.
+When `verification` is absent, materialization records `origin-integrity`
+(HTTPS transport + redirect host allowlist). When `verification` is present,
+signature and checksum checks are strictly fail-closed: any missing signature,
+disallowed redirect, unavailable verifier, mismatched digest, or invalid
+signature aborts materialization and never downgrades to `origin-integrity`.
+
+Supported `verification.kind` values:
+
+- `detached-sshsig`: fetches an armored OpenSSH SSHSIG block from
+  `signatureUrlTemplates`, checks it in the declared `namespace` over the exact
+  downloaded source bytes against pinned Ed25519 `trustedKeys`
+  (`ssh-ed25519 <base64>` or `ed25519:<base64-or-hex>`).
+- `detached-ed25519`: fetches a detached Ed25519 signature (64 raw bytes,
+  base64, or hex) from `signatureUrlTemplates` and verifies it strictly
+  (RFC 8032) against pinned `trustedKeys`.
+- `detached-openpgp`: fetches a detached `.asc`/`.sig` signature from
+  `signatureUrlTemplates` and verifies it via `gpgv` inside an isolated
+  `GNUPGHOME` against a pinned repository-relative `keyringPath` (under `pkgs/`
+  or `security/`; ASCII-armored blocks are dearmored with RFC 4880 CRC-24
+  verification). Fails closed if `gpgv` is unavailable or does not emit
+  `[GNUPG:] VALIDSIG`.
+- `signed-sha256-sums`: fetches a `SHA256SUMS` manifest from
+  `manifestUrlTemplates` and its detached signature from
+  `signatureUrlTemplates`, authenticates the manifest according to
+  `signatureFormat` (`sshsig`, `ed25519`, or `openpgp`), parses GNU/BSD
+  checksum lines (rejecting conflicting duplicates), and verifies the exact
+  SHA-256 digest of the downloaded source artifact (matching optional
+  `artifactName` or the source URL basename).
 
 Artifact slots declare derived fixed-output inputs. Each lists the source or
 artifact it is built from and a materializer of kind `cargo-deps`,

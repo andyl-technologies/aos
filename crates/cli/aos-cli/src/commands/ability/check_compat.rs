@@ -12,6 +12,7 @@ use aos_module_docs::runtime::compatibility::{
 
 use crate::cli::AbilityCheckCompatArgs;
 use crate::commands::input::read_bounded_file;
+use crate::error::CliError;
 
 const MAX_EXCEPTION_BYTES: u64 = 64 * 1024;
 
@@ -33,13 +34,22 @@ impl std::error::Error for CompatibilityFailure {}
 /// Returns an error for invalid or oversized inputs, invalid exceptions or
 /// release identities, an incompatible result, or failed report serialization.
 pub(super) fn run(args: &AbilityCheckCompatArgs, printer: &Printer) -> Result<()> {
+    let owner = match (&args.owner, args.os) {
+        (Some(package), false) => {
+            if package.trim().is_empty() {
+                return Err(CliError::invalid_argument("--owner must not be empty"));
+            }
+            ReleaseOwner::Package(package.clone())
+        }
+        (None, true) => ReleaseOwner::Os,
+        _ => {
+            return Err(CliError::invalid_argument(
+                "select exactly one release owner with --owner or --os",
+            ));
+        }
+    };
     let before = super::read_document(&args.before, None)?;
     let after = super::read_document(&args.after, None)?;
-    let owner = match (&args.owner, args.os) {
-        (Some(package), false) => ReleaseOwner::Package(package.clone()),
-        (None, true) => ReleaseOwner::Os,
-        _ => anyhow::bail!("select exactly one release owner with --owner or --os"),
-    };
     let exceptions: Vec<CompatibilityException> = match &args.exceptions {
         Some(path) => {
             let bytes = read_bounded_file(path, MAX_EXCEPTION_BYTES, "compatibility exceptions")?;
