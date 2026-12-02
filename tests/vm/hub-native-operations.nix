@@ -4,9 +4,15 @@
 # and maintenance commands an operator uses around the long-running native Hub.
 # It never enables development mode or demo seeding.
 {
+  lib,
   testing,
   pkgs,
 }: let
+  publication = import ../fleet/_container-publication-project.nix {
+    inherit lib pkgs;
+    packages.grep = pkgs.grep;
+  };
+
   jwtSecret = pkgs.writeTextFile {
     name = "hub-native-operations-jwt-secret";
     destination = "/value";
@@ -32,78 +38,38 @@
     destination = "/recipe.json";
     text = builtins.readFile ../../crates/cli/aos-cli/hub-topology-cutover/hub-topology-cutover-bundle-generation-v1.fixture.json;
   };
-  qualificationGrep = pkgs.mkDerivation {
-    pname = "qualification-grep";
-    version = "1.0.0";
-    src = null;
-    runtimeDeps = [pkgs.grep];
-    platformSupport = {
-      build = [{os = ["linux"];}];
-      host = [{os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
-    meta = {
-      description = "Hermetic package used by native Hub qualification";
-      license = "GPL-3.0-or-later";
-      maintainers = ["maintainer@example.test"];
-    };
-    phases = [
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/bin"
-          ln -s ${pkgs.grep}/bin/grep "$out/bin/qualification-grep"
-        '';
-      }
-    ];
-  };
-  publication = import ../fleet/_container-publication-project.nix {
-    lib = pkgs.lib;
-    inherit pkgs;
-    packages = {
-      qualification-grep = qualificationGrep;
-    };
-  };
 in
   testing.mkVMTest {
     name = "hub-native-operations";
     memory = 2048;
-    headlessVcpuCount = 4;
-    rootfsDeps = [
-      pkgs.aos
-      pkgs.aos.apm
-      pkgs.aos.apr
-      pkgs.aos.packageRuntime
-      pkgs.aos-hub
-      pkgs.coreutils
-      pkgs.curl
-      pkgs.grep
-      pkgs.git
-      pkgs.iproute2
-      pkgs.jq
-      pkgs.nix
-      pkgs.openssh
-      pkgs.sed
-      jwtSecret
-      probeSigners
-      routeKeys
-      webhookSecret
-      cutoverRecipe
-      qualificationGrep
-      publication.project
-    ];
+    rootfsDeps =
+      [
+        pkgs.aos
+        pkgs.aos.apm
+        pkgs.aos.apr
+        pkgs.aos.packageRuntime
+        pkgs.aos-hub
+        pkgs.coreutils
+        pkgs.curl
+        pkgs.grep
+        pkgs.git
+        pkgs.iproute2
+        pkgs.jq
+        pkgs.nix
+        pkgs.openssh
+        pkgs.sed
+        jwtSecret
+        probeSigners
+        routeKeys
+        webhookSecret
+        cutoverRecipe
+        publication.project
+      ]
+      ++ publication.nativeRoots;
     testScript = ''
       set -eu
 
-      # Published recipe closures include source archives larger than the
-      # guest's RAM tmpfs. Back /tmp with the ext4 rootfs image instead.
-      mount -o remount,rw /
-      mkdir -p /var/tmp/hub-native-operations
-      chmod 1777 /var/tmp/hub-native-operations
-      mount --bind /var/tmp/hub-native-operations /tmp
-
-      hub_root=/tmp/aos-hub
+      hub_root=/var/lib/aos-hub
       hub_url=http://127.0.0.1:18420
       credential_dir=/run/aos-hub-credentials
       jwt_secret=$credential_dir/jwt-secret
@@ -129,6 +95,18 @@ in
         fi
       }
       trap cleanup EXIT
+
+      # Authority control requires an explicit paired deployment and an
+      # existing reviewed authority. Missing context fails before DB access.
+      $hub_exec authority-control-sync --help > /tmp/authority-control-help
+      grep -q -- '--authority-id' /tmp/authority-control-help
+      if $hub_exec --root /tmp/authority-control-unconfigured authority-control-sync \
+        --authority-id 00000000-0000-4000-8000-000000000021 \
+        > /tmp/authority-control-unconfigured.log 2>&1; then
+        echo "authority control accepted missing paired deployment context" >&2
+        exit 1
+      fi
+      test ! -e /tmp/authority-control-unconfigured/hub.db
 
       # Materialize host-store fixtures the way a native service manager
       # presents credentials: private regular files owned by the service uid.
@@ -190,35 +168,66 @@ in
       ${pkgs.grep}/bin/grep -Eiq 'manifest|schema|invalid|fingerprint' \
         /tmp/cutover-verify-invalid.json
 
-      echo '==> Exercise package credential authoring and private runtime boundaries'
+      echo '==> Exercise package credential authoring and native command boundaries'
       printf '%s' 'production-bootstrap-secret' >/tmp/credential-plaintext
-      mkdir -p /tmp/apm-author-home /tmp/apm-render-config
+      mkdir -p /tmp/apm-author-home
       if HOME=/tmp/apm-author-home \
-        ${pkgs.aos.apm}/bin/apm --json credential encrypt bootstrap-token \
-          /tmp/nonexistent-credential-plaintext \
-          >/tmp/credential-missing-input.json 2>&1; then
-        echo 'credential encryption unexpectedly accepted a missing plaintext file' >&2
+        ${pkgs.aos.apm}/bin/apm --json credential encrypt ../bootstrap-token \
+          /tmp/credential-plaintext --output /tmp/credential-ciphertext \
+          >/tmp/credential-invalid-name.json 2>&1; then
+        echo 'credential encryption unexpectedly accepted a path as its name' >&2
         exit 1
       fi
-      echo '==> Rejected credential targeting a missing plaintext input'
-      if LC_ALL=C APM_SYSTEM_CONFIG_DIR=/tmp/apm-render-config \
-        ${pkgs.aos.packageRuntime}/bin/aos-package-runtime --json apply-deployment \
-          --manifest /tmp/nonexistent-deployment-manifest.json \
-          >/tmp/apply-deployment-non-aos.json 2>&1; then
-        echo 'apply-deployment unexpectedly accepted a non-AOS runtime' >&2
+      ${pkgs.jq}/bin/jq -e \
+        '.error | contains("credential name is not a canonical local key")' \
+        /tmp/credential-invalid-name.json >/dev/null || {
+        ${pkgs.coreutils}/bin/cat /tmp/credential-invalid-name.json >&2
+        exit 1
+      }
+      test ! -e /tmp/credential-ciphertext
+      echo '==> Rejected invalid credential name before encryption'
+      if LC_ALL=C ${pkgs.aos.apm}/bin/apm --json image list \
+        >/tmp/image-list-non-aos.json 2>&1; then
+        echo 'image list unexpectedly accepted a non-AOS runtime' >&2
         exit 1
       fi
-      echo '==> Rejected private runtime command outside AOS'
+      ${pkgs.jq}/bin/jq -e \
+        '.error | contains("the running system is not AOS")' \
+        /tmp/image-list-non-aos.json >/dev/null || {
+        ${pkgs.coreutils}/bin/cat /tmp/image-list-non-aos.json >&2
+        exit 1
+      }
+      echo '==> Rejected host image command outside AOS'
       mount -o remount,rw /
       mkdir -p /usr/lib/aos/toplevel
       printf '%s\n' 'ID=aos' 'AOS_PACKAGE_MODULE_LIBRARY=/nix/store/00000000000000000000000000000000-aos-module-library' >/usr/lib/aos/toplevel/os-release
       echo '==> Installed live AOS identity fixture'
+      if LC_ALL=C ${pkgs.aos.packageRuntime}/bin/aos-package-runtime --json verify-deployment \
+        --input /nix/store/00000000000000000000000000000000-missing-native-input \
+        --state-directory /tmp/native-verification-state \
+        --nix-store ${pkgs.nix}/bin/nix-store \
+        --admission /nix/store/00000000000000000000000000000000-missing-native-authority \
+        --admission-sha256 \
+          sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+        >/tmp/native-verification-missing.json 2>&1; then
+        echo 'native verification unexpectedly accepted missing immutable inputs' >&2
+        exit 1
+      fi
+      ${pkgs.jq}/bin/jq -e \
+        '.error | contains("resolving immutable native deployment input")' \
+        /tmp/native-verification-missing.json >/dev/null || {
+        ${pkgs.coreutils}/bin/cat /tmp/native-verification-missing.json >&2
+        exit 1
+      }
+      test ! -e /tmp/native-verification-state
+      echo '==> Rejected native verification without immutable inputs'
 
       echo '==> Schema is inspectable before instance creation'
       $hub_exec schema dump > /tmp/schema.json
       ${pkgs.jq}/bin/jq -e 'type == "array" and length > 0' /tmp/schema.json >/dev/null
 
       echo '==> Initialize a fresh native instance without seed data'
+      ${pkgs.coreutils}/bin/install -d -m 0700 -o 65534 -g 65534 "$hub_root"
       test ! -e "$hub_root/hub.db"
       printf '%s\n' 'initial-password' | \
         $hub_exec --root "$hub_root" init \
@@ -281,21 +290,24 @@ in
       ${pkgs.curl}/bin/curl -fsS -H "Cookie: $cookie" "$hub_url/-/instance" > /tmp/instance.html
       csrf=$(${pkgs.sed}/bin/sed -n 's/.*name="aos-session-csrf" content="\([^"]*\)".*/\1/p' /tmp/instance.html | ${pkgs.coreutils}/bin/head -n1)
       test -n "$csrf"
-      token=$(${pkgs.curl}/bin/curl -fsS -X POST \
-        -H "Cookie: $cookie" \
-        -H "Origin: $hub_url" \
-        -H "x-aos-csrf: $csrf" \
-        -H 'x-aos-console-route: /-/instance' \
-        "$hub_url/-/auth/session-token" | ${pkgs.jq}/bin/jq -er .accessToken)
+      # Browser access tokens expire in five minutes. The operator workflow
+      # includes large cache publications, so exchange the existing session
+      # again before each command rather than retaining one expired token.
+      refresh_token() {
+        token=$(${pkgs.curl}/bin/curl -fsS -X POST \
+          -H "Cookie: $cookie" \
+          -H "Origin: $hub_url" \
+          -H "x-aos-csrf: $csrf" \
+          -H 'x-aos-console-route: /-/instance' \
+          "$hub_url/-/auth/session-token" | ${pkgs.jq}/bin/jq -er .accessToken)
+      }
+      refresh_token
 
       reviewed_action_depth() {
         case "$1:$2:$3:$4" in
           cache:gc:policy:set|cache:gc:jobs:retry|cache:gc:jobs:abandon)
             echo 4
-            return
             ;;
-        esac
-        case "$1:$2:$3" in
           org:project:create|org:project:delete|\
           org:webhook:create|org:webhook:delete|\
           org:topology-defaults:set|org:topology-defaults:clear|\
@@ -320,6 +332,7 @@ in
       }
 
       reviewed() {
+        refresh_token
         label=$1
         shift
         depth=$(reviewed_action_depth "$1" "$2" "$3" "$4")
@@ -364,6 +377,7 @@ in
         ${pkgs.coreutils}/bin/cat "$plan_file" >&2
         plan_id=$(${pkgs.jq}/bin/jq -er .data.plan.plan_id "$plan_file")
         confirm_hash=$(${pkgs.jq}/bin/jq -er .data.plan.confirmation_hash "$plan_file")
+        refresh_token
         set -- --hub "$hub_url" --token "$token" \
           --plan-id "$plan_id" --confirm-hash "$confirm_hash" --yes \
           --idempotency-key "$label-apply"
@@ -383,6 +397,7 @@ in
       }
 
       hub_cli() {
+        refresh_token
         ${pkgs.aos}/bin/aos --json hub "$@" \
           --hub "$hub_url" --token "$token"
       }
@@ -536,9 +551,12 @@ in
         /tmp/org-list-empty.json >/dev/null
       reviewed org-create org create --slug operations --display-name 'Operations qualification' \
         > /tmp/org-create.json
-      producer_home=/tmp/producer-home
+      # Real publication retains build recipes and their source closures.
+      # Keep those multi-GiB files on disk rather than the guest's small tmpfs.
+      producer_root=/var/lib/producer
+      producer_home=$producer_root/home
       mkdir -p "$producer_home"
-      producer_path=${pkgs.git}/bin:${pkgs.nix}/bin:${pkgs.openssh}/bin:${pkgs.coreutils}/bin
+      producer_path=${pkgs.git}/bin:${pkgs.openssh}/bin:${pkgs.coreutils}/bin:${pkgs.nix}/bin
       HOME="$producer_home" ${pkgs.git}/bin/git config --global \
         user.name 'Operations Maintainer'
       HOME="$producer_home" ${pkgs.git}/bin/git config --global \
@@ -562,8 +580,6 @@ in
       ${pkgs.coreutils}/bin/cat /tmp/registry-show.json
       ${pkgs.jq}/bin/jq -e '.data.registry.slug == "operations/maintenance"' \
         /tmp/registry-show.json >/dev/null
-      registry_version=$(${pkgs.jq}/bin/jq -er .data.registry.resource_version \
-        /tmp/registry-show.json)
       registry_id=$(${pkgs.jq}/bin/jq -er .data.registry.stable_id \
         /tmp/registry-show.json)
 
@@ -625,15 +641,19 @@ in
         ${pkgs.aos.apr}/bin/apr --json keys register maintainer \
         --key "$producer_key" --registry maintenance \
         >/tmp/apr-register-maintainer-key.json
-      if ! (cd ${publication.project} && HOME="$producer_home" PATH="$producer_path" \
-        ${pkgs.aos.apr}/bin/apr --json publish ${qualificationGrep} \
-        --registry maintenance \
-        --key-id maintainer) \
-        >/tmp/apr-publish-package.json 2>&1; then
+      # Repository discovery uses the working directory; AOS_ROOT would also
+      # redirect store queries away from the guest's registered /nix/store.
+      if ! (
+        cd ${publication.project}
+        HOME="$producer_home" PATH="$producer_path" \
+          ${pkgs.aos.apr}/bin/apr --json publish ${pkgs.grep} \
+          --registry maintenance --key-id maintainer
+      ) >/tmp/apr-publish-package.json 2>&1; then
         ${pkgs.coreutils}/bin/cat /tmp/apr-publish-package.json >&2
         exit 1
       fi
       ${pkgs.coreutils}/bin/cat /tmp/apr-publish-package.json
+      echo '==> Create the initial signed release'
       # The public catalog projects the default channel's released tree, so
       # the published package becomes visible only through a signed release.
       if ! HOME="$producer_home" PATH="$producer_path" \
@@ -643,12 +663,14 @@ in
         ${pkgs.coreutils}/bin/cat /tmp/apr-release-initial.json >&2
         exit 1
       fi
+      echo '==> Generate the registry website'
       HOME="$producer_home" PATH="$producer_path" \
         ${pkgs.aos.apr}/bin/apr --json web generate --registry maintenance \
-        --output /tmp/producer-web >/tmp/apr-web-generate.json
-      test -s /tmp/producer-web/index.html
-      test -s /tmp/producer-web/web/config.json
-      producer_cache=/tmp/producer-cache
+        --output "$producer_root/web" >/tmp/apr-web-generate.json
+      test -s "$producer_root/web"/index.html
+      test -s "$producer_root/web"/web/config.json
+      producer_cache=$producer_root/cache
+      echo '==> Generate the registry cache'
       if ! HOME="$producer_home" PATH="$producer_path" \
         ${pkgs.aos.apr}/bin/apr --json cache generate \
           --registry maintenance --output "$producer_cache" --no-commit \
@@ -656,7 +678,8 @@ in
         ${pkgs.coreutils}/bin/cat /tmp/apr-cache-generate.json >&2
         exit 1
       fi
-      producer_surface=/tmp/producer-surface
+      producer_surface=$producer_root/surface
+      echo '==> Upload the registry surface to a local file origin'
       HOME="$producer_home" PATH="$producer_path" \
         ${pkgs.aos.apr}/bin/apr --json origin upload \
         --registry maintenance --cache-dir "$producer_cache" \
@@ -703,7 +726,7 @@ in
       hub_cli_into /tmp/registry-packages-indexed.json registry package list \
         operations/maintenance
       ${pkgs.jq}/bin/jq -e \
-        '.data | tostring | contains("qualification-grep")' \
+        '.data.packages | any(.name == "grep")' \
         /tmp/registry-packages-indexed.json >/dev/null
       hub_cli_into /tmp/publication-list.json registry publish list operations/maintenance \
         --state ready --page-size 1
@@ -854,9 +877,13 @@ in
         /tmp/config-diff.json >/dev/null
 
       echo '==> Publish a producer-signed cache stack and draft structural edits'
+      # Both cache endpoints publish the same closure. Reuse its verified NARs
+      # while each command creates and signs its own registry cache pointer.
+      ${pkgs.coreutils}/bin/cp -al "$producer_cache" "$producer_root/cache-a"
+      ${pkgs.coreutils}/bin/cp -al "$producer_cache" "$producer_root/cache-b"
       if ! HOME="$producer_home" PATH="$producer_path" \
         ${pkgs.aos.apr}/bin/apr --json cache generate --registry maintenance \
-          --output /tmp/producer-cache-a \
+          --output "$producer_root/cache-a" \
           --cache-url https://cache-a.example.test --priority 100 \
           >/tmp/apr-cache-a.json 2>&1; then
         ${pkgs.coreutils}/bin/cat /tmp/apr-cache-a.json >&2
@@ -864,7 +891,7 @@ in
       fi
       if ! HOME="$producer_home" PATH="$producer_path" \
         ${pkgs.aos.apr}/bin/apr --json cache generate --registry maintenance \
-          --output /tmp/producer-cache-b \
+          --output "$producer_root/cache-b" \
           --cache-url https://cache-b.example.test --priority 90 \
           >/tmp/apr-cache-b.json 2>&1; then
         ${pkgs.coreutils}/bin/cat /tmp/apr-cache-b.json >&2
@@ -1518,11 +1545,10 @@ in
         ${pkgs.jq}/bin/jq -e \
           'select(.kind == "watch_operation_response")
             | .data.terminal == true
-              and .data.operation.operation.state == "failed"
-              and (.data.operation.error | length > 0)' \
+              and .data.operation.operation.state == "failed"' \
           /tmp/domain-verify-watch.json >/dev/null
         ${pkgs.grep}/bin/grep -Fq \
-          'operation failed; detail redacted; fingerprint=' \
+          'domain verification requires exactly one desired HTTPS/443 terminator' \
           /tmp/domain-verify-watch.json
       fi
 
@@ -2063,6 +2089,10 @@ in
         --hub "$hub_url" --token "$token" \
         | ${pkgs.jq}/bin/jq -e '.data | type == "object"' >/dev/null
 
+      hub_cli registry show operations/maintenance \
+        >/tmp/registry-before-update.json
+      registry_version=$(${pkgs.jq}/bin/jq -er .data.registry.resource_version \
+        /tmp/registry-before-update.json)
       reviewed registry-update registry update operations/maintenance \
         --if-version "$registry_version" \
         --visibility internal >/tmp/registry-update.json
@@ -2076,7 +2106,7 @@ in
       ${pkgs.aos}/bin/aos --json hub registry package list operations/maintenance \
         --hub "$hub_url" --token "$token" \
         | ${pkgs.jq}/bin/jq -e \
-          '.data | tostring | contains("qualification-grep")' >/dev/null
+          '.data.packages | any(.name == "grep")' >/dev/null
 
       reviewed project-delete org project delete operations --path platform \
         --if-version "$project_version" \

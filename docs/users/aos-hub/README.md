@@ -53,6 +53,9 @@ Use these as reference once the Hub is running:
 - [Serve OCI containers](oci-containers.md) covers rollout gates and pull and
   push behavior; the [OCI GC runbook](oci-gc.md) covers container
   administration and garbage collection.
+- [Bootstrap external authority qualification](authority-bootstrap.md) exports
+  reviewed SQL metadata and hydrates current binding credentials through the
+  protected Worker control interface.
 - [Hub engineering documentation](../../engineering/hub/README.md) explains
   the runtime, tenancy, topology, delivery, and retention model.
 

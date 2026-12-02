@@ -249,6 +249,9 @@ where
             access: crate::cli::HubAccessArgs {
                 hub: None,
                 token: None,
+                direct_provider_policy: None,
+                direct_upload_journal: None,
+                new_direct_upload_run: false,
             },
             plan_id: plan_id.to_string(),
             confirm_hash: mutation.confirm_hash.clone().unwrap_or_default(),

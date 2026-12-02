@@ -19,34 +19,24 @@
     inherit pkgs;
     aosPkg = pkgs.aos;
   };
-  mkFixturePackage = import ./_fixture-package.nix {inherit lib pkgs;};
-  fixtureTool = mkFixturePackage {
+  fixtureTool = pkgs.mkDerivation {
     pname = "hub-oci-container-tool";
     version = "1.0.0";
-    description = "Hub OCI container install fixture";
-    maintainer = "hub-oci@example.invalid";
-    script = ''
-      mkdir -p "$out/bin"
-      printf '%s\n' \
-        '#!/bin/sh' \
-        'printf "hub-oci-container-tool 1.0.0\\n"' \
-        > "$out/bin/hub-oci-container-tool"
-      chmod 0555 "$out/bin/hub-oci-container-tool"
-    '';
-  };
-  fixtureToolPublication = import ./_container-publication-project.nix {
-    inherit lib pkgs;
-    packages = {
-      hub-oci-container-tool = fixtureTool;
-    };
-  };
-  fixtureToolClosureInfo = lib.build.closureInfo {inherit pkgs;} {
-    rootPaths = [
-      fixtureTool
-      pkgs.sqlite
-      fixtureToolPublication.project
+    src = null;
+    buildDeps = [pkgs.bash pkgs.coreutils];
+    phases = [
+      {
+        name = "install";
+        script = ''
+          mkdir -p "$out/bin"
+          printf '%s\n' \
+            '#!${pkgs.bash}/bin/bash' \
+            'printf "hub-oci-container-tool 1.0.0\\n"' \
+            > "$out/bin/hub-oci-container-tool"
+          chmod 0555 "$out/bin/hub-oci-container-tool"
+        '';
+      }
     ];
-    pname = "hub-oci-fixture-tool-closure-info";
   };
 
   # Deterministic qualification CA. The private key is public test material,
@@ -308,16 +298,7 @@
     "${pkgs.kmod}/bin"
     "${pkgs.kmod}/sbin"
   ];
-  pkiHostConfiguration = pkgs.writeTextFile {
-    name = "aos-hub-oci-pki-host-configuration.nix";
-    text = ''
-      {...}: {
-        aos.security.pki.certificateFiles = [${builtins.toJSON "${tlsCa}/ca.crt"}];
-      }
-    '';
-  };
   certificateAdmission = {
-    aos.activation.stages.host.configuration = [(builtins.toString pkiHostConfiguration)];
     aos.packages.hub-oci-qualification-ca = {
       package = tlsCa;
       bundle = true;
@@ -366,52 +347,9 @@
     }
   ];
 
-  hubOciHostConfiguration = pkgs.writeTextFile {
-    name = "aos-hub-oci-host-configuration.nix";
-    text = ''
-      {config, ...}: {
-        aos.networkPolicy.allowedTCP = [8443];
-        aos.abilities.identity.operations = {
-          group.effects.hub-oci-nginx.input = {
-            name = "nginx";
-            requested_id = 803;
-          };
-          principal.effects.hub-oci-nginx.input = {
-            name = "nginx";
-            requested_id = 803;
-            primary_group = config.aos.abilities.identity.operations.group.effects.hub-oci-nginx.outputs.name;
-            home_directory = "/var/lib/nginx";
-            login_access = "disabled";
-            description = "Nginx TLS edge";
-            supplementary_groups = [];
-          };
-        };
-        aos.registry-hub = {
-          deploymentId = "hub-oci-qualification-v1";
-          releaseReceiptKeyId = "hub-oci-release-receipt-v1";
-          channelReceiptKeyId = "hub-oci-channel-receipt-v1";
-          credentials = {
-            deliveryAttestationKey = "hub-oci-delivery-attestation-key";
-            releaseReceiptKey = "hub-oci-release-receipt-seed";
-            channelReceiptKey = "hub-oci-channel-receipt-seed";
-            releasePublicationKeys = "hub-oci-release-publication-keys";
-            qualificationKeys = "hub-oci-qualification-keys";
-          };
-        };
-        aos.services.hub.environment.variables = {
-          HUB_OCI_PULL_ENABLED = "true";
-          HUB_OCI_PUSH_ENABLED = "true";
-          HUB_OCI_VERIFIED_PUBLICATION_ENABLED = "true";
-          HUB_OCI_ADMINISTRATION_ENABLED = "true";
-          HUB_OCI_GC_ENABLED = "true";
-        };
-      }
-    '';
-  };
-
   hubOciModule = {
     imports = [certificateAdmission];
-    aos.activation.stages.host.configuration = [(builtins.toString hubOciHostConfiguration)];
+    aos.firewall.allowedTCP = [8443];
     # The provider-inventory assertion reads the Hub's durable generation
     # checkpoints directly; the packaged sqlite shell is an AOS-built tool.
     environment.systemPackages = [pkgs.sqlite];
@@ -419,6 +357,18 @@
     environment.etc."tmpfiles.d/hub-oci-delivery-attestation.conf".text = ''
       C /run/credentials/@system/hub-oci-delivery-attestation-key 0600 root root - ${deliveryAttestationKey}/value
     '';
+    aos.registry-hub = {
+      deploymentId = "hub-oci-qualification-v1";
+      releaseReceiptKeyId = "hub-oci-release-receipt-v1";
+      channelReceiptKeyId = "hub-oci-channel-receipt-v1";
+      credentials = {
+        deliveryAttestationKey = "hub-oci-delivery-attestation-key";
+        releaseReceiptKey = "hub-oci-release-receipt-seed";
+        channelReceiptKey = "hub-oci-channel-receipt-seed";
+        releasePublicationKeys = "hub-oci-release-publication-keys";
+        qualificationKeys = "hub-oci-qualification-keys";
+      };
+    };
     environment.etc."tmpfiles.d/hub-oci-release-evidence.conf".text = lib.concatStrings (lib.mapAttrsToList (name: credential: ''
         C /run/credentials/@system/${name} 0600 root root - ${credential}/value
       '')
@@ -435,6 +385,13 @@
       gid = 803;
       members = [];
     };
+    systemd.services.aos-hub.serviceConfig.Environment = [
+      "HUB_OCI_PULL_ENABLED=true"
+      "HUB_OCI_PUSH_ENABLED=true"
+      "HUB_OCI_VERIFIED_PUBLICATION_ENABLED=true"
+      "HUB_OCI_ADMINISTRATION_ENABLED=true"
+      "HUB_OCI_GC_ENABLED=true"
+    ];
     systemd.services.aos-hub-oci-attestation = {
       description = "Authenticated TLS transport evidence for native Hub";
       wantedBy = ["multi-user.target"];
@@ -510,10 +467,10 @@ in {
     };
     consumer = {
       system = consumerSystem;
-      hostStoreMount = true;
       extraClosures =
         (lib.remove pkgs.coreutils fixtures.commonDeps)
         ++ [
+          fixtureTool
           pkgs.aos.apr
           pkgs.python3
         ];
@@ -622,7 +579,6 @@ in {
         machine.succeed("grep -q 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt")
 
     hub.wait_for_unit("aos-hub.service", timeout=120)
-    hub.succeed("systemctl restart aos-hub-oci-attestation.service aos-hub-oci-tls.service")
     try:
         hub.wait_for_unit("aos-hub-oci-tls.service", timeout=120)
     except Exception as error:
@@ -992,42 +948,6 @@ in {
     assert http_status(consumer, f"{HUB}/acme/unrouted/", "application/json") == "404"
     assert http_status(consumer, f"{HUB}/acme/absent/") == "404"
 
-    def report_endpoint(stable_id, tls_observed):
-        last_error = None
-        for _ in range(5):
-            endpoint = json.loads(publisher.succeed(
-                hub_command(f"endpoint show {stable_id}", token)
-            ))["data"]["endpoint"]
-            generation = int(endpoint["desired_generation"])
-            observation = {
-                "stableId": stable_id,
-                "expectedObservationVersion": endpoint["resource_version"],
-                "controllerLeaseId": f"fleet-oci-controller-{stable_id}",
-                "controllerGeneration": 1,
-                "observation": {
-                    "observedGeneration": generation,
-                    "boundaryRevision": endpoint["desired"]["boundary_revision"],
-                    "state": "healthy",
-                    "listenerObserved": True,
-                    "tlsObserved": tls_observed,
-                },
-            }
-            status, stdout, stderr = publisher.execute(
-                f"{CURL} -sS -w '\\n%{{http_code}}' -X POST "
-                "-H 'Content-Type: application/json' "
-                "-H 'Connect-Protocol-Version: 1' "
-                f"-H 'Authorization: Bearer {controller_token}' "
-                f"--data {shlex.quote(json.dumps(observation))} "
-                f"{HUB}/aos.hub.v1.DeliveryControllerService/ReportEndpoint"
-            )
-            body_text = stdout.decode("utf-8", errors="replace")
-            lines = body_text.rsplit("\n", 1)
-            http_code = lines[-1].strip() if lines else ""
-            if status == 0 and http_code == "200":
-                return generation
-            last_error = (status, http_code, body_text, stderr.decode("utf-8", errors="replace"))
-        raise AssertionError(f"ReportEndpoint failed for {stable_id}: {last_error}")
-
     endpoints = [
         ("oci-public", "https://hub:8443", "hub-oci-public"),
         ("oci-private", "https://192.168.50.11:8443", "hub-oci-private"),
@@ -1046,8 +966,33 @@ in {
             "--probe-public-key ${fixture.probePublicKey}",
             token,
         )
+        endpoint = json.loads(publisher.succeed(
+            hub_command(f"endpoint show {stable_id}", token)
+        ))["data"]["endpoint"]
+        generation = int(endpoint["desired_generation"])
+        endpoint_generations[stable_id] = generation
         publisher.succeed(f"{CURL} -fsS {origin}/healthz")
-        endpoint_generations[stable_id] = report_endpoint(stable_id, True)
+        observation = {
+            "stableId": stable_id,
+            "expectedObservationVersion": endpoint["resource_version"],
+            "controllerLeaseId": "fleet-oci-controller",
+            "controllerGeneration": 1,
+            "observation": {
+                "observedGeneration": generation,
+                "boundaryRevision": endpoint["desired"]["boundary_revision"],
+                "state": "healthy",
+                "listenerObserved": True,
+                "tlsObserved": True,
+            },
+        }
+        publisher.succeed(
+            f"{CURL} -fsS -X POST "
+            "-H 'Content-Type: application/json' "
+            "-H 'Connect-Protocol-Version: 1' "
+            f"-H 'Authorization: Bearer {controller_token}' "
+            f"--data {shlex.quote(json.dumps(observation))} "
+            f"{HUB}/aos.hub.v1.DeliveryControllerService/ReportEndpoint"
+        )
 
     for slug, stable_id, access in (
         ("containers", "oci-public", "public"),
@@ -1186,7 +1131,31 @@ in {
         "--probe-public-key ${fixture.probePublicKey}",
         token,
     )
-    control_generation = report_endpoint("fleet-native-hub", False)
+    control_endpoint = json.loads(publisher.succeed(
+        hub_command("endpoint show fleet-native-hub", token)
+    ))["data"]["endpoint"]
+    control_generation = int(control_endpoint["desired_generation"])
+    control_observation = {
+        "stableId": "fleet-native-hub",
+        "expectedObservationVersion": control_endpoint["resource_version"],
+        "controllerLeaseId": "fleet-oci-controller",
+        "controllerGeneration": 1,
+        "observation": {
+            "observedGeneration": control_generation,
+            "boundaryRevision": control_endpoint["desired"]["boundary_revision"],
+            "state": "healthy",
+            "listenerObserved": True,
+            "tlsObserved": False,
+        },
+    }
+    publisher.succeed(
+        f"{CURL} -fsS -X POST "
+        "-H 'Content-Type: application/json' "
+        "-H 'Connect-Protocol-Version: 1' "
+        f"-H 'Authorization: Bearer {controller_token}' "
+        f"--data {shlex.quote(json.dumps(control_observation))} "
+        f"{HUB}/aos.hub.v1.DeliveryControllerService/ReportEndpoint"
+    )
     reviewed(
         publisher,
         "containers-git-route-create",
@@ -1828,32 +1797,34 @@ in {
         "192.168.50.11:8443"
     )
     print("Pulling public and authenticated OCI references", flush=True)
+    # The guest agent mirrors output to serial. Avoid replaying an animated
+    # progress display while preserving the real pulls and unpacking.
     consumer.succeed(
-        "${nerdctl} pull --platform linux/amd64 hub:8443/aos:latest",
+        "${nerdctl} pull --quiet --platform linux/amd64 hub:8443/aos:latest",
         timeout=900,
     )
     consumer.succeed(
-        "${nerdctl} pull --platform linux/amd64 hub:8443/aos:stable",
+        "${nerdctl} pull --quiet --platform linux/amd64 hub:8443/aos:stable",
         timeout=900,
     )
     consumer.succeed(
-        "${nerdctl} pull --platform linux/amd64 hub:8443/aos:multi",
+        "${nerdctl} pull --quiet --platform linux/amd64 hub:8443/aos:multi",
         timeout=900,
     )
     consumer.succeed(
-        "${nerdctl} pull --platform linux/arm64 hub:8443/aos:multi",
+        "${nerdctl} pull --quiet --platform linux/arm64 hub:8443/aos:multi",
         timeout=900,
     )
     consumer.succeed(
-        f"${nerdctl} pull --platform linux/amd64 hub:8443/aos@{root_digest}",
+        f"${nerdctl} pull --quiet --platform linux/amd64 hub:8443/aos@{root_digest}",
         timeout=900,
     )
     consumer.succeed(
-        "${nerdctl} pull --platform linux/amd64 192.168.50.11:8443/aos:private",
+        "${nerdctl} pull --quiet --platform linux/amd64 192.168.50.11:8443/aos:private",
         timeout=900,
     )
     consumer.succeed(
-        f"${nerdctl} pull --platform linux/amd64 "
+        f"${nerdctl} pull --quiet --platform linux/amd64 "
         f"192.168.50.11:8443/aos@{root_digest}",
         timeout=900,
     )
@@ -1864,33 +1835,6 @@ in {
     consumer.succeed(textwrap.dedent(r"""
         set -eu
         ${fixtures.setupPreamble}
-        mkdir -p /run/aos-host-store
-        if ! ${pkgs.util-linux}/bin/mountpoint -q /run/aos-host-store; then
-          ${pkgs.util-linux}/bin/mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576,ro \
-            aos-host-store /run/aos-host-store
-        fi
-        closure=/run/aos-host-store/$(basename ${fixtureToolClosureInfo})
-        test -r "$closure/registration"
-        while IFS= read -r store_path; do
-          if test ! -e "$store_path"; then
-            source_path="/run/aos-host-store/$(basename "$store_path")"
-            if test -L "$source_path"; then
-              ln -s "$(readlink "$source_path")" "$store_path"
-            elif test -d "$source_path"; then
-              mkdir "$store_path"
-              ${pkgs.util-linux}/bin/mount --bind "$source_path" "$store_path"
-            elif test -f "$source_path"; then
-              touch "$store_path"
-              ${pkgs.util-linux}/bin/mount --bind "$source_path" "$store_path"
-            fi
-          fi
-        done < "$closure/store-paths"
-        ${pkgs.nix}/bin/nix-store --load-db < "$closure/registration"
-        # Prune transitive `.drv` input refs so static cache generation
-        # exports the published fixture and its direct derivation without
-        # compressing compiler-bootstrap source trees inside the VM.
-        ${pkgs.sqlite}/bin/sqlite3 /nix/var/nix/db/db.sqlite \
-          "DELETE FROM Refs WHERE referrer IN (SELECT id FROM ValidPaths WHERE path LIKE '%.drv');"
         APR="${pkgs.aos.apr}/bin/apr"
         export XDG_CACHE_HOME="$HOME/.cache"
         export XDG_CONFIG_HOME="$HOME/.config"
@@ -1909,13 +1853,15 @@ in {
         "$APR" create hub-oci-runtime --trust-key "$trust" \
           --trust-key-id initial --key-id initial
         REG_DIR="$REG_STORAGE/hub-oci-runtime"
-        (
-          cd ${fixtureToolPublication.project}
-          PATH="${pkgs.nix}/bin:$PATH" \
-            "$APR" publish ${fixtureTool} \
-            --registry hub-oci-runtime \
-            --key-id initial
-        )
+        "$APR" publish ${fixtureTool} \
+          --name hub-oci-container-tool \
+          --version 1.0.0 \
+          --description 'Hub OCI container install fixture' \
+          --license MIT \
+          --maintainer hub-oci@example.invalid \
+          --registry hub-oci-runtime \
+          --key-id initial \
+          --no-commit
         mkdir -p /var/lib/hub-oci-container-fixtures
         printf '%s\n' "$trust" > /var/lib/hub-oci-container-fixtures/trust-key
         NIX_CONFIG='experimental-features = nix-command' \
@@ -1948,17 +1894,10 @@ in {
     # CA is rejected. Mounting that normal input makes the same AOS CLI call
     # succeed from inside the scratch image.
     print("Checking rejection without the operator PKI bundle", flush=True)
-    runtime_trust_key = consumer.succeed(
-        "cat /var/lib/hub-oci-container-fixtures/trust-key"
-    ).strip()
     consumer.fail(
         "${nerdctl} run --rm --net host --add-host hub:192.168.50.11 "
-        "hub:8443/aos:stable /bin/bash -c "
-        + shlex.quote(
-            f"/usr/bin/apm registry add --trust-key '{runtime_trust_key}' "
-            "https://hub:8443/acme/containers --name hub-oci-runtime "
-            "&& /usr/bin/apm update --registry hub-oci-runtime"
-        ),
+        "hub:8443/aos:stable /usr/bin/aos --json container inspect "
+        "hub:8443/aos:stable --hub https://hub:8443",
         timeout=180,
     )
     print("Checking the initialized container and package lifecycle", flush=True)
@@ -1971,7 +1910,7 @@ in {
         "${nerdctl} run --detach --name aos-hub-runtime --hostname aos-qualified "
         "--net host --add-host hub:192.168.50.11"
         + mounts
-        + " hub:8443/aos:stable sleep infinity",
+        + " hub:8443/aos:stable ${pkgs.coreutils}/bin/sleep infinity",
         timeout=180,
     )
     consumer.wait_until_succeeds(
@@ -1983,7 +1922,7 @@ in {
     # still importing its daemonless Nix registration. Wait for the init-owned
     # marker before asserting the initialized runtime contract.
     consumer.wait_until_succeeds(
-        "${nerdctl} exec aos-hub-runtime /bin/bash -c "
+        "${nerdctl} exec aos-hub-runtime ${pkgs.bash}/bin/bash -c "
         + shlex.quote("test -s /nix/var/nix/.aos-container-ready"),
         timeout=180,
     )
@@ -1996,16 +1935,25 @@ in {
         "grep -q MIIDHzCCAgeg /etc/pki/tls/certs/ca-bundle.crt",
         'test "$NIX_REMOTE" = local',
         "test ! -S /nix/var/nix/daemon-socket/socket",
-        "test ! -e /usr/bin/aos",
-        "test ! -e /usr/bin/apr",
     )
     for check in runtime_checks:
         consumer.succeed(
-            "${nerdctl} exec aos-hub-runtime /bin/bash -c "
+            "${nerdctl} exec aos-hub-runtime ${pkgs.bash}/bin/bash -c "
             + shlex.quote(check)
         )
     consumer.succeed(
+        "${nerdctl} exec aos-hub-runtime /usr/bin/aos --version"
+    )
+    consumer.succeed(
         "${nerdctl} exec aos-hub-runtime /usr/bin/apm --json list --installed"
+    )
+    consumer.succeed(
+        "${nerdctl} exec aos-hub-runtime /usr/bin/apr --help"
+    )
+    consumer.succeed(
+        "${nerdctl} exec aos-hub-runtime /usr/bin/aos --json container inspect "
+        "hub:8443/aos:stable --hub https://hub:8443",
+        timeout=900,
     )
     # Default-channel selection verifies signed channel partitions, so the
     # consumer pins the fixture registry's signing key instead of skipping
@@ -2394,11 +2342,34 @@ in {
     )))["data"]["tags"]
     namespaced_tag = next(item for item in tags if item["tag"] == "namespaced")
     assert namespaced_tag["digest"] == root_digest, namespaced_tag
-    stable_tag = next(item for item in tags if item["tag"] == "stable")
+
+    # Signed publication requires the target channel's complete partition set.
+    # Create and index that channel before publishing through the namespace.
+    publisher_apr(f"""
+        {APR} channel init namespaced-stable {shlex.quote(signed_release)} \\
+          --registry containers --key-id initial
+        git -C {REGISTRY_DIR} switch namespaced-stable
+        rm -rf /var/tmp/container-namespaced-channel-surface
+        {APR} origin upload --registry containers \\
+          --upload-url file:///var/tmp/container-namespaced-channel-surface
+        {APR} verify --registry containers
+        git -C {REGISTRY_DIR} switch {AUTHORING_BRANCH}
+    """)
+    indexed = json.loads(publisher.succeed(
+        hub_command(
+            "registry publish upload acme/containers",
+            release_bearer,
+            "--root /var/tmp/container-namespaced-channel-surface",
+        ),
+        timeout=900,
+    ))["data"]
+    assert indexed["state"] == "ready", indexed
+    token = browser_session_token()
+
     namespaced_publish = json.loads(publisher.succeed(
         f"HOME=/var/lib/aos-oci-publisher {AOS} "
         "--json --progress off --color never container publish aos "
-        "hub:8443/acme/containers/aos:stable "
+        "hub:8443/acme/containers/aos:namespaced-stable "
         "--release /var/tmp/container-final/container-release.json "
         "--release-layout /var/tmp/container-final/layout "
         "--signature-input /var/tmp/container-final/signature-input.json "
@@ -2406,8 +2377,6 @@ in {
         "--registry-origin https://hub:8443 "
         f"--registry-token {shlex.quote(token)} "
         f"--hub {HUB} --token {shlex.quote(token)} "
-        f"--expected-tag-resource-version {shlex.quote(stable_tag['resource_version'])} "
-        f"--expected-tag-digest {shlex.quote(stable_tag['digest'])} "
         "--idempotency-key hub-oci-namespaced-commit",
         timeout=900,
     ))
@@ -2418,7 +2387,7 @@ in {
         + shlex.quote(
             '.name == "acme/containers/aos" '
             'and (.tags | index("namespaced")) '
-            'and (.tags | index("stable"))'
+            'and (.tags | index("namespaced-stable"))'
         )
     )
     consumer.succeed(
@@ -2435,7 +2404,7 @@ in {
     )
     consumer.succeed(
         "${nerdctl} pull --platform linux/amd64 "
-        "hub:8443/acme/containers/aos:stable",
+        "hub:8443/acme/containers/aos:namespaced-stable",
         timeout=900,
     )
     consumer.succeed(
@@ -2494,19 +2463,20 @@ in {
     consumer.fail(
         f"{CURL} -fsS {PRIVATE_OCI}/v2/acme/containers-private/aos/tags/list"
     )
-    private_oci_token = json.loads(consumer.succeed(
-        f"{CURL} -fsS -H {shlex.quote(f'Authorization: Bearer {client_bearer}')} "
-        f"'{PRIVATE_OCI}/v2/token?service=192.168.50.11:8443&scope=repository:acme/containers-private/aos:pull'"
-    ))["token"]
+    # Distribution requests require a repository-scoped OCI token, rather
+    # than the Hub access token used by the CLI's credential exchange.
+    private_pull_token = repository_token(
+        consumer, PRIVATE_OCI, "192.168.50.11:8443",
+        "acme/containers-private/aos", "pull", client_secret,
+    )
     consumer.succeed(
-        f"{CURL} -fsS -H {shlex.quote(f'Authorization: Bearer {private_oci_token}')} "
+        f"{CURL} -fsS -H {shlex.quote(f'Authorization: Bearer {private_pull_token}')} "
         f"{PRIVATE_OCI}/v2/acme/containers-private/aos/tags/list | {JQ} -e "
         + shlex.quote('.name == "acme/containers-private/aos"')
     )
 
     # Namespace exposure blocks catalog retirement exactly like an enabled
     # registry-bound OCI route.
-    token = browser_session_token()
     registry = json.loads(publisher.succeed(
         hub_command("registry show acme/containers", token)
     ))["data"]["registry"]
