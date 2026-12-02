@@ -23,6 +23,11 @@ network-isolated Nix sandboxes and in direct host development builds.
   `wasm32-unknown-unknown` Rust target selectable via
   `--platforms=//tools/bazel/toolchains:wasm32`), with a realized compiler
   closure manifest (`closure.json`) participating in action inputs.
+  `pkgs/build-support/_bazel/cross-toolchains.nix` (`mkAosBazelCrossToolchains`)
+  extends `@aos_tools` with cross-compilation Rust and C/C++ toolchains
+  (selectable via `--platforms=//tools/bazel/toolchains:linux_aarch64`) while
+  keeping host/execution tools (proc-macros and build scripts) on the native
+  platform.
 - `pkgs/build-support/_bazel/rust-helper.nix` builds the pinned `rules_rust`
   `cargo_toml_variable_extractor` helper once in Nix rather than rebuilding it
   in every empty output base.
@@ -39,10 +44,18 @@ network-isolated Nix sandboxes and in direct host development builds.
   `.rs` implementation edits never invalidate rendered crate repositories.
 - `pkgs/build-support/_bazel/native-libraries.nix` (`mkAosBazelNativeLibraries`)
   exposes source-built AOS native C libraries (`openssl`, `libssh2`, `sqlite`,
-  `zstd`, and `zlib`) with isolated `pkg-config` wrappers and realized closure
-  manifests as `@aos_native`, wired into `*-sys` crates via `cargo-bazel`
-  annotations in `pkgs/build-support/_bazel/default.nix`. `@aos_runtime_tools`
-  provides Nix-built build/runtime helpers such as `protoc` and boot tools.
+  `zstd`, `zlib`, `libbpf`, and `json_c`) with isolated `pkg-config` wrappers
+  and realized closure manifests as `@aos_native`, wired into `*-sys` crates via
+  `cargo-bazel` annotations in `pkgs/build-support/_bazel/default.nix`.
+  `pkgs/build-support/_bazel/static-libraries.nix` (`mkAosBazelStaticLibraries`)
+  exposes `@aos_static` (`static_runtime` with static glibc archives, unwinder
+  shim, static `sqlite`, and static `zstd`) for `rust_static_binary` targets
+  without affecting dynamic execution-platform tools.
+  `pkgs/build-support/_bazel/bpf-tools.nix` (`mkAosBazelBpfTools`) exposes
+  source-built AOS `clang`, `llvm-strip`, kernel headers, and `libbpf` headers
+  as `@aos_bpf_tools` for `aos_bpf_object` targets (`tools/bazel/rules/bpf.bzl`).
+  `@aos_runtime_tools` provides Nix-built build/runtime helpers such as
+  `protoc`, CA certificates, and boot tools.
 - `tools/bazel/rules/` wraps Rust and C/C++ compilation with explicit AOS
   license-domain enforcement (`apache-host`, `permissive-protocol`, `gpl-qemu`)
   and versioned `aos_package` export manifests verified by `mkAosBazelPackage`.
@@ -92,6 +105,8 @@ activation providers and the standalone `accache` workspace
 and offline `wasm32-unknown-unknown` compilation for Hub/registry web targets
 (`hub-and-web`), Crucible crates, packaged binaries/plugin, negative
 license-boundary checks, and full workspace `BUILD.bazel` completeness
-(`crucible`), and launcher/package/renderer policy tests (`policy`). When
+(`crucible`), `aarch64-linux` cross-compilation, static ELF binaries, and
+eBPF CO-RE object/loader builds (`cross-static-ebpf`), and
+launcher/package/renderer policy tests (`policy`). When
 `sharedBazelCacheDir` is configured, `checks.build.bazel.cache` also proves
 cache reuse across separate Nix derivations.

@@ -1,8 +1,16 @@
 ##! Qualification entry points for the first-party Bazel workspace foundation.
 {
   pkgs,
+  crossAarch64Pkgs ? null,
   sharedBazelCacheDir ? null,
 }: let
+  ebpfSecurityFiles = [
+    "pkgs/security/BUILD.bazel"
+    "pkgs/security/aos-ebpf-lsm-policy.bpf.c"
+    "pkgs/security/aos-ebpf-lsm-policy.c"
+    "pkgs/security/aos-ebpf-net-policy.bpf.c"
+    "pkgs/security/aos-ebpf-net-policy.c"
+  ];
   workspace = pkgs.mkAosBazelWorkspace {
     root = ../..;
     sourceDirectories = ["tools/bazel/toolchains" "tools/bazel/rules" "tools/bazel/tests/fixture"];
@@ -144,9 +152,13 @@
       "crates/modules/aos-module-format"
       "crates/nix/aos-nix"
     ];
+    extraFiles = ebpfSecurityFiles;
     analysisTargets = [
       "//crates/accache/accache:package"
+      "//crates/activation/aos-activation-bpf-lsm:package"
+      "//crates/activation/aos-activation-bpf-network:package"
       "//crates/activation/aos-activation-nftables:package"
+      "//crates/activation/aos-activation-nix-store:package"
       "//crates/activation/aos-activation-storage:package"
       "//crates/activation/aos-activation-systemd:package"
     ];
@@ -583,7 +595,7 @@ in
       version = "0.1.0";
       build = crucible-build;
       packageLabel = "//crates/crucible/crucible-guest:package";
-      runtimeDeps = [pkgs.gcc-libs];
+      runtimeDeps = [];
     };
     crucible-fleet-store-package = pkgs.mkAosBazelPackage {
       pname = "crucible-store";
@@ -800,6 +812,184 @@ in
         cp ${crucible-cli-package}/nix-support/bazel-package.json "$out/cli-manifest.json"
         cp ${crucible-qemu-plugin-package}/nix-support/bazel-package.json "$out/plugin-manifest.json"
       '';
+    static-and-ebpf-build = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-static-and-ebpf-build";
+      workspace = activationAndAccacheWorkspace;
+      targets = [
+        "//crates/activation/aos-activation-bpf-lsm:package"
+        "//crates/activation/aos-activation-bpf-network:package"
+        "//crates/activation/aos-activation-nix-store:package"
+      ];
+    };
+    nix-store-provider-package = pkgs.mkAosBazelPackage {
+      pname = "aos-activation-nix-store";
+      version = "0.1.0";
+      build = static-and-ebpf-build;
+      packageLabel = "//crates/activation/aos-activation-nix-store:package";
+      runtimeDeps = [];
+    };
+    ebpf-lsm-package = pkgs.mkAosBazelPackage {
+      pname = "aos-activation-bpf-lsm";
+      version = "0.1.0";
+      build = static-and-ebpf-build;
+      packageLabel = "//crates/activation/aos-activation-bpf-lsm:package";
+      runtimeDeps = [pkgs.gcc-libs pkgs.libbpf pkgs.json-c];
+    };
+    ebpf-net-package = pkgs.mkAosBazelPackage {
+      pname = "aos-activation-bpf-network";
+      version = "0.1.0";
+      build = static-and-ebpf-build;
+      packageLabel = "//crates/activation/aos-activation-bpf-network:package";
+      runtimeDeps = [pkgs.gcc-libs pkgs.libbpf pkgs.json-c];
+    };
+    cross-aarch64-build =
+      if crossAarch64Pkgs == null
+      then null
+      else let
+        crossToolchains = pkgs.mkAosBazelCrossToolchains {
+          crossPkgs = crossAarch64Pkgs;
+        };
+        crossWorkspace = pkgs.mkAosBazelWorkspace {
+          root = ../..;
+          toolchains = crossToolchains;
+          sourceDirectories = [
+            "tools/bazel/toolchains"
+            "tools/bazel/rules"
+            "tools/bazel/tests/fixture"
+            "crates/core/aos-core"
+            "crates/boot/aos-boot-identity"
+          ];
+          analysisTargets = [
+            "//tools/bazel/tests/fixture:package"
+            "//crates/boot/aos-boot-identity:package"
+          ];
+        };
+      in
+        pkgs.mkAosBazelBuild {
+          pname = "aos-bazel-cross-aarch64-build";
+          workspace = crossWorkspace;
+          bazelFlags = ["--platforms=//tools/bazel/toolchains:linux_aarch64"];
+          targets = [
+            "//tools/bazel/tests/fixture:package"
+            "//crates/boot/aos-boot-identity:package"
+          ];
+        };
+    cross-static-ebpf =
+      pkgs.runCommand "aos-bazel-cross-static-ebpf-check" {
+        buildDeps =
+          [
+            pkgs.binutils
+            pkgs.python3
+            crucible-guest-package
+            nix-store-provider-package
+            ebpf-lsm-package
+            ebpf-net-package
+          ]
+          ++ pkgs.lib.optional (cross-aarch64-build != null) cross-aarch64-build;
+      } ''
+        assert_static_elf() {
+          bin="$1"
+          test -x "$bin"
+          if ${pkgs.binutils}/bin/readelf -l "$bin" | grep -Fq 'INTERP'; then
+            echo "expected static ELF without PT_INTERP: $bin" >&2
+            exit 1
+          fi
+          if ${pkgs.binutils}/bin/readelf -d "$bin" 2>/dev/null | grep -Fq '(NEEDED)'; then
+            echo "expected static ELF without NEEDED entries: $bin" >&2
+            exit 1
+          fi
+        }
+
+        assert_static_elf ${crucible-guest-package}/bin/crucible-guest
+        assert_static_elf ${nix-store-provider-package}/bin/aos-nix-store-provider
+        assert_static_elf ${ebpf-lsm-package}/bin/aos-ebpf-lsm-provider
+        assert_static_elf ${ebpf-net-package}/bin/aos-ebpf-net-policy-provider
+
+        ${crucible-guest-package}/bin/crucible-guest --help > "$TMPDIR/crucible-guest.help"
+        grep -Fq 'verbs:' "$TMPDIR/crucible-guest.help"
+
+        if ${nix-store-provider-package}/bin/aos-nix-store-provider --invalid-probe 2>"$TMPDIR/nix-store.err"; then
+          echo "aos-nix-store-provider unexpectedly accepted invalid arguments" >&2
+          exit 1
+        fi
+        test -s "$TMPDIR/nix-store.err"
+
+        assert_bpf_object() {
+          obj="$1"
+          test -f "$obj"
+          ${pkgs.binutils}/bin/readelf -h "$obj" | grep -Fq 'Linux BPF'
+          ${pkgs.binutils}/bin/readelf -S "$obj" | grep -Fq '.BTF'
+          if ${pkgs.binutils}/bin/readelf -S "$obj" | grep -Fq '.debug_info'; then
+            echo "expected DWARF stripped from eBPF object: $obj" >&2
+            exit 1
+          fi
+        }
+
+        assert_bpf_object ${ebpf-lsm-package}/lib/bpf/aos-ebpf-lsm-task-audit.bpf.o
+        assert_bpf_object ${ebpf-net-package}/lib/bpf/aos-ebpf-net-policy.bpf.o
+
+        cat > "$TMPDIR/lsm-policy.json" <<'JSON'
+        {
+          "version": 1,
+          "name": "aos-lsm-task-audit",
+          "programs": ["aos_lsm_file_mprotect"]
+        }
+        JSON
+        ${ebpf-lsm-package}/libexec/aos-ebpf-lsm-loader validate \
+          --policy "$TMPDIR/lsm-policy.json" \
+          --object ${ebpf-lsm-package}/lib/bpf/aos-ebpf-lsm-task-audit.bpf.o
+
+        cat > "$TMPDIR/net-policy.json" <<'JSON'
+        {
+          "version": 1,
+          "package": "sample",
+          "mode": "private",
+          "securityLabel": "aos-pkg-sample",
+          "tcp": {"bind": [8000], "connect": [443]},
+          "ebpf": {
+            "identity": "aos-pkg-sample",
+            "hooks": ["socket_bind", "socket_connect"],
+            "tcp": {"bind": [8000], "connect": [443]}
+          }
+        }
+        JSON
+        ${ebpf-net-package}/libexec/aos-ebpf-net-policy-loader validate \
+          --policy "$TMPDIR/net-policy.json" \
+          --object ${ebpf-net-package}/lib/bpf/aos-ebpf-net-policy.bpf.o
+
+        ${pkgs.lib.optionalString (cross-aarch64-build != null) ''
+          ${pkgs.python3}/bin/python3 - ${cross-aarch64-build}/packages ${pkgs.binutils}/bin/readelf <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          packages_dir = Path(sys.argv[1])
+          readelf = sys.argv[2]
+          expected_bins = {
+              "bin/cpp-fixture",
+              "bin/rust-fixture",
+              "bin/aos-boot-identity",
+          }
+          found = set()
+          for manifest_path in sorted(packages_dir.glob("*/manifest.json")):
+              manifest = json.loads(manifest_path.read_text())
+              for item in manifest["artifacts"]:
+                  dest = item["destination"]
+                  if dest in expected_bins:
+                      artifact = manifest_path.parent / "files" / dest
+                      header = subprocess.check_output([readelf, "-h", str(artifact)], text=True)
+                      if "AArch64" not in header:
+                          raise SystemExit(f"expected AArch64 ELF for {dest}, got:\n{header}")
+                      found.add(dest)
+          if found != expected_bins:
+              raise SystemExit(f"missing expected cross artifacts: {sorted(expected_bins - found)}")
+          PY
+        ''}
+
+        mkdir -p "$out"
+        printf 'PASS\n' > "$out/result"
+      '';
     # Verify real first-party Rust crates compile, pass unit tests, install via
     # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
     workspace-rust =
@@ -937,7 +1127,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web crucible policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web crucible cross-static-ebpf policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';

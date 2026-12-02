@@ -1797,6 +1797,14 @@ in rec {
       aos-dev-cli = import ./tests/build/aos-dev-cli.nix {inherit pkgs;};
       bazel = import ./tests/build/bazel.nix {
         pkgs = buildPackages;
+        crossAarch64Pkgs =
+          if crossSystem == null && buildPlatform.system == "x86_64-linux"
+          then
+            (import ./. {
+              inherit system;
+              crossSystem = "aarch64-linux";
+            }).pkgs
+          else null;
         inherit sharedBazelCacheDir;
       };
       aos-cloud-vm = import ./tests/build/aos-cloud-vm.nix {inherit pkgs;};
