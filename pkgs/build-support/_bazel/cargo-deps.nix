@@ -140,7 +140,7 @@ in
       vendor = cargoVendor;
     };
   in
-    assert builtins.elem licenseDomain ["apache-host" "permissive-protocol" "gpl-qemu"];
+    assert builtins.elem licenseDomain ["apache-host" "permissive-protocol" "gpl-qemu" "spdx"];
       pkgs.buildPackages.mkDerivation {
         pname = name;
         version = "1";

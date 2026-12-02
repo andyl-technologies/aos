@@ -17,6 +17,7 @@
   aosBazelModules = import ./modules.nix {inherit pkgs lib;};
   aosBazelToolchains = mkAosBazelToolchains {};
   aosBazelCrates = mkAosBazelCargoDeps {
+    licenseDomain = "spdx";
     annotations = {
       "openssl-sys *" = {
         link_deps = [
@@ -134,6 +135,7 @@
     ENV
     cat > "$out/tools.bzl" <<'BZL'
     NIX_STORE = "${pkgs.nix}/bin/nix-store"
+    SSL_CERT_FILE = "${pkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt"
     TEST_TOOLS_PATH = "${pkgs.nix}/bin:${pkgs.git-minimal}/bin:${pkgs.openssh}/bin:${pkgs.zstd}/bin:${pkgs.bash}/bin:${pkgs.coreutils}/bin:${pkgs.findutils}/bin:${pkgs.grep}/bin:${pkgs.sed}/bin:${pkgs.procps-ng}/bin"
     BZL
     cat > "$out/BUILD.bazel" <<'BUILD'
@@ -206,7 +208,7 @@
   mkAosBazelCheck = arguments: mkAosBazelBuild (arguments // {command = "test";});
   aosBazelWorkspace = mkAosBazelWorkspace {
     root = ../../..;
-    sourceDirectories = ["api/proto" "crates" "tools/bazel"];
+    sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
   };
   mkAosBazelShell = {workspace ? aosBazelWorkspace}:
     (import ./development.nix {inherit pkgs lib workspace;}).shell;
