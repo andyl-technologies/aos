@@ -221,6 +221,33 @@ root from a pending or merely staged reply. The verified final placement and
 current Native authorization must be present before the same publication
 barrier can advance.
 
+An unanswered control is reconciled in place, not treated as an unknown
+effect. When the Worker's signed Native exchange ends without an authenticated
+answer (an origin-shield refusal, rate limit or server status), Native either
+never saw it or rolled back, so the Worker returns a retryable 503 rather than
+a 409 conflict. The client replays the exact retained control after a short
+backoff; if a longer outage outlasts those replays, it resumes the same staging
+batch from its journal, where Begin replays its original operation and a
+status wave re-reads authoritative session state before any new grant. An
+authenticated Native refusal or an unauthenticated reply remains a 409.
+
+`BlockedUnknown` is scoped to one original. A Complete reply that blocks one
+original still commits the others in the same page; the blocked original is
+never confirmed by that reply, even beside a Committed status, and the barrier
+resends it unchanged so the server re-reads its authoritative state. The
+background completion pump leaves blocked originals to the barrier and keeps
+re-driving the rest. Only when every remaining original is blocked and none
+commits for 60 seconds, longer than any foreground window that could still be
+settling the effect, does the barrier report the publication for explicit
+reconciliation. Denied and malformed replies still end it immediately.
+
+Every external destination mutation of a guarded promotion (create, part copy,
+close) owns its provider slot before Begin opens its durable pending turn, as
+private stage creation and closure already do. A slot wait that outlives the
+lease or the signed permission then refuses before any turn exists, instead of
+stranding a never-dispatched turn that every later reservation would refuse as
+an unknown effect.
+
 Native terminal publication holds the exact current actor, granting membership,
 credential head, writer, binding, placement, catalogue and immutable dependency
 rows through its checked transaction. Parent organization/quota/usage and
