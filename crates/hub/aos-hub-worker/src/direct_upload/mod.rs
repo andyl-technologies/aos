@@ -6,6 +6,8 @@
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod batches;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use batches::UnknownEffectRefusal;
 pub(crate) mod journal;
 
 #[cfg(any(test, target_arch = "wasm32"))]

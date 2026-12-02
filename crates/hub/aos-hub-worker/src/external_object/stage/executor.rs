@@ -31,6 +31,7 @@ use worker::{Env, Headers, Method, Request, RequestInit, RequestRedirect, Respon
 use super::super::{
     config::{configured, coordinates, Config as ObjectConfig},
     protocol::{digest, GUARD_HEADER, MAX_MESSAGE, SCOPE_HEADER},
+    request_capacity::Settled,
     storage,
 };
 use super::{
@@ -458,7 +459,7 @@ async fn execute_stage_observed_inner(
         now,
     )?;
     let relative = relative_key(&publication.snapshot.object_prefix, &scope.full_key)?;
-    let (outcome, provider_version) = timed(
+    let settled = timed(
         TimingPhase::StageProvider,
         dispatch(
             env,
@@ -483,6 +484,10 @@ async fn execute_stage_observed_inner(
     )
     .await
     .map_err(|error| diagnostics::at(Phase::Provider, error))?;
+    let Settled {
+        value: (outcome, provider_version),
+        late,
+    } = settled;
 
     // Provider bytes and response owners have settled. Journal acknowledgement
     // must not occupy a request slot needed by another original.
@@ -512,7 +517,13 @@ async fn execute_stage_observed_inner(
     {
         Reply::Terminal {
             receipt: acknowledged,
-        } if acknowledged == receipt => checked_result(&intent, &acknowledged),
+        } if acknowledged == receipt => {
+            // The acknowledged effect is now known to the journal, so a later
+            // invocation replays it instead of meeting an unknown turn. Its
+            // outcome still authorizes nothing in this expired invocation.
+            late.map_err(|error| diagnostics::at(Phase::Provider, error))?;
+            checked_result(&intent, &acknowledged)
+        }
         _ => anyhow::bail!("stage terminal acknowledgement differs"),
     }
 }
@@ -560,7 +571,7 @@ async fn dispatch(
     signal: Option<worker::web_sys::AbortSignal>,
     held: Option<&crate::direct_upload::provider_capacity::Permit>,
     #[cfg(feature = "do-e2e")] observation: Option<&super::observation::Attempt>,
-) -> Result<(Outcome, Option<String>)> {
+) -> Result<Settled<(Outcome, Option<String>)>> {
     let now = object.clock().observed_at;
     let domain = config.domain(&work.context)?;
     let headers = Headers::new();
@@ -984,11 +995,14 @@ async fn dispatch(
             handler,
         )
         .await
+        .map(Settled::current)
     } else {
         let cutoff = direct_permission_expires_at.map_or(work.expires_at.get(), |permission| {
             work.expires_at.get().min(permission.get())
         });
-        super::super::request_capacity::raw::with_response(
+        // A mutation the provider acknowledged is journaled even when the
+        // permission expires before the final check; the caller still refuses.
+        super::super::request_capacity::raw::with_acknowledged_response(
             env,
             request,
             i64::try_from(cutoff)?,

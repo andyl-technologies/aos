@@ -10,7 +10,7 @@ use std::future::Future;
 use anyhow::Result;
 use worker::{Env, Fetch, Request, Response, ResponseBody};
 
-use super::Scope;
+use super::{Scope, Settled};
 use crate::direct_upload::observation::{timed, TimingPhase};
 use crate::direct_upload::provider_capacity::{self, policy, Class, Permit};
 
@@ -20,7 +20,8 @@ use crate::direct_upload::provider_capacity::{self, policy, Class, Permit};
 ///
 /// # Errors
 /// Refuses malformed policy, stale original, incompatible outer permit, failed
-/// Fetch or the existing bounded response validation and body-reader errors.
+/// Fetch, the existing bounded response validation and body-reader errors, or
+/// a final freshness check that fails after the handler completed.
 pub(crate) async fn with_response<T, F>(
     env: &Env,
     request: Request,
@@ -37,13 +38,59 @@ pub(crate) async fn with_response<T, F>(
 where
     F: Future<Output = Result<T>>,
 {
+    with_acknowledged_response(
+        env,
+        request,
+        expires_at,
+        uncertainty,
+        signal,
+        class,
+        held,
+        fresh,
+        before_dispatch,
+        legacy_dispatch_observed,
+        handler,
+    )
+    .await?
+    .into_current()
+}
+
+/// Runs a mutation handler, keeping its outcome when only the final check fails.
+///
+/// Once the handler has turned a positive provider response into an outcome,
+/// the physical effect is settled. A freshness check failing after that point
+/// is returned beside the outcome so the caller can journal the acknowledged
+/// effect instead of leaving it unknown, and then still refuse.
+///
+/// # Errors
+/// Refuses malformed policy, stale original, incompatible outer permit,
+/// cancellation or deadline before the response was handled, failed Fetch or
+/// the existing bounded response validation and body-reader errors.
+pub(crate) async fn with_acknowledged_response<T, F>(
+    env: &Env,
+    request: Request,
+    expires_at: i64,
+    uncertainty: i64,
+    signal: Option<worker::web_sys::AbortSignal>,
+    class: Class,
+    held: Option<&Permit>,
+    fresh: &dyn Fn() -> Result<()>,
+    before_dispatch: &dyn Fn(),
+    legacy_dispatch_observed: bool,
+    handler: impl FnOnce(Response) -> F,
+) -> Result<Settled<T>>
+where
+    F: Future<Output = Result<T>>,
+{
     let Some(policy) = policy::installed(env)? else {
         fresh()?;
         before_dispatch();
         if legacy_dispatch_observed {
             provider_capacity::record_dispatch();
         }
-        return handler(Fetch::Request(request).send().await?).await;
+        return handler(Fetch::Request(request).send().await?)
+            .await
+            .map(Settled::current);
     };
     let scope = Scope::new(expires_at, uncertainty, signal, fresh)?;
     if let Some(permit) = held {
@@ -58,7 +105,7 @@ where
         scope.lifetime.retain_capacity(permit)?;
     }
     scope
-        .run(async {
+        .run_settled(async {
             scope.check()?;
             before_dispatch();
             provider_capacity::record_dispatch();

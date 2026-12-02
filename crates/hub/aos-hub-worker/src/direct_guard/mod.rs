@@ -37,7 +37,7 @@ mod runtime;
 mod transport;
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) use lookup::{fetch, physical_lookup};
+pub(crate) use lookup::{elapsed_millis, fetch, lookup_route_label, physical_lookup};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use runtime::{
     check_external_stage, deny_legacy, physical_fetch, verify_external_dispatch,

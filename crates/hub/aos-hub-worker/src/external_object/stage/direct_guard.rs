@@ -110,14 +110,7 @@ pub(crate) async fn check_direct_available(
     if let Some(head) = load_head(storage).await? {
         head.validate(&object, &context.scope(true)?)?;
         ensure!(
-            head.pending.is_none()
-                && head.observation.is_none()
-                && head.copy.is_none()
-                && head.mirror.is_none()
-                && head
-                    .stage
-                    .as_ref()
-                    .is_none_or(|stage| stage.pending.is_none() && stage.pending_parts.is_empty()),
+            head.direct_effects_settled(),
             "external physical effect remains unknown"
         );
         ensure!(

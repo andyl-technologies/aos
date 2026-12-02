@@ -97,8 +97,27 @@ pub(super) fn part_response(
     }
 }
 
+/// Marks a physical guard refusal whose retained provider effect is unknown.
+///
+/// The guard crosses a Durable Object boundary and returns only a fixed reason
+/// label. This marker keeps that classification through any added context, so
+/// the public item reports `BlockedUnknown` instead of a retryable refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UnknownEffectRefusal;
+
+impl std::fmt::Display for UnknownEffectRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("direct physical guard effect remains unknown")
+    }
+}
+
+impl std::error::Error for UnknownEffectRefusal {}
+
 pub(super) fn item_error(identity: &str, error: &anyhow::Error) -> DirectItemError {
-    let code = if error.to_string().contains("unknown") {
+    let blocked = error
+        .chain()
+        .any(|cause| cause.is::<UnknownEffectRefusal>());
+    let code = if blocked || error.to_string().contains("unknown") {
         DirectItemErrorCode::BlockedUnknown
     } else {
         DirectItemErrorCode::Unavailable
@@ -262,6 +281,24 @@ mod tests {
         assert_eq!(
             outputs,
             vec![Ok(0), Ok(1), Ok(2), Err(3), Ok(4), Ok(5), Ok(6)]
+        );
+    }
+
+    #[test]
+    fn guard_unknown_refusal_stays_blocked_through_added_context() {
+        use aos_hub_db::direct_upload::DirectItemErrorCode;
+
+        let refused = anyhow::Error::new(super::UnknownEffectRefusal)
+            .context("direct physical reservation refused");
+        let transient = anyhow::anyhow!("direct physical reservation refused");
+
+        assert_eq!(
+            super::item_error("item", &refused).code,
+            DirectItemErrorCode::BlockedUnknown
+        );
+        assert_eq!(
+            super::item_error("item", &transient).code,
+            DirectItemErrorCode::Unavailable
         );
     }
 }

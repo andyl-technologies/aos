@@ -10,6 +10,8 @@ pub(super) fn refusal_reason(error: &anyhow::Error) -> &'static str {
         "direct reservation source changed" => "source_changed",
         "direct guard provider effect remains unknown" => "provider_unknown",
         "external physical effect remains unknown" => "external_unknown",
+        "direct guard prior physical effect unknown" => "prior_unknown",
+        "external baseline provider effect remains unknown" => "baseline_unknown",
         "external former destination session remains active" => "destination_active",
         "direct baseline already published" => "already_published",
         "lease not yet valid or expired under qualified uncertainty" => "lease_time",
@@ -28,6 +30,21 @@ pub(super) fn refusal_reason(error: &anyhow::Error) -> &'static str {
         "original renewal window expired or rolled back" => "renewal_clock",
         _ => "other",
     }
+}
+
+/// Carries the fixed refusal label across the Durable Object boundary.
+#[cfg(target_arch = "wasm32")]
+pub(super) const REFUSAL_HEADER: &str = "x-aos-direct-guard-refusal";
+
+/// Reports whether a refusal label means a retained provider effect is unknown.
+///
+/// Such a refusal is not transient: retrying the same control cannot settle it,
+/// so callers report `BlockedUnknown` rather than a retryable refusal.
+pub(super) fn blocks_unknown(label: &str) -> bool {
+    matches!(
+        label,
+        "provider_unknown" | "external_unknown" | "prior_unknown" | "baseline_unknown"
+    )
 }
 
 /// Identifies a preparation boundary without exposing its nested error.
@@ -50,7 +67,7 @@ pub(super) fn refusal_phase(error: &anyhow::Error) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{refusal_phase, refusal_reason};
+    use super::{blocks_unknown, refusal_phase, refusal_reason};
 
     #[test]
     fn nested_refusals_keep_only_the_fixed_category() {
@@ -82,5 +99,24 @@ mod tests {
             refusal_phase(&anyhow::anyhow!("direct baseline: lease private suffix")),
             "other"
         );
+    }
+
+    #[test]
+    fn only_unknown_effect_labels_block_retries() {
+        for message in [
+            "direct guard provider effect remains unknown",
+            "external physical effect remains unknown",
+            "direct guard prior physical effect unknown",
+            "external baseline provider effect remains unknown",
+        ] {
+            assert!(blocks_unknown(refusal_reason(&anyhow::anyhow!(message))));
+        }
+        for message in [
+            "direct baseline observation expired",
+            "direct guard original admission expired",
+            "private provider credentials",
+        ] {
+            assert!(!blocks_unknown(refusal_reason(&anyhow::anyhow!(message))));
+        }
     }
 }

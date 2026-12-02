@@ -13,7 +13,9 @@
 //! each one this coordinator has not yet seen Committed, whether from staging,
 //! background completion or an earlier barrier. Later passes resend only the
 //! originals whose last reply was still pending, in journal order, instead of
-//! rereading and revalidating every committed original.
+//! rereading and revalidating every committed original. An unavailable control
+//! or item reply leaves its originals pending for a later pass; passes without
+//! a new commit back off up to a few seconds, always within the deadline.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -28,6 +30,19 @@ use super::*;
 // One admitted descriptor wave also bounds retained completion work. Final
 // promotion has its own server-owned dependency checks and shared provider pool.
 const MAX_PARALLEL_COMPLETION_BATCHES: usize = 8;
+
+/// Pause between passes that still made progress.
+const PASS_INITIAL_DELAY: Duration = Duration::from_millis(250);
+
+/// Cap on the pause after repeated passes without a new commit.
+const PASS_MAXIMUM_DELAY: Duration = Duration::from_secs(4);
+
+/// Returns the pause after `idle_passes` consecutive passes without a commit.
+fn pass_delay(idle_passes: u32) -> Duration {
+    PASS_INITIAL_DELAY
+        .saturating_mul(1u32 << idle_passes.min(16))
+        .min(PASS_MAXIMUM_DELAY)
+}
 
 /// Validated outcome of one completion page.
 pub(super) struct Progress {
@@ -170,7 +185,9 @@ impl DirectUploadCoordinator {
         confirmed: &mut BTreeSet<String>,
     ) -> Result<(), DirectClientError> {
         let mut retained: Option<Vec<DirectRetainedCompletion>> = None;
+        let mut idle_passes = 0u32;
         loop {
+            let committed_before = confirmed.len();
             let mut pending = Vec::new();
             let mut in_flight = InFlight::new();
             match retained.take() {
@@ -207,8 +224,15 @@ impl DirectUploadCoordinator {
                     .cmp(&right.request.session.session_id)
             });
             retained = Some(pending);
+
+            // A pass that committed nothing backs off; any progress resets it.
+            idle_passes = if confirmed.len() > committed_before {
+                0
+            } else {
+                idle_passes.saturating_add(1)
+            };
             let next = tokio::time::Instant::now()
-                .checked_add(Duration::from_millis(250))
+                .checked_add(pass_delay(idle_passes))
                 .unwrap_or(deadline)
                 .min(deadline);
             tokio::time::sleep_until(next).await;
@@ -351,7 +375,23 @@ impl DirectUploadCoordinator {
             return Err(DirectClientError::Invalid);
         }
         let request = DirectUploadRequest::CompleteBatch(batch);
-        let response = before_deadline(deadline, execute_retry(&self.control, &request)).await?;
+        let response = match before_deadline(deadline, execute_retry(&self.control, &request)).await
+        {
+            Ok(response) => response,
+            // Unavailable means a control dependency is temporarily down,
+            // not that an original failed. The originals stay pending so
+            // the caller resends them after its backoff, within its own
+            // deadline; blocked, denied and invalid replies stay fatal.
+            Err(DirectClientError::ControlUnavailable)
+                if tokio::time::Instant::now() < deadline =>
+            {
+                return Ok(Progress {
+                    confirmed: Vec::new(),
+                    unconfirmed: items,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         if response.sessions.len() != items.len() || !response.grants.is_empty() {
             return Err(DirectClientError::Invalid);
         }
@@ -398,5 +438,21 @@ impl DirectUploadCoordinator {
             confirmed,
             unconfirmed,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_passes_back_off_up_to_the_cap_and_progress_resets() {
+        let delays: Vec<_> = (0..6).map(pass_delay).collect();
+
+        assert_eq!(
+            delays,
+            [250, 500, 1000, 2000, 4000, 4000].map(Duration::from_millis)
+        );
+        assert_eq!(pass_delay(u32::MAX), PASS_MAXIMUM_DELAY);
     }
 }

@@ -43,12 +43,15 @@ pub(crate) async fn physical_fetch(
             Ok(Response::ok(String::from_utf8(body).map_err(error)?)?.with_headers(headers))
         }
         Err(error) => {
+            let reason = super::diagnostics::refusal_reason(&error);
             worker::console_error!(
-                "direct_physical_guard_refused phase={} reason={}",
+                "direct_physical_guard_refused phase={} reason={reason}",
                 super::diagnostics::refusal_phase(&error),
-                super::diagnostics::refusal_reason(&error)
             );
-            Response::error("direct physical guard refused", 409)
+            // Only the fixed label crosses the boundary, never the error text.
+            let headers = worker::Headers::new();
+            headers.set(super::diagnostics::REFUSAL_HEADER, reason)?;
+            Ok(Response::error("direct physical guard refused", 409)?.with_headers(headers))
         }
     }
 }
