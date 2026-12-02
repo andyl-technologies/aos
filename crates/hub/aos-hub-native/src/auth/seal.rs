@@ -124,7 +124,7 @@ pub(crate) fn read_secret_file_zeroizing(path: &Path) -> Result<Zeroizing<Vec<u8
 
 #[cfg(unix)]
 fn read_secret_file_unix(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let (parent_fd, name) = open_secure_secret_parent(path)?;
+    let (parent_fd, name, parent_metadata) = open_secure_secret_parent(path)?;
     let fd = rustix::fs::openat(
         &parent_fd,
         name,
@@ -149,8 +149,21 @@ fn read_secret_file_unix(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         "secret file {} is not owned by root or the effective user",
         path.display()
     );
+    let credentials_dir = std::env::var_os("CREDENTIALS_DIRECTORY").map(std::path::PathBuf::from);
+    let mode_is_secure = secret_file_mode_is_secure(path, u32::from(metadata.st_mode))
+        || systemd_credential_mode_is_secure(
+            path,
+            credentials_dir.as_deref(),
+            u32::from(metadata.st_mode),
+            metadata.st_uid,
+            metadata.st_gid,
+            u32::from(parent_metadata.st_mode),
+            parent_metadata.st_uid,
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
     anyhow::ensure!(
-        secret_file_mode_is_secure(path, u32::from(metadata.st_mode)),
+        mode_is_secure,
         "secret file {} grants group/other permissions",
         path.display()
     );
@@ -193,7 +206,9 @@ fn read_secret_file_unix(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 #[cfg(unix)]
-fn open_secure_secret_parent(path: &Path) -> Result<(std::os::fd::OwnedFd, &std::ffi::OsStr)> {
+fn open_secure_secret_parent(
+    path: &Path,
+) -> Result<(std::os::fd::OwnedFd, &std::ffi::OsStr, rustix::fs::Stat)> {
     let parent = path
         .parent()
         .context("secret path has no parent directory")?;
@@ -242,7 +257,7 @@ fn open_secure_secret_parent(path: &Path) -> Result<(std::os::fd::OwnedFd, &std:
         "secret parent {} must be a non-writable directory owned by root or the effective user",
         parent.display()
     );
-    Ok((parent_fd, name))
+    Ok((parent_fd, name, metadata))
 }
 
 #[cfg(unix)]
@@ -263,6 +278,49 @@ fn secret_parent_mode_is_secure(mode: u32) -> bool {
 #[cfg(unix)]
 fn secret_file_mode_is_secure(_path: &Path, mode: u32) -> bool {
     mode & 0o077 == 0
+}
+
+/// Accepts root-owned read-only credential files delivered by systemd's
+/// `LoadCredential=` inside `$CREDENTIALS_DIRECTORY`.
+///
+/// Systemd mounts `/run/credentials/<unit>/` as a private credential directory
+/// (`0500` or `0550` with a POSIX ACL for the service user) and creates each
+/// credential file as `0400` owned by `root:root` plus a read-only POSIX ACL
+/// for the service UID. On Linux, POSIX ACLs expose the `ACL_MASK` (`r--`) in
+/// the group permission bits of `st_mode`, yielding `0440` owned by
+/// `root:root` (or `root:<service-group>`). Any write, execute, or world bits
+/// remain rejected.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn systemd_credential_mode_is_secure(
+    path: &Path,
+    credentials_dir: Option<&Path>,
+    file_mode: u32,
+    file_uid: u32,
+    file_gid: u32,
+    parent_mode: u32,
+    parent_uid: u32,
+    effective_user: u32,
+    effective_group: u32,
+) -> bool {
+    let Some(dir) = credentials_dir else {
+        return false;
+    };
+    if path.parent() != Some(dir)
+        || file_uid != 0
+        || file_mode & 0o222 != 0
+        || !trusted_secret_owner_for(parent_uid, effective_user)
+    {
+        return false;
+    }
+
+    let posix_acl_or_service_group_readonly = file_mode & 0o777 == 0o440
+        && (file_gid == 0 || file_gid == effective_group)
+        && parent_mode & 0o027 == 0;
+    let owner_confined_readonly =
+        file_mode & 0o111 == 0 && parent_uid == effective_user && parent_mode & 0o077 == 0;
+
+    posix_acl_or_service_group_readonly || owner_confined_readonly
 }
 
 /// Writes `key` to `path` with `0600` permissions, creating parent dirs.
@@ -294,7 +352,7 @@ fn write_key_0600(path: &Path, key: &[u8]) -> Result<()> {
     }
     #[cfg(unix)]
     {
-        let (parent_fd, name) = open_secure_secret_parent(path)?;
+        let (parent_fd, name, _) = open_secure_secret_parent(path)?;
         let temporary_name = format!(
             ".{}.{}.tmp",
             name.to_string_lossy(),
@@ -379,6 +437,98 @@ mod tests {
         assert!(!secret_file_mode_is_secure(path, 0o100440));
         assert!(!secret_file_mode_is_secure(path, 0o100460));
         assert!(!secret_file_mode_is_secure(path, 0o100444));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_credential_mode_accepts_private_readonly_delivery_and_rejects_leaks() {
+        let dir = Path::new("/run/credentials/aos-hub.service");
+        let path = dir.join("route-reservation-keys");
+
+        // Systemd 0400 + POSIX ACL (st_mode 0440 root:root) inside 0550 root:root.
+        assert!(systemd_credential_mode_is_secure(
+            &path,
+            Some(dir),
+            0o100440,
+            0,
+            0,
+            0o040550,
+            0,
+            802,
+            802,
+        ));
+
+        // Systemd 0440 root:<service-gid> inside a non-world-accessible directory.
+        assert!(systemd_credential_mode_is_secure(
+            &path,
+            Some(dir),
+            0o100440,
+            0,
+            802,
+            0o040550,
+            0,
+            802,
+            802,
+        ));
+
+        // Systemd 0444 root:root inside an owner-only 0500 credential directory.
+        assert!(systemd_credential_mode_is_secure(
+            &path,
+            Some(dir),
+            0o100444,
+            0,
+            0,
+            0o040500,
+            802,
+            802,
+            802,
+        ));
+
+        // Reject writable bits, mismatched group, world-accessible parent, or unrelated path.
+        assert!(!systemd_credential_mode_is_secure(
+            &path,
+            Some(dir),
+            0o100640,
+            0,
+            802,
+            0o040550,
+            0,
+            802,
+            802,
+        ));
+        assert!(!systemd_credential_mode_is_secure(
+            &path,
+            Some(dir),
+            0o100440,
+            0,
+            999,
+            0o040550,
+            0,
+            802,
+            802,
+        ));
+        assert!(!systemd_credential_mode_is_secure(
+            &path,
+            Some(dir),
+            0o100444,
+            0,
+            0,
+            0o040755,
+            802,
+            802,
+            802,
+        ));
+        assert!(!systemd_credential_mode_is_secure(
+            Path::new("/tmp/route-reservation-keys"),
+            Some(dir),
+            0o100440,
+            0,
+            802,
+            0o040550,
+            0,
+            802,
+            802,
+        ));
     }
 
     #[test]
