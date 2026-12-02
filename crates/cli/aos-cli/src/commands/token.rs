@@ -13,11 +13,12 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::cli::TokenCmd;
+use crate::error::CliError;
 use aos_cli_ui::output::Printer;
 
 const DEFAULT_SERVE_CONFIG: &str = "/etc/aos/serve.toml";
@@ -62,12 +63,20 @@ fn resolve_socket_path_with_inputs(
     has_root_env: bool,
 ) -> Result<PathBuf> {
     if let Some(socket) = socket {
+        if socket.as_os_str().is_empty() {
+            return Err(CliError::invalid_argument(
+                "--socket path must not be empty",
+            ));
+        }
         return Ok(socket.to_path_buf());
     }
 
     if let Some(config_path) = config {
         if !config_path.exists() {
-            bail!("server config file not found: {}", config_path.display());
+            return Err(CliError::invalid_argument(format!(
+                "server config file not found: {}",
+                config_path.display()
+            )));
         }
         let cfg = aos_build_server::config::load_config(config_path)
             .context("loading server configuration for bootstrap socket")?;
@@ -172,15 +181,49 @@ async fn create(
     expires: &Option<String>,
     comment: Option<&str>,
 ) -> Result<()> {
-    let perms: Vec<&str> = permissions.split(',').map(|s| s.trim()).collect();
+    if views.is_empty() || views.iter().any(|v| v.trim().is_empty()) {
+        return Err(CliError::invalid_argument(
+            "--view must contain at least one non-empty view name",
+        ));
+    }
+
+    let perms: Vec<&str> = permissions
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if perms.is_empty() {
+        return Err(CliError::invalid_argument(
+            "--permissions must specify at least one permission (e.g., \"read,build\")",
+        ));
+    }
+    for perm in &perms {
+        if !matches!(*perm, "read" | "build") {
+            return Err(CliError::invalid_argument(format!(
+                "invalid permission '{perm}' for --permissions (expected 'read' or 'build')"
+            )));
+        }
+    }
 
     let expires_in: Option<i64> = match expires {
         Some(s) => {
             let dur: std::time::Duration = s
                 .parse::<humantime::Duration>()
-                .context("invalid duration for --expires")?
+                .map_err(|err| {
+                    CliError::invalid_argument(format!(
+                        "invalid duration for --expires '{s}': {err}"
+                    ))
+                })?
                 .into();
-            Some(dur.as_secs() as i64)
+            if dur.as_secs() == 0 {
+                return Err(CliError::invalid_argument(
+                    "--expires duration must be at least 1s",
+                ));
+            }
+            let secs = i64::try_from(dur.as_secs()).map_err(|_| {
+                CliError::invalid_argument(format!("--expires duration '{s}' is too large"))
+            })?;
+            Some(secs)
         }
         None => None,
     };
@@ -271,6 +314,9 @@ async fn list(printer: &Printer, socket_path: &Path) -> Result<()> {
 
 /// `aos token revoke` — invalidate a token by id.
 async fn revoke(printer: &Printer, socket_path: &Path, token_id: &str) -> Result<()> {
+    if token_id.trim().is_empty() {
+        return Err(CliError::invalid_argument("--token-id must not be empty"));
+    }
     let req = serde_json::json!({ "action": "revoke", "token_id": token_id });
     let data = send_request(socket_path, &req).await?;
 
@@ -285,6 +331,9 @@ async fn revoke(printer: &Printer, socket_path: &Path, token_id: &str) -> Result
 /// `aos token rotate` — revoke the old token (1h grace period) and mint
 /// a replacement, printing the new id and secret.
 async fn rotate(printer: &Printer, socket_path: &Path, token_id: &str) -> Result<()> {
+    if token_id.trim().is_empty() {
+        return Err(CliError::invalid_argument("--token-id must not be empty"));
+    }
     let req = serde_json::json!({ "action": "rotate", "token_id": token_id });
     let data = send_request(socket_path, &req).await?;
 

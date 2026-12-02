@@ -42,13 +42,15 @@ pub struct AbilityEvaluateArgs {
 pub struct AbilityJournalArgs {
     /// Read this native activation journal
     pub journal: PathBuf,
-    /// Select checked JSON output
-    #[arg(long, value_enum, default_value_t = JournalRenderFormat::Json)]
-    pub format: JournalRenderFormat,
+    /// Select the output representation
+    #[arg(long, value_enum)]
+    pub format: Option<JournalRenderFormat>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum JournalRenderFormat {
+    /// Render a human-readable journal summary
+    Text,
     /// Emit the checked native journal inspection
     Json,
 }
@@ -139,6 +141,17 @@ pub struct AbilityDiagnosticArgs {
     /// Select protected details to disclose
     #[arg(long, value_enum, default_value_t = AbilityDiagnosticAudience::Redacted)]
     pub audience: AbilityDiagnosticAudience,
+    /// Select the diagnostic representation (default: json)
+    #[arg(long, value_enum)]
+    pub format: Option<DiagnosticRenderFormat>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum DiagnosticRenderFormat {
+    /// Render a human-readable generation diagnostic summary
+    Text,
+    /// Emit the checked generation inspection JSON
+    Json,
 }
 
 #[derive(Args)]

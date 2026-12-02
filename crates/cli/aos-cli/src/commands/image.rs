@@ -53,6 +53,7 @@ const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 pub async fn run(command: &ImageCommand, printer: &Printer) -> Result<()> {
     match command {
         ImageCommand::List(args) => {
+            validate_selection(&args.selection)?;
             let activity = printer.activity(&format!(
                 "Resolving images from {}",
                 args.selection
@@ -76,6 +77,7 @@ pub async fn run(command: &ImageCommand, printer: &Printer) -> Result<()> {
             Ok(())
         }
         ImageCommand::Show(args) => {
+            validate_selection(&args.selection)?;
             let activity = printer.activity(&format!(
                 "Resolving image from {}",
                 args.selection
@@ -96,8 +98,64 @@ pub async fn run(command: &ImageCommand, printer: &Printer) -> Result<()> {
             }
             Ok(())
         }
-        ImageCommand::Download(args) => download(args, printer).await,
+        ImageCommand::Download(args) => {
+            validate_selection(&args.selection)?;
+            if let Some(output) = args.output.as_deref() {
+                validate_output_path(output)?;
+            }
+            download(args, printer).await
+        }
     }
+}
+
+/// Validates user-supplied image selection arguments before network or registry access.
+fn validate_selection(selection: &ImageSelectionArgs) -> Result<()> {
+    if selection.registry.trim().is_empty() {
+        return Err(CliError::invalid_argument("--registry must not be empty"));
+    }
+    if let Some(hub) = selection.hub.as_deref() {
+        let token = hub_token(selection);
+        reject_insecure_bearer(hub, token.as_deref())?;
+    }
+    for (flag, value) in [
+        ("--package", selection.package.as_deref()),
+        ("--release", selection.release.as_deref()),
+        ("--channel", selection.channel.as_deref()),
+        ("--architecture", selection.architecture.as_deref()),
+        ("--format", selection.format.as_deref()),
+    ] {
+        if let Some(value) = value
+            && value.trim().is_empty()
+        {
+            return Err(CliError::invalid_argument(format!(
+                "{flag} must not be empty"
+            )));
+        }
+    }
+    if let Some(target) = selection.target.as_deref() {
+        serde_json::from_value::<aos_registry_format::consumer::ImageTarget>(
+            serde_json::Value::String(target.to_string()),
+        )
+        .map_err(|_| {
+            CliError::invalid_argument(format!(
+                "unsupported image --target '{target}' (expected one of: bare-metal, qemu-kvm, openstack, vmware, hyper-v)"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Ensures an explicit `--output` path names a destination file.
+fn validate_output_path(output: &Path) -> Result<()> {
+    let has_file_name = output
+        .file_name()
+        .is_some_and(|name| name != OsStr::new(".") && name != OsStr::new(".."));
+    if !has_file_name {
+        return Err(CliError::invalid_argument(
+            "image --output must name a file",
+        ));
+    }
+    Ok(())
 }
 
 async fn request_images(
@@ -649,15 +707,15 @@ fn print_download_result(
         "status": if already_present { "already_downloaded" } else { "downloaded" },
         "path": path,
         "release": image.release,
-        "byteSize": image.byte_size,
+        "byte_size": image.byte_size,
         "sha256": image.sha256,
-        "storePath": image.store_path,
-        "narHash": image.nar_hash,
-        "narSize": image.nar_size,
-        "cacheUrls": image.cache_urls,
+        "store_path": image.store_path,
+        "nar_hash": image.nar_hash,
+        "nar_size": image.nar_size,
+        "cache_urls": image.cache_urls,
         "verified": true,
-        "resumedFrom": resumed_from,
-        "elapsedMs": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        "resumed_from": resumed_from,
+        "elapsed_ms": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     })) {
         return Ok(());
     }
@@ -1529,14 +1587,22 @@ fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
 }
 
 fn reject_insecure_bearer(hub: &str, token: Option<&str>) -> Result<()> {
-    let url = reqwest::Url::parse(hub).context("invalid Hub URL")?;
+    let url = reqwest::Url::parse(hub)
+        .map_err(|err| CliError::invalid_argument(format!("invalid Hub URL '{hub}': {err}")))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(CliError::invalid_argument(format!(
+            "invalid Hub URL '{hub}': expected an http(s) URL with a host"
+        )));
+    }
     let loopback = match url.host() {
         Some(url::Host::Ipv4(address)) => address.is_loopback(),
         Some(url::Host::Ipv6(address)) => address.is_loopback(),
         Some(url::Host::Domain(_)) | None => false,
     };
     if token.is_some() && url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-        bail!("refusing to send an image bearer token over non-HTTPS, non-loopback Hub transport");
+        return Err(CliError::invalid_argument(
+            "refusing to send an image bearer token over non-HTTPS, non-loopback Hub transport",
+        ));
     }
     Ok(())
 }

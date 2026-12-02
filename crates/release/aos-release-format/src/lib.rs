@@ -27,6 +27,8 @@
 //! - [`profile_override`] validates threshold-signed soak and ring relaxations.
 //! - [`inventory`] validates the Nix-derived four-target package inventory.
 //! - [`signing`] defines role-bound signing requests and responses.
+//! - [`multiparty`] defines asynchronous multi-party threshold signing requests
+//!   and signature shares.
 //! - [`state`] defines the append-only, per-destination release journal.
 //! - [`receipt`] binds publication, qualification, and channel operations on
 //!   Hub and static surfaces.
@@ -68,6 +70,7 @@ pub mod evidence;
 pub mod fitness;
 pub mod inventory;
 pub mod manifest;
+pub mod multiparty;
 pub mod plan;
 pub mod platform;
 pub mod profile_override;

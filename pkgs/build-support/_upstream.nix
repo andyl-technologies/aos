@@ -185,21 +185,128 @@
     minimumAgeDays = checked.minimumAgeDays or 0;
   };
 
+  requireKeyringPath = label: value: let
+    rel = requireRelativePath label value;
+  in
+    if
+      rel
+      != "."
+      && (lib.hasPrefix "pkgs/" rel || lib.hasPrefix "security/" rel)
+    then rel
+    else throw "mkUpstream: ${label} must reside under pkgs/ or security/";
+
+  requireTrustedKeys = label: values:
+    if
+      builtins.isList values
+      && values != []
+      && builtins.length values <= 32
+      && builtins.all (
+        value:
+          builtins.isString value
+          && value != ""
+          && (lib.hasPrefix "ssh-ed25519 " value || lib.hasPrefix "ed25519:" value)
+      )
+      values
+      && builtins.length values == builtins.length (lib.unique values)
+    then values
+    else throw "mkUpstream: ${label} must contain 1..32 unique `ssh-ed25519 ...` or `ed25519:...` keys";
+
+  requireTemplateList = components: label: values:
+    if builtins.isList values && values != [] && builtins.length values <= 16
+    then builtins.map (normalizeTemplate components) values
+    else throw "mkUpstream: ${label} must contain between 1 and 16 URL templates";
+
+  normalizeVerification = components: verification: let
+    kind = requireEnum "source verification kind" ["detached-sshsig" "detached-ed25519" "detached-openpgp" "signed-sha256-sums"] (verification.kind or null);
+  in
+    if kind == "detached-sshsig"
+    then let
+      checked = assertFields "detached-sshsig verification" ["kind" "signatureUrlTemplates" "namespace" "trustedKeys"] [] verification;
+    in {
+      inherit kind;
+      signatureUrlTemplates = requireTemplateList components "verification.signatureUrlTemplates" checked.signatureUrlTemplates;
+      namespace = requireString "verification.namespace" checked.namespace;
+      trustedKeys = requireTrustedKeys "verification.trustedKeys" checked.trustedKeys;
+    }
+    else if kind == "detached-ed25519"
+    then let
+      checked = assertFields "detached-ed25519 verification" ["kind" "signatureUrlTemplates" "trustedKeys"] [] verification;
+    in {
+      inherit kind;
+      signatureUrlTemplates = requireTemplateList components "verification.signatureUrlTemplates" checked.signatureUrlTemplates;
+      trustedKeys = requireTrustedKeys "verification.trustedKeys" checked.trustedKeys;
+    }
+    else if kind == "detached-openpgp"
+    then let
+      checked = assertFields "detached-openpgp verification" ["kind" "signatureUrlTemplates" "keyringPath"] [] verification;
+    in {
+      inherit kind;
+      signatureUrlTemplates = requireTemplateList components "verification.signatureUrlTemplates" checked.signatureUrlTemplates;
+      keyringPath = requireKeyringPath "verification.keyringPath" checked.keyringPath;
+    }
+    else let
+      checked =
+        assertFields "signed-sha256-sums verification"
+        ["kind" "manifestUrlTemplates" "signatureUrlTemplates" "signatureFormat"]
+        ["namespace" "trustedKeys" "keyringPath" "artifactName"]
+        verification;
+      signatureFormat = requireEnum "verification.signatureFormat" ["sshsig" "ed25519" "openpgp"] checked.signatureFormat;
+      base =
+        {
+          inherit kind signatureFormat;
+          manifestUrlTemplates = requireTemplateList components "verification.manifestUrlTemplates" checked.manifestUrlTemplates;
+          signatureUrlTemplates = requireTemplateList components "verification.signatureUrlTemplates" checked.signatureUrlTemplates;
+        }
+        // lib.optionalAttrs (checked ? artifactName) {
+          artifactName = normalizeSegment components checked.artifactName;
+        };
+    in
+      if signatureFormat == "sshsig"
+      then
+        if checked ? keyringPath
+        then throw "mkUpstream: signed-sha256-sums with sshsig cannot declare keyringPath"
+        else
+          base
+          // {
+            namespace = requireString "verification.namespace" (checked.namespace or "");
+            trustedKeys = requireTrustedKeys "verification.trustedKeys" (checked.trustedKeys or []);
+          }
+      else if signatureFormat == "ed25519"
+      then
+        if (checked ? namespace) || (checked ? keyringPath)
+        then throw "mkUpstream: signed-sha256-sums with ed25519 cannot declare namespace or keyringPath"
+        else
+          base
+          // {
+            trustedKeys = requireTrustedKeys "verification.trustedKeys" (checked.trustedKeys or []);
+          }
+      else if (checked ? namespace) || (checked ? trustedKeys)
+      then throw "mkUpstream: signed-sha256-sums with openpgp cannot declare namespace or trustedKeys"
+      else
+        base
+        // {
+          keyringPath = requireKeyringPath "verification.keyringPath" (checked.keyringPath or "");
+        };
+
   normalizeSource = components: slotName: source: let
-    checked = assertFields "source '${slotName}'" ["fetcher" "urlTemplates" "hash" "hashMode" "allowedRedirectHosts"] [] source;
+    checked = assertFields "source '${slotName}'" ["fetcher" "urlTemplates" "hash" "hashMode" "allowedRedirectHosts"] ["verification"] source;
     templates = builtins.map (normalizeTemplate components) checked.urlTemplates;
     urls = builtins.map (renderTemplate components) checked.urlTemplates;
     hash = requireString "source hash" checked.hash;
     derivation = fetchurl {inherit urls hash;};
   in {
-    metadata = {
-      fetcher = requireEnum "source fetcher" ["fetchurl"] checked.fetcher;
-      derivation = derivation.drvPath;
-      urlTemplates = templates;
-      inherit hash;
-      hashMode = requireEnum "source hashMode" ["flat" "recursive"] checked.hashMode;
-      allowedRedirectHosts = requireSortedStrings "allowedRedirectHosts" checked.allowedRedirectHosts;
-    };
+    metadata =
+      {
+        fetcher = requireEnum "source fetcher" ["fetchurl"] checked.fetcher;
+        derivation = derivation.drvPath;
+        urlTemplates = templates;
+        inherit hash;
+        hashMode = requireEnum "source hashMode" ["flat" "recursive"] checked.hashMode;
+        allowedRedirectHosts = requireSortedStrings "allowedRedirectHosts" checked.allowedRedirectHosts;
+      }
+      // lib.optionalAttrs (checked ? verification) {
+        verification = normalizeVerification components checked.verification;
+      };
     inherit derivation;
   };
 

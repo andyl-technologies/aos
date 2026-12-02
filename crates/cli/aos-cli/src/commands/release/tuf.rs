@@ -10,6 +10,9 @@ use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::manifest::ManifestEnvelopeV1;
+use aos_release_format::multiparty::{
+    SignatureShareV1, SigningRequestV1, ThresholdArtifactKind, aggregate_tuf_signatures,
+};
 use aos_release_format::plan::ReleasePlan;
 use aos_release_format::signing::{
     SIGNING_REQUEST_DOMAIN, SignerRequirement, SigningContext, SigningOperation, SigningRequest,
@@ -27,6 +30,7 @@ use serde::Serialize;
 use crate::cli::ReleaseTufArgs;
 
 use super::capture;
+use super::sign_share;
 use super::verify;
 use aos_release_coordinator::signer::ExternalSigner;
 
@@ -35,17 +39,33 @@ pub(super) async fn run(
     args: &ReleaseTufArgs,
     printer: &aos_cli_ui::output::Printer,
 ) -> Result<()> {
-    if args.output.exists() {
+    let has_shares = !args.signature_shares.is_empty();
+    if !args.prepare_only && args.output.exists() {
         bail!(
             "TUF metadata output already exists: {}",
             args.output.display()
         );
     }
+    if args.prepare_only && !has_shares && args.output.exists() {
+        bail!(
+            "TUF signing request output already exists: {}",
+            args.output.display()
+        );
+    }
+
     let now = parse_utc(&args.now, "TUF verification time")?;
     let plan_bytes = read_canonical(&args.plan, "release plan")?;
     let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
     plan.validate()?;
     let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
+    let destination_binding = args
+        .to
+        .as_deref()
+        .map(|to| {
+            let destination = plan.destination(to)?;
+            Ok::<_, anyhow::Error>((destination.name.clone(), destination.surface))
+        })
+        .transpose()?;
 
     let captured_bundle = capture::bundle(&args.bundle)?;
     if captured_bundle.plan_bytes != plan_bytes {
@@ -101,11 +121,266 @@ pub(super) async fn run(
     if root.signed.registry != plan.registry {
         bail!("TUF root registry differs from the release plan");
     }
+    let delegated_role = TufRole::for_release(plan.release_class);
     require_policy_match(&root.signed, &plan, TufRole::Root)?;
     require_policy_match(&root.signed, &plan, TufRole::Timestamp)?;
+    require_policy_match(&root.signed, &plan, TufRole::Targets)?;
+    require_policy_match(&root.signed, &plan, delegated_role)?;
+    require_policy_match(&root.signed, &plan, TufRole::Snapshot)?;
+
+    let targets_unsigned = canonical_targets_metadata(
+        &plan.registry,
+        args.targets_version,
+        args.targets_expires.clone(),
+    )?;
+    let manifest_envelope_digest = Sha256Digest::of_bytes(&captured_bundle.manifest_bytes);
+    let delegated_unsigned = delegated_release_metadata(
+        &plan.registry,
+        args.delegated_version,
+        args.delegated_expires.clone(),
+        TufReleaseTargetV1 {
+            path: format!(
+                "releases/{}/{}/release-manifest.json",
+                delegated_role.as_str(),
+                plan.version
+            ),
+            release_id: plan.release_id.clone(),
+            release_class: plan.release_class,
+            manifest_digest: manifest_envelope_digest,
+            length: u64::try_from(captured_bundle.manifest_bytes.len())?,
+            record: release_record
+                .as_ref()
+                .map(|(bytes, path)| TufTargetFileV1 {
+                    path: path.clone(),
+                    digest: Sha256Digest::of_bytes(bytes),
+                    length: bytes.len() as u64,
+                }),
+        },
+    )?;
+
+    if args.prepare_only || has_shares {
+        let targets_req = SigningRequestV1::for_tuf(
+            &plan,
+            plan_digest,
+            Some(manifest.payload_digest),
+            TufRole::Targets,
+            args.targets_version,
+            &canonical::to_vec(&targets_unsigned)?,
+            plan_requirement(&plan, TufRole::Targets)?,
+            destination_binding.clone(),
+        )?;
+        let delegated_req = SigningRequestV1::for_tuf(
+            &plan,
+            plan_digest,
+            Some(manifest.payload_digest),
+            delegated_role,
+            args.delegated_version,
+            &canonical::to_vec(&delegated_unsigned)?,
+            plan_requirement(&plan, delegated_role)?,
+            destination_binding.clone(),
+        )?;
+
+        if args.prepare_only && !has_shares {
+            persist_signing_requests(
+                &args.output,
+                &[
+                    (
+                        ThresholdArtifactKind::TufTargets.request_filename(),
+                        &targets_req,
+                    ),
+                    (
+                        ThresholdArtifactKind::TufDelegated.request_filename(),
+                        &delegated_req,
+                    ),
+                ],
+            )?;
+            let targets_digest = targets_req.digest()?;
+            let delegated_digest = delegated_req.digest()?;
+            if printer.json_if_active(&serde_json::json!({
+                "schema_version": "aos.release.tuf-signing-request-result/v1",
+                "release_id": plan.release_id,
+                "round": "targets-and-delegated",
+                "targets_request": args.output.join(ThresholdArtifactKind::TufTargets.request_filename()),
+                "targets_request_digest": targets_digest,
+                "delegated_request": args.output.join(ThresholdArtifactKind::TufDelegated.request_filename()),
+                "delegated_request_digest": delegated_digest,
+                "output": args.output,
+            })) {
+                return Ok(());
+            }
+            printer.success(&format!(
+                "Prepared TUF targets and {} signing requests for {} at {}",
+                delegated_role.as_str(),
+                plan.release_id,
+                args.output.display()
+            ));
+            return Ok(());
+        }
+
+        let partitioned = partition_tuf_shares(&args.signature_shares)?;
+        let (targets_trusted, targets_ids) = resolve_multiparty_role_keys(
+            &root.signed,
+            &plan,
+            TufRole::Targets,
+            &args.targets_keys,
+            args.prepare_only,
+        )?;
+        let (delegated_trusted, delegated_ids) = resolve_multiparty_role_keys(
+            &root.signed,
+            &plan,
+            delegated_role,
+            &args.delegated_keys,
+            args.prepare_only,
+        )?;
+
+        let targets = TufEnvelopeV1 {
+            signed: targets_unsigned,
+            signatures: aggregate_tuf_signatures(
+                &targets_req,
+                &partitioned.targets,
+                &targets_trusted,
+                &targets_ids,
+            )?,
+        };
+        let delegated = TufEnvelopeV1 {
+            signed: delegated_unsigned,
+            signatures: aggregate_tuf_signatures(
+                &delegated_req,
+                &partitioned.delegated,
+                &delegated_trusted,
+                &delegated_ids,
+            )?,
+        };
+
+        let snapshot_unsigned = immutable_snapshot_metadata(
+            &plan.registry,
+            args.snapshot_version,
+            args.snapshot_expires.clone(),
+            &root,
+            &targets,
+            &delegated,
+        )?;
+        let snapshot_req = SigningRequestV1::for_tuf(
+            &plan,
+            plan_digest,
+            Some(manifest.payload_digest),
+            TufRole::Snapshot,
+            args.snapshot_version,
+            &canonical::to_vec(&snapshot_unsigned)?,
+            plan_requirement(&plan, TufRole::Snapshot)?,
+            destination_binding,
+        )?;
+
+        if args.prepare_only {
+            if !partitioned.snapshot.is_empty() {
+                bail!("--prepare-only does not accept snapshot signature shares");
+            }
+            let snapshot_path = args
+                .output
+                .join(ThresholdArtifactKind::TufSnapshot.request_filename());
+            if args.output.exists() {
+                require_existing_request_matches(
+                    &args
+                        .output
+                        .join(ThresholdArtifactKind::TufTargets.request_filename()),
+                    &targets_req,
+                )?;
+                require_existing_request_matches(
+                    &args
+                        .output
+                        .join(ThresholdArtifactKind::TufDelegated.request_filename()),
+                    &delegated_req,
+                )?;
+                sign_share::write_new_canonical(
+                    &snapshot_path,
+                    &snapshot_req,
+                    "TUF snapshot signing request",
+                )?;
+            } else {
+                persist_signing_requests(
+                    &args.output,
+                    &[
+                        (
+                            ThresholdArtifactKind::TufTargets.request_filename(),
+                            &targets_req,
+                        ),
+                        (
+                            ThresholdArtifactKind::TufDelegated.request_filename(),
+                            &delegated_req,
+                        ),
+                        (
+                            ThresholdArtifactKind::TufSnapshot.request_filename(),
+                            &snapshot_req,
+                        ),
+                    ],
+                )?;
+            }
+            let snapshot_digest = snapshot_req.digest()?;
+            if printer.json_if_active(&serde_json::json!({
+                "schema_version": "aos.release.tuf-signing-request-result/v1",
+                "release_id": plan.release_id,
+                "round": "snapshot",
+                "snapshot_request": snapshot_path,
+                "snapshot_request_digest": snapshot_digest,
+                "output": args.output,
+            })) {
+                return Ok(());
+            }
+            printer.success(&format!(
+                "Prepared TUF snapshot signing request for {} at {}",
+                plan.release_id,
+                snapshot_path.display()
+            ));
+            return Ok(());
+        }
+
+        let (snapshot_trusted, snapshot_ids) = resolve_multiparty_role_keys(
+            &root.signed,
+            &plan,
+            TufRole::Snapshot,
+            &args.snapshot_keys,
+            false,
+        )?;
+        let snapshot = TufEnvelopeV1 {
+            signed: snapshot_unsigned,
+            signatures: aggregate_tuf_signatures(
+                &snapshot_req,
+                &partitioned.snapshot,
+                &snapshot_trusted,
+                &snapshot_ids,
+            )?,
+        };
+        let set = ImmutableTufSetV1 {
+            root: root.clone(),
+            targets,
+            delegated,
+            snapshot,
+        };
+        verify_immutable_set(
+            &set,
+            &root_trust,
+            previous_root.as_ref(),
+            now,
+            &TufReleaseExpectation {
+                registry: &plan.registry,
+                release_id: &plan.release_id,
+                release_class: plan.release_class,
+                manifest_digest: manifest_envelope_digest,
+            },
+        )?;
+        persist_set(&args.output, &root_bytes, &set)?;
+        return emit_tuf_result(
+            printer,
+            &summary.release_id,
+            &plan.release_id,
+            delegated_role,
+            manifest_envelope_digest,
+            &set,
+            &args.output,
+        );
+    }
 
     let targets_keys = role_keys(&root.signed, &plan, TufRole::Targets, &args.targets_keys)?;
-    let delegated_role = TufRole::for_release(plan.release_class);
     let delegated_keys = role_keys(&root.signed, &plan, delegated_role, &args.delegated_keys)?;
     let snapshot_keys = role_keys(&root.signed, &plan, TufRole::Snapshot, &args.snapshot_keys)?;
     let external = ExternalSigner::resolve(
@@ -116,11 +391,7 @@ pub(super) async fn run(
     let mut nonces = BTreeSet::new();
 
     let targets = sign_metadata(
-        canonical_targets_metadata(
-            &plan.registry,
-            args.targets_version,
-            args.targets_expires.clone(),
-        )?,
+        targets_unsigned,
         TufRole::Targets,
         &targets_keys,
         &plan,
@@ -130,31 +401,8 @@ pub(super) async fn run(
         &mut nonces,
     )
     .await?;
-    let manifest_envelope_digest = Sha256Digest::of_bytes(&captured_bundle.manifest_bytes);
     let delegated = sign_metadata(
-        delegated_release_metadata(
-            &plan.registry,
-            args.delegated_version,
-            args.delegated_expires.clone(),
-            TufReleaseTargetV1 {
-                path: format!(
-                    "releases/{}/{}/release-manifest.json",
-                    delegated_role.as_str(),
-                    plan.version
-                ),
-                release_id: plan.release_id.clone(),
-                release_class: plan.release_class,
-                manifest_digest: manifest_envelope_digest,
-                length: u64::try_from(captured_bundle.manifest_bytes.len())?,
-                record: release_record
-                    .as_ref()
-                    .map(|(bytes, path)| TufTargetFileV1 {
-                        path: path.clone(),
-                        digest: Sha256Digest::of_bytes(bytes),
-                        length: bytes.len() as u64,
-                    }),
-            },
-        )?,
+        delegated_unsigned,
         delegated_role,
         &delegated_keys,
         &plan,
@@ -203,25 +451,178 @@ pub(super) async fn run(
     )?;
 
     persist_set(&args.output, &root_bytes, &set)?;
+    emit_tuf_result(
+        printer,
+        &summary.release_id,
+        &plan.release_id,
+        delegated_role,
+        manifest_envelope_digest,
+        &set,
+        &args.output,
+    )
+}
+
+fn emit_tuf_result(
+    printer: &aos_cli_ui::output::Printer,
+    summary_release_id: &str,
+    plan_release_id: &str,
+    delegated_role: TufRole,
+    manifest_envelope_digest: Sha256Digest,
+    set: &ImmutableTufSetV1,
+    output: &Path,
+) -> Result<()> {
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.tuf-result/v1",
-        "release_id": summary.release_id,
+        "release_id": summary_release_id,
         "manifest_envelope_digest": manifest_envelope_digest,
         "root_version": set.root.signed.version,
         "targets_version": set.targets.signed.version,
         "delegated_role": set.delegated.signed.role,
         "delegated_version": set.delegated.signed.version,
         "snapshot_version": set.snapshot.signed.version,
-        "output": args.output,
+        "output": output,
     })) {
         return Ok(());
     }
     printer.success(&format!(
         "Authorized release {} in {} TUF metadata at {}",
-        plan.release_id,
+        plan_release_id,
         delegated_role.as_str(),
-        args.output.display()
+        output.display()
     ));
+    Ok(())
+}
+
+struct PartitionedTufShares {
+    targets: Vec<SignatureShareV1>,
+    delegated: Vec<SignatureShareV1>,
+    snapshot: Vec<SignatureShareV1>,
+}
+
+fn partition_tuf_shares(paths: &[PathBuf]) -> Result<PartitionedTufShares> {
+    let mut partitioned = PartitionedTufShares {
+        targets: Vec::new(),
+        delegated: Vec::new(),
+        snapshot: Vec::new(),
+    };
+    for path in paths {
+        let share = sign_share::read_canonical_share(path)?;
+        match share.artifact_kind {
+            ThresholdArtifactKind::TufTargets => partitioned.targets.push(share),
+            ThresholdArtifactKind::TufDelegated => partitioned.delegated.push(share),
+            ThresholdArtifactKind::TufSnapshot => partitioned.snapshot.push(share),
+            other => bail!(
+                "signature share {} has unexpected artifact kind {other} for step tuf",
+                path.display()
+            ),
+        }
+    }
+    Ok(partitioned)
+}
+
+fn resolve_multiparty_role_keys(
+    root: &RootMetadataV1,
+    plan: &ReleasePlan,
+    role: TufRole,
+    specifications: &[String],
+    allow_root_fallback: bool,
+) -> Result<(Vec<TrustedEd25519Key>, BTreeMap<String, String>)> {
+    let policy = root_policy(root, role)?;
+    let _ = plan_requirement(plan, role)?;
+
+    if specifications.is_empty() && allow_root_fallback {
+        let mut trusted = Vec::with_capacity(policy.key_ids.len());
+        let mut identities = BTreeMap::new();
+        for key_id in &policy.key_ids {
+            let declared = root
+                .keys
+                .iter()
+                .find(|key| key.key_id == *key_id)
+                .context("TUF role references an absent root key")?;
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(&declared.public_key_base64)
+                .context("decoding root TUF public key")?;
+            trusted.push(TrustedEd25519Key::from_encoded(key_id.clone(), &raw)?);
+            identities.insert(key_id.clone(), declared.verification_identity.clone());
+        }
+        return Ok((trusted, identities));
+    }
+
+    if specifications.len() < usize::from(policy.threshold)
+        || specifications.len() > policy.key_ids.len()
+    {
+        bail!(
+            "TUF {} multi-party verification requires between {} and {} key specifications",
+            role.as_str(),
+            policy.threshold,
+            policy.key_ids.len()
+        );
+    }
+
+    let paths = parse_key_paths(specifications)?;
+    let mut trusted = Vec::with_capacity(paths.len());
+    let mut identities = BTreeMap::new();
+    for (key_id, path) in paths {
+        if !policy.key_ids.contains(&key_id) {
+            bail!(
+                "TUF {} signing key is outside its role policy",
+                role.as_str()
+            );
+        }
+        let declared = root
+            .keys
+            .iter()
+            .find(|key| key.key_id == key_id)
+            .context("TUF role references an absent root key")?;
+        let declared_bytes =
+            base64::engine::general_purpose::STANDARD.decode(&declared.public_key_base64)?;
+        let key = TrustedEd25519Key::from_encoded(
+            key_id.clone(),
+            &capture::control_file(&path, "TUF role public key")?,
+        )?;
+        if key.public_key.as_slice() != declared_bytes {
+            bail!("TUF role public key differs from trusted root metadata");
+        }
+        trusted.push(key);
+        identities.insert(key_id, declared.verification_identity.clone());
+    }
+    Ok((trusted, identities))
+}
+
+fn persist_signing_requests(output: &Path, files: &[(&str, &SigningRequestV1)]) -> Result<()> {
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".aos-tuf-signing-")
+        .tempdir_in(parent)?;
+    let staged = temporary.path().join("signing");
+    fs::create_dir(&staged)?;
+    for (name, request) in files {
+        write_new(&staged.join(name), &canonical::to_vec(request)?)?;
+    }
+    File::open(&staged)?.sync_all()?;
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &staged,
+        rustix::fs::CWD,
+        output,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn require_existing_request_matches(path: &Path, expected: &SigningRequestV1) -> Result<()> {
+    let existing = sign_share::read_canonical_request(path)?;
+    if existing != *expected {
+        bail!(
+            "existing signing request {} differs from the current TUF parameters",
+            path.display()
+        );
+    }
     Ok(())
 }
 

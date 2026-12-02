@@ -20,6 +20,14 @@ pub async fn aos_main() {
     install_panic_hook("aos");
     let cli = Cli::parse();
     let (progress, color) = maintenance_output_policy(&cli);
+    let daemon_default = matches!(&cli.command, Commands::Serve { .. });
+    crate::logging::try_init(crate::logging::LogConfig::for_cli(
+        cli.verbose,
+        cli.quiet,
+        cli.json,
+        color,
+        daemon_default,
+    ));
     // Replay reserves stdout for exact transaction bytes, including on error.
     // Keep diagnostics on stderr even when global JSON output was requested.
     let native_replay = matches!(
@@ -141,6 +149,13 @@ pub async fn apm_main() {
     let ApmCommand::Package(command) = &cli.command else {
         unreachable!();
     };
+    crate::logging::try_init(crate::logging::LogConfig::for_cli(
+        cli.verbose,
+        cli.quiet,
+        cli.json,
+        cli.color,
+        false,
+    ));
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
     exit_with_result(
         aos_package_manager::run(command, cli.dry_run, cli.yes, &printer).await,
@@ -207,6 +222,13 @@ fn selected_package_surface(args: &[OsString]) -> Option<bool> {
 pub async fn apr_main() {
     install_panic_hook("apr");
     let cli = AprCli::parse();
+    crate::logging::try_init(crate::logging::LogConfig::for_cli(
+        cli.verbose,
+        cli.quiet,
+        cli.json,
+        cli.color,
+        false,
+    ));
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
     exit_with_result(
         aos_package_manager::run_apr(&cli.command, cli.system, cli.dry_run, &printer).await,
@@ -367,7 +389,11 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
         .await;
     }
 
-    if let Some(command) = cli.command.documentation_command()? {
+    if let Some(command) = cli
+        .command
+        .documentation_command()
+        .map_err(|err| CliError::invalid_argument(format!("{err:#}")))?
+    {
         return aos_package_manager::run(
             &aos_package_manager::PackageCommand::Docs { command },
             false,
@@ -413,6 +439,14 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
     // Local VM runs use downloaded artifacts and host-side QEMU tools.
     if let Commands::Vm { command } = &cli.command {
         return commands::vm::run(command, printer);
+    }
+
+    // Validate prefetch arguments before requiring a local repository checkout.
+    if let Commands::Prefetch {
+        package, all, jobs, ..
+    } = &cli.command
+    {
+        commands::prefetch::validate_args(package, *all, *jobs)?;
     }
 
     let nix = NixRunner::new(cli.verbose, cli.quiet)?;

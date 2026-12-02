@@ -5,6 +5,7 @@
 
 use crate::cli::*;
 use crate::commands::input::read_bounded_file;
+use crate::error::CliError;
 use anyhow::{Context as _, Result, ensure};
 use aos_artifact_evidence::consumption::{
     ARTIFACT_CONSUMPTION_EVIDENCE_MAX_BYTES, ArtifactConsumptionExplanation,
@@ -12,8 +13,9 @@ use aos_artifact_evidence::consumption::{
 };
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_core::Sha256Digest;
-use aos_module_docs::runtime::RuntimeDocument;
+use aos_module_docs::runtime::{NativeComparison, ReferenceChanges, RuntimeDocument};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 mod browser;
 mod check_compat;
 mod evaluate;
@@ -37,7 +39,18 @@ pub async fn run(command: &AbilityCommand, printer: &Printer) -> Result<()> {
                 &args.journal,
                 aos_deployment::transaction::journal_limits(),
             )?;
-            printer.json(&serde_json::to_value(&inspection)?);
+            let value = serde_json::to_value(&inspection)?;
+            let format = args
+                .format
+                .unwrap_or(if printer.mode() == OutputMode::Json {
+                    JournalRenderFormat::Json
+                } else {
+                    JournalRenderFormat::Text
+                });
+            match format {
+                JournalRenderFormat::Json => printer.json(&value),
+                JournalRenderFormat::Text => printer.raw(&render_journal_text(&value)),
+            }
             Ok(())
         }
         AbilityCommand::Inspect(args) => {
@@ -54,8 +67,7 @@ pub async fn run(command: &AbilityCommand, printer: &Printer) -> Result<()> {
                 )
                 .await
             } else {
-                printer.json(document.value());
-                Ok(())
+                crate::commands::runtime_docs::emit_document(&document, None, None, printer)
             }
         }
         AbilityCommand::Compare(args) => {
@@ -74,48 +86,73 @@ pub async fn run(command: &AbilityCommand, printer: &Printer) -> Result<()> {
                 let added = later
                     .keys()
                     .filter(|id| !earlier.contains_key(*id))
+                    .cloned()
                     .collect::<Vec<_>>();
                 let removed = earlier
                     .keys()
                     .filter(|id| !later.contains_key(*id))
+                    .cloned()
                     .collect::<Vec<_>>();
                 let mut changed = Vec::new();
                 for (id, effect) in later {
-                    if let Some(previous) = earlier.get(id) {
-                        if previous.revision != effect.revision {
-                            changed.push(id);
-                        }
+                    if let Some(previous) = earlier.get(id)
+                        && previous.revision != effect.revision
+                    {
+                        changed.push(id.clone());
                     }
                 }
-                printer.json(&serde_json::json!({
+                let order_changed = before_graph.graph().order != after_graph.graph().order;
+                let retirement_before = before.transaction_retirement();
+                let retirement_after = after.transaction_retirement();
+                let report = serde_json::json!({
                     "schema": "aos.package.transaction.comparison",
                     "added": added,
                     "removed": removed,
                     "changed": changed,
-                    "desiredOnly": true,
-                    "retirementBefore": before.transaction_retirement(),
-                    "retirementAfter": after.transaction_retirement(),
-                    "orderChanged": before_graph.graph().order != after_graph.graph().order,
-                }));
+                    "desired_only": true,
+                    "retirement_before": retirement_before,
+                    "retirement_after": retirement_after,
+                    "order_changed": order_changed,
+                });
+                if !printer.json_if_active(&report) {
+                    printer.raw(&render_transaction_comparison_text(
+                        &added,
+                        &removed,
+                        &changed,
+                        order_changed,
+                        retirement_before,
+                        retirement_after,
+                    ));
+                }
             } else {
-                printer.json(&serde_json::to_value(before.compare(&after)?)?);
+                let comparison = before.compare(&after)?;
+                if printer.mode() == OutputMode::Json {
+                    printer.json(&serde_json::to_value(&comparison)?);
+                } else {
+                    printer.raw(&render_reference_comparison_text(&comparison));
+                }
             }
             Ok(())
         }
         AbilityCommand::RemovalPreview(args) => {
+            if args.effect.trim().is_empty() {
+                return Err(CliError::invalid_argument("--effect must not be empty"));
+            }
+            if args.max_nodes == 0 || args.max_nodes > 10_000 || args.max_depth > 10_000 {
+                return Err(CliError::invalid_argument(
+                    "invalid removal traversal bounds",
+                ));
+            }
             let document = read_document(&args.document, args.expected_digest.as_deref())?;
             let graph = document
                 .transaction_graph()
                 .context("removal preview requires a native desired transaction")?
                 .graph();
-            ensure!(
-                graph.nodes.contains_key(&args.effect),
-                "selected effect identity is absent"
-            );
-            ensure!(
-                args.max_nodes > 0 && args.max_nodes <= 10000 && args.max_depth <= 10000,
-                "invalid removal traversal bounds"
-            );
+            if !graph.nodes.contains_key(&args.effect) {
+                return Err(CliError::invalid_argument(
+                    "selected effect identity is absent",
+                ));
+            }
             let mut affected = BTreeSet::from([args.effect.clone()]);
             let mut frontier = affected.clone();
             for _ in 0..args.max_depth {
@@ -148,13 +185,20 @@ pub async fn run(command: &AbilityCommand, printer: &Printer) -> Result<()> {
                         .iter()
                         .any(|dependency| affected.contains(dependency))
             });
-            printer.json(&serde_json::json!({
+            let report = serde_json::json!({
                 "schema": "aos.package.transaction.removal-preview",
                 "effect": args.effect,
                 "affected": affected,
                 "truncated": truncated,
-                "desiredOnly": true,
-            }));
+                "desired_only": true,
+            });
+            if !printer.json_if_active(&report) {
+                printer.raw(&render_removal_preview_text(
+                    &args.effect,
+                    &affected,
+                    truncated,
+                ));
+            }
             Ok(())
         }
         AbilityCommand::Diagnostic(args) => {
@@ -163,6 +207,9 @@ pub async fn run(command: &AbilityCommand, printer: &Printer) -> Result<()> {
                 args.generation,
             )?;
             let desired = RuntimeDocument::from_json(&generation.deployment.canonical_bytes()?)?;
+            let desired_effect_count = desired
+                .transaction_graph()
+                .map(|graph| graph.graph().nodes.len());
             // Retained outputs are the committed generation's recorded handler
             // results, not observations of the live resources they describe.
             let value = match args.audience {
@@ -172,8 +219,8 @@ pub async fn run(command: &AbilityCommand, printer: &Printer) -> Result<()> {
                         "generation": args.generation,
                         "sequence": generation.sequence,
                         "content": generation.content,
-                        "desiredEffectCount": desired.transaction_graph().map(|graph| graph.graph().nodes.len()),
-                        "retainedOutputCount": generation.outputs.len(),
+                        "desired_effect_count": desired_effect_count,
+                        "retained_output_count": generation.outputs.len(),
                         "audience": "redacted",
                     })
                 }
@@ -184,26 +231,50 @@ pub async fn run(command: &AbilityCommand, printer: &Printer) -> Result<()> {
                         "sequence": generation.sequence,
                         "content": generation.content,
                         "desired": desired.value(),
-                        "retainedOutputs": generation.outputs,
+                        "retained_outputs": generation.outputs,
                         "audience": "deployment",
                     })
                 }
             };
-            printer.json(&value);
+            // Default to JSON so fleet harnesses consuming `ability diagnostic`
+            // without `--json` remain compatible, while `--format text` offers
+            // a human-readable summary.
+            let format = if printer.mode() == OutputMode::Json {
+                DiagnosticRenderFormat::Json
+            } else {
+                args.format.unwrap_or(DiagnosticRenderFormat::Json)
+            };
+            match format {
+                DiagnosticRenderFormat::Json => printer.json(&value),
+                DiagnosticRenderFormat::Text => printer.raw(&render_diagnostic_text(
+                    args.generation,
+                    generation.sequence,
+                    &generation.content,
+                    args.audience,
+                    desired_effect_count,
+                    generation.outputs.len(),
+                )),
+            }
             Ok(())
         }
         AbilityCommand::ArtifactConsumption(args) => {
+            let provider = args
+                .provider_content
+                .as_deref()
+                .map(|raw| {
+                    Sha256Digest::parse(raw).map_err(|err| {
+                        CliError::invalid_argument(format!(
+                            "invalid --provider-content digest '{raw}': {err}"
+                        ))
+                    })
+                })
+                .transpose()?;
             let bytes = read_bounded_file(
                 &args.evidence,
                 ARTIFACT_CONSUMPTION_EVIDENCE_MAX_BYTES,
                 "realized artifact evidence",
             )?;
             let evidence = CheckedArtifactConsumptionEvidence::decode(&bytes)?;
-            let provider = args
-                .provider_content
-                .as_deref()
-                .map(Sha256Digest::parse)
-                .transpose()?;
             let explanation = evidence.query(&ArtifactConsumptionQuery::new(
                 args.consumer.clone(),
                 provider,
@@ -221,18 +292,223 @@ pub async fn run(command: &AbilityCommand, printer: &Printer) -> Result<()> {
 }
 
 fn read_document(path: &std::path::Path, expected_digest: Option<&str>) -> Result<RuntimeDocument> {
+    let expected = expected_digest
+        .map(|raw| {
+            Sha256Digest::parse(raw).map_err(|err| {
+                CliError::invalid_argument(format!("invalid expected digest '{raw}': {err}"))
+            })
+        })
+        .transpose()?;
     let bytes = read_bounded_file(
         path,
         aos_module_docs::runtime::MAX_RUNTIME_DOCUMENT_BYTES as u64,
         "native runtime document",
     )?;
-    if let Some(expected) = expected_digest {
+    if let Some(expected) = expected {
         ensure!(
-            Sha256Digest::of_bytes(&bytes) == Sha256Digest::parse(expected)?,
+            Sha256Digest::of_bytes(&bytes) == expected,
             "native runtime document differs from its independent digest"
         );
     }
     RuntimeDocument::from_json(&bytes).context("checking native runtime document")
+}
+
+fn render_journal_text(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Activation journal observation");
+    if let Some(transaction) = value.get("transaction").and_then(|v| v.as_str()) {
+        let _ = writeln!(out, "  active transaction: {transaction}");
+    } else {
+        let _ = writeln!(out, "  active transaction: none");
+    }
+    if let Some(completed) = value.get("completed").and_then(|v| v.as_object()) {
+        let tx = completed
+            .get("transaction")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let content = completed
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let _ = writeln!(out, "  last completed: {tx} ({content})");
+    }
+    if let Some(pending) = value.get("pending").and_then(|v| v.as_object()) {
+        let effect = pending
+            .get("effect")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let action = pending
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let _ = writeln!(out, "  pending dispatch: {action} {effect}");
+    }
+    if let Some(restoration) = value.get("restoration").and_then(|v| v.as_object()) {
+        let effect = restoration
+            .get("effect")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let action = restoration
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let _ = writeln!(out, "  active restoration: {action} {effect}");
+    }
+    let records = value
+        .get("records")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    let retained_outputs = value
+        .get("retainedOutputs")
+        .and_then(|v| v.as_object())
+        .map_or(0, serde_json::Map::len);
+    let retired_effects = value
+        .get("retiredEffects")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    let incomplete_tail = value
+        .get("incompleteTailBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let _ = writeln!(out, "  records: {records}");
+    let _ = writeln!(out, "  retained outputs: {retained_outputs}");
+    let _ = writeln!(out, "  retired effects: {retired_effects}");
+    if incomplete_tail > 0 {
+        let _ = writeln!(out, "  incomplete tail bytes: {incomplete_tail}");
+    }
+    out
+}
+
+fn render_transaction_comparison_text(
+    added: &[String],
+    removed: &[String],
+    changed: &[String],
+    order_changed: bool,
+    retirement_before: Option<&BTreeSet<String>>,
+    retirement_after: Option<&BTreeSet<String>>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Transaction comparison (desired only)");
+    let _ = writeln!(out, "  added: {}", added.len());
+    for id in added {
+        let _ = writeln!(out, "    + {id}");
+    }
+    let _ = writeln!(out, "  removed: {}", removed.len());
+    for id in removed {
+        let _ = writeln!(out, "    - {id}");
+    }
+    let _ = writeln!(out, "  changed: {}", changed.len());
+    for id in changed {
+        let _ = writeln!(out, "    ~ {id}");
+    }
+    let _ = writeln!(
+        out,
+        "  order changed: {}",
+        if order_changed { "yes" } else { "no" }
+    );
+    if let Some(before) = retirement_before {
+        let _ = writeln!(out, "  retirement before: {}", before.len());
+        for id in before {
+            let _ = writeln!(out, "    - {id}");
+        }
+    }
+    if let Some(after) = retirement_after {
+        let _ = writeln!(out, "  retirement after: {}", after.len());
+        for id in after {
+            let _ = writeln!(out, "    - {id}");
+        }
+    }
+    out
+}
+
+fn render_reference_comparison_text(comparison: &NativeComparison) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Reference comparison: {} {} -> {} ({})",
+        comparison.package, comparison.from_version, comparison.to_version, comparison.platform
+    );
+    let _ = writeln!(
+        out,
+        "  semantic changes: {}",
+        if comparison.semantic_changed {
+            "yes"
+        } else {
+            "none"
+        }
+    );
+    render_reference_changes_section(&mut out, "options", &comparison.options);
+    render_reference_changes_section(&mut out, "operations", &comparison.operations);
+    render_reference_changes_section(&mut out, "os requirements", &comparison.os_requirements);
+    render_reference_changes_section(
+        &mut out,
+        "module requirements",
+        &comparison.module_requirements,
+    );
+    out
+}
+
+fn render_reference_changes_section(out: &mut String, label: &str, changes: &ReferenceChanges) {
+    if changes.added.is_empty() && changes.removed.is_empty() && changes.changed.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "  {label}:");
+    for path in &changes.added {
+        let _ = writeln!(out, "    + {}", format_path_segments(path));
+    }
+    for path in &changes.removed {
+        let _ = writeln!(out, "    - {}", format_path_segments(path));
+    }
+    for path in &changes.changed {
+        let _ = writeln!(out, "    ~ {}", format_path_segments(path));
+    }
+}
+
+fn format_path_segments(segments: &[String]) -> String {
+    segments
+        .iter()
+        .map(|segment| serde_json::to_string(segment).unwrap_or_else(|_| format!("{segment:?}")))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn render_removal_preview_text(
+    effect: &str,
+    affected: &BTreeSet<String>,
+    truncated: bool,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Removal preview (desired only)");
+    let _ = writeln!(out, "  effect: {effect}");
+    let _ = writeln!(out, "  affected: {}", affected.len());
+    for id in affected {
+        let _ = writeln!(out, "    - {id}");
+    }
+    let _ = writeln!(out, "  truncated: {}", if truncated { "yes" } else { "no" });
+    out
+}
+
+fn render_diagnostic_text(
+    generation: u32,
+    sequence: u64,
+    content: &str,
+    audience: AbilityDiagnosticAudience,
+    desired_effect_count: Option<usize>,
+    retained_output_count: usize,
+) -> String {
+    let audience_label = match audience {
+        AbilityDiagnosticAudience::Redacted => "redacted",
+        AbilityDiagnosticAudience::Deployment => "deployment",
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "Generation {generation} diagnostic ({audience_label})");
+    let _ = writeln!(out, "  sequence: {sequence}");
+    let _ = writeln!(out, "  content: {content}");
+    if let Some(count) = desired_effect_count {
+        let _ = writeln!(out, "  desired effects: {count}");
+    }
+    let _ = writeln!(out, "  retained outputs: {retained_output_count}");
+    out
 }
 
 fn render_artifact_consumption_text(explanation: &ArtifactConsumptionExplanation) -> String {

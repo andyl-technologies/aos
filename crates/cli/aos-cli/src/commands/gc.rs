@@ -15,6 +15,7 @@
 use anyhow::{Context, Result, bail};
 
 use crate::cli::GcCmd;
+use crate::error::CliError;
 use aos_build_client::AosClient;
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
@@ -79,16 +80,27 @@ pub async fn run_remote(
     dry_run: bool,
     max_size: Option<&str>,
 ) -> Result<()> {
+    if url.trim().is_empty() {
+        return Err(CliError::invalid_argument("--remote URL must not be empty"));
+    }
+    if view.trim().is_empty() {
+        return Err(CliError::invalid_argument("--view must not be empty"));
+    }
+
     let resolved_token = token
         .map(str::to_owned)
         .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
-    let token = resolved_token
-        .as_deref()
-        .context("--token (or AOS_BUILD_TOKEN / AOS_TOKEN) is required for remote GC")?;
+    let token = resolved_token.as_deref().ok_or_else(|| {
+        CliError::invalid_argument(
+            "--token (or AOS_BUILD_TOKEN / AOS_TOKEN) is required for remote GC",
+        )
+    })?;
 
     let max_size_bytes = max_size
         .map(|raw| {
-            bandwidth::parse_size(raw).with_context(|| format!("invalid --max-size '{raw}'"))
+            bandwidth::parse_size(raw).map_err(|err| {
+                CliError::invalid_argument(format!("invalid --max-size '{raw}': {err}"))
+            })
         })
         .transpose()?;
 
@@ -163,6 +175,10 @@ fn run_view_gc(
     use aos_build_server::evict;
     use aos_build_server::store::NixStore;
     use aos_build_server::views::ViewManager;
+
+    if view.trim().is_empty() {
+        return Err(CliError::invalid_argument("view name must not be empty"));
+    }
 
     let root = aos_build_server::aos_root();
     let db_path = root.join("var/nix/db/db.sqlite");
@@ -299,6 +315,13 @@ fn run_view_gc(
 
 /// Host mode: local `nix-collect-garbage` with a configurable retention window.
 fn collect_host(nix: &NixRunner, printer: &Printer, older_than: &str) -> Result<()> {
+    let older_than = older_than.trim();
+    if older_than.is_empty() {
+        return Err(CliError::invalid_argument(
+            "--older-than must not be empty (e.g. '7d' or 'all')",
+        ));
+    }
+
     let age = if older_than.eq_ignore_ascii_case("all") {
         None
     } else {
@@ -335,6 +358,16 @@ fn pin_root(printer: &Printer, view: &str, store_path: &str) -> Result<()> {
     use aos_build_server::views::ViewManager;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    if view.trim().is_empty() {
+        return Err(CliError::invalid_argument("view name must not be empty"));
+    }
+
+    let hash = aos_nix::StoreHash::from_store_path(store_path).map_err(|err| {
+        CliError::invalid_argument(format!(
+            "invalid store path '{store_path}' for --pin: {err}"
+        ))
+    })?;
+
     let root = aos_build_server::aos_root();
 
     let view_config = aos_build_server::config::ViewConfig {
@@ -348,9 +381,6 @@ fn pin_root(printer: &Printer, view: &str, store_path: &str) -> Result<()> {
         max_paths: None,
     };
     let view_mgr = ViewManager::new(root.clone(), vec![view_config])?;
-
-    let hash = aos_nix::StoreHash::from_store_path(store_path)
-        .context("extracting hash from store path")?;
 
     // Create the GC root symlink.
     view_mgr.create_gc_root(view, "bin", &hash, store_path)?;

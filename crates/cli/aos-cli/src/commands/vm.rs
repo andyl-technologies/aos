@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::cli::{VmAcceleration, VmCommand, VmListArgs, VmRmArgs, VmRunArgs, VmStopArgs};
+use crate::error::CliError;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
@@ -331,7 +332,9 @@ fn write_pid_file(pid_path: &Path, pid: u32) -> Result<PidFileGuard> {
 fn run_image(args: &VmRunArgs, printer: &Printer) -> Result<()> {
     validate_args(args)?;
     if printer.mode() == OutputMode::Json && !args.dry_run {
-        bail!("--json requires --dry-run because an interactive guest console is not JSON");
+        return Err(CliError::invalid_argument(
+            "--json requires --dry-run because an interactive guest console is not JSON",
+        ));
     }
     let architecture = VmArchitecture::current()?;
     let image = canonical_regular_file(&args.image, "image")?;
@@ -363,7 +366,7 @@ fn run_image(args: &VmRunArgs, printer: &Printer) -> Result<()> {
     let disk_bytes = args
         .disk_size_gib
         .checked_mul(GIB)
-        .context("virtual disk size overflow")?;
+        .ok_or_else(|| CliError::invalid_argument("virtual disk size overflow"))?;
 
     print_plan(
         args,
@@ -476,13 +479,22 @@ fn run_image(args: &VmRunArgs, printer: &Printer) -> Result<()> {
 
 fn validate_args(args: &VmRunArgs) -> Result<()> {
     if args.disk_size_gib < 8 {
-        bail!("--disk-size-gib must be at least 8 for AOS first-boot state");
+        return Err(CliError::invalid_argument(
+            "--disk-size-gib must be at least 8 for AOS first-boot state",
+        ));
     }
     if args.memory_mib < 512 {
-        bail!("--memory-mib must be at least 512");
+        return Err(CliError::invalid_argument(
+            "--memory-mib must be at least 512",
+        ));
     }
     if args.cpus == 0 {
-        bail!("--cpus must be greater than zero");
+        return Err(CliError::invalid_argument(
+            "--cpus must be greater than zero",
+        ));
+    }
+    if let Some(name) = args.name.as_deref() {
+        validate_vm_name(name)?;
     }
     Ok(())
 }
@@ -494,7 +506,9 @@ fn validate_vm_name(candidate: &str) -> Result<()> {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
-        bail!("VM name must contain only ASCII letters, digits, '-' or '_'");
+        return Err(CliError::invalid_argument(
+            "VM name must contain only ASCII letters, digits, '-' or '_'",
+        ));
     }
     Ok(())
 }
@@ -541,7 +555,9 @@ fn resolve_acceleration(requested: VmAcceleration, printer: &Printer) -> Result<
         return match requested {
             VmAcceleration::Auto | VmAcceleration::Hvf => Ok("hvf"),
             VmAcceleration::Tcg => Ok("tcg"),
-            VmAcceleration::Kvm => bail!("--accel kvm is available only on Linux hosts"),
+            VmAcceleration::Kvm => Err(CliError::invalid_argument(
+                "--accel kvm is available only on Linux hosts",
+            )),
         };
     }
 
@@ -560,7 +576,9 @@ fn resolve_acceleration(requested: VmAcceleration, printer: &Printer) -> Result<
             Ok("tcg")
         }
         VmAcceleration::Kvm => bail!("--accel kvm requires an accessible /dev/kvm"),
-        VmAcceleration::Hvf => bail!("--accel hvf is available only on macOS hosts"),
+        VmAcceleration::Hvf => Err(CliError::invalid_argument(
+            "--accel hvf is available only on macOS hosts",
+        )),
     }
 }
 

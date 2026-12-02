@@ -78,6 +78,8 @@ pub(super) enum Step {
     FinalizeCache,
     /// `step assemble`.
     Assemble,
+    /// `step finalize --prepare-only` for multi-party manifest signing.
+    PrepareFinalizeSigning,
     /// `step finalize`.
     Finalize,
     /// `step verify`, recorded in `verification.json`.
@@ -90,8 +92,14 @@ pub(super) enum Step {
     Admit(Phase),
     /// `step record` for the first production destination on its surface.
     Record,
+    /// `step tuf --prepare-only` (round 1: targets and delegated requests).
+    PrepareTufSigning,
+    /// `step tuf --prepare-only` (round 2: snapshot request over signed targets and delegated).
+    PrepareTufSnapshotSigning,
     /// `step tuf` at the destination surface's next metadata versions.
     Tuf,
+    /// `step timestamp refresh --prepare-only` for multi-party timestamp signing.
+    PrepareTimestampSigning,
     /// `step timestamp refresh` naming the new snapshot.
     RefreshTimestamp,
     /// Move an expiring unpublished timestamp and its composed surface aside.
@@ -122,6 +130,7 @@ impl Step {
             Self::FinalizeRegistry => "finalize-registry".to_owned(),
             Self::FinalizeCache => "finalize-cache".to_owned(),
             Self::Assemble => "assemble".to_owned(),
+            Self::PrepareFinalizeSigning => "prepare manifest signing request".to_owned(),
             Self::Finalize => "finalize".to_owned(),
             Self::Verify => "verify".to_owned(),
             Self::Retire(phase) => {
@@ -130,7 +139,14 @@ impl Step {
             Self::Collect(phase) => format!("qualify-run {destination} {phase} (collect)"),
             Self::Admit(phase) => format!("qualify-run {destination} {phase} (sign)"),
             Self::Record => format!("record {destination}"),
+            Self::PrepareTufSigning => format!("prepare TUF signing requests for {destination}"),
+            Self::PrepareTufSnapshotSigning => {
+                format!("prepare TUF snapshot signing request for {destination}")
+            }
             Self::Tuf => format!("tuf {destination}"),
+            Self::PrepareTimestampSigning => {
+                format!("prepare timestamp signing request for {destination}")
+            }
             Self::RefreshTimestamp => format!("timestamp refresh {destination}"),
             Self::RetireTimestamp => format!("retire expiring timestamp of {destination}"),
             Self::ComposeSurface => format!("compose-surface {destination}"),
@@ -175,6 +191,19 @@ pub(super) struct ImageFact {
     pub(super) output: Output,
 }
 
+/// Multi-party threshold signing progress for one signing request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ThresholdSigningFacts {
+    /// Whether multi-party mode is active (configured or triggered by a prepared request).
+    pub(super) multiparty: bool,
+    /// Whether the canonical signing request file has been prepared.
+    pub(super) prepared: bool,
+    /// Distinct verified signature shares collected for the prepared request.
+    pub(super) collected_shares: u16,
+    /// Minimum distinct signature shares required by role policy.
+    pub(super) threshold: u16,
+}
+
 /// Release-wide facts gathered from the journal and the work directory.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct ReleaseFacts {
@@ -202,6 +231,8 @@ pub(super) struct ReleaseFacts {
     pub(super) advisory_input: bool,
     /// Whether the assembled payload exists.
     pub(super) assembled: bool,
+    /// Multi-party signing state for manifest finalization (`finalized/signing/`).
+    pub(super) finalize_signing: ThresholdSigningFacts,
     /// Whether `verification.json` exists.
     pub(super) verified: bool,
 }
@@ -232,6 +263,18 @@ pub(super) struct SurfaceMetadataFacts {
     pub(super) record: bool,
     /// Whether the immutable TUF metadata set exists.
     pub(super) tuf: bool,
+    /// Whether multi-party threshold signing is configured for this release.
+    pub(super) multiparty: bool,
+    /// Multi-party signing state for top-level TUF targets.
+    pub(super) tuf_targets_signing: ThresholdSigningFacts,
+    /// Multi-party signing state for release-class delegated TUF targets.
+    pub(super) tuf_delegated_signing: ThresholdSigningFacts,
+    /// Multi-party signing state for TUF snapshot (round 2).
+    pub(super) tuf_snapshot_signing: ThresholdSigningFacts,
+    /// Multi-party signing state for TUF timestamp.
+    pub(super) timestamp_signing: ThresholdSigningFacts,
+    /// Expiry of a pending multi-party timestamp signing request, if prepared.
+    pub(super) pending_timestamp_expires: Option<SystemTime>,
     /// Expiry of the refreshed timestamp, once one exists.
     pub(super) timestamp_expires: Option<SystemTime>,
     /// Whether the composed surface and its publication overlay exist.
@@ -409,6 +452,22 @@ fn built_step(release: &ReleaseFacts, options: &Options) -> Result<Next> {
     if !release.assembled {
         return Ok(Next::Run(Step::Assemble));
     }
+    if release.finalize_signing.multiparty || release.finalize_signing.prepared {
+        if !release.finalize_signing.prepared {
+            return Ok(Next::Run(Step::PrepareFinalizeSigning));
+        }
+        if release.finalize_signing.collected_shares < release.finalize_signing.threshold {
+            let missing =
+                release.finalize_signing.threshold - release.finalize_signing.collected_shares;
+            return Ok(Next::Wait(format!(
+                "collect {missing} more signature share(s) for release-manifest \
+                 ({}/{} collected) via aos maintain release sign contribute \
+                 --request finalized/signing/signing-request.json and \
+                 aos maintain release sign collect --share <PATH>",
+                release.finalize_signing.collected_shares, release.finalize_signing.threshold
+            )));
+        }
+    }
     Ok(Next::Run(Step::Finalize))
 }
 
@@ -514,10 +573,100 @@ fn surface_metadata_step(
         return Some(Next::Run(Step::Record));
     }
     if !metadata.tuf {
+        let multiparty_tuf = metadata.multiparty
+            || metadata.tuf_targets_signing.prepared
+            || metadata.tuf_delegated_signing.prepared
+            || metadata.tuf_snapshot_signing.prepared;
+        if !multiparty_tuf {
+            return Some(Next::Run(Step::Tuf));
+        }
+        if !metadata.tuf_targets_signing.prepared || !metadata.tuf_delegated_signing.prepared {
+            return Some(Next::Run(Step::PrepareTufSigning));
+        }
+        let targets_missing = metadata
+            .tuf_targets_signing
+            .threshold
+            .saturating_sub(metadata.tuf_targets_signing.collected_shares);
+        let delegated_missing = metadata
+            .tuf_delegated_signing
+            .threshold
+            .saturating_sub(metadata.tuf_delegated_signing.collected_shares);
+        if targets_missing > 0 || delegated_missing > 0 {
+            let slug = destination_slug(&destination.name);
+            let mut needed = Vec::new();
+            if targets_missing > 0 {
+                needed.push(format!(
+                    "{targets_missing} more tuf-targets share(s) ({}/{}) \
+                     for publish/{slug}/signing/targets-signing-request.json",
+                    metadata.tuf_targets_signing.collected_shares,
+                    metadata.tuf_targets_signing.threshold
+                ));
+            }
+            if delegated_missing > 0 {
+                needed.push(format!(
+                    "{delegated_missing} more tuf-delegated share(s) ({}/{}) \
+                     for publish/{slug}/signing/delegated-signing-request.json",
+                    metadata.tuf_delegated_signing.collected_shares,
+                    metadata.tuf_delegated_signing.threshold
+                ));
+            }
+            return Some(Next::Wait(format!(
+                "collect {} via aos maintain release sign contribute and \
+                 aos maintain release sign collect --share <PATH>",
+                needed.join(" and ")
+            )));
+        }
+        if !metadata.tuf_snapshot_signing.prepared {
+            return Some(Next::Run(Step::PrepareTufSnapshotSigning));
+        }
+        if metadata.tuf_snapshot_signing.collected_shares < metadata.tuf_snapshot_signing.threshold
+        {
+            let missing = metadata.tuf_snapshot_signing.threshold
+                - metadata.tuf_snapshot_signing.collected_shares;
+            let slug = destination_slug(&destination.name);
+            return Some(Next::Wait(format!(
+                "collect {missing} more signature share(s) for tuf-snapshot ({}/{} collected) \
+                 via aos maintain release sign contribute \
+                 --request publish/{slug}/signing/snapshot-signing-request.json and \
+                 aos maintain release sign collect --share <PATH>",
+                metadata.tuf_snapshot_signing.collected_shares,
+                metadata.tuf_snapshot_signing.threshold
+            )));
+        }
         return Some(Next::Run(Step::Tuf));
     }
     match metadata.timestamp_expires {
-        None => return Some(Next::Run(Step::RefreshTimestamp)),
+        None => {
+            let multiparty_ts = metadata.multiparty || metadata.timestamp_signing.prepared;
+            if !multiparty_ts {
+                return Some(Next::Run(Step::RefreshTimestamp));
+            }
+            if !metadata.timestamp_signing.prepared {
+                return Some(Next::Run(Step::PrepareTimestampSigning));
+            }
+            if let Some(expires) = metadata.pending_timestamp_expires
+                && options
+                    .now
+                    .checked_add(TIMESTAMP_RENEWAL_MARGIN)
+                    .is_none_or(|limit| expires <= limit)
+            {
+                return Some(Next::Run(Step::RetireTimestamp));
+            }
+            if metadata.timestamp_signing.collected_shares < metadata.timestamp_signing.threshold {
+                let missing = metadata.timestamp_signing.threshold
+                    - metadata.timestamp_signing.collected_shares;
+                let slug = destination_slug(&destination.name);
+                return Some(Next::Wait(format!(
+                    "collect {missing} more signature share(s) for tuf-timestamp ({}/{} collected) \
+                     via aos maintain release sign contribute \
+                     --request publish/{slug}/signing/timestamp/timestamp-signing-request.json and \
+                     aos maintain release sign collect --share <PATH>",
+                    metadata.timestamp_signing.collected_shares,
+                    metadata.timestamp_signing.threshold
+                )));
+            }
+            return Some(Next::Run(Step::RefreshTimestamp));
+        }
         Some(expires)
             if options
                 .now
