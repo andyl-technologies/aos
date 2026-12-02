@@ -49,8 +49,9 @@ mod publication_upload_tests;
 pub use direct_upload::DirectHubControl;
 #[cfg(unix)]
 pub use direct_upload::{
-    DirectHubAuthentication, DirectProvisioningAuthentication, DirectStageFile, DirectStagePath,
-    DirectUploadCoordinator, DirectUploadOptions, PinnedLegacyBearer, PreparedDirectPublication,
+    DirectHubAuthentication, DirectInlineFile, DirectInlineOutcome,
+    DirectProvisioningAuthentication, DirectStageFile, DirectStagePath, DirectUploadCoordinator,
+    DirectUploadOptions, PinnedLegacyBearer, PreparedDirectPublication,
     PublicationTransferDiscovery, checkpoint_namespace, commit_direct_publication,
     discover_publication_transport, prepare_direct_publication, publication_inventory_digest,
 };

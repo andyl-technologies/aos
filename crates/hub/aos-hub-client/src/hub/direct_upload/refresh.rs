@@ -124,6 +124,37 @@ impl RefreshingControl {
     }
 }
 
+impl RefreshingControl {
+    /// Publishes one inline batch under current, origin-pinned credentials.
+    ///
+    /// A denial is retried once after renewal with the same batch bytes,
+    /// exactly like [`DirectUploadControl::execute`].
+    pub(super) async fn publish_inline(
+        &self,
+        batch: &DirectInlineBatch,
+    ) -> Result<DirectUploadResponse, DirectClientError> {
+        let (control, _, epoch) = self.current(None).await?;
+        let result = control.publish_inline(batch).await;
+        if denied(&result) {
+            let (renewed, _, _) = self.current(Some(epoch)).await?;
+            return renewed.publish_inline(batch).await;
+        }
+        result
+    }
+}
+
+/// Reports whether a control failed or refused any item on authorization.
+fn denied(result: &Result<DirectUploadResponse, DirectClientError>) -> bool {
+    match result {
+        Err(DirectClientError::Denied) => true,
+        Ok(reply) => reply
+            .errors
+            .iter()
+            .any(|error| error.code == DirectItemErrorCode::Denied),
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl DirectUploadControl for RefreshingControl {
     async fn execute(
@@ -132,15 +163,7 @@ impl DirectUploadControl for RefreshingControl {
     ) -> Result<DirectUploadResponse, DirectClientError> {
         let (control, _, epoch) = self.current(None).await?;
         let result = control.execute(request).await;
-        let denied = match &result {
-            Err(DirectClientError::Denied) => true,
-            Ok(reply) => reply
-                .errors
-                .iter()
-                .any(|error| error.code == DirectItemErrorCode::Denied),
-            _ => false,
-        };
-        if denied {
+        if denied(&result) {
             // A credential can expire between HTTP authentication and an item
             // authorization. Retry once, preserving the original request bytes.
             let (renewed, _, _) = self.current(Some(epoch)).await?;

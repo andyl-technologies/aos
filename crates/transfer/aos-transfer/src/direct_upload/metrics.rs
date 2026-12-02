@@ -49,9 +49,15 @@ pub enum DirectControlKind {
     PublicationCommit,
     /// Registry/parent/publication metadata reads.
     MetadataRead,
+    /// Inline Visibility pointer batch, including replays of unresolved items.
+    ///
+    /// The terminal summary line keeps its established fields; callers that
+    /// publish inline report this count through
+    /// [`DirectTransferSummary::control_attempts`].
+    Inline,
 }
 
-const CONTROL_KINDS: usize = 13;
+const CONTROL_KINDS: usize = 14;
 const MAX_ACTIVE_FILE_IDENTITIES: usize = 64;
 
 /// A class derived from the already validated admission, without exported labels.

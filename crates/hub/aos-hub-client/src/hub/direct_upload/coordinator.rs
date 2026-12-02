@@ -7,6 +7,7 @@
 
 mod background;
 mod barrier;
+mod inline;
 mod metadata;
 mod staging;
 
@@ -22,6 +23,8 @@ use aos_transfer::direct_upload::{
 use sha2::{Digest as _, Sha256};
 
 use super::{super::HubClient, DirectHubControl};
+
+pub use inline::{DirectInlineFile, DirectInlineOutcome};
 
 /// One original admitted descriptor to stage under its canonical logical owner.
 #[derive(Debug)]
@@ -44,6 +47,7 @@ pub struct DirectUploadCoordinator {
     started: std::time::Instant,
     stage_millis: std::sync::atomic::AtomicU64,
     barrier_millis: std::sync::atomic::AtomicU64,
+    inline_committed: std::sync::atomic::AtomicU64,
     background: background::BackgroundCompletion,
 }
 
@@ -138,6 +142,7 @@ impl DirectUploadCoordinator {
             started: std::time::Instant::now(),
             stage_millis: std::sync::atomic::AtomicU64::new(0),
             barrier_millis: std::sync::atomic::AtomicU64::new(0),
+            inline_committed: std::sync::atomic::AtomicU64::new(0),
             background: background::BackgroundCompletion::default(),
         })
     }
@@ -148,13 +153,16 @@ impl DirectUploadCoordinator {
     /// prove effects, byte confinement and throughput for the actual workload.
     pub fn diagnostic_summary(&self) -> String {
         use std::sync::atomic::Ordering;
+        let summary = self.metrics.snapshot();
         format!(
-            "{} wall_ms={} stage_ms={} barrier_ms={} background_commits={}",
-            self.metrics.snapshot(),
+            "{} wall_ms={} stage_ms={} barrier_ms={} background_commits={} inline={} inline_committed={}",
+            summary,
             self.started.elapsed().as_millis(),
             self.stage_millis.load(Ordering::Relaxed),
             self.barrier_millis.load(Ordering::Relaxed),
-            self.background.commits()
+            self.background.commits(),
+            summary.control_attempts(aos_transfer::direct_upload::DirectControlKind::Inline),
+            self.inline_committed.load(Ordering::Relaxed)
         )
     }
 
