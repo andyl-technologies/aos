@@ -16,6 +16,13 @@
 //! rereading and revalidating every committed original. An unavailable control
 //! or item reply leaves its originals pending for a later pass; passes without
 //! a new commit back off up to a few seconds, always within the deadline.
+//!
+//! A `BlockedUnknown` refusal is scoped to its own original. That original is
+//! never confirmed by the reply; it stays pending and is resent so the server
+//! re-reads its authoritative state, while the page's other originals commit.
+//! Only when every remaining original is blocked and none commits for a
+//! bounded window does the barrier return `Blocked` for explicit
+//! reconciliation. Denied and malformed replies still end the barrier.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -44,12 +51,37 @@ fn pass_delay(idle_passes: u32) -> Duration {
         .min(PASS_MAXIMUM_DELAY)
 }
 
+/// How long only blocked originals may remain before the barrier gives up.
+///
+/// An unknown effect is often held by another invocation that is still
+/// inside its own foreground window (at most 30 seconds) and settles it by
+/// journaling its terminal. Resending past that window cannot help, so the
+/// barrier then reports the originals for explicit reconciliation. Tests use
+/// a short window so they need not wait for real foreground expiry.
+pub(super) const BLOCKED_PATIENCE: Duration = if cfg!(test) {
+    Duration::from_millis(1500)
+} else {
+    Duration::from_secs(60)
+};
+
 /// Validated outcome of one completion page.
 pub(super) struct Progress {
     /// Fingerprints of originals whose validated reply was Committed.
     pub(super) confirmed: Vec<String>,
     /// Originals whose validated reply was not yet Committed.
-    pub(super) unconfirmed: Vec<DirectRetainedCompletion>,
+    pub(super) unconfirmed: Vec<Unconfirmed>,
+}
+
+/// One original whose latest validated reply did not confirm its commit.
+pub(super) struct Unconfirmed {
+    /// The exact retained original, resent unchanged.
+    pub(super) item: DirectRetainedCompletion,
+    /// The reply reported an unknown effect rather than pending server work.
+    ///
+    /// Such an original never commits by waiting alone; it is resent so the
+    /// server can re-read its authoritative state, while its neighbors keep
+    /// progressing independently.
+    pub(super) blocked: bool,
 }
 
 /// One dispatched completion page, its originals and whether it is serial.
@@ -85,11 +117,7 @@ impl<'a> InFlight<'a> {
     }
 
     /// Waits for one dispatched page and folds its result into the pass.
-    async fn next(
-        &mut self,
-        confirmed: &mut BTreeSet<String>,
-        pending: &mut Vec<DirectRetainedCompletion>,
-    ) {
+    async fn next(&mut self, confirmed: &mut BTreeSet<String>, pending: &mut Vec<Unconfirmed>) {
         let Some((items, serial, result)) = self.waves.next().await else {
             return;
         };
@@ -114,7 +142,7 @@ impl<'a> InFlight<'a> {
         items: usize,
         serial: bool,
         confirmed: &mut BTreeSet<String>,
-        pending: &mut Vec<DirectRetainedCompletion>,
+        pending: &mut Vec<Unconfirmed>,
     ) -> Result<(), DirectClientError> {
         while self.failure.is_none()
             && !self.waves.is_empty()
@@ -135,7 +163,7 @@ impl<'a> InFlight<'a> {
     async fn drain(
         &mut self,
         confirmed: &mut BTreeSet<String>,
-        pending: &mut Vec<DirectRetainedCompletion>,
+        pending: &mut Vec<Unconfirmed>,
     ) -> Result<(), DirectClientError> {
         while !self.waves.is_empty() {
             self.next(confirmed, pending).await;
@@ -186,6 +214,8 @@ impl DirectUploadCoordinator {
     ) -> Result<(), DirectClientError> {
         let mut retained: Option<Vec<DirectRetainedCompletion>> = None;
         let mut idle_passes = 0u32;
+        // Set while every pending original is blocked and nothing commits.
+        let mut blocked_since: Option<tokio::time::Instant> = None;
         loop {
             let committed_before = confirmed.len();
             let mut pending = Vec::new();
@@ -216,17 +246,33 @@ impl DirectUploadCoordinator {
             if tokio::time::Instant::now() >= deadline {
                 return Err(DirectClientError::ControlUnavailable);
             }
+            let progressed = confirmed.len() > committed_before;
+
+            // Blocked originals never stop their neighbors. Once only they
+            // remain and stop committing, they get one bounded window to be
+            // settled by the server before the barrier fails closed.
+            if progressed || pending.iter().any(|original| !original.blocked) {
+                blocked_since = None;
+            } else if blocked_since
+                .get_or_insert_with(tokio::time::Instant::now)
+                .elapsed()
+                >= BLOCKED_PATIENCE
+            {
+                return Err(DirectClientError::Blocked);
+            }
+
             // Pages may reply in any order; resend in the journal's order.
-            pending.sort_by(|left, right| {
+            let mut originals: Vec<_> = pending.into_iter().map(|original| original.item).collect();
+            originals.sort_by(|left, right| {
                 left.request
                     .session
                     .session_id
                     .cmp(&right.request.session.session_id)
             });
-            retained = Some(pending);
+            retained = Some(originals);
 
             // A pass that committed nothing backs off; any progress resets it.
-            idle_passes = if confirmed.len() > committed_before {
+            idle_passes = if progressed {
                 0
             } else {
                 idle_passes.saturating_add(1)
@@ -246,7 +292,7 @@ impl DirectUploadCoordinator {
         phase: Option<DirectDependencyPhase>,
         in_flight: &mut InFlight<'a>,
         confirmed: &mut BTreeSet<String>,
-        pending: &mut Vec<DirectRetainedCompletion>,
+        pending: &mut Vec<Unconfirmed>,
     ) -> Result<(), DirectClientError> {
         let mut after = None;
         let mut count = 0u64;
@@ -309,7 +355,7 @@ impl DirectUploadCoordinator {
         in_flight: &mut InFlight<'a>,
         items: Vec<DirectRetainedCompletion>,
         confirmed: &mut BTreeSet<String>,
-        pending: &mut Vec<DirectRetainedCompletion>,
+        pending: &mut Vec<Unconfirmed>,
     ) -> Result<(), DirectClientError> {
         let (metadata, serial): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
             item.intent.dependency_phase != DirectDependencyPhase::Content
@@ -344,7 +390,8 @@ impl DirectUploadCoordinator {
         items: Vec<DirectRetainedCompletion>,
     ) -> Result<Progress, DirectClientError> {
         let mut confirmed = Vec::new();
-        let mut waiting = std::collections::BTreeSet::new();
+        // Pending originals by session, flagged when blocked on an unknown effect.
+        let mut waiting = std::collections::BTreeMap::new();
         let discovery = before_deadline(deadline, self.control.snapshot()).await?;
         let mut requests = Vec::with_capacity(items.len());
         for item in &items {
@@ -387,17 +434,46 @@ impl DirectUploadCoordinator {
             {
                 return Ok(Progress {
                     confirmed: Vec::new(),
-                    unconfirmed: items,
+                    unconfirmed: items
+                        .into_iter()
+                        .map(|item| Unconfirmed {
+                            item,
+                            blocked: false,
+                        })
+                        .collect(),
                 });
             }
             Err(error) => return Err(error),
         };
-        if response.sessions.len() != items.len() || !response.grants.is_empty() {
+        if !response.grants.is_empty() {
             return Err(DirectClientError::Invalid);
         }
+
+        // Each refusal names one original of this page by its Complete
+        // operation or session. A refused original is never confirmed by a
+        // status in the same reply; the next resend reads it again.
+        let mut refused = std::collections::BTreeMap::new();
+        for error in &response.errors {
+            let item = items
+                .iter()
+                .find(|item| {
+                    error.item_id == item.request.operation_id
+                        || error.item_id == item.request.session.session_id
+                })
+                .ok_or(DirectClientError::Invalid)?;
+            let blocked = match error.code {
+                DirectItemErrorCode::BlockedUnknown => true,
+                DirectItemErrorCode::Unavailable => false,
+                _ => return Err(DirectClientError::Invalid),
+            };
+            *refused
+                .entry(item.request.session.session_id.clone())
+                .or_insert(false) |= blocked;
+        }
+
         let mut seen = std::collections::BTreeSet::new();
         for status in &response.sessions {
-            if !seen.insert(&status.session.session_id) {
+            if !seen.insert(status.session.session_id.clone()) {
                 return Err(DirectClientError::Invalid);
             }
             let item = items
@@ -413,6 +489,9 @@ impl DirectUploadCoordinator {
             status
                 .validate_for(&item.request.session, &item.intent, &placements)
                 .map_err(|_| DirectClientError::Invalid)?;
+            if refused.contains_key(&status.session.session_id) {
+                continue;
+            }
             match status.state {
                 DirectSessionState::Committed => {
                     confirmed.push(
@@ -424,15 +503,32 @@ impl DirectUploadCoordinator {
                 DirectSessionState::Freezing
                 | DirectSessionState::CompletingStaging
                 | DirectSessionState::StagedVerified => {
-                    waiting.insert(status.session.session_id.clone());
+                    waiting.insert(status.session.session_id.clone(), false);
+                }
+                DirectSessionState::BlockedUnknown => {
+                    waiting.insert(status.session.session_id.clone(), true);
                 }
                 _ => return Err(DirectClientError::Blocked),
             }
         }
-        // Every original has exactly one validated status above.
+
+        // Every original has a refusal, exactly one validated status, or both.
+        if items.iter().any(|item| {
+            let session = &item.request.session.session_id;
+            !refused.contains_key(session) && !seen.contains(session)
+        }) {
+            return Err(DirectClientError::Invalid);
+        }
         let unconfirmed = items
             .into_iter()
-            .filter(|item| waiting.contains(&item.request.session.session_id))
+            .filter_map(|item| {
+                let session = &item.request.session.session_id;
+                let blocked = refused
+                    .get(session)
+                    .or_else(|| waiting.get(session))
+                    .copied()?;
+                Some(Unconfirmed { item, blocked })
+            })
             .collect();
         Ok(Progress {
             confirmed,

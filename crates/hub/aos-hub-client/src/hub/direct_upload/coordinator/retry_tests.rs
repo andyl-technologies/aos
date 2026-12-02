@@ -115,12 +115,36 @@ async fn unavailable_items_exhaust_the_same_three_attempt_budget() {
 }
 
 #[tokio::test]
+async fn blocked_items_return_the_reply_once_for_per_original_handling() {
+    for codes in [
+        vec![DirectItemErrorCode::BlockedUnknown],
+        vec![
+            DirectItemErrorCode::Unavailable,
+            DirectItemErrorCode::BlockedUnknown,
+        ],
+    ] {
+        // No immediate page replay: an unknown effect does not settle in
+        // milliseconds, and the same reply may already commit its neighbors.
+        run(vec![Ok(reply(&codes))], Ok(reply(&codes)), 1).await;
+    }
+}
+
+#[tokio::test]
+async fn a_denied_item_ends_the_page_even_beside_blocked_items() {
+    run(
+        vec![Ok(reply(&[
+            DirectItemErrorCode::BlockedUnknown,
+            DirectItemErrorCode::Denied,
+        ]))],
+        Err(DirectClientError::Denied),
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn mixed_non_retryable_items_stop_even_when_unavailable_is_first() {
     for (code, expected) in [
-        (
-            DirectItemErrorCode::BlockedUnknown,
-            DirectClientError::Blocked,
-        ),
         (DirectItemErrorCode::Denied, DirectClientError::Denied),
         (DirectItemErrorCode::Invalid, DirectClientError::Invalid),
         (DirectItemErrorCode::Conflict, DirectClientError::Invalid),
