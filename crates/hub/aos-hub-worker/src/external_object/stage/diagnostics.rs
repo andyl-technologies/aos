@@ -11,6 +11,7 @@ use std::fmt;
 pub(super) enum Phase {
     Lookup,
     Binding,
+    SourceProof,
     Begin,
     Manifest,
     Provider,
@@ -22,6 +23,7 @@ impl Phase {
         match self {
             Self::Lookup => "lookup",
             Self::Binding => "binding",
+            Self::SourceProof => "source_proof",
             Self::Begin => "begin",
             Self::Manifest => "manifest",
             Self::Provider => "provider",
