@@ -127,6 +127,9 @@ pub mod keymap;
 mod worker_jobs;
 
 #[cfg(any(target_arch = "wasm32", test))]
+mod cache_rescan;
+
+#[cfg(any(target_arch = "wasm32", test))]
 mod control_receipt;
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -2548,35 +2551,14 @@ mod entry {
                 })?;
                 let egress = worker_egress(env)?;
                 let db = Arc::new(aos_hub_db::db::Database::attach(make()));
-                let Some(cache) = db.binary_cache_by_id(*cache_id).await.map_err(|error| {
-                    worker::Error::RustError(format!("job rescan cache load {cache_id}: {error:#}"))
-                })?
-                else {
-                    worker::console_log!("job rescan cache {cache_id}: cache gone");
-                    return Ok(());
-                };
-                if cache.deleted_at.is_some() {
-                    worker::console_log!("job rescan cache {cache_id}: cache deleted");
-                    return Ok(());
-                }
                 let provider = crate::surface::R2SurfaceProvider::new(
                     bucket,
                     Arc::clone(&db),
                     secret_versions,
                     egress,
                 );
-                let stats = aos_hub_service::cache_scan::rescan_cache(&db, &provider, &cache)
-                    .await
-                    .map_err(|error| {
-                        worker::Error::RustError(format!("job rescan cache {cache_id}: {error:#}"))
-                    })?;
-                worker::console_log!(
-                    "job rescan cache {}: +{} -{} ={}",
-                    cache_id,
-                    stats.added,
-                    stats.removed,
-                    stats.unchanged
-                );
+                crate::cache_rescan::run_rescan_cache_job(env, db, &provider, envelope, *cache_id)
+                    .await?;
             }
             Job::ResetIndex { registry_id } => {
                 let db = aos_hub_db::db::Database::attach(make());

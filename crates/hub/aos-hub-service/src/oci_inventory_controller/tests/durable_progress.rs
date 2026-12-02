@@ -267,7 +267,12 @@ async fn completed_object_append_atomically_clears_progress_and_replays_exact_pa
 
 #[tokio::test]
 async fn oversized_provider_page_refuses_without_partial_persistence() {
-    let (_, objects) = two_page_inventory();
+    let mut objects = BTreeMap::new();
+    for idx in 0..=INVENTORY_PAGE_SIZE {
+        let bytes = format!("oversized-page-blob-{idx}").into_bytes();
+        let digest = hex::encode(Sha256::digest(&bytes));
+        objects.insert(format!("{OCI_BLOB_KEY_PREFIX}{digest}"), bytes);
+    }
     let keys = objects.keys().cloned().collect();
     let bad_page = SurfaceListPage {
         paths: keys,

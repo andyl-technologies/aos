@@ -156,11 +156,9 @@ pub(super) fn inventory_entry_statements(
                      WHERE binding.id = generation.binding_id
                        AND binding.kind <> 'deployment_r2') OR CAST(?13 AS VARCHAR) IS NOT NULL)
                    AND registry_state.mutation_epoch = generation.captured_mutation_epoch
-                   AND (SELECT COUNT(*) FROM oci_provider_inventory_entries current
-                     WHERE current.generation_id = generation.id) < ?11
-                   AND (SELECT COALESCE(SUM(length(current.object_key)), 0)
-                     FROM oci_provider_inventory_entries current
-                     WHERE current.generation_id = generation.id) + length(?3) <= ?12
+                   AND generation.object_count < ?11
+                   AND length(?3) <= 512
+                   AND generation.object_count * 512 + length(?3) <= ?12
                    AND (object.id IS NULL OR (stored_blob.digest IS NOT NULL
                      AND object.content_hash = ?8 AND object.size = ?6))
                  ON CONFLICT(generation_id, object_key) DO NOTHING",
