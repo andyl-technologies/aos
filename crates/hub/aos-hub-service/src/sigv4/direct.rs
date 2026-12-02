@@ -12,6 +12,11 @@ use aos_hub_db::direct_upload::MAX_DIRECT_PART_BYTES;
 
 use super::{presign_url_with_headers, uri_encode, PresignParams};
 
+mod conditional;
+pub use conditional::{
+    presign_direct_checksum_head, presign_direct_conditional_put, DirectWriteCondition,
+};
+
 /// Exact signed provider request; bearer URL and header values are Debug-redacted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DirectSignedProviderRequest {
