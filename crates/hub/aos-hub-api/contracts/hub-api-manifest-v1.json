@@ -2964,6 +2964,13 @@
          "service" : "IdentityService"
       },
       {
+         "method" : "ListMemberships",
+         "path" : "aos.hub.v1.IdentityService/ListMemberships",
+         "request" : "ListMembershipsRequest",
+         "response" : "ListMembershipsResponse",
+         "service" : "IdentityService"
+      },
+      {
          "method" : "GetMembership",
          "path" : "aos.hub.v1.IdentityService/GetMembership",
          "request" : "GetMembershipRequest",
@@ -3230,7 +3237,7 @@
    },
    "protobuf_package" : "aos.hub.v1",
    "protobuf_source" : "api/proto/aos/hub/v1/hub.proto",
-   "rpc_count" : 454,
+   "rpc_count" : 455,
    "services" : [
       "StorageAuthorityService",
       "RegistryService",

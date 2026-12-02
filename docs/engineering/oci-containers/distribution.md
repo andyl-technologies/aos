@@ -29,6 +29,7 @@ folding:
   the artifact config;
 - AOS artifacts: `application/vnd.aos.container-release.v1+json`,
   `application/vnd.aos.container.static-abilities.v1+json`,
+  `application/vnd.aos.artifact.deployment.v1+json`,
   `application/vnd.aos.nix-closure.v1+json`,
   `application/vnd.aos.source-closure.v1+json`,
   `application/vnd.aos.source-closure.v1.tar+gzip`, and
@@ -144,11 +145,17 @@ key:
 
 The sidecar (`release.rs`, strict and rejecting unknown fields) binds the
 package release, the logical container name, the OCI index and per-platform
-manifest descriptors, Nix definition and output provenance, static ability
-evidence, and the closure, SBOM, source, license, provenance, and signature
-referrer descriptors. The sidecar is schema version 2 and the signature input
-is `aos.container.signature-input/v2`; both readers reject any other version.
-The sidecar carries no completeness field: the Nix referrer build fails unless
+manifest descriptors, Nix definition and output provenance, native deployment
+or legacy static ability evidence, and the closure, SBOM, source, license,
+provenance, and signature referrer descriptors. The sidecar is schema version 2
+and the signature input is `aos.container.signature-input/v2`; both readers
+reject any other version. A release requires a native deployment descriptor
+(`evidence.deployment`), a legacy static ability descriptor, or both; omitting
+both is invalid. When `evidence.deployment` is present, it is a distinct signed
+root that signing, transfer, placement validation, indexing, and graph
+retention preserve unchanged (dropping or replacing it after signing
+invalidates the release, and publishing it grants no runtime permissions). The
+sidecar carries no completeness field: the Nix referrer build fails unless
 every runtime closure path maps to one package with retained corresponding
 source and license metadata, so a sidecar exists only for a complete closure.
 

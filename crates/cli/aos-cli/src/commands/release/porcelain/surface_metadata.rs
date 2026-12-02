@@ -890,6 +890,7 @@ impl Driver<'_> {
                 token: None,
                 config: Some(session.config_path.clone()),
                 output: work.timestamp_publication(name),
+                direct_upload: session.direct_upload.clone(),
             }),
             self.printer,
         )

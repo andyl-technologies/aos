@@ -137,15 +137,18 @@ impl Database {
                 "INSERT INTO tokens
              (id, hash, owner_kind, owner_id, scope_key, permissions, comment, created_at,
               expires_at, revoked_at, last_used_at, owner_incarnation)
-             SELECT ?1, ?2, ?3, ?4, a.scope_key, ?6, ?7, ?8, ?9, NULL, NULL, ?10
+             SELECT ?1, ?2, ?3, ?4, a.scope_key, ?6, ?7, ?8, ?9, NULL, NULL,
+                    CAST(?10 AS TEXT)
              FROM authorization_scopes a LEFT JOIN orgs o ON o.id = a.org_id
              WHERE a.scope_key = ?5 AND (a.org_id IS NULL OR o.deleted_at IS NULL)
                AND ((?3 = 'user' AND EXISTS (
-                      SELECT 1 FROM users u WHERE u.id = ?4 AND u.deleted_at IS NULL AND u.principal_incarnation = ?10))
+                      SELECT 1 FROM users u WHERE u.id = ?4 AND u.deleted_at IS NULL
+                        AND u.principal_incarnation = CAST(?10 AS TEXT)))
                  OR (?3 = 'service_account' AND EXISTS (
                       SELECT 1 FROM service_accounts s
                       JOIN orgs owner_org ON owner_org.id = s.org_id
-                       WHERE s.id = ?4 AND owner_org.deleted_at IS NULL AND s.principal_incarnation = ?10)))",
+                       WHERE s.id = ?4 AND owner_org.deleted_at IS NULL
+                         AND s.principal_incarnation = CAST(?10 AS TEXT))))",
                 &vals![
                     id,
                     hash,

@@ -1629,6 +1629,50 @@ impl DomainProbeController {
         })
     }
 
+    /// Creates a development-only controller bound to an explicit loopback
+    /// HTTP DNS-JSON stub (`http://127.0.0.1:<port>/...`).
+    ///
+    /// Production callers MUST use [`DomainProbeController::new`], which
+    /// enforces HTTPS and remote-URL SSRF checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint is not an IPv4 loopback HTTP URL with
+    /// no credentials, query, or fragment, or if `probe_location` is empty.
+    pub fn new_dev_loopback(
+        db: Arc<Database>,
+        http: Arc<dyn HttpClient>,
+        tls_verifier: DomainTlsProbeVerifier,
+        dns_json_endpoint: impl Into<String>,
+        probe_location: impl Into<String>,
+    ) -> Result<Self> {
+        let dns_json_endpoint = dns_json_endpoint.into();
+        let endpoint = url::Url::parse(&dns_json_endpoint)
+            .context("invalid dev domain-probe DNS JSON endpoint")?;
+        anyhow::ensure!(
+            endpoint.scheme() == "http" && endpoint.host_str() == Some("127.0.0.1"),
+            "dev loopback DNS JSON endpoint must use http://127.0.0.1"
+        );
+        anyhow::ensure!(
+            endpoint.username().is_empty()
+                && endpoint.password().is_none()
+                && endpoint.query().is_none()
+                && endpoint.fragment().is_none(),
+            "DNS JSON endpoint cannot contain credentials, query, or fragment"
+        );
+        let probe_location = probe_location.into();
+        anyhow::ensure!(!probe_location.is_empty(), "domain probe location is empty");
+        Ok(Self {
+            db,
+            http,
+            tls_verifier,
+            dns_json_endpoint,
+            probe_location,
+            route_observer: Arc::new(UnavailableRouteObservationProvider),
+            storage_credential_probe: Arc::new(UnavailableStorageCredentialProbeProvider),
+        })
+    }
+
     /// Installs the controller-owned direct/CDN observation adapter.
     ///
     /// Without this explicit port, non-Hub route probes fail closed. Runtime

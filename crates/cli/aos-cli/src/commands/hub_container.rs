@@ -21,8 +21,8 @@ use crate::cli::{
 };
 
 use super::hub::{
-    confirm_destructive, container_hub_client, parse_duration_seconds, print_topology_message,
-    topology_apply, topology_plan, topology_read,
+    confirm_destructive, container_hub_client, parse_duration_seconds, print_or_wait_operation,
+    print_topology_message, topology_apply, topology_plan, topology_read,
 };
 
 /// Runs one Hub container-administration command.
@@ -926,22 +926,23 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
             print_topology_message(printer, &response)
         }
         HubContainerGcCmd::Apply(apply) => {
-            if !confirm_destructive(apply.yes, "reviewed container garbage-collection plan")? {
+            if !confirm_destructive(apply.apply.yes, "reviewed container garbage-collection plan")?
+            {
                 printer.info("container garbage-collection application cancelled");
                 return Ok(());
             }
-            let client = client(&apply.access).await?;
+            let client = client(&apply.apply.access).await?;
             let response: hub_types::OperationResponse = client
                 .call_topology(
                     Method::RunContainerGc,
                     &hub_types::ApplyContainerMutationRequest {
-                        plan_id: apply.plan_id.clone(),
-                        idempotency_key: apply.idempotency_key.clone(),
-                        confirmation_hash: apply.confirm_hash.clone(),
+                        plan_id: apply.apply.plan_id.clone(),
+                        idempotency_key: apply.apply.idempotency_key.clone(),
+                        confirmation_hash: apply.apply.confirm_hash.clone(),
                     },
                 )
                 .await?;
-            print_topology_message(printer, &response)
+            print_or_wait_operation(printer, &client, &response, &apply.operation).await
         }
         HubContainerGcCmd::Cancel {
             access,
@@ -1192,11 +1193,8 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
                 }
                 "blockers" => {
                     let run_id = run_id.as_deref().context("--run-id is required")?;
-                    if state.is_some()
-                        || pagination.page_size.is_some()
-                        || pagination.page_token.is_some()
-                    {
-                        anyhow::bail!("blocker lists do not accept state or pagination filters");
+                    if state.is_some() {
+                        anyhow::bail!("blocker lists do not accept --state filters");
                     }
                     topology_read::<_, hub_types::ListContainerGcBlockersResponse>(
                         printer,
@@ -1205,6 +1203,8 @@ async fn gc(printer: &Printer, command: &HubContainerGcCmd) -> Result<()> {
                         &hub_types::ListContainerGcBlockersRequest {
                             registry: registry.clone(),
                             run_id: run_id.to_string(),
+                            page_size: pagination.page_size.unwrap_or_default(),
+                            page_token: pagination.page_token.clone().unwrap_or_default(),
                         },
                     )
                     .await

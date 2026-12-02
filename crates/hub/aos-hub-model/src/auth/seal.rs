@@ -195,6 +195,32 @@ impl AesGcmSealer {
         self.keys.len()
     }
 
+    /// Seals `plaintext` using the active key without a `v1:<kid>:` prefix,
+    /// returning raw unpadded base64url `(nonce || ciphertext || tag)`.
+    ///
+    /// Use this only for frozen wire formats (such as `aos.hub.snapshot-archive/v1`)
+    /// that already carry an explicit external `key_id` field and require raw
+    /// base64url payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the active key is missing or AES-GCM encryption fails.
+    pub fn seal_unversioned(&self, plaintext: &str) -> Result<String> {
+        let cipher = self
+            .keys
+            .get(&self.active_key_id)
+            .context("active sealing key is missing from keyring")?;
+        let nonce_bytes: [u8; NONCE_LEN] = rand::rng().random();
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(nonce, plaintext.as_bytes())
+            .map_err(|e| anyhow::anyhow!("AES-GCM seal failed: {e}"))?;
+        let mut framed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+        framed.extend_from_slice(&nonce_bytes);
+        framed.extend_from_slice(&ciphertext);
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(framed))
+    }
+
     fn decrypt_payload(cipher: &Aes256Gcm, encoded: &str) -> Result<String> {
         let framed = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(encoded)
@@ -213,19 +239,7 @@ impl AesGcmSealer {
 
 impl SecretSealer for AesGcmSealer {
     fn seal(&self, plaintext: &str) -> Result<String> {
-        let cipher = self
-            .keys
-            .get(&self.active_key_id)
-            .context("active sealing key is missing from keyring")?;
-        let nonce_bytes: [u8; NONCE_LEN] = rand::rng().random();
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(nonce, plaintext.as_bytes())
-            .map_err(|e| anyhow::anyhow!("AES-GCM seal failed: {e}"))?;
-        let mut framed = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        framed.extend_from_slice(&nonce_bytes);
-        framed.extend_from_slice(&ciphertext);
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(framed);
+        let encoded = self.seal_unversioned(plaintext)?;
         Ok(format!("{SEAL_FORMAT_V1}:{}:{encoded}", self.active_key_id))
     }
 

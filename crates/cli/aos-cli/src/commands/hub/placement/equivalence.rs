@@ -72,11 +72,9 @@ pub(in crate::commands::hub) async fn placement_equivalence(
                         expected_a_resource_version: Some(if_a_version.clone()),
                         expected_b_resource_version: Some(if_b_version.clone()),
                         idempotency_key: request.idempotency_key.clone(),
-                        expected_resource_version: format!(
-                            "{}|{}",
-                            if_version.as_deref().unwrap_or(if_a_version),
-                            if_b_version
-                        ),
+                        expected_resource_version: if_version
+                            .clone()
+                            .unwrap_or_else(|| format!("{if_a_version}|{if_b_version}")),
                     },
                     &request.idempotency_key,
                 )

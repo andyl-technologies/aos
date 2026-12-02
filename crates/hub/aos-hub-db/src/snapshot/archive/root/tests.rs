@@ -517,7 +517,9 @@ fn replace_inner(value: &mut Value, path: &str, key: [u8; 32], modify: impl FnOn
     let mut inner: Value = serde_json::from_str(&plaintext).unwrap();
     modify(&mut inner);
     let encoded = canonical_bytes(&inner).unwrap();
-    let sealed = sealer.seal(std::str::from_utf8(&encoded).unwrap()).unwrap();
+    let sealed = sealer
+        .seal_unversioned(std::str::from_utf8(&encoded).unwrap())
+        .unwrap();
     *value.pointer_mut(path).unwrap() = json!(sealed);
 }
 
@@ -591,7 +593,7 @@ fn metadata_and_private_keys_cannot_be_exchanged_or_overlap_after_unwrap() {
     .unwrap();
     private_inner["stream_key_base64url"] = meta_inner["stream_key_base64url"].clone();
     value["payload"]["streams"]["private"]["wrapped_key"]["sealed"] = json!(private_sealer
-        .seal(std::str::from_utf8(&canonical_bytes(&private_inner).unwrap()).unwrap())
+        .seal_unversioned(std::str::from_utf8(&canonical_bytes(&private_inner).unwrap()).unwrap())
         .unwrap());
     let signed = resign(&mut value, &f.signer, SIGNATURE_DOMAIN);
     let root = verify_declared_root(&signed, &trust(&f.signer)).unwrap();
@@ -723,7 +725,7 @@ fn authenticated_inner_noncanonical_duplicate_and_oversized_plaintext_rejects() 
     for inner in cases {
         let mut value = original.clone();
         value["payload"]["streams"]["metadata"]["wrapped_key"]["sealed"] =
-            json!(sealer.seal(&inner).unwrap());
+            json!(sealer.seal_unversioned(&inner).unwrap());
         let bytes = resign(&mut value, &f.signer, SIGNATURE_DOMAIN);
         let root = verify_declared_root(&bytes, &trust(&f.signer)).unwrap();
         assert!(root.unwrap_reader_keys(&f.wrapping, &[]).is_err());

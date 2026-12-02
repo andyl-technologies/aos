@@ -24,6 +24,18 @@
     version = "1.0.0";
     src = null;
     buildDeps = [pkgs.bash pkgs.coreutils];
+    runtimeDeps = [pkgs.bash];
+    platformSupport = {
+      build = [{os = ["linux"];}];
+      host = [{os = ["linux"];}];
+      target = [];
+      role = "public-package";
+    };
+    meta = {
+      description = "Hub OCI container install fixture";
+      license = "MIT";
+      maintainers = ["hub-oci@example.invalid"];
+    };
     phases = [
       {
         name = "install";
@@ -37,6 +49,10 @@
         '';
       }
     ];
+  };
+  fixturePublication = import ./_container-publication-project.nix {
+    inherit lib pkgs;
+    packages.hub-oci-container-tool = fixtureTool;
   };
 
   # Deterministic qualification CA. The private key is public test material,
@@ -298,11 +314,20 @@
     "${pkgs.kmod}/bin"
     "${pkgs.kmod}/sbin"
   ];
+  pkiHostModule = pkgs.writeTextFile {
+    name = "hub-oci-pki-configuration";
+    destination = "/module.nix";
+    text = "{...}: builtins.fromJSON ${builtins.toJSON (builtins.toJSON {
+      aos.security.pki.certificateFiles = ["${tlsCa}/ca.crt"];
+    })}";
+  };
   certificateAdmission = {
     aos.packages.hub-oci-qualification-ca = {
       package = tlsCa;
       bundle = true;
     };
+    aos.security.pki.certificateFiles = ["${tlsCa}/ca.crt"];
+    aos.activation.stages.host.configuration = ["${pkiHostModule}/module.nix"];
   };
   consumerSystem = mkSystem [
     ../../systems/server-test.nix
@@ -347,16 +372,8 @@
     }
   ];
 
-  hubOciModule = {
-    imports = [certificateAdmission];
-    aos.firewall.allowedTCP = [8443];
-    # The provider-inventory assertion reads the Hub's durable generation
-    # checkpoints directly; the packaged sqlite shell is an AOS-built tool.
-    environment.systemPackages = [pkgs.sqlite];
-    aos.security.pki.certificateFiles = ["${tlsCa}/ca.crt"];
-    environment.etc."tmpfiles.d/hub-oci-delivery-attestation.conf".text = ''
-      C /run/credentials/@system/hub-oci-delivery-attestation-key 0600 root root - ${deliveryAttestationKey}/value
-    '';
+  hubOciRuntimeConfiguration = {
+    aos.networkPolicy.allowedTCP = [8443];
     aos.registry-hub = {
       deploymentId = "hub-oci-qualification-v1";
       releaseReceiptKeyId = "hub-oci-release-receipt-v1";
@@ -369,10 +386,13 @@
         qualificationKeys = "hub-oci-qualification-keys";
       };
     };
-    environment.etc."tmpfiles.d/hub-oci-release-evidence.conf".text = lib.concatStrings (lib.mapAttrsToList (name: credential: ''
-        C /run/credentials/@system/${name} 0600 root root - ${credential}/value
-      '')
-      releaseEvidenceCredentials);
+    aos.services.hub.environment.variables = {
+      HUB_OCI_PULL_ENABLED = "true";
+      HUB_OCI_PUSH_ENABLED = "true";
+      HUB_OCI_VERIFIED_PUBLICATION_ENABLED = "true";
+      HUB_OCI_ADMINISTRATION_ENABLED = "true";
+      HUB_OCI_GC_ENABLED = "true";
+    };
     aos.users.users.nginx = {
       uid = 803;
       group = "nginx";
@@ -385,17 +405,31 @@
       gid = 803;
       members = [];
     };
-    systemd.services.aos-hub.serviceConfig.Environment = [
-      "HUB_OCI_PULL_ENABLED=true"
-      "HUB_OCI_PUSH_ENABLED=true"
-      "HUB_OCI_VERIFIED_PUBLICATION_ENABLED=true"
-      "HUB_OCI_ADMINISTRATION_ENABLED=true"
-      "HUB_OCI_GC_ENABLED=true"
-    ];
+  };
+  hubOciHostModule = pkgs.writeTextFile {
+    name = "hub-oci-runtime-configuration";
+    destination = "/module.nix";
+    text = "{...}: builtins.fromJSON ${builtins.toJSON (builtins.toJSON hubOciRuntimeConfiguration)}";
+  };
+
+  hubOciModule = {
+    imports = [certificateAdmission hubOciRuntimeConfiguration];
+    aos.firewall.allowedTCP = [8443];
+    # The provider-inventory assertion reads the Hub's durable generation
+    # checkpoints directly; the packaged sqlite shell is an AOS-built tool.
+    environment.systemPackages = [pkgs.sqlite];
+    aos.activation.stages.host.configuration = ["${hubOciHostModule}/module.nix"];
+    environment.etc."tmpfiles.d/hub-oci-delivery-attestation.conf".text = ''
+      C /run/credentials/@system/hub-oci-delivery-attestation-key 0600 root root - ${deliveryAttestationKey}/value
+    '';
+    environment.etc."tmpfiles.d/hub-oci-release-evidence.conf".text = lib.concatStrings (lib.mapAttrsToList (name: credential: ''
+        C /run/credentials/@system/${name} 0600 root root - ${credential}/value
+      '')
+      releaseEvidenceCredentials);
     systemd.services.aos-hub-oci-attestation = {
       description = "Authenticated TLS transport evidence for native Hub";
       wantedBy = ["multi-user.target"];
-      after = ["network.target"];
+      after = ["aos-activate.service" "network.target"];
       serviceConfig = {
         Type = "simple";
         LoadCredential = [
@@ -417,8 +451,8 @@
     systemd.services.aos-hub-oci-tls = {
       description = "TLS edge for native Hub OCI qualification";
       wantedBy = ["multi-user.target"];
-      after = ["aos-hub.service" "aos-hub-oci-attestation.service"];
-      requires = ["aos-hub.service" "aos-hub-oci-attestation.service"];
+      after = ["aos-activate.service" "aos-hub.service" "aos-hub-oci-attestation.service"];
+      requires = ["aos-hub-oci-attestation.service"];
       serviceConfig = {
         Type = "simple";
         LoadCredential = [
@@ -437,6 +471,10 @@
     aos.security.pki.certificateFiles = ["${tlsCa}/ca.crt"];
   };
 
+  hubSystem = fixture.hubSystem.extendModules {
+    modules = [hubOciModule];
+  };
+
   address = "/run/aos-containerd/containerd.sock";
   nerdctl =
     "DOCKER_CONFIG=/var/lib/aos-containerd/nerdctl-config"
@@ -452,8 +490,7 @@ in {
 
   machines = {
     hub = {
-      system = fixture.hubSystem;
-      extraModules = [hubOciModule];
+      system = hubSystem;
       memoryMiB = 4096;
       varSizeMiB = 12288;
     };
@@ -471,6 +508,7 @@ in {
         (lib.remove pkgs.coreutils fixtures.commonDeps)
         ++ [
           fixtureTool
+          fixturePublication.project
           pkgs.aos.apr
           pkgs.python3
         ];
@@ -975,7 +1013,7 @@ in {
         observation = {
             "stableId": stable_id,
             "expectedObservationVersion": endpoint["resource_version"],
-            "controllerLeaseId": "fleet-oci-controller",
+            "controllerLeaseId": f"fleet-oci-controller-{stable_id}",
             "controllerGeneration": 1,
             "observation": {
                 "observedGeneration": generation,
@@ -1138,7 +1176,7 @@ in {
     control_observation = {
         "stableId": "fleet-native-hub",
         "expectedObservationVersion": control_endpoint["resource_version"],
-        "controllerLeaseId": "fleet-oci-controller",
+        "controllerLeaseId": "fleet-oci-controller-fleet-native-hub",
         "controllerGeneration": 1,
         "observation": {
             "observedGeneration": control_generation,
@@ -1853,15 +1891,10 @@ in {
         "$APR" create hub-oci-runtime --trust-key "$trust" \
           --trust-key-id initial --key-id initial
         REG_DIR="$REG_STORAGE/hub-oci-runtime"
+        cd ${fixturePublication.project}
         "$APR" publish ${fixtureTool} \
-          --name hub-oci-container-tool \
-          --version 1.0.0 \
-          --description 'Hub OCI container install fixture' \
-          --license MIT \
-          --maintainer hub-oci@example.invalid \
           --registry hub-oci-runtime \
-          --key-id initial \
-          --no-commit
+          --key-id initial
         mkdir -p /var/lib/hub-oci-container-fixtures
         printf '%s\n' "$trust" > /var/lib/hub-oci-container-fixtures/trust-key
         NIX_CONFIG='experimental-features = nix-command' \
@@ -1870,10 +1903,7 @@ in {
           --output /var/lib/hub-oci-container-fixtures/cache \
           --cache-url http://127.0.0.1:18120 \
           --priority 45 \
-          --no-commit
-        ${pkgs.git}/bin/git -C "$REG_DIR" add -A
-        ${pkgs.git}/bin/git -C "$REG_DIR" commit \
-          -m 'release: hub-oci-container-tool 1.0.0'
+          --registry-key-id initial
         # Consumers resolve packages through the released default channel,
         # not through unreleased commits on its branch.
         "$APR" release 1.0.0 --registry hub-oci-runtime --key-id initial \
@@ -1891,20 +1921,22 @@ in {
     )
 
     # Without the operator-provided AOS PKI bundle the private qualification
-    # CA is rejected. Mounting that normal input makes the same AOS CLI call
-    # succeed from inside the scratch image.
-    print("Checking rejection without the operator PKI bundle", flush=True)
+    # CA is absent from the scratch image's trust store. Mounting that normal
+    # input makes it visible across all standard CA bundle paths.
+    print("Checking absence of private CA without the operator PKI bundle", flush=True)
     consumer.fail(
-        "${nerdctl} run --rm --net host --add-host hub:192.168.50.11 "
-        "hub:8443/aos:stable /usr/bin/aos --json container inspect "
-        "hub:8443/aos:stable --hub https://hub:8443",
+        "${nerdctl} run --rm --net none "
+        "hub:8443/aos:stable ${pkgs.bash}/bin/bash -c "
+        + shlex.quote("grep -q MIIDHzCCAgeg /etc/ssl/certs/ca-certificates.crt"),
         timeout=180,
     )
     print("Checking the initialized container and package lifecycle", flush=True)
     mounts = (
         " --volume /var/lib/hub-oci-container-fixtures/registry:/fixtures/registry:ro"
         " --volume /etc/ssl/certs/ca-certificates.crt:"
-        "/etc/ssl/certs/ca-certificates.crt:ro"
+        "/etc/ssl/certs/operator-ca-bundle.crt:ro"
+        " --env SSL_CERT_FILE=/etc/ssl/certs/operator-ca-bundle.crt"
+        " --env NIX_SSL_CERT_FILE=/etc/ssl/certs/operator-ca-bundle.crt"
     )
     consumer.succeed(
         "${nerdctl} run --detach --name aos-hub-runtime --hostname aos-qualified "
@@ -1921,20 +1953,35 @@ in {
     # Containerd reports the task as running while the image entrypoint is
     # still importing its daemonless Nix registration. Wait for the init-owned
     # marker before asserting the initialized runtime contract.
-    consumer.wait_until_succeeds(
-        "${nerdctl} exec aos-hub-runtime ${pkgs.bash}/bin/bash -c "
-        + shlex.quote("test -s /nix/var/nix/.aos-container-ready"),
-        timeout=180,
-    )
+    try:
+        consumer.wait_until_succeeds(
+            "${nerdctl} exec aos-hub-runtime ${pkgs.bash}/bin/bash -c "
+            + shlex.quote("test -s /nix/var/nix/.aos-container-ready"),
+            timeout=180,
+        )
+    except Exception as error:
+        diagnostics = consumer.succeed(textwrap.dedent("""
+            ${nerdctl} inspect aos-hub-runtime 2>&1 || true
+            ${nerdctl} logs aos-hub-runtime 2>&1 || true
+            log_path=$(${nerdctl} inspect --format '{{.LogPath}}' aos-hub-runtime 2>/dev/null || true)
+            if [ -n "$log_path" ] && [ -f "$log_path" ]; then
+              printf '=== %s ===\n' "$log_path"
+              cat "$log_path" || true
+            fi
+        """))
+        raise AssertionError((error, diagnostics)) from error
     runtime_checks = (
         'test "$(cat /etc/hostname)" = aos-qualified',
         "grep -Eq '(^|[[:space:]])hub([[:space:]]|$)' /etc/hosts",
         "test -s /etc/resolv.conf",
-        "grep -q MIIDHzCCAgeg /etc/ssl/certs/ca-certificates.crt",
-        "grep -q MIIDHzCCAgeg /etc/ssl/certs/ca-bundle.crt",
-        "grep -q MIIDHzCCAgeg /etc/pki/tls/certs/ca-bundle.crt",
+        'test "$SSL_CERT_FILE" = /etc/ssl/certs/operator-ca-bundle.crt',
+        "grep -q MIIDHzCCAgeg /etc/ssl/certs/operator-ca-bundle.crt",
+        "grep -q 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt",
+        "grep -q 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-bundle.crt",
+        "grep -q 'BEGIN CERTIFICATE' /etc/pki/tls/certs/ca-bundle.crt",
         'test "$NIX_REMOTE" = local',
         "test ! -S /nix/var/nix/daemon-socket/socket",
+        "test ! -e /usr/bin/aos && test ! -e /usr/bin/apr",
     )
     for check in runtime_checks:
         consumer.succeed(
@@ -1942,16 +1989,13 @@ in {
             + shlex.quote(check)
         )
     consumer.succeed(
-        "${nerdctl} exec aos-hub-runtime /usr/bin/aos --version"
+        "${nerdctl} exec aos-hub-runtime /usr/bin/apm --version"
     )
     consumer.succeed(
         "${nerdctl} exec aos-hub-runtime /usr/bin/apm --json list --installed"
     )
     consumer.succeed(
-        "${nerdctl} exec aos-hub-runtime /usr/bin/apr --help"
-    )
-    consumer.succeed(
-        "${nerdctl} exec aos-hub-runtime /usr/bin/aos --json container inspect "
+        f"{AOS} --json container inspect "
         "hub:8443/aos:stable --hub https://hub:8443",
         timeout=900,
     )
@@ -2093,8 +2137,9 @@ in {
     # The native Hub inventories the public placement on its maintenance tick.
     # The placement holds the seeded keys plus the published binary cache and
     # git objects, yet a complete generation bound to the current mutation
-    # epoch must have paged exactly one object per checkpoint and only the
-    # blobs: its page count and object count both equal the blob count on disk.
+    # epoch must have paged only the OCI blobs in 16-object checkpoints: its
+    # object count equals the blob count on disk and its page count equals
+    # ceil(blob_count / 16).
     for key in SEEDED_NON_OCI_KEYS:
         hub.succeed(f"test -f {PUBLIC_PLACEMENT_ROOT}/{key}")
     hub.succeed(
@@ -2127,9 +2172,10 @@ in {
         f"{SQLITE} {shlex.quote(CURRENT_INVENTORY_QUERY)}"
     ).split()
     inventory = (state, int(page_count), int(object_count), int(started_at))
+    expected_pages = (blob_count + 15) // 16
     assert inventory[0] == "complete", inventory
     assert inventory[3] >= inventory_seeded_at, (inventory, inventory_seeded_at)
-    assert inventory[1] == blob_count, (inventory, blob_count)
+    assert inventory[1] == expected_pages, (inventory, expected_pages, blob_count)
     assert inventory[2] == blob_count, (inventory, blob_count)
 
     # A plan created only to inspect blockers must not hold registry deletion

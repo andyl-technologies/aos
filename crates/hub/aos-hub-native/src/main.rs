@@ -450,17 +450,39 @@ struct HybridConfigArgs {
     #[arg(long)]
     direct_upload_acceptance_file: Option<PathBuf>,
     /// Read the independently trusted Ed25519 reviewer public key as hex text.
-    #[arg(long, requires = "direct_upload_acceptance_namespace_id")]
+    #[arg(long, requires = "direct_upload_kv_source")]
     direct_upload_qualification_public_key_file: Option<PathBuf>,
     /// Select the purpose-specific Cloudflare KV acceptance namespace ID.
-    #[arg(long, requires = "direct_upload_qualification_public_key_file")]
+    #[arg(
+        long,
+        group = "direct_upload_kv_source",
+        requires = "direct_upload_qualification_public_key_file"
+    )]
     direct_upload_acceptance_namespace_id: Option<String>,
+    /// Auto-provision the direct-upload acceptance KV namespace during hybrid deploy.
+    #[arg(
+        long,
+        group = "direct_upload_kv_source",
+        requires = "direct_upload_qualification_public_key_file"
+    )]
+    auto_provision_direct_upload_kv: bool,
     /// Read the independently installed mirror reviewer public key as hex text.
-    #[arg(long, requires = "mirror_acceptance_namespace_id")]
+    #[arg(long, requires = "mirror_kv_source")]
     mirror_qualification_public_key_file: Option<PathBuf>,
     /// Select the mirror and pack acceptance KV namespace ID.
-    #[arg(long, requires = "mirror_qualification_public_key_file")]
+    #[arg(
+        long,
+        group = "mirror_kv_source",
+        requires = "mirror_qualification_public_key_file"
+    )]
     mirror_acceptance_namespace_id: Option<String>,
+    /// Auto-provision the mirror acceptance KV namespace during hybrid deploy.
+    #[arg(
+        long,
+        group = "mirror_kv_source",
+        requires = "mirror_qualification_public_key_file"
+    )]
+    auto_provision_mirror_kv: bool,
     /// Select the dedicated bulk verification queue name.
     #[arg(long, requires_all = ["direct_upload_metadata_queue", "direct_upload_maximum_parallel_objects"])]
     direct_upload_bulk_queue: Option<String>,
@@ -494,9 +516,84 @@ struct HybridConfigArgs {
     /// Set the fixed candidate object size bound before measurement.
     #[arg(long, requires = "direct_upload_qualification")]
     direct_upload_qualification_maximum_object_bytes: Option<u64>,
+    /// Base for three account-unique rate-limit namespace IDs.
+    #[arg(long, default_value_t = 1000)]
+    rate_limit_namespace_base: u32,
+    /// Bare DNS hostnames served through Layer-7 delivery (`HUB_LAYER7_DELIVERY_HOSTS`).
+    #[arg(long = "layer7-delivery-host")]
+    layer7_delivery_hosts: Vec<String>,
+    /// JSON file for `HUB_EXTERNAL_OBJECT_CONSUMER`.
+    #[arg(long)]
+    external_object_consumer_file: Option<PathBuf>,
+    /// JSON file for `HUB_EXTERNAL_DELETE_CONSUMER`.
+    #[arg(long)]
+    external_delete_consumer_file: Option<PathBuf>,
+    /// Guard Durable Object namespace ID (`HUB_EXTERNAL_GUARD_NAMESPACE_ID`).
+    #[arg(long)]
+    external_guard_namespace_id: Option<String>,
+    /// Storage executor identifier (`HUB_EXTERNAL_STORAGE_EXECUTOR_ID`).
+    #[arg(long)]
+    external_storage_executor_id: Option<String>,
+    /// JSON file for `HUB_EXTERNAL_OCI_CONSUMER`.
+    #[arg(long)]
+    external_oci_consumer_file: Option<PathBuf>,
+    /// JSON file for `HUB_EXTERNAL_MIRROR_CONSUMER`.
+    #[arg(long)]
+    external_mirror_consumer_file: Option<PathBuf>,
+    /// Disable Workers Observability (`[observability]` block).
+    #[arg(long)]
+    no_observability: bool,
+    /// Fraction (0.0–1.0) of requests sampled into Workers Logs.
+    #[arg(long, default_value_t = 1.0)]
+    head_sampling_rate: f64,
+    /// Enable Logpush (`logpush = true`).
+    #[arg(long)]
+    logpush: bool,
 }
 
 impl HybridConfigArgs {
+    fn to_extras(&self) -> Result<aos_hub_native::cloudflare::HybridDeployExtras> {
+        use aos_hub_native::cloudflare;
+
+        let read_optional_json = |path: &Option<PathBuf>, label: &str| -> Result<Option<String>> {
+            path.as_ref()
+                .map(|p| {
+                    std::fs::read_to_string(p)
+                        .with_context(|| format!("reading {label} at {}", p.display()))
+                })
+                .transpose()
+        };
+        Ok(cloudflare::HybridDeployExtras {
+            rate_limit_namespaces: cloudflare::RateLimitNamespaces::from_base(
+                self.rate_limit_namespace_base,
+            )?,
+            layer7_delivery_hosts: self.layer7_delivery_hosts.clone(),
+            external_s3: cloudflare::HybridExternalS3Config {
+                object_consumer: read_optional_json(
+                    &self.external_object_consumer_file,
+                    "external object consumer",
+                )?,
+                delete_consumer: read_optional_json(
+                    &self.external_delete_consumer_file,
+                    "external delete consumer",
+                )?,
+                guard_namespace_id: self.external_guard_namespace_id.clone(),
+                storage_executor_id: self.external_storage_executor_id.clone(),
+                oci_consumer: read_optional_json(
+                    &self.external_oci_consumer_file,
+                    "external OCI consumer",
+                )?,
+                mirror_consumer: read_optional_json(
+                    &self.external_mirror_consumer_file,
+                    "external mirror consumer",
+                )?,
+            },
+            observability: !self.no_observability,
+            head_sampling_rate: self.head_sampling_rate,
+            logpush: self.logpush,
+        })
+    }
+
     fn to_config(&self) -> Result<aos_hub_native::cloudflare::HybridDeployConfig> {
         use aos_hub_native::cloudflare;
 
@@ -510,10 +607,13 @@ impl HybridConfigArgs {
                     namespace.clone(),
                 )?,
             ),
+            (Some(path), None) => {
+                Some(cloudflare::HybridDirectUploadTrustConfig::from_public_key_file_auto_kv(path)?)
+            }
             (None, None) => None,
-            _ => anyhow::bail!(
-                "direct reviewer key and acceptance namespace must be selected together"
-            ),
+            (None, Some(_)) => {
+                anyhow::bail!("direct reviewer key must be selected with acceptance namespace")
+            }
         };
         let mirror_trust = match (
             &self.mirror_qualification_public_key_file,
@@ -522,10 +622,13 @@ impl HybridConfigArgs {
             (Some(path), Some(namespace)) => Some(
                 cloudflare::HybridMirrorTrustConfig::from_public_key_file(path, namespace.clone())?,
             ),
+            (Some(path), None) => {
+                Some(cloudflare::HybridMirrorTrustConfig::from_public_key_file_auto_kv(path)?)
+            }
             (None, None) => None,
-            _ => anyhow::bail!(
-                "mirror reviewer key and acceptance namespace must be selected together"
-            ),
+            (None, Some(_)) => {
+                anyhow::bail!("mirror reviewer key must be selected with acceptance namespace")
+            }
         };
         let queues = match (
             &self.direct_upload_bulk_queue,
@@ -943,6 +1046,34 @@ struct WorkerArgs {
     /// Enable Logpush: stream the Worker's logs to an account Logpush job.
     #[arg(long)]
     logpush: bool,
+    /// Bare DNS hostnames served through Layer-7 delivery (`HUB_LAYER7_DELIVERY_HOSTS`).
+    #[arg(long = "layer7-delivery-host")]
+    layer7_delivery_hosts: Vec<String>,
+    /// JSON manifest mapping secret version refs (`HUB_SECRET_VERSION_MANIFEST`).
+    #[arg(long, env = "HUB_SECRET_VERSION_MANIFEST_FILE")]
+    secret_version_manifest_file: Option<PathBuf>,
+    /// Signed direct-route publication manifest uploaded as `HUB_ROUTE_PUBLICATION_MANIFEST`.
+    #[arg(long, env = "HUB_ROUTE_PUBLICATION_MANIFEST_FILE")]
+    route_publication_manifest_file: Option<PathBuf>,
+    /// Ed25519 public key verifying `HUB_ROUTE_PUBLICATION_MANIFEST` (`HUB_ROUTE_PUBLICATION_PUBLIC_KEY`).
+    #[arg(long, env = "HUB_ROUTE_PUBLICATION_PUBLIC_KEY")]
+    route_publication_public_key: Option<String>,
+    /// JSON document of registry cache public keys (`HUB_REGISTRY_CACHE_PUBLIC_KEYS`).
+    #[arg(long, env = "HUB_REGISTRY_CACHE_PUBLIC_KEYS_FILE")]
+    registry_cache_public_keys_file: Option<PathBuf>,
+    /// Worker request-sharding mode (`on`, `read`, or `off`) emitted as `HUB_REQUEST_SHARDING`.
+    #[arg(long, env = "HUB_REQUEST_SHARDING", default_value = "on")]
+    request_sharding: String,
+    /// DNS-over-HTTPS JSON resolver endpoint emitted as `HUB_DNS_JSON_ENDPOINT`.
+    #[arg(
+        long,
+        env = "HUB_DNS_JSON_ENDPOINT",
+        default_value = "https://dns.google/resolve"
+    )]
+    dns_json_endpoint: String,
+    /// Dedicated internal Worker-to-HubDb authentication token (`HUB_INTERNAL_AUTH_TOKEN`).
+    #[arg(long, env = "HUB_INTERNAL_AUTH_TOKEN")]
+    internal_auth_token: Option<String>,
 }
 
 impl WorkerArgs {
@@ -1694,9 +1825,12 @@ async fn main() -> Result<()> {
                     },
                 );
             }
-            let endpoint = match std::env::var("HUB_DNS_JSON_ENDPOINT") {
-                Ok(value) if !value.trim().is_empty() => value,
-                _ if dev => serve_helpers::spawn_dev_dns_json_stub(supervisor.token()).await?,
+            let (endpoint, dev_loopback_dns) = match std::env::var("HUB_DNS_JSON_ENDPOINT") {
+                Ok(value) if !value.trim().is_empty() => (value, false),
+                _ if dev => (
+                    serve_helpers::spawn_dev_dns_json_stub(supervisor.token()).await?,
+                    true,
+                ),
                 _ => anyhow::bail!("HUB_DNS_JSON_ENDPOINT is required for domain verification"),
             };
             let tls_verifier = aos_hub_service::topology_probe::DomainTlsProbeVerifier::new();
@@ -1725,13 +1859,23 @@ async fn main() -> Result<()> {
                     endpoint.clone(),
                 ),
             ));
-            let mut controller = aos_hub_service::topology_probe::DomainProbeController::new(
-                Arc::clone(&app_state.db),
-                Arc::clone(&route_http),
-                tls_verifier,
-                endpoint,
-                "native-hub",
-            )?;
+            let mut controller = if dev_loopback_dns {
+                aos_hub_service::topology_probe::DomainProbeController::new_dev_loopback(
+                    Arc::clone(&app_state.db),
+                    Arc::clone(&route_http),
+                    tls_verifier,
+                    endpoint,
+                    "native-hub",
+                )?
+            } else {
+                aos_hub_service::topology_probe::DomainProbeController::new(
+                    Arc::clone(&app_state.db),
+                    Arc::clone(&route_http),
+                    tls_verifier,
+                    endpoint,
+                    "native-hub",
+                )?
+            };
             let credential_probe: Arc<
                 dyn aos_hub_service::topology_probe::StorageCredentialProbeProvider,
             > = if let Some((_, _, work)) = &hybrid_runtime {
@@ -1978,6 +2122,32 @@ async fn main() -> Result<()> {
                         let oci_gc_controller = Arc::clone(&oci_gc_controller);
                         let conditional_delete_probes = Arc::clone(&conditional_delete_probes);
                         async move {
+                            if let Err(error) =
+                                aos_hub_service::direct_upload_reaper::reap_expired_direct_uploads(
+                                    &inventory_db,
+                                    now_secs(),
+                                    aos_hub_service::direct_upload_reaper::DirectUploadReapConfig::default(),
+                                    None,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "expired direct upload reaper pass failed"
+                                );
+                            }
+                            if let Err(error) =
+                                aos_hub_service::retention_prune::RetentionPruneController::new(
+                                    Arc::clone(&inventory_db),
+                                )
+                                .run_bounded(now_secs(), 4)
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %format!("{error:#}"),
+                                    "database retention prune pass failed"
+                                );
+                            }
                             if let Err(error) = aos_hub_service::oci::recover_expired_oci_work(
                                 &inventory_db,
                                 inventory_writers.as_ref(),
@@ -2379,19 +2549,25 @@ async fn run_worker_command(_root: &Option<PathBuf>, command: WorkerCommand) -> 
 
     if let WorkerCommand::RenderHybridConfig(args) = &command {
         let config = args.to_config()?;
-        print!("{}", cloudflare::render_hybrid_wrangler_toml(&config)?);
+        let extras = args.to_extras()?;
+        print!(
+            "{}",
+            cloudflare::render_hybrid_wrangler_toml_with_extras(&config, &extras)?
+        );
         return Ok(());
     }
     if let WorkerCommand::DeployHybrid(args) | WorkerCommand::InstallHybrid(args) = &command {
         let config = args.config.to_config()?;
+        let extras = args.config.to_extras()?;
         let mode = if matches!(&command, WorkerCommand::InstallHybrid(_)) {
             cloudflare::DeployMode::Install
         } else {
             cloudflare::DeployMode::Update
         };
-        cloudflare::deploy_hybrid(
+        cloudflare::deploy_hybrid_with_extras(
             &cloudflare::Assets::from_env()?,
             &config,
+            &extras,
             &args.secret_files(),
             mode,
         )
@@ -2631,6 +2807,27 @@ async fn provision_worker(
     };
     // Email Service binding: emitted only when a verified sender is supplied.
     cfg.email_from = args.email_from.clone();
+    cfg.layer7_delivery_hosts = args.layer7_delivery_hosts.clone();
+    cfg.secret_version_manifest = args
+        .secret_version_manifest_file
+        .as_ref()
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading secret version manifest at {}", path.display()))
+        })
+        .transpose()?;
+    cfg.route_publication_public_key = args.route_publication_public_key.clone();
+    cfg.registry_cache_public_keys = args
+        .registry_cache_public_keys_file
+        .as_ref()
+        .map(|path| {
+            std::fs::read_to_string(path).with_context(|| {
+                format!("reading registry cache public keys at {}", path.display())
+            })
+        })
+        .transpose()?;
+    cfg.request_sharding = args.request_sharding.clone();
+    cfg.dns_json_endpoint = args.dns_json_endpoint.clone();
     Ok(cfg)
 }
 
@@ -2695,6 +2892,25 @@ async fn deploy_worker(
                 })
         })
         .transpose()?;
+    let route_publication_manifest = args
+        .route_publication_manifest_file
+        .as_ref()
+        .map(|path| {
+            aos_hub_native::auth::seal::read_secret_file(path)
+                .and_then(|bytes| {
+                    String::from_utf8(bytes)
+                        .map_err(anyhow::Error::from)
+                        .context("route publication manifest is not UTF-8")
+                })
+                .with_context(|| {
+                    format!("reading route publication manifest at {}", path.display())
+                })
+        })
+        .transpose()?;
+    let extra_secrets = cloudflare::WorkerExtraSecrets {
+        route_publication_manifest,
+        internal_auth_token: args.internal_auth_token.clone(),
+    };
     let secrets = cloudflare::Secrets {
         jwt_secret: args.jwt_secret.clone(),
         seal_key: args.seal_key.clone(),
@@ -2709,7 +2925,8 @@ async fn deploy_worker(
     };
     secrets.validate()?;
     let cfg = provision_worker(assets, args).await?;
-    let applied = cloudflare::deploy(assets, &cfg, &secrets, mode).await?;
+    let applied =
+        cloudflare::deploy_with_extra_secrets(assets, &cfg, &secrets, &extra_secrets, mode).await?;
     if applied.minted_jwt_secret.is_some() || applied.minted_seal_key.is_some() {
         println!("NOTE: store these freshly minted secrets — they are not recoverable:");
         if let Some(jwt) = &applied.minted_jwt_secret {
@@ -3213,6 +3430,21 @@ mod production_vm_coverage {
                 operation: "workflow::verify",
                 fixture: "async fn actual_capture_publishes_private_files_and_verifies_without_source_mutation()",
             },
+            "snapshot restore-sqlite" => NativeCommandQualification::OfflineSnapshotCustody {
+                dispatch_arm: "SnapshotCommand::RestoreSqlite",
+                operation: "restore_sqlite",
+                fixture: "async fn capture_verify_and_restore_sqlite_roundtrip_preserves_data_and_refuses_overwrite()",
+            },
+            "snapshot restore-postgres" => NativeCommandQualification::OfflineSnapshotCustody {
+                dispatch_arm: "SnapshotCommand::RestorePostgres",
+                operation: "restore_postgres",
+                fixture: "async fn capture_verify_and_restore_sqlite_roundtrip_preserves_data_and_refuses_overwrite()",
+            },
+            "snapshot backup-sqlite" => NativeCommandQualification::OfflineSnapshotCustody {
+                dispatch_arm: "SnapshotCommand::BackupSqlite",
+                operation: "backup_sqlite_online",
+                fixture: "async fn online_vacuum_into_produces_snapshot_readable_backup_and_refuses_overwrite()",
+            },
             _ => NativeCommandQualification::NativeOperationsVm,
         }
     }
@@ -3243,12 +3475,20 @@ mod production_vm_coverage {
             fs::read_to_string(repository.join("crates/hub/aos-hub-native/src/snapshot/tests.rs"))
                 .expect("offline snapshot custody qualification must be readable");
         let snapshot_qualification = format!(
-            "{}\n{}",
+            "{}\n{}\n{}\n{}",
             snapshot_qualification,
             fs::read_to_string(
                 repository.join("crates/hub/aos-hub-native/src/snapshot/inventory/tests.rs")
             )
-            .expect("object requirements qualification must be readable")
+            .expect("object requirements qualification must be readable"),
+            fs::read_to_string(
+                repository.join("crates/hub/aos-hub-native/src/snapshot/restore.rs")
+            )
+            .expect("snapshot restore qualification must be readable"),
+            fs::read_to_string(
+                repository.join("crates/hub/aos-hub-db/src/backend/sqlite_snapshot.rs")
+            )
+            .expect("sqlite backup qualification must be readable")
         );
         let main_source =
             fs::read_to_string(repository.join("crates/hub/aos-hub-native/src/main.rs"))

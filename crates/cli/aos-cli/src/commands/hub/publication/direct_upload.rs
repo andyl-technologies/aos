@@ -3,7 +3,7 @@
 use anyhow::Result;
 use aos_hub_client::{DirectUploadOptions, HubClient};
 
-use crate::cli::HubAccessArgs;
+use crate::cli::{HubAccessArgs, HubDirectUploadArgs};
 
 struct PublicationAuthentication(HubAccessArgs);
 
@@ -25,14 +25,17 @@ impl aos_hub_client::DirectHubAuthentication for PublicationAuthentication {
     }
 }
 
-pub(super) fn options(access: &HubAccessArgs) -> DirectUploadOptions {
+pub(super) fn options(
+    access: &HubAccessArgs,
+    direct_upload: &HubDirectUploadArgs,
+) -> DirectUploadOptions {
     DirectUploadOptions {
         authentication: Some(std::sync::Arc::new(PublicationAuthentication(
             access.clone(),
         ))),
-        journal: access.direct_upload_journal.clone(),
-        provider_policy: access.direct_provider_policy.clone(),
-        new_run: access.new_direct_upload_run,
+        journal: direct_upload.direct_upload_journal.clone(),
+        provider_policy: direct_upload.direct_provider_policy.clone(),
+        new_run: direct_upload.new_direct_upload_run,
         ..DirectUploadOptions::default()
     }
 }

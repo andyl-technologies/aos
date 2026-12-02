@@ -8,7 +8,8 @@ it does not convert an existing Worker HubDb or Native SQLite database.
 
 Use one reviewed source commit for both artifacts. Keep the public origin,
 Native origin, PostgreSQL instance, R2 bucket, deployment ID, and credentials
-distinct for each environment. See [hybrid Hub engineering docs](../engineering/hub/hybrid/README.md)
+distinct for each environment. See the
+[hybrid runtime topology](../engineering/hub/hybrid/README.md)
 for the routing and storage contracts.
 
 Concurrent OCI manifest uploads share one finalization claim per registry and
@@ -280,7 +281,7 @@ apply before promoting the environment.
 
 The [2026-09-28 fleet qualification](aos-hub-hybrid-qualification-2026-09-28.md)
 records a complete passing four-VM run, its latency and byte counters, and the
-remaining hosted and RFC qualification work.
+remaining hosted and hybrid qualification work.
 
 Native logs each storage-work terminal result with its operation, attempts,
 serialized plan bytes, validated result bytes, and Worker source-byte count.

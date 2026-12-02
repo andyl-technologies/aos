@@ -289,7 +289,7 @@ fn wrap(
     let sealer = AesGcmSealer::new(&wrapping.bytes[..])
         .map_err(|_| anyhow::anyhow!("snapshot wrapping key is invalid"))?;
     let sealed = sealer
-        .seal(plaintext)
+        .seal_unversioned(plaintext)
         .map_err(|_| anyhow::anyhow!("snapshot stream key wrapping failed"))?;
     ensure!(
         sealed.len() <= MAX_WRAPPED_BYTES,

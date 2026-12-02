@@ -14,9 +14,11 @@ impl RpcService {
         mut req: pb::PlanBindingMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
-        if req.stable_id.trim().is_empty() || !req.expected_resource_version.is_empty() {
+        if req.stable_id.trim().is_empty()
+            || !is_absent_resource_version(&req.expected_resource_version)
+        {
             return Err(RpcError::invalid(
-                "create requires stableId and forbids expectedResourceVersion",
+                "create requires stableId and an empty or \"absent\" expectedResourceVersion",
             ));
         }
         if !req.update_mask.is_empty() {

@@ -81,13 +81,11 @@ async fn cli_upload_preserves_direct_required_actor_refusal() {
     let access = HubAccessArgs {
         hub: Some(origin),
         token: Some("fixture-token".into()),
-        direct_provider_policy: None,
-        direct_upload_journal: None,
-        new_direct_upload_run: false,
     };
 
     let result = upload_registry_publication(
         &access,
+        &crate::cli::HubDirectUploadArgs::default(),
         "example/main",
         None,
         root.path(),

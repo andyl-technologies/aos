@@ -1439,9 +1439,11 @@ async fn reset_mysql_schema(url: &str) {
     }
 }
 
-/// Recovers interrupted baseline installation at table, index, and seed boundaries.
+/// Enforces reset-only fail-closed behavior for interrupted MySQL DDL and
+/// verifies concurrent fresh starters serialize cleanly.
 #[cfg(feature = "mysql")]
 async fn assert_mysql_baseline_crash_replay_and_concurrent_start(url: &str) {
+    use aos_hub_db::backend::schema_lineage::RESET_REQUIRED;
     use aos_hub_db::db::migration_statements;
     use aos_hub_db::dialect::Dialect;
     use sqlx::{Connection as _, MySqlConnection};
@@ -1465,6 +1467,9 @@ async fn assert_mysql_baseline_crash_replay_and_concurrent_start(url: &str) {
         statements.len(),
     ];
 
+    // Interrupted implicit-DDL initialization leaves a nonempty schema without
+    // the committed serving identity stamp and must fail closed rather than
+    // inferring a prefix resumption point.
     for cut in cuts {
         reset_mysql_schema(url).await;
         let mut connection = MySqlConnection::connect(url).await.unwrap();
@@ -1479,14 +1484,13 @@ async fn assert_mysql_baseline_crash_replay_and_concurrent_start(url: &str) {
         }
         drop(connection);
 
-        let recovered = Database::connect(url)
+        let error = Database::connect(url)
             .await
-            .unwrap_or_else(|error| panic!("baseline recovery at {cut}: {error:#}"));
-        drop(recovered);
-        drop(
-            Database::connect(url)
-                .await
-                .expect("reopen recovered baseline"),
+            .err()
+            .unwrap_or_else(|| panic!("interrupted baseline at {cut} must fail closed"));
+        assert!(
+            format!("{error:#}").contains(RESET_REQUIRED),
+            "interrupted baseline at {cut}: {error:#}"
         );
     }
 
@@ -1494,6 +1498,11 @@ async fn assert_mysql_baseline_crash_replay_and_concurrent_start(url: &str) {
     let (first, second) = tokio::join!(Database::connect(url), Database::connect(url));
     first.expect("first concurrent baseline installer");
     second.expect("second concurrent baseline installer");
+    drop(
+        Database::connect(url)
+            .await
+            .expect("reopen initialized baseline"),
+    );
 
     // Both markers commit together; a missing portable marker is corruption,
     // not an interrupted DDL state that a later startup may silently adopt.
@@ -1506,10 +1515,5 @@ async fn assert_mysql_baseline_crash_replay_and_concurrent_start(url: &str) {
         .await
         .err()
         .expect("missing portable marker must fail closed");
-    assert!(
-        error
-            .to_string()
-            .contains("portable schema version marker is missing"),
-        "{error:#}"
-    );
+    assert!(format!("{error:#}").contains(RESET_REQUIRED), "{error:#}");
 }

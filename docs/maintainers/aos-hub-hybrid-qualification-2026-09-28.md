@@ -665,8 +665,8 @@ in this test fixture.
 
 Frozen external S3 physical GC, safe retirement of obsolete object coordination
 state, and whole-Hub snapshot/restore also remain to be implemented. These SQL
-and focused API results are acceptance checkpoints; they do not complete
-the hybrid Hub topology work.
+and focused API results are acceptance checkpoints; they do not complete the
+[hybrid runtime topology](../engineering/hub/hybrid/README.md).
 
 ### Worker authority journal and SQL publication
 

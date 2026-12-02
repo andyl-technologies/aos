@@ -15,14 +15,29 @@
       "properties": {
         "kind": { "const": "login" },
         "data": {
-          "type": "object",
-          "required": ["access_token", "token_type", "expires_in"],
-          "properties": {
-            "access_token": { "type": "string" },
-            "token_type": { "type": "string" },
-            "expires_in": { "type": "integer" }
-          },
-          "additionalProperties": false
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["access_token", "token_type", "expires_in", "stored"],
+              "properties": {
+                "access_token": { "type": "string" },
+                "token_type": { "type": "string" },
+                "expires_in": { "type": "integer" },
+                "stored": { "const": false }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "required": ["hub", "stored", "access_expires_at"],
+              "properties": {
+                "hub": { "type": "string" },
+                "stored": { "const": true },
+                "access_expires_at": { "type": "integer" }
+              },
+              "additionalProperties": false
+            }
+          ]
         }
       }
     },
