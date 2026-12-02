@@ -10,6 +10,7 @@
   version ? "1",
   workspace,
   targets,
+  bazelFlags ? [],
   command ? "build",
   sharedBuildCache ? true,
   outputBaseName ? "bazel",
@@ -51,7 +52,7 @@ in
               ${lib.optionalString (cache != null) "--cache ${lib.escapeShellArg cache}"} \
               ${lib.optionalString (remoteSocket != null) "--remote-socket ${lib.escapeShellArg remoteSocket}"} \
               ${lib.optionalString remoteExec "--remote-exec"} \
-              -- ${command} ${lib.escapeShellArgs targets} \
+              -- ${command} ${lib.escapeShellArgs bazelFlags} ${lib.escapeShellArgs targets} \
               --execution_log_json_file="$TMPDIR/execution.json" \
               --build_event_json_file="$TMPDIR/events.json"
             mkdir -p "$out/evidence"

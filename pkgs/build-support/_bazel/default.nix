@@ -148,6 +148,28 @@
     BUILD
     touch "$out/REPO.bazel"
   '';
+  aosBazelWasmCrates = mkAosBazelCargoDeps {
+    name = "aos-bazel-wasm-crates";
+    repositoryName = "aos_wasm_crates";
+    stripDevDependencies = true;
+    workspaceMembers = [
+      "artifacts/aos-artifact-evidence"
+      "artifacts/aos-oci-types"
+      "core/aos-core"
+      "hub/aos-hub-api"
+      "hub/aos-hub-console"
+      "hub/aos-hub-db"
+      "hub/aos-hub-model"
+      "hub/aos-hub-service"
+      "hub/aos-hub-ui"
+      "hub/aos-hub-worker"
+      "modules/aos-module-docs"
+      "modules/aos-module-format"
+      "registry/aos-registry-format"
+      "registry/aos-registry-web"
+      "release/aos-release-format"
+    ];
+  };
   accacheBazelCrates = mkAosBazelCargoDeps {
     name = "accache-bazel-crates";
     repositoryName = "accache_crates";
@@ -169,6 +191,7 @@
       aos_crates = aosBazelCrates;
       aos_native = aosBazelNativeLibraries;
       aos_runtime_tools = aosBazelRuntimeTools;
+      aos_wasm_crates = aosBazelWasmCrates;
     };
   mkAosBazelWorkspace = import ./workspace.nix {
     inherit pkgs lib;

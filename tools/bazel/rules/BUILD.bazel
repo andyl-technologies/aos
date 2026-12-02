@@ -1,6 +1,7 @@
 exports_files([
     "clippy.toml",
     "compile.bzl",
+    "crates.bzl",
     "license.bzl",
     "package.bzl",
     "rust_package.bzl",

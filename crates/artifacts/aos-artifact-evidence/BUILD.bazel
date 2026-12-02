@@ -1,5 +1,6 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
 package(default_visibility = ["//visibility:public"])
@@ -20,11 +21,12 @@ rust_library(
     package = PACKAGE,
     deps = [
         "//crates/core/aos-core:aos_core",
-        "@aos_crates//:anyhow",
-        "@aos_crates//:serde",
-        "@aos_crates//:serde_json",
-        "@aos_crates//:thiserror",
-    ],
+    ] + aos_crates_deps([
+        "anyhow",
+        "serde",
+        "serde_json",
+        "thiserror",
+    ]),
 )
 
 rust_test(

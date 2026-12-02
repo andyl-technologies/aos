@@ -1,0 +1,161 @@
+load("@aos_runtime_tools//:tools.bzl", "TEST_TOOLS_PATH")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-hub-native",
+    version = "0.1.0",
+    edition = "2021",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Multi-tenant AOS registry management WebUI and read index",
+)
+
+LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = [
+        "src/bin/**/*.rs",
+        "src/main.rs",
+    ],
+)
+
+COMMON_DEPS = [
+    "//crates/artifacts/aos-nar:aos_nar",
+    "//crates/core/aos-core:aos_core",
+    "//crates/registry/aos-registry-client:aos_registry_client",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+    "@aos_crates//:aes-gcm",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:argon2",
+    "@aos_crates//:axum",
+    "@aos_crates//:base64",
+    "@aos_crates//:bzip2-rs",
+    "@aos_crates//:ciborium",
+    "@aos_crates//:clap",
+    "@aos_crates//:ed25519-dalek",
+    "@aos_crates//:flate2",
+    "@aos_crates//:futures-util",
+    "@aos_crates//:hex",
+    "@aos_crates//:hmac",
+    "@aos_crates//:p256",
+    "@aos_crates//:rand",
+    "@aos_crates//:reqwest",
+    "@aos_crates//:rustix",
+    "@aos_crates//:rustls-pemfile",
+    "@aos_crates//:semver",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:tempfile",
+    "@aos_crates//:thiserror",
+    "@aos_crates//:tokio",
+    "@aos_crates//:tokio-rustls",
+    "@aos_crates//:tokio-util",
+    "@aos_crates//:toml",
+    "@aos_crates//:tower-http",
+    "@aos_crates//:tracing",
+    "@aos_crates//:url",
+    "@aos_crates//:uuid",
+    "@aos_crates//:xz2",
+    "@aos_crates//:zeroize",
+    "@aos_crates//:zstd",
+]
+
+HUB_DEPS = [
+    "//crates/hub/aos-hub-db:aos_hub_db",
+    "//crates/hub/aos-hub-model:aos_hub_model",
+    "//crates/hub/aos-hub-service:aos_hub_service",
+]
+
+rust_library(
+    name = "aos_hub_native",
+    crate_name = "aos_hub_native",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + HUB_DEPS,
+)
+
+rust_library(
+    name = "aos_hub_native_test_support",
+    testonly = True,
+    crate_name = "aos_hub_native",
+    crate_features = ["test-support"],
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + HUB_DEPS,
+)
+
+rust_binary(
+    name = "aos-hub",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_hub_native",
+    ] + COMMON_DEPS + HUB_DEPS,
+)
+
+rust_binary(
+    name = "aos-hub-egress",
+    srcs = ["src/bin/aos-hub-egress.rs"],
+    crate_root = "src/bin/aos-hub-egress.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_hub_native",
+        "//crates/hub/aos-hub-db:aos_hub_db",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:axum",
+        "@aos_crates//:clap",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "aos_hub_native_test",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    env = {"PATH": TEST_TOOLS_PATH},
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + [
+        "//crates/artifacts/aos-oci:aos_oci",
+        "//crates/artifacts/aos-oci-types:aos_oci_types",
+        "//crates/hub/aos-hub-api:aos_hub_api",
+        "//crates/hub/aos-hub-client:aos_hub_client",
+        "//crates/hub/aos-hub-db:aos_hub_db_test_fixtures",
+        "//crates/hub/aos-hub-model:aos_hub_model_test_fixtures",
+        "//crates/hub/aos-hub-service:aos_hub_service_test_fixtures",
+        "//crates/packages/aos-nix-cache:aos_nix_cache",
+        "//crates/registry/aos-registry-authoring:aos_registry_authoring",
+        "@aos_crates//:futures",
+        "@aos_crates//:http",
+        "@aos_crates//:http-body-util",
+        "@aos_crates//:jsonwebtoken",
+        "@aos_crates//:lzma-rs",
+        "@aos_crates//:rcgen",
+        "@aos_crates//:rusqlite",
+        "@aos_crates//:sqlx",
+        "@aos_crates//:tower",
+    ],
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-hub": "bin/aos-hub",
+        ":aos-hub-egress": "bin/aos-hub-egress",
+    },
+    executables = [
+        "bin/aos-hub",
+        "bin/aos-hub-egress",
+    ],
+)

@@ -19,7 +19,9 @@ network-isolated Nix sandboxes and in direct host development builds.
   by `tools/bazel/metadata/source_only.py`, and overridden locally.
 - `pkgs/build-support/_bazel/toolchains.nix` exposes source-built AOS `rustc`,
   `rustdoc`, `clippy-driver`, `rustfmt`, `rust-analyzer`, `rust-lld`, GCC,
-  binutils, glibc, Bash, and Python as `@aos_tools`, with a realized compiler
+  binutils, glibc, Bash, and Python as `@aos_tools` (including the
+  `wasm32-unknown-unknown` Rust target selectable via
+  `--platforms=//tools/bazel/toolchains:wasm32`), with a realized compiler
   closure manifest (`closure.json`) participating in action inputs.
 - `pkgs/build-support/_bazel/rust-helper.nix` builds the pinned `rules_rust`
   `cargo_toml_variable_extractor` helper once in Nix rather than rebuilding it
@@ -83,7 +85,8 @@ and `@aos_crates` cache reuse (`workspace-rust`), format/activation/release/boot
 tests and `aos-release-signer` packaging (`formats-and-boot`), native C-library
 bindings, CLI crate tests, and `aos`/`apm`/`apr` packaging (`cli-and-native`),
 activation providers and the standalone `accache` workspace
-(`activation-and-accache`), and launcher/package/renderer policy tests
-(`policy`). When
+(`activation-and-accache`), Hub backend/UI crates, `aos-hub-native` packaging,
+and offline `wasm32-unknown-unknown` compilation for Hub/registry web targets
+(`hub-and-web`), and launcher/package/renderer policy tests (`policy`). When
 `sharedBazelCacheDir` is configured, `checks.build.bazel.cache` also proves
 cache reuse across separate Nix derivations.

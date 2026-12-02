@@ -1,6 +1,7 @@
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
 package(default_visibility = ["//visibility:public"])
@@ -12,6 +13,11 @@ PACKAGE = aos_rust_package(
     license_expression = "Apache-2.0",
     license_domain = "apache-host",
     description = "Portable Hub API messages, ProtoJSON codecs, and Connect descriptors",
+)
+
+filegroup(
+    name = "contracts",
+    srcs = glob(["contracts/**"]),
 )
 
 cargo_build_script(
@@ -43,11 +49,12 @@ rust_library(
     package = PACKAGE,
     deps = [
         ":build_script",
-        "@aos_crates//:pbjson",
-        "@aos_crates//:prost",
-        "@aos_crates//:serde",
-        "@aos_crates//:serde_json",
-    ],
+    ] + aos_crates_deps([
+        "pbjson",
+        "prost",
+        "serde",
+        "serde_json",
+    ]),
 )
 
 rust_test(
