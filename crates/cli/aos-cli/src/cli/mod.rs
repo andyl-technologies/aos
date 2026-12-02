@@ -292,7 +292,7 @@ pub enum Commands {
     /// Prefetch source hashes (parallel downloads with mirror failover)
     Prefetch {
         /// Only prefetch specific packages (repeatable)
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "all")]
         package: Vec<String>,
         /// Prefetch all packages, not just placeholders
         #[arg(long)]

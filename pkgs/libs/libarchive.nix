@@ -2,7 +2,7 @@
 {
   lib,
   mkDerivation,
-  fetchurl,
+  mkUpstream,
   stdenv,
   gnumake,
   pkg-config,
@@ -14,12 +14,129 @@
   expat,
   xz,
 }: let
-  version = "3.8.9";
+  upstream = mkUpstream {
+    schema = "aos.package-update/v1";
+    unitId = "libarchive-3";
+    family = "libarchive";
+    stream = "3";
+    owner = "pkgs/libs/libarchive.nix";
+    classification = "automatic";
+    package = {
+      currentVersion = "3.8.9";
+      versionProjection = {
+        kind = "component-field";
+        component = "main";
+        field = "comparisonVersion";
+      };
+    };
+    components.main = {
+      current = {
+        upstreamId = "v3.8.9";
+        comparisonVersion = "3.8.9";
+      };
+      discovery = {
+        primary = {
+          provider = "github-releases";
+          repository = "libarchive/libarchive";
+          tagPrefix = "v";
+        };
+        advisors.repology.project = "libarchive";
+      };
+      releasePolicy = {
+        strategy = "latest-in-series";
+        versionScheme = "semver";
+        series.major = 3;
+        allowPrerelease = false;
+        minimumAgeDays = 3;
+      };
+      sources.source = {
+        fetcher = "fetchurl";
+        urlTemplates = [
+          {
+            scheme = "https";
+            authority = "www.libarchive.org";
+            path = [
+              "downloads"
+              {
+                parts = [
+                  {literal = "libarchive-";}
+                  {
+                    componentField = {
+                      component = "main";
+                      field = "comparisonVersion";
+                    };
+                  }
+                  {literal = ".tar.xz";}
+                ];
+              }
+            ];
+          }
+          {
+            scheme = "https";
+            authority = "github.com";
+            path = [
+              "libarchive"
+              "libarchive"
+              "releases"
+              "download"
+              {
+                parts = [
+                  {literal = "v";}
+                  {
+                    componentField = {
+                      component = "main";
+                      field = "comparisonVersion";
+                    };
+                  }
+                ];
+              }
+              {
+                parts = [
+                  {literal = "libarchive-";}
+                  {
+                    componentField = {
+                      component = "main";
+                      field = "comparisonVersion";
+                    };
+                  }
+                  {literal = ".tar.xz";}
+                ];
+              }
+            ];
+          }
+        ];
+        hash = "sha256-iIyTT52VZI7LkWPcjiOrgKR27LgajxFUcEoie1tnbd4=";
+        hashMode = "flat";
+        allowedRedirectHosts = ["codeload.github.com" "github.com" "objects.githubusercontent.com" "release-assets.githubusercontent.com" "www.libarchive.org"];
+      };
+    };
+    policy = {
+      lifecycle = "supported";
+      riskFloor = "high";
+    };
+  };
+  version = upstream.version;
 in
   mkDerivation {
     platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
+      build = [
+        {
+          abi = ["gnu"];
+          os = ["linux"];
+        }
+      ];
+      host = [
+        {
+          abi = ["gnu"];
+          cpu = ["x86_64" "aarch64"];
+          os = ["linux"];
+        }
+        {
+          abi = ["darwin"];
+          cpu = ["x86_64" "aarch64"];
+          os = ["darwin"];
+        }
+      ];
       target = [];
       role = "public-package";
     };
@@ -109,13 +226,8 @@ in
     # Keep module compatibility at this release until a broader policy is reviewed.
     version = "=${version}";
 
-    src = fetchurl {
-      urls = [
-        "https://www.libarchive.org/downloads/libarchive-${version}.tar.xz"
-        "https://github.com/libarchive/libarchive/releases/download/v${version}/libarchive-${version}.tar.xz"
-      ];
-      hash = "sha256-iIyTT52VZI7LkWPcjiOrgKR27LgajxFUcEoie1tnbd4=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.forPackage {member = "libarchive";};
 
     buildDeps = [
       gnumake

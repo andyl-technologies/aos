@@ -48,6 +48,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
+use aos_release_format::multiparty::ThresholdArtifactKind;
 use aos_release_format::plan::{
     PlannedDestination, PlannedSurface, ReleaseClass, ReleasePlan, SurfaceKind, SurfaceRole,
 };
@@ -56,12 +57,13 @@ use aos_release_format::tuf::{SnapshotMetadataV1, TimestampMetadataV1, TufEnvelo
 use serde::{Deserialize, Serialize};
 
 use super::super::access::{self, SignerNeed};
-use super::super::config::{MaintainerConfig, TufConfig};
-use super::super::{compose_surface, record, timestamp, tuf, verify};
+use super::super::config::{MaintainerConfig, SigningMode, TufConfig};
+use super::super::{compose_surface, record, sign_share, timestamp, tuf, verify};
 use super::Session;
 use super::keys;
 use super::observe::Observation;
 use super::planner::{SurfaceMetadataFacts, format_time};
+use super::sign;
 use super::steps::Driver;
 use super::workdir::{self, WorkDir};
 use crate::cli::{
@@ -72,6 +74,25 @@ use aos_release_coordinator::{projection as project, readback};
 
 /// Exact schema identifier of the recorded surface TUF state.
 const SURFACE_TUF_STATE: &str = "aos.release.surface-tuf-state/v1";
+
+/// Exact schema identifier of frozen multi-party TUF signing parameters.
+const TUF_SIGNING_PARAMS: &str = "aos.release.tuf-signing-params/v1";
+
+/// Frozen parameters captured when multi-party TUF signing requests are prepared
+/// so round 2 (snapshot) and final assembly reproduce the exact signed bytes.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TufSigningParams {
+    schema_version: String,
+    state: SurfaceTufState,
+    targets_version: u64,
+    delegated_version: u64,
+    snapshot_version: u64,
+    targets_expires: String,
+    delegated_expires: String,
+    snapshot_expires: String,
+    prepared_at: String,
+}
 
 /// Path of the surface's mutable timestamp pointer.
 const TIMESTAMP_PATH: &str = "tuf/timestamp.json";
@@ -237,10 +258,59 @@ pub(super) fn facts(
     } else {
         None
     };
+
+    let multiparty = session.config.effective_signing_mode() == SigningMode::Multiparty;
+    let delegated_role = TufRole::for_release(session.plan.release_class).signer_role();
+    let tuf_signing_dir = work.destination_signing(name);
+    let tuf_targets_signing = sign::signing_facts(
+        &session.config,
+        &tuf_signing_dir,
+        ThresholdArtifactKind::TufTargets,
+        role_threshold(&session.plan, SignerRole::TufTargets),
+        multiparty,
+    )?;
+    let tuf_delegated_signing = sign::signing_facts(
+        &session.config,
+        &tuf_signing_dir,
+        ThresholdArtifactKind::TufDelegated,
+        role_threshold(&session.plan, delegated_role),
+        multiparty,
+    )?;
+    let tuf_snapshot_signing = sign::signing_facts(
+        &session.config,
+        &tuf_signing_dir,
+        ThresholdArtifactKind::TufSnapshot,
+        role_threshold(&session.plan, SignerRole::TufSnapshot),
+        multiparty,
+    )?;
+    let ts_signing_dir = work.timestamp_signing(name);
+    let timestamp_signing = sign::signing_facts(
+        &session.config,
+        &ts_signing_dir,
+        ThresholdArtifactKind::TufTimestamp,
+        role_threshold(&session.plan, SignerRole::TufTimestamp),
+        multiparty,
+    )?;
+    let pending_timestamp_expires = if timestamp_expires.is_none() && timestamp_signing.prepared {
+        let request = sign_share::read_canonical_request(&work.timestamp_signing_request(name))?;
+        let payload = request.decode_payload()?;
+        let pending: TimestampMetadataV1 =
+            canonical::from_slice(&payload, "pending TUF timestamp payload")?;
+        Some(super::observe::parse_time(&pending.expires)?)
+    } else {
+        None
+    };
+
     Ok(Some(SurfaceMetadataFacts {
         record_required: destination.surface == SurfaceRole::Production,
         record: work.release_record(name).is_file(),
         tuf: work.tuf_metadata(name).is_dir(),
+        multiparty,
+        tuf_targets_signing,
+        tuf_delegated_signing,
+        tuf_snapshot_signing,
+        timestamp_signing,
+        pending_timestamp_expires,
         timestamp_expires,
         composed: work.composed_surface(name).is_dir() && work.surface_overlay(name).is_dir(),
         timestamp_published: work
@@ -249,6 +319,13 @@ pub(super) fn facts(
             .is_file(),
         missing_config: missing_config(&session.config, session.plan.release_class),
     }))
+}
+
+fn role_threshold(plan: &ReleasePlan, role: SignerRole) -> u16 {
+    plan.signers
+        .iter()
+        .find(|requirement| requirement.role == role)
+        .map_or(1, |requirement| requirement.threshold)
 }
 
 /// Names the first maintainer-configuration key the TUF steps need but lack.
@@ -308,8 +385,8 @@ impl Driver<'_> {
         )
     }
 
-    /// Signs the release's immutable TUF set at the surface's next versions.
-    pub(super) async fn tuf(&self, destination: &PlannedDestination) -> Result<()> {
+    /// Prepares round 1 multi-party TUF signing requests (targets and delegated).
+    pub(super) async fn prepare_tuf_signing(&self, destination: &PlannedDestination) -> Result<()> {
         let session = self.session;
         let config = &session.config;
         let work = &session.work;
@@ -330,12 +407,197 @@ impl Driver<'_> {
             .await?;
         let version = state.next_metadata_version()?;
         let now = SystemTime::now();
+        let params = TufSigningParams {
+            schema_version: TUF_SIGNING_PARAMS.to_owned(),
+            state,
+            targets_version: version,
+            delegated_version: version,
+            snapshot_version: version,
+            targets_expires: format_time(later(now, TARGETS_VALIDITY)?),
+            delegated_expires: format_time(later(now, TARGETS_VALIDITY)?),
+            snapshot_expires: format_time(later(now, SNAPSHOT_VALIDITY)?),
+            prepared_at: format_time(now),
+        };
+
+        let output = work.destination_signing(name);
+        create_parent(&output)?;
+        tuf::run(
+            &ReleaseTufArgs {
+                to: Some(name.to_owned()),
+                release_record: (destination.surface == SurfaceRole::Production)
+                    .then(|| work.release_record(name)),
+                plan: work.plan(),
+                bundle: work.bundle(),
+                manifest_keys: keys::trusted(config)?,
+                root: trust.root.clone(),
+                previous_root: None,
+                trusted_root_keys: trust.trusted_root_keys.clone(),
+                trusted_root_threshold: trust.trusted_root_threshold,
+                targets_keys: Vec::new(),
+                delegated_keys: Vec::new(),
+                snapshot_keys: Vec::new(),
+                prepare_only: true,
+                signature_shares: Vec::new(),
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                signer_timeout_seconds: config.signer.timeout_seconds,
+                targets_version: params.targets_version,
+                delegated_version: params.delegated_version,
+                snapshot_version: params.snapshot_version,
+                targets_expires: params.targets_expires.clone(),
+                delegated_expires: params.delegated_expires.clone(),
+                snapshot_expires: params.snapshot_expires.clone(),
+                now: params.prepared_at.clone(),
+                output,
+            },
+            self.printer,
+        )
+        .await?;
+
+        workdir::write_new_json(&work.tuf_signing_params(name), &params)
+    }
+
+    /// Prepares round 2 multi-party TUF snapshot signing request once targets
+    /// and delegated signature shares have met their thresholds.
+    pub(super) async fn prepare_tuf_snapshot_signing(
+        &self,
+        destination: &PlannedDestination,
+    ) -> Result<()> {
+        let session = self.session;
+        let config = &session.config;
+        let work = &session.work;
+        let name = destination.name.as_str();
+        let trust = require_tuf(config)?;
+        let params = read_tuf_signing_params(&work.tuf_signing_params(name))?;
         let delegated_role = TufRole::for_release(session.plan.release_class).signer_role();
+        let signing_dir = work.destination_signing(name);
+
+        let mut shares = Vec::new();
+        for kind in [
+            ThresholdArtifactKind::TufTargets,
+            ThresholdArtifactKind::TufDelegated,
+        ] {
+            let tally = sign::observe_request_dir(config, &signing_dir, kind)?
+                .with_context(|| format!("missing prepared {kind} signing request for {name}"))?;
+            shares.extend(tally.verified_shares.into_iter().map(|(_, path)| path));
+        }
+
+        tuf::run(
+            &ReleaseTufArgs {
+                to: Some(name.to_owned()),
+                release_record: (destination.surface == SurfaceRole::Production)
+                    .then(|| work.release_record(name)),
+                plan: work.plan(),
+                bundle: work.bundle(),
+                manifest_keys: keys::trusted(config)?,
+                root: trust.root.clone(),
+                previous_root: None,
+                trusted_root_keys: trust.trusted_root_keys.clone(),
+                trusted_root_threshold: trust.trusted_root_threshold,
+                targets_keys: keys::role_specs(config, SignerRole::TufTargets)?,
+                delegated_keys: keys::role_specs(config, delegated_role)?,
+                snapshot_keys: Vec::new(),
+                prepare_only: true,
+                signature_shares: shares,
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                signer_timeout_seconds: config.signer.timeout_seconds,
+                targets_version: params.targets_version,
+                delegated_version: params.delegated_version,
+                snapshot_version: params.snapshot_version,
+                targets_expires: params.targets_expires,
+                delegated_expires: params.delegated_expires,
+                snapshot_expires: params.snapshot_expires,
+                now: format_time(SystemTime::now()),
+                output: signing_dir,
+            },
+            self.printer,
+        )
+        .await
+    }
+
+    /// Signs (or assembles from collected shares) the release's immutable TUF set.
+    pub(super) async fn tuf(&self, destination: &PlannedDestination) -> Result<()> {
+        let session = self.session;
+        let config = &session.config;
+        let work = &session.work;
+        let name = destination.name.as_str();
+        let trust = require_tuf(config)?;
+        let delegated_role = TufRole::for_release(session.plan.release_class).signer_role();
+
+        let params_path = work.tuf_signing_params(name);
+        if params_path.is_file() {
+            let params = read_tuf_signing_params(&params_path)?;
+            let signing_dir = work.destination_signing(name);
+            let mut shares = Vec::new();
+            for kind in [
+                ThresholdArtifactKind::TufTargets,
+                ThresholdArtifactKind::TufDelegated,
+                ThresholdArtifactKind::TufSnapshot,
+            ] {
+                let tally =
+                    sign::observe_request_dir(config, &signing_dir, kind)?.with_context(|| {
+                        format!("missing prepared {kind} signing request for {name}")
+                    })?;
+                shares.extend(tally.verified_shares.into_iter().map(|(_, path)| path));
+            }
+            let output = work.tuf_metadata(name);
+            create_parent(&output)?;
+            tuf::run(
+                &ReleaseTufArgs {
+                    to: Some(name.to_owned()),
+                    release_record: (destination.surface == SurfaceRole::Production)
+                        .then(|| work.release_record(name)),
+                    plan: work.plan(),
+                    bundle: work.bundle(),
+                    manifest_keys: keys::trusted(config)?,
+                    root: trust.root.clone(),
+                    previous_root: None,
+                    trusted_root_keys: trust.trusted_root_keys.clone(),
+                    trusted_root_threshold: trust.trusted_root_threshold,
+                    targets_keys: keys::role_specs(config, SignerRole::TufTargets)?,
+                    delegated_keys: keys::role_specs(config, delegated_role)?,
+                    snapshot_keys: keys::role_specs(config, SignerRole::TufSnapshot)?,
+                    prepare_only: false,
+                    signature_shares: shares,
+                    signer_executable: config.signer.executable.clone(),
+                    signer_config: config.signer.config.clone(),
+                    signer_timeout_seconds: config.signer.timeout_seconds,
+                    targets_version: params.targets_version,
+                    delegated_version: params.delegated_version,
+                    snapshot_version: params.snapshot_version,
+                    targets_expires: params.targets_expires,
+                    delegated_expires: params.delegated_expires,
+                    snapshot_expires: params.snapshot_expires,
+                    now: format_time(SystemTime::now()),
+                    output,
+                },
+                self.printer,
+            )
+            .await?;
+            return workdir::write_new_json(&work.surface_tuf_state(name), &params.state);
+        }
+
+        let served = self.served_tuf(destination, true).await?;
+        let planned = session.plan.surface(destination.surface)?;
+        let mut state = SurfaceTufState::from_served(
+            &session.plan.registry,
+            name,
+            &planned.identity,
+            served.timestamp.as_deref(),
+            served.snapshot.as_deref(),
+        )?;
+        state.metadata_version = self
+            .last_occupied_version(destination, state.metadata_version)
+            .await?;
+        let version = state.next_metadata_version()?;
+        let now = SystemTime::now();
 
         let output = work.tuf_metadata(name);
         create_parent(&output)?;
         tuf::run(
             &ReleaseTufArgs {
+                to: None,
                 release_record: (destination.surface == SurfaceRole::Production)
                     .then(|| work.release_record(name)),
                 plan: work.plan(),
@@ -348,6 +610,8 @@ impl Driver<'_> {
                 targets_keys: threshold_specs(config, SignerRole::TufTargets)?,
                 delegated_keys: threshold_specs(config, delegated_role)?,
                 snapshot_keys: threshold_specs(config, SignerRole::TufSnapshot)?,
+                prepare_only: false,
+                signature_shares: Vec::new(),
                 signer_executable: config.signer.executable.clone(),
                 signer_config: config.signer.config.clone(),
                 signer_timeout_seconds: config.signer.timeout_seconds,
@@ -369,28 +633,26 @@ impl Driver<'_> {
         workdir::write_new_json(&work.surface_tuf_state(name), &state)
     }
 
-    /// Signs the timestamp that moves the surface to the release's snapshot.
-    ///
-    /// The previous timestamp is read back from the surface now, not when the
-    /// metadata was signed, so a routine renewal in between is continued
-    /// rather than overwritten.
-    pub(super) async fn refresh_timestamp(&self, destination: &PlannedDestination) -> Result<()> {
+    /// Prepares a multi-party timestamp signing request under `publish/<slug>/signing/timestamp/`.
+    pub(super) async fn prepare_timestamp_signing(
+        &self,
+        destination: &PlannedDestination,
+    ) -> Result<()> {
         let session = self.session;
         let config = &session.config;
         let work = &session.work;
         let name = destination.name.as_str();
         let trust = require_tuf(config)?;
 
-        let attempt = work.timestamp_attempt(name);
-        if attempt.exists() {
-            // A previous refresh failed before signing; keep it for audit.
-            retire(work, &attempt, self.printer)?;
+        let signing_dir = work.timestamp_signing(name);
+        if signing_dir.exists() {
+            retire(work, &signing_dir, self.printer)?;
         }
-        fs::create_dir_all(&attempt)?;
+        fs::create_dir_all(&signing_dir)?;
         let served = self.served_tuf(destination, false).await?;
         let previous = match &served.timestamp {
             Some(bytes) => {
-                let path = work.previous_timestamp(name);
+                let path = work.timestamp_signing_previous(name);
                 workdir::write_new_file(&path, bytes)?;
                 Some(path)
             }
@@ -408,7 +670,118 @@ impl Driver<'_> {
                 previous_timestamp: previous,
                 trusted_root_keys: trust.trusted_root_keys.clone(),
                 trusted_root_threshold: trust.trusted_root_threshold,
+                signing_keys: Vec::new(),
+                prepare_only: true,
+                signature_shares: Vec::new(),
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                signer_timeout_seconds: config.signer.timeout_seconds,
+                version: next_timestamp_version(served.timestamp.as_deref())?,
+                issued_at: format_time(now),
+                expires: format_time(later(now, TIMESTAMP_VALIDITY)?),
+                output: work.timestamp_signing_request(name),
+            }),
+            self.printer,
+        )
+        .await
+    }
+
+    /// Signs (or assembles from collected shares) the timestamp moving the surface
+    /// to the release's snapshot.
+    ///
+    /// In local mode, the previous timestamp is read back from the surface now
+    /// so a routine renewal in between is continued rather than overwritten.
+    pub(super) async fn refresh_timestamp(&self, destination: &PlannedDestination) -> Result<()> {
+        let session = self.session;
+        let config = &session.config;
+        let work = &session.work;
+        let name = destination.name.as_str();
+        let trust = require_tuf(config)?;
+
+        let attempt = work.timestamp_attempt(name);
+        if attempt.exists() {
+            // A previous refresh failed before signing; keep it for audit.
+            retire(work, &attempt, self.printer)?;
+        }
+        fs::create_dir_all(&attempt)?;
+        let metadata = MetadataFiles::find(&work.tuf_metadata(name), &session.plan)?;
+
+        let request_path = work.timestamp_signing_request(name);
+        if request_path.is_file() {
+            let tally = sign::observe_request_dir(
+                config,
+                &work.timestamp_signing(name),
+                ThresholdArtifactKind::TufTimestamp,
+            )?
+            .with_context(|| format!("missing prepared timestamp signing request for {name}"))?;
+            let payload_bytes = tally.request.decode_payload()?;
+            let pending: TimestampMetadataV1 =
+                canonical::from_slice(&payload_bytes, "pending TUF timestamp payload")?;
+            let previous_source = work.timestamp_signing_previous(name);
+            let previous = if previous_source.is_file() {
+                let bytes = super::super::capture::control_file(
+                    &previous_source,
+                    "captured previous TUF timestamp",
+                )?;
+                let target = work.previous_timestamp(name);
+                workdir::write_new_file(&target, &bytes)?;
+                Some(target)
+            } else {
+                None
+            };
+            let shares: Vec<PathBuf> = tally
+                .verified_shares
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect();
+            return timestamp::run(
+                &ReleaseTimestampCommand::Refresh(ReleaseTimestampRefreshArgs {
+                    to: name.to_owned(),
+                    plan: work.plan(),
+                    root: metadata.root,
+                    snapshot: metadata.snapshot,
+                    previous_timestamp: previous,
+                    trusted_root_keys: trust.trusted_root_keys.clone(),
+                    trusted_root_threshold: trust.trusted_root_threshold,
+                    signing_keys: keys::role_specs(config, SignerRole::TufTimestamp)?,
+                    prepare_only: false,
+                    signature_shares: shares,
+                    signer_executable: config.signer.executable.clone(),
+                    signer_config: config.signer.config.clone(),
+                    signer_timeout_seconds: config.signer.timeout_seconds,
+                    version: pending.version,
+                    issued_at: pending.issued_at,
+                    expires: pending.expires,
+                    output: work.refreshed_timestamp(name),
+                }),
+                self.printer,
+            )
+            .await;
+        }
+
+        let served = self.served_tuf(destination, false).await?;
+        let previous = match &served.timestamp {
+            Some(bytes) => {
+                let path = work.previous_timestamp(name);
+                workdir::write_new_file(&path, bytes)?;
+                Some(path)
+            }
+            None => None,
+        };
+        let now = SystemTime::now();
+
+        timestamp::run(
+            &ReleaseTimestampCommand::Refresh(ReleaseTimestampRefreshArgs {
+                to: name.to_owned(),
+                plan: work.plan(),
+                root: metadata.root,
+                snapshot: metadata.snapshot,
+                previous_timestamp: previous,
+                trusted_root_keys: trust.trusted_root_keys.clone(),
+                trusted_root_threshold: trust.trusted_root_threshold,
                 signing_keys: threshold_specs(config, SignerRole::TufTimestamp)?,
+                prepare_only: false,
+                signature_shares: Vec::new(),
                 signer_executable: config.signer.executable.clone(),
                 signer_config: config.signer.config.clone(),
                 signer_timeout_seconds: config.signer.timeout_seconds,
@@ -422,14 +795,19 @@ impl Driver<'_> {
         .await
     }
 
-    /// Moves an expiring timestamp attempt aside so it is signed again.
+    /// Moves an expiring timestamp attempt (and any pending signing request) aside
+    /// so it is signed again.
     pub(super) fn retire_timestamp(&self, destination: &PlannedDestination) -> Result<()> {
         let work = &self.session.work;
-        retire(
-            work,
-            &work.timestamp_attempt(&destination.name),
-            self.printer,
-        )
+        let attempt = work.timestamp_attempt(&destination.name);
+        if attempt.exists() {
+            retire(work, &attempt, self.printer)?;
+        }
+        let signing = work.timestamp_signing(&destination.name);
+        if signing.exists() {
+            retire(work, &signing, self.printer)?;
+        }
+        Ok(())
     }
 
     /// Composes the complete surface and the immutable overlay `step publish` uploads.
@@ -713,6 +1091,20 @@ fn previous_version(refreshed: &Path) -> Result<u64> {
 fn parse_timestamp(bytes: &[u8], label: &str) -> Result<TufEnvelopeV1<TimestampMetadataV1>> {
     canonical::require_canonical(bytes, label)?;
     canonical::from_slice(bytes, label)
+}
+
+/// Reads frozen multi-party TUF signing parameters from `publish/<slug>/signing/tuf-params.json`.
+fn read_tuf_signing_params(path: &Path) -> Result<TufSigningParams> {
+    let bytes = super::super::capture::control_file(path, "TUF signing parameters")?;
+    canonical::require_canonical(&bytes, "TUF signing parameters")?;
+    let params: TufSigningParams = canonical::from_slice(&bytes, "TUF signing parameters")?;
+    if params.schema_version != TUF_SIGNING_PARAMS {
+        bail!(
+            "unsupported TUF signing parameters schema: {}",
+            params.schema_version
+        );
+    }
+    Ok(params)
 }
 
 /// Returns `now + validity`.

@@ -87,13 +87,17 @@ impl Driver<'_> {
             Step::FinalizeRegistry => self.finalize_registry().await,
             Step::FinalizeCache => self.finalize_cache().await,
             Step::Assemble => self.assemble(),
+            Step::PrepareFinalizeSigning => self.prepare_finalize_signing().await,
             Step::Finalize => self.finalize().await,
             Step::Verify => self.verify(),
             Step::Retire(phase) => self.retire(destination, *phase),
             Step::Collect(phase) => self.qualify(destination, *phase, observation, false).await,
             Step::Admit(phase) => self.qualify(destination, *phase, observation, true).await,
             Step::Record => self.record(destination, observation),
+            Step::PrepareTufSigning => self.prepare_tuf_signing(destination).await,
+            Step::PrepareTufSnapshotSigning => self.prepare_tuf_snapshot_signing(destination).await,
             Step::Tuf => self.tuf(destination).await,
+            Step::PrepareTimestampSigning => self.prepare_timestamp_signing(destination).await,
             Step::RefreshTimestamp => self.refresh_timestamp(destination).await,
             Step::RetireTimestamp => self.retire_timestamp(destination),
             Step::ComposeSurface => self.compose_surface(destination),
@@ -339,9 +343,72 @@ impl Driver<'_> {
         )
     }
 
+    /// Prepares a canonical manifest threshold signing request under `finalized/signing/`.
+    pub(super) async fn prepare_finalize_signing(&self) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        finalize::run(
+            &ReleaseFinalizeArgs {
+                plan: work.plan(),
+                payload: work.assembled().join("payload"),
+                manifest_payload: work.assembled().join("release-manifest-payload.json"),
+                journal: work.build_journal(),
+                signing_keys: Vec::new(),
+                verification_identities: Vec::new(),
+                prepare_only: true,
+                signature_shares: Vec::new(),
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                signer_timeout_seconds: config.signer.timeout_seconds,
+                recorded_at: now(),
+                output: work.finalized_signing_request(),
+            },
+            self.printer,
+        )
+        .await
+    }
+
     async fn finalize(&self) -> Result<()> {
         let config = &self.session.config;
         let work = &self.session.work;
+        let request_path = work.finalized_signing_request();
+        if request_path.is_file() {
+            let tally = super::sign::observe_request_dir(
+                config,
+                &work.finalized_signing(),
+                aos_release_format::multiparty::ThresholdArtifactKind::ReleaseManifest,
+            )?
+            .context("missing prepared manifest signing request")?;
+            let signers = config.role_keys(SignerRole::ReleaseEvidence)?.keys;
+            let shares: Vec<PathBuf> = tally
+                .verified_shares
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect();
+            return finalize::run(
+                &ReleaseFinalizeArgs {
+                    plan: work.plan(),
+                    payload: work.assembled().join("payload"),
+                    manifest_payload: work.assembled().join("release-manifest-payload.json"),
+                    journal: work.build_journal(),
+                    signing_keys: signers.iter().map(keys::spec).collect(),
+                    verification_identities: signers
+                        .iter()
+                        .map(|key| format!("{}={}", key.key_id, key.verification_identity))
+                        .collect(),
+                    prepare_only: false,
+                    signature_shares: shares,
+                    signer_executable: config.signer.executable.clone(),
+                    signer_config: config.signer.config.clone(),
+                    signer_timeout_seconds: config.signer.timeout_seconds,
+                    recorded_at: now(),
+                    output: work.finalized(),
+                },
+                self.printer,
+            )
+            .await;
+        }
+
         let signers = keys::threshold(config, SignerRole::ReleaseEvidence)?;
         finalize::run(
             &ReleaseFinalizeArgs {
@@ -354,6 +421,8 @@ impl Driver<'_> {
                     .iter()
                     .map(|key| format!("{}={}", key.key_id, key.verification_identity))
                     .collect(),
+                prepare_only: false,
+                signature_shares: Vec::new(),
                 signer_executable: config.signer.executable.clone(),
                 signer_config: config.signer.config.clone(),
                 signer_timeout_seconds: config.signer.timeout_seconds,

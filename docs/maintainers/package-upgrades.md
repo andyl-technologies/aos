@@ -179,6 +179,43 @@ is published (`pr-published` or later) or terminal (`release-handoff`,
 `abandoned`, etc.). Cleaning a `ready-for-pr` run is disallowed so `publish-pr`
 cannot be broken.
 
+## Migrate legacy packages to `mkUpstream`
+
+To adopt automated discovery and updates for a package that still uses a bare
+`version = "..."; src = fetchurl { ... };` recipe, generate its typed contract
+with `aos maintain migrate`:
+
+```sh
+aos maintain migrate openssl systemd linux-pam
+aos maintain migrate openssl --write --risk critical --series 4 --repology openssl
+aos maintain migrate pkgs/security/openssl.nix --check
+```
+
+Each `<TARGET>` accepts either a package attribute name resolved under `pkgs/`
+or a repository-relative `.nix` path. The generator parses the recipe with
+`rnix`, extracts its literal `version`, `urls`, and SRI `hash`, selects
+`mkGithubUpstream` for GitHub release and tag-archive URLs or `mkUpstream` for
+non-GitHub HTTPS tarballs, injects the helper into the parameter list, and
+formats the rewritten Nix expression with embedded `alejandra`:
+
+- **Default (preview)**: prints a migration summary and unified diff (or a
+  structured `--json` envelope carrying `status`, `files`, `patch`, `provider`,
+  and `warnings`) without modifying files on disk.
+- **`--write`**: verifies a clean `rnix` syntax round-trip and replaces files
+  atomically. Multi-target batches fail closed without partial writes if any
+  target is unsupported.
+- **`--check`**: exits `0` only when every target already declares `mkUpstream`
+  or `mkGithubUpstream`, making it suitable for CI enforcement.
+
+Files already using `mkUpstream` or `mkGithubUpstream` report
+`already-migrated`. Ambiguous or unsupported recipes (`fetchgit`, multiple
+`fetchurl` calls, derived fixed-output materializers, non-HTTPS URLs, or custom
+URL interpolations) fail closed with diagnostics instead of corrupting the
+recipe. After migrating a recipe tracked in
+`security/advisories/native-inventory.json`, confirm that its `field` selector
+(`currentVersion` for `mkUpstream`, `version` for `mkGithubUpstream`) still
+passes `aos maintain advisory check --offline`.
+
 ## Packages without an update contract
 
 For a package that has no typed update contract yet, edit its version by hand

@@ -17,6 +17,10 @@ aos maintain release status [--work DIR] [--config PATH]
 aos maintain release list [--config PATH]
 aos maintain release explain --to <destination> [--work DIR] [--config PATH]
 aos maintain release review [--to <destination>] [--phase <phase>] [--dry-run] [--yes] [--reject --reason TEXT] [--work DIR] [--config PATH]
+aos maintain release sign status [--work DIR] [--config PATH]
+aos maintain release sign prepare [--to <destination>] [--work DIR] [--config PATH]
+aos maintain release sign contribute --request PATH [--key-id ID] [--output PATH] [--dry-run] [--yes] [--config PATH]
+aos maintain release sign collect --share PATH... [--work DIR] [--config PATH]
 aos maintain release abort --reason TEXT [--yes] [--work DIR] [--config PATH]
 aos maintain release discard --to <destination> [--stage-revision N] [--yes] [--work DIR] [--config PATH]
 aos maintain release retire --target <image|registry|qualification|timestamp> [--to <destination>] [--phase <phase>] [--yes] [--work DIR] [--config PATH]
@@ -31,7 +35,7 @@ A destination is `<surface role>/<channel>`, for example `staging/edge`,
 plan. Every porcelain command accepts `--config PATH` to select the
 [maintainer configuration](release-maintainer-machine.md#maintainer-configuration)
 and supports global `aos --json` machine output (`new`, `status`, `list`,
-`explain`, `review`, `abort`, `discard`, `retire`, and `fitness`). Without
+`explain`, `review`, `sign`, `abort`, `discard`, `retire`, and `fitness`). Without
 `--work`, commands select the sole active (non-complete, non-failed) release
 under the configuration's `work_root` and fail closed listing every active work
 directory when more than one active release exists. Read-only inspection
@@ -188,6 +192,12 @@ When a step needs a person, `advance` prints one instruction beginning
 - reviews of a prepared qualification report and, for a `soak` destination,
   completion approvals, both signed with
   [`aos maintain release review`](#review-pending-decisions);
+- in multi-party signing mode (`signing_mode = "multiparty"`, or whenever
+  pending signing requests exist in `finalized/signing/` or
+  `publish/<slug>/signing/`), threshold signature share collection via
+  [`aos maintain release sign`](#asynchronous-multi-party-threshold-signing)
+  for manifest finalization, TUF metadata (round 1 targets and delegated,
+  followed by round 2 snapshot), and TUF timestamps;
 - fresh fitness attestations, recorded with
   [`aos maintain release fitness run`](#record-fitness-attestations); and
 - observation windows: a ring's `observe_seconds` and the destination's soak.
@@ -273,6 +283,53 @@ approval and record the reason in the operator log instead. Run `review` as
 the reviewer, not as the operator who collected the report. Where a threshold
 needs several reviewers, each runs `review` with their own configuration and
 key.
+
+### Asynchronous multi-party threshold signing
+
+When threshold keys live on separate maintainer machines or HSMs, set
+`signing_mode = "multiparty"` in the
+[maintainer configuration](release-maintainer-machine.md#maintainer-configuration)
+(or run `aos maintain release sign prepare` for a single release). The default
+`signing_mode = "local"` retains single-machine synchronous signing.
+
+```sh
+# On the release coordinator:
+aos maintain release sign prepare
+aos maintain release sign status
+
+# On each co-signer's machine (needs only the request JSON and local config):
+aos maintain release sign contribute \
+  --request signing-request.json \
+  --output share-evidence-1.json
+
+# Back on the release coordinator:
+aos maintain release sign collect \
+  --share share-evidence-1.json \
+  --share share-evidence-2.json
+aos maintain release advance --to staging/edge
+```
+
+- `sign status` inspects `finalized/signing/` and every destination's
+  `publish/<slug>/signing/` directory and reports collected shares, eligible
+  remaining keys, and remaining threshold counts (`aos --json` supported).
+- `sign prepare [--to <destination>]` writes canonical
+  `aos.release.threshold-signing-request/v1` files into `finalized/signing/`
+  (manifest finalization) or `publish/<slug>/signing/` (TUF targets/delegated,
+  then round 2 snapshot once targets and delegated reach threshold, and
+  `publish/<slug>/signing/timestamp/` for timestamps).
+- `sign contribute --request PATH [--key-id ID] [--output PATH] [--dry-run] [--yes]`
+  verifies the canonical request, displays the release ID, registry, artifact
+  kind, plan digest, payload digest, and request digest, prompts `[y/N]` on an
+  interactive terminal unless `--yes` is given (failing closed on non-TTY
+  without `--yes`), invokes the local external signer for one eligible key,
+  verifies the signature locally, and writes `share-<key_id>.json`
+  (`aos.release.signature-share/v1`) without replacing an existing file.
+- `sign collect --share PATH...` verifies every share against the matching
+  pending request digest, pinned public key, and verification identity, rejects
+  foreign, tampered, unauthorized, or duplicate shares, and installs verified
+  shares atomically with no-clobber semantics. Once threshold shares are
+  present, `advance` automatically completes `finalize`, `tuf`, or
+  `timestamp refresh` from the collected shares.
 
 ### Lifecycle recovery and templates
 
@@ -403,11 +460,13 @@ registry/transaction-accepted.json
 registry/result.json              finalize-registry result
 cache/                            signed static cache
 assembled/                        closed unsigned payload and manifest payload
+finalized/signing/                multi-party manifest signing request and shares
 finalized/bundle/                 signed bundle
 finalized/release-journal.jsonl
 verification.json                 offline verification record
 publish/<slug>/release-record.json
                                   step record (first production destination)
+publish/<slug>/signing/           multi-party TUF and timestamp signing requests and shares
 publish/<slug>/tuf/metadata/      step tuf at the surface's next versions
 publish/<slug>/tuf/surface-state.json
                                   surface TUF state the versions came from

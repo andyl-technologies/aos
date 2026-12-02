@@ -2,7 +2,7 @@
 {
   lib,
   mkDerivation,
-  fetchurl,
+  mkGithubUpstream,
   autoconf,
   automake,
   libtool,
@@ -13,12 +13,60 @@
   linux-headers,
   stdenv,
 }: let
-  version = "0.9.5";
+  upstream = mkGithubUpstream {
+    unitId = "libcap-ng-0";
+    family = "libcap-ng";
+    stream = "0";
+    owner = "pkgs/libs/libcap-ng.nix";
+    version = "0.9.5";
+    upstreamId = "v0.9.5";
+    repository = "stevegrubb/libcap-ng";
+    provider = "github-tags";
+    tagPrefix = "v";
+    repology = "libcap-ng";
+    major = 0;
+    riskFloor = "high";
+    source = {
+      authority = "github.com";
+      path = [
+        "stevegrubb"
+        "libcap-ng"
+        "archive"
+        "refs"
+        "tags"
+        {
+          parts = [
+            {literal = "v";}
+            {
+              componentField = {
+                component = "main";
+                field = "comparisonVersion";
+              };
+            }
+            {literal = ".tar.gz";}
+          ];
+        }
+      ];
+      hash = "sha256-orQhH1myMdYHxh6ioT6eyzj0Rv52m0ThLak51a9tl4o=";
+    };
+  };
+  inherit (upstream) version;
 in
   mkDerivation {
     platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
+      build = [
+        {
+          abi = ["gnu"];
+          os = ["linux"];
+        }
+      ];
+      host = [
+        {
+          abi = ["gnu"];
+          cpu = ["x86_64" "aarch64"];
+          os = ["linux"];
+        }
+      ];
       target = [];
       role = "public-package";
     };
@@ -109,10 +157,8 @@ in
     version = "=${version}";
     # Preserve the bindings separately from the library used by boot tools.
     outputs = ["out" "python"];
-    src = fetchurl {
-      urls = ["https://github.com/stevegrubb/libcap-ng/archive/refs/tags/v${version}.tar.gz"];
-      hash = "sha256-orQhH1myMdYHxh6ioT6eyzj0Rv52m0ThLak51a9tl4o=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.update;
     buildDeps = [autoconf automake libtool gnumake pkg-config swig python3 linux-headers];
     runtimeDeps = [python3];
     propagatedDeps = [];

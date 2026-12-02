@@ -77,6 +77,8 @@ pub enum MaintainCommand {
     Handoff(MaintainHandoffArgs),
     /// Inspect and verify dependency advisories, native inventory, and release dispositions
     Advisory(MaintainAdvisoryArgs),
+    /// Migrate legacy package recipes to `mkUpstream` or `mkGithubUpstream`
+    Migrate(MaintainMigrateArgs),
 }
 
 #[derive(Args)]
@@ -437,8 +439,12 @@ pub enum MaintainAdvisoryCommand {
     Status(MaintainAdvisoryStatusArgs),
     /// Run live advisory freshness, exception, native-inventory, and gate verification
     Check(MaintainAdvisoryCheckArgs),
+    /// Scan SBOM or native-inventory packages against offline reports or live OSV/GHSA databases
+    Scan(MaintainAdvisoryScanArgs),
     /// Recompute native inventory versions and patch SHA-256 digests from repository files
     RefreshInventory(MaintainAdvisoryRefreshInventoryArgs),
+    /// Validate or update advisory snapshot metadata in security/advisories/snapshot.json
+    RefreshSnapshot(MaintainAdvisoryRefreshSnapshotArgs),
     /// Generate a canonical release advisory-disposition.json bound to a plan and SBOM
     GenerateDisposition(MaintainAdvisoryGenerateDispositionArgs),
     /// Verify an existing advisory-disposition.json offline against a plan and SBOM
@@ -464,8 +470,66 @@ pub struct MaintainAdvisoryCheckArgs {
 }
 
 #[derive(Args)]
+pub struct MaintainAdvisoryScanArgs {
+    /// Path to an SPDX JSON SBOM (defaults to security/advisories/native-inventory.json)
+    #[arg(long, value_name = "SPDX_JSON")]
+    pub sbom: Option<PathBuf>,
+
+    /// Query live OSV (and optional GHSA) advisory APIs
+    #[arg(long)]
+    pub live: bool,
+
+    /// Override the OSV API base URL (default: https://api.osv.dev)
+    #[arg(long, value_name = "URL", requires = "live")]
+    pub osv_url: Option<String>,
+
+    /// Also query the GitHub Advisory Database in live mode
+    #[arg(long, requires = "live")]
+    pub ghsa: bool,
+
+    /// Override the GitHub Advisory API base URL (default: https://api.github.com)
+    #[arg(long, value_name = "URL", requires = "ghsa")]
+    pub ghsa_url: Option<String>,
+
+    /// Environment variable holding an optional read-only GitHub token for `--ghsa`
+    #[arg(long, default_value = "AOS_GITHUB_READ_TOKEN", value_name = "NAME")]
+    pub token_env: String,
+
+    /// Evaluate an offline OSV JSON report alongside local advisory files
+    #[arg(long, value_name = "PATH")]
+    pub osv_report: Option<PathBuf>,
+
+    /// Write an OSV-format JSON report consumable by `generate-disposition --osv-report`
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Override the evaluation UTC calendar date (YYYY-MM-DD)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub today: Option<String>,
+}
+
+#[derive(Args)]
 pub struct MaintainAdvisoryRefreshInventoryArgs {
     /// Report native inventory drift and fail without modifying files
+    #[arg(long)]
+    pub check: bool,
+}
+
+#[derive(Args)]
+pub struct MaintainAdvisoryRefreshSnapshotArgs {
+    /// Target UTC calendar date for `generated_on` (YYYY-MM-DD; defaults to today)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub today: Option<String>,
+
+    /// Update `rustsec_revision` to this 40-character lowercase hex Git commit SHA
+    #[arg(long, value_name = "COMMIT")]
+    pub rustsec_rev: Option<String>,
+
+    /// Override `maximum_age_days` (1..=90)
+    #[arg(long, value_name = "DAYS")]
+    pub maximum_age_days: Option<i64>,
+
+    /// Validate snapshot metadata and drift without modifying snapshot.json
     #[arg(long)]
     pub check: bool,
 }
@@ -492,6 +556,26 @@ pub struct MaintainAdvisoryGenerateDispositionArgs {
     #[arg(long, value_name = "PATH")]
     pub osv_report: Option<PathBuf>,
 
+    /// Query live OSV advisories for SBOM packages before generating the disposition
+    #[arg(long)]
+    pub live: bool,
+
+    /// Override the OSV API base URL for `--live` (default: https://api.osv.dev)
+    #[arg(long, value_name = "URL", requires = "live")]
+    pub osv_url: Option<String>,
+
+    /// Also query the GitHub Advisory Database in `--live` mode
+    #[arg(long, requires = "live")]
+    pub ghsa: bool,
+
+    /// Override the GitHub Advisory API base URL (default: https://api.github.com)
+    #[arg(long, value_name = "URL", requires = "ghsa")]
+    pub ghsa_url: Option<String>,
+
+    /// Environment variable holding an optional read-only GitHub token for `--ghsa`
+    #[arg(long, default_value = "AOS_GITHUB_READ_TOKEN", value_name = "NAME")]
+    pub token_env: String,
+
     /// Allow writing a draft disposition even when unresolved advisories remain
     #[arg(long)]
     pub allow_unresolved: bool,
@@ -514,6 +598,45 @@ pub struct MaintainAdvisoryVerifyDispositionArgs {
     /// Path to the advisory-disposition.json to verify
     #[arg(long, value_name = "PATH")]
     pub disposition: PathBuf,
+}
+
+#[derive(Args)]
+pub struct MaintainMigrateArgs {
+    /// Package attribute names or repository-relative `.nix` recipe paths
+    #[arg(required = true, value_name = "TARGET")]
+    pub targets: Vec<String>,
+
+    /// Write migrated recipe files atomically after verifying syntax round-trip
+    #[arg(long, conflicts_with = "check")]
+    pub write: bool,
+
+    /// Fail non-zero unless every target already uses `mkUpstream` or `mkGithubUpstream`
+    #[arg(long, conflicts_with = "write")]
+    pub check: bool,
+
+    /// Minimum risk floor written to the generated contract
+    #[arg(long, value_enum, value_name = "RISK")]
+    pub risk: Option<MaintainMigrateRisk>,
+
+    /// Explicit major or major.minor series line (for example `1` or `1.24`)
+    #[arg(long, value_name = "SERIES")]
+    pub series: Option<String>,
+
+    /// Explicit Repology advisory project name
+    #[arg(long, value_name = "PROJECT")]
+    pub repology: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum MaintainMigrateRisk {
+    /// Low-risk package
+    Low,
+    /// Standard-risk package
+    Normal,
+    /// High-risk package
+    High,
+    /// Security-critical package
+    Critical,
 }
 
 #[cfg(test)]
@@ -842,6 +965,106 @@ mod tests {
                 "advisory-disposition.json"
             ])
             .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "advisory",
+                "scan",
+                "--sbom",
+                "sbom.spdx.json",
+                "--live",
+                "--osv-url",
+                "http://127.0.0.1:8080",
+                "--ghsa",
+                "--output",
+                "osv-report.json"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["aos", "maintain", "advisory", "scan"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "advisory",
+                "scan",
+                "--osv-url",
+                "https://api.osv.dev"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "advisory",
+                "generate-disposition",
+                "--plan",
+                "plan.json",
+                "--sbom",
+                "sbom.spdx.json",
+                "--output",
+                "advisory-disposition.json",
+                "--live",
+                "--osv-url",
+                "http://127.0.0.1:8080"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "advisory",
+                "refresh-snapshot",
+                "--today",
+                "2026-10-25",
+                "--rustsec-rev",
+                "640bf5a9f06e66d8721e8772766531fe77c8630d",
+                "--check"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn migrate_subcommand_parses_targets_and_rejects_conflicting_modes() {
+        let cli = Cli::try_parse_from([
+            "aos",
+            "maintain",
+            "migrate",
+            "openssl",
+            "pkgs/tools/curl.nix",
+            "--write",
+            "--risk",
+            "critical",
+            "--series",
+            "4",
+            "--repology",
+            "openssl",
+        ])
+        .expect("migrate invocation should parse");
+        let Commands::Maintain(args) = cli.command else {
+            panic!("expected maintain command");
+        };
+        let Some(MaintainCommand::Migrate(migrate)) = args.command else {
+            panic!("expected migrate command");
+        };
+        assert_eq!(migrate.targets, vec!["openssl", "pkgs/tools/curl.nix"]);
+        assert!(migrate.write);
+        assert!(!migrate.check);
+        assert_eq!(migrate.risk, Some(MaintainMigrateRisk::Critical));
+        assert_eq!(migrate.series.as_deref(), Some("4"));
+        assert_eq!(migrate.repology.as_deref(), Some("openssl"));
+
+        assert!(Cli::try_parse_from(["aos", "maintain", "migrate"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "aos", "maintain", "migrate", "openssl", "--write", "--check"
+            ])
+            .is_err()
         );
     }
 }

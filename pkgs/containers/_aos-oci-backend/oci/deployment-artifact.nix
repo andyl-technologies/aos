@@ -15,6 +15,7 @@
   scope ? [],
   operatorModules ? [],
   configuration ? [],
+  generatedConfiguration ? [],
   runtimeConfiguration ? [],
   evaluationInput ? null,
   osRelease ? null,
@@ -133,7 +134,7 @@
     }
     else
       import ./deployment-evidence.nix {
-        inherit lib packages bundle artifact knownPackageCatalog backendConfigurationInputs;
+        inherit lib packages bundle artifact knownPackageCatalog backendConfigurationInputs generatedConfiguration;
       };
 in {
   inherit evidence;

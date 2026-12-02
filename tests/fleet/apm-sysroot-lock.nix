@@ -10,62 +10,87 @@
   pkgs,
   ...
 }: let
+  mkFixturePackage = import ./_fixture-package.nix {inherit lib pkgs;};
   mkFixture = {
     pname,
     version,
     message,
+    description,
+    maintainer,
     runtimeDeps ? [],
   }:
-    pkgs.mkDerivation {
-      inherit pname version runtimeDeps;
-      src = null;
-      phases = [
-        {
-          name = "install";
-          script = ''
-            mkdir -p "$out/bin"
-            cat > "$out/bin/${pname}" <<'EOF'
-            #!${pkgs.bash}/bin/bash
-            ${lib.concatMapStringsSep "\n" (dependency: "test -e ${dependency}") runtimeDeps}
-            printf '%s\n' '${message}'
-            EOF
-            chmod +x "$out/bin/${pname}"
-          '';
-        }
-      ];
+    mkFixturePackage {
+      inherit pname version description maintainer runtimeDeps;
+      script = ''
+        mkdir -p "$out/bin"
+        cat > "$out/bin/${pname}" <<'EOF'
+        #!${pkgs.bash}/bin/bash
+        ${lib.concatMapStringsSep "\n" (dependency: "test -e ${dependency}") runtimeDeps}
+        printf '%s\n' '${message}'
+        EOF
+        chmod +x "$out/bin/${pname}"
+      '';
     };
 
   sslV1 = mkFixture {
     pname = "lock-ssl";
     version = "1.0.0";
     message = "lock ssl 1";
+    description = "System SSL fixture";
+    maintainer = "platform@example.test";
   };
   compressionV1 = mkFixture {
     pname = "lock-compression";
     version = "1.0.0";
     message = "lock compression 1";
+    description = "System compression fixture";
+    maintainer = "platform@example.test";
   };
   sslV2 = mkFixture {
     pname = "lock-ssl";
     version = "2.0.0";
     message = "lock ssl 2";
+    description = "Application SSL fixture";
+    maintainer = "applications@example.test";
   };
   compressionV2 = mkFixture {
     pname = "lock-compression";
     version = "2.0.0";
     message = "lock compression 2";
+    description = "Application compression fixture";
+    maintainer = "applications@example.test";
   };
   divergentApp = mkFixture {
     pname = "lock-app";
     version = "2.0.0";
     message = "divergent lock app";
+    description = "Divergent application";
+    maintainer = "applications@example.test";
     runtimeDeps = [sslV2 compressionV2];
   };
   compatibleApp = mkFixture {
     pname = "lock-compatible";
     version = "1.0.0";
     message = "compatible lock app";
+    description = "Compatible application";
+    maintainer = "applications@example.test";
     runtimeDeps = [sslV1 compressionV1];
+  };
+  systemPublication = import ./_container-publication-project.nix {
+    inherit lib pkgs;
+    packages = {
+      lock-ssl = sslV1;
+      lock-compression = compressionV1;
+    };
+  };
+  appsPublication = import ./_container-publication-project.nix {
+    inherit lib pkgs;
+    packages = {
+      lock-ssl = sslV2;
+      lock-compression = compressionV2;
+      lock-app = divergentApp;
+      lock-compatible = compatibleApp;
+    };
   };
 
   targetSystem = mkSystem [
@@ -87,12 +112,15 @@
       pkgs.git
       pkgs.jq
       pkgs.nix
+      pkgs.sqlite
       sslV1
       compressionV1
       sslV2
       compressionV2
       divergentApp
       compatibleApp
+      systemPublication.project
+      appsPublication.project
     ];
     pname = "apm-sysroot-lock-fixture-closure-info";
   };
@@ -129,6 +157,8 @@ in {
       COMPRESSION_V2 = "${compressionV2}"
       DIVERGENT_APP = "${divergentApp}"
       COMPATIBLE_APP = "${compatibleApp}"
+      SYSTEM_PUBLICATION = "${systemPublication.project}"
+      APPS_PUBLICATION = "${appsPublication.project}"
 
 
       target.wait_for_unit("multi-user.target", timeout=300)
@@ -164,6 +194,11 @@ in {
             fi
           done < "$closure/store-paths"
           {NIX_STORE} --load-db < "$closure/registration"
+          # Prune transitive `.drv` input refs so static cache generation
+          # exports the published fixtures and their direct derivations without
+          # compressing compiler-bootstrap source trees inside the VM.
+          ${pkgs.sqlite}/bin/sqlite3 /nix/var/nix/db/db.sqlite \\
+            "DELETE FROM Refs WHERE referrer IN (SELECT id FROM ValidPaths WHERE path LIKE '%.drv');"
           {NIX_STORE} --check-validity {DIVERGENT_APP}
           {NIX_STORE} --check-validity {COMPATIBLE_APP}
       """), timeout=180)
@@ -175,6 +210,7 @@ in {
           export HOME=/var/lib/apm-lock-author USER=publisher
           export PATH=${pkgs.git}/bin:${pkgs.nix}/bin:$PATH
           export NIX_REMOTE=""
+          export NIX_CONFIG='experimental-features = nix-command'
           mkdir -p "$HOME"
           {GIT} config --global user.name 'Platform Publisher'
           {GIT} config --global user.email platform@example.test
@@ -190,65 +226,47 @@ in {
           for registry in lock-system lock-apps; do
             {APR} keys generate release --registry "$registry" > "$HOME/keygen.out" 2>&1
             public_key=$({AWK} '/Public key:/ {{print $NF; exit}}' "$HOME/keygen.out")
+            printf '%s\\n' "$public_key" > "$HOME/$registry.pub"
             key="$HOME/.config/apm/keys/$registry-release.key"
-            {APR} create "$registry" --trust-key "$public_key" \
+            {APR} create "$registry" --trust-key "$public_key" \\
               --trust-key-id release --key "$key"
-            cat > "$HOME/.config/apm/registries.d/$registry.toml" <<EOF
-          [registry]
-          name = "$registry"
-          url = "file://$HOME/.local/share/apm/registries/$registry"
-
-          [registry.signing_keys]
-          release = "$key"
-          EOF
+            printf '[registry]\\nname = "%s"\\nurl = "file://%s/.local/share/apm/registries/%s"\\n\\n[registry.signing_keys]\\nrelease = "%s"\\n' \\
+              "$registry" "$HOME" "$registry" "$key" \\
+              > "$HOME/.config/apm/registries.d/$registry.toml"
           done
 
-          {APR} publish "$running_top" --registry lock-system --key-id release \
-            --name "$package" --version "$version" --sysroot \
-            --description 'Authenticated running AOS image' --license MIT \
-            --maintainer platform@example.test --no-commit
-          {APR} publish {SSL_V1} --registry lock-system --key-id release \
-            --name lock-ssl --version 1.0.0 --description 'System SSL fixture' \
-            --license MIT --maintainer platform@example.test --no-commit
-          {APR} publish {COMPRESSION_V1} --registry lock-system --key-id release \
-            --name lock-compression --version 1.0.0 \
-            --description 'System compression fixture' --license MIT \
-            --maintainer platform@example.test --no-commit
-          {GIT} -C "$HOME/.local/share/apm/registries/lock-system" add -A
-          {GIT} -C "$HOME/.local/share/apm/registries/lock-system" \
-            -c user.name=publisher -c user.email=publisher@example.test \
-            commit -m 'publish authenticated system graph'
+          {APR} publish "$running_top" --registry lock-system --key-id release \\
+            --name "$package" --version "$version" --sysroot \\
+            --description 'Authenticated running AOS image' --license MIT \\
+            --maintainer platform@example.test
+          (cd {SYSTEM_PUBLICATION} && {APR} publish {SSL_V1} --registry lock-system --key-id release)
+          (cd {SYSTEM_PUBLICATION} && {APR} publish {COMPRESSION_V1} --registry lock-system --key-id release)
+          mkdir -p "$HOME/lock-apps-cache"
+          {APR} release 1.0.0 --registry lock-system --key-id release \\
+            --channel stable --init-channel
 
-          {APR} publish {SSL_V2} --registry lock-apps --key-id release \
-            --name lock-ssl --version 2.0.0 --description 'Application SSL fixture' \
-            --license MIT --maintainer applications@example.test --no-commit
-          {APR} publish {COMPRESSION_V2} --registry lock-apps --key-id release \
-            --name lock-compression --version 2.0.0 \
-            --description 'Application compression fixture' --license MIT \
-            --maintainer applications@example.test --no-commit
-          {APR} publish {DIVERGENT_APP} --registry lock-apps --key-id release \
-            --name lock-app --version 2.0.0 --description 'Divergent application' \
-            --license MIT --maintainer applications@example.test --no-commit
-          {APR} publish {COMPATIBLE_APP} --registry lock-apps --key-id release \
-            --name lock-compatible --version 1.0.0 \
-            --description 'Compatible application' --license MIT \
-            --maintainer applications@example.test --no-commit
-          {GIT} -C "$HOME/.local/share/apm/registries/lock-apps" add -A
-          {GIT} -C "$HOME/.local/share/apm/registries/lock-apps" \
-            -c user.name=publisher -c user.email=publisher@example.test \
-            commit -m 'publish application graphs'
+          (cd {APPS_PUBLICATION} && {APR} publish {SSL_V2} --registry lock-apps --key-id release)
+          (cd {APPS_PUBLICATION} && {APR} publish {COMPRESSION_V2} --registry lock-apps --key-id release)
+          (cd {APPS_PUBLICATION} && {APR} publish {DIVERGENT_APP} --registry lock-apps --key-id release)
+          (cd {APPS_PUBLICATION} && {APR} publish {COMPATIBLE_APP} --registry lock-apps --key-id release)
+          {APR} release 1.0.0 --registry lock-apps --key-id release \\
+            --channel stable --init-channel \\
+            --cache-url "file://$HOME/lock-apps-cache" \\
+            --upload-url "file://$HOME/lock-apps-cache"
       """), timeout=300)
 
       target.succeed(textwrap.dedent(f"""
           set -eu
           export HOME=/var/lib/apm-lock-consumer USER=operator
           mkdir -p "$HOME"
-          {APM} registry add --no-verify \
-            file:///var/lib/apm-lock-author/.local/share/apm/registries/lock-system \
-            --name lock-system
-          {APM} registry add --no-verify \
-            file:///var/lib/apm-lock-author/.local/share/apm/registries/lock-apps \
-            --name lock-apps
+          {APM} registry add \\
+            file:///var/lib/apm-lock-author/.local/share/apm/registries/lock-system \\
+            --name lock-system \\
+            --trust-key "$(cat /var/lib/apm-lock-author/lock-system.pub)"
+          {APM} registry add \\
+            file:///var/lib/apm-lock-author/.local/share/apm/registries/lock-apps \\
+            --name lock-apps \\
+            --trust-key "$(cat /var/lib/apm-lock-author/lock-apps.pub)"
       """), timeout=120)
 
       def apm(command):

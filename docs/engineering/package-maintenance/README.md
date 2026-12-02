@@ -33,7 +33,7 @@ update together; units that must land atomically form an explicit cohort.
 | `pkgs/build-support/_github-upstream.nix`, `_manual-upstream.nix` | Concise constructors for single-source GitHub units and human-led units |
 | `pkgs/default.nix` | Collects every package's unit, supplies fallback units, and exports `maintenanceInventory` |
 | `crates/release/aos-package-maintenance` | Pure contracts: identities, inventory, envelope, discovery, plan, workflow, agent boundary, and presentation. No I/O |
-| `crates/cli/aos-cli/src/commands/maintain/` | The controller: inventory evaluation, discovery adapters, materialization, mutation, worktrees, gates, repair, ready-for-PR verification, Git, and GitHub |
+| `crates/cli/aos-cli/src/commands/maintain/` | The controller: inventory evaluation, discovery adapters, materialization, AST recipe migration (`migrate.rs`), mutation, worktrees, gates, repair, ready-for-PR verification, Git, and GitHub |
 
 Common canonical JSON, digest, and bounded-decoding primitives come from
 `aos-core`, shared with the release format crates.
@@ -96,6 +96,19 @@ packages without a typed contract: it swaps one known fetcher hash at a time
 for the placeholder hash, realizes the fixed-output derivation inside a
 cancel-safe blocking worker, and restores the original file through a shared
 mutex-protected RAII guard on error, `--check`, or Ctrl-C interruption.
+
+`migrate` (`commands/maintain/migrate.rs`) bridges legacy `fetchurl` recipes
+into `mkUpstream` / `mkGithubUpstream` without altering derivation identities.
+It parses each target recipe with `rnix`, builds structured `urlTemplates` from
+literal HTTPS URLs and `${version}` interpolations, rewrites the function
+parameter list and `mkDerivation` bindings via non-overlapping byte-range edits
+to preserve surrounding comments, formats the result with embedded `alejandra`,
+and verifies a clean `rnix` round-trip parse before atomic replacement. Core
+security-critical OS packages—including `openssl`, `systemd`, `linux-pam`,
+`audit`, `libselinux`, `libsepol`, `libcap-ng`, `tpm2-tss`, `libarchive`,
+`libssh2`, `nginx`, and `rsync`—declare typed `mkUpstream` / `mkGithubUpstream`
+contracts so they appear directly in `pkgs.maintenanceInventory` with exact
+fixed-output associations.
 
 ## Workflow states
 

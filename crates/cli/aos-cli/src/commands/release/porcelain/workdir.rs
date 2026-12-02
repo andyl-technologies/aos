@@ -29,10 +29,12 @@
 //! registry/result.json             finalize-registry result
 //! cache/                           signed static cache
 //! assembled/                       payload and unsigned manifest payload
+//! finalized/signing/               multi-party manifest signing request & shares
 //! finalized/{bundle,release-journal.jsonl}
 //! verification.json                offline verification record
 //! publish/<slug>/release-record.json
 //!                                  step record (first production destination)
+//! publish/<slug>/signing/          multi-party TUF & timestamp signing requests & shares
 //! publish/<slug>/tuf/metadata/     step tuf at the surface's next versions
 //! publish/<slug>/tuf/surface-state.json
 //!                                  surface TUF state the versions came from
@@ -406,6 +408,28 @@ impl WorkDir {
         self.join("finalized")
     }
 
+    /// Returns the multi-party manifest signing directory (`finalized/signing/`).
+    pub(super) fn finalized_signing(&self) -> PathBuf {
+        self.join("finalized/signing")
+    }
+
+    /// Returns the manifest threshold signing request path.
+    pub(super) fn finalized_signing_request(&self) -> PathBuf {
+        self.finalized_signing().join(
+            aos_release_format::multiparty::ThresholdArtifactKind::ReleaseManifest
+                .request_filename(),
+        )
+    }
+
+    /// Returns the installed manifest signature share path for `key_id`.
+    #[cfg(test)]
+    pub(super) fn finalized_share(&self, key_id: &str) -> PathBuf {
+        self.finalized_signing().join(
+            aos_release_format::multiparty::ThresholdArtifactKind::ReleaseManifest
+                .share_filename(key_id),
+        )
+    }
+
     /// Returns the closed signed bundle.
     pub(super) fn bundle(&self) -> PathBuf {
         self.join("finalized/bundle")
@@ -460,6 +484,36 @@ impl WorkDir {
     pub(super) fn surface_tuf_state(&self, destination: &str) -> PathBuf {
         self.publication_root(destination)
             .join("tuf/surface-state.json")
+    }
+
+    /// Returns the destination's multi-party TUF signing directory (`publish/<slug>/signing/`).
+    pub(super) fn destination_signing(&self, destination: &str) -> PathBuf {
+        self.publication_root(destination).join("signing")
+    }
+
+    /// Returns the frozen TUF signing parameters recorded when TUF signing requests were prepared.
+    pub(super) fn tuf_signing_params(&self, destination: &str) -> PathBuf {
+        self.destination_signing(destination)
+            .join("tuf-params.json")
+    }
+
+    /// Returns the destination's multi-party timestamp signing directory
+    /// (`publish/<slug>/signing/timestamp/`), retired as a unit on expiry.
+    pub(super) fn timestamp_signing(&self, destination: &str) -> PathBuf {
+        self.destination_signing(destination).join("timestamp")
+    }
+
+    /// Returns the pending timestamp signing request path.
+    pub(super) fn timestamp_signing_request(&self, destination: &str) -> PathBuf {
+        self.timestamp_signing(destination).join(
+            aos_release_format::multiparty::ThresholdArtifactKind::TufTimestamp.request_filename(),
+        )
+    }
+
+    /// Returns the served previous timestamp captured when timestamp signing was prepared.
+    pub(super) fn timestamp_signing_previous(&self, destination: &str) -> PathBuf {
+        self.timestamp_signing(destination)
+            .join("previous-timestamp.json")
     }
 
     /// Returns the current timestamp attempt of a destination.

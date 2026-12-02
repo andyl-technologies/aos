@@ -91,6 +91,7 @@ fn validate_with(
     }
 
     let mut envelopes = BTreeMap::new();
+    let mut runtime_envelopes = BTreeMap::new();
     for module in &descriptor.packages.modules {
         let root = descriptor
             .module_envelopes
@@ -115,7 +116,14 @@ fn validate_with(
                 }),
             "replay payload envelope differs from its selected package catalog"
         );
-        insert(&mut envelopes, envelope)?;
+        if envelope.module.is_none()
+            && envelope.module_dependencies.is_empty()
+            && !envelopes.contains_key(&envelope.package.name)
+        {
+            insert_runtime(&mut runtime_envelopes, envelope)?;
+        } else {
+            insert(&mut envelopes, envelope)?;
+        }
     }
     if let Some(lock) = &descriptor.resolution_lock {
         for (artifact, root) in &lock.requesters {
@@ -137,6 +145,17 @@ fn validate_with(
             );
             solver::check_os_requirement(&envelope, descriptor.os_release.as_ref())?;
             insert(&mut envelopes, envelope)?;
+        }
+    }
+
+    // Any package participating in module declarations or lock requests must
+    // still have one unambiguous context across all retained envelopes.
+    for runtime in runtime_envelopes.values() {
+        if let Some(declaration) = envelopes.get(&runtime.package.name) {
+            ensure!(
+                same_package_context(declaration, runtime),
+                "replay retains conflicting contexts for one package"
+            );
         }
     }
 
@@ -179,7 +198,12 @@ fn validate_with(
         }
     }
     let mut os_requirements = Vec::new();
-    for envelope in envelopes.values() {
+    let mut package_releases = Vec::new();
+    for envelope in envelopes.values().chain(
+        runtime_envelopes
+            .values()
+            .filter(|runtime| !envelopes.contains_key(&runtime.package.name)),
+    ) {
         solver::check_os_requirement(envelope, descriptor.os_release.as_ref())?;
         if envelope.module.is_none() {
             if let Some(os_version) = &envelope.os_version {
@@ -189,15 +213,12 @@ fn validate_with(
                 });
             }
         }
-    }
-    let package_releases = envelopes
-        .values()
-        .map(|envelope| aos_module_docs::runtime::PackageIdentity {
+        package_releases.push(aos_module_docs::runtime::PackageIdentity {
             name: envelope.package.name.clone(),
             version: envelope.package.version.clone(),
             version_requirement: envelope.version_requirement.clone(),
-        })
-        .collect();
+        });
+    }
     Ok(super::RetainedDeclarations {
         os_requirements,
         package_releases,
@@ -213,6 +234,23 @@ fn insert(envelopes: &mut BTreeMap<String, Envelope>, mut envelope: Envelope) ->
         );
     } else {
         envelopes.insert(envelope.package.name.clone(), envelope);
+    }
+    Ok(())
+}
+
+fn insert_runtime(
+    envelopes: &mut BTreeMap<String, Envelope>,
+    mut envelope: Envelope,
+) -> Result<()> {
+    envelope.package = envelope.package.canonical_catalog();
+    let path = envelope.package.path.clone();
+    if let Some(previous) = envelopes.get(&path) {
+        ensure!(
+            same_package_context(previous, &envelope),
+            "replay retains conflicting contexts for one package"
+        );
+    } else {
+        envelopes.insert(path, envelope);
     }
     Ok(())
 }

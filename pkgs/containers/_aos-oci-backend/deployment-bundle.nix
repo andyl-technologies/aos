@@ -51,8 +51,8 @@
       && discard record.package == discard artifact.path)
     packageClosure;
     origins = lib.uniqueBy (record:
-      builtins.toString (record.package.deploymentArtifact or
-        (throw "Image package '${artifact.name}' has no retained native deployment artifact.")))
+      builtins.toString (record.package.deploymentArtifact
+        or (throw "Image package '${artifact.name}' has no retained native deployment artifact.")))
     candidates;
   in
     if builtins.length origins != 1
@@ -242,7 +242,18 @@
   metadata = {
     nativeTransaction = transaction;
     nativeResolvedPackages = resolved;
-    nativeDeploymentParts = [closureInfo receipt admissionDigest transactionFile packagesFile] ++ lib.optional (evaluationFile.nativeEvaluationDescriptor or false) evaluationFile ++ lib.optional withProfileRecords installed;
+    nativeDeploymentParts = lib.uniqueBy discard (
+      [closureInfo receipt admissionDigest transactionFile packagesFile]
+      ++ lib.optional (evaluationFile.nativeEvaluationDescriptor or false) evaluationFile
+      ++ lib.optional withProfileRecords installed
+      ++ profileRoots
+      ++ moduleEnvelopeRoots
+      ++ packageEnvelopeRoots
+    );
+    nativePackagePayloads = lib.uniqueBy discard (
+      map (record: record.package) packageClosure
+      ++ map (artifact: artifact.path) resolved.artifacts
+    );
     nativeSourceLibrary = sourceLibrary;
     nativeEvaluationInputs = graphInputs;
     nativeEvaluationDescriptor = evaluationFile;

@@ -6,7 +6,7 @@ use clap::Parser as _;
 
 use super::{
     ReleaseCommand, ReleaseFitnessCommand, ReleaseOverrideTemplateKind, ReleaseRetireTarget,
-    ReleaseStepCommand, ReleaseTemplateCommand,
+    ReleaseSignCommand, ReleaseStepCommand, ReleaseTemplateCommand,
 };
 use crate::cli::{Cli, Commands, MaintainArgs, MaintainCommand};
 
@@ -1246,4 +1246,271 @@ fn review_and_branch_prefix_flags_parse() {
             ..
         }) if args.branch_prefix.as_deref() == Some("alice")
     ));
+}
+
+#[test]
+fn multiparty_sign_porcelain_subcommands_parse() {
+    let status = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "sign",
+        "status",
+        "--work",
+        "work",
+        "--config",
+        "maintainer.toml",
+    ])
+    .expect("sign status parses");
+    assert!(matches!(
+        status.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Sign {
+                    command: ReleaseSignCommand::Status(args),
+                },
+            }),
+            ..
+        }) if args.work == Some(PathBuf::from("work"))
+            && args.config == Some(PathBuf::from("maintainer.toml"))
+    ));
+
+    let prepare = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "sign",
+        "prepare",
+        "--to",
+        "production/stable",
+    ])
+    .expect("sign prepare parses");
+    assert!(matches!(
+        prepare.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Sign {
+                    command: ReleaseSignCommand::Prepare(args),
+                },
+            }),
+            ..
+        }) if args.to.as_deref() == Some("production/stable")
+    ));
+
+    let contribute = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "sign",
+        "contribute",
+        "--request",
+        "signing-request.json",
+        "--key-id",
+        "release-1",
+        "--output",
+        "share-release-1.json",
+        "--dry-run",
+        "--yes",
+    ])
+    .expect("sign contribute parses");
+    assert!(matches!(
+        contribute.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Sign {
+                    command: ReleaseSignCommand::Contribute(args),
+                },
+            }),
+            ..
+        }) if args.request == PathBuf::from("signing-request.json")
+            && args.key_id.as_deref() == Some("release-1")
+            && args.output == Some(PathBuf::from("share-release-1.json"))
+            && args.dry_run
+            && args.yes
+    ));
+
+    let collect = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "sign",
+        "collect",
+        "--share",
+        "share-1.json",
+        "--share",
+        "share-2.json",
+    ])
+    .expect("sign collect parses");
+    assert!(matches!(
+        collect.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Sign {
+                    command: ReleaseSignCommand::Collect(args),
+                },
+            }),
+            ..
+        }) if args.shares.len() == 2
+    ));
+
+    // `sign collect` requires at least one --share.
+    assert!(Cli::try_parse_from(["aos", "maintain", "release", "sign", "collect"]).is_err());
+}
+
+#[test]
+fn multiparty_step_flags_and_sign_share_parse() {
+    let sign_share = Cli::try_parse_from([
+        "aos",
+        "maintain",
+        "release",
+        "step",
+        "sign-share",
+        "--request",
+        "signing-request.json",
+        "--key-id",
+        "release-1",
+        "--config",
+        "maintainer.toml",
+        "--output",
+        "share-release-1.json",
+    ])
+    .expect("step sign-share parses");
+    assert!(matches!(
+        sign_share.command,
+        Commands::Maintain(MaintainArgs {
+            command: Some(MaintainCommand::Release {
+                command: ReleaseCommand::Step {
+                    command: ReleaseStepCommand::SignShare(args),
+                },
+            }),
+            ..
+        }) if args.key_id == "release-1"
+            && args.request == PathBuf::from("signing-request.json")
+            && args.output == PathBuf::from("share-release-1.json")
+    ));
+
+    // Finalize --prepare-only does not require signing keys, and conflicts with --signature-share.
+    assert!(
+        Cli::try_parse_from([
+            "aos",
+            "maintain",
+            "release",
+            "step",
+            "finalize",
+            "--plan",
+            "plan.json",
+            "--payload",
+            "payload",
+            "--manifest-payload",
+            "manifest.json",
+            "--journal",
+            "journal.jsonl",
+            "--recorded-at",
+            "2026-09-03T12:00:00Z",
+            "--prepare-only",
+            "--output",
+            "signing-request.json",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "aos",
+            "maintain",
+            "release",
+            "step",
+            "finalize",
+            "--plan",
+            "plan.json",
+            "--payload",
+            "payload",
+            "--manifest-payload",
+            "manifest.json",
+            "--journal",
+            "journal.jsonl",
+            "--recorded-at",
+            "2026-09-03T12:00:00Z",
+            "--prepare-only",
+            "--signature-share",
+            "share-1.json",
+            "--output",
+            "finalized",
+        ])
+        .is_err()
+    );
+
+    // TUF --prepare-only allows round 1 (no shares) and round 2 (with targets/delegated shares).
+    assert!(
+        Cli::try_parse_from([
+            "aos",
+            "maintain",
+            "release",
+            "step",
+            "tuf",
+            "--to",
+            "production/stable",
+            "--plan",
+            "plan.json",
+            "--bundle",
+            "bundle",
+            "--manifest-key",
+            "release-1=release-1.pub",
+            "--root",
+            "1.root.json",
+            "--trusted-root-key",
+            "root-1=root-1.pub",
+            "--targets-version",
+            "1",
+            "--delegated-version",
+            "1",
+            "--snapshot-version",
+            "1",
+            "--targets-expires",
+            "2027-01-01T00:00:00Z",
+            "--delegated-expires",
+            "2027-01-01T00:00:00Z",
+            "--snapshot-expires",
+            "2027-01-01T00:00:00Z",
+            "--now",
+            "2026-09-03T12:00:00Z",
+            "--prepare-only",
+            "--signature-share",
+            "targets-share-1.json",
+            "--output",
+            "signing",
+        ])
+        .is_ok()
+    );
+
+    // Timestamp refresh --prepare-only does not require --signing-key and conflicts with --signature-share.
+    assert!(
+        Cli::try_parse_from([
+            "aos",
+            "maintain",
+            "release",
+            "step",
+            "timestamp",
+            "refresh",
+            "--to",
+            "production/stable",
+            "--plan",
+            "plan.json",
+            "--root",
+            "1.root.json",
+            "--snapshot",
+            "1.snapshot.json",
+            "--trusted-root-key",
+            "root-1=root-1.pub",
+            "--version",
+            "1",
+            "--issued-at",
+            "2026-09-03T12:00:00Z",
+            "--expires",
+            "2026-09-05T00:00:00Z",
+            "--prepare-only",
+            "--output",
+            "timestamp-signing-request.json",
+        ])
+        .is_ok()
+    );
 }

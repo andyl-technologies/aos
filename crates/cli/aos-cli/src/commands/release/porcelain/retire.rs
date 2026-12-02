@@ -173,7 +173,7 @@ fn resolve_image_target(session: &Session, args: &ReleaseRetireArgs) -> Result<P
 }
 
 fn require_unfinalized(work: &WorkDir, label: &str) -> Result<()> {
-    if work.finalized().exists() {
+    if work.finalized_journal().exists() || work.bundle().exists() {
         bail!("cannot retire {label} after the release bundle has been finalized");
     }
     Ok(())

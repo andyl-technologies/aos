@@ -2,16 +2,73 @@
 {
   lib,
   mkDerivation,
-  fetchurl,
+  mkGithubUpstream,
   gnumake,
   flex,
 }: let
-  version = "3.11";
+  upstream = mkGithubUpstream {
+    unitId = "libsepol-3";
+    family = "libsepol";
+    stream = "3";
+    owner = "pkgs/libs/libsepol.nix";
+    version = "3.11";
+    upstreamId = "3.11";
+    repository = "SELinuxProject/selinux";
+    provider = "github-releases";
+    repology = "libsepol";
+    major = 3;
+    versionScheme = "numeric";
+    riskFloor = "high";
+    source = {
+      authority = "github.com";
+      path = [
+        "SELinuxProject"
+        "selinux"
+        "releases"
+        "download"
+        {
+          parts = [
+            {
+              componentField = {
+                component = "main";
+                field = "comparisonVersion";
+              };
+            }
+          ];
+        }
+        {
+          parts = [
+            {literal = "selinux-";}
+            {
+              componentField = {
+                component = "main";
+                field = "comparisonVersion";
+              };
+            }
+            {literal = ".tar.gz";}
+          ];
+        }
+      ];
+      hash = "sha256-a21Hqw81/hwJvaDGKCHI2XoMvn9ulASzON973gGCxPQ=";
+    };
+  };
+  inherit (upstream) version;
 in
   mkDerivation {
     platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
+      build = [
+        {
+          abi = ["gnu"];
+          os = ["linux"];
+        }
+      ];
+      host = [
+        {
+          abi = ["gnu"];
+          cpu = ["x86_64" "aarch64"];
+          os = ["linux"];
+        }
+      ];
       target = [];
       role = "public-package";
     };
@@ -100,12 +157,8 @@ in
 
     inherit version;
 
-    src = fetchurl {
-      urls = [
-        "https://github.com/SELinuxProject/selinux/releases/download/${version}/selinux-${version}.tar.gz"
-      ];
-      hash = "sha256-a21Hqw81/hwJvaDGKCHI2XoMvn9ulASzON973gGCxPQ=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.update;
 
     buildDeps = [
       gnumake

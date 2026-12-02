@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result};
 use aos_package_manager::AbilityCancellationGuard;
 
 use crate::cli::AbilityEvaluateArgs;
+use crate::error::CliError;
 
 /// Replays immutable native sources and writes canonical transaction JSON.
 ///
@@ -24,7 +25,9 @@ pub(super) fn run(arguments: &AbilityEvaluateArgs) -> Result<()> {
         .nix_store
         .clone()
         .or_else(|| std::env::var_os("AOS_NIX_STORE").map(PathBuf::from))
-        .context("native source replay requires --nix-store or AOS_NIX_STORE")?;
+        .ok_or_else(|| {
+            CliError::invalid_argument("native source replay requires --nix-store or AOS_NIX_STORE")
+        })?;
     let cancellation = AbilityCancellationGuard::install()?;
     let staging = tempfile::Builder::new()
         .prefix("aos-native-evaluate-")

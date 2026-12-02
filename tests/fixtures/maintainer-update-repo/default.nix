@@ -95,6 +95,7 @@ in {
 
   checks = {
     eval = pass;
+    eval-suites.maintain-fixture = pass;
     rust = pass;
     build = pass;
     vm = pass;

@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use aos_cli_ui::output::Printer;
 use aos_nix_cache::backend::{self, AuthOptions, TransferOptions};
@@ -17,6 +17,7 @@ use aos_nix_cache::bandwidth;
 use aos_registry_format::consumer::validate_platform_name;
 
 use crate::cli::{CacheAuthArgs, CacheCmd};
+use crate::error::CliError;
 
 /// Entry point for `aos cache <subcommand>`.
 ///
@@ -47,6 +48,11 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             auth,
         } => {
             validate_target(target.as_deref())?;
+            validate_cache_url(to)?;
+            validate_jobs(*jobs)?;
+            validate_max_bandwidth(max_bandwidth.as_deref())?;
+            validate_batch_threshold(batch_threshold)?;
+            validate_compression(compression.as_deref())?;
             let auth_opts = auth_from_args(auth);
             let transfer_opts =
                 parse_transfer_options(Some(chunk_size), buffer_size, *connect_timeout, min_speed)?;
@@ -84,6 +90,9 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             auth,
         } => {
             validate_target(target.as_deref())?;
+            validate_cache_url(from)?;
+            validate_jobs(*jobs)?;
+            validate_max_bandwidth(max_bandwidth.as_deref())?;
             let auth_opts = auth_from_args(auth);
             let transfer_opts =
                 parse_transfer_options(None, buffer_size, *connect_timeout, min_speed)?;
@@ -114,6 +123,8 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             auth,
         } => {
             validate_target(target.as_deref())?;
+            validate_cache_url(to)?;
+            validate_jobs(*jobs)?;
             let auth_opts = auth_from_args(auth);
             let backend = backend::from_url(to, &auth_opts).await?;
             aos_nix_cache::run_prefetch(
@@ -139,6 +150,7 @@ pub async fn run(printer: &Printer, cmd: &CacheCmd) -> Result<()> {
             auth,
         } => {
             validate_target(target.as_deref())?;
+            validate_cache_url(from)?;
             let auth_opts = auth_from_args(auth);
             let backend = backend::from_url(from, &auth_opts).await?;
             aos_nix_cache::run_list(
@@ -164,22 +176,35 @@ fn parse_transfer_options(
 ) -> Result<TransferOptions> {
     let chunk_size = chunk_size
         .map(|raw| {
-            let bytes = bandwidth::parse_size(raw)
-                .with_context(|| format!("invalid --chunk-size '{raw}'"))?;
-            anyhow::ensure!(bytes > 0, "--chunk-size must be greater than zero");
+            let bytes = bandwidth::parse_size(raw).map_err(|err| {
+                CliError::invalid_argument(format!("invalid --chunk-size '{raw}': {err}"))
+            })?;
+            if bytes == 0 {
+                return Err(CliError::invalid_argument(
+                    "--chunk-size must be greater than zero",
+                ));
+            }
             Ok::<_, anyhow::Error>(bytes)
         })
         .transpose()?;
 
-    let buffer_bytes = bandwidth::parse_size(buffer_size)
-        .with_context(|| format!("invalid --buffer-size '{buffer_size}'"))?;
-    anyhow::ensure!(buffer_bytes > 0, "--buffer-size must be greater than zero");
-    let buffer_size = usize::try_from(buffer_bytes).with_context(|| {
-        format!("--buffer-size '{buffer_size}' exceeds platform addressable size")
+    let buffer_bytes = bandwidth::parse_size(buffer_size).map_err(|err| {
+        CliError::invalid_argument(format!("invalid --buffer-size '{buffer_size}': {err}"))
+    })?;
+    if buffer_bytes == 0 {
+        return Err(CliError::invalid_argument(
+            "--buffer-size must be greater than zero",
+        ));
+    }
+    let buffer_size = usize::try_from(buffer_bytes).map_err(|_| {
+        CliError::invalid_argument(format!(
+            "--buffer-size '{buffer_size}' exceeds platform addressable size"
+        ))
     })?;
 
-    let min_speed = bandwidth::parse_bandwidth(min_speed)
-        .with_context(|| format!("invalid --min-speed '{min_speed}'"))?;
+    let min_speed = bandwidth::parse_bandwidth(min_speed).map_err(|err| {
+        CliError::invalid_argument(format!("invalid --min-speed '{min_speed}': {err}"))
+    })?;
 
     Ok(TransferOptions {
         chunk_size,
@@ -192,7 +217,82 @@ fn parse_transfer_options(
 /// Validates an optional Nix target selected for cache evaluation.
 fn validate_target(target: Option<&str>) -> Result<()> {
     if let Some(target) = target {
-        validate_platform_name(target)?;
+        validate_platform_name(target).map_err(|err| {
+            CliError::invalid_argument(format!("invalid --target '{target}': {err}"))
+        })?;
+    }
+    Ok(())
+}
+
+/// Validates cache backend URL syntax and scheme before attempting connections.
+fn validate_cache_url(url_str: &str) -> Result<()> {
+    let parsed = url::Url::parse(url_str).map_err(|err| {
+        CliError::invalid_argument(format!("invalid cache URL '{url_str}': {err}"))
+    })?;
+    match parsed.scheme() {
+        "file" => {
+            if parsed.to_file_path().is_err() {
+                return Err(CliError::invalid_argument(format!(
+                    "invalid file cache URL: '{url_str}'"
+                )));
+            }
+        }
+        "http" | "https" => {
+            if parsed.host_str().is_none() {
+                return Err(CliError::invalid_argument(format!(
+                    "cache URL '{url_str}' must include a host"
+                )));
+            }
+        }
+        "s3" => {
+            if parsed.host_str().is_none() {
+                return Err(CliError::invalid_argument(
+                    "S3 cache URL must have a bucket name as host",
+                ));
+            }
+        }
+        "sftp" | "ssh" => {}
+        other => {
+            return Err(CliError::invalid_argument(format!(
+                "unsupported cache URL scheme: '{other}' (expected file, http, https, s3, sftp, or ssh)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_jobs(jobs: usize) -> Result<()> {
+    if jobs == 0 {
+        return Err(CliError::invalid_argument(
+            "--jobs must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_max_bandwidth(raw: Option<&str>) -> Result<()> {
+    if let Some(raw) = raw {
+        bandwidth::parse_bandwidth(raw).map_err(|err| {
+            CliError::invalid_argument(format!("invalid --max-bandwidth '{raw}': {err}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_batch_threshold(raw: &str) -> Result<()> {
+    bandwidth::parse_size(raw).map_err(|err| {
+        CliError::invalid_argument(format!("invalid --batch-threshold '{raw}': {err}"))
+    })?;
+    Ok(())
+}
+
+fn validate_compression(compression: Option<&str>) -> Result<()> {
+    if let Some(algo) = compression
+        && !matches!(algo, "none" | "zstd" | "xz")
+    {
+        return Err(CliError::invalid_argument(format!(
+            "unsupported --compression '{algo}' (expected none, zstd, or xz)"
+        )));
     }
     Ok(())
 }

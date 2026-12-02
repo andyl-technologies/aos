@@ -45,36 +45,68 @@ aos --json maintain advisory status
 aos maintain advisory check
 aos maintain advisory check --offline
 
+# Scan native inventory or an SPDX SBOM offline or against live OSV/GHSA APIs
+aos maintain advisory scan
+aos maintain advisory scan --sbom sbom.spdx.json --live --output osv-report.json
+aos --json maintain advisory scan --sbom sbom.spdx.json --live --ghsa
+
 # Check for or apply native-inventory version and patch SHA-256 updates
 aos maintain advisory refresh-inventory --check
 aos maintain advisory refresh-inventory
+
+# Validate or update snapshot.json metadata cleanly
+aos maintain advisory refresh-snapshot --check
+aos maintain advisory refresh-snapshot --today 2026-10-25 --rustsec-rev <40-hex-commit>
 
 # Produce and verify canonical release advisory-disposition.json for `aos maintain release assemble`
 aos maintain advisory generate-disposition \
   --plan plan.json \
   --sbom sbom.spdx.json \
   --output inputs/advisory-disposition.json
+aos maintain advisory generate-disposition \
+  --plan plan.json \
+  --sbom sbom.spdx.json \
+  --output inputs/advisory-disposition.json \
+  --live
 aos maintain advisory verify-disposition \
   --plan plan.json \
   --sbom sbom.spdx.json \
   --disposition inputs/advisory-disposition.json
 ```
 
+`scan` parses packages (name, version, PURL, and CPE external references) from
+`--sbom <SPDX_JSON>`, or falls back to `security/advisories/native-inventory.json`
+when `--sbom` is omitted. In offline mode (default), it evaluates `--osv-report`
+and local `security/advisories/{snapshot,exceptions,native-inventory}.json`. With
+`--live`, it batch-queries OSV (`POST /v1/querybatch` followed by deduplicated
+`GET /v1/vulns/<id>` detail lookups over `--osv-url`, defaulting to
+`https://api.osv.dev`, with strict timeouts and bounded response sizes) and
+optionally queries the GitHub Advisory Database (`--ghsa`, honoring `--token-env`).
+Findings are matched against bounded exceptions in `security/advisories/exceptions.json`
+by canonical ID or alias (CVE/GHSA/RUSTSEC), emitted as a human table or
+`aos.maintain.advisory-scan/v1` JSON, and optionally written via `--output` in
+standard OSV report JSON format directly consumable by `generate-disposition --osv-report`.
+`scan` fails closed whenever any vulnerability remains unresolved.
+
 `generate-disposition` computes exact canonical `plan_digest` and `sbom_digest`
 identities matching `aos maintain release assemble`, validates snapshot
-freshness and native patch integrity, optionally merges an external OSV JSON
-report via `--osv-report <PATH>`, and fails closed if any advisory remains
-unresolved (unless `--allow-unresolved` is explicitly passed for draft
-inspection or testing-tier workflows). `verify-disposition` validates an
-existing disposition completely offline against the plan, SBOM, and registry
-tier policy before assembly.
+freshness and native patch integrity, optionally merges an offline OSV JSON
+report via `--osv-report <PATH>` or runs a live OSV/GHSA scan directly against
+the SBOM packages via `--live` (recording `osv-live` and optional `ghsa-live`
+provenance entries), and fails closed if any advisory remains unresolved
+(unless `--allow-unresolved` is explicitly passed for draft inspection or
+testing-tier workflows). `verify-disposition` validates an existing disposition
+completely offline against the plan, SBOM, and registry tier policy before
+assembly.
 
 ## Refreshing the advisory snapshot
 
 Refresh the snapshot at least every 31 days:
 
-1. Select a reviewed RustSec commit, update `rustsec_revision` and
-   `generated_on` in `security/advisories/snapshot.json`, and update the
+1. Select a reviewed RustSec commit, run
+   `aos maintain advisory refresh-snapshot --today YYYY-MM-DD --rustsec-rev <COMMIT>`
+   (or `--check` first to validate the 40-hex commit SHA, UTC date, native
+   inventory integrity, and exception 90-day bounds), and update the matching
    `fetchgit` hash in `tests/advisory-gate/default.nix`.
 2. Review every native component against its primary upstream advisory and
    stable-release records. Run `aos maintain advisory refresh-inventory --check`
