@@ -786,15 +786,42 @@ impl Database {
             ],
             1,
         )];
-        statements.push(CheckedStatement::exact(
+        // A freshly bootstrapped registry (or a new per-train channel) has no
+        // row in `channels` until its first authorized channel advance. Ensure
+        // the row exists inside the same atomic batch before the checked UPDATE
+        // advances its frontier and activates it.
+        let next_channel_id = self
+            .max_id("channels")
+            .await?
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("channel id overflowed"))?;
+        statements.push(CheckedStatement::unchecked(
             format!(
-                "INSERT INTO channels (registry_id, name, frontier, active)
-                 SELECT bundle.registry_id, ?2, bundle.release_id, 1
+                "INSERT INTO channels (id, registry_id, name, frontier, active)
+                 SELECT ?6, bundle.registry_id, ?2, NULL, 0
                    FROM release_bundles bundle
                   WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
                     AND {CHANNEL_ADVANCE_EVIDENCE}
-                 ON CONFLICT(registry_id, name) DO UPDATE SET
-                   frontier = excluded.frontier, active = 1"
+                 ON CONFLICT(registry_id, name) DO NOTHING"
+            ),
+            vals![
+                input.registry_id,
+                input.channel,
+                input.manifest_digest,
+                input.publication_receipt_digest,
+                input.deployment_id,
+                next_channel_id
+            ],
+        ));
+        statements.push(CheckedStatement::exact(
+            format!(
+                "UPDATE channels
+                    SET frontier = (SELECT release_id FROM release_bundles
+                        WHERE registry_id = ?1 AND manifest_digest = ?3), active = 1
+                  WHERE registry_id = ?1 AND name = ?2
+                    AND EXISTS (SELECT 1 FROM release_bundles bundle
+                       WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
+                         AND {CHANNEL_ADVANCE_EVIDENCE})"
             ),
             vals![
                 input.registry_id,

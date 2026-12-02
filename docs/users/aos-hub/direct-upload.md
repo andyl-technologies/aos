@@ -6,7 +6,7 @@ closed private source before promotion. Installation prepares the protected
 runtime. Production dispatch requires an independently signed acceptance of the
 exact current Worker source, hosted script version, profile, clock and queues.
 
-Build the source-based installer with `bash ./aos-dev build package
+Build the source-based installer with `aos-dev build package
 aos-hub-cloudflare`. Use one persistent provider credential through Wrangler's
 existing `CLOUDFLARE_API_TOKEN` or browser login. The account provisioning
 credential stays with provider tooling. The bucket-scoped R2 S3 pair is a
@@ -203,8 +203,8 @@ It writes only the checked artifact to the purpose-specific KV key
 the existing provider credential. It does not deploy another Worker version.
 KV propagation can delay availability; missing or stale records keep new
 dispatch closed. Install the same independent artifact and separately trusted
-reviewer key map into Native's hybrid direct runtime, as described by the
-[hybrid deployment policy](../../engineering/hub/hybrid/state-deployment-and-portability.md).
+reviewer key map into Native's hybrid direct runtime, as described in the
+[hybrid deployment runbook](../../maintainers/aos-hub-hybrid-deployment.md).
 
 Routine `worker deploy-hybrid` updates preserve omitted existing protected
 secrets. Any resulting hosted version needs fresh qualification and acceptance

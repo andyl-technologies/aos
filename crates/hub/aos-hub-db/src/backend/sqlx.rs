@@ -135,7 +135,7 @@ impl SqlxBackend {
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
         }
-        .busy_timeout(SQLITE_LOCK_RETRY_LIMIT)
+        .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true);
 
         let mut pool_options = SqlitePoolOptions::new();

@@ -118,9 +118,18 @@ let
     };
   };
   invalid = evaluate {enable = true;};
+  standaloneDeploymentId = evaluate {
+    enable = true;
+    deploymentId = "standalone-deployment-identity";
+    credentials = {
+      routeReservationKeys = "hub-route-keys";
+      domainProbeSignerManifest = "hub-probe-manifest";
+    };
+  };
   incompleteRelease = evaluate {
     enable = true;
     deploymentId = "incomplete-release-authority";
+    releaseReceiptKeyId = "hub-publication-v1";
     credentials = {
       routeReservationKeys = "hub-route-keys";
       domainProbeSignerManifest = "hub-probe-manifest";
@@ -170,6 +179,7 @@ let
       credentialViews.${name}.environment_variable == expectedCredentialEnvironment.${name})
     (builtins.attrNames expectedCredentialEnvironment);
     hubRejectsMissingAuthority = !(assertionsPass invalid);
+    hubAllowsStandaloneDeploymentId = assertionsPass standaloneDeploymentId;
     hubRejectsPartialReleaseAuthority = !(assertionsPass incompleteRelease);
     hubHybridConfigurationPasses = assertionsPass hybrid;
     hubHybridDefaultsToSignedDirect = hybridService.input.environment.variables.HUB_HYBRID_UPLOAD_MODE == "direct";

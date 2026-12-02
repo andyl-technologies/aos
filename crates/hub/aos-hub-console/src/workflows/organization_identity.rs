@@ -219,20 +219,177 @@ fn ServiceAccountCard(
 #[component]
 fn OrganizationMembers(client: ApiClient, organization: String) -> impl IntoView {
     let can_manage = client.allows("members.manage");
+    let principal_kind = RwSignal::new("user".to_string());
+    let principal_ref = RwSignal::new(String::new());
+    let scope = RwSignal::new(organization.clone());
+    let selected = RwSignal::new(None::<aos_hub_api::MembershipResponse>);
     view! {
         <div class="workflow-stack">
-            <MembershipLookup client=client.clone() organization=organization.clone() can_manage=can_manage/>
+            <OrganizationMemberInventory
+                client=client.clone()
+                organization=organization.clone()
+                principal_kind=principal_kind
+                principal_ref=principal_ref
+                scope=scope
+                selected=selected
+            />
+            <MembershipLookup
+                client=client.clone()
+                principal_kind=principal_kind
+                principal_ref=principal_ref
+                scope=scope
+                loaded=selected
+                can_manage=can_manage
+            />
             <Invitations client=client organization=organization can_manage=can_manage/>
         </div>
     }
 }
 
 #[component]
-fn MembershipLookup(client: ApiClient, organization: String, can_manage: bool) -> impl IntoView {
-    let principal_kind = RwSignal::new("user".to_string());
-    let principal_ref = RwSignal::new(String::new());
-    let scope = RwSignal::new(organization);
-    let loaded = RwSignal::new(None::<aos_hub_api::MembershipResponse>);
+fn OrganizationMemberInventory(
+    client: ApiClient,
+    organization: String,
+    principal_kind: RwSignal<String>,
+    principal_ref: RwSignal<String>,
+    scope: RwSignal<String>,
+    selected: RwSignal<Option<aos_hub_api::MembershipResponse>>,
+) -> impl IntoView {
+    let items = RwSignal::new(Vec::<aos_hub_api::MembershipResponse>::new());
+    let next_page_token = RwSignal::new(String::new());
+    let error = RwSignal::new(None::<String>);
+    let loading = RwSignal::new(true);
+
+    let load_page = {
+        let client = client.clone();
+        let organization = organization.clone();
+        move |token: String, append: bool| {
+            let client = client.clone();
+            let organization = organization.clone();
+            loading.set(true);
+            error.set(None);
+            spawn_local(async move {
+                let request = aos_hub_api::ListMembershipsRequest {
+                    scope: organization,
+                    principal_kind: String::new(),
+                    page_size: 100,
+                    page_token: token,
+                };
+                match client
+                    .call::<_, aos_hub_api::ListMembershipsResponse>(
+                        aos_hub_api::IDENTITY_SERVICE_LIST_MEMBERSHIPS_PATH,
+                        &request,
+                    )
+                    .await
+                {
+                    Ok(response) => {
+                        if append {
+                            items.update(|rows| rows.extend(response.memberships));
+                        } else {
+                            items.set(response.memberships);
+                        }
+                        next_page_token.set(response.next_page_token);
+                    }
+                    Err(failure) => error.set(Some(failure.to_string())),
+                }
+                loading.set(false);
+            });
+        }
+    };
+
+    let initial_load = load_page.clone();
+    Effect::new(move |_| {
+        initial_load(String::new(), false);
+    });
+
+    let refresh = load_page.clone();
+    let load_more = load_page;
+
+    view! {
+        <section class="panel">
+            <div class="section-heading">
+                <div>
+                    <p class="section-kicker">"Directory"</p>
+                    <h2>"Organization members"</h2>
+                </div>
+                <button
+                    class="secondary-button"
+                    type="button"
+                    disabled=move || loading.get()
+                    on:click=move |_| refresh(String::new(), false)
+                >
+                    "Refresh"
+                </button>
+            </div>
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || {
+                let rows = items.get();
+                if loading.get() && rows.is_empty() {
+                    view! { <p class="muted">"Loading organization members..."</p> }.into_any()
+                } else if rows.is_empty() {
+                    view! { <p class="muted">"No direct organization memberships found."</p> }.into_any()
+                } else {
+                    view! {
+                        <ul class="record-list">
+                            {rows.into_iter().map(|membership| {
+                                let edit_row = membership.clone();
+                                view! {
+                                    <li class="record-row">
+                                        <div>
+                                            <strong>{membership.principal_ref.clone()}</strong>
+                                            <span class="muted">{format!(" ({})", membership.principal_kind)}</span>
+                                            <StatusBadge state=membership.role.clone() positive=true/>
+                                        </div>
+                                        <button
+                                            class="secondary-button"
+                                            type="button"
+                                            on:click=move |_| {
+                                                principal_kind.set(edit_row.principal_kind.clone());
+                                                principal_ref.set(edit_row.principal_ref.clone());
+                                                scope.set(edit_row.scope.clone());
+                                                selected.set(Some(edit_row.clone()));
+                                            }
+                                        >
+                                            "Manage"
+                                        </button>
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                    }.into_any()
+                }
+            }}
+            {move || {
+                let token = next_page_token.get();
+                (!token.is_empty()).then(|| {
+                    let load_more = load_more.clone();
+                    view! {
+                        <div class="form-actions">
+                            <button
+                                class="secondary-button"
+                                type="button"
+                                disabled=move || loading.get()
+                                on:click=move |_| load_more(token.clone(), true)
+                            >
+                                "Load more members"
+                            </button>
+                        </div>
+                    }
+                })
+            }}
+        </section>
+    }
+}
+
+#[component]
+fn MembershipLookup(
+    client: ApiClient,
+    principal_kind: RwSignal<String>,
+    principal_ref: RwSignal<String>,
+    scope: RwSignal<String>,
+    loaded: RwSignal<Option<aos_hub_api::MembershipResponse>>,
+    can_manage: bool,
+) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let lookup_client = client.clone();

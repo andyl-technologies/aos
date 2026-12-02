@@ -682,6 +682,8 @@ fn ContainerGcRunDetail(client: ApiClient, registry: String, run_id: String) -> 
                     &aos_hub_api::ListContainerGcBlockersRequest {
                         registry: registry.clone(),
                         run_id: run_id.clone(),
+                        page_size: 100,
+                        page_token: String::new(),
                     },
                 )
                 .await?;

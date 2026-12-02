@@ -92,6 +92,37 @@ enum SnapshotCommand {
         #[command(flatten)]
         custody: CustodyArgs,
     },
+    /// Verify and restore an encrypted snapshot archive into a fresh SQLite database file.
+    RestoreSqlite {
+        /// Read this existing private archive directory.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Write the restored SQLite database here; must not already exist.
+        #[arg(long)]
+        destination_sqlite: PathBuf,
+        #[command(flatten)]
+        custody: CustodyArgs,
+    },
+    /// Verify and restore an encrypted snapshot archive into a fresh empty PostgreSQL database.
+    RestorePostgres {
+        /// Read this existing private archive directory.
+        #[arg(long)]
+        archive: PathBuf,
+        /// Read the target empty PostgreSQL URL from this private file (16KiB cap).
+        #[arg(long)]
+        target_database_url_file: PathBuf,
+        #[command(flatten)]
+        custody: CustodyArgs,
+    },
+    /// Create a consistent online SQLite backup via VACUUM INTO without overwriting.
+    BackupSqlite {
+        /// Read this existing SQLite database file.
+        #[arg(long)]
+        source_sqlite: PathBuf,
+        /// Write the online backup SQLite file here; must not already exist.
+        #[arg(long)]
+        output_sqlite: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -191,12 +222,34 @@ impl CustodyArgs {
 pub(crate) async fn run(arguments: &SnapshotArgs) -> Result<()> {
     use aos_hub_native::snapshot::{workflow, CaptureCredentials, VerifyCredentials};
 
+    if let SnapshotCommand::BackupSqlite {
+        source_sqlite,
+        output_sqlite,
+    } = &arguments.command
+    {
+        aos_hub_db::backend::sqlite_snapshot::backup_sqlite_online(source_sqlite, output_sqlite)
+            .await?;
+        let report = serde_json::json!({
+            "schema_version": "aos.hub.sqlite-backup-report.v1",
+            "operation": "backup_sqlite",
+        });
+        use std::io::Write as _;
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        serde_json::to_writer(&mut stdout, &report)?;
+        stdout.write_all(b"\n")?;
+        stdout.flush()?;
+        return Ok(());
+    }
     let custody = match &arguments.command {
         SnapshotCommand::CaptureSqlite { custody, .. }
         | SnapshotCommand::CapturePostgres { custody, .. }
         | SnapshotCommand::VerifyCapture { custody, .. }
+        | SnapshotCommand::RestoreSqlite { custody, .. }
+        | SnapshotCommand::RestorePostgres { custody, .. }
         | SnapshotCommand::DeriveObjectRequirements { custody, .. }
         | SnapshotCommand::VerifyObjectRequirements { custody, .. } => custody,
+        SnapshotCommand::BackupSqlite { .. } => unreachable!("handled above"),
     };
     let budget = custody.budget()?;
     let signal_budget = budget.clone();
@@ -208,28 +261,28 @@ pub(crate) async fn run(arguments: &SnapshotArgs) -> Result<()> {
         signal_budget.cancel();
     });
     let watcher = AbortOnDrop(watcher);
-    let result = match &arguments.command {
+    let result: Result<serde_json::Value> = match &arguments.command {
         SnapshotCommand::CaptureSqlite {
             source_sqlite,
             output,
             signer_id,
             signing_seed_file,
             custody,
-        } => {
-            workflow::capture(
-                source_sqlite,
-                output,
-                &CaptureCredentials {
-                    signer_id: signer_id.clone(),
-                    signing_seed_file: signing_seed_file.clone(),
-                    wrapping: custody.wrapping(),
-                    signer_trust_file: custody.signer_trust_file.clone(),
-                    exclusion_files: custody.exclude_key_file.clone(),
-                },
-                budget,
-            )
-            .await
-        }
+        } => workflow::capture(
+            source_sqlite,
+            output,
+            &CaptureCredentials {
+                signer_id: signer_id.clone(),
+                signing_seed_file: signing_seed_file.clone(),
+                wrapping: custody.wrapping(),
+                signer_trust_file: custody.signer_trust_file.clone(),
+                exclusion_files: custody.exclude_key_file.clone(),
+            },
+            budget,
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|report| serde_json::to_value(report).map_err(anyhow::Error::from)),
         SnapshotCommand::CapturePostgres {
             source_database_url_file,
             output,
@@ -252,6 +305,8 @@ pub(crate) async fn run(arguments: &SnapshotArgs) -> Result<()> {
                     budget,
                 )
                 .await
+                .map_err(anyhow::Error::from)
+                .and_then(|report| serde_json::to_value(report).map_err(anyhow::Error::from))
             }
             #[cfg(not(feature = "postgres"))]
             {
@@ -272,57 +327,102 @@ pub(crate) async fn run(arguments: &SnapshotArgs) -> Result<()> {
             signing_seed_file,
             max_projected_rows,
             custody,
-        } => {
-            aos_hub_native::snapshot::inventory::derive_object_requirements(
-                archive,
-                output,
-                &CaptureCredentials {
-                    signer_id: signer_id.clone(),
-                    signing_seed_file: signing_seed_file.clone(),
-                    wrapping: custody.wrapping(),
-                    signer_trust_file: custody.signer_trust_file.clone(),
-                    exclusion_files: custody.exclude_key_file.clone(),
-                },
-                aos_hub_db::snapshot::inventory::ObjectRequirementsLimits {
-                    max_rows: *max_projected_rows,
-                },
-                budget,
-            )
-            .await
-        }
+        } => aos_hub_native::snapshot::inventory::derive_object_requirements(
+            archive,
+            output,
+            &CaptureCredentials {
+                signer_id: signer_id.clone(),
+                signing_seed_file: signing_seed_file.clone(),
+                wrapping: custody.wrapping(),
+                signer_trust_file: custody.signer_trust_file.clone(),
+                exclusion_files: custody.exclude_key_file.clone(),
+            },
+            aos_hub_db::snapshot::inventory::ObjectRequirementsLimits {
+                max_rows: *max_projected_rows,
+            },
+            budget,
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|report| serde_json::to_value(report).map_err(anyhow::Error::from)),
         SnapshotCommand::VerifyObjectRequirements {
             archive,
             requirements,
             max_projected_rows,
             custody,
+        } => aos_hub_native::snapshot::inventory::verify_object_requirements(
+            archive,
+            requirements,
+            &VerifyCredentials {
+                wrapping: custody.wrapping(),
+                signer_trust_file: custody.signer_trust_file.clone(),
+                exclusion_files: custody.exclude_key_file.clone(),
+            },
+            aos_hub_db::snapshot::inventory::ObjectRequirementsLimits {
+                max_rows: *max_projected_rows,
+            },
+            budget,
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|report| serde_json::to_value(report).map_err(anyhow::Error::from)),
+        SnapshotCommand::VerifyCapture { archive, custody } => workflow::verify(
+            archive,
+            &VerifyCredentials {
+                wrapping: custody.wrapping(),
+                signer_trust_file: custody.signer_trust_file.clone(),
+                exclusion_files: custody.exclude_key_file.clone(),
+            },
+            budget,
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|report| serde_json::to_value(report).map_err(anyhow::Error::from)),
+        SnapshotCommand::RestoreSqlite {
+            archive,
+            destination_sqlite,
+            custody,
+        } => aos_hub_native::snapshot::restore::restore_sqlite(
+            archive,
+            destination_sqlite,
+            &VerifyCredentials {
+                wrapping: custody.wrapping(),
+                signer_trust_file: custody.signer_trust_file.clone(),
+                exclusion_files: custody.exclude_key_file.clone(),
+            },
+            budget,
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|report| serde_json::to_value(report).map_err(anyhow::Error::from)),
+        SnapshotCommand::RestorePostgres {
+            archive,
+            target_database_url_file,
+            custody,
         } => {
-            aos_hub_native::snapshot::inventory::verify_object_requirements(
-                archive,
-                requirements,
-                &VerifyCredentials {
-                    wrapping: custody.wrapping(),
-                    signer_trust_file: custody.signer_trust_file.clone(),
-                    exclusion_files: custody.exclude_key_file.clone(),
-                },
-                aos_hub_db::snapshot::inventory::ObjectRequirementsLimits {
-                    max_rows: *max_projected_rows,
-                },
-                budget,
-            )
-            .await
+            #[cfg(feature = "postgres")]
+            {
+                aos_hub_native::snapshot::restore::restore_postgres(
+                    archive,
+                    target_database_url_file,
+                    &VerifyCredentials {
+                        wrapping: custody.wrapping(),
+                        signer_trust_file: custody.signer_trust_file.clone(),
+                        exclusion_files: custody.exclude_key_file.clone(),
+                    },
+                    budget,
+                )
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|report| serde_json::to_value(report).map_err(anyhow::Error::from))
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                let _ = (archive, target_database_url_file, custody);
+                anyhow::bail!("PostgreSQL restore requires a build with the postgres feature")
+            }
         }
-        SnapshotCommand::VerifyCapture { archive, custody } => {
-            workflow::verify(
-                archive,
-                &VerifyCredentials {
-                    wrapping: custody.wrapping(),
-                    signer_trust_file: custody.signer_trust_file.clone(),
-                    exclusion_files: custody.exclude_key_file.clone(),
-                },
-                budget,
-            )
-            .await
-        }
+        SnapshotCommand::BackupSqlite { .. } => unreachable!("handled above"),
     };
     drop(watcher);
     let report = result?;

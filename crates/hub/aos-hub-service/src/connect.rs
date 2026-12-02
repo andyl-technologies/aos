@@ -178,11 +178,55 @@ fn text_plain_response(body: String) -> Response {
 }
 
 /// Render an [`RpcError`] as the Connect-JSON error envelope plus HTTP status.
+///
+/// When structured reason or retry metadata is available, attaches a standard
+/// Connect `details` entry (`type: "aos.hub.v1.ErrorDetail"`, unpadded base64
+/// protobuf `value`, and ProtoJSON `debug`) and emits `Retry-After` on `429`
+/// (`resource_exhausted`) and `503` (`unavailable`).
 fn error_response(err: &RpcError) -> Response {
+    use base64::Engine as _;
+
     let status =
         StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let body = Json(serde_json::json!({ "code": err.code(), "message": err.message() }));
-    (status, body).into_response()
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "code".to_string(),
+        serde_json::Value::String(err.code().to_string()),
+    );
+    payload.insert(
+        "message".to_string(),
+        serde_json::Value::String(err.message().to_string()),
+    );
+    if let Some(detail) = err.wire_detail() {
+        let encoded = base64::engine::general_purpose::STANDARD_NO_PAD
+            .encode(aos_hub_api::encode_error_detail(&detail));
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            "type".to_string(),
+            serde_json::Value::String("aos.hub.v1.ErrorDetail".to_string()),
+        );
+        entry.insert("value".to_string(), serde_json::Value::String(encoded));
+        if let Ok(debug) = serde_json::to_value(&detail) {
+            entry.insert("debug".to_string(), debug);
+        }
+        payload.insert(
+            "details".to_string(),
+            serde_json::Value::Array(vec![serde_json::Value::Object(entry)]),
+        );
+    }
+
+    let mut response = (status, Json(serde_json::Value::Object(payload))).into_response();
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        if let Some(retry_after_secs) = err.retry_after_secs() {
+            if let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+    }
+    response
 }
 
 /// Pull the raw `Authorization` header value, if present and ASCII.
@@ -3421,6 +3465,11 @@ fn build(service: Arc<RpcService>, mount_browse: bool) -> Router {
     );
     r = rpc_route!(
         r,
+        "/aos.hub.v1.IdentityService/ListMemberships",
+        list_memberships
+    );
+    r = rpc_route!(
+        r,
         "/aos.hub.v1.IdentityService/GetMembership",
         get_membership
     );
@@ -5844,5 +5893,51 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(unknown_host, StatusCode::MISDIRECTED_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn connect_error_response_emits_structured_details_and_retry_after() {
+        let rate_limited = error_response(&RpcError::rate_limited("rate limit exceeded", 19));
+        assert_eq!(rate_limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            rate_limited
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("19")
+        );
+        let bytes = axum::body::to_bytes(rate_limited.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "resource_exhausted");
+        assert_eq!(body["details"][0]["type"], "aos.hub.v1.ErrorDetail");
+        assert!(body["details"][0]["value"].as_str().is_some_and(|v| !v.is_empty()));
+        assert_eq!(body["details"][0]["debug"]["reason"], "RATE_LIMITED");
+        assert_eq!(body["details"][0]["debug"]["retryAfterSeconds"], "19");
+
+        let unavailable = error_response(&RpcError::unavailable_retry_after("try later", 7));
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            unavailable
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("7")
+        );
+
+        let stale = error_response(&RpcError::FailedPrecondition(
+            "membership resource version is stale".into(),
+        ));
+        assert_eq!(stale.status(), StatusCode::BAD_REQUEST);
+        assert!(stale.headers().get(header::RETRY_AFTER).is_none());
+        let stale_bytes = axum::body::to_bytes(stale.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let stale_body: serde_json::Value = serde_json::from_slice(&stale_bytes).unwrap();
+        assert_eq!(
+            stale_body["details"][0]["debug"]["reason"],
+            "STALE_RESOURCE_VERSION"
+        );
     }
 }
