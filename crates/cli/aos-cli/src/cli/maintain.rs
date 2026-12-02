@@ -77,6 +77,8 @@ pub enum MaintainCommand {
     Handoff(MaintainHandoffArgs),
     /// Inspect and verify dependency advisories, native inventory, and release dispositions
     Advisory(MaintainAdvisoryArgs),
+    /// Migrate legacy package recipes to `mkUpstream` or `mkGithubUpstream`
+    Migrate(MaintainMigrateArgs),
 }
 
 #[derive(Args)]
@@ -516,6 +518,45 @@ pub struct MaintainAdvisoryVerifyDispositionArgs {
     pub disposition: PathBuf,
 }
 
+#[derive(Args)]
+pub struct MaintainMigrateArgs {
+    /// Package attribute names or repository-relative `.nix` recipe paths
+    #[arg(required = true, value_name = "TARGET")]
+    pub targets: Vec<String>,
+
+    /// Write migrated recipe files atomically after verifying syntax round-trip
+    #[arg(long, conflicts_with = "check")]
+    pub write: bool,
+
+    /// Fail non-zero unless every target already uses `mkUpstream` or `mkGithubUpstream`
+    #[arg(long, conflicts_with = "write")]
+    pub check: bool,
+
+    /// Minimum risk floor written to the generated contract
+    #[arg(long, value_enum, value_name = "RISK")]
+    pub risk: Option<MaintainMigrateRisk>,
+
+    /// Explicit major or major.minor series line (for example `1` or `1.24`)
+    #[arg(long, value_name = "SERIES")]
+    pub series: Option<String>,
+
+    /// Explicit Repology advisory project name
+    #[arg(long, value_name = "PROJECT")]
+    pub repology: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum MaintainMigrateRisk {
+    /// Low-risk package
+    Low,
+    /// Standard-risk package
+    Normal,
+    /// High-risk package
+    High,
+    /// Security-critical package
+    Critical,
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser as _;
@@ -842,6 +883,45 @@ mod tests {
                 "advisory-disposition.json"
             ])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn migrate_subcommand_parses_targets_and_rejects_conflicting_modes() {
+        let cli = Cli::try_parse_from([
+            "aos",
+            "maintain",
+            "migrate",
+            "openssl",
+            "pkgs/tools/curl.nix",
+            "--write",
+            "--risk",
+            "critical",
+            "--series",
+            "4",
+            "--repology",
+            "openssl",
+        ])
+        .expect("migrate invocation should parse");
+        let Commands::Maintain(args) = cli.command else {
+            panic!("expected maintain command");
+        };
+        let Some(MaintainCommand::Migrate(migrate)) = args.command else {
+            panic!("expected migrate command");
+        };
+        assert_eq!(migrate.targets, vec!["openssl", "pkgs/tools/curl.nix"]);
+        assert!(migrate.write);
+        assert!(!migrate.check);
+        assert_eq!(migrate.risk, Some(MaintainMigrateRisk::Critical));
+        assert_eq!(migrate.series.as_deref(), Some("4"));
+        assert_eq!(migrate.repology.as_deref(), Some("openssl"));
+
+        assert!(Cli::try_parse_from(["aos", "maintain", "migrate"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "aos", "maintain", "migrate", "openssl", "--write", "--check"
+            ])
+            .is_err()
         );
     }
 }

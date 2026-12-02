@@ -1,17 +1,78 @@
 {
   lib,
   mkDerivation,
-  fetchurl,
+  mkGithubUpstream,
   gnumake,
   pkg-config,
   openssl,
 }: let
-  version = "4.2.0";
+  upstream = mkGithubUpstream {
+    unitId = "tpm2-tss-4";
+    family = "tpm2-tss";
+    stream = "4";
+    owner = "pkgs/security/tpm2-tss.nix";
+    version = "4.2.0";
+    upstreamId = "4.2.0";
+    repository = "tpm2-software/tpm2-tss";
+    provider = "github-releases";
+    repology = "tpm2-tss";
+    major = 4;
+    riskFloor = "high";
+    source = {
+      authority = "github.com";
+      path = [
+        "tpm2-software"
+        "tpm2-tss"
+        "releases"
+        "download"
+        {
+          parts = [
+            {
+              componentField = {
+                component = "main";
+                field = "comparisonVersion";
+              };
+            }
+          ];
+        }
+        {
+          parts = [
+            {literal = "tpm2-tss-";}
+            {
+              componentField = {
+                component = "main";
+                field = "comparisonVersion";
+              };
+            }
+            {literal = ".tar.gz";}
+          ];
+        }
+      ];
+      hash = "sha256-tT8MXIxM4X8FcBpBDKloj3Jco4DJvEZA6s0OrbH+oSQ=";
+    };
+  };
+  inherit (upstream) version;
 in
   mkDerivation {
     platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
+      build = [
+        {
+          abi = ["gnu"];
+          os = ["linux"];
+        }
+      ];
+      host = [
+        {
+          abi = ["gnu"];
+          cpu = ["x86_64" "aarch64"];
+          os = ["linux"];
+        }
+        {
+          abi = ["darwin"];
+          cpu = ["x86_64" "aarch64"];
+          os = ["darwin"];
+        }
+      ];
       target = [];
       role = "public-package";
     };
@@ -106,12 +167,8 @@ in
 
     inherit version;
 
-    src = fetchurl {
-      urls = [
-        "https://github.com/tpm2-software/tpm2-tss/releases/download/${version}/tpm2-tss-${version}.tar.gz"
-      ];
-      hash = "sha256-tT8MXIxM4X8FcBpBDKloj3Jco4DJvEZA6s0OrbH+oSQ=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.update;
 
     buildDeps = [gnumake pkg-config];
     runtimeDeps = [openssl];
