@@ -78,6 +78,12 @@ pub(crate) enum Provider {
     },
 }
 
+/// One private source object of a qualification run.
+///
+/// An object is Content, narinfo leaf metadata (`metadata`) or a Visibility
+/// pointer (`pointer`). A pointer has a non-narinfo key, so its verification
+/// performs no narinfo semantic reread, and it is bounded like an inline
+/// pointer. Controls without pointers keep their previous canonical bytes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ObjectPlan {
@@ -86,6 +92,47 @@ pub(crate) struct ObjectPlan {
     pub(crate) expected_sha256: String,
     pub(crate) part_size: WireInteger,
     pub(crate) metadata: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) pointer: bool,
+}
+
+impl ObjectPlan {
+    /// Returns the dependency phase this plan declares.
+    pub(crate) fn dependency_phase(&self) -> DirectDependencyPhase {
+        if self.pointer {
+            DirectDependencyPhase::Visibility
+        } else if self.metadata {
+            DirectDependencyPhase::LeafMetadata
+        } else {
+            DirectDependencyPhase::Content
+        }
+    }
+
+    /// Returns the cache-relative path whose suffix selects verification.
+    pub(crate) fn cache_path(&self) -> String {
+        let suffix = match self.dependency_phase() {
+            DirectDependencyPhase::Visibility => "pointer",
+            DirectDependencyPhase::LeafMetadata => "narinfo",
+            DirectDependencyPhase::Content => "nar",
+        };
+        format!("{}.{suffix}", self.object_id)
+    }
+
+    fn valid_size(&self) -> bool {
+        let size = self.byte_size.get();
+        let ceiling = if self.pointer {
+            MAX_DIRECT_INLINE_OBJECT_BYTES
+        } else if self.metadata {
+            aos_hub_model::storage::MAX_CACHE_NARINFO_BYTES as u64
+        } else {
+            u64::MAX
+        };
+        size > 0 && size <= ceiling && !(self.pointer && self.metadata)
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Control {
@@ -114,10 +161,7 @@ impl Control {
                     ensure!(
                         valid_direct_digest(&object.object_id)
                             && valid_direct_digest(&object.expected_sha256)
-                            && object.byte_size.get() > 0
-                            && (!object.metadata
-                                || object.byte_size.get()
-                                    <= aos_hub_model::storage::MAX_CACHE_NARINFO_BYTES as u64)
+                            && object.valid_size()
                             && ids.insert(&object.object_id),
                         "qualification object invalid"
                     );
@@ -217,6 +261,7 @@ mod tests {
                     ),
                     part_size: WireInteger::new(8 * 1024 * 1024),
                     metadata: true,
+                    pointer: false,
                 }],
             },
         };
@@ -226,5 +271,34 @@ mod tests {
                 WireInteger::new(aos_hub_model::storage::MAX_CACHE_NARINFO_BYTES as u64 + 1);
         }
         assert!(control.validate(99).is_err());
+    }
+
+    #[test]
+    fn pointer_plans_are_bounded_visibility_objects_with_unchanged_legacy_bytes() {
+        let plan = |metadata, pointer, size| ObjectPlan {
+            object_id: "dd".repeat(32),
+            expected_sha256: "ee".repeat(32),
+            byte_size: WireInteger::new(size),
+            part_size: WireInteger::new(8 * 1024 * 1024),
+            metadata,
+            pointer,
+        };
+
+        let pointer = plan(false, true, 120);
+        assert!(pointer.valid_size());
+        assert_eq!(
+            pointer.dependency_phase(),
+            DirectDependencyPhase::Visibility
+        );
+        assert!(!pointer.cache_path().ends_with(".narinfo"));
+        assert!(!plan(false, true, MAX_DIRECT_INLINE_OBJECT_BYTES + 1).valid_size());
+        assert!(!plan(true, true, 120).valid_size());
+
+        let legacy = serde_json::to_value(plan(true, false, 120)).unwrap();
+        assert!(legacy.get("pointer").is_none());
+        assert_eq!(
+            plan(true, false, 120).cache_path(),
+            format!("{}.narinfo", "dd".repeat(32))
+        );
     }
 }

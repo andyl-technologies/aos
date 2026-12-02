@@ -41,7 +41,10 @@ const counters = { signatures: 0, creates: 0, parts: 0, completes: 0, reads: 0 }
 
 // The overload profile replaces the drain checks with a timed two-publisher
 // load, so it also accepts a slower provider than the drain profile does.
-const overloadProfile = process.env.AOS_DIRECT_QUEUE_PROFILE === "overload";
+// The pointers profile is timed in the same way and shares that tolerance.
+const queueProfile = process.env.AOS_DIRECT_QUEUE_PROFILE ?? "drain";
+assert(["drain", "overload", "pointers"].includes(queueProfile), "unknown AOS_DIRECT_QUEUE_PROFILE");
+const overloadProfile = queueProfile !== "drain";
 
 function integerEnvironment(name, fallback, minimum, maximum) {
   const value = Number(process.env[name] ?? fallback);
@@ -385,6 +388,74 @@ async function run() {
     "original integrity or metadata semantic source reads absent");
 }
 
+const narinfoBody = name => Buffer.from(`StorePath: /nix/store/${"0".repeat(32)}-${name}\nURL: nar/${name}.nar\nCompression: none\nFileHash: sha256:${"0".repeat(52)}\nFileSize: 1\nNarHash: sha256:${"0".repeat(52)}\nNarSize: 1\nReferences: \n`);
+
+// Splits each shared body into its provider parts. `role` is content,
+// metadata (a narinfo) or pointer (a Visibility pointer with a non-narinfo key).
+function objectKinds(partBytes, entries) {
+  return Object.fromEntries(entries.map(([name, body, role]) => {
+    const parts = [];
+    for (let offset = 0; offset < body.length; offset += partBytes) {
+      const bytes = body.subarray(offset, Math.min(body.length, offset + partBytes));
+      parts.push({ bytes, wire: { partNumber: parts.length + 1, offset: String(offset), byteSize: String(bytes.length),
+        sha256: sha(bytes), checksum: { algorithm: "md5", value: createHash("md5").update(bytes).digest("base64") } } });
+    }
+    return [name, { body, role, parts, expectedSha256: sha(body) }];
+  }));
+}
+
+// Timed one-object runs shared by the overload and pointer profiles. Every
+// control is recorded as a row; failures are recorded and rethrown.
+function stager(rows, elapsed, kinds, partBytes) {
+  async function timedControl(publisher, kind, action, selectedRun, expiresAt) {
+    const at = elapsed();
+    try {
+      const result = await control(action, selectedRun, expiresAt);
+      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: true });
+      return result;
+    } catch (error) {
+      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: false });
+      throw error;
+    }
+  }
+
+  // A missing window end gives every control its own fresh window.
+  async function stageObject(publisher, kind, expiresAt) {
+    const { body, role, parts, expectedSha256 } = kinds[kind];
+    const selectedRun = nonce();
+    const objectId = nonce();
+    // Field order and the omitted false pointer flag match the canonical control.
+    const plan = { objectId, byteSize: String(body.length), expectedSha256, partSize: String(partBytes),
+      metadata: role === "metadata", ...(role === "pointer" ? { pointer: true } : {}) };
+    await timedControl(publisher, kind, { kind: "start", provider: { kind: "external", selector }, objects: [plan] }, selectedRun, expiresAt);
+    await timedControl(publisher, kind, { kind: "begin", objectId }, selectedRun, expiresAt);
+    const { grants } = await timedControl(publisher, kind,
+      { kind: "grant", objectId, parts: parts.map(part => part.wire) }, selectedRun, expiresAt);
+    assert.equal(grants.length, parts.length);
+
+    // The client uploads every part of one object concurrently, as B does.
+    const uploaded = await Promise.all(grants.map(async (grant, index) => {
+      const response = await provider(new Request(grant.url, { method: "PUT", body: parts[index].bytes,
+        headers: Object.fromEntries(grant.requiredHeaders.map(({ name, value }) => [name, value])) }));
+      assert.equal(response.status, 200);
+      return response.headers.get("etag");
+    }));
+    const fields = ["placementId", "placementFingerprint", "placementResourceVersion", "writeSpecVersion", "bindingId",
+      "bindingResourceVersion", "bindingWriteRevision", "profileFingerprint", "privatePolicyDigest", "checksumAlgorithm"];
+    await timedControl(publisher, kind, { kind: "report", objectId, reports: grants.map((grant, index) => ({
+      session: { sessionId: grant.sessionId, logicalFingerprint: grant.logicalFingerprint },
+      placement: Object.fromEntries(fields.map(field => [field, grant.placement[field]])),
+      operationId: digest([objectId, "report", index + 1]), grantId: grant.grantId, grantRevision: grant.grantRevision,
+      observed: { part: parts[index].wire, etag: uploaded[index] },
+    })) }, selectedRun, expiresAt);
+    // Canonical controls spell every field, including the default.
+    await timedControl(publisher, kind, { kind: "close", objectId, deferEnqueue: false }, selectedRun, expiresAt);
+    return { runId: selectedRun, objectId };
+  }
+
+  return { stageObject, timedControl };
+}
+
 // Two concurrent publishers against one isolate, shaped like the hybrid fleet.
 //
 // Publisher A runs many pipelines of small metadata objects with occasional
@@ -410,63 +481,13 @@ async function overload() {
   const elapsed = () => Date.now() - started;
 
   // Bodies are shared per kind; every object still has its own identity and key.
-  const narinfo = Buffer.from(`StorePath: /nix/store/${"0".repeat(32)}-overload\nURL: nar/overload.nar\nCompression: none\nFileHash: sha256:${"0".repeat(52)}\nFileSize: 1\nNarHash: sha256:${"0".repeat(52)}\nNarSize: 1\nReferences: \n`);
-  const kinds = Object.fromEntries([
-    ["metadata", narinfo, true], ["smallContent", randomBytes(aContentBytes), false],
-    ["largeContent", randomBytes(bContentBytes), false],
-  ].map(([name, body, metadata]) => {
-    const parts = [];
-    for (let offset = 0; offset < body.length; offset += partBytes) {
-      const bytes = body.subarray(offset, Math.min(body.length, offset + partBytes));
-      parts.push({ bytes, wire: { partNumber: parts.length + 1, offset: String(offset), byteSize: String(bytes.length),
-        sha256: sha(bytes), checksum: { algorithm: "md5", value: createHash("md5").update(bytes).digest("base64") } } });
-    }
-    return [name, { body, metadata, parts, expectedSha256: sha(body) }];
-  }));
+  const kinds = objectKinds(partBytes, [
+    ["metadata", narinfoBody("overload"), "metadata"], ["smallContent", randomBytes(aContentBytes), "content"],
+    ["largeContent", randomBytes(bContentBytes), "content"],
+  ]);
 
   const rows = [];
-  async function timedControl(publisher, kind, action, selectedRun, expiresAt) {
-    const at = elapsed();
-    try {
-      const result = await control(action, selectedRun, expiresAt);
-      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: true });
-      return result;
-    } catch (error) {
-      rows.push({ at, publisher, kind, action: action.kind, millis: elapsed() - at, ok: false });
-      throw error;
-    }
-  }
-
-  // A missing window end gives every control its own fresh window.
-  async function stageObject(publisher, kind, expiresAt) {
-    const { body, metadata, parts, expectedSha256 } = kinds[kind];
-    const selectedRun = nonce();
-    const objectId = nonce();
-    const plan = { objectId, byteSize: String(body.length), expectedSha256, partSize: String(partBytes), metadata };
-    await timedControl(publisher, kind, { kind: "start", provider: { kind: "external", selector }, objects: [plan] }, selectedRun, expiresAt);
-    await timedControl(publisher, kind, { kind: "begin", objectId }, selectedRun, expiresAt);
-    const { grants } = await timedControl(publisher, kind,
-      { kind: "grant", objectId, parts: parts.map(part => part.wire) }, selectedRun, expiresAt);
-    assert.equal(grants.length, parts.length);
-
-    // The client uploads every part of one object concurrently, as B does.
-    const uploaded = await Promise.all(grants.map(async (grant, index) => {
-      const response = await provider(new Request(grant.url, { method: "PUT", body: parts[index].bytes,
-        headers: Object.fromEntries(grant.requiredHeaders.map(({ name, value }) => [name, value])) }));
-      assert.equal(response.status, 200);
-      return response.headers.get("etag");
-    }));
-    const fields = ["placementId", "placementFingerprint", "placementResourceVersion", "writeSpecVersion", "bindingId",
-      "bindingResourceVersion", "bindingWriteRevision", "profileFingerprint", "privatePolicyDigest", "checksumAlgorithm"];
-    await timedControl(publisher, kind, { kind: "report", objectId, reports: grants.map((grant, index) => ({
-      session: { sessionId: grant.sessionId, logicalFingerprint: grant.logicalFingerprint },
-      placement: Object.fromEntries(fields.map(field => [field, grant.placement[field]])),
-      operationId: digest([objectId, "report", index + 1]), grantId: grant.grantId, grantRevision: grant.grantRevision,
-      observed: { part: parts[index].wire, etag: uploaded[index] },
-    })) }, selectedRun, expiresAt);
-    // Canonical controls spell every field, including the default.
-    await timedControl(publisher, kind, { kind: "close", objectId, deferEnqueue: false }, selectedRun, expiresAt);
-  }
+  const { stageObject } = stager(rows, elapsed, kinds, partBytes);
 
   // A completion chain passes several foreground provider acquisitions and
   // journal turns inside one fixed window, like Complete's reserve, promote
@@ -525,6 +546,96 @@ async function overload() {
   }), { mode: 0o600 });
 }
 
+// Timed Visibility pointer publication, optionally beside B-style Content.
+//
+// Only the staged mode exists here. Every pointer is its own run through the
+// isolated qualification route: start -> begin -> grant -> provider PUT ->
+// report -> close, which freezes the private stage and enqueues verification
+// on the metadata queue. It ends there: the guard Baseline, Promote and Commit
+// turns and the inline guard turn load the accepted runtime configuration,
+// which an emulated Worker cannot hold for managed R2, so neither is measured.
+async function pointers() {
+  const mode = process.env.AOS_DIRECT_POINTER_MODE ?? "staged";
+  assert.equal(mode, "staged",
+    "inline pointers need an accepted managed-R2 guard runtime, which the emulated Worker refuses");
+  const seconds = integerEnvironment("AOS_DIRECT_POINTER_SECONDS", 180, 10, 1800);
+  const pipelines = integerEnvironment("AOS_DIRECT_POINTER_PIPELINES", 16, 1, 256);
+  const pointerBytes = integerEnvironment("AOS_DIRECT_POINTER_BYTES", 120, 60, 200);
+  const contentPipelines = integerEnvironment("AOS_DIRECT_POINTER_CONTENT_PIPELINES", 0, 0, 64);
+  const contentBytes = integerEnvironment("AOS_DIRECT_POINTER_CONTENT_BYTES", 16 * 1024 * 1024, 1, 16 * 1024 * 1024);
+  const evidenceSamples = integerEnvironment("AOS_DIRECT_POINTER_EVIDENCE_SAMPLES", 32, 1, 128);
+  const partBytes = 5 * 1024 * 1024;
+  const started = Date.now();
+  const elapsed = () => Date.now() - started;
+
+  // A channel-style JSON pointer padded to the requested size.
+  const pointer = Buffer.from(JSON.stringify({ channel: "stable", release: "0".repeat(64) }));
+  const body = Buffer.concat([pointer, Buffer.alloc(Math.max(0, pointerBytes - pointer.length), 0x20)]);
+  const kinds = objectKinds(partBytes, [["pointer", body, "pointer"],
+    ...(contentPipelines ? [["largeContent", randomBytes(contentBytes), "content"]] : [])]);
+
+  const rows = [];
+  const committed = [];
+  const { stageObject } = stager(rows, elapsed, kinds, partBytes);
+
+  // One row per whole object; its controls are recorded separately.
+  async function pipeline(publisher, kind) {
+    const action = kind === "pointer" ? "pointer" : "object";
+    while (elapsed() < seconds * 1000) {
+      const at = elapsed();
+      try {
+        const run = await stageObject(publisher, kind);
+        rows.push({ at, publisher, kind, action, millis: elapsed() - at, ok: true });
+        if (kind === "pointer") committed.push(run);
+      } catch {
+        rows.push({ at, publisher, kind, action, millis: elapsed() - at, ok: false });
+        await pause(1000);
+      }
+    }
+  }
+
+  const ticker = setInterval(() => console.log(`direct_overload_tick elapsed_millis=${elapsed()}`), 1000);
+  try {
+    await Promise.all([
+      ...Array.from({ length: pipelines }, () => pipeline("P", "pointer")),
+      ...Array.from({ length: contentPipelines }, () => pipeline("B", "largeContent")),
+    ]);
+  } finally {
+    clearInterval(ticker);
+  }
+  console.log(`direct_overload_tick elapsed_millis=${elapsed()}`);
+
+  // Provider-bound evidence comes from the newest pointers' signed verification
+  // receipts, as in the drain profile; each pointer is its own run.
+  const sampled = committed.slice(-evidenceSamples);
+  const evidence = [];
+  const deadline = Date.now() + 120000;
+  for (const { runId: sampledRun, objectId } of sampled) {
+    let receipt;
+    while (!receipt && Date.now() < deadline) {
+      receipt = (await control({ kind: "inspect", objectId, afterAttempt: 0 }, sampledRun)).attempts[0]?.receipt;
+      if (!receipt) await pause(250);
+    }
+    if (!receipt) continue;
+    assert.equal(receipt.queueName, "queue-metadata");
+    assert.equal(receipt.providerAfter.maximum, capacity);
+    assert(receipt.providerAfter.peakActive <= capacity, "verification exceeded the provider request bound");
+    evidence.push({ peakProviderRequests: receipt.providerAfter.peakActive,
+      waitMillis: Number(receipt.attempt.startedAtMillis) - Number(receipt.queuedAtMillis),
+      activeMillis: Number(receipt.finishedAtMillis) - Number(receipt.attempt.startedAtMillis) });
+  }
+
+  await writeFile(join(root, "pointer-summary.json"), JSON.stringify({
+    mode, seconds, pipelines, pointerBytes: body.length, contentPipelines, contentBytes, capacity, bulkCapacity,
+    providerMillis: Number(process.env.AOS_DIRECT_QUEUE_PROVIDER_MILLIS ?? 0), linkBytesPerSecond, issuerMillis,
+    counters, rows, sampled: sampled.length, evidence,
+    scope: "controlled-external-provider-staged-pointer-development-only",
+    includes: "isolated start/begin/grant/PUT/report/close, verification enqueue and metadata-queue verification",
+    excludes: "public batch controls, Native SQL, guard Baseline/Promote/Commit, managed R2, inline guard turn",
+  }), { mode: 0o600 });
+  assert.equal(evidence.length, sampled.length, "sampled pointer verification receipts absent");
+}
+
 try {
   await runtime.ready;
   await writeFile(join(root, "ready.json"), JSON.stringify({ origin }), { mode: 0o600 });
@@ -532,7 +643,7 @@ try {
     try { await access(join(root, "hydrated")); break; } catch (error) { if (error.code !== "ENOENT") throw error; }
     await pause(25);
   }
-  await (overloadProfile ? overload() : run());
+  await ({ drain: run, overload, pointers }[queueProfile])();
 } finally {
   await runtime.dispose();
 }

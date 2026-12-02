@@ -195,7 +195,7 @@ aos_dev_cargo() {
 }
 
 aos_dev_test() {
-  [[ ${1:-} == hub-direct ]] || aos_dev_error 'test requires hub-direct [all|unit|runtime|paired|queue|stress|overload]'
+  [[ ${1:-} == hub-direct ]] || aos_dev_error 'test requires hub-direct [all|unit|runtime|paired|queue|stress|overload|pointers]'
   shift
 
   # Select only this small shell with a persistent Cargo output directory.
@@ -252,7 +252,7 @@ _aos_dev_complete() {
   elif (( COMP_CWORD == 2 )) && [[ ${COMP_WORDS[1]} == test ]]; then
     COMPREPLY=( $(compgen -W 'hub-direct' -- "$current") )
   elif (( COMP_CWORD == 3 )) && [[ ${COMP_WORDS[1]} == test && ${COMP_WORDS[2]} == hub-direct ]]; then
-    COMPREPLY=( $(compgen -W 'all unit runtime paired queue stress overload' -- "$current") )
+    COMPREPLY=( $(compgen -W 'all unit runtime paired queue stress overload pointers' -- "$current") )
   elif (( COMP_CWORD == 2 )); then
     COMPREPLY=( $(compgen -W 'aos apm apr package image container check build eval packages images containers checks builds evals ci format sources nix rust go bazel all init doctor verify-mount status usage entries intermediates builds prune compact clear' -- "$current") )
   elif (( COMP_CWORD == 3 )) && [[ ${COMP_WORDS[1]} == build || ${COMP_WORDS[1]} == run ]]; then
