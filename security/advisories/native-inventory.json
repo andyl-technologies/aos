@@ -6,7 +6,7 @@
       "version": "4.0.3",
       "kind": "nix-literal",
       "path": "pkgs/security/openssl.nix",
-      "field": "version"
+      "field": "currentVersion"
     },
     {
       "name": "sqlite",
@@ -20,7 +20,7 @@
       "version": "1.11.1",
       "kind": "nix-literal",
       "path": "pkgs/networking/libssh2.nix",
-      "field": "version",
+      "field": "currentVersion",
       "patches": [
         {
           "identity": "aos/validate-etm-packet-length",

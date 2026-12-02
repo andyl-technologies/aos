@@ -3,7 +3,7 @@
   lib,
   mkDerivation,
   aos-runtime-checks,
-  fetchurl,
+  mkGithubUpstream,
   gnumake,
   autoconf,
   automake,
@@ -15,7 +15,44 @@
   service-management,
   kernel-interface,
 }: let
-  version = "4.2.1";
+  upstream = mkGithubUpstream {
+    unitId = "audit-4";
+    family = "audit";
+    stream = "4";
+    owner = "pkgs/security/audit.nix";
+    version = "4.2.1";
+    upstreamId = "v4.2.1";
+    repository = "linux-audit/audit-userspace";
+    provider = "github-tags";
+    tagPrefix = "v";
+    repology = "audit";
+    major = 4;
+    riskFloor = "high";
+    source = {
+      authority = "github.com";
+      path = [
+        "linux-audit"
+        "audit-userspace"
+        "archive"
+        "refs"
+        "tags"
+        {
+          parts = [
+            {literal = "v";}
+            {
+              componentField = {
+                component = "main";
+                field = "comparisonVersion";
+              };
+            }
+            {literal = ".tar.gz";}
+          ];
+        }
+      ];
+      hash = "sha256-QodtGV7i3tGeX3LXZkCW7uMUkoqjatNGcZulslgY/IQ=";
+    };
+  };
+  inherit (upstream) version;
 in
   mkDerivation {
     platformSupport = {
@@ -127,12 +164,8 @@ in
     # Keep module compatibility at this release until a broader policy is reviewed.
     version = "=${version}";
 
-    src = fetchurl {
-      urls = [
-        "https://github.com/linux-audit/audit-userspace/archive/refs/tags/v${version}.tar.gz"
-      ];
-      hash = "sha256-QodtGV7i3tGeX3LXZkCW7uMUkoqjatNGcZulslgY/IQ=";
-    };
+    src = upstream.components.main.sources.source;
+    update = upstream.update;
 
     buildDeps = [gnumake autoconf automake libtool linux-headers];
     runtimeDeps = [libcap bash];

@@ -7,6 +7,7 @@ mod git;
 mod hash_refresh;
 mod inventory;
 mod materialize;
+mod migrate;
 mod mutation;
 mod readiness;
 mod remote;
@@ -355,6 +356,7 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
         Some(MaintainCommand::ObservePr(command)) => observe_pr_command(args, command).await,
         Some(MaintainCommand::Handoff(command)) => handoff_command(cli, args, command, printer),
         Some(MaintainCommand::Advisory(command)) => advisory::run(cli, args, command, printer),
+        Some(MaintainCommand::Migrate(command)) => migrate::run(cli, args, command, printer),
     }
 }
 
@@ -3766,6 +3768,7 @@ fn command_name(args: &MaintainArgs) -> &'static str {
         Some(MaintainCommand::ObservePr(_)) => "observe-pr",
         Some(MaintainCommand::Handoff(_)) => "handoff",
         Some(MaintainCommand::Advisory(command)) => advisory::command_name(command),
+        Some(MaintainCommand::Migrate(_)) => "migrate",
     }
 }
 
@@ -3794,7 +3797,8 @@ fn activity_label(args: &MaintainArgs) -> Option<&'static str> {
         | MaintainCommand::Accept(_)
         | MaintainCommand::Commit(_)
         | MaintainCommand::PreparePr(_)
-        | MaintainCommand::Handoff(_) => None,
+        | MaintainCommand::Handoff(_)
+        | MaintainCommand::Migrate(_) => None,
         MaintainCommand::Advisory(command) => advisory::activity_label(command),
     }
 }
