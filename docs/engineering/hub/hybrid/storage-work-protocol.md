@@ -197,11 +197,17 @@ empty pointers off the inline path. An external placement is written by the
 external object guard of its final key while it holds the key's gate:
 
 ```text
-settled guard record -> write lease (Put) -> provider slot
+settled guard record -> write lease (Put) -> provider slot -> current lease
   -> pending record + marker -> lease floor retained -> SigV4 PUT
 PUT  If-None-Match: * | If-Match: "<etag>", x-amz-checksum-sha256 (all signed)
 HEAD x-amz-checksum-mode: ENABLED          (resolving a refused repeat only)
 ```
+
+The first lease admits the write without holding capacity during a renewal.
+Under a deep slot queue that lease can lapse before or during the PUT, and a
+lapse after dispatch aborts the request into an unknown effect, so the guard
+takes the current lease again once the slot is held; the renewal cache
+answers it at once unless the first lease has aged out.
 
 The guard refuses while the key has a pending object turn, observation,
 copy, OCI or mirror owner, an active stage session, or an OCI or mirror
