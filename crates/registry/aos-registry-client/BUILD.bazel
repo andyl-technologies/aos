@@ -1,0 +1,72 @@
+load("@aos_runtime_tools//:tools.bzl", "TEST_TOOLS_PATH")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-registry-client",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Native registry acquisition, verified catalog reads, trust pins, and provenance verification",
+)
+
+COMMON_DEPS = [
+    "//crates/artifacts/aos-nar:aos_nar",
+    "//crates/core/aos-core:aos_core",
+    "//crates/hub/aos-hub-client:aos_hub_client",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+    "//crates/transfer/aos-transfer:aos_transfer",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:base64",
+    "@aos_crates//:flate2",
+    "@aos_crates//:futures-util",
+    "@aos_crates//:git2",
+    "@aos_crates//:hex",
+    "@aos_crates//:libc",
+    "@aos_crates//:rand",
+    "@aos_crates//:reqwest",
+    "@aos_crates//:rustix",
+    "@aos_crates//:semver",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha1",
+    "@aos_crates//:sha2",
+    "@aos_crates//:ssh-key",
+    "@aos_crates//:tempfile",
+    "@aos_crates//:thiserror",
+    "@aos_crates//:tokio",
+    "@aos_crates//:toml",
+    "@aos_crates//:url",
+    "@aos_crates//:zstd",
+]
+
+rust_library(
+    name = "aos_registry_client",
+    crate_name = "aos_registry_client",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS,
+)
+
+rust_library(
+    name = "aos_registry_client_test_support",
+    crate_name = "aos_registry_client",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["test-support"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + ["@aos_crates//:ed25519-dalek"],
+)
+
+rust_test(
+    name = "aos_registry_client_test",
+    crate = ":aos_registry_client",
+    env = {"PATH": TEST_TOOLS_PATH},
+    deps = ["@aos_crates//:ed25519-dalek"],
+)

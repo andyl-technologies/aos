@@ -1,0 +1,36 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-systemd-client",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Async D-Bus client for systemd unit management",
+)
+
+rust_library(
+    name = "aos_systemd_client",
+    crate_name = "aos_systemd_client",
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = ["Cargo.toml"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "@aos_crates//:anyhow",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:serde",
+        "@aos_crates//:thiserror",
+        "@aos_crates//:tokio",
+        "@aos_crates//:tracing",
+        "@aos_crates//:zbus",
+    ],
+)
+
+rust_test(
+    name = "aos_systemd_client_test",
+    crate = ":aos_systemd_client",
+)

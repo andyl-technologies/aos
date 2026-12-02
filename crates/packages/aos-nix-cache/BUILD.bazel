@@ -1,0 +1,49 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-nix-cache",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Binary cache push, pull, prefetch, and backend clients",
+)
+
+rust_library(
+    name = "aos_nix_cache",
+    crate_name = "aos_nix_cache",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/cli/aos-cli-ui:aos_cli_ui",
+        "//crates/hub/aos-hub-api:aos_hub_api",
+        "//crates/nix/aos-nix:aos_nix",
+        "//crates/transfer/aos-transfer:aos_transfer",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:console",
+        "@aos_crates//:futures",
+        "@aos_crates//:hex",
+        "@aos_crates//:indicatif",
+        "@aos_crates//:regex",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:tokio",
+        "@aos_crates//:tokio-util",
+        "@aos_crates//:url",
+        "@aos_crates//:zstd",
+    ],
+)
+
+rust_test(
+    name = "aos_nix_cache_test",
+    crate = ":aos_nix_cache",
+)

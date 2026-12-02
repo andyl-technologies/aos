@@ -57,6 +57,14 @@ class RenderCargoDepsTests(unittest.TestCase):
             found = render_cargo_deps.find_vendored_crate_dir(vendor, "serde-1.0.228")
             self.assertEqual(found, crate_dir)
 
+    def test_rewrite_bazel_text_rewrites_build_metadata_crate_labels(self):
+        sample = 'deps = ["@aos_crates__libgit2-sys-0.18.8-1.9.7//:libgit2_sys"]\n'
+        rewritten = render_cargo_deps.rewrite_bazel_text(sample, "aos_crates", None)
+        self.assertEqual(
+            rewritten,
+            'deps = ["//crates/libgit2-sys-0.18.8-1.9.7:libgit2_sys"]\n',
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
