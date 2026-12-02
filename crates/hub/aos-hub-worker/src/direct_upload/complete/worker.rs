@@ -133,6 +133,8 @@ impl Runtime for WorkerRuntime<'_> {
             )
             .await?;
         }
+        // Schedule bounded post-settlement DO cleanup after receipt replay grace.
+        let _ = storage::call(self.env, &item.ready.admission, Operation::MarkSettled).await;
         Ok(())
     }
 }

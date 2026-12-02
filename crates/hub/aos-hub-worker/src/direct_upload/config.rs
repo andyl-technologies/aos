@@ -26,6 +26,7 @@ struct AcceptanceInput {
     trusted_public_key: String,
     source: &'static str,
     version: String,
+    allow_in_flight_grace: bool,
 }
 
 impl AcceptanceInput {
@@ -37,12 +38,22 @@ impl AcceptanceInput {
         );
         let artifact: DirectWorkerQualificationArtifact = serde_json::from_str(&self.raw)
             .map_err(|_| anyhow::anyhow!("direct qualification artifact malformed"))?;
-        artifact.verify(
-            &self.deployment,
-            &self.public_origin,
-            &self.trusted_public_key,
-            now,
-        )?;
+        if self.allow_in_flight_grace {
+            artifact.verify_in_flight_grace(
+                &self.deployment,
+                &self.public_origin,
+                &self.trusted_public_key,
+                now,
+                super::acceptance_window::AcceptedProducerWindow::IN_FLIGHT_ROTATION_GRACE_SECONDS,
+            )?;
+        } else {
+            artifact.verify(
+                &self.deployment,
+                &self.public_origin,
+                &self.trusted_public_key,
+                now,
+            )?;
+        }
         artifact.verify_runtime_identity(self.source, &self.version)?;
         Ok(Rc::new(artifact))
     }
@@ -61,6 +72,7 @@ pub(crate) struct QualifiedConfig {
     /// Exact independently verified prerequisite measurement commitment.
     pub(crate) acceptance_evidence: String,
     acceptance_window: super::acceptance_window::AcceptedProducerWindow,
+    in_flight_grace: bool,
     pub(crate) runtime: DirectRuntimeQualification,
     pub(crate) clock_qualification: String,
     pub(crate) uncertainty: u64,
@@ -70,15 +82,27 @@ pub(crate) struct QualifiedConfig {
 }
 
 impl QualifiedConfig {
+    /// Loads the qualified acceptance strictly within its signed `valid_until`
+    /// producer window. Required for new `BeginBatch` admissions.
     pub(crate) async fn load(env: &Env) -> Result<Self> {
         super::observation::timed(
             super::observation::TimingPhase::Qualification,
-            Self::load_inner(env),
+            Self::load_inner(env, false),
         )
         .await
     }
 
-    async fn load_inner(env: &Env) -> Result<Self> {
+    /// Loads the qualified acceptance for already-admitted in-flight sessions,
+    /// permitting the bounded rotation grace window past `valid_until`.
+    pub(crate) async fn load_for_in_flight(env: &Env) -> Result<Self> {
+        super::observation::timed(
+            super::observation::TimingPhase::Qualification,
+            Self::load_inner(env, true),
+        )
+        .await
+    }
+
+    async fn load_inner(env: &Env, allow_in_flight_grace: bool) -> Result<Self> {
         let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
         let source = option_env!("AOS_HUB_WORKER_SOURCE_DIGEST")
             .filter(|source| valid_direct_digest(source))
@@ -103,6 +127,7 @@ impl QualifiedConfig {
                 .to_string(),
             source,
             version,
+            allow_in_flight_grace,
         };
         let artifact = crate::validated_cache::reuse_validated(&VERIFIED, accepted, |accepted| {
             accepted.verify(now)
@@ -116,7 +141,11 @@ impl QualifiedConfig {
             facts.valid_until.get(),
             facts.clock.uncertainty_seconds.get(),
         )?;
-        acceptance_window.latest_now(now)?;
+        if allow_in_flight_grace {
+            acceptance_window.latest_now_in_flight(now)?;
+        } else {
+            acceptance_window.latest_now(now)?;
+        }
 
         ensure!(
             matches!(
@@ -190,6 +219,7 @@ impl QualifiedConfig {
         Ok(Self {
             acceptance_evidence: artifact.evidence_sha256.clone(),
             acceptance_window,
+            in_flight_grace: allow_in_flight_grace,
             clock_qualification: facts.clock_policy.commitment()?,
             uncertainty: facts.clock.uncertainty_seconds.get(),
             runtime: facts.runtime.clone(),
@@ -204,8 +234,12 @@ impl QualifiedConfig {
     }
 
     pub(crate) fn latest_now(&self) -> Result<u64> {
-        self.acceptance_window
-            .latest_now(u64::try_from(aos_hub_model::clock::now_unix_secs())?)
+        let now = u64::try_from(aos_hub_model::clock::now_unix_secs())?;
+        if self.in_flight_grace {
+            self.acceptance_window.latest_now_in_flight(now)
+        } else {
+            self.acceptance_window.latest_now(now)
+        }
     }
 
     pub(crate) async fn protected(

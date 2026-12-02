@@ -27,6 +27,7 @@ pub(crate) mod conformance;
 pub(crate) const BINDING: &str = "HYBRID_DIRECT_UPLOAD";
 const SIGNATURE: &str = "x-aos-direct-journal-signature";
 const DOMAIN: &[u8] = b"aos.direct-upload.durable-journal.v1\0";
+const CLEANUP_AT: &str = "cleanup-at/v1";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +72,7 @@ pub(crate) enum Operation {
     },
     ReadAbort,
     ReadOriginal,
+    MarkSettled,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,6 +139,36 @@ impl DurableObject for HybridDirectUpload {
             }
         }
     }
+
+    async fn alarm(&self) -> worker::Result<Response> {
+        let _gate = self.gate.lock().await;
+        let storage = self.state.storage();
+        let cleanup_at = match read::<WireInteger>(&storage, CLEANUP_AT).await {
+            Ok(value) => value.map(WireInteger::get),
+            Err(_) => None,
+        };
+        let admission_expires_at =
+            match read::<DirectUploadAdmission>(&storage, "admission/v1").await {
+                Ok(value) => value.map(|admission| admission.expires_at.get()),
+                Err(_) => None,
+            };
+        let Ok(now) = u64::try_from(aos_hub_model::clock::now_unix_secs()) else {
+            return Response::error("direct upload cleanup clock unavailable", 500);
+        };
+        match journal::evaluate_cleanup_alarm(now, cleanup_at, admission_expires_at) {
+            journal::CleanupAlarmAction::Ignore => Response::ok("ignored"),
+            journal::CleanupAlarmAction::Reschedule { delay_seconds } => {
+                storage
+                    .set_alarm(std::time::Duration::from_secs(delay_seconds))
+                    .await?;
+                Response::ok("rescheduled")
+            }
+            journal::CleanupAlarmAction::DeleteAll => {
+                storage.delete_all().await?;
+                Response::ok("cleaned")
+            }
+        }
+    }
 }
 
 impl HybridDirectUpload {
@@ -178,10 +210,22 @@ impl HybridDirectUpload {
         .await?;
         let storage = self.state.storage();
         let mut pending = turn::Turn::new(&storage, now).await?;
-        let result = self.apply(&mut pending, &deployment, message).await;
+        let effective_now = pending.effective_now();
+        let mut alarm_deadline = None;
+        let result = self
+            .apply(&mut pending, &deployment, message, &mut alarm_deadline)
+            .await;
         // A refused turn still retains its observed clock floor. No staged
         // effect records become visible unless the complete turn succeeds.
         pending.commit(result.is_ok()).await?;
+        if result.is_ok() {
+            if let Some(deadline) = alarm_deadline {
+                let delay = journal::cleanup_alarm_delay(effective_now, deadline);
+                storage
+                    .set_alarm(std::time::Duration::from_secs(delay))
+                    .await?;
+            }
+        }
         result
     }
 
@@ -190,7 +234,9 @@ impl HybridDirectUpload {
         pending: &mut turn::Turn<'_>,
         deployment: &str,
         message: JournalRequest,
+        alarm_deadline: &mut Option<u64>,
     ) -> Result<Reply> {
+        let effective_now = pending.effective_now();
         let original: Option<DirectUploadAdmission> = pending.read("admission/v1").await?;
         if let Some(original) = original {
             ensure!(
@@ -203,10 +249,19 @@ impl HybridDirectUpload {
                 "direct original admission absent"
             );
             pending.write("admission/v1", &message.admission)?;
+            let deadline = journal::abandoned_cleanup_at(message.admission.expires_at.get());
+            pending.write(CLEANUP_AT, &WireInteger::new(deadline))?;
+            *alarm_deadline = Some(deadline);
         }
         let admission = &message.admission;
         match message.operation {
             Operation::Admit => Ok(Reply::Acknowledged),
+            Operation::MarkSettled => {
+                let deadline = journal::terminal_cleanup_at(effective_now);
+                pending.write(CLEANUP_AT, &WireInteger::new(deadline))?;
+                *alarm_deadline = Some(deadline);
+                Ok(Reply::Acknowledged)
+            }
             Operation::Begin { effect, nonce } => {
                 let key = effect_key(&effect.operation_id)?;
                 let original = pending.read(&key).await?.unwrap_or_else(|| effect.clone());
@@ -256,6 +311,10 @@ impl HybridDirectUpload {
                     ensure!(original == abort, "direct retained Abort changed");
                 } else {
                     pending.write("abort/v1", &abort)?;
+                    let deadline = journal::abandoned_cleanup_at(admission.expires_at.get())
+                        .max(journal::terminal_cleanup_at(effective_now));
+                    pending.write(CLEANUP_AT, &WireInteger::new(deadline))?;
+                    *alarm_deadline = Some(deadline);
                 }
                 Ok(Reply::Acknowledged)
             }
