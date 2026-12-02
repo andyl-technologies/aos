@@ -6,10 +6,11 @@
 
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{
+    idempotency_key, spawn_workflow_task as spawn_local, watch_draft, PendingPlan,
+};
 use crate::transport::ApiClient;
 
 use super::organization_scope::surface_authorization_scope;
@@ -39,6 +40,7 @@ pub(super) fn PlacementPolicyPanel(
                 .await
         }
     });
+    let can_manage = client.allows("placement.manage");
     let view_client = client.clone();
     let view_surface = surface.clone();
 
@@ -54,7 +56,9 @@ pub(super) fn PlacementPolicyPanel(
                     }
                 }) }}
             </Suspense>
-            <PolicyMutationForm client=client surface=surface policy=None/>
+            {can_manage.then(|| view! {
+                <PolicyMutationForm client=client surface=surface policy=None current_spec=None/>
+            })}
         </section>
     }
 }
@@ -65,6 +69,7 @@ fn PolicyCard(
     surface: aos_hub_api::SurfaceRef,
     policy: aos_hub_api::PlacementPolicy,
 ) -> impl IntoView {
+    let can_manage = client.allows("placement.manage");
     let revisions_client = client.clone();
     let revisions_surface = surface.clone();
     let policy_id = policy.stable_id.clone();
@@ -87,9 +92,110 @@ fn PolicyCard(
                 .await
         }
     });
+    let card_client = client.clone();
+    let card_surface = surface.clone();
+    let card_policy = policy.clone();
 
     view! {
-        <details class="binding-card"><summary><div><span class="resource-kind">{policy.kind.clone()}</span><h3>{policy.name.clone()}</h3><code>{policy.stable_id.clone()}</code></div><StatusBadge state=format!("revision {}", policy.current_revision) positive=true/></summary><div class="binding-details"><div class="resource-identity"><div><span>"Current digest"</span><HashValue value=policy.current_content_digest.clone()/></div><div><span>"Version"</span><code>{policy.resource_version.clone()}</code></div></div><Suspense fallback=move || view! { <p class="loading-row">"Loading policy revisions…"</p> }>{move || Suspend::new(async move { match revisions.await.as_ref() { Ok(revisions) => view! { <div class="compact-list">{revisions.iter().map(|revision| view! { <div class="compact-list-row"><div><strong>{format!("Revision {}", revision.revision)}</strong><HashValue value=revision.content_digest.clone()/><span>{format!("created by {}", revision.created_by)}</span></div></div> }).collect_view()}</div> }.into_any(), Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } })}</Suspense><div class="subworkflow-grid"><PolicyMutationForm client=client.clone() surface=surface.clone() policy=Some(policy.clone())/><PolicyTest client=client surface=surface policy=policy/></div></div></details>
+        <details class="binding-card">
+            <summary>
+                <div>
+                    <span class="resource-kind">{policy.kind.clone()}</span>
+                    <h3>{policy.name.clone()}</h3>
+                    <code>{policy.stable_id.clone()}</code>
+                </div>
+                <StatusBadge state=format!("revision {}", policy.current_revision) positive=true/>
+            </summary>
+            <div class="binding-details">
+                <div class="resource-identity">
+                    <div><span>"Current digest"</span><HashValue value=policy.current_content_digest.clone()/></div>
+                    <div><span>"Version"</span><code>{policy.resource_version.clone()}</code></div>
+                </div>
+                <Suspense fallback=move || view! { <p class="loading-row">"Loading policy revisions…"</p> }>
+                    {move || {
+                        let client = card_client.clone();
+                        let surface = card_surface.clone();
+                        let policy = card_policy.clone();
+                        Suspend::new(async move {
+                            match revisions.await.as_ref() {
+                                Ok(revisions) => {
+                                    let current_spec = revisions
+                                        .iter()
+                                        .find(|rev| rev.revision == policy.current_revision)
+                                        .or_else(|| revisions.last())
+                                        .and_then(|rev| rev.spec.clone());
+                                    view! {
+                                        <div class="compact-list">
+                                            {revisions.iter().map(|revision| view! {
+                                                <div class="compact-list-row">
+                                                    <div>
+                                                        <strong>{format!("Revision {}", revision.revision)}</strong>
+                                                        <HashValue value=revision.content_digest.clone()/>
+                                                        <span>{format!("created by {}", revision.created_by)}</span>
+                                                    </div>
+                                                </div>
+                                            }).collect_view()}
+                                        </div>
+                                        <div class="subworkflow-grid">
+                                            {can_manage.then(|| view! {
+                                                <PolicyMutationForm
+                                                    client=client.clone()
+                                                    surface=surface.clone()
+                                                    policy=Some(policy.clone())
+                                                    current_spec=current_spec
+                                                />
+                                            })}
+                                            <PolicyTest client=client surface=surface policy=policy/>
+                                        </div>
+                                    }
+                                    .into_any()
+                                }
+                                Err(failure) => view! {
+                                    <InlineError detail=failure.to_string()/>
+                                    <div class="subworkflow-grid">
+                                        {can_manage.then(|| view! {
+                                            <PolicyMutationForm
+                                                client=client.clone()
+                                                surface=surface.clone()
+                                                policy=Some(policy.clone())
+                                                current_spec=None
+                                            />
+                                        })}
+                                        <PolicyTest client=client surface=surface policy=policy/>
+                                    </div>
+                                }
+                                .into_any(),
+                            }
+                        })
+                    }}
+                </Suspense>
+            </div>
+        </details>
+    }
+}
+
+const RETRY_CONDITION_OPTIONS: &[(&str, &str)] = &[
+    ("connect-failure", "Connect failure"),
+    ("timeout-before-headers", "Timeout before headers"),
+    ("origin-429", "Origin 429 (rate limited)"),
+    ("origin-502", "Origin 502 (bad gateway)"),
+    ("origin-503", "Origin 503 (service unavailable)"),
+    ("origin-504", "Origin 504 (gateway timeout)"),
+    ("presence-mismatch", "Presence mismatch"),
+    ("verified-corruption", "Verified corruption"),
+];
+
+fn retry_condition_name(value: i32) -> Option<&'static str> {
+    match aos_hub_api::PolicyRetryCondition::try_from(value).ok()? {
+        aos_hub_api::PolicyRetryCondition::ConnectFailure => Some("connect-failure"),
+        aos_hub_api::PolicyRetryCondition::TimeoutBeforeHeaders => Some("timeout-before-headers"),
+        aos_hub_api::PolicyRetryCondition::Origin429 => Some("origin-429"),
+        aos_hub_api::PolicyRetryCondition::Origin502 => Some("origin-502"),
+        aos_hub_api::PolicyRetryCondition::Origin503 => Some("origin-503"),
+        aos_hub_api::PolicyRetryCondition::Origin504 => Some("origin-504"),
+        aos_hub_api::PolicyRetryCondition::PresenceMismatch => Some("presence-mismatch"),
+        aos_hub_api::PolicyRetryCondition::VerifiedCorruption => Some("verified-corruption"),
+        aos_hub_api::PolicyRetryCondition::Unspecified => None,
     }
 }
 
@@ -107,9 +213,14 @@ struct PolicySignals {
 }
 
 impl PolicySignals {
-    fn new(kind: String) -> Self {
+    fn from_existing(
+        kind: String,
+        spec: Option<&aos_hub_api::PlacementPolicyRevisionSpec>,
+    ) -> Self {
+        use aos_hub_api::placement_policy_revision_spec::Selector;
+
         let kind = kind.replace('_', "-");
-        Self {
+        let signals = Self {
             kind: RwSignal::new(if kind.is_empty() {
                 "ordered-failover".to_string()
             } else {
@@ -126,7 +237,84 @@ impl PolicySignals {
                 "connect-failure\ntimeout-before-headers\norigin-502\norigin-503\norigin-504"
                     .to_string(),
             ),
+        };
+        if let Some(spec) = spec {
+            match spec.selector.as_ref() {
+                Some(Selector::OrderedFailover(value)) => {
+                    signals.kind.set("ordered-failover".to_string());
+                    let names = value
+                        .replica_groups
+                        .iter()
+                        .flat_map(|group| group.placement_names.iter().cloned())
+                        .collect::<Vec<_>>();
+                    signals.members.set(names.join("\n"));
+                }
+                Some(Selector::LocalThenRemote(value)) => {
+                    signals.kind.set("local-then-remote".to_string());
+                    let mut local = Vec::new();
+                    let mut remote = Vec::new();
+                    for group in &value.replica_groups {
+                        if group.access_class == aos_hub_api::AccessClass::Local as i32 {
+                            local.extend(group.placement_names.iter().cloned());
+                        } else {
+                            remote.extend(group.placement_names.iter().cloned());
+                        }
+                    }
+                    signals.local.set(local.join("\n"));
+                    signals.remote.set(remote.join("\n"));
+                    if let Some(boundary) = &value.local_boundary {
+                        signals
+                            .boundary
+                            .set(format!("{}@{}", boundary.boundary_id, boundary.revision));
+                    }
+                    signals
+                        .allow_remote_fallback
+                        .set(value.allow_remote_fallback);
+                }
+                Some(Selector::HashPartition(value)) => {
+                    signals.kind.set("hash-partition".to_string());
+                    let range_lines = value
+                        .ranges
+                        .iter()
+                        .filter_map(|group| {
+                            let bounds = group.hash_range.as_ref()?;
+                            Some(format!(
+                                "{}-{}={}",
+                                bounds.start,
+                                bounds.end,
+                                group.placement_names.join(",")
+                            ))
+                        })
+                        .collect::<Vec<_>>();
+                    signals.ranges.set(range_lines.join("\n"));
+                    signals
+                        .fallback
+                        .set(value.complete_fallback_placements.join("\n"));
+                }
+                None => {}
+            }
+            if let Some(contract) = &spec.failure_contract {
+                let conditions = contract
+                    .retry_on
+                    .iter()
+                    .filter_map(|value| retry_condition_name(*value))
+                    .collect::<Vec<_>>();
+                signals.retry_on.set(conditions.join("\n"));
+            }
         }
+        signals
+    }
+
+    fn observe(self) {
+        let _ = self.kind.get();
+        let _ = self.members.get();
+        let _ = self.local.get();
+        let _ = self.remote.get();
+        let _ = self.boundary.get();
+        let _ = self.ranges.get();
+        let _ = self.fallback.get();
+        let _ = self.allow_remote_fallback.get();
+        let _ = self.retry_on.get();
     }
 }
 
@@ -135,6 +323,7 @@ fn PolicyMutationForm(
     client: ApiClient,
     surface: aos_hub_api::SurfaceRef,
     policy: Option<aos_hub_api::PlacementPolicy>,
+    current_spec: Option<aos_hub_api::PlacementPolicyRevisionSpec>,
 ) -> impl IntoView {
     let choices_client = client.clone();
     let choices_surface = surface.clone();
@@ -150,9 +339,18 @@ fn PolicyMutationForm(
                 let client = client.clone();
                 let surface = surface.clone();
                 let policy = policy.clone();
+                let current_spec = current_spec.clone();
                 Suspend::new(async move {
                     match choices.await.as_ref() {
-                        Ok(choices) => view! { <PolicyMutationFormEditor client=client surface=surface policy=policy choices=choices.clone()/> }.into_any(),
+                        Ok(choices) => view! {
+                            <PolicyMutationFormEditor
+                                client=client
+                                surface=surface
+                                policy=policy
+                                current_spec=current_spec
+                                choices=choices.clone()
+                            />
+                        }.into_any(),
                         Err(detail) => view! { <section class="subworkflow"><InlineError detail=detail.clone()/></section> }.into_any(),
                     }
                 })
@@ -205,6 +403,7 @@ fn PolicyMutationFormEditor(
     client: ApiClient,
     surface: aos_hub_api::SurfaceRef,
     policy: Option<aos_hub_api::PlacementPolicy>,
+    current_spec: Option<aos_hub_api::PlacementPolicyRevisionSpec>,
     choices: PolicyChoices,
 ) -> impl IntoView {
     let policy_id = RwSignal::new(
@@ -219,11 +418,12 @@ fn PolicyMutationFormEditor(
             .map(|value| value.name.clone())
             .unwrap_or_default(),
     );
-    let signals = PolicySignals::new(
+    let signals = PolicySignals::from_existing(
         policy
             .as_ref()
             .map(|value| value.kind.clone())
             .unwrap_or_default(),
+        current_spec.as_ref(),
     );
     let expected_version = policy
         .as_ref()
@@ -233,6 +433,15 @@ fn PolicyMutationFormEditor(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = policy_id.get();
+            let _ = name.get();
+            signals.observe();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
@@ -265,7 +474,7 @@ fn PolicyMutationFormEditor(
         } else {
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_CREATE_PLACEMENT_POLICY_PATH
         };
-        plan(
+        plan_with_epoch(
             plan_client.clone(),
             path,
             request,
@@ -273,6 +482,7 @@ fn PolicyMutationFormEditor(
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let apply_path = if revising {
@@ -317,7 +527,23 @@ fn PolicyFields(signals: PolicySignals, choices: PolicyChoices) -> impl IntoView
             "hash-partition" => view! { <label class="full-field"><span>"Hash ranges"</span><textarea required placeholder="0-32768=primary,replica" prop:value=move || signals.ranges.get() on:input=move |event| signals.ranges.set(event_target_value(&event))></textarea><small>"One range per line. Placement names must come from the inventory below."</small></label><fieldset class="full-field"><legend>"Complete fallback placements"</legend>{placements.iter().map(|placement| { let name = placement.name.clone(); let selected_name = name.clone(); view! { <label class="checkbox-field"><input type="checkbox" prop:checked=move || has_line(&signals.fallback.get(), &selected_name) on:change=move |event| set_line(signals.fallback, &name, event_target_checked(&event))/><span>{placement.name.clone()}</span></label> } }).collect_view()}</fieldset> }.into_any(),
             _ => ().into_any(),
         }}
-        <label class="full-field"><span>"Retry conditions (one per line)"</span><textarea prop:value=move || signals.retry_on.get() on:input=move |event| signals.retry_on.set(event_target_value(&event))></textarea></label>
+        <fieldset class="full-field">
+            <legend>"Retry conditions"</legend>
+            {RETRY_CONDITION_OPTIONS.iter().map(|(value, label)| {
+                let value = *value;
+                let label = *label;
+                view! {
+                    <label class="checkbox-field">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || has_line(&signals.retry_on.get(), value)
+                            on:change=move |event| set_line(signals.retry_on, value, event_target_checked(&event))
+                        />
+                        <span>{label}</span>
+                    </label>
+                }
+            }).collect_view()}
+        </fieldset>
     }
 }
 
@@ -536,11 +762,22 @@ pub(super) fn PlacementEquivalencePanel(
                 .await
         }
     });
+    let can_manage = client.allows("placement.manage");
     let view_client = client.clone();
     let view_surface = surface.clone();
 
     view! {
-        <section class="panel resource-panel"><div class="section-heading"><div><p class="section-kicker">"Migration evidence"</p><h2>"Placement equivalence"<HelpTooltip term="Placement equivalence" summary="Equivalence is confirmed from exact placement revisions and retained as explicit evidence for safe topology changes."/></h2></div></div><Suspense fallback=move || view! { <p class="loading-row">"Loading equivalence evidence…"</p> }>{move || { let client = view_client.clone(); Suspend::new(async move { match equivalences.await.as_ref() { Ok(equivalences) if equivalences.is_empty() => view! { <p class="muted">"No confirmed placement equivalences."</p> }.into_any(), Ok(equivalences) => view! { <div class="compact-list">{equivalences.iter().cloned().map(|equivalence| view! { <EquivalenceRow client=client.clone() equivalence=equivalence/> }).collect_view()}</div> }.into_any(), Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense><Suspense fallback=move || view! { <p class="loading-row">"Loading placement revisions…"</p> }>{move || { let client = client.clone(); let surface = view_surface.clone(); Suspend::new(async move { match placements.await.as_ref() { Ok(placements) => view! { <EquivalenceCreate client=client surface=surface placements=placements.clone()/> }.into_any(), Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense></section>
+        <section class="panel resource-panel">
+            <div class="section-heading"><div><p class="section-kicker">"Migration evidence"</p><h2>"Placement equivalence"<HelpTooltip term="Placement equivalence" summary="Equivalence is confirmed from exact placement revisions and retained as explicit evidence for safe topology changes."/></h2></div></div>
+            <Suspense fallback=move || view! { <p class="loading-row">"Loading equivalence evidence…"</p> }>
+                {move || { let client = view_client.clone(); Suspend::new(async move { match equivalences.await.as_ref() { Ok(equivalences) if equivalences.is_empty() => view! { <p class="muted">"No confirmed placement equivalences."</p> }.into_any(), Ok(equivalences) => view! { <div class="compact-list">{equivalences.iter().cloned().map(|equivalence| view! { <EquivalenceRow client=client.clone() equivalence=equivalence/> }).collect_view()}</div> }.into_any(), Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}
+            </Suspense>
+            {can_manage.then(|| view! {
+                <Suspense fallback=move || view! { <p class="loading-row">"Loading placement revisions…"</p> }>
+                    {move || { let client = client.clone(); let surface = view_surface.clone(); Suspend::new(async move { match placements.await.as_ref() { Ok(placements) => view! { <EquivalenceCreate client=client surface=surface placements=placements.clone()/> }.into_any(), Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}
+                </Suspense>
+            })}
+        </section>
     }
 }
 
@@ -559,6 +796,14 @@ fn EquivalenceCreate(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = placement_a.get();
+            let _ = placement_b.get();
+        },
+        pending,
+        error,
+    );
     let request_placements = placements.clone();
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
@@ -591,7 +836,7 @@ fn EquivalenceCreate(
             idempotency_key: idempotency_key.clone(),
             expected_resource_version: format!("{a_version}|{b_version}"),
         };
-        plan(
+        plan_with_epoch(
             plan_client.clone(),
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_CONFIRM_PLACEMENT_EQUIVALENCE_PATH,
             request,
@@ -599,6 +844,7 @@ fn EquivalenceCreate(
             pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
     let on_apply = apply(
@@ -616,6 +862,7 @@ fn EquivalenceRow(
     client: ApiClient,
     equivalence: aos_hub_api::PlacementEquivalence,
 ) -> impl IntoView {
+    let can_manage = client.allows("placement.manage");
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -627,7 +874,7 @@ fn EquivalenceRow(
     let idempotency = request.idempotency_key.clone();
     let plan_client = client.clone();
     let on_plan = move |_| {
-        plan(
+        plan_with_epoch(
             plan_client.clone(),
             aos_hub_api::TOPOLOGY_SERVICE_PLAN_DELETE_PLACEMENT_EQUIVALENCE_PATH,
             request.clone(),
@@ -635,6 +882,7 @@ fn EquivalenceRow(
             pending,
             error,
             busy,
+            None,
         )
     };
     let on_apply = apply(
@@ -644,7 +892,18 @@ fn EquivalenceRow(
         error,
         busy,
     );
-    view! { <div class="revision-card"><div class="compact-list-row"><div><strong>{format!("{} ↔ {}", equivalence.placement_a, equivalence.placement_b)}</strong><HashValue value=equivalence.evidence_digest/></div><StatusBadge state=equivalence.state positive=true/><button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review removal"</button></div><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></div> }
+    view! {
+        <div class="revision-card">
+            <div class="compact-list-row">
+                <div><strong>{format!("{} ↔ {}", equivalence.placement_a, equivalence.placement_b)}</strong><HashValue value=equivalence.evidence_digest/></div>
+                <StatusBadge state=equivalence.state positive=true/>
+                {can_manage.then(|| view! {
+                    <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review removal"</button>
+                })}
+            </div>
+            <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+        </div>
+    }
 }
 
 #[component]
@@ -657,7 +916,8 @@ fn PlanReview(
     view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} }
 }
 
-fn plan<Req: serde::Serialize + 'static>(
+#[allow(clippy::too_many_arguments)]
+fn plan_with_epoch<Req: serde::Serialize + 'static>(
     client: ApiClient,
     path: &'static str,
     request: Req,
@@ -665,7 +925,9 @@ fn plan<Req: serde::Serialize + 'static>(
     pending: RwSignal<Option<PendingPlan>>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    draft_epoch: Option<RwSignal<u64>>,
 ) {
+    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
     busy.set(true);
     error.set(None);
     spawn_local(async move {
@@ -674,9 +936,14 @@ fn plan<Req: serde::Serialize + 'static>(
             .await
             .map_err(|failure| failure.to_string())
             .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-        match result {
-            Ok(reviewed) => pending.set(Some(reviewed)),
-            Err(detail) => error.set(Some(detail)),
+        let is_current = draft_epoch
+            .zip(planned_epoch)
+            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
+        if is_current {
+            match result {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
         }
         busy.set(false);
     });

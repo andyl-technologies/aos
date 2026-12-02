@@ -2,6 +2,7 @@
 
 use aos_hub_api::direct_upload::DirectCapabilitiesTarget;
 use aos_hub_api::*;
+use leptos::prelude::*;
 use web_sys::File;
 
 use crate::direct_upload_model::operation_id;
@@ -10,7 +11,9 @@ use crate::publication_upload_model::{
     ValidatedInventory,
 };
 use crate::transport::ApiClient;
-use crate::workflows::cache_objects::direct::{checkpoint::Checkpoint, upload_target};
+use crate::workflows::cache_objects::direct::{
+    checkpoint::Checkpoint, upload_target, UploadProgress,
+};
 
 /// Begins or resumes the original publication using authenticated server policy.
 ///
@@ -163,6 +166,7 @@ pub(super) async fn upload(
     value: &RegistryPublication,
     object: &RegistryPublicationObject,
     file: File,
+    progress: Option<RwSignal<Option<UploadProgress>>>,
 ) -> Result<RegistryPublication, String> {
     let target = DirectCapabilitiesTarget::Publication {
         publication_id: value.publication_id.clone(),
@@ -185,16 +189,36 @@ pub(super) async fn upload(
             phase,
             file,
             Some(source),
+            progress,
         )
         .await?;
     } else {
         if object.upload_url.is_empty() {
             return Err("This server has no supported upload route for the selected file".into());
         }
+        let total_bytes = object.byte_size.max(0) as u64;
+        if let Some(signal) = progress {
+            signal.set(Some(UploadProgress {
+                phase: "Uploading object".to_string(),
+                parts_completed: 0,
+                parts_total: 1,
+                bytes_uploaded: 0,
+                bytes_total: total_bytes,
+            }));
+        }
         client
             .put_publication_object(&object.upload_url, &file)
             .await
             .map_err(|error| error.to_string())?;
+        if let Some(signal) = progress {
+            signal.set(Some(UploadProgress {
+                phase: "Uploaded object".to_string(),
+                parts_completed: 1,
+                parts_total: 1,
+                bytes_uploaded: total_bytes,
+                bytes_total: total_bytes,
+            }));
+        }
     }
     let request = GetRegistryPublicationRequest {
         publication_id: value.publication_id.clone(),

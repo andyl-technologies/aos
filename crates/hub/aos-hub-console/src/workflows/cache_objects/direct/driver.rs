@@ -1,7 +1,11 @@
 //! Ordered browser control phases and bounded parallel private UploadPart work.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use aos_hub_api::direct_upload::*;
 use futures::{stream, StreamExt as _, TryStreamExt as _};
+use leptos::prelude::*;
 use serde::Serialize;
 use web_sys::File;
 
@@ -15,6 +19,54 @@ use super::{browser_now, checkpoint::Checkpoint, source};
 
 const PAUSED: &str = "Upload progress was preserved. Choose the same original file to resume";
 
+/// Live multipart progress reported during browser cache and publication uploads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct UploadProgress {
+    /// Current human-readable transfer stage.
+    pub phase: String,
+    /// Number of parts acknowledged so far (across required placements).
+    pub parts_completed: u32,
+    /// Total parts required for this upload.
+    pub parts_total: u32,
+    /// Bytes uploaded so far (across required placements).
+    pub bytes_uploaded: u64,
+    /// Total bytes to upload (across required placements).
+    pub bytes_total: u64,
+}
+
+impl UploadProgress {
+    /// Returns a 0–100 completion percentage.
+    pub(crate) fn percent(&self) -> u32 {
+        if self.bytes_total > 0 {
+            ((self.bytes_uploaded.saturating_mul(100)) / self.bytes_total).min(100) as u32
+        } else if self.parts_total > 0 {
+            ((u64::from(self.parts_completed).saturating_mul(100)) / u64::from(self.parts_total))
+                .min(100) as u32
+        } else {
+            0
+        }
+    }
+}
+
+fn emit_progress(
+    signal: Option<RwSignal<Option<UploadProgress>>>,
+    phase: &str,
+    parts_completed: u32,
+    parts_total: u32,
+    bytes_uploaded: u64,
+    bytes_total: u64,
+) {
+    if let Some(signal) = signal {
+        signal.set(Some(UploadProgress {
+            phase: phase.to_string(),
+            parts_completed,
+            parts_total,
+            bytes_uploaded,
+            bytes_total,
+        }));
+    }
+}
+
 /// Uploads one exact cache file through admitted private staging and guarded promotion.
 ///
 /// # Errors
@@ -25,6 +77,7 @@ pub(crate) async fn upload(
     capabilities: DirectUploadCapabilities,
     path: String,
     file: File,
+    progress: Option<RwSignal<Option<UploadProgress>>>,
 ) -> Result<String, String> {
     let DirectCapabilitiesTarget::Cache { cache_id } = &capabilities.target else {
         return Err("The Hub did not resolve the selected cache owner".into());
@@ -38,7 +91,7 @@ pub(crate) async fn upload(
     } else {
         DirectDependencyPhase::Content
     };
-    upload_target(client, capabilities, target, phase, file, None).await
+    upload_target(client, capabilities, target, phase, file, None, progress).await
 }
 
 /// Transfers one exact admitted logical object using the shared sparse engine.
@@ -52,6 +105,7 @@ pub(crate) async fn upload_target(
     dependency_phase: DirectDependencyPhase,
     file: File,
     declared: Option<(String, u64)>,
+    progress: Option<RwSignal<Option<UploadProgress>>>,
 ) -> Result<String, String> {
     if capability_target(&target)? != capabilities.target {
         return Err("The Hub changed the selected upload owner".into());
@@ -65,9 +119,18 @@ pub(crate) async fn upload_target(
     let active_key = format!("{scope}:active");
     let size = source::file_size(&file)?;
     validate_object_size(&capabilities, size)?;
+    emit_progress(progress, "Hashing file", 0, 0, 0, size);
     let checkpoint = Checkpoint::open().await?;
     let (sha256, parts) = source::inspect(&file).await?;
     validate_declared_source(declared.as_ref(), &sha256, size)?;
+    emit_progress(
+        progress,
+        "Admitting upload",
+        0,
+        parts.len() as u32,
+        0,
+        size,
+    );
     let fresh = discovery(&client, capabilities.target.clone()).await?;
     fresh
         .validate_actor_for(&capabilities.deployment_id, &capabilities.principal_id)
@@ -172,12 +235,42 @@ pub(crate) async fn upload_target(
 
     initialize_parts(&checkpoint, &head, &parts).await?;
     refresh_status(&client, &checkpoint, &mut head, &active_key, &parts).await?;
+    let placement_count = session(&head)?.placements.len().max(1);
+    let total_parts = (parts.len().saturating_mul(placement_count)) as u32;
+    let total_bytes = size.saturating_mul(placement_count as u64);
     if head.complete.is_none() {
-        upload_missing(&client, &checkpoint, &head, &fresh, &file, &parts).await?;
+        upload_missing(
+            &client,
+            &checkpoint,
+            &head,
+            &fresh,
+            &file,
+            &parts,
+            progress,
+            total_parts,
+            total_bytes,
+        )
+        .await?;
+        emit_progress(
+            progress,
+            "Verifying uploaded parts",
+            total_parts,
+            total_parts,
+            total_bytes,
+            total_bytes,
+        );
         refresh_status(&client, &checkpoint, &mut head, &active_key, &parts).await?;
         head.complete = Some(complete_intent(&checkpoint, &head, &parts).await?);
         head = checkpoint.put(&active_key, &head).await?;
     }
+    emit_progress(
+        progress,
+        "Finalizing upload",
+        total_parts,
+        total_parts,
+        total_bytes,
+        total_bytes,
+    );
     let original = head
         .complete
         .clone()
@@ -364,6 +457,7 @@ async fn refresh_status(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_missing(
     client: &ApiClient,
     checkpoint: &Checkpoint,
@@ -371,7 +465,34 @@ async fn upload_missing(
     capabilities: &DirectUploadCapabilities,
     file: &File,
     parts: &[SourcePart],
+    progress: Option<RwSignal<Option<UploadProgress>>>,
+    total_parts: u32,
+    total_bytes: u64,
 ) -> Result<(), String> {
+    let mut completed_parts = 0_u32;
+    let mut completed_bytes = 0_u64;
+    for placement in &session(head)?.placements {
+        for original in parts {
+            let key = part_key(head, placement, original.number);
+            let record = checkpoint
+                .get::<PartCheckpoint>(&key)
+                .await?
+                .ok_or_else(|| "The original browser part record is missing".to_string())?;
+            if record.receipt.is_some() || record.server_observed.is_some() {
+                completed_parts = completed_parts.saturating_add(1);
+                completed_bytes = completed_bytes.saturating_add(original.size);
+            }
+        }
+    }
+    let counter = Rc::new(Cell::new((completed_parts, completed_bytes)));
+    emit_progress(
+        progress,
+        "Uploading parts",
+        completed_parts,
+        total_parts,
+        completed_bytes,
+        total_bytes,
+    );
     let mut wave = Vec::new();
     for placement in &session(head)?.placements {
         for original in parts {
@@ -398,14 +519,38 @@ async fn upload_missing(
                         })
                         .is_err())
             {
-                transfer_wave(client, checkpoint, head, capabilities, file, &wave).await?;
+                transfer_wave(
+                    client,
+                    checkpoint,
+                    head,
+                    capabilities,
+                    file,
+                    &wave,
+                    progress,
+                    &counter,
+                    total_parts,
+                    total_bytes,
+                )
+                .await?;
                 wave.clear();
             }
             wave.push((key, record, item));
         }
     }
     if !wave.is_empty() {
-        transfer_wave(client, checkpoint, head, capabilities, file, &wave).await?;
+        transfer_wave(
+            client,
+            checkpoint,
+            head,
+            capabilities,
+            file,
+            &wave,
+            progress,
+            &counter,
+            total_parts,
+            total_bytes,
+        )
+        .await?;
     }
     // Re-report locally retained positive receipts even if a prior Report reply was lost.
     let mut reports = Vec::new();
@@ -507,6 +652,7 @@ async fn report_wave(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transfer_wave(
     client: &ApiClient,
     checkpoint: &Checkpoint,
@@ -514,6 +660,10 @@ async fn transfer_wave(
     capabilities: &DirectUploadCapabilities,
     file: &File,
     wave: &[Work],
+    progress: Option<RwSignal<Option<UploadProgress>>>,
+    counter: &Rc<Cell<(u32, u64)>>,
+    total_parts: u32,
+    total_bytes: u64,
 ) -> Result<(), String> {
     let DirectUploadRequest::GrantPartsBatch(request) = grant_batch(head, wave)? else {
         return Err("The grant control is invalid".into());
@@ -605,7 +755,20 @@ async fn transfer_wave(
                         etag,
                     },
                 });
+                let part_bytes = record.original.size;
                 checkpoint.put(&key, &record).await?;
+                let (done_parts, done_bytes) = counter.get();
+                let next_parts = done_parts.saturating_add(1);
+                let next_bytes = done_bytes.saturating_add(part_bytes);
+                counter.set((next_parts, next_bytes));
+                emit_progress(
+                    progress,
+                    "Uploading parts",
+                    next_parts,
+                    total_parts,
+                    next_bytes,
+                    total_bytes,
+                );
                 Ok::<_, String>(())
             }),
     )

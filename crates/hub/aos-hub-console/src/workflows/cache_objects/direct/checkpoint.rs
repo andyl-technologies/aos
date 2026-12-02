@@ -192,6 +192,67 @@ impl Checkpoint {
         decode(request)
     }
 
+    /// Lists all active cache-object checkpoints retained for one cache in this browser.
+    ///
+    /// # Errors
+    /// Returns an error if IndexedDB storage is unavailable or cannot be read.
+    pub(crate) async fn list_active_cache_heads(
+        &self,
+        cache_id: &str,
+    ) -> Result<Vec<ResumeHead>, String> {
+        let transaction = self
+            .database
+            .transaction_with_str(STORE)
+            .map_err(|_| FAILURE.to_string())?;
+        let request = transaction
+            .object_store(STORE)
+            .map_err(|_| FAILURE.to_string())?
+            .get_all_keys()
+            .map_err(|_| FAILURE.to_string())?;
+        EventWait::new(request.unchecked_ref(), "success", &["error"])?
+            .wait()
+            .await?;
+        let value = request.result().map_err(|_| FAILURE.to_string())?;
+        let keys = js_sys::Array::from(&value);
+        let mut heads = Vec::new();
+        for index in 0..keys.length() {
+            let Some(key) = keys.get(index).as_string() else {
+                continue;
+            };
+            if !key.ends_with(":active") {
+                continue;
+            }
+            let Ok(Some(head)) = self.get::<ResumeHead>(&key).await else {
+                continue;
+            };
+            if let aos_hub_api::direct_upload::DirectUploadTarget::CacheObject {
+                cache_id: item_cache,
+                ..
+            } = &head.intent.target
+            {
+                if item_cache == cache_id {
+                    heads.push(head);
+                }
+            }
+        }
+        heads.sort_by(|left, right| {
+            let left_path = match &left.intent.target {
+                aos_hub_api::direct_upload::DirectUploadTarget::CacheObject { path, .. } => {
+                    path.as_str()
+                }
+                _ => "",
+            };
+            let right_path = match &right.intent.target {
+                aos_hub_api::direct_upload::DirectUploadTarget::CacheObject { path, .. } => {
+                    path.as_str()
+                }
+                _ => "",
+            };
+            left_path.cmp(right_path)
+        });
+        Ok(heads)
+    }
+
     /// Atomically preserves immutable intent and previously acknowledged history.
     ///
     /// # Errors

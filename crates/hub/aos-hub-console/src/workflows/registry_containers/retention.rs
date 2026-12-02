@@ -1,12 +1,12 @@
 //! Registry-scoped OCI reachability policy.
 
+use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 
 use crate::app::refresh;
 use crate::components::{format_timestamp, InlineError, ReviewedPlanCard};
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::transport::ApiClient;
 
 use super::display_or;
@@ -60,11 +60,22 @@ fn RetentionEditor(
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = untagged.get();
+            let _ = history.get();
+            let _ = revisions.get();
+            let _ = referrers.get();
+        },
+        pending,
+        error,
+    );
     let version = policy.resource_version.clone();
     let can_manage = client.allows("registry.configure");
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
+        pending.set(None);
         let untagged_value = match parse_u64(&untagged.get_untracked(), "Untagged grace period") {
             Ok(value) => value,
             Err(detail) => {
@@ -89,6 +100,7 @@ fn RetentionEditor(
                 return;
             }
         };
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let key = idempotency_key("container-retention");
         let request = aos_hub_api::PlanSetContainerRetentionPolicyRequest {
@@ -117,7 +129,10 @@ fn RetentionEditor(
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, key));
             match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
+                Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
+                    pending.set(Some(reviewed));
+                }
+                Ok(_) => {}
                 Err(detail) => error.set(Some(detail)),
             }
             busy.set(false);

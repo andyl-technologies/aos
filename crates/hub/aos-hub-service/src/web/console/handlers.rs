@@ -355,8 +355,15 @@ async fn route_permissions(
 }
 
 /// Serves the authenticated browser-application shell for a route advertisement.
-pub(crate) async fn management_app(deps: ConsoleDeps, headers: HeaderMap) -> Response {
-    let session = match require_session(&deps, &headers).await {
+pub(crate) async fn management_app(
+    deps: ConsoleDeps,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let return_to = uri
+        .path_and_query()
+        .map_or_else(|| uri.path(), axum::http::uri::PathAndQuery::as_str);
+    let session = match require_session_with_return(&deps, &headers, Some(return_to)).await {
         Ok(session) => session,
         Err(response) => return *response,
     };
@@ -824,6 +831,47 @@ fn check_csrf(session: &Session, csrf: &str) -> Result<(), Box<Response>> {
     }
 }
 
+/// Builds the in-place re-authentication HTML response for `session`.
+async fn reauth_html_response(
+    deps: &ConsoleDeps,
+    session: &Session,
+    return_to: &str,
+    error: Option<&str>,
+    status: StatusCode,
+    started: Instant,
+) -> Response {
+    let password_set = deps
+        .db
+        .user_has_password(session.auth.user_id)
+        .await
+        .unwrap_or(false);
+    let password_enabled = password_set && password_login_enabled(deps).await;
+    let has_passkeys = deps
+        .db
+        .list_user_credentials(session.auth.user_id)
+        .await
+        .is_ok_and(|creds| !creds.is_empty());
+    let nonce = has_passkeys.then(crate::auth::webauthn::new_challenge);
+    let page = console::reauth_page(
+        &console::ReauthPageOptions {
+            email: &session.email,
+            csrf: &session.csrf(),
+            return_to,
+            error,
+            password_enabled,
+            passkey_nonce: nonce.as_deref(),
+        },
+        started,
+    );
+    match nonce {
+        Some(nonce) => {
+            let csp = format!("default-src 'self'; script-src 'self' 'nonce-{nonce}'");
+            (status, [(header::CONTENT_SECURITY_POLICY, csp)], Html(page)).into_response()
+        }
+        None => (status, Html(page)).into_response(),
+    }
+}
+
 /// Require that the session is **sudo** (recently re-authenticated).
 ///
 /// The most destructive operations (password change, registry/org deletion,
@@ -837,20 +885,48 @@ fn check_csrf(session: &Session, csrf: &str) -> Result<(), Box<Response>> {
 /// Returns the boxed re-authentication page — HTTP `403` (the action is
 /// forbidden until the caller re-authenticates) carrying the "confirm your
 /// identity" form as its body — when the session is not within the sudo window.
-fn require_sudo(session: &Session, headers: &HeaderMap) -> Result<(), Box<Response>> {
+async fn require_sudo(
+    deps: &ConsoleDeps,
+    session: &Session,
+    headers: &HeaderMap,
+) -> Result<(), Box<Response>> {
     if session.auth.is_sudo(aos_hub_model::clock::now_unix_secs()) {
         return Ok(());
     }
     let return_to = same_origin_return_to(headers);
-    let page = console::reauth_page(
-        &session.email,
-        &session.csrf(),
-        &return_to,
-        None,
-        aos_hub_model::clock::Instant::now(),
-    );
     Err(Box::new(
-        (StatusCode::FORBIDDEN, Html(page)).into_response(),
+        reauth_html_response(
+            deps,
+            session,
+            &return_to,
+            None,
+            StatusCode::FORBIDDEN,
+            aos_hub_model::clock::Instant::now(),
+        )
+        .await,
+    ))
+}
+
+/// Require that the session is **sudo** for JSON/fetch endpoints.
+///
+/// Returns a structured `403` JSON payload carrying `reauth_url` so browser
+/// ceremony scripts (such as passkey registration) redirect cleanly to
+/// `GET /-/reauth` instead of failing to parse an HTML re-auth page as JSON.
+fn require_sudo_json(session: &Session, headers: &HeaderMap) -> Result<(), Box<Response>> {
+    if session.auth.is_sudo(aos_hub_model::clock::now_unix_secs()) {
+        return Ok(());
+    }
+    let return_to = same_origin_return_to(headers);
+    let reauth_url = format!("/-/reauth?return_to={}", urlencode(&return_to));
+    Err(Box::new(
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "reauth_required",
+                "reauth_url": reauth_url,
+            })),
+        )
+            .into_response(),
     ))
 }
 
@@ -885,6 +961,33 @@ fn same_origin_return_to(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "/".to_string())
 }
 
+/// `GET /-/reauth` query: optional validated destination after confirming identity.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct ReauthQuery {
+    #[serde(default)]
+    return_to: Option<String>,
+}
+
+/// `GET /-/reauth` — render the sudo re-authentication ceremony.
+pub(crate) async fn reauth_form(
+    deps: ConsoleDeps,
+    headers: HeaderMap,
+    RequestStart(started): RequestStart,
+    Query(query): Query<ReauthQuery>,
+) -> Response {
+    let return_to = query
+        .return_to
+        .as_deref()
+        .and_then(|p| safe_return_path(Some(p)))
+        .filter(|p| *p != "/-/reauth" && !p.starts_with("/login"))
+        .map_or_else(|| same_origin_return_to(&headers), str::to_string);
+    let session = match require_session_with_return(&deps, &headers, Some(&return_to)).await {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    reauth_html_response(&deps, &session, &return_to, None, StatusCode::OK, started).await
+}
+
 /// `POST /-/reauth` form: the password to confirm identity, and where to return.
 #[derive(serde::Deserialize)]
 pub(crate) struct ReauthForm {
@@ -902,7 +1005,8 @@ pub(crate) struct ReauthForm {
 /// verifies the logged-in user's password, elevates the session into a fresh
 /// sudo window via [`Database::elevate_session`](aos_hub_db::db::Database::elevate_session),
 /// and redirects back to the (same-origin) `return_to`. A passwordless account
-/// (SSO/magic-link only) is told to re-authenticate through its sign-in provider.
+/// (SSO/passkey/magic-link only) can re-confirm using its passkey or email link
+/// right from the rendered page.
 pub(crate) async fn reauth(
     deps: ConsoleDeps,
     headers: HeaderMap,
@@ -928,16 +1032,6 @@ pub(crate) async fn reauth(
             "/".to_string()
         }
     };
-    let render_err = |msg: &str| {
-        Html(console::reauth_page(
-            &session.email,
-            &session.csrf(),
-            &return_to,
-            Some(msg),
-            started,
-        ))
-        .into_response()
-    };
     let policy = match current_authentication_policy(
         &deps,
         &session.email,
@@ -954,21 +1048,46 @@ pub(crate) async fn reauth(
     ) {
         return response;
     }
+    if !password_login_enabled(&deps).await {
+        return reauth_html_response(
+            &deps,
+            &session,
+            &return_to,
+            Some("Password login is disabled on this instance. Confirm with a passkey, email link, or SSO."),
+            StatusCode::OK,
+            started,
+        )
+        .await;
+    }
     // Verify the password against the session's own user (never a different
     // account, even if the email somehow resolves elsewhere).
     let (user_id, hash) = match deps.db.user_for_password(&session.email).await {
         Ok(Some(found)) => found,
         Ok(None) => {
-            return render_err(
-                "This account has no password set — re-authenticate with your sign-in provider.",
-            );
+            return reauth_html_response(
+                &deps,
+                &session,
+                &return_to,
+                Some("This account has no password set — confirm with a passkey, email link, or SSO."),
+                StatusCode::OK,
+                started,
+            )
+            .await;
         }
         Err(err) => return internal(err),
     };
     if user_id != session.auth.user_id
         || !aos_hub_model::auth::password::verify_password(&form.password, &hash)
     {
-        return render_err("Incorrect password.");
+        return reauth_html_response(
+            &deps,
+            &session,
+            &return_to,
+            Some("Incorrect password."),
+            StatusCode::OK,
+            started,
+        )
+        .await;
     }
     if let Err(err) = deps
         .db
@@ -1037,21 +1156,42 @@ pub(crate) fn resolved_client_ip(headers: &HeaderMap) -> String {
 /// so the page's first-party passkey script (driving `navigator.credentials.get`)
 /// runs while every other inline script stays blocked.
 pub(crate) async fn login_form(
-    _deps: ConsoleDeps,
+    deps: ConsoleDeps,
     RequestStart(started): RequestStart,
     Query(query): Query<LoginQuery>,
 ) -> Response {
     let nonce = crate::auth::webauthn::new_challenge();
     let next = safe_return_path(query.next.as_deref());
-    let html = console::login_page(None, Some(&nonce), next, started);
+    let pw_enabled = password_login_enabled(&deps).await;
+    let magic_mode = query.mode.as_deref() == Some("magic");
+    let email_prefill = query
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && e.len() <= 320);
+    let html = console::login_page(
+        &console::LoginPageOptions {
+            error: None,
+            passkey_nonce: Some(&nonce),
+            next,
+            password_login_enabled: pw_enabled,
+            magic_mode,
+            email_prefill,
+        },
+        started,
+    );
     passkey_html_response(html, &nonce)
 }
 
-/// Optional same-origin destination carried through browser authentication.
+/// Optional query parameters carried through browser authentication.
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct LoginQuery {
     #[serde(default)]
     next: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 /// `POST /login` body: the email to send a magic link to.
@@ -1060,6 +1200,8 @@ pub(crate) struct LoginForm {
     email: String,
     #[serde(default)]
     next: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 /// `POST /login` — route to SSO or issue a magic link.
@@ -1085,11 +1227,18 @@ pub(crate) async fn login_submit(
 ) -> Response {
     let email = form.email.trim().to_lowercase();
     let next = safe_return_path(form.next.as_deref());
+    let magic_mode = form.mode.as_deref() == Some("magic");
     if email.is_empty() || !email.contains('@') {
+        let pw_enabled = password_login_enabled(&deps).await;
         return Html(console::login_page(
-            Some("Enter a valid email address."),
-            None,
-            next,
+            &console::LoginPageOptions {
+                error: Some("Enter a valid email address."),
+                passkey_nonce: None,
+                next,
+                password_login_enabled: pw_enabled,
+                magic_mode,
+                email_prefill: None,
+            },
             started,
         ))
         .into_response();
@@ -1133,10 +1282,12 @@ pub(crate) async fn login_submit(
         if enforce_sso {
             return Redirect::to(&start).into_response();
         }
-        return Html(console::login_sso_page(
-            &email, &org_slug, &start, next, started,
-        ))
-        .into_response();
+        if !magic_mode {
+            return Html(console::login_sso_page(
+                &email, &org_slug, &start, next, started,
+            ))
+            .into_response();
+        }
     }
     let secret = match deps.db.create_magic_link(&email).await {
         Ok(secret) => secret,
@@ -1198,13 +1349,19 @@ pub(crate) async fn login_password(
 ) -> Response {
     let email = form.email.trim().to_lowercase();
     let next = safe_return_path(form.next.as_deref());
+    let pw_enabled = password_login_enabled(&deps).await;
     // The single generic failure render, used for every rejection path so the
     // endpoint is not an account-existence oracle.
     let invalid = || {
         Html(console::login_page(
-            Some("Invalid email or password."),
-            None,
-            next,
+            &console::LoginPageOptions {
+                error: Some("Invalid email or password."),
+                passkey_nonce: None,
+                next,
+                password_login_enabled: pw_enabled,
+                magic_mode: false,
+                email_prefill: None,
+            },
             started,
         ))
         .into_response()
@@ -1215,11 +1372,18 @@ pub(crate) async fn login_password(
     // Instance policy: when local password login is disabled, refuse it outright
     // (the instance is SSO/magic-link only). This is a global posture, not
     // account-specific, so a clear message is no account-existence oracle.
-    if !password_login_enabled(&deps).await {
+    if !pw_enabled {
         return Html(console::login_page(
-            Some("Password login is disabled on this instance. Use SSO or a magic link."),
-            None,
-            next,
+            &console::LoginPageOptions {
+                error: Some(
+                    "Password login is disabled on this instance. Use SSO or a magic link.",
+                ),
+                passkey_nonce: None,
+                next,
+                password_login_enabled: false,
+                magic_mode: false,
+                email_prefill: None,
+            },
             started,
         ))
         .into_response();
@@ -1653,7 +1817,18 @@ fn allows_oidc_session_transition(current_user_id: Option<i64>, login_user_id: i
 
 /// Render a clean SSO error page (no stack traces).
 fn sso_error(message: &str, started: Instant) -> Response {
-    Html(console::login_page(Some(message), None, None, started)).into_response()
+    Html(console::login_page(
+        &console::LoginPageOptions {
+            error: Some(message),
+            passkey_nonce: None,
+            next: None,
+            password_login_enabled: true,
+            magic_mode: false,
+            email_prefill: None,
+        },
+        started,
+    ))
+    .into_response()
 }
 
 // -- query / form param shapes ----------------------------------------------
@@ -1688,13 +1863,19 @@ pub(crate) async fn magic_consume(
     let email = match deps.db.consume_magic_link(&query.token).await {
         Ok(Some(email)) => email,
         Ok(None) => {
+            let pw_enabled = password_login_enabled(&deps).await;
             return Html(console::login_page(
-                Some("That sign-in link is invalid or expired. Request a new one."),
-                None,
-                safe_return_path(query.next.as_deref()),
+                &console::LoginPageOptions {
+                    error: Some("That sign-in link is invalid or expired. Request a new one."),
+                    passkey_nonce: None,
+                    next: safe_return_path(query.next.as_deref()),
+                    password_login_enabled: pw_enabled,
+                    magic_mode: false,
+                    email_prefill: None,
+                },
                 started,
             ))
-            .into_response()
+            .into_response();
         }
         Err(err) => return internal(err),
     };
@@ -1771,6 +1952,28 @@ pub(crate) async fn logout(
 
 // -- account ----------------------------------------------------------------
 
+/// Resolves a principal's active tokens to human-readable scopes and canonical
+/// token-management URLs for `/-/account`.
+async fn resolve_account_tokens(
+    db: &Database,
+    principal: Principal,
+) -> anyhow::Result<Vec<console::AccountTokenItem>> {
+    let raw = db.list_tokens_for(principal).await?;
+    let mut resolved = Vec::with_capacity(raw.len());
+    for (id, scope_key, permissions) in raw {
+        let display_path = db.authorization_scope_display_path(&scope_key).await?;
+        let manage_href = console::token_manage_href(&scope_key, display_path.as_deref());
+        let scope_label = display_path.unwrap_or(scope_key);
+        resolved.push(console::AccountTokenItem {
+            id,
+            scope_label,
+            manage_href,
+            permissions,
+        });
+    }
+    Ok(resolved)
+}
+
 /// `GET /-/account` — the profile page (email, sessions, tokens, passkeys).
 pub(crate) async fn account(
     deps: ConsoleDeps,
@@ -1781,7 +1984,7 @@ pub(crate) async fn account(
         Ok(s) => s,
         Err(resp) => return *resp,
     };
-    let tokens = match deps.db.list_tokens_for(session.principal()).await {
+    let tokens = match resolve_account_tokens(&deps.db, session.principal()).await {
         Ok(tokens) => tokens,
         Err(err) => return internal(err),
     };
@@ -1827,7 +2030,7 @@ pub(crate) async fn account_set_password(
     if let Err(resp) = check_csrf(&session, &form.csrf) {
         return *resp;
     }
-    if let Err(resp) = require_sudo(&session, &headers) {
+    if let Err(resp) = require_sudo(&deps, &session, &headers).await {
         return *resp;
     }
     let policy = match current_authentication_policy(
@@ -1844,9 +2047,7 @@ pub(crate) async fn account_set_password(
         policy.decide(&SessionAuthentication::Password),
         AuthenticationPolicyDecision::Allowed
     ) {
-        let tokens = deps
-            .db
-            .list_tokens_for(session.principal())
+        let tokens = resolve_account_tokens(&deps.db, session.principal())
             .await
             .unwrap_or_default();
         let password_set = deps
@@ -1871,9 +2072,7 @@ pub(crate) async fn account_set_password(
             .into_response();
     }
     if form.password.is_empty() || form.password.len() > 1024 {
-        let tokens = deps
-            .db
-            .list_tokens_for(session.principal())
+        let tokens = resolve_account_tokens(&deps.db, session.principal())
             .await
             .unwrap_or_default();
         let password_set = deps
@@ -1985,7 +2184,7 @@ pub(crate) async fn passkeys_remove(
     if let Err(resp) = check_csrf(&session, &form.csrf) {
         return *resp;
     }
-    if let Err(resp) = require_sudo(&session, &headers) {
+    if let Err(resp) = require_sudo(&deps, &session, &headers).await {
         return *resp;
     }
     match deps
@@ -2025,7 +2224,7 @@ pub(crate) async fn passkeys_begin(
     if let Err(resp) = check_csrf(&session, &form.csrf) {
         return *resp;
     }
-    if let Err(resp) = require_sudo(&session, &headers) {
+    if let Err(resp) = require_sudo_json(&session, &headers) {
         return *resp;
     }
     let rp = match crate::auth::webauthn::relying_party(&deps.external_url) {
@@ -2074,7 +2273,7 @@ pub(crate) async fn passkeys_finish(
     if let Err(resp) = check_csrf(&session, &body.csrf) {
         return *resp;
     }
-    if let Err(resp) = require_sudo(&session, &headers) {
+    if let Err(resp) = require_sudo_json(&session, &headers) {
         return *resp;
     }
     let policy = match current_authentication_policy(

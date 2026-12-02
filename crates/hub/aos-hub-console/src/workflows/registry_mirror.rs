@@ -12,7 +12,7 @@ use leptos::prelude::*;
 use crate::components::{
     format_timestamp, HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge,
 };
-use crate::mutation::{idempotency_key, PendingPlan};
+use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
 use crate::transport::{ApiClient, TransportError};
 
 /// Renders one registry's upstream mirror state and reviewed controls.
@@ -93,6 +93,18 @@ fn MirrorEditor(
     let sync_pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = source_url.get();
+            let _ = refspec.get();
+            let _ = auth_secret_ref.get();
+            let _ = interval_seconds.get();
+            let _ = signature_policy.get();
+            let _ = mode.get();
+        },
+        set_pending,
+        error,
+    );
 
     let plan_client = client.clone();
     let plan_registry = registry_id.clone();
@@ -140,6 +152,7 @@ fn MirrorEditor(
             set_pending,
             error,
             busy,
+            Some(draft_epoch),
         );
     };
 
@@ -166,6 +179,7 @@ fn MirrorEditor(
             remove_pending,
             error,
             busy,
+            None,
         );
     };
 
@@ -192,6 +206,7 @@ fn MirrorEditor(
             sync_pending,
             error,
             busy,
+            None,
         );
     };
 
@@ -332,6 +347,7 @@ fn MirrorStatus(mirror: aos_hub_api::RegistryMirror) -> impl IntoView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_plan<RequestMessage>(
     client: ApiClient,
     path: &'static str,
@@ -340,9 +356,11 @@ fn begin_plan<RequestMessage>(
     pending: RwSignal<Option<PendingPlan>>,
     error: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
+    draft_epoch: Option<RwSignal<u64>>,
 ) where
     RequestMessage: serde::Serialize + 'static,
 {
+    let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
     error.set(None);
     pending.set(None);
     busy.set(true);
@@ -353,9 +371,14 @@ fn begin_plan<RequestMessage>(
             .await
             .map_err(|failure| failure.to_string())
             .and_then(|response| PendingPlan::from_response(response, key));
-        match result {
-            Ok(reviewed) => pending.set(Some(reviewed)),
-            Err(detail) => error.set(Some(detail)),
+        let is_current = draft_epoch
+            .zip(planned_epoch)
+            .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
+        if is_current {
+            match result {
+                Ok(reviewed) => pending.set(Some(reviewed)),
+                Err(detail) => error.set(Some(detail)),
+            }
         }
         busy.set(false);
     });
