@@ -181,14 +181,19 @@ impl super::DirectUploadTransportFactory for NativeDirectUploadRuntime {
             discovery: Arc::new(tokio::sync::OnceCell::new()),
             lookup_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         };
-        Ok(Arc::new(super::DirectUploadTransport::new(
+        let transport = super::DirectUploadTransport::new(
             DirectUploadService::new(db, Arc::new(authority)),
             jwt_keys,
             self.storage_key.clone(),
             self.deployment.clone(),
             self.origin.clone(),
             self.clock_uncertainty_seconds,
-        )?))
+        )?;
+        // Inline pointer receipts are authenticated by the same independent
+        // guard key as staged final receipts.
+        Ok(Arc::new(
+            transport.with_inline_guard_key(self.guard_key.clone())?,
+        ))
     }
 }
 

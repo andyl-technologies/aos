@@ -18,6 +18,10 @@ use aos_hub_model::auth::jwt::Claims;
 /// not consume the same foreground deadline before their validation starts.
 pub const MAX_AUTHORITY_ITEM_CONCURRENCY: usize = 8;
 
+mod inline;
+
+pub use inline::DirectInlineKeys;
+
 /// Retained logical service whose configured authority owns current dependencies.
 pub struct DirectUploadService {
     db: Arc<Database>,

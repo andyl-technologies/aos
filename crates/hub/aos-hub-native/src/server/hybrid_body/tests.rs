@@ -268,6 +268,43 @@ fn canonical_oci_path_and_manifest_query_select_exact_metadata_caps() {
     );
 }
 
+#[test]
+fn inline_phases_alone_select_the_inline_control_cap() {
+    let inline = "/aos.hub.v1.DirectUploadService/PublishInlineBatch";
+    let limit = aos_hub_db::direct_upload::MAX_DIRECT_INLINE_CONTROL_BYTES;
+    for phase in ["inline-authorize", "inline-commit"] {
+        assert_eq!(
+            control_limit(&Method::POST, inline, None, Some(phase)),
+            Ok(limit)
+        );
+        // Staged methods keep the ordinary bound and refuse inline phases.
+        assert_eq!(
+            control_limit(
+                &Method::POST,
+                "/aos.hub.v1.DirectUploadService/BeginBatch",
+                None,
+                Some(phase)
+            ),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+    for phase in [None, Some("admission"), Some("commit")] {
+        assert_eq!(
+            control_limit(&Method::POST, inline, None, phase),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
+    assert_eq!(
+        control_limit(
+            &Method::POST,
+            "/aos.hub.v1.DirectUploadService/BeginBatch",
+            None,
+            Some("admission")
+        ),
+        Ok(DIRECT_CONTROL_BYTES)
+    );
+}
+
 #[tokio::test]
 async fn wrong_signed_path_and_control_authority_reject_before_body_poll() {
     let key = Arc::new(HybridIngressKey::new([31; 32]).unwrap());

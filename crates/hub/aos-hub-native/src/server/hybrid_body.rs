@@ -177,6 +177,11 @@ fn control_limit(
             )
             | ("CompleteBatch", Some("commit"))
             | ("Abort", Some("abort-report")) => Ok(DIRECT_CONTROL_BYTES),
+            // Inline batches carry their permissions and receipts in the
+            // control, under the larger inline bound.
+            ("PublishInlineBatch", Some("inline-authorize" | "inline-commit")) => {
+                Ok(aos_hub_db::direct_upload::MAX_DIRECT_INLINE_CONTROL_BYTES)
+            }
             _ => Err(StatusCode::BAD_REQUEST),
         };
     }
