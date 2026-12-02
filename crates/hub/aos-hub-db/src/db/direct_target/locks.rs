@@ -13,7 +13,6 @@ use anyhow::{ensure, Context as _, Result};
 
 use super::super::{Database, DirectUploadSessionRecord};
 use crate::backend::CheckedStatement;
-use crate::backend::Statement;
 use crate::direct_upload::DirectActorKind;
 use crate::direct_upload::DirectActorSlot;
 use crate::direct_upload::DirectPhysicalContext;
