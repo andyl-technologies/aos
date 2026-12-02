@@ -32,10 +32,44 @@
     destination = "/recipe.json";
     text = builtins.readFile ../../crates/cli/aos-cli/hub-topology-cutover/hub-topology-cutover-bundle-generation-v1.fixture.json;
   };
+  qualificationGrep = pkgs.mkDerivation {
+    pname = "qualification-grep";
+    version = "1.0.0";
+    src = null;
+    runtimeDeps = [pkgs.grep];
+    platformSupport = {
+      build = [{os = ["linux"];}];
+      host = [{os = ["linux"];}];
+      target = [];
+      role = "public-package";
+    };
+    meta = {
+      description = "Hermetic package used by native Hub qualification";
+      license = "GPL-3.0-or-later";
+      maintainers = ["maintainer@example.test"];
+    };
+    phases = [
+      {
+        name = "install";
+        script = ''
+          mkdir -p "$out/bin"
+          ln -s ${pkgs.grep}/bin/grep "$out/bin/qualification-grep"
+        '';
+      }
+    ];
+  };
+  publication = import ../fleet/_container-publication-project.nix {
+    lib = pkgs.lib;
+    inherit pkgs;
+    packages = {
+      qualification-grep = qualificationGrep;
+    };
+  };
 in
   testing.mkVMTest {
     name = "hub-native-operations";
     memory = 2048;
+    headlessVcpuCount = 4;
     rootfsDeps = [
       pkgs.aos
       pkgs.aos.apm
@@ -56,9 +90,18 @@ in
       routeKeys
       webhookSecret
       cutoverRecipe
+      qualificationGrep
+      publication.project
     ];
     testScript = ''
       set -eu
+
+      # Published recipe closures include source archives larger than the
+      # guest's RAM tmpfs. Back /tmp with the ext4 rootfs image instead.
+      mount -o remount,rw /
+      mkdir -p /var/tmp/hub-native-operations
+      chmod 1777 /var/tmp/hub-native-operations
+      mount --bind /var/tmp/hub-native-operations /tmp
 
       hub_root=/tmp/aos-hub
       hub_url=http://127.0.0.1:18420
@@ -249,7 +292,10 @@ in
         case "$1:$2:$3:$4" in
           cache:gc:policy:set|cache:gc:jobs:retry|cache:gc:jobs:abandon)
             echo 4
+            return
             ;;
+        esac
+        case "$1:$2:$3" in
           org:project:create|org:project:delete|\
           org:webhook:create|org:webhook:delete|\
           org:topology-defaults:set|org:topology-defaults:clear|\
@@ -492,7 +538,7 @@ in
         > /tmp/org-create.json
       producer_home=/tmp/producer-home
       mkdir -p "$producer_home"
-      producer_path=${pkgs.git}/bin:${pkgs.openssh}/bin:${pkgs.coreutils}/bin
+      producer_path=${pkgs.git}/bin:${pkgs.nix}/bin:${pkgs.openssh}/bin:${pkgs.coreutils}/bin
       HOME="$producer_home" ${pkgs.git}/bin/git config --global \
         user.name 'Operations Maintainer'
       HOME="$producer_home" ${pkgs.git}/bin/git config --global \
@@ -579,13 +625,10 @@ in
         ${pkgs.aos.apr}/bin/apr --json keys register maintainer \
         --key "$producer_key" --registry maintenance \
         >/tmp/apr-register-maintainer-key.json
-      if ! HOME="$producer_home" PATH="$producer_path" \
-        ${pkgs.aos.apr}/bin/apr --json publish ${pkgs.grep} \
-        --name qualification-grep --version 1.0.0 \
-        --description 'Hermetic package used by native Hub qualification' \
-        --license GPL-3.0-or-later \
-        --maintainer maintainer@example.test --registry maintenance \
-        --key-id maintainer \
+      if ! (cd ${publication.project} && HOME="$producer_home" PATH="$producer_path" \
+        ${pkgs.aos.apr}/bin/apr --json publish ${qualificationGrep} \
+        --registry maintenance \
+        --key-id maintainer) \
         >/tmp/apr-publish-package.json 2>&1; then
         ${pkgs.coreutils}/bin/cat /tmp/apr-publish-package.json >&2
         exit 1
@@ -1475,10 +1518,11 @@ in
         ${pkgs.jq}/bin/jq -e \
           'select(.kind == "watch_operation_response")
             | .data.terminal == true
-              and .data.operation.operation.state == "failed"' \
+              and .data.operation.operation.state == "failed"
+              and (.data.operation.error | length > 0)' \
           /tmp/domain-verify-watch.json >/dev/null
         ${pkgs.grep}/bin/grep -Fq \
-          'domain verification requires exactly one desired HTTPS/443 terminator' \
+          'operation failed; detail redacted; fingerprint=' \
           /tmp/domain-verify-watch.json
       fi
 

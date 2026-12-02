@@ -4,6 +4,7 @@
   packages,
   bundle,
   artifact,
+  generatedConfiguration ? [],
 }: let
   discard = value: builtins.unsafeDiscardStringContext (builtins.toString value);
   backendSource = builtins.path {
@@ -69,19 +70,27 @@
     lib.optional (source != null) (entry "${name}-module" (package.version or "0") source licenses [source]))
   selected;
   libraryEntry = entry "aos-module-library" "1" bundle.nativeSourceLibrary ["Apache-2.0"] [bundle.nativeSourceLibrary libraryLicense];
+  generatedParts = lib.uniqueBy discard ([artifact bundle] ++ bundle.nativeDeploymentParts ++ generatedConfiguration);
+  generatedPartPaths = map discard generatedParts;
+  packagePayloadPaths = lib.unique (
+    map (record: discard record.package) selected
+    ++ map discard (bundle.nativePackagePayloads or [])
+  );
+  knownGeneratedOrPackagePaths =
+    map (entry: entry.output.path) (moduleEntries ++ [libraryEntry])
+    ++ generatedPartPaths
+    ++ packagePayloadPaths;
+  unknownInputs = builtins.filter (input:
+    !(builtins.elem (discard input) knownGeneratedOrPackagePaths))
+  bundle.nativeEvaluationInputs;
   sourceInputs =
     [backendSource libraryLicense bundle.nativeSourceLibrary]
     ++ map (record: record.package.module) (builtins.filter (record: record.package ? module) selected)
-    ++ builtins.filter (input:
-      !(builtins.elem (discard input) (map discard bundle.nativeDeploymentParts)))
-    bundle.nativeEvaluationInputs;
+    ++ unknownInputs;
   generatedSources = lib.uniqueBy discard sourceInputs;
   generatedEntries = lib.imap (index: output:
     entry "aos-native-deployment-${toString index}" "1" output ["Apache-2.0"] generatedSources)
-  ([artifact bundle] ++ bundle.nativeDeploymentParts);
-  unknownInputs = builtins.filter (input:
-    !(builtins.elem (discard input) (map (entry: entry.output.path) (moduleEntries ++ [libraryEntry] ++ generatedEntries))))
-  bundle.nativeEvaluationInputs;
+  generatedParts;
   # Caller-owned configuration inputs need their own explicit package catalog
   # attribution; generated-output provenance does not assign their license.
   unknownEntries = map (input: entry "native-configuration-input" "1" input [] [input]) unknownInputs;

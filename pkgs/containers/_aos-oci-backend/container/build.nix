@@ -189,19 +189,23 @@
       }
     ];
 
+  # Point all standard CA bundle aliases at an `/etc` copy rather than straight
+  # into `/nix/store` so an operator bind mount on `/etc/ssl/certs/ca-certificates.crt`
+  # overrides every alias without mutating the immutable `ca-certificates` store
+  # object verified during native container startup.
   compatibilitySymlinks =
     [
       {
         path = "/etc/ssl/certs/ca-certificates.crt";
-        target = "${pkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt";
+        target = "/etc/ssl/certs/aos-ca-certificates.crt";
       }
       {
         path = "/etc/ssl/certs/ca-bundle.crt";
-        target = "${pkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt";
+        target = "/etc/ssl/certs/aos-ca-certificates.crt";
       }
       {
         path = "/etc/pki/tls/certs/ca-bundle.crt";
-        target = "${pkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt";
+        target = "/etc/ssl/certs/aos-ca-certificates.crt";
       }
       {
         path = "/var/lib/profiles";
@@ -265,6 +269,7 @@
     evaluationInput = preparedInput;
     inherit runtimeConfiguration;
     configuration = imageConfiguration;
+    generatedConfiguration = lib.optional container.filesystem.shell shellInitConfiguration;
     packages = container.packageModules;
     packageArtifacts = lib.packageModules.payloads container.packageRoots;
     scope = ["profile" "/var/lib/profiles/per-user/root"];
@@ -370,6 +375,11 @@
         path = "/etc/shadow";
         mode = "0600";
         text = "root:!:1::::::\n";
+      }
+      {
+        path = "/etc/ssl/certs/aos-ca-certificates.crt";
+        mode = "0444";
+        source = "${pkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt";
       }
       {
         path = "/usr/lib/aos/nix-registration";

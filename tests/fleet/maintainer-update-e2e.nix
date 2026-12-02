@@ -29,15 +29,34 @@
   serverCertificate = credentialFile "maintainer-fleet-server-certificate" (builtins.readFile ../fixtures/release-fleet-server.crt);
   serverPrivateKey = credentialFile "maintainer-fleet-server-private-key" (builtins.readFile ../fixtures/release-fleet-server.key);
 
-  hubSystem = fixture.hubSystem.extendModules {
-    modules = [
-      {
+  hubEdgeHostConfiguration = pkgs.writeTextFile {
+    name = "aos-maintainer-update-hub-host-configuration.nix";
+    text = ''
+      {lib, ...}: {
         # The byte-forwarding test edge terminates TLS without minting trusted
         # transport evidence. Keep the native cleartext listener's authority
         # aligned with the Host header while clients exercise the HTTPS URL.
         aos.registry-hub.externalUrl = lib.mkForce "http://aos.andyl.org";
+        aos.networkPolicy.allowedTCP = [443];
+        aos.security.pki.certificates = [${builtins.toJSON caCertificate}];
+      }
+    '';
+  };
+
+  maintainerPkiHostConfiguration = pkgs.writeTextFile {
+    name = "aos-maintainer-update-pki-host-configuration.nix";
+    text = ''
+      {...}: {
+        aos.security.pki.certificates = [${builtins.toJSON caCertificate}];
+      }
+    '';
+  };
+
+  hubSystem = fixture.hubSystem.extendModules {
+    modules = [
+      {
+        aos.activation.stages.host.configuration = [(builtins.toString hubEdgeHostConfiguration)];
         aos.security.pki.certificates = [caCertificate];
-        aos.firewall.allowedTCP = [443];
         environment.systemPackages = [releaseTool];
 
         systemd.services.maintainer-upstream-edge = {
@@ -68,6 +87,7 @@
   maintainerSystem = fixture.publisherSystem.extendModules {
     modules = [
       {
+        aos.activation.stages.host.configuration = [(builtins.toString maintainerPkiHostConfiguration)];
         aos.security.pki.certificates = [caCertificate];
       }
     ];
@@ -226,6 +246,7 @@ in {
       hub.wait_for_unit("multi-user.target", timeout=240)
       maintainer.wait_for_unit("multi-user.target", timeout=240)
       hub.succeed(textwrap.dedent("""
+          set -eu
           systemctl is-active --quiet aos-hub.service
           systemctl start maintainer-upstream-edge.service
           systemctl is-active --quiet maintainer-upstream-edge.service
@@ -292,6 +313,8 @@ in {
             'sandbox = true' \
             'build-users-group =' > /tmp/maintainer-nix.conf
           {MOUNT} --bind /tmp/maintainer-nix.conf /etc/nix/nix.conf
+          SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+          NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
           NIX_CONFIG= {NIX_DAEMON} > /tmp/maintainer-nix-daemon.log 2>&1 &
           attempt=0
           while ! NIX_CONFIG= NIX_REMOTE=daemon {NIX} store ping > /dev/null 2>&1; do
@@ -378,7 +401,19 @@ in {
           except json.JSONDecodeError as error:
               raise AssertionError((arguments, status, stdout, stderr)) from error
           assert result["schemaVersion"] == "aos.maintain.cli/v2", result
-          assert result["disposition"] == expected, (arguments, result, stderr)
+          if result["disposition"] != expected:
+              failure_report = None
+              run_id = result.get("runId")
+              if run_id:
+                  _, inspect_out, inspect_err = maintainer.execute(textwrap.dedent(f"""
+                      cd {REPOSITORY}
+                      export HOME={HOME}
+                      export USER=maintainer
+                      export PATH={TOOLS}/bin:$PATH
+                      {AOS} maintain --state-dir {STATE} --json inspect {shlex.quote(run_id)} --failure
+                  """), timeout=60)
+                  failure_report = (inspect_out, inspect_err)
+              raise AssertionError((arguments, result, stderr, failure_report))
           assert result["exitCode"] == status, (arguments, result, stderr)
           return result
 
@@ -480,7 +515,8 @@ in {
       assert "evidence" not in prepared["data"], prepared
       draft = prepared["data"]["pullRequest"]
       assert draft["baseBranch"] == "main", draft
-      assert draft["head"].startswith("maintainer/upgrade-"), draft
+      assert draft["branch"].startswith("maintainer/upgrade-"), draft
+      assert len(draft["head"]) == 40, draft
       assert draft["gateResultsDigest"] == gate_results_digest, draft
       assert "maintain-fixture-1" in draft["title"], draft
 
