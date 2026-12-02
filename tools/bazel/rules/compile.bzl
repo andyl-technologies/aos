@@ -20,6 +20,25 @@ def rust_library(name, package = None, license_domain = None, tags = [], **kwarg
 def rust_binary(name, package = None, license_domain = None, tags = [], **kwargs):
     _rust_binary(name = name, **_rust_attributes(package, license_domain, tags, kwargs))
 
+def rust_static_binary(name, package = None, license_domain = None, tags = [], deps = [], rustc_flags = [], **kwargs):
+    """Builds a statically linked Linux binary while keeping exec tools dynamic."""
+    _rust_binary(
+        name = name,
+        **_rust_attributes(
+            package,
+            license_domain,
+            tags,
+            dict(
+                kwargs,
+                deps = list(deps) + ["@aos_static//:static_runtime"],
+                rustc_flags = list(rustc_flags) + [
+                    "-Ctarget-feature=+crt-static",
+                    "-Crelocation-model=static",
+                ],
+            ),
+        )
+    )
+
 def rust_proc_macro(name, package = None, license_domain = None, tags = [], **kwargs):
     _rust_proc_macro(name = name, **_rust_attributes(package, license_domain, tags, kwargs))
 

@@ -8,6 +8,8 @@
   sharedBazelRemoteExec ? false,
 }: rec {
   mkAosBazelToolchains = import ./toolchains.nix {inherit pkgs lib;};
+  mkAosBazelCrossToolchains = import ./cross-toolchains.nix {inherit pkgs lib;};
+  mkAosBazelBpfTools = import ./bpf-tools.nix {inherit pkgs lib;};
   mkAosBazelNativeLibraries = import ./native-libraries.nix {inherit pkgs lib;};
   mkAosBazelStaticLibraries = import ./static-libraries.nix {inherit pkgs lib;};
   mkAosBazelCargoDeps = import ./cargo-deps.nix {
@@ -122,8 +124,35 @@
         pkgConfigDependencies = ["openssl_crypto" "zlib"];
         prefixEnvironmentVariable = "AOS_LIBSSH2_PREFIX";
       };
+      libbpf = {
+        package = pkgs.libbpf;
+        libraryFile = "lib/libbpf.so";
+        pkgConfigFiles = ["lib/pkgconfig/libbpf.pc"];
+      };
+      json_c = {
+        package = pkgs.json-c;
+        libraryFile = "lib/libjson-c.so";
+        pkgConfigFiles = ["lib/pkgconfig/json-c.pc"];
+      };
     };
   };
+  aosBazelStaticLibraries = mkAosBazelStaticLibraries {
+    libraries = {
+      sqlite = {
+        package = pkgs.sqliteStatic;
+        linkage = "static";
+        libraryFile = "lib/libsqlite3.a";
+        pkgConfigFiles = ["lib/pkgconfig/sqlite3.pc"];
+      };
+      zstd = {
+        package = pkgs.zstd;
+        linkage = "static";
+        libraryFile = "lib/libzstd.a";
+        pkgConfigFiles = ["lib/pkgconfig/libzstd.pc"];
+      };
+    };
+  };
+  aosBazelBpfTools = mkAosBazelBpfTools {};
   aosBazelRuntimeTools = pkgs.runCommand "aos-bazel-runtime-tools" {} ''
     mkdir -p "$out/bin"
     ln -s ${pkgs.buildPackages.protobuf}/bin/protoc "$out/bin/protoc"
@@ -190,9 +219,11 @@
     })
     // {
       accache_crates = accacheBazelCrates;
+      aos_bpf_tools = aosBazelBpfTools;
       aos_crates = aosBazelCrates;
       aos_native = aosBazelNativeLibraries;
       aos_runtime_tools = aosBazelRuntimeTools;
+      aos_static = aosBazelStaticLibraries;
       aos_wasm_crates = aosBazelWasmCrates;
     };
   mkAosBazelWorkspace = import ./workspace.nix {
@@ -209,6 +240,13 @@
   aosBazelWorkspace = mkAosBazelWorkspace {
     root = ../../..;
     sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
+    extraFiles = [
+      "pkgs/security/BUILD.bazel"
+      "pkgs/security/aos-ebpf-lsm-policy.bpf.c"
+      "pkgs/security/aos-ebpf-lsm-policy.c"
+      "pkgs/security/aos-ebpf-net-policy.bpf.c"
+      "pkgs/security/aos-ebpf-net-policy.c"
+    ];
   };
   mkAosBazelShell = {workspace ? aosBazelWorkspace}:
     (import ./development.nix {inherit pkgs lib workspace;}).shell;

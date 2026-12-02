@@ -1,0 +1,9 @@
+exports_files(
+    [
+        "aos-ebpf-lsm-policy.bpf.c",
+        "aos-ebpf-lsm-policy.c",
+        "aos-ebpf-net-policy.bpf.c",
+        "aos-ebpf-net-policy.c",
+    ],
+    visibility = ["//visibility:public"],
+)

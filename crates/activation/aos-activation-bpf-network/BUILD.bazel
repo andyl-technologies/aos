@@ -1,5 +1,6 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:bpf.bzl", "aos_bpf_object")
+load("//tools/bazel/rules:compile.bzl", "cc_binary", "rust_library", "rust_static_binary")
 load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
@@ -31,7 +32,7 @@ rust_library(
     ],
 )
 
-rust_binary(
+rust_static_binary(
     name = "aos-ebpf-net-policy-provider",
     srcs = ["src/main.rs"],
     crate_root = "src/main.rs",
@@ -39,6 +40,28 @@ rust_binary(
     deps = [
         ":aos_activation_bpf_network",
         "@aos_crates//:anyhow",
+    ],
+)
+
+aos_bpf_object(
+    name = "aos_ebpf_net_policy_bpf",
+    src = "//pkgs/security:aos-ebpf-net-policy.bpf.c",
+    out = "aos-ebpf-net-policy.bpf.o",
+)
+
+cc_binary(
+    name = "aos-ebpf-net-policy-loader",
+    srcs = ["//pkgs/security:aos-ebpf-net-policy.c"],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    deps = [
+        "@aos_bpf_tools//:linux_headers",
+        "@aos_native//:json_c",
+        "@aos_native//:libbpf",
     ],
 )
 
@@ -53,6 +76,11 @@ aos_package(
     package = PACKAGE,
     artifacts = {
         ":aos-ebpf-net-policy-provider": "bin/aos-ebpf-net-policy-provider",
+        ":aos-ebpf-net-policy-loader": "libexec/aos-ebpf-net-policy-loader",
+        ":aos_ebpf_net_policy_bpf": "lib/bpf/aos-ebpf-net-policy.bpf.o",
     },
-    executables = ["bin/aos-ebpf-net-policy-provider"],
+    executables = [
+        "bin/aos-ebpf-net-policy-provider",
+        "libexec/aos-ebpf-net-policy-loader",
+    ],
 )
