@@ -10,7 +10,6 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::backend::CheckedStatement;
-use crate::db::Database;
 use crate::db::DirectSqlOwner;
 use crate::db::DirectUploadSessionRecord;
 use aos_hub_model::auth::jwt::Claims;
