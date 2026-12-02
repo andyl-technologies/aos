@@ -66,12 +66,7 @@ pub(super) async fn send<'a>(
         ));
     };
     let scope = Scope::new(expires_at, uncertainty, client_signal, fresh)?;
-    let deadline = u64::try_from(expires_at).unwrap_or(0);
-    let permit = scope
-        .run(policy::request::acquire_until(
-            &policy, class, deadline, fresh,
-        ))
-        .await?;
+    let permit = scope.acquire(&policy, class).await?;
     scope.lifetime.retain_capacity(permit)?;
     let (status, headers, reader) = scope
         .run(async {
@@ -165,6 +160,43 @@ impl<'a> Scope<'a> {
             "configured request expired or unbounded"
         );
         Ok(remaining as u64)
+    }
+
+    /// Waits for configured request capacity inside the original window.
+    ///
+    /// The provider pool re-polls its waiters on their own runtime timers and
+    /// runs this scope's full check on every poll, so waiting adds no progress
+    /// ticks or cancellation loop: under saturation those per-waiter timers
+    /// would occupy the isolate that releases and admits capacity. The
+    /// original cutoff still ends the wait, and a cancellation is observed at
+    /// the waiter's next pool poll.
+    ///
+    /// # Errors
+    /// Returns pool, cancellation, freshness and deadline failures.
+    async fn acquire(
+        &self,
+        policy: &policy::Policy,
+        class: Class,
+    ) -> Result<provider_capacity::Permit> {
+        self.check()?;
+        let seconds = self.remaining()?;
+        let deadline = u64::try_from(self.expires_at).unwrap_or(0);
+
+        let check = || self.check();
+        let acquisition = policy::request::acquire_until(policy, class, deadline, &check);
+        let timeout = async {
+            worker::Delay::from(Duration::from_secs(seconds)).await;
+            anyhow::bail!("configured request original deadline elapsed")
+        };
+        futures_util::pin_mut!(acquisition, timeout);
+        match select(acquisition, timeout).await {
+            Either::Left((permit, _)) => {
+                let permit = permit?;
+                self.check()?;
+                Ok(permit)
+            }
+            Either::Right((result, _)) => result,
+        }
     }
 
     async fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
