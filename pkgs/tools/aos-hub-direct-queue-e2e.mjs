@@ -788,7 +788,9 @@ async function pointers() {
 
 try {
   await runtime.ready;
-  await writeFile(join(root, "ready.json"), JSON.stringify({ origin }), { mode: 0o600 });
+  // The test polls for this file's existence, so it must appear complete.
+  await writeFile(join(root, "ready.pending"), JSON.stringify({ origin }), { mode: 0o600 });
+  await rename(join(root, "ready.pending"), join(root, "ready.json"));
   for (;;) {
     try { await access(join(root, "hydrated")); break; } catch (error) { if (error.code !== "ENOENT") throw error; }
     await pause(25);

@@ -117,7 +117,7 @@ impl InlineWrite<'_> {
 
         // The lease precedes the slot, so a burst of waiting writes never
         // holds provider capacity while one lease renewal is in flight.
-        let lease = acquire_configured_lease(
+        acquire_configured_lease(
             self.env,
             &authority.object,
             &authority.domain.issuer_installation,
@@ -136,6 +136,21 @@ impl InlineWrite<'_> {
             || async { Ok(()) },
         )
         .await?;
+
+        // A deep slot queue can outlast the lease taken before the wait, and a
+        // lease that lapses during the PUT aborts it after dispatch, leaving the
+        // key fenced as unknown. Take the current lease again while holding the
+        // slot: the renewal cache answers at once unless the earlier lease has
+        // aged out, so only that case renews under a held slot.
+        let lease = acquire_configured_lease(
+            self.env,
+            &authority.object,
+            &authority.domain.issuer_installation,
+            &authority.domain.write_cohort,
+            &authority.domain.staging_prefix,
+        )
+        .await
+        .context("external inline: lease after slot")?;
         Ok(PreparedInlineWrite {
             authority,
             lease,
