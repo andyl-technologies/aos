@@ -1,6 +1,7 @@
 //! Journaled conditional writes of inline pointers to the deployment R2 bucket.
 //!
-//! The pending record and the per-key marker are durable before dispatch.
+//! The foreground provider slot is owned first; the pending record and the
+//! per-key marker are then durable before dispatch.
 //! Only a positive acknowledgement or a definitive refusal of a first dispatch
 //! settles a record; every other outcome keeps the write unknown.
 
@@ -10,6 +11,7 @@ use worker::{Env, Storage};
 
 use super::checks::{self, Authorized};
 use super::journal::{self, Decision, InlineEffect, Observed};
+use super::order::{self, Refused, Step};
 use super::runtime::{exclude_staged, read_fence};
 use super::{InlineReply, InlineTurn};
 use crate::direct_guard::runtime::{read, write};
@@ -48,31 +50,43 @@ pub(super) async fn publish(
     };
 
     exclude_staged(storage).await?;
-    if fresh {
-        write(storage, &key, &expected).await?;
-    }
-    // This overwrites a settled marker. Resolution re-asserts it: a crash
-    // between the record and the marker leaves a pending record that no
-    // dispatch has yet reached.
-    write(storage, journal::PENDING_MARKER, &expected.operation_id).await?;
 
     let target = &authorized.placement.final_key;
-    let outcome = conditional::put(
-        env,
-        target,
-        &authorized.bytes,
-        &authorized.permission.condition,
-        &turn.admission.intent.expected_sha256,
-        || dispatch_time(qualified, turn, authorized.permission),
-    )
+    let current = || dispatch_time(qualified, turn, authorized.permission);
+    // The slot is owned before the pending record exists, so a capacity
+    // refusal leaves no journal record behind.
+    let begin = async {
+        if fresh {
+            write(storage, &key, &expected).await?;
+        }
+        // This overwrites a settled marker. Resolution re-asserts it: a crash
+        // between the record and the marker leaves a pending record that no
+        // dispatch has yet reached.
+        write(storage, journal::PENDING_MARKER, &expected.operation_id).await
+    };
+    let outcome = order::run(conditional::reserve(&current), begin, |capacity| {
+        conditional::put(
+            env,
+            capacity,
+            target,
+            &authorized.bytes,
+            &authorized.permission.condition,
+            &turn.admission.intent.expected_sha256,
+            &current,
+        )
+    })
     .await;
 
     match outcome {
-        Err(refusal) if fresh => {
+        Err(Refused {
+            step: Step::Capacity,
+            error,
+        }) if fresh => Err(error),
+        Err(Refused { error, .. }) if fresh => {
             // Nothing reached the provider, so the attempt is withdrawn.
             storage.delete(journal::PENDING_MARKER).await?;
             storage.delete(&key).await?;
-            Err(refusal)
+            Err(error)
         }
         Err(_) | Ok(ConditionalPut::Unknown) => anyhow::bail!(journal::UNKNOWN),
         Ok(ConditionalPut::Applied(object)) => {

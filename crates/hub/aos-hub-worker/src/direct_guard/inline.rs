@@ -3,7 +3,8 @@
 //! An inline turn carries Native's individually signed permission, the exact
 //! retained admission and the pointer's exact bytes. While holding the same
 //! per-key gate as staged turns, the guard authenticates the turn, checks the
-//! bytes against the declaration, journals a pending effect and dispatches one
+//! bytes against the declaration, reserves one foreground provider slot,
+//! journals a pending effect and dispatches one
 //! conditional provider write. A positive acknowledgement becomes a receipt
 //! signed with the physical guard key; a definitive precondition failure tells
 //! the broker that the item needs the staged lifecycle.
@@ -26,6 +27,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod checks;
 pub(crate) mod journal;
+pub(crate) mod order;
 
 #[cfg(target_arch = "wasm32")]
 mod managed;

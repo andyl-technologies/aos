@@ -885,7 +885,8 @@ struct ExternalPermission {
 ///
 /// # Errors
 /// Returns an error for another owner, expired permission, changed source,
-/// unresolved storage or a receipt that predates the reservation.
+/// unresolved storage, an unresolved inline pointer write on this key, or a
+/// receipt that predates the reservation.
 pub(crate) async fn check_external_stage(
     storage: &Storage,
     operation_id: &str,
@@ -895,6 +896,11 @@ pub(crate) async fn check_external_stage(
 ) -> Result<Option<WireInteger>> {
     use aos_hub_db::storage_authority::external_object::stage::ExternalStageContext;
     use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation as Action;
+    // A new staged effect on this key waits for an unresolved inline pointer
+    // write; a retained receipt replays without a new provider request.
+    if !receipt_exists {
+        super::inline::ensure_settled(storage).await?;
+    }
     let Some(owner) = read::<Reservation>(storage, OWNER).await? else {
         return Ok(None);
     };

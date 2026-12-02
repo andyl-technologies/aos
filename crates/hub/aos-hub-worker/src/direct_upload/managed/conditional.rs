@@ -41,17 +41,32 @@ pub(crate) struct ChecksummedHead {
     pub(crate) sha256: Option<String>,
 }
 
+/// Reserves the one ordinary foreground provider slot of a conditional write.
+///
+/// The caller acquires it before journaling the write as pending, so a
+/// capacity refusal leaves no pending record behind.
+///
+/// # Errors
+/// Returns the `check` error or a capacity refusal.
+pub(crate) async fn reserve<F: Fn() -> anyhow::Result<()>>(
+    check: &F,
+) -> anyhow::Result<provider_capacity::Permit> {
+    provider_capacity::acquire_class_checked(1, Class::Foreground, check).await
+}
+
 /// Writes `bytes` to `key` only if the destination matches `condition`.
 ///
-/// Capacity is one ordinary foreground provider slot. `before_dispatch` runs
-/// after capacity is granted and immediately before the request.
+/// `capacity` is the slot from [`reserve`]; it stays owned until the
+/// response is handled, so a dispatched request is always counted against
+/// the configured pool. `before_dispatch` runs immediately before the request.
 ///
 /// # Errors
 /// Returns an error only when the write was refused before dispatch: a
-/// capacity or cutoff refusal, or a malformed option. Any failure after
-/// dispatch is reported as [`ConditionalPut::Unknown`].
+/// cutoff refusal or a malformed option. Any failure after dispatch is
+/// reported as [`ConditionalPut::Unknown`].
 pub(crate) async fn put<F: Fn() -> anyhow::Result<()>>(
     env: &worker::Env,
+    capacity: provider_capacity::Permit,
     key: &str,
     bytes: &[u8],
     condition: &DirectInlineCondition,
@@ -74,10 +89,8 @@ pub(crate) async fn put<F: Fn() -> anyhow::Result<()>>(
     set(&options, "sha256", &JsValue::from_str(sha256))?;
     let bucket = bucket(env)?;
 
-    // Hold the slot across the cutoff check so a dispatched request is
-    // always counted against the configured pool.
-    let _capacity =
-        provider_capacity::acquire_class_checked(1, Class::Foreground, &before_dispatch).await?;
+    // The slot is held across the cutoff check and the whole request.
+    let _capacity = capacity;
     before_dispatch()?;
 
     let acknowledged = super::invoke_await_unmetered_observed(
