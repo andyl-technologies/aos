@@ -80,6 +80,7 @@ rust_library(
 
 rust_test(
     name = "aos_registry_authoring_test",
+    args = ["--test-threads=1"],
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/lib.rs",
     edition = "2024",

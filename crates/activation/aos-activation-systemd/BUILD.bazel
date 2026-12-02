@@ -1,0 +1,75 @@
+load("@aos_runtime_tools//:tools.bzl", "TEST_TOOLS_PATH")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-activation-systemd",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Systemd service, identity, listener, watchdog, and credential activation handlers",
+)
+
+COMMON_DEPS = [
+    "//crates/activation/aos-activation:aos_activation",
+    "//crates/core/aos-core:aos_core",
+    "//crates/linux/aos-systemd-client:aos_systemd_client",
+    "//crates/modules/aos-module-format:aos_module_format",
+    "//crates/nix/aos-nix:aos_nix",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:hex",
+    "@aos_crates//:rustix",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:tempfile",
+    "@aos_crates//:tokio",
+]
+
+rust_binary(
+    name = "aos-systemd-credential-encrypt",
+    srcs = [
+        "src/bin/aos-systemd-credential-encrypt.rs",
+        "src/credential_encryption.rs",
+    ],
+    crate_root = "src/bin/aos-systemd-credential-encrypt.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS,
+)
+
+rust_binary(
+    name = "aos-systemd-native-resource-provider",
+    srcs = ["src/bin/aos-systemd-native-resource-provider.rs"] + glob(["src/resource_effects/**/*.rs"]),
+    crate_root = "src/bin/aos-systemd-native-resource-provider.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS,
+)
+
+rust_test(
+    name = "aos_systemd_credential_encrypt_test",
+    crate = ":aos-systemd-credential-encrypt",
+    env = {"PATH": TEST_TOOLS_PATH},
+)
+
+rust_test(
+    name = "aos_systemd_native_resource_provider_test",
+    crate = ":aos-systemd-native-resource-provider",
+    env = {"PATH": TEST_TOOLS_PATH},
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-systemd-credential-encrypt": "bin/aos-systemd-credential-encrypt",
+        ":aos-systemd-native-resource-provider": "bin/aos-systemd-native-resource-provider",
+    },
+    executables = [
+        "bin/aos-systemd-credential-encrypt",
+        "bin/aos-systemd-native-resource-provider",
+    ],
+)

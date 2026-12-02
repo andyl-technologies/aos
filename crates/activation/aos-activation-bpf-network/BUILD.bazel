@@ -1,0 +1,58 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-activation-bpf-network",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "eBPF network policy activation provider",
+)
+
+rust_library(
+    name = "aos_activation_bpf_network",
+    crate_name = "aos_activation_bpf_network",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_binary(
+    name = "aos-ebpf-net-policy-provider",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_activation_bpf_network",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_test(
+    name = "aos_activation_bpf_network_test",
+    crate = ":aos_activation_bpf_network",
+    deps = ["@aos_crates//:tempfile"],
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-ebpf-net-policy-provider": "bin/aos-ebpf-net-policy-provider",
+    },
+    executables = ["bin/aos-ebpf-net-policy-provider"],
+)

@@ -44,6 +44,7 @@ rust_test(
     args = [
         "--skip",
         "evaluation::tests::session_",
+        "--test-threads=1",
     ],
     crate = ":aos_deployment",
     env = {
