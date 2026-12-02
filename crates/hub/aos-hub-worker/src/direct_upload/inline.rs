@@ -51,12 +51,34 @@ pub(crate) async fn fetch(mut request: Request, env: &Env) -> worker::Result<Res
             headers.set("cache-control", "private, no-store")?;
             Ok(Response::from_bytes(body)?.with_headers(headers))
         }
+        Err(error) if error.is::<AuthorizeUnavailable>() => {
+            worker::console_error!("direct_upload_inline_authorize_unavailable");
+            Response::error("direct upload control unavailable", 503)
+        }
         Err(_) => {
             worker::console_error!("direct_upload_inline_request_refused");
             Response::error("direct upload control unavailable", 409)
         }
     }
 }
+
+/// Marks an InlineAuthorize exchange that failed before any guard effect.
+///
+/// No pointer has a provider effect yet, so the client may replay the whole
+/// batch; the 503 keeps that failure retryable instead of a terminal refusal.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuthorizeUnavailable;
+
+#[cfg(target_arch = "wasm32")]
+impl std::fmt::Display for AuthorizeUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("direct inline authorization unavailable before effects")
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl std::error::Error for AuthorizeUnavailable {}
 
 #[cfg(target_arch = "wasm32")]
 async fn execute(request: &mut Request, env: &Env) -> Result<Vec<u8>> {
@@ -96,7 +118,8 @@ async fn execute(request: &mut Request, env: &Env) -> Result<Vec<u8>> {
         DirectInlineLogicalRequest::Authorize { intents },
         latest_now,
     )
-    .await?;
+    .await
+    .map_err(|error| error.context(AuthorizeUnavailable))?;
 
     let mut response = plan::response(batch.operation_id.clone(), &authorized.errors);
     let declared = batch
