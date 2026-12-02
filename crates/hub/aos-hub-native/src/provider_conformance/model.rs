@@ -53,6 +53,14 @@ pub(super) enum Phase {
     CreateAbort,
     Abort,
     LatePartAfterAbort,
+    ConditionalCreate,
+    ConditionalCreateConflict,
+    ConditionalCreateHead,
+    ConditionalReplace,
+    ConditionalReplaceStale,
+    ConditionalReplaceHead,
+    RejectWrongPutChecksum,
+    WrongPutChecksumAbsent,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -154,4 +162,8 @@ pub(super) struct Report {
     pub provider_copy: ObjectReceipt,
     pub observations: Vec<Observation>,
     pub cleanup_state: String,
+    /// Outcome of the trailing conditional whole-object PUT experiment:
+    /// `enforced` when every step held, `unenforced` when the last retained
+    /// step recorded the provider's deviation and the experiment stopped.
+    pub conditional_put_state: String,
 }

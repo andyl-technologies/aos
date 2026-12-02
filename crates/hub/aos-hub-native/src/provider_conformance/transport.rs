@@ -34,6 +34,8 @@ pub(super) struct Response {
     pub request_id: Option<String>,
     pub content_length: Option<u64>,
     pub content_range: Option<String>,
+    /// Base64 full-object SHA-256 a checksum-mode HEAD reports back.
+    pub checksum_sha256: Option<String>,
 }
 
 pub(super) async fn dispatch(
@@ -124,6 +126,7 @@ impl Exchange {
         let version = header(&self.response, "x-amz-version-id", &self.secrets)?;
         let request_id = header(&self.response, "x-amz-request-id", &self.secrets)?;
         let content_range = header(&self.response, "content-range", &self.secrets)?;
+        let checksum_sha256 = header(&self.response, "x-amz-checksum-sha256", &self.secrets)?;
         let content_length = header(&self.response, "content-length", &self.secrets)?
             .map(|value| {
                 value
@@ -167,6 +170,7 @@ impl Exchange {
             request_id,
             content_length,
             content_range,
+            checksum_sha256,
         };
         // Receipt parsing may still fail. Keep the exact bounded response
         // commitment without turning an HTTP reply into settled effect proof.
