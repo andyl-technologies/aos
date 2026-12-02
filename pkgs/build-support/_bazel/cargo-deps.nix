@@ -13,6 +13,8 @@ in
     workspaceRoot ? ../../../crates,
     cargoVendor ? defaultCargoVendor,
     excludeDirs ? ["accache"],
+    workspaceMembers ? null,
+    stripDevDependencies ? false,
     licenseDomain ? "apache-host",
     platforms ? [
       "x86_64-unknown-linux-gnu"
@@ -71,6 +73,10 @@ in
       (builtins.attrNames entries);
 
     rustLayout = builtins.toFile "${name}-rust-layout.json" (builtins.toJSON (walkRustFiles ""));
+    workspaceFilter = builtins.toFile "${name}-workspace-filter.json" (builtins.toJSON {
+      members = workspaceMembers;
+      strip_dev_dependencies = stripDevDependencies;
+    });
 
     dummyWorkspace =
       pkgs.buildPackages.runCommand "${name}-dummy-workspace" {
@@ -79,17 +85,52 @@ in
         mkdir -p "$out"
         cp -a ${manifestOnly}/. "$out/"
         chmod -R u+w "$out"
-        ${pkgs.buildPackages.python3}/bin/python3 - ${rustLayout} "$out" <<'PY'
+        ${pkgs.buildPackages.python3}/bin/python3 - ${rustLayout} ${workspaceFilter} "$out" <<'PY'
         import json
+        import re
         import sys
         from pathlib import Path
 
         layout = json.loads(Path(sys.argv[1]).read_text())
-        dst = Path(sys.argv[2])
+        ws_filter = json.loads(Path(sys.argv[2]).read_text())
+        dst = Path(sys.argv[3])
         for rel in layout:
             target = dst / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("fn main() {}\n" if target.name == "main.rs" else "")
+
+        members = ws_filter.get("members")
+        if members is not None:
+            root_manifest = dst / "Cargo.toml"
+            text = root_manifest.read_text()
+            rendered = "members = [\n" + "".join(f'    "{m}",\n' for m in members) + "]"
+            updated, count = re.subn(r"members\s*=\s*\[[^\]]*\]", rendered, text, count=1, flags=re.S)
+            if count != 1:
+                raise RuntimeError("expected a single workspace members list in root Cargo.toml")
+            root_manifest.write_text(updated)
+
+        if ws_filter.get("strip_dev_dependencies"):
+            member_roots = [dst / m for m in members] if members is not None else [p.parent for p in dst.rglob("Cargo.toml") if p != dst / "Cargo.toml"]
+            for member_root in member_roots:
+                manifest = member_root / "Cargo.toml"
+                if not manifest.is_file():
+                    continue
+                out_lines = []
+                skipping = False
+                for line in manifest.read_text().splitlines(keepends=True):
+                    stripped = line.strip()
+                    if stripped.startswith("[") and not stripped.startswith("[["):
+                        skipping = (
+                            stripped == "[dev-dependencies]"
+                            or stripped.startswith("[dev-dependencies.")
+                            or stripped.endswith(".dev-dependencies]")
+                            or ".dev-dependencies." in stripped
+                        )
+                    elif stripped.startswith("[["):
+                        skipping = False
+                    if not skipping:
+                        out_lines.append(line)
+                manifest.write_text("".join(out_lines))
         PY
       '';
 

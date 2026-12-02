@@ -1,0 +1,81 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library", "rust_shared_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-hub-console",
+    version = "0.1.0",
+    edition = "2021",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Typed Leptos management application for the AOS Hub control plane",
+)
+
+LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = ["src/main.rs"],
+)
+
+filegroup(
+    name = "console_srcs",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+CONSOLE_DEPS = [
+    "//crates/hub/aos-hub-api:aos_hub_api",
+    "//crates/hub/aos-hub-ui:aos_hub_ui",
+    "//crates/modules/aos-module-docs:aos_module_docs",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+] + aos_crates_deps([
+    "serde",
+    "serde_json",
+    "thiserror",
+]) + select({
+    "@platforms//cpu:wasm32": [
+        "@aos_wasm_crates//:futures",
+        "@aos_wasm_crates//:gloo-net",
+        "@aos_wasm_crates//:js-sys",
+        "@aos_wasm_crates//:leptos",
+        "@aos_wasm_crates//:wasm-bindgen",
+        "@aos_wasm_crates//:wasm-bindgen-futures",
+        "@aos_wasm_crates//:web-sys",
+    ],
+    "//conditions:default": [],
+})
+
+rust_library(
+    name = "aos_hub_console",
+    crate_name = "aos_hub_console",
+    srcs = LIB_SRCS,
+    compile_data = ["assets/app.css"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = CONSOLE_DEPS,
+)
+
+rust_shared_library(
+    name = "aos_hub_console_wasm",
+    crate_name = "aos_hub_console",
+    srcs = LIB_SRCS,
+    compile_data = ["assets/app.css"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = CONSOLE_DEPS,
+)
+
+rust_binary(
+    name = "aos-hub-console",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [":aos_hub_console"],
+)
+
+rust_test(
+    name = "aos_hub_console_test",
+    crate = ":aos_hub_console",
+)

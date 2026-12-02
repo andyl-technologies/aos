@@ -151,6 +151,52 @@
       "//crates/activation/aos-activation-systemd:package"
     ];
   };
+  hubAndWebWorkspace = pkgs.mkAosBazelWorkspace {
+    root = ../..;
+    sourceDirectories = [
+      "api/proto"
+      "tools/bazel/toolchains"
+      "tools/bazel/rules"
+      "crates/activation/aos-activation"
+      "crates/artifacts/aos-artifact-evidence"
+      "crates/artifacts/aos-nar"
+      "crates/artifacts/aos-oci"
+      "crates/artifacts/aos-oci-types"
+      "crates/bindings/libssh2-sys"
+      "crates/boot/aos-boot-identity"
+      "crates/boot/aos-boot-media"
+      "crates/boot/aos-storage-layout"
+      "crates/cli/aos-cli-ui"
+      "crates/core/aos-core"
+      "crates/hub/aos-hub-api"
+      "crates/hub/aos-hub-client"
+      "crates/hub/aos-hub-console"
+      "crates/hub/aos-hub-db"
+      "crates/hub/aos-hub-model"
+      "crates/hub/aos-hub-native"
+      "crates/hub/aos-hub-service"
+      "crates/hub/aos-hub-ui"
+      "crates/hub/aos-hub-worker"
+      "crates/modules/aos-module-docs"
+      "crates/modules/aos-module-format"
+      "crates/nix/aos-nix"
+      "crates/packages/aos-deployment"
+      "crates/packages/aos-deployment-format"
+      "crates/packages/aos-nix-cache"
+      "crates/registry/aos-registry-authoring"
+      "crates/registry/aos-registry-client"
+      "crates/registry/aos-registry-format"
+      "crates/registry/aos-registry-web"
+      "crates/release/aos-release-format"
+      "crates/transfer/aos-transfer"
+    ];
+    analysisTargets = [
+      "//crates/hub/aos-hub-console:aos_hub_console"
+      "//crates/hub/aos-hub-native:package"
+      "//crates/hub/aos-hub-worker:aos_hub_worker"
+      "//crates/registry/aos-registry-web:aos_registry_web"
+    ];
+  };
 in
   rec {
     toolchains = pkgs.aosBazelToolchains;
@@ -378,6 +424,62 @@ in
         cp ${accache-package}/nix-support/bazel-package.json "$out/accache-manifest.json"
         cp ${activation-nftables-package}/nix-support/bazel-package.json "$out/nftables-manifest.json"
       '';
+    hub-and-web-tests = pkgs.mkAosBazelCheck {
+      pname = "aos-bazel-hub-and-web-tests";
+      workspace = hubAndWebWorkspace;
+      targets = [
+        "//crates/hub/aos-hub-console:aos_hub_console_test"
+        "//crates/hub/aos-hub-db:aos_hub_db_test"
+        "//crates/hub/aos-hub-model:aos_hub_model_test"
+        "//crates/hub/aos-hub-native:aos_hub_native_test"
+        "//crates/hub/aos-hub-service:aos_hub_service_test"
+        "//crates/hub/aos-hub-ui:aos_hub_ui_test"
+        "//crates/hub/aos-hub-worker:aos_hub_worker_test"
+        "//crates/registry/aos-registry-web:aos_registry_web_test"
+      ];
+    };
+    hub-native-build = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-hub-native-build";
+      workspace = hubAndWebWorkspace;
+      targets = [
+        "//crates/hub/aos-hub-native:package"
+      ];
+    };
+    hub-native-package = pkgs.mkAosBazelPackage {
+      pname = "aos-hub-native";
+      version = "0.1.0";
+      build = hub-native-build;
+      packageLabel = "//crates/hub/aos-hub-native:package";
+      runtimeDeps = [
+        pkgs.gcc-libs
+        pkgs.openssl
+        pkgs.libssh2
+        pkgs.sqlite
+        pkgs.zstd
+        pkgs.zlib
+      ];
+    };
+    hub-and-web-wasm = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-hub-and-web-wasm";
+      workspace = hubAndWebWorkspace;
+      bazelFlags = ["--platforms=//tools/bazel/toolchains:wasm32"];
+      targets = [
+        "//crates/hub/aos-hub-console:aos_hub_console_wasm"
+        "//crates/hub/aos-hub-worker:aos_hub_worker_wasm"
+        "//crates/registry/aos-registry-web:aos_registry_web_wasm"
+      ];
+    };
+    hub-and-web =
+      pkgs.runCommand "aos-bazel-hub-and-web-check" {
+        buildDeps = [hub-and-web-tests hub-native-package hub-and-web-wasm];
+      } ''
+        ${hub-native-package}/bin/aos-hub --help > "$TMPDIR/aos-hub.help"
+        ${hub-native-package}/bin/aos-hub-egress --help > "$TMPDIR/aos-hub-egress.help"
+        grep -Fq 'Usage:' "$TMPDIR/aos-hub.help"
+        grep -Fq 'Usage:' "$TMPDIR/aos-hub-egress.help"
+        mkdir -p "$out"
+        cp ${hub-native-package}/nix-support/bazel-package.json "$out/manifest.json"
+      '';
     # Verify real first-party Rust crates compile, pass unit tests, install via
     # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
     workspace-rust =
@@ -515,7 +617,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';

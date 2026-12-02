@@ -94,6 +94,10 @@ rust_toolchain(
     binary_ext = ".wasm",
     staticlib_ext = ".a",
     dylib_ext = ".wasm",
+    extra_rustc_flags = [
+        "--cfg",
+        'getrandom_backend="wasm_js"',
+    ],
     stdlib_linkflags = [],
     default_edition = "2024",
     exec_triple = "@TRIPLE@",
