@@ -6,6 +6,7 @@
 //! source journals, while exact immutable verification can recover and requeue.
 
 mod fixture;
+mod inline;
 pub(crate) mod protocol;
 mod queue;
 
@@ -88,6 +89,25 @@ pub(crate) async fn fetch(mut request: Request, env: &Env) -> worker::Result<Res
 
 async fn forward(request: &mut Request, env: &Env) -> Result<Response> {
     let (control, bytes) = authenticate(request, env).await?;
+
+    // Inline publication keeps no run state, so it runs in this stateless
+    // invocation as the public broker does rather than in the run's object.
+    if let Action::Inline { provider, pointers } = &control.action {
+        let (status, result) = match inline::execute(&control, env, provider, pointers).await {
+            Ok(result) => (200, result),
+            Err(_) => (409, serde_json::json!(qualification_failure::refused(None))),
+        };
+        let observed_at_millis = worker::Date::now().as_millis().to_string();
+        return Ok(signed_reply(
+            env,
+            &control,
+            &bytes,
+            status,
+            observed_at_millis,
+            result,
+        )?);
+    }
+
     let headers = Headers::new();
     headers.set(
         HEADER,
@@ -145,7 +165,19 @@ pub(crate) async fn physical(
     } else {
         worker::Date::now().as_millis().to_string()
     };
-    let reply = serde_json::json!({"version":1,"requestSha256":hex::encode(sha2::Sha256::digest(&body)),
+    signed_reply(env, &control, &body, status, observed_at_millis, result)
+}
+
+/// Signs one bounded reply that binds the exact authenticated request bytes.
+fn signed_reply(
+    env: &Env,
+    control: &Control,
+    request: &[u8],
+    status: u16,
+    observed_at_millis: String,
+    result: serde_json::Value,
+) -> worker::Result<Response> {
+    let reply = serde_json::json!({"version":1,"requestSha256":hex::encode(sha2::Sha256::digest(request)),
         "nonce":control.nonce,"sourceDigest":fixture::source().map_err(runtime_error)?,
         "scriptVersion":config::runtime_script_version(env).map_err(runtime_error)?,
         "observedAtMillis":observed_at_millis,"result":result});

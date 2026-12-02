@@ -25,7 +25,9 @@ use aos_hub_db::storage_work::StorageWorkKey;
 use worker::{Env, Method, Request, Response};
 
 mod control;
-mod plan;
+// The emulated qualification route stands in for Native's InlineAuthorize
+// and then runs these same selection and guard-turn steps.
+pub(super) mod plan;
 
 #[cfg(test)]
 mod tests;
@@ -154,7 +156,7 @@ async fn execute(request: &mut Request, env: &Env) -> Result<Vec<u8>> {
 /// Returns the receipts of items whose every placement was applied, with
 /// their commit identities, in caller order.
 #[cfg(target_arch = "wasm32")]
-async fn publish<'a>(
+pub(super) async fn publish<'a>(
     env: &Env,
     qualified: &QualifiedConfig,
     context: &DirectRequestContext,

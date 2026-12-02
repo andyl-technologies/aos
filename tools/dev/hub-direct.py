@@ -74,17 +74,26 @@ OVERLOAD_DEFAULTS = {
 }
 
 POINTER_DEFAULTS = {
-    # Visibility pointers through the isolated staged path on the same
-    # fleet-shaped provider as the overload scope. Content pipelines add
-    # B-style 16 MiB uploads beside them; zero measures pointers alone.
+    # Visibility pointers on the same fleet-shaped provider as the overload
+    # scope: staged through the isolated lifecycle, or inline through the
+    # broker's guard turns in batches. Content pipelines add B-style 16 MiB
+    # uploads beside them; zero measures pointers alone.
     "AOS_DIRECT_QUEUE_CAPACITY": "8",
     "AOS_DIRECT_POINTER_MODE": "staged",
+    "AOS_DIRECT_POINTER_BATCH": "16",
     "AOS_DIRECT_POINTER_SECONDS": "180",
     "AOS_DIRECT_POINTER_PIPELINES": "16",
     "AOS_DIRECT_POINTER_BYTES": "120",
     "AOS_DIRECT_POINTER_CONTENT_PIPELINES": "0",
     "AOS_DIRECT_QUEUE_PROVIDER_MILLIS": "300",
     "AOS_DIRECT_OVERLOAD_LINK_BYTES_PER_SECOND": str(16 * 1024 * 1024),
+}
+
+# What one published pointer includes in each pointer mode.
+POINTER_PATHS = {
+    "staged": "isolated staging through close and queue verification; no Baseline/Promote/Commit",
+    "inline": "full guard publication (accepted runtime, lease, slot, journal, conditional checksum PUT, "
+              "signed receipt) in batches; no Native SQL",
 }
 
 # Waits and holds of the shared provider pool, plus work done under a slot.
@@ -193,7 +202,8 @@ def overload_report(root, window_seconds=15):
 def pointer_report(root, window_seconds=15):
     """Reports committed pointers per minute, control latency and refusals.
 
-    A staged pointer counts once its close enqueued verification. Worker
+    A staged pointer counts once its close enqueued verification, an inline
+    pointer once its batch returned a verified guard receipt for it. Worker
     refusals are bucketed by the driver's one-second log anchors. Returns True
     when no pointer failed and no fixed request window expired.
     """
@@ -239,7 +249,7 @@ def pointer_report(root, window_seconds=15):
         row = {"t": index * window_seconds, "pointersPerMinute": round(current["pointers"] * per_minute, 1)}
         if current["objects"]:
             row["contentObjectsPerMinute"] = round(current["objects"] * per_minute, 1)
-        for key in ("P.pointer", "P.close", "B.object"):
+        for key in ("P.pointer", "P.close", "P.inline", "B.object"):
             if stats := percentiles(current["controls"].get(key, [])):
                 row["control." + key] = stats
         for name in ("failures", "refusals"):
@@ -255,17 +265,28 @@ def pointer_report(root, window_seconds=15):
     for row in rows:
         if row["ok"] and row["publisher"] == "P":
             controls.setdefault(row["action"], []).append(row["millis"])
+    codes = {}
+    for row in pointers:
+        if "code" in row:
+            codes[row["code"]] = codes.get(row["code"], 0) + 1
     totals = {
         "mode": summary["mode"],
-        "path": "isolated staging through close and verification; no Baseline/Promote/Commit",
+        "path": POINTER_PATHS[summary["mode"]],
+        "batchSize": summary.get("batchSize", 1),
         "committedPointers": committed, "pointerFailures": len(pointers) - committed,
+        "pointerRefusalCodes": codes,
         "pointersPerMinute": round(committed * 60 / summary["seconds"], 1),
+        # A staged pointer's whole lifecycle; an inline pointer's batch control.
+        "pointerLatency": percentiles([row["millis"] for row in pointers if row["ok"]]),
         "contentObjects": sum(row["ok"] and row["action"] == "object" for row in rows),
         "controlLatency": {action: percentiles(values) for action, values in sorted(controls.items())},
         "refusals": refusals, "expiryRefusals": sum(expired.values()),
-        "verificationSamples": len(evidence), "capacity": summary["capacity"],
+        # Staged evidence is sampled verification receipts; inline evidence is
+        # every batch's provider interval around its guard turns.
+        "providerEvidenceSamples": len(evidence), "capacity": summary["capacity"],
         "peakProviderRequests": max((row["peakProviderRequests"] for row in evidence), default=None),
-        "verificationWait": percentiles([row["waitMillis"] for row in evidence]),
+        "verificationWait": percentiles([row["waitMillis"] for row in evidence if "waitMillis" in row]),
+        "guardPublish": percentiles([row["publishMillis"] for row in evidence if "publishMillis" in row]),
     }
     passed = totals["expiryRefusals"] == 0 and totals["pointerFailures"] == 0
     totals["verdict"] = "pass" if passed else "fail: pointers refused or fixed request windows expired"
@@ -399,10 +420,8 @@ def main():
             if args.scope == "pointers":
                 runtime_environment.update({name: os.environ.get(name, value)
                                             for name, value in POINTER_DEFAULTS.items()})
-                if runtime_environment["AOS_DIRECT_POINTER_MODE"] != "staged":
-                    # The inline guard turn loads the accepted runtime, which an
-                    # emulated Worker refuses for managed R2 (see the driver).
-                    parser.error("only AOS_DIRECT_POINTER_MODE=staged runs in the emulated Worker")
+                if runtime_environment["AOS_DIRECT_POINTER_MODE"] not in POINTER_PATHS:
+                    parser.error("AOS_DIRECT_POINTER_MODE must be staged or inline")
                 runtime_environment["AOS_DIRECT_QUEUE_PROFILE"] = "pointers"
                 # Verification evidence of sampled pointers is read after the window.
                 overload_seconds = int(runtime_environment["AOS_DIRECT_POINTER_SECONDS"]) + 120

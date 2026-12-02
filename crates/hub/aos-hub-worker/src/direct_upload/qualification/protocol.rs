@@ -3,6 +3,7 @@
 //! ```text
 //! start -> begin(object) -> grant(parts) -> report(parts) -> close(object)
 //! close -> actual verification queue -> retained proof -> authenticated status
+//! inline(pointers) -> broker guard turns -> guard-signed receipts (emulator only)
 //! ```
 
 use anyhow::{ensure, Result};
@@ -67,6 +68,45 @@ pub(crate) enum Action {
     ExpiredMutation {
         cutoff: WireInteger,
     },
+    /// Publishes fresh inline pointers through the broker's guard turns.
+    ///
+    /// Emulated runtimes only: the fixture mints the admissions and
+    /// permissions that Native's InlineAuthorize would return.
+    Inline {
+        provider: Provider,
+        pointers: Vec<InlinePointer>,
+    },
+}
+
+/// Maximum pointers of one isolated inline control.
+pub(crate) const MAX_INLINE_POINTERS: usize = 64;
+
+/// One fresh Visibility pointer of an isolated inline control.
+///
+/// The declaration is checked against the exact bytes by the broker's own
+/// batch validation, exactly as a public `PublishInlineBatch` item is.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct InlinePointer {
+    pub(crate) object_id: String,
+    pub(crate) byte_size: WireInteger,
+    pub(crate) expected_sha256: String,
+    /// Canonical padded standard base64 of the exact pointer bytes.
+    pub(crate) body: String,
+}
+
+impl InlinePointer {
+    /// Returns the private source plan whose admission carries this pointer.
+    pub(crate) fn plan(&self) -> ObjectPlan {
+        ObjectPlan {
+            object_id: self.object_id.clone(),
+            byte_size: self.byte_size,
+            expected_sha256: self.expected_sha256.clone(),
+            part_size: WireInteger::new(8 * 1024 * 1024),
+            metadata: false,
+            pointer: true,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,10 +235,40 @@ impl Control {
                     "qualification report batch invalid"
                 );
             }
+            Action::Inline { provider, pointers } => {
+                let Provider::External { selector } = provider else {
+                    anyhow::bail!("qualification inline provider must be external");
+                };
+                selector.validate()?;
+                validate_inline_pointers(pointers)?;
+            }
             _ => {}
         }
         Ok(())
     }
+}
+
+/// Checks the count, identities and declared sizes of one inline batch.
+///
+/// The bytes are checked against their declarations later by the broker's
+/// own batch validation.
+fn validate_inline_pointers(pointers: &[InlinePointer]) -> Result<()> {
+    ensure!(
+        (1..=MAX_INLINE_POINTERS).contains(&pointers.len()),
+        "qualification inline batch invalid"
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    for pointer in pointers {
+        let plan = pointer.plan();
+        ensure!(
+            valid_direct_digest(&plan.object_id)
+                && valid_direct_digest(&plan.expected_sha256)
+                && plan.valid_size()
+                && ids.insert(&pointer.object_id),
+            "qualification inline pointer invalid"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -271,6 +341,51 @@ mod tests {
                 WireInteger::new(aos_hub_model::storage::MAX_CACHE_NARINFO_BYTES as u64 + 1);
         }
         assert!(control.validate(99).is_err());
+    }
+
+    #[test]
+    fn inline_controls_are_bounded_external_pointer_batches() {
+        let pointer = |index: u8| InlinePointer {
+            object_id: format!("{:02x}", index + 1).repeat(32),
+            byte_size: WireInteger::new(120),
+            expected_sha256: "ee".repeat(32),
+            body: String::new(),
+        };
+
+        assert!(validate_inline_pointers(&[pointer(1), pointer(2)]).is_ok());
+        let full = (0..MAX_INLINE_POINTERS as u8)
+            .map(pointer)
+            .collect::<Vec<_>>();
+        assert!(validate_inline_pointers(&full).is_ok());
+
+        assert!(validate_inline_pointers(&[]).is_err());
+        assert!(validate_inline_pointers(&[pointer(1), pointer(1)]).is_err());
+        let excess = (0..=MAX_INLINE_POINTERS as u8)
+            .map(pointer)
+            .collect::<Vec<_>>();
+        assert!(validate_inline_pointers(&excess).is_err());
+        let mut large = pointer(1);
+        large.byte_size = WireInteger::new(MAX_DIRECT_INLINE_OBJECT_BYTES + 1);
+        assert!(validate_inline_pointers(&[large]).is_err());
+        assert_eq!(
+            pointer(1).plan().dependency_phase(),
+            DirectDependencyPhase::Visibility
+        );
+
+        // Managed R2 is refused before any pointer is considered.
+        let managed = Control {
+            version: 1,
+            run_id: "aa".repeat(32),
+            nonce: "bb".repeat(32),
+            source_digest: "cc".repeat(32),
+            script_version: "script-1".into(),
+            expires_at: WireInteger::new(100),
+            action: Action::Inline {
+                provider: Provider::Managed,
+                pointers: vec![pointer(1)],
+            },
+        };
+        assert!(managed.validate(99).is_err());
     }
 
     #[test]
