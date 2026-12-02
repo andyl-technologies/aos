@@ -71,6 +71,7 @@ base64 = { workspace = true }
 rand = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
+subtle = "2.6"
 ruzstd = "0.8.1"
 zeroize = { workspace = true }
 md-5 = { workspace = true }

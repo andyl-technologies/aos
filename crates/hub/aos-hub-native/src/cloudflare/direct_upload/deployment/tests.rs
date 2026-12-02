@@ -268,12 +268,44 @@ fn paired_native_key_files_are_exact_and_never_silently_trimmed() {
 
     assert_eq!(read_protected_text(&path).unwrap().as_str(), original);
 
-    for changed in [
-        format!("{original}\n"),
-        format!(" {original}"),
-        format!("{original} "),
+    for (changed, expected_fragment) in [
+        (format!("{original}\n"), "trailing LF"),
+        (format!(" {original}"), "whitespace"),
+        (format!("{original} "), "whitespace"),
+        (String::new(), "empty"),
     ] {
         std::fs::write(&path, changed).unwrap();
-        assert!(read_protected_text(&path).is_err());
+        let err = read_protected_text(&path).unwrap_err();
+        assert!(
+            err.to_string().contains(expected_fragment),
+            "expected {expected_fragment:?} in error {err:#}"
+        );
+        assert!(!err.to_string().contains(&original));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_kv_trust_validates_public_key_and_defers_namespace_provisioning() {
+    let directory = private_directory();
+    let pubkey = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[91; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let path = secret(directory.path(), "reviewer.pub", &format!("{pubkey}\n"));
+    let direct =
+        crate::cloudflare::HybridDirectUploadTrustConfig::from_public_key_file_auto_kv(&path)
+            .unwrap();
+    assert_eq!(direct.public_key, pubkey);
+    assert!(direct.namespace_id.is_empty());
+
+    let mirror =
+        crate::cloudflare::HybridMirrorTrustConfig::from_public_key_file_auto_kv(&path).unwrap();
+    assert_eq!(mirror.public_key, pubkey);
+    assert!(mirror.namespace_id.is_empty());
+    assert_eq!(
+        crate::cloudflare::hybrid_acceptance_kv_title("aos-hybrid", "HUB_DIRECT_UPLOAD_ACCEPTANCE"),
+        "aos-hybrid-HUB_DIRECT_UPLOAD_ACCEPTANCE"
+    );
 }

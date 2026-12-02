@@ -352,30 +352,50 @@ async fn migrate_held(backend: &SqlDoBackend) -> Result<()> {
         // Admission precedes the first bookkeeping write in this same DO turn.
         // The surrounding storage transaction keeps all DDL and its marker
         // atomic, including cancellation/eviction and concurrent requests.
-        backend
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS _do_migrations (\
-             id INTEGER PRIMARY KEY CHECK (id = 0), \
-             applied INTEGER NOT NULL)",
-            )
-            .await?;
+        if admission.applied == 0 {
+            backend
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS _do_migrations (\
+                 id INTEGER PRIMARY KEY CHECK (id = 0), \
+                 applied INTEGER NOT NULL)",
+                )
+                .await?;
+        }
         for migration in &MIGRATIONS[admission.applied..] {
             backend.execute_batch(migration).await?;
         }
-        let stamped = backend
-            .execute(
-                "UPDATE hub_schema_identity SET identity=?1 WHERE identity=?2",
-                &[
-                    Value::Text(SCHEMA_IDENTITY.into()),
-                    Value::Text(HISTORICAL_SCHEMA_IDENTITY.into()),
-                ],
-            )
-            .await?;
-        anyhow::ensure!(stamped == 1, "fresh serving identity did not settle");
-        backend.execute(
-            "INSERT INTO _do_migrations (id,applied) VALUES (0,?1) ON CONFLICT(id) DO UPDATE SET applied=?1",
-            &[Value::Int(i64::try_from(MIGRATIONS.len())?)],
-        ).await?;
+        if admission.applied == 0 {
+            let stamped = backend
+                .execute(
+                    "UPDATE hub_schema_identity SET identity=?1 WHERE identity=?2",
+                    &[
+                        Value::Text(SCHEMA_IDENTITY.into()),
+                        Value::Text(HISTORICAL_SCHEMA_IDENTITY.into()),
+                    ],
+                )
+                .await?;
+            anyhow::ensure!(stamped == 1, "fresh serving identity did not settle");
+            backend
+                .execute(
+                    "INSERT INTO _do_migrations (id,applied) VALUES (0,?1) ON CONFLICT(id) DO UPDATE SET applied=?1",
+                    &[Value::Int(i64::try_from(MIGRATIONS.len())?)],
+                )
+                .await?;
+        } else {
+            let updated = backend
+                .execute(
+                    "UPDATE _do_migrations SET applied=?1 WHERE id=0 AND applied=?2",
+                    &[
+                        Value::Int(i64::try_from(MIGRATIONS.len())?),
+                        Value::Int(i64::try_from(admission.applied)?),
+                    ],
+                )
+                .await?;
+            anyhow::ensure!(
+                updated == 1,
+                "forward HubDb migration version did not settle"
+            );
+        }
     }
     let current = inspect_held(backend).await?;
     anyhow::ensure!(

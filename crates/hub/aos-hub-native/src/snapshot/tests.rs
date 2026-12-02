@@ -20,18 +20,18 @@ use super::filesystem::{self, Directory, PublishError, SourceAdmission, Stage};
 use super::workflow::{self, SnapshotBudget, SnapshotError};
 use super::*;
 
-struct Fixture {
-    directory: PrivateFixtureDirectory,
-    credentials: CaptureCredentials,
+pub(super) struct Fixture {
+    pub(super) directory: PrivateFixtureDirectory,
+    pub(super) credentials: CaptureCredentials,
 }
 
-struct PrivateFixtureDirectory {
+pub(super) struct PrivateFixtureDirectory {
     _owner: TempDir,
     relative_path: PathBuf,
 }
 
 impl PrivateFixtureDirectory {
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.relative_path
     }
 }
@@ -43,7 +43,7 @@ fn private_file(directory: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     // Keep tempfile's absolute cleanup owner, but exercise custody through the
     // relative path rooted at the trusted working-directory descriptor.
     let owner = tempfile::tempdir_in(".").unwrap();
@@ -77,7 +77,7 @@ fn fixture() -> Fixture {
     }
 }
 
-fn reader_credentials(f: &Fixture) -> VerifyCredentials {
+pub(super) fn reader_credentials(f: &Fixture) -> VerifyCredentials {
     VerifyCredentials {
         wrapping: WrappingFiles {
             metadata_id: f.credentials.wrapping.metadata_id.clone(),

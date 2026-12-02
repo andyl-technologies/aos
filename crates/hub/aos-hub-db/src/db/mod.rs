@@ -2089,6 +2089,8 @@ fn sanitize_log_text(value: &str) -> String {
         .collect()
 }
 
+pub mod retention_prune;
+
 #[cfg(test)]
 #[path = "tests/mod.rs"]
 mod tests;

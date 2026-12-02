@@ -116,6 +116,7 @@ struct RetainedTable {
 
 struct MemoryReplay {
     connection: Option<Connection>,
+    temp_dir: Option<tempfile::TempDir>,
     catalogue: CompiledSqliteSnapshotCatalogue,
     tables: BTreeMap<String, RetainedTable>,
     retained_rows: u64,
@@ -131,14 +132,31 @@ impl MemoryReplay {
         budget: WorkBudget,
     ) -> ScratchResult<Self> {
         budget.check()?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix("aos-hub-scratch-verify-")
+            .tempdir()
+            .map_err(|_| budget.error_or(Failure::Schema))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| budget.error_or(Failure::Schema))?;
+        }
+        let db_path = temp_dir.path().join("scratch.sqlite");
         let connection =
-            Connection::open_in_memory().map_err(|_| budget.error_or(Failure::Schema))?;
+            Connection::open(&db_path).map_err(|_| budget.error_or(Failure::Schema))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+        }
         let observer = budget.clone();
         connection.progress_handler(1000, Some(move || observer.interrupt()));
         connection.set_prepared_statement_cache_capacity(2);
 
         let mut scratch = Self {
             connection: Some(connection),
+            temp_dir: Some(temp_dir),
             catalogue,
             tables: BTreeMap::new(),
             retained_rows: 0,
@@ -193,15 +211,15 @@ impl MemoryReplay {
     fn configure(&self) -> ScratchResult<()> {
         self.execute(
             "PRAGMA page_size=4096; PRAGMA foreign_keys=ON;
-             PRAGMA ignore_check_constraints=OFF; PRAGMA temp_store=MEMORY;
-             PRAGMA journal_mode=MEMORY; PRAGMA cache_size=-2048",
+             PRAGMA ignore_check_constraints=OFF; PRAGMA temp_store=FILE;
+             PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; PRAGMA cache_size=-8192",
             Failure::Schema,
         )?;
         let page_limit = self.limits.max_database_bytes / PAGE_BYTES;
         if self.scalar("PRAGMA page_size", Failure::Schema)? != PAGE_BYTES as i64
             || self.scalar("PRAGMA foreign_keys", Failure::Schema)? != 1
             || self.scalar("PRAGMA ignore_check_constraints", Failure::Schema)? != 0
-            || self.scalar("PRAGMA temp_store", Failure::Schema)? != 2
+            || self.scalar("PRAGMA temp_store", Failure::Schema)? != 1
             || self.scalar(
                 &format!("PRAGMA max_page_count={page_limit}"),
                 Failure::Schema,
@@ -557,6 +575,9 @@ impl MemoryReplay {
                 .map_err(|_| Failure::Cleanup)?;
         }
         connection.close().map_err(|_| Failure::Cleanup)?;
+        if let Some(temp_dir) = self.temp_dir.take() {
+            temp_dir.close().map_err(|_| Failure::Cleanup)?;
+        }
         self.budget.cleaned();
         Ok(())
     }
@@ -568,6 +589,7 @@ impl Drop for MemoryReplay {
             connection.progress_handler(0, None::<fn() -> bool>);
             drop(connection);
         }
+        drop(self.temp_dir.take());
         self.budget.cleaned();
     }
 }
