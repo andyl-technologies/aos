@@ -65,6 +65,57 @@
       "//crates/boot/aos-installer:package"
     ];
   };
+  cliWorkspace = pkgs.mkAosBazelWorkspace {
+    root = ../..;
+    sourceDirectories = [
+      "api/proto"
+      "tools/bazel/toolchains"
+      "tools/bazel/rules"
+      "crates/activation/aos-activation"
+      "crates/artifacts/aos-artifact-evidence"
+      "crates/artifacts/aos-nar"
+      "crates/artifacts/aos-oci"
+      "crates/artifacts/aos-oci-types"
+      "crates/bindings/libssh2-sys"
+      "crates/boot/aos-boot-identity"
+      "crates/boot/aos-boot-media"
+      "crates/boot/aos-boot-runtime"
+      "crates/boot/aos-platform-metadata"
+      "crates/boot/aos-storage-layout"
+      "crates/cli/aos-cli"
+      "crates/cli/aos-cli-ui"
+      "crates/cli/aos-closure-analysis"
+      "crates/cli/aos-nix-docs"
+      "crates/core/aos-core"
+      "crates/hub/aos-hub-api"
+      "crates/hub/aos-hub-client"
+      "crates/linux/aos-systemd-client"
+      "crates/modules/aos-module-docs"
+      "crates/modules/aos-module-format"
+      "crates/nix/aos-nix"
+      "crates/packages/aos-build-api"
+      "crates/packages/aos-build-client"
+      "crates/packages/aos-build-server"
+      "crates/packages/aos-deployment"
+      "crates/packages/aos-deployment-format"
+      "crates/packages/aos-nix-cache"
+      "crates/packages/aos-package-manager"
+      "crates/registry/aos-registry-authoring"
+      "crates/registry/aos-registry-client"
+      "crates/registry/aos-registry-format"
+      "crates/release/aos-image-finalizer"
+      "crates/release/aos-package-maintenance"
+      "crates/release/aos-release-coordinator"
+      "crates/release/aos-release-format"
+      "crates/transfer/aos-transfer"
+    ];
+    analysisTargets = [
+      "//crates/boot/aos-boot-runtime:package"
+      "//crates/boot/aos-platform-metadata:package"
+      "//crates/cli/aos-cli:package"
+      "//crates/linux/aos-systemd-client:aos_systemd_client"
+    ];
+  };
 in
   rec {
     toolchains = pkgs.aosBazelToolchains;
@@ -163,6 +214,71 @@ in
         grep -Fq 'aos-release-signer' "$TMPDIR/signer.help"
         mkdir -p "$out"
         cp ${release-signer-package}/nix-support/bazel-package.json "$out/manifest.json"
+      '';
+    cli-tests = pkgs.mkAosBazelCheck {
+      pname = "aos-bazel-cli-and-native-tests";
+      workspace = cliWorkspace;
+      targets = [
+        "//crates/artifacts/aos-oci:aos_oci_test"
+        "//crates/boot/aos-boot-runtime:aos_boot_runtime_test"
+        "//crates/boot/aos-platform-metadata:aos_platform_metadata_test"
+        "//crates/cli/aos-cli:aos_cli_test"
+        "//crates/cli/aos-cli-ui:aos_cli_ui_test"
+        "//crates/cli/aos-closure-analysis:aos_closure_analysis_test"
+        "//crates/cli/aos-nix-docs:aos_nix_docs_test"
+        "//crates/hub/aos-hub-api:aos_hub_api_test"
+        "//crates/hub/aos-hub-client:aos_hub_client_test"
+        "//crates/linux/aos-systemd-client:aos_systemd_client_test"
+        "//crates/nix/aos-nix:aos_nix_test"
+        "//crates/packages/aos-build-api:aos_build_api_test"
+        "//crates/packages/aos-build-client:aos_build_client_test"
+        "//crates/packages/aos-build-server:aos_build_server_test"
+        "//crates/packages/aos-deployment:aos_deployment_session_test"
+        "//crates/packages/aos-deployment:aos_deployment_test"
+        "//crates/packages/aos-nix-cache:aos_nix_cache_test"
+        "//crates/packages/aos-package-manager:aos_package_manager_test"
+        "//crates/registry/aos-registry-authoring:aos_registry_authoring_test"
+        "//crates/registry/aos-registry-client:aos_registry_client_test"
+        "//crates/release/aos-package-maintenance:aos_package_maintenance_test"
+        "//crates/release/aos-release-coordinator:aos_release_coordinator_test"
+        "//crates/transfer/aos-transfer:aos_transfer_test"
+      ];
+    };
+    cli-build = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-cli-build";
+      workspace = cliWorkspace;
+      targets = [
+        "//crates/boot/aos-boot-runtime:package"
+        "//crates/boot/aos-platform-metadata:package"
+        "//crates/cli/aos-cli:package"
+      ];
+    };
+    cli-package = pkgs.mkAosBazelPackage {
+      pname = "aos-cli";
+      version = "0.1.0";
+      build = cli-build;
+      packageLabel = "//crates/cli/aos-cli:package";
+      runtimeDeps = [
+        pkgs.gcc-libs
+        pkgs.openssl
+        pkgs.libssh2
+        pkgs.sqlite
+        pkgs.zstd
+        pkgs.zlib
+      ];
+    };
+    cli-and-native =
+      pkgs.runCommand "aos-bazel-cli-and-native-check" {
+        buildDeps = [cli-tests cli-package];
+      } ''
+        ${cli-package}/bin/aos --help > "$TMPDIR/aos.help"
+        ${cli-package}/bin/apm --help > "$TMPDIR/apm.help"
+        ${cli-package}/bin/apr --help > "$TMPDIR/apr.help"
+        grep -Fq 'Usage: aos' "$TMPDIR/aos.help"
+        grep -Fq 'Usage: apm' "$TMPDIR/apm.help"
+        grep -Fq 'Usage: apr' "$TMPDIR/apr.help"
+        mkdir -p "$out"
+        cp ${cli-package}/nix-support/bazel-package.json "$out/manifest.json"
       '';
     # Verify real first-party Rust crates compile, pass unit tests, install via
     # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
@@ -301,7 +417,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';

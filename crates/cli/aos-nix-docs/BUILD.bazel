@@ -1,0 +1,39 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-nix-docs",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Interactive and structured documentation browser for AOS",
+)
+
+rust_library(
+    name = "aos_nix_docs",
+    crate_name = "aos_nix_docs",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/cli/aos-cli-ui:aos_cli_ui",
+        "//crates/nix/aos-nix:aos_nix",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:crossterm",
+        "@aos_crates//:glob",
+        "@aos_crates//:ignore",
+        "@aos_crates//:ratatui",
+        "@aos_crates//:regex",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "aos_nix_docs_test",
+    crate = ":aos_nix_docs",
+)

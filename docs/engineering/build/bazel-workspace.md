@@ -30,6 +30,12 @@ network-isolated Nix sandboxes and in direct host development builds.
   `aosWorkspaceVendor`, using the source-built `cargo-bazel` generator. No
   generated third-party `BUILD` files or per-profile lockfiles are committed to
   Git, and `.rs` implementation edits never invalidate `@aos_crates`.
+- `pkgs/build-support/_bazel/native-libraries.nix` (`mkAosBazelNativeLibraries`)
+  exposes source-built AOS native C libraries (`openssl`, `libssh2`, `sqlite`,
+  `zstd`, and `zlib`) with isolated `pkg-config` wrappers and realized closure
+  manifests as `@aos_native`, wired into `*-sys` crates via `cargo-bazel`
+  annotations in `pkgs/build-support/_bazel/default.nix`. `@aos_runtime_tools`
+  provides Nix-built build/runtime helpers such as `protoc` and boot tools.
 - `tools/bazel/rules/` wraps Rust and C/C++ compilation with explicit AOS
   license-domain enforcement (`apache-host`, `permissive-protocol`, `gpl-qemu`)
   and versioned `aos_package` export manifests verified by `mkAosBazelPackage`.
@@ -71,7 +77,9 @@ aos-dev bazel build //tools/bazel/tests/fixture:package
 `checks.build.bazel.all` runs offline fixture compilation and execution
 (`runtime`), Rust unit tests (`unit`), self-contained cross-output-base disk
 cache reuse verification (`disk-cache`), real first-party Rust workspace tests
-and `@aos_crates` cache reuse (`workspace-rust`), and launcher/package/renderer
-policy tests (`policy`). When `sharedBazelCacheDir` is configured,
-`checks.build.bazel.cache` also proves cache reuse across separate Nix
-derivations.
+and `@aos_crates` cache reuse (`workspace-rust`), format/activation/release/boot
+tests and `aos-release-signer` packaging (`formats-and-boot`), native C-library
+bindings, CLI crate tests, and `aos`/`apm`/`apr` packaging (`cli-and-native`),
+and launcher/package/renderer policy tests (`policy`). When
+`sharedBazelCacheDir` is configured, `checks.build.bazel.cache` also proves
+cache reuse across separate Nix derivations.

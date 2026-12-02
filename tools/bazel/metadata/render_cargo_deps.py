@@ -99,7 +99,10 @@ def main() -> None:
     options = parser.parse_args()
 
     platforms = json.loads(options.platforms)
-    annotations = json.loads(options.annotations)
+    annotations = {
+        key: {"disable_pipelining": False, **value}
+        for key, value in json.loads(options.annotations).items()
+    }
     cargo_config_text = build_cargo_config(options.vendor)
 
     with tempfile.TemporaryDirectory() as scratch_str:
@@ -265,7 +268,8 @@ def main() -> None:
         for build_file in sorted(rendered.glob("BUILD.*.bazel")):
             crate_id = build_file.name[len("BUILD.") : -len(".bazel")]
             source_dir = find_vendored_crate_dir(options.vendor, crate_id)
-            dest_dir = crates_out / crate_id
+            # cargo-bazel replaces '+' build metadata with '-' in repository labels.
+            dest_dir = crates_out / crate_id.replace("+", "-")
             materialize_crate_sources(source_dir, dest_dir)
             rendered_build = rewrite_bazel_text(
                 build_file.read_text(),

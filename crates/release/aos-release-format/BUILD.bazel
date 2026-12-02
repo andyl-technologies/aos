@@ -12,6 +12,11 @@ PACKAGE = aos_rust_package(
     description = "Pure release contracts and offline verification for canonical AOS publication",
 )
 
+filegroup(
+    name = "test_support_srcs",
+    srcs = glob(["src/test_support/**/*.rs"]),
+)
+
 rust_library(
     name = "aos_release_format",
     crate_name = "aos_release_format",

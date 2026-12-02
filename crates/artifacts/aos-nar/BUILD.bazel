@@ -16,6 +16,7 @@ rust_library(
     name = "aos_nar",
     crate_name = "aos_nar",
     srcs = glob(["src/**/*.rs"]),
+    crate_features = ["compression"],
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = [
@@ -24,6 +25,8 @@ rust_library(
         "@aos_crates//:ed25519-dalek",
         "@aos_crates//:hex",
         "@aos_crates//:sha2",
+        "@aos_crates//:thiserror",
+        "@aos_crates//:zstd",
     ],
 )
 

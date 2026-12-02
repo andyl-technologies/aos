@@ -1,0 +1,50 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-transfer",
+    version = "0.1.0",
+    edition = "2021",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "HTTP, S3, and SSH artifact transfer primitives",
+)
+
+rust_library(
+    name = "aos_transfer",
+    crate_name = "aos_transfer",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["transfer"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        "@aos_crates//:anyhow",
+        "@aos_crates//:aws-config",
+        "@aos_crates//:aws-sdk-s3",
+        "@aos_crates//:aws-types",
+        "@aos_crates//:bytes",
+        "@aos_crates//:digest",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:hex",
+        "@aos_crates//:rand",
+        "@aos_crates//:reqwest",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:ssh2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:tokio",
+        "@aos_crates//:tokio-util",
+        "@aos_crates//:tracing",
+        "@aos_crates//:url",
+    ],
+)
+
+rust_test(
+    name = "aos_transfer_test",
+    crate = ":aos_transfer",
+)
