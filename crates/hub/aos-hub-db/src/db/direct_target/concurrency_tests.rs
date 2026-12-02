@@ -20,6 +20,8 @@ use aos_hub_model::auth::jwt::AUTHORIZATION_CLAIMS_VERSION;
 use aos_hub_model::domain::Permission;
 use aos_hub_model::domain::Principal;
 
+#[path = "concurrency_tests/pointer_groups.rs"]
+mod pointer_groups;
 #[path = "concurrency_tests/progress.rs"]
 mod progress;
 
@@ -318,7 +320,31 @@ async fn holds_mutation<F>(
 }
 
 async fn publication(db: &Database) -> i64 {
+    publication_with_pointers(db, &[("HEAD", "e")]).await
+}
+
+/// Builds a writing-pointers publication with one present immutable object.
+///
+/// Each pointer is a `(key, hash digit)` pair declared as a one-byte
+/// `mutable_pointer` object. Returns the immutable object's ID.
+async fn publication_with_pointers(db: &Database, pointers: &[(&str, &str)]) -> i64 {
     let publication = "direct-concurrent-publication";
+    let mut objects = vec![RegistryPublicationManifestObject {
+        object_key: "objects/leaf".into(),
+        expected_hash: "d".repeat(64),
+        expected_size: 1,
+        object_kind: "immutable".into(),
+    }];
+    objects.extend(
+        pointers
+            .iter()
+            .map(|(key, digit)| RegistryPublicationManifestObject {
+                object_key: (*key).into(),
+                expected_hash: digit.repeat(64),
+                expected_size: 1,
+                object_kind: "mutable_pointer".into(),
+            }),
+    );
     db.create_registry_publication(&NewRegistryPublication {
         publication_id: publication.into(),
         registry_id: 1,
@@ -330,28 +356,23 @@ async fn publication(db: &Database) -> i64 {
     })
     .await
     .unwrap();
-    db.begin_registry_publication_manifest_session(publication, 1, &"a".repeat(64), 2, "lease", 10)
-        .await
-        .unwrap();
+    let count = i64::try_from(objects.len()).unwrap();
+    db.begin_registry_publication_manifest_session(
+        publication,
+        1,
+        &"a".repeat(64),
+        count,
+        "lease",
+        10,
+    )
+    .await
+    .unwrap();
     db.append_registry_publication_manifest_chunk(
         publication,
         "lease",
         0,
         &"c".repeat(64),
-        &[
-            RegistryPublicationManifestObject {
-                object_key: "objects/leaf".into(),
-                expected_hash: "d".repeat(64),
-                expected_size: 1,
-                object_kind: "immutable".into(),
-            },
-            RegistryPublicationManifestObject {
-                object_key: "HEAD".into(),
-                expected_hash: "e".repeat(64),
-                expected_size: 1,
-                object_kind: "mutable_pointer".into(),
-            },
-        ],
+        &objects,
         11,
     )
     .await
@@ -653,18 +674,47 @@ async fn publication_original(
         .execute("UPDATE registry_publications SET state = 'preparing'", &[])
         .await
         .unwrap();
+    admit_publication_object(
+        db,
+        cache,
+        PublicationObject {
+            object,
+            path: "objects/leaf",
+            sha256: "d".repeat(64),
+            session_id: "nonversioned-publication-session",
+            operation_id: "8".repeat(64),
+        },
+    )
+    .await
+}
+
+/// One publication object a test session uploads.
+struct PublicationObject<'a> {
+    object: i64,
+    path: &'a str,
+    sha256: String,
+    session_id: &'a str,
+    operation_id: String,
+}
+
+/// Admits a session for `target` with the external writer fixture.
+async fn admit_publication_object(
+    db: &Database,
+    cache: &DirectUploadSessionRecord,
+    target: PublicationObject<'_>,
+) -> DirectUploadSessionRecord {
     let mut admission = cache.admission.clone();
-    admission.session_id = "nonversioned-publication-session".into();
-    admission.intent.client_operation_id = "8".repeat(64);
-    admission.intent.expected_sha256 = "d".repeat(64);
+    admission.session_id = target.session_id.into();
+    admission.intent.client_operation_id = target.operation_id;
+    admission.intent.expected_sha256 = target.sha256;
     admission.intent.target = DirectUploadTarget::PublicationObject {
         publication_id: "direct-concurrent-publication".into(),
-        surface_object_id: WireInteger::new(object as u64),
-        path: "objects/leaf".into(),
+        surface_object_id: WireInteger::new(target.object as u64),
+        path: target.path.into(),
     };
     let placement = &mut admission.placements[0];
     placement.placement_id = WireInteger::new(2);
-    placement.final_key = "registry/objects/leaf".into();
+    placement.final_key = format!("registry/{}", target.path);
     placement.staging_prefix = "registry/.aos-direct-upload".into();
     let DirectPhysicalContext::External {
         write_cohort,
@@ -691,33 +741,46 @@ async fn publication_original(
     .unwrap()
 }
 
-async fn direct_publication_accounting_contract(postgres_url: Option<String>) {
+/// A publication original staged with matching positive final receipts.
+struct StagedPublication {
+    record: DirectUploadSessionRecord,
+    evidence: DirectCompletionEvidence,
+    guard: DirectFinalGuardRecord,
+    baseline: DirectDestinationBaselineEvidence,
+}
+
+/// Builds a guard-stamp incarnation under the external fixture's authority.
+fn guard_incarnation(record: &DirectUploadSessionRecord, counter: &str) -> DirectObjectIncarnation {
     use crate::storage_authority::GuardIncarnation;
     use crate::storage_authority::StorageGuardStamp;
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("nonversioned.sqlite");
-    let db = open_publication_database(&path, postgres_url.as_deref()).await;
-    let cache = external_original(&db).await;
-    let object = publication(&db).await;
-    let record = publication_original(&db, &cache, object).await;
+    let DirectPhysicalContext::External { write_cohort, .. } =
+        &record.admission.placements[0].physical
+    else {
+        panic!("external fixture expected")
+    };
+    DirectObjectIncarnation::GuardStamp {
+        stamp: StorageGuardStamp {
+            physical_authority_id: write_cohort.authority.authority_id.clone(),
+            incarnation: GuardIncarnation::parse(counter).unwrap(),
+        },
+    }
+}
+
+/// Retains Complete and a verified stage, then builds positive final receipts.
+///
+/// The guard oracle is controlled: it qualifies the SQL consumer, not a
+/// provider execution.
+async fn stage_publication_original(
+    db: &Database,
+    record: &DirectUploadSessionRecord,
+) -> StagedPublication {
     let admission = record.admission.clone();
-    let complete = super::complete(&record);
+    let complete = super::complete(record);
     let record = db
         .retain_direct_complete("deployment", &admission.session_id, &complete, 11)
         .await
         .unwrap();
-    let authority = match &record.admission.placements[0].physical {
-        DirectPhysicalContext::External { write_cohort, .. } => {
-            write_cohort.authority.authority_id.clone()
-        }
-        _ => panic!("external fixture expected"),
-    };
-    let incarnation = |counter: &str| DirectObjectIncarnation::GuardStamp {
-        stamp: StorageGuardStamp {
-            physical_authority_id: authority.clone(),
-            incarnation: GuardIncarnation::parse(counter).unwrap(),
-        },
-    };
+    let incarnation = |counter: &str| guard_incarnation(&record, counter);
     let mut stage = super::stage(&record, &complete);
     stage.placements[0].staging_incarnation = incarnation("1");
     db.retain_direct_verified_stage(
@@ -734,7 +797,11 @@ async fn direct_publication_accounting_contract(postgres_url: Option<String>) {
         .await
         .unwrap()
         .unwrap();
+
     let selected = &record.admission.placements[0];
+    let DirectPhysicalContext::External { write_cohort, .. } = &selected.physical else {
+        panic!("external fixture expected")
+    };
     let evidence = DirectCompletionEvidence {
         session_id: admission.session_id.clone(),
         logical_fingerprint: admission.logical_fingerprint.clone(),
@@ -774,7 +841,7 @@ async fn direct_publication_accounting_contract(postgres_url: Option<String>) {
             protected_profile_digest: selected.protected_profile_digest.clone(),
             final_key_digest: direct_destination_key_digest(&selected.final_key).unwrap(),
             scope: DirectDestinationReservationScope::External {
-                physical_authority_id: authority.clone(),
+                physical_authority_id: write_cohort.authority.authority_id.clone(),
             },
             reservation_operation_id: evidence.placements[0].promotion_operation_id.clone(),
             reservation_nonce: "6".repeat(64),
@@ -802,6 +869,29 @@ async fn direct_publication_accounting_contract(postgres_url: Option<String>) {
         expires_at: WireInteger::new(30),
         state: DirectDestinationBaselineState::Missing {},
     };
+    StagedPublication {
+        record,
+        evidence,
+        guard,
+        baseline,
+    }
+}
+
+async fn direct_publication_accounting_contract(postgres_url: Option<String>) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("nonversioned.sqlite");
+    let db = open_publication_database(&path, postgres_url.as_deref()).await;
+    let cache = external_original(&db).await;
+    let object = publication(&db).await;
+    let record = publication_original(&db, &cache, object).await;
+    let admission = record.admission.clone();
+    let StagedPublication {
+        record,
+        evidence,
+        guard,
+        baseline,
+    } = stage_publication_original(&db, &record).await;
+    let incarnation = |counter: &str| guard_incarnation(&record, counter);
     db.retain_direct_baselines(
         "deployment",
         &record,

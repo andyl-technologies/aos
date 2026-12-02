@@ -1,4 +1,8 @@
 //! Immutable first destination observations and atomic accounting activation.
+//!
+//! Originals of one Promote request may retain their baselines in a shared
+//! transaction, singly or grouped by lock mode, with the same fallback as
+//! grouped target commits: a refused group retries each original alone.
 
 use super::*;
 
@@ -61,9 +65,87 @@ impl Database {
         record: &DirectUploadSessionRecord,
         evidence: &[DirectDestinationBaselineEvidence],
         authority_statements: Vec<CheckedStatement>,
-        mut activation_statements: Vec<CheckedStatement>,
+        activation_statements: Vec<CheckedStatement>,
         now: i64,
     ) -> Result<()> {
+        let retention = DirectBaselineRetention {
+            record,
+            evidence,
+            authority_statements,
+            activation_statements,
+        };
+        let plan = self.direct_baseline_plan(deployment, &retention, now)?;
+        self.run_direct_baseline_plan(record, &plan).await
+    }
+
+    /// Retains several originals' baselines, sharing transactions when possible.
+    ///
+    /// The result for each original is returned in input order. Originals
+    /// whose plans share a lock mode run as one transaction, so their owner,
+    /// publication and immutable dependency rows are locked once and each
+    /// publication's pointer barrier is evaluated once. Exact replays
+    /// contribute only their guards and authority fences, never a write. If a
+    /// group is refused, each of its originals retries alone, so one
+    /// ineligible original never refuses its neighbors.
+    pub async fn retain_direct_baselines_grouped(
+        &self,
+        deployment: &str,
+        retentions: &[DirectBaselineRetention<'_>],
+        now: i64,
+    ) -> Vec<Result<()>> {
+        let mut results: Vec<Option<Result<()>>> = retentions.iter().map(|_| None).collect();
+        let mut shared = Vec::new();
+        let mut exclusive = Vec::new();
+        for (index, retention) in retentions.iter().enumerate() {
+            match self.direct_baseline_plan(deployment, retention, now) {
+                Ok(plan) if plan.shared => shared.push((index, retention.record, plan)),
+                Ok(plan) => exclusive.push((index, retention.record, plan)),
+                Err(error) => results[index] = Some(Err(error)),
+            }
+        }
+
+        for (lock_mode, planned) in [(true, shared), (false, exclusive)] {
+            let grouped = if planned.len() > 1 {
+                let group: Vec<_> = planned
+                    .iter()
+                    .map(|(_, record, plan)| (*record, plan.statements.clone()))
+                    .collect();
+                self.checked_direct_group(&group, lock_mode).await.is_ok()
+            } else {
+                false
+            };
+            for (index, record, plan) in planned {
+                let result = if grouped {
+                    Ok(())
+                } else {
+                    self.run_direct_baseline_plan(record, &plan).await
+                };
+                results[index] = Some(result);
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|result| {
+                result
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("direct baseline retention unplanned")))
+            })
+            .collect()
+    }
+
+    /// Validates one original's baselines and builds its retention statements.
+    fn direct_baseline_plan(
+        &self,
+        deployment: &str,
+        retention: &DirectBaselineRetention<'_>,
+        now: i64,
+    ) -> Result<BaselinePlan> {
+        let DirectBaselineRetention {
+            record,
+            evidence,
+            authority_statements,
+            activation_statements,
+        } = retention;
         ensure!(
             record.state == DirectSessionState::StagedVerified
                 && evidence.len() == record.admission.placements.len(),
@@ -86,18 +168,22 @@ impl Database {
                 "direct baseline original destination mismatch"
             );
         }
+        let publication = matches!(record.owner, DirectSqlOwner::Publication);
+
+        // An exact replay re-checks current authority without writing.
         if !record.baselines.is_empty() {
             ensure!(
-                record.baselines == evidence && activation_statements.is_empty(),
+                record.baselines == *evidence && activation_statements.is_empty(),
                 "direct baseline original or accounting replay changed"
             );
-            return self
-                .direct_batch(record)
-                .checked_session_batch(
-                    &[vec![current_guard(record, now)?], authority_statements].concat(),
-                )
-                .await;
+            let mut statements = vec![current_guard(record, now)?];
+            statements.extend(authority_statements.iter().cloned());
+            return Ok(BaselinePlan {
+                statements,
+                shared: publication,
+            });
         }
+
         if matches!(record.owner, DirectSqlOwner::Cache { .. }) {
             ensure!(
                 activation_statements
@@ -107,8 +193,8 @@ impl Database {
             );
         }
         let mut statements = vec![current_guard(record, now)?];
-        statements.extend(authority_statements);
-        for item in evidence {
+        statements.extend(authority_statements.iter().cloned());
+        for item in evidence.iter() {
             statements.push(
                 Statement::new(
                     "INSERT INTO direct_upload_baselines
@@ -128,14 +214,51 @@ impl Database {
                 .expecting(1),
             );
         }
+
+        // Session-only progress shares publication authority reads; target
+        // accounting activation takes exclusive locks from the outset.
         let session_only = activation_statements.is_empty();
-        statements.append(&mut activation_statements);
-        if session_only {
+        statements.extend(activation_statements.iter().cloned());
+        Ok(BaselinePlan {
+            statements,
+            shared: session_only && publication,
+        })
+    }
+
+    /// Runs one original's retention plan in its own transaction.
+    async fn run_direct_baseline_plan(
+        &self,
+        record: &DirectUploadSessionRecord,
+        plan: &BaselinePlan,
+    ) -> Result<()> {
+        if plan.shared {
             self.direct_batch(record)
-                .checked_session_batch(&statements)
+                .checked_session_batch(&plan.statements)
                 .await
         } else {
-            self.direct_batch(record).checked_batch(&statements).await
+            self.direct_batch(record)
+                .checked_batch(&plan.statements)
+                .await
         }
     }
+}
+
+/// One original's verified baselines, ready to share a retention transaction.
+pub struct DirectBaselineRetention<'a> {
+    /// Retained original whose baselines are activated or replayed.
+    pub record: &'a DirectUploadSessionRecord,
+    /// Complete immutable baseline set, in placement order.
+    pub evidence: &'a [DirectDestinationBaselineEvidence],
+    /// Current IAM and target dependency fences from the configured authority.
+    pub authority_statements: Vec<CheckedStatement>,
+    /// Target accounting activation; empty for replays and session-only progress.
+    pub activation_statements: Vec<CheckedStatement>,
+}
+
+/// A validated retention plan and the lock mode its own transaction uses.
+struct BaselinePlan {
+    statements: Vec<CheckedStatement>,
+    /// Whether the plan shares publication authority reads, as session
+    /// progress does: only publication originals without accounting share.
+    shared: bool,
 }

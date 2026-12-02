@@ -31,6 +31,7 @@ mod baseline;
 mod commit;
 mod load;
 
+pub use baseline::DirectBaselineRetention;
 pub use commit::DirectCommit;
 use commit::validate_final_guards;
 

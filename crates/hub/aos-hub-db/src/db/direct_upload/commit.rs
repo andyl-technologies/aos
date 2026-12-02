@@ -112,7 +112,7 @@ impl Database {
                 .iter()
                 .map(|item| (item.commit.record, item.statements.clone()))
                 .collect();
-            self.checked_direct_group(&group).await.is_ok()
+            self.checked_direct_group(&group, false).await.is_ok()
         } else {
             false
         };

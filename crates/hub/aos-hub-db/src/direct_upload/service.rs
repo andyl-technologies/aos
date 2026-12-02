@@ -37,6 +37,29 @@ pub struct ResolvedDirectAdmission {
     pub authority_statements: Vec<CheckedStatement>,
 }
 
+/// One original's verified destination baselines, prepared but not yet retained.
+///
+/// Built by [`DirectUploadAuthority::prepare_baselines`] and consumed by
+/// [`DirectUploadAuthority::retain_baselines`]. The permissions become valid
+/// only after retention commits.
+pub struct DirectBaselinePreparation {
+    /// Fresh destination permissions returned once retention commits.
+    pub permissions: Vec<DirectDestinationBaselinePermission>,
+    /// Complete original baseline set retained, or replayed, for the session.
+    pub originals: Vec<DirectDestinationBaselineEvidence>,
+    /// Submitted baselines and their witnesses, re-validated at mutation time.
+    pub witnessed: Vec<(
+        DirectDestinationBaselineEvidence,
+        DirectDestinationBaselineWitness,
+    )>,
+    /// Current credential, IAM and target dependency fences.
+    pub authority_statements: Vec<CheckedStatement>,
+    /// Target accounting activation; empty for replays and session-only progress.
+    pub activation_statements: Vec<CheckedStatement>,
+    /// Earliest witness, request context or credential expiry, in Unix seconds.
+    pub deadline: u64,
+}
+
 /// Exact metadata phases eligible for held-positive recovery after producer expiry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirectPositiveMetadataPhase {
@@ -114,11 +137,16 @@ pub trait DirectUploadAuthority: Send + Sync {
         now: i64,
     ) -> Result<DirectDependencyPhase>;
 
-    /// Activates retained destination baselines and returns fresh permissions.
+    /// Verifies one original's destination baselines and prepares their retention.
+    ///
+    /// Performs every per-original validation and independent lookup, and
+    /// builds the current authority and activation statements, without
+    /// retaining anything. [`Self::retain_baselines`] later retains several
+    /// prepared originals together.
     ///
     /// # Errors
     /// Returns an error for changed originals, stale guard witnesses or quota.
-    async fn baseline_permissions(
+    async fn prepare_baselines(
         &self,
         claims: &Claims,
         context: &DirectRequestContext,
@@ -127,7 +155,20 @@ pub trait DirectUploadAuthority: Send + Sync {
         witnesses: &[DirectDestinationBaselineWitness],
         settled: &[DirectSettledPlacement],
         now: i64,
-    ) -> Result<Vec<DirectDestinationBaselinePermission>>;
+    ) -> Result<DirectBaselinePreparation>;
+
+    /// Retains prepared baselines of several originals, sharing SQL transactions.
+    ///
+    /// Implementations re-validate each original's witnesses and the request
+    /// context at mutation time and bound the transaction by the earliest
+    /// deadline among the retained originals. Returns one result per item, in
+    /// input order; a refused original never refuses its neighbors. On success
+    /// the caller may return the item's prepared permissions.
+    async fn retain_baselines(
+        &self,
+        context: &DirectRequestContext,
+        items: &[(&DirectUploadSessionRecord, &DirectBaselinePreparation)],
+    ) -> Vec<Result<()>>;
 
     /// Looks up exact current receipts independently and prepares target SQL.
     ///
