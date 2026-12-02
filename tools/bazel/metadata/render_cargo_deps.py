@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 
 EXCLUDED_BAZEL_FILES = {"BUILD", "BUILD.bazel", "WORKSPACE", "WORKSPACE.bazel"}
@@ -73,14 +74,30 @@ def build_cargo_config(vendor: Path) -> str:
     )
 
 
+def _matches_crate_manifest(directory: Path, name: str, version: str) -> bool:
+    manifest = directory / "Cargo.toml"
+    if not manifest.is_file():
+        return False
+    package = tomllib.loads(manifest.read_text()).get("package", {})
+    return package.get("name") == name and package.get("version") == version
+
+
 def find_vendored_crate_dir(vendor: Path, crate_id: str) -> Path:
-    """Locates the unpacked directory for `<name>-<version>` inside fetchCargoVendor output."""
+    """Locates the unpacked directory for `<name>-<version>` inside Cargo vendor output."""
     direct = vendor / crate_id
     if direct.is_dir():
         return direct
     for candidate in sorted(vendor.glob(f"source-*/{crate_id}")):
         if candidate.is_dir():
             return candidate
+    # `cargo vendor` omits the version suffix when only one version of a crate is vendored.
+    match = re.match(r"^(?P<name>.+)-(?P<version>\d.+)$", crate_id)
+    if match:
+        name = match.group("name")
+        version = match.group("version")
+        for candidate in [vendor / name, *sorted(vendor.glob(f"source-*/{name}"))]:
+            if candidate.is_dir() and _matches_crate_manifest(candidate, name, version):
+                return candidate
     raise FileNotFoundError(f"vendored crate directory not found for {crate_id} under {vendor}")
 
 

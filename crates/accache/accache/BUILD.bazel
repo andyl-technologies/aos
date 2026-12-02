@@ -1,0 +1,46 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "accache",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Daemonless compiler action cache for declared Nix build environments",
+)
+
+rust_binary(
+    name = "accache",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/accache/accache-frontend:accache_frontend",
+        "@accache_crates//:anyhow",
+        "@accache_crates//:hex",
+        "@accache_crates//:prost",
+        "@accache_crates//:rustix",
+        "@accache_crates//:serde",
+        "@accache_crates//:serde_json",
+        "@accache_crates//:sha2",
+        "@accache_crates//:tempfile",
+    ],
+)
+
+rust_test(
+    name = "accache_test",
+    crate = ":accache",
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":accache": "bin/accache",
+    },
+    executables = ["bin/accache"],
+)

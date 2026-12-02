@@ -80,6 +80,7 @@
       "crates/boot/aos-boot-identity"
       "crates/boot/aos-boot-media"
       "crates/boot/aos-boot-runtime"
+      "crates/boot/aos-configuration-image"
       "crates/boot/aos-platform-metadata"
       "crates/boot/aos-storage-layout"
       "crates/cli/aos-cli"
@@ -111,9 +112,43 @@
     ];
     analysisTargets = [
       "//crates/boot/aos-boot-runtime:package"
+      "//crates/boot/aos-configuration-image:aos-configuration-boot"
       "//crates/boot/aos-platform-metadata:package"
       "//crates/cli/aos-cli:package"
       "//crates/linux/aos-systemd-client:aos_systemd_client"
+    ];
+  };
+  activationAndAccacheWorkspace = pkgs.mkAosBazelWorkspace {
+    root = ../..;
+    sourceDirectories = [
+      "tools/bazel/toolchains"
+      "tools/bazel/rules"
+      "crates/accache/accache"
+      "crates/accache/accache-frontend"
+      "crates/activation/aos-activation"
+      "crates/activation/aos-activation-bpf-lsm"
+      "crates/activation/aos-activation-bpf-network"
+      "crates/activation/aos-activation-config-files"
+      "crates/activation/aos-activation-filesystem"
+      "crates/activation/aos-activation-kubernetes"
+      "crates/activation/aos-activation-nftables"
+      "crates/activation/aos-activation-nix-store"
+      "crates/activation/aos-activation-storage"
+      "crates/activation/aos-activation-sysctl"
+      "crates/activation/aos-activation-systemd"
+      "crates/artifacts/aos-artifact-evidence"
+      "crates/artifacts/aos-nar"
+      "crates/boot/aos-storage-layout"
+      "crates/core/aos-core"
+      "crates/linux/aos-systemd-client"
+      "crates/modules/aos-module-format"
+      "crates/nix/aos-nix"
+    ];
+    analysisTargets = [
+      "//crates/accache/accache:package"
+      "//crates/activation/aos-activation-nftables:package"
+      "//crates/activation/aos-activation-storage:package"
+      "//crates/activation/aos-activation-systemd:package"
     ];
   };
 in
@@ -249,6 +284,7 @@ in
       workspace = cliWorkspace;
       targets = [
         "//crates/boot/aos-boot-runtime:package"
+        "//crates/boot/aos-configuration-image:aos-configuration-boot"
         "//crates/boot/aos-platform-metadata:package"
         "//crates/cli/aos-cli:package"
       ];
@@ -279,6 +315,68 @@ in
         grep -Fq 'Usage: apr' "$TMPDIR/apr.help"
         mkdir -p "$out"
         cp ${cli-package}/nix-support/bazel-package.json "$out/manifest.json"
+      '';
+    activation-and-accache-tests = pkgs.mkAosBazelCheck {
+      pname = "aos-bazel-activation-and-accache-tests";
+      workspace = activationAndAccacheWorkspace;
+      targets = [
+        "//crates/accache/accache:accache_test"
+        "//crates/accache/accache-frontend:accache_frontend_test"
+        "//crates/activation/aos-activation-bpf-lsm:aos_activation_bpf_lsm_test"
+        "//crates/activation/aos-activation-bpf-network:aos_activation_bpf_network_test"
+        "//crates/activation/aos-activation-config-files:aos_activation_config_files_test"
+        "//crates/activation/aos-activation-filesystem:aos_activation_filesystem_test"
+        "//crates/activation/aos-activation-kubernetes:aos_activation_kubernetes_test"
+        "//crates/activation/aos-activation-nftables:aos_activation_nftables_test"
+        "//crates/activation/aos-activation-nix-store:aos_activation_nix_store_test"
+        "//crates/activation/aos-activation-storage:aos_activation_storage_test"
+        "//crates/activation/aos-activation-sysctl:aos_activation_sysctl_test"
+        "//crates/activation/aos-activation-systemd:aos_systemd_credential_encrypt_test"
+        "//crates/activation/aos-activation-systemd:aos_systemd_native_resource_provider_test"
+      ];
+    };
+    activation-and-accache-build = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-activation-and-accache-build";
+      workspace = activationAndAccacheWorkspace;
+      targets = [
+        "//crates/accache/accache:package"
+        "//crates/activation/aos-activation-bpf-lsm:package"
+        "//crates/activation/aos-activation-bpf-network:package"
+        "//crates/activation/aos-activation-config-files:package"
+        "//crates/activation/aos-activation-filesystem:package"
+        "//crates/activation/aos-activation-kubernetes:package"
+        "//crates/activation/aos-activation-nftables:package"
+        "//crates/activation/aos-activation-nix-store:package"
+        "//crates/activation/aos-activation-storage:package"
+        "//crates/activation/aos-activation-sysctl:package"
+        "//crates/activation/aos-activation-systemd:package"
+      ];
+    };
+    accache-package = pkgs.mkAosBazelPackage {
+      pname = "accache";
+      version = "0.1.0";
+      build = activation-and-accache-build;
+      packageLabel = "//crates/accache/accache:package";
+      runtimeDeps = [pkgs.gcc-libs];
+    };
+    activation-nftables-package = pkgs.mkAosBazelPackage {
+      pname = "aos-activation-nftables";
+      version = "0.1.0";
+      build = activation-and-accache-build;
+      packageLabel = "//crates/activation/aos-activation-nftables:package";
+      runtimeDeps = [pkgs.gcc-libs];
+    };
+    activation-and-accache =
+      pkgs.runCommand "aos-bazel-activation-and-accache-check" {
+        buildDeps = [activation-and-accache-tests accache-package activation-nftables-package];
+      } ''
+        ${accache-package}/bin/accache > "$TMPDIR/accache.help"
+        grep -Fq 'Usage:' "$TMPDIR/accache.help"
+        ${activation-nftables-package}/bin/aos-network-ruleset-provider --version > "$TMPDIR/nft.version"
+        grep -Fq 'aos-network-ruleset-provider' "$TMPDIR/nft.version"
+        mkdir -p "$out"
+        cp ${accache-package}/nix-support/bazel-package.json "$out/accache-manifest.json"
+        cp ${activation-nftables-package}/nix-support/bazel-package.json "$out/nftables-manifest.json"
       '';
     # Verify real first-party Rust crates compile, pass unit tests, install via
     # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
@@ -417,7 +515,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';

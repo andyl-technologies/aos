@@ -148,12 +148,24 @@
     BUILD
     touch "$out/REPO.bazel"
   '';
+  accacheBazelCrates = mkAosBazelCargoDeps {
+    name = "accache-bazel-crates";
+    repositoryName = "accache_crates";
+    workspaceRoot = ../../../crates/accache;
+    cargoVendor = pkgs.accache.passthru.cargoDeps;
+    excludeDirs = [];
+    platforms = [
+      "x86_64-unknown-linux-gnu"
+      "aarch64-unknown-linux-gnu"
+    ];
+  };
   aosBazelRepositories =
     (import ./repositories.nix {
       inherit pkgs lib;
       modules = aosBazelModules;
     })
     // {
+      accache_crates = accacheBazelCrates;
       aos_crates = aosBazelCrates;
       aos_native = aosBazelNativeLibraries;
       aos_runtime_tools = aosBazelRuntimeTools;

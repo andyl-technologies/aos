@@ -25,11 +25,13 @@ network-isolated Nix sandboxes and in direct host development builds.
   `cargo_toml_variable_extractor` helper once in Nix rather than rebuilding it
   in every empty output base.
 - `pkgs/build-support/_bazel/cargo-deps.nix` (`mkAosBazelCargoDeps`) renders
-  the entire external Rust crate dependency graph (`@aos_crates`) offline at
-  Nix build time from `crates/Cargo.lock`, manifest skeletons, and
-  `aosWorkspaceVendor`, using the source-built `cargo-bazel` generator. No
-  generated third-party `BUILD` files or per-profile lockfiles are committed to
-  Git, and `.rs` implementation edits never invalidate `@aos_crates`.
+  external Rust crate dependency graphs (`@aos_crates` for the main workspace
+  and `@accache_crates` for the standalone `crates/accache` workspace) offline
+  at Nix build time from `Cargo.lock`, manifest skeletons, and Nix-vendored
+  Cargo sources (`fetchCargoVendor` or `fetchCargoDeps`), using the
+  source-built `cargo-bazel` generator. No generated third-party `BUILD` files
+  or per-profile lockfiles are committed to Git, and `.rs` implementation edits
+  never invalidate rendered crate repositories.
 - `pkgs/build-support/_bazel/native-libraries.nix` (`mkAosBazelNativeLibraries`)
   exposes source-built AOS native C libraries (`openssl`, `libssh2`, `sqlite`,
   `zstd`, and `zlib`) with isolated `pkg-config` wrappers and realized closure
@@ -80,6 +82,8 @@ cache reuse verification (`disk-cache`), real first-party Rust workspace tests
 and `@aos_crates` cache reuse (`workspace-rust`), format/activation/release/boot
 tests and `aos-release-signer` packaging (`formats-and-boot`), native C-library
 bindings, CLI crate tests, and `aos`/`apm`/`apr` packaging (`cli-and-native`),
-and launcher/package/renderer policy tests (`policy`). When
+activation providers and the standalone `accache` workspace
+(`activation-and-accache`), and launcher/package/renderer policy tests
+(`policy`). When
 `sharedBazelCacheDir` is configured, `checks.build.bazel.cache` also proves
 cache reuse across separate Nix derivations.

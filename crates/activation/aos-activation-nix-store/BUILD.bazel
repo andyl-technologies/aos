@@ -1,0 +1,66 @@
+load("@aos_runtime_tools//:tools.bzl", "NIX_STORE", "TEST_TOOLS_PATH")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-activation-nix-store",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Nix store activation provider",
+)
+
+rust_library(
+    name = "aos_activation_nix_store",
+    crate_name = "aos_activation_nix_store",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/artifacts/aos-artifact-evidence:aos_artifact_evidence",
+        "//crates/core/aos-core:aos_core",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:libc",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:tempfile",
+    ],
+)
+
+rust_binary(
+    name = "aos-nix-store-provider",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_activation_nix_store",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_test(
+    name = "aos_activation_nix_store_test",
+    crate = ":aos_activation_nix_store",
+    env = {
+        "AOS_NIX_STORE": NIX_STORE,
+        "PATH": TEST_TOOLS_PATH,
+    },
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-nix-store-provider": "bin/aos-nix-store-provider",
+    },
+    executables = ["bin/aos-nix-store-provider"],
+)

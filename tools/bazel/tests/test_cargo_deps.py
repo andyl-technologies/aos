@@ -57,6 +57,17 @@ class RenderCargoDepsTests(unittest.TestCase):
             found = render_cargo_deps.find_vendored_crate_dir(vendor, "serde-1.0.228")
             self.assertEqual(found, crate_dir)
 
+    def test_find_vendored_crate_dir_supports_unversioned_cargo_vendor_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vendor = Path(tmp)
+            crate_dir = vendor / "anyhow"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text('[package]\nname = "anyhow"\nversion = "1.0.104"\n')
+            found = render_cargo_deps.find_vendored_crate_dir(vendor, "anyhow-1.0.104")
+            self.assertEqual(found, crate_dir)
+            with self.assertRaises(FileNotFoundError):
+                render_cargo_deps.find_vendored_crate_dir(vendor, "anyhow-2.0.0")
+
     def test_rewrite_bazel_text_rewrites_build_metadata_crate_labels(self):
         sample = 'deps = ["@aos_crates__libgit2-sys-0.18.8-1.9.7//:libgit2_sys"]\n'
         rewritten = render_cargo_deps.rewrite_bazel_text(sample, "aos_crates", None)

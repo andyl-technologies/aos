@@ -67,8 +67,21 @@ rust_binary(
     ],
 )
 
-# aos-configuration-boot embeds AOS_PACKAGE_RUNTIME (built from crates/cli/aos-cli)
-# and is wired once aos-cli is available in Bazel.
+rust_binary(
+    name = "aos-configuration-boot",
+    srcs = ["src/boot_main.rs"],
+    compile_data = ["//crates/cli/aos-cli:aos-package-runtime"],
+    crate_root = "src/boot_main.rs",
+    package = PACKAGE,
+    rustc_env = {
+        "AOS_PACKAGE_RUNTIME": "$(execpath //crates/cli/aos-cli:aos-package-runtime)",
+    },
+    rustc_env_files = ["@aos_runtime_tools//:configuration_image.env"],
+    deps = [
+        ":aos_configuration_image",
+        "@aos_crates//:anyhow",
+    ],
+)
 
 rust_binary(
     name = "aos-certificate-bundle",

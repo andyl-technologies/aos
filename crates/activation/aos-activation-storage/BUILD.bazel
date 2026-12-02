@@ -1,0 +1,79 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-activation-storage",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Storage, cryptsetup, and ZFS activation providers",
+)
+
+rust_library(
+    name = "aos_activation_storage",
+    crate_name = "aos_activation_storage",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**/*.rs"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/boot/aos-storage-layout:aos_storage_layout",
+        "//crates/core/aos-core:aos_core",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+STORAGE_BINS = {
+    "aos-boot-transaction-storage-provider": "src/bin/boot_transaction_storage.rs",
+    "aos-cryptsetup-provider": "src/bin/cryptsetup.rs",
+    "aos-storage-format-provider": "src/bin/storage_format.rs",
+    "aos-storage-provisioning-marker-observer": "src/bin/storage_provisioning_marker.rs",
+    "aos-storage-provisioning-provider": "src/bin/storage_provisioning.rs",
+    "aos-zfs-dataset-provider": "src/bin/zfs_dataset.rs",
+    "aos-zfs-maintenance": "src/bin/zfs_maintenance.rs",
+    "aos-zfs-memory-policy": "src/bin/zfs_memory_policy.rs",
+    "aos-zfs-pool-provider": "src/bin/zfs_pool.rs",
+}
+
+[
+    rust_binary(
+        name = bin_name,
+        srcs = [bin_src],
+        crate_root = bin_src,
+        package = PACKAGE,
+        deps = [
+            ":aos_activation_storage",
+            "//crates/modules/aos-module-format:aos_module_format",
+            "@aos_crates//:anyhow",
+            "@aos_crates//:serde_json",
+        ],
+    )
+    for bin_name, bin_src in STORAGE_BINS.items()
+]
+
+rust_test(
+    name = "aos_activation_storage_test",
+    crate = ":aos_activation_storage",
+    deps = ["@aos_crates//:tempfile"],
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":" + bin_name: "bin/" + bin_name
+        for bin_name in STORAGE_BINS
+    },
+    executables = ["bin/" + bin_name for bin_name in STORAGE_BINS],
+)
