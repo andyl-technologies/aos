@@ -32,6 +32,53 @@ of `AGENTS.md` covers cache setup, the per-language cache flags, and
 incremental Rust builds. [Rust builds](rust-builds.md#development-caches)
 explains how the Cargo caches are keyed.
 
+## Local Bazel backend injection
+
+In development mode, `aos-dev build` mounts `$AOS_DEV_CACHE_DIR/bazel` into the
+Nix sandbox at `/aos-build-cache/bazel` and passes `--argstr sharedBazelCacheDir`
+so Bazel builders enable `--disk_cache`.
+
+If a local REAPI v2 cache or worker daemon is listening on a host Unix domain
+socket at `$AOS_DEV_CACHE_DIR/bazel-remote.sock` (or the path named by
+`AOS_DEV_BAZEL_REMOTE_HOST_SOCKET` / `--bazel-remote-socket`), `aos-dev build`
+automatically bind-mounts that socket into the Nix sandbox at
+`/aos-build-cache/bazel-remote.sock` and passes `sharedBazelRemoteSocket`.
+Because Unix domain sockets traverse the mounted filesystem rather than the
+network namespace, Nix sandboxes keep full network isolation while talking to
+the local daemon via `--remote_cache=unix://...`. Pass `--bazel-remote-exec`
+to also enable `--remote_executor=unix://...` with
+`--spawn_strategy=remote,standalone`, or `--no-bazel-remote` to opt out.
+
+AOS ships a source-built local REAPI v2 daemon (`pkgs.aos-reapi-local`,
+`crates/packages/aos-reapi-local`) managed through `aos-dev`:
+
+```sh
+aos-dev cache bazel-remote start            # CAS + ActionCache over Unix socket
+aos-dev cache bazel-remote start --exec     # also enable isolated local Execution
+aos-dev cache bazel-remote status
+aos-dev cache bazel-remote stop
+```
+
+Starting the daemon binds `$AOS_DEV_CACHE_DIR/bazel-remote.sock` so both
+`aos-dev build` and `aos-dev bazel` automatically connect to it. All blobs are
+SHA-256 verified on write and read, and ActionCache lookups verify that every
+referenced output blob still exists in CAS before returning a hit. When
+`--enable-execution` (`--exec`) is active, each action runs in a fresh
+temporary execution root with `env_clear()` so only the environment variables
+declared in the REAPI `Command` are visible.
+
+Plain `nix build`, `aos-dev run <aos|apm|apr>`, and `--release` / `--no-cache`
+pass none of these arguments and request no sandbox mounts, so release and
+qualification builds stay completely offline with canonical derivation
+identities.
+
+`bazelPhases` runs Bazel hermetically with `--nosystem_rc`, `--nohome_rc`,
+`--incompatible_strict_action_env`, `--sandbox_block_path=/bin/sh`, Nix-only
+`PATH`, and immutable `/nix/store` wrapper and compatibility-library paths so
+action keys stay stable and never fall back to host tools. Any local REAPI
+worker paired with `--bazel-remote-exec` must itself execute actions in a
+network-isolated, Nix-only sandbox without host tools.
+
 ## VM image cache
 
 Development VM and kernel-boot fleet tests materialize large images into the

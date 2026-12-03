@@ -24,6 +24,8 @@ in
   mkCargoPackage {
     pname = "workerd-cargo-bazel";
     version = "0.18.0";
+    # Toolchain helper used to render Bazel crate graphs; keep cache-invariant.
+    sharedBuildCache = false;
     inherit src;
     cargoRoot = "crate_universe";
     cargoDeps = sourceOnlyCargoVendor {

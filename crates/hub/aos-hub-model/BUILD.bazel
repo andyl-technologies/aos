@@ -1,0 +1,75 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-hub-model",
+    version = "0.1.0",
+    edition = "2021",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Portable Hub domain values, credential primitives, and delivery policies",
+)
+
+COMMON_DEPS = [
+    "//crates/artifacts/aos-oci-types:aos_oci_types",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+] + aos_crates_deps([
+    "aes-gcm",
+    "anyhow",
+    "argon2",
+    "base64",
+    "hex",
+    "hmac",
+    "password-hash",
+    "rand",
+    "serde",
+    "serde_json",
+    "sha2",
+    "thiserror",
+    "unicode-normalization",
+    "url",
+    "zeroize",
+]) + select({
+    "@platforms//cpu:wasm32": [
+        "@aos_wasm_crates//:js-sys",
+        "@aos_wasm_crates//:wasm-bindgen",
+        "@aos_wasm_crates//:wasm-bindgen-futures",
+    ],
+    "//conditions:default": [
+        "@aos_crates//:tokio",
+    ],
+})
+
+rust_library(
+    name = "aos_hub_model",
+    crate_name = "aos_hub_model",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS,
+)
+
+rust_library(
+    name = "aos_hub_model_test_fixtures",
+    testonly = True,
+    crate_name = "aos_hub_model",
+    crate_features = ["test-fixtures"],
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS,
+)
+
+rust_test(
+    name = "aos_hub_model_test",
+    crate = ":aos_hub_model",
+    deps = [
+        "//crates/hub/aos-hub-api:aos_hub_api",
+    ],
+)

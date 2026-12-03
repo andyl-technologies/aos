@@ -1,0 +1,73 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-build-server",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "AOS HTTP binary cache and ConnectRPC build server",
+)
+
+rust_library(
+    name = "aos_build_server",
+    crate_name = "aos_build_server",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/nix/aos-nix:aos_nix",
+        "//crates/packages/aos-build-api:aos_build_api",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:axum",
+        "@aos_crates//:base64",
+        "@aos_crates//:buffa",
+        "@aos_crates//:connectrpc",
+        "@aos_crates//:console",
+        "@aos_crates//:ed25519-dalek",
+        "@aos_crates//:futures",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:glob",
+        "@aos_crates//:hex",
+        "@aos_crates//:humantime",
+        "@aos_crates//:humantime-serde",
+        "@aos_crates//:indicatif",
+        "@aos_crates//:jsonwebtoken",
+        "@aos_crates//:libc",
+        "@aos_crates//:prost",
+        "@aos_crates//:rand",
+        "@aos_crates//:rcgen",
+        "@aos_crates//:regex",
+        "@aos_crates//:rusqlite",
+        "@aos_crates//:rustls",
+        "@aos_crates//:rustls-pemfile",
+        "@aos_crates//:rustls-pki-types",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:tokio",
+        "@aos_crates//:tokio-rustls",
+        "@aos_crates//:tokio-stream",
+        "@aos_crates//:tokio-util",
+        "@aos_crates//:toml",
+        "@aos_crates//:tower-http",
+        "@aos_crates//:tracing",
+        "@aos_crates//:uuid",
+        "@aos_crates//:zstd",
+    ],
+)
+
+rust_test(
+    name = "aos_build_server_test",
+    crate = ":aos_build_server",
+    deps = [
+        "//crates/packages/aos-build-client:aos_build_client",
+        "@aos_crates//:tower",
+    ],
+)

@@ -1,0 +1,16 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "build_protos",
+    srcs = [
+        "aos/auth/v1/auth.proto",
+        "aos/build/v1/build.proto",
+        "aos/cache/v1/cache.proto",
+        "aos/gc/v1/gc.proto",
+    ],
+)
+
+filegroup(
+    name = "hub_protos",
+    srcs = ["aos/hub/v1/hub.proto"],
+)

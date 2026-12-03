@@ -1,0 +1,360 @@
+load("@aos_runtime_tools//:tools.bzl", "TEST_TOOLS_PATH")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load(
+    "//tools/bazel/rules:test.bzl",
+    "aos_rust_clippy",
+    "aos_rust_doc",
+    "aos_rust_doc_test",
+    "aos_rust_integration_test",
+)
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-cli",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "ANDYL OS repository, package manager, and registry command-line tools",
+)
+
+rust_library(
+    name = "aos_cli",
+    crate_name = "aos_cli",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/apm.rs",
+            "src/apr.rs",
+            "src/boot_configuration.rs",
+            "src/main.rs",
+            "src/package_runtime.rs",
+            "src/provisioning_configuration_evaluator.rs",
+        ],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/artifacts/aos-artifact-evidence:aos_artifact_evidence",
+        "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/artifacts/aos-oci:aos_oci",
+        "//crates/artifacts/aos-oci-types:aos_oci_types",
+        "//crates/cli/aos-cli-ui:aos_cli_ui",
+        "//crates/cli/aos-closure-analysis:aos_closure_analysis",
+        "//crates/cli/aos-nix-docs:aos_nix_docs",
+        "//crates/core/aos-core:aos_core",
+        "//crates/hub/aos-hub-api:aos_hub_api",
+        "//crates/hub/aos-hub-client:aos_hub_client",
+        "//crates/modules/aos-module-docs:aos_module_docs",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "//crates/nix/aos-nix:aos_nix",
+        "//crates/packages/aos-build-client:aos_build_client",
+        "//crates/packages/aos-build-server:aos_build_server",
+        "//crates/packages/aos-deployment:aos_deployment",
+        "//crates/packages/aos-deployment-format:aos_deployment_format",
+        "//crates/packages/aos-nix-cache:aos_nix_cache",
+        "//crates/packages/aos-package-manager:aos_package_manager",
+        "//crates/registry/aos-registry-authoring:aos_registry_authoring",
+        "//crates/registry/aos-registry-client:aos_registry_client",
+        "//crates/registry/aos-registry-format:aos_registry_format",
+        "//crates/release/aos-image-finalizer:aos_image_finalizer",
+        "//crates/release/aos-package-maintenance:aos_package_maintenance",
+        "//crates/release/aos-release-coordinator:aos_release_coordinator",
+        "//crates/release/aos-release-format:aos_release_format",
+        "//crates/transfer/aos-transfer:aos_transfer",
+        "@aos_crates//:alejandra",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:axum",
+        "@aos_crates//:base64",
+        "@aos_crates//:clap",
+        "@aos_crates//:clap_complete",
+        "@aos_crates//:console",
+        "@aos_crates//:crossterm",
+        "@aos_crates//:ed25519-dalek",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:glob",
+        "@aos_crates//:hex",
+        "@aos_crates//:humantime",
+        "@aos_crates//:hyper-util",
+        "@aos_crates//:ignore",
+        "@aos_crates//:indicatif",
+        "@aos_crates//:libc",
+        "@aos_crates//:rand",
+        "@aos_crates//:ratatui",
+        "@aos_crates//:regex",
+        "@aos_crates//:reqwest",
+        "@aos_crates//:rnix",
+        "@aos_crates//:rustix",
+        "@aos_crates//:rustls-pemfile",
+        "@aos_crates//:semver",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:thiserror",
+        "@aos_crates//:tokio",
+        "@aos_crates//:tokio-rustls",
+        "@aos_crates//:tokio-util",
+        "@aos_crates//:toml",
+        "@aos_crates//:tower",
+        "@aos_crates//:tracing",
+        "@aos_crates//:url",
+        "@aos_crates//:zeroize",
+    ],
+)
+
+rust_binary(
+    name = "aos",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_cli",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "apm",
+    srcs = ["src/apm.rs"],
+    crate_root = "src/apm.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_cli",
+        "//crates/cli/aos-cli-ui:aos_cli_ui",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "apr",
+    srcs = ["src/apr.rs"],
+    crate_root = "src/apr.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_cli",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "aos-package-runtime",
+    srcs = ["src/package_runtime.rs"],
+    crate_root = "src/package_runtime.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_cli",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "aos-boot-configuration",
+    srcs = ["src/boot_configuration.rs"],
+    crate_root = "src/boot_configuration.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_cli",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "aos-provisioning-configuration-evaluator",
+    srcs = ["src/provisioning_configuration_evaluator.rs"],
+    crate_root = "src/provisioning_configuration_evaluator.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/packages/aos-package-manager:aos_package_manager",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "aos-release-fleet-fixture",
+    srcs = [
+        "tests/support/artifact_consumption_fixture.rs",
+        "tests/support/initrd_contract_fixture.rs",
+        "tests/support/native_deployment_fixture.rs",
+        "tests/support/release_fleet_fixture.rs",
+    ],
+    compile_data = [
+        "//crates/release/aos-release-format:test_support_srcs",
+    ],
+    crate_features = ["release-fleet-fixture"],
+    crate_root = "tests/support/release_fleet_fixture.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/artifacts/aos-artifact-evidence:aos_artifact_evidence",
+        "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/core/aos-core:aos_core",
+        "//crates/packages/aos-package-manager:aos_package_manager",
+        "//crates/release/aos-image-finalizer:aos_image_finalizer",
+        "//crates/release/aos-release-format:aos_release_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:ed25519-dalek",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:humantime",
+        "@aos_crates//:reqwest",
+        "@aos_crates//:rustls-pemfile",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:tokio",
+        "@aos_crates//:tokio-rustls",
+    ],
+)
+
+rust_binary(
+    name = "aos-ability-interruption-audit",
+    srcs = [
+        "tests/support/ability_audit_common.rs",
+        "tests/support/ability_interruption_audit.rs",
+    ],
+    crate_features = ["release-fleet-fixture"],
+    crate_root = "tests/support/ability_interruption_audit.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-core:aos_core",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_binary(
+    name = "aos-ability-authority-audit",
+    srcs = [
+        "tests/support/ability_audit_common.rs",
+        "tests/support/ability_authority_audit.rs",
+    ],
+    crate_features = ["release-fleet-fixture"],
+    crate_root = "tests/support/ability_authority_audit.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-core:aos_core",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "aos_cli_test",
+    compile_data = [
+        "//crates/release/aos-release-format:test_support_srcs",
+    ],
+    crate = ":aos_cli",
+    env = {"PATH": TEST_TOOLS_PATH},
+    deps = [
+        "@aos_crates//:flate2",
+        "@aos_crates//:tar",
+        "@aos_crates//:uuid",
+        "@aos_crates//:zstd",
+    ],
+)
+
+aos_rust_integration_test(
+    name = "cli_separation_test",
+    srcs = ["tests/cli_separation.rs"],
+    data = [
+        ":aos",
+        ":aos-boot-configuration",
+        ":aos-package-runtime",
+        ":apm",
+        ":apr",
+    ],
+    env = {"PATH": TEST_TOOLS_PATH},
+    rustc_env = {
+        "CARGO_BIN_EXE_aos": "$(rootpath :aos)",
+        "CARGO_BIN_EXE_aos-boot-configuration": "$(rootpath :aos-boot-configuration)",
+        "CARGO_BIN_EXE_aos-package-runtime": "$(rootpath :aos-package-runtime)",
+        "CARGO_BIN_EXE_apm": "$(rootpath :apm)",
+        "CARGO_BIN_EXE_apr": "$(rootpath :apr)",
+    },
+    deps = [
+        "@aos_crates//:anyhow",
+        "@aos_crates//:tempfile",
+    ],
+)
+
+aos_rust_clippy(
+    name = "aos_cli_clippy",
+    deps = [":aos_cli"],
+)
+
+aos_rust_doc(
+    name = "aos_cli_doc",
+    crate = ":aos_cli",
+)
+
+aos_rust_doc_test(
+    name = "aos_cli_doc_test",
+    crate = ":aos_cli",
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos": "bin/aos",
+        ":apm": "bin/apm",
+        ":apr": "bin/apr",
+    },
+    executables = [
+        "bin/aos",
+        "bin/apm",
+        "bin/apr",
+    ],
+)
+
+aos_package(
+    name = "distribution",
+    artifacts = {
+        ":aos": "bin/aos",
+        ":aos-ability-authority-audit": "bin/aos-ability-authority-audit",
+        ":aos-ability-interruption-audit": "bin/aos-ability-interruption-audit",
+        ":aos-boot-configuration": "bin/aos-boot-configuration",
+        ":aos-package-runtime": "bin/aos-package-runtime",
+        ":aos-provisioning-configuration-evaluator": "bin/aos-provisioning-configuration-evaluator",
+        ":aos-release-fleet-fixture": "bin/aos-release-fleet-fixture",
+        ":apm": "bin/apm",
+        ":apr": "bin/apr",
+        "//crates/packages/aos-package-manager:aos-deployment-check": "bin/aos-deployment-check",
+        "//crates/packages/aos-package-manager:aos-image-rollout-boot": "bin/aos-image-rollout-boot",
+        "//crates/packages/aos-package-manager:aos-image-rollout-observer": "bin/aos-image-rollout-observer",
+        "//crates/packages/aos-package-manager:aos-image-rollout-provider": "bin/aos-image-rollout-provider",
+        "//crates/packages/aos-package-manager:aos-package-attestation-provider": "bin/aos-package-attestation-provider",
+        "//crates/release/aos-image-finalizer:aos-image-metadata": "bin/aos-image-metadata",
+    },
+    executables = [
+        "bin/aos",
+        "bin/aos-ability-authority-audit",
+        "bin/aos-ability-interruption-audit",
+        "bin/aos-boot-configuration",
+        "bin/aos-deployment-check",
+        "bin/aos-image-metadata",
+        "bin/aos-image-rollout-boot",
+        "bin/aos-image-rollout-observer",
+        "bin/aos-image-rollout-provider",
+        "bin/aos-package-attestation-provider",
+        "bin/aos-package-runtime",
+        "bin/aos-provisioning-configuration-evaluator",
+        "bin/aos-release-fleet-fixture",
+        "bin/apm",
+        "bin/apr",
+    ],
+    license_domain = "apache-host",
+    license_expression = "MIT",
+    package_name = "aos",
+    version = "0.1.0",
+)

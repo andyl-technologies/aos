@@ -1,0 +1,69 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library", "rust_shared_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-registry-web",
+    version = "0.1.0",
+    edition = "2021",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Leptos client-side-rendered WebAssembly registry web-surface SPA",
+)
+
+LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = ["src/main.rs"],
+)
+
+WEB_DEPS = [
+    "//crates/registry/aos-registry-format:aos_registry_format",
+] + aos_crates_deps([
+    "anyhow",
+    "gloo-net",
+    "hex",
+    "leptos",
+    "leptos_router",
+    "serde",
+    "serde_json",
+    "wasm-bindgen",
+    "wasm-bindgen-futures",
+])
+
+rust_library(
+    name = "aos_registry_web",
+    crate_name = "aos_registry_web",
+    srcs = LIB_SRCS,
+    compile_data = ["assets/app.css"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = WEB_DEPS,
+)
+
+rust_shared_library(
+    name = "aos_registry_web_wasm",
+    crate_name = "aos_registry_web",
+    srcs = LIB_SRCS,
+    compile_data = ["assets/app.css"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = WEB_DEPS,
+)
+
+rust_binary(
+    name = "aos-registry-spa",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [":aos_registry_web"],
+)
+
+rust_test(
+    name = "aos_registry_web_test",
+    crate = ":aos_registry_web",
+    deps = ["@aos_crates//:ed25519-dalek"],
+)

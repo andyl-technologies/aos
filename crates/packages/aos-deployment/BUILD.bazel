@@ -1,0 +1,66 @@
+load("@aos_runtime_tools//:tools.bzl", "NIX_STORE")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-deployment",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Authenticated AOS module evaluation, store retention, and journaled activation",
+)
+
+rust_library(
+    name = "aos_deployment",
+    crate_name = "aos_deployment",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/core/aos-core:aos_core",
+        "//crates/modules/aos-module-docs:aos_module_docs",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "//crates/nix/aos-nix:aos_nix",
+        "//crates/packages/aos-deployment-format:aos_deployment_format",
+        "//crates/registry/aos-registry-format:aos_registry_format",
+        "//crates/release/aos-release-format:aos_release_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:hex",
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:tempfile",
+    ],
+)
+
+rust_test(
+    name = "aos_deployment_test",
+    args = [
+        "--skip",
+        "evaluation::tests::session_",
+        "--test-threads=1",
+    ],
+    crate = ":aos_deployment",
+    env = {
+        "AOS_NIX_STORE": NIX_STORE,
+    },
+)
+
+rust_test(
+    name = "aos_deployment_session_test",
+    args = [
+        "evaluation::tests::session_",
+        "--test-threads=1",
+    ],
+    crate = ":aos_deployment",
+    env = {
+        "AOS_NIX_EVAL_STORE": "local?root=/tmp/aos-nix-test",
+        "AOS_NIX_STORE": NIX_STORE,
+    },
+)

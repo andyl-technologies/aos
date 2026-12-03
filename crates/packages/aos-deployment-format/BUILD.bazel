@@ -1,0 +1,36 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-deployment-format",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Portable AOS deployment envelopes, resolution locks, and admission documents",
+)
+
+rust_library(
+    name = "aos_deployment_format",
+    crate_name = "aos_deployment_format",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+        "//crates/modules/aos-module-docs:aos_module_docs",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "//crates/registry/aos-registry-format:aos_registry_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:semver",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_test(
+    name = "aos_deployment_format_test",
+    crate = ":aos_deployment_format",
+)

@@ -1,24 +1,14 @@
 ##! accache — daemonless local compiler action cache.
 {
-  mkCargoPackage,
-  fetchCargoDeps,
   lib,
+  fetchCargoDeps,
+  mkAosBazelFirstPartyPackage,
+  gcc-libs,
 }: let
-  src = builtins.path {
-    path = ../../crates/accache;
-    name = "accache-source";
-    # Integration fixtures and documentation are consumed outside the Cargo
-    # package. Edits there should not rebuild the compiler wrapper itself.
-    filter = path: type:
-      !(builtins.elem (baseNameOf path) ["target" "__pycache__" "README.md" "UPSTREAM.md"])
-      && !(lib.hasPrefix (toString ../../crates/accache/accache + "/tests/") path);
-  };
-  cargoDeps = fetchCargoDeps {
-    inherit src;
-    hash = "sha256-Z6Aeg4JVtgcBX2pC3vGMYMYn6OJA8irBBpRz/isDFuQ=";
-  };
+  deps = import ./_accache-deps.nix {inherit lib fetchCargoDeps;};
+  version = "0.1.0";
 in
-  mkCargoPackage {
+  mkAosBazelFirstPartyPackage {
     platformSupport = {
       build = [
         {
@@ -37,14 +27,18 @@ in
       role = "build-input";
     };
     pname = "accache";
-    version = "0.1.0";
-    inherit src;
-    # The wrapper must never depend on its own configured package set.
+    inherit version;
+    # The compiler cache wrapper must never depend on shared caches during its own build.
     sharedBuildCache = false;
-    inherit cargoDeps;
-    doCheck = true;
-    cargoTestFlags = "--workspace";
-    passthru = {inherit cargoDeps;};
+    sourceDirectories = [
+      "tools/bazel/toolchains"
+      "tools/bazel/rules"
+      "crates/accache"
+    ];
+    analysisTargets = ["//crates/accache/accache:package"];
+    packageLabel = "//crates/accache/accache:package";
+    runtimeDeps = [gcc-libs];
+    passthru = {inherit (deps) cargoDeps;};
     meta = {
       description = "Daemonless compiler action cache for Nix build contracts";
       license = "Apache-2.0";

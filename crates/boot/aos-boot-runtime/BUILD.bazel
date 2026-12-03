@@ -1,0 +1,156 @@
+load("@aos_runtime_tools//:tools.bzl", "NIX_STORE")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library", "rust_static_binary")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-boot-runtime",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Retained boot preparation, image staging, boot selection, and initrd store operations",
+)
+
+rust_library(
+    name = "aos_boot_runtime",
+    crate_name = "aos_boot_runtime",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_features = ["boot-tools"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/boot/aos-boot-identity:aos_boot_identity",
+        "//crates/boot/aos-boot-media:aos_boot_media",
+        "//crates/core/aos-core:aos_core",
+        "//crates/nix/aos-nix:aos_nix",
+        "//crates/release/aos-release-format:aos_release_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:hex",
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:zstd",
+    ],
+)
+
+rust_binary(
+    name = "aos-systemd-boot-platform",
+    srcs = ["src/bin/aos-systemd-boot-platform.rs"],
+    crate_features = ["boot-tools"],
+    crate_root = "src/bin/aos-systemd-boot-platform.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_boot_runtime",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_binary(
+    name = "aos-systemd-image-stage",
+    srcs = ["src/bin/aos-systemd-image-stage.rs"],
+    crate_features = ["boot-tools"],
+    crate_root = "src/bin/aos-systemd-image-stage.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_boot_runtime",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_binary(
+    name = "aos-systemd-boot-measurements",
+    srcs = ["src/bin/aos-systemd-boot-measurements.rs"],
+    crate_features = ["boot-tools"],
+    crate_root = "src/bin/aos-systemd-boot-measurements.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_boot_runtime",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_binary(
+    name = "aos-systemd-initrd-store",
+    srcs = ["src/bin/aos-systemd-initrd-store.rs"],
+    crate_features = ["boot-tools"],
+    crate_root = "src/bin/aos-systemd-initrd-store.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_boot_runtime",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_library(
+    name = "aos_boot_runtime_minimal",
+    crate_name = "aos_boot_runtime",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_features = [],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_static_binary(
+    name = "aos-boot-preparation-provider",
+    srcs = ["src/bin/aos-boot-preparation-provider.rs"],
+    crate_root = "src/bin/aos-boot-preparation-provider.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_boot_runtime_minimal",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_test(
+    name = "aos_boot_runtime_test",
+    crate = ":aos_boot_runtime",
+    env = {"AOS_NIX_STORE": NIX_STORE},
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-systemd-boot-measurements": "bin/aos-systemd-boot-measurements",
+        ":aos-systemd-boot-platform": "bin/aos-systemd-boot-platform",
+        ":aos-systemd-image-stage": "bin/aos-systemd-image-stage",
+        ":aos-systemd-initrd-store": "bin/aos-systemd-initrd-store",
+    },
+    executables = [
+        "bin/aos-systemd-boot-measurements",
+        "bin/aos-systemd-boot-platform",
+        "bin/aos-systemd-image-stage",
+        "bin/aos-systemd-initrd-store",
+    ],
+)
+
+aos_package(
+    name = "boot_preparation_package",
+    artifacts = {
+        ":aos-boot-preparation-provider": "bin/aos-boot-preparation-provider",
+    },
+    executables = ["bin/aos-boot-preparation-provider"],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-boot-preparation-provider",
+    version = "0.1.0",
+)

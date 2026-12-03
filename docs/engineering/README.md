@@ -56,6 +56,9 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   GCC tiers, per-tier stdenv, and producer validation rules.
 - [Rust builds](build/rust-builds.md) covers reusable Cargo dependency
   artifacts, their compatibility contract, development caches, and nextest.
+- [First-party Bazel workspace](build/bazel-workspace.md) covers the offline
+  Bazel foundation, source-built toolchains, license-domain rules, and shared
+  local caching.
 - [Development builds](build/development-builds.md) covers the development
   shell, `aos-dev`, the shared VM image cache, and image reproducibility.
 - [Package builder notes](build/package-builders.md) records recipe rules for

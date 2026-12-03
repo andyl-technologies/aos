@@ -1,0 +1,52 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-recovery",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Recovery boot validation and emergency recovery runtime",
+)
+
+rust_library(
+    name = "aos_recovery",
+    crate_name = "aos_recovery",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/boot/aos-boot-identity:aos_boot_identity",
+        "//crates/boot/aos-boot-media:aos_boot_media",
+    ],
+)
+
+rust_binary(
+    name = "aos-recovery",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_recovery",
+        "//crates/boot/aos-boot-identity:aos_boot_identity",
+    ],
+)
+
+rust_test(
+    name = "aos_recovery_test",
+    crate = ":aos_recovery",
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {":aos-recovery": "bin/aos-recovery"},
+    executables = ["bin/aos-recovery"],
+)

@@ -1,0 +1,47 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-release-signer",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "File-backed release signing adapter for the aos maintain release signer-exchange protocol",
+)
+
+rust_binary(
+    name = "aos-release-signer",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/artifacts/aos-oci-types:aos_oci_types",
+        "//crates/release/aos-release-format:aos_release_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:clap",
+        "@aos_crates//:ed25519-dalek",
+        "@aos_crates//:hex",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:ssh-key",
+        "@aos_crates//:tempfile",
+    ],
+)
+
+rust_test(
+    name = "aos_release_signer_test",
+    crate = ":aos-release-signer",
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {":aos-release-signer": "bin/aos-release-signer"},
+    executables = ["bin/aos-release-signer"],
+)

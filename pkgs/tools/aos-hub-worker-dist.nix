@@ -62,125 +62,68 @@
 {
   lib,
   mkDerivation,
-  mkCargoArtifacts,
-  mkCargoDummySource,
-  aosWorkspaceSliceFor,
-  aosWorkspaceVendor,
-  wasm-bindgen-cli,
-  nodejs,
-  stdenv,
   buildPackages,
-  # Extra cargo feature flags for purpose-built test artifacts. Space-separated;
-  # empty for the default production build.
+  # Extra feature selector for purpose-built test artifacts.
+  # Empty for the default production build; supports "do-e2e" or "query-timing".
   cargoFeatures ? "",
 }: let
   version = "0.1.0";
 
   # Every generator and generated browser input is consumed on Linux even
   # when the final WebAssembly distribution is evaluated for Darwin.
-  buildProtobuf = buildPackages.protobuf;
-  buildCc = buildPackages.cc;
-  buildBash = buildPackages.bash;
-  buildCoreutils = buildPackages.coreutils;
-  buildRust = buildPackages.rust;
   buildConsoleDist = buildPackages.aos-hub-console-dist;
   buildEsbuild = buildPackages.esbuild;
-  nativeRustTarget = stdenv.buildPlatform.config;
-  nativeRustCargoPrefix = lib.toUpper (builtins.replaceStrings ["-"] ["_"] nativeRustTarget);
-  nativeRustCcPrefix = builtins.replaceStrings ["-"] ["_"] nativeRustTarget;
-  nativeRustToolchain = buildPackages.mkDerivation {
-    pname = "aos-hub-worker-native-rust-toolchain";
-    version = "0";
-    src = null;
-    runtimeDeps = [buildCc];
-    phases = [
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/bin"
+  buildWasmBindgen = buildPackages.wasm-bindgen-cli;
+  buildNodejs = buildPackages.nodejs;
+  esbuildBin = "${buildEsbuild}/bin/esbuild";
+  staticAssetsDir = ../../crates/hub/aos-hub-service/src/web/static_assets;
 
-          write_wrapper() {
-            tool=$1
-            wrapper=$2
-            {
-              printf '%s\n' '#!${buildPackages.bash}/bin/bash'
-              printf '%s\n' \
-                'unset AOS_CROSS_COMPILING AOS_GOARCH AOS_GOOS' \
-                'unset AOS_HARDENING_DISABLE AOS_HARDENING_ENABLE' \
-                'unset AOS_OBJECT_FORMAT AOS_RUST_TARGET' \
-                'unset AOS_TARGET_ARCH AOS_TARGET_PLATFORM' \
-                'unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH' \
-                'unset LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET SDKROOT' \
-                'unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS'
-              printf 'exec %s "$@"\n' "$tool"
-            } > "$out/bin/$wrapper"
-            chmod +x "$out/bin/$wrapper"
-          }
+  wasmPackageLabel =
+    if cargoFeatures == ""
+    then "//crates/hub/aos-hub-worker:wasm_package"
+    else if cargoFeatures == "do-e2e"
+    then "//crates/hub/aos-hub-worker:wasm_do_e2e_package"
+    else if cargoFeatures == "query-timing"
+    then "//crates/hub/aos-hub-worker:wasm_query_timing_package"
+    else throw "aos-hub-worker-dist: unsupported cargoFeatures '${cargoFeatures}'";
 
-          write_wrapper ${buildCc}/bin/cc cc
-          write_wrapper ${buildCc}/bin/c++ c++
-          write_wrapper ${buildCc}/bin/ar ar
-          write_wrapper ${buildCc}/bin/ranlib ranlib
-        '';
-      }
+  workerWorkspace = buildPackages.mkAosBazelWorkspace {
+    root = ../..;
+    sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
+    toolchains = buildPackages.aosBazelWorkspace.toolchains;
+    repositories =
+      buildPackages.aosBazelRepositories
+      // {
+        aos_runtime_tools = buildPackages.mkAosBazelRuntimeTools {
+          hubConsoleDist = buildConsoleDist;
+        };
+      };
+  };
+
+  wasmBuild = buildPackages.mkAosBazelBuild {
+    pname = "aos-hub-worker-wasm-bazel-build";
+    inherit version;
+    workspace = workerWorkspace;
+    targets = [wasmPackageLabel];
+    bazelFlags = [
+      "-c"
+      "opt"
+      "--platforms=//tools/bazel/toolchains:wasm32"
     ];
   };
-  nativeRustToolchainEnv = lib.optionalAttrs stdenv.isCross {
-    "CARGO_TARGET_${nativeRustCargoPrefix}_LINKER" = "${nativeRustToolchain}/bin/cc";
-    "CARGO_TARGET_${nativeRustCargoPrefix}_AR" = "${nativeRustToolchain}/bin/ar";
-    "CC_${nativeRustCcPrefix}" = "${nativeRustToolchain}/bin/cc";
-    "CXX_${nativeRustCcPrefix}" = "${nativeRustToolchain}/bin/c++";
-    "AR_${nativeRustCcPrefix}" = "${nativeRustToolchain}/bin/ar";
-    "RANLIB_${nativeRustCcPrefix}" = "${nativeRustToolchain}/bin/ranlib";
-  };
-  mkHubDerivation = args: mkDerivation (args // nativeRustToolchainEnv);
 
-  cargoSelector = "-p aos-hub-worker";
-  workspaceSlice = aosWorkspaceSliceFor {cargoFlags = cargoSelector;};
-  src = workspaceSlice.src;
-
-  # Bundle with the AOS-built native executable.
-  esbuildBin = "${buildEsbuild}/bin/esbuild";
-  cargoDeps = aosWorkspaceVendor;
-  qualifiedFeatures =
-    if cargoFeatures == ""
-    then ""
-    else lib.concatMapStringsSep "," (feature: "aos-hub-worker/${feature}") (lib.splitString " " cargoFeatures);
-  cargoEnv = {
-    PROTOC = "${buildProtobuf}/bin/protoc";
-    AOS_HUB_CONSOLE_JS = "${buildConsoleDist}/hub-console.js";
-    AOS_HUB_CONSOLE_WASM = "${buildConsoleDist}/hub-console_bg.wasm";
-    AOS_HUB_CONSOLE_CSS = "${buildConsoleDist}/hub-console.css";
-    # A Worker activation must compile and instantiate this module before even
-    # an edge-cache hit can run. Optimize the production wasm as one unit and
-    # omit symbol names; leaving Cargo's many-codegen-unit default produced a
-    # roughly 47 MiB module and observable 400-800 ms cold-cache hits.
-    CARGO_PROFILE_RELEASE_OPT_LEVEL = "s";
-    CARGO_PROFILE_RELEASE_LTO = "fat";
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
-    CARGO_PROFILE_RELEASE_PANIC = "abort";
-    CARGO_PROFILE_RELEASE_STRIP = "symbols";
-  };
-  cargoArtifacts = mkCargoArtifacts {
-    pname = "aos-hub-worker-wasm-artifacts";
-    inherit version cargoDeps cargoEnv;
-    src = mkCargoDummySource {
-      srcRoot = ../../crates;
-      name = "aos-hub-worker-wasm-dummy-source";
-      cargoRoot = "crates";
-    };
-    cargoRoot = "crates";
-    cargoFlags = "${cargoSelector} --target wasm32-unknown-unknown ${lib.optionalString (qualifiedFeatures != "") "--features ${qualifiedFeatures}"}";
-    cargoArtifactContract = {
-      family = "aos-hub-worker-wasm-release";
-      target = "wasm32-unknown-unknown";
-      features = lib.splitString " " cargoFeatures;
-      nativeInputs = map toString [buildProtobuf buildCc buildConsoleDist];
-    };
-    buildDeps = [buildProtobuf buildCc buildConsoleDist];
+  wasmPackage = buildPackages.mkAosBazelPackage {
+    pname = "aos-hub-worker-wasm";
+    inherit version;
+    build = wasmBuild;
+    packageLabel = wasmPackageLabel;
+    packageName = "aos-hub-worker";
+    packageVersion = version;
+    dontStrip = true;
+    dontPatchELF = true;
   };
 in
-  mkHubDerivation {
+  mkDerivation {
     platformSupport = {
       build = [
         {
@@ -254,122 +197,12 @@ in
       };
     };
 
-    inherit version src;
-
-    # The wasm32 toolchain (rustc + cargo + the wasm32 std + rust-lld), the
-    # version-locked bindgen CLI, node for the glue-rewrite script, and a host
-    # `cc` on PATH for any build-script native compile during the cargo build.
-    buildDeps = [buildRust wasm-bindgen-cli nodejs buildProtobuf buildCc buildBash buildCoreutils];
-
-    # The workspace's vendored dependency set, fetched offline. Same shape as
-    # `aos.nix`/`aos-hub.nix` but its own fixed-output derivation.
-    inherit cargoDeps;
+    inherit version;
+    src = null;
+    sharedBuildCache = false;
+    buildDeps = [buildWasmBindgen buildNodejs];
 
     phases = [
-      {
-        name = "unpack";
-        script = ''
-          # `src` is a filtered repository `builtins.path` (not a tarball), and
-          # store paths are read-only. Copy it into a writable
-          # working tree so the configure/build phases can create .cargo/, the
-          # target/ dir, and the build/ output.
-          cp -r "$src" source
-          chmod -R u+w source
-          cd source/crates
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          export CARGO_HOME="$TMPDIR/cargo"
-          mkdir -p "$CARGO_HOME" .cargo
-          # The lockfile-aware vendor output includes replacement entries for
-          # both crates.io and pinned Git sources.
-          # Retain the workspace's wasm target flags alongside that source map.
-          # Redirection preserves the writable copy's mode for the append below.
-          cat ${../../crates/.cargo/config.toml} > .cargo/config.toml
-          printf '\n' >> .cargo/config.toml
-          sed "s|@vendor@|$cargoDeps|g" "$cargoDeps/.cargo/config.toml" \
-            >> .cargo/config.toml
-          ${workspaceSlice.configureWorkspace}
-          mkdir -p target
-          tar xf ${cargoArtifacts}/target.tar -C target
-          chmod -R u+w target
-          find . -path ./target -prune -o -type f -name '*.rs' -exec touch {} +
-        '';
-      }
-      {
-        name = "build-wasm";
-        script = ''
-          export CARGO_HOME="$TMPDIR/cargo"
-          # aos-hub-api's build script runs protoc to generate the
-          # aos.hub.v1 message structs (the worker depends on it via
-          # aos-hub-service), so point prost-build at the hermetic protoc.
-          export PROTOC="${buildProtobuf}/bin/protoc"
-          export AOS_HUB_CONSOLE_JS="${buildConsoleDist}/hub-console.js"
-          export AOS_HUB_CONSOLE_WASM="${buildConsoleDist}/hub-console_bg.wasm"
-          export AOS_HUB_CONSOLE_CSS="${buildConsoleDist}/hub-console.css"
-          export CARGO_PROFILE_RELEASE_OPT_LEVEL="s"
-          export CARGO_PROFILE_RELEASE_LTO="fat"
-          export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1"
-          export CARGO_PROFILE_RELEASE_PANIC="abort"
-          export CARGO_PROFILE_RELEASE_STRIP="symbols"
-          # rust-lld may leave a zero-filled output on the build filesystem.
-          # Link on tmpfs, then copy the completed wasm into Cargo's target dir.
-          cat > "$TMPDIR/aos-wasm-linker" <<'LINKER'
-          #!${buildBash}/bin/bash
-          set -euo pipefail
-
-          stage_dir=$(${buildCoreutils}/bin/mktemp -d /dev/shm/aos-wasm-link.XXXXXXXX)
-          trap '${buildCoreutils}/bin/rm -rf "$stage_dir"' EXIT
-
-          output=
-          arguments=()
-          while [ "$#" -gt 0 ]; do
-            case "$1" in
-              -o)
-                [ "$#" -ge 2 ]
-                output="$2"
-                arguments+=("-o" "$stage_dir/output.wasm")
-                shift 2
-                ;;
-              -o=*)
-                output="''${1#-o=}"
-                arguments+=("-o" "$stage_dir/output.wasm")
-                shift
-                ;;
-              *)
-                arguments+=("$1")
-                shift
-                ;;
-            esac
-          done
-
-          [ -n "$output" ]
-          ${buildRust}/lib/rustlib/${nativeRustTarget}/bin/rust-lld "''${arguments[@]}"
-          ${buildCoreutils}/bin/cat "$stage_dir/output.wasm" > "$output"
-          LINKER
-          chmod +x "$TMPDIR/aos-wasm-linker"
-          export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER="$TMPDIR/aos-wasm-linker"
-
-          # Step 1 — compile the worker cdylib to wasm32.
-          #
-          # Features are passed package-qualified (`aos-hub-worker/<feat>`): a
-          # bare `--features <feat>` with `-p` in this virtual workspace is
-          # silently dropped (the cfg never activates), so the qualified form is
-          # the reliable one.
-          cargo build \
-            ${cargoSelector} \
-            --target wasm32-unknown-unknown \
-            --release \
-            --frozen \
-            --offline \
-            ${lib.optionalString (qualifiedFeatures != "") "--features ${qualifiedFeatures}"} \
-            -j"$NIX_BUILD_CORES"
-
-          test -f target/wasm32-unknown-unknown/release/aos_hub_worker.wasm
-        '';
-      }
       {
         name = "bindgen";
         script = ''
@@ -382,7 +215,7 @@ in
             --no-typescript \
             --out-dir build \
             --out-name index \
-            target/wasm32-unknown-unknown/release/aos_hub_worker.wasm
+            ${wasmPackage}/aos_hub_worker.wasm
         '';
       }
       {
@@ -523,17 +356,17 @@ in
           # file gives stable browse assets a bounded lifetime and the generated,
           # content-addressed console bundle an immutable lifetime.
           mkdir -p "$out/assets/_assets"
-          cp hub/aos-hub-service/src/web/static_assets/style.css "$out/assets/_assets/style.css"
-          cp hub/aos-hub-service/src/web/static_assets/app.js    "$out/assets/_assets/app.js"
-          cp hub/aos-hub-service/src/web/static_assets/theme.js  "$out/assets/_assets/theme.js"
-          cp hub/aos-hub-service/src/web/static_assets/Geist-Variable.woff2 \
+          cp ${staticAssetsDir}/style.css "$out/assets/_assets/style.css"
+          cp ${staticAssetsDir}/app.js    "$out/assets/_assets/app.js"
+          cp ${staticAssetsDir}/theme.js  "$out/assets/_assets/theme.js"
+          cp ${staticAssetsDir}/Geist-Variable.woff2 \
             "$out/assets/_assets/geist-sans-variable.woff2"
-          cp hub/aos-hub-service/src/web/static_assets/GeistMono-Variable.woff2 \
+          cp ${staticAssetsDir}/GeistMono-Variable.woff2 \
             "$out/assets/_assets/geist-mono-variable.woff2"
-          cp hub/aos-hub-service/src/web/static_assets/OFL.txt   "$out/assets/_assets/OFL.txt"
-          cat hub/aos-hub-service/src/web/static_assets/style.css \
-            hub/aos-hub-service/src/web/static_assets/app.js \
-            hub/aos-hub-service/src/web/static_assets/theme.js \
+          cp ${staticAssetsDir}/OFL.txt   "$out/assets/_assets/OFL.txt"
+          cat ${staticAssetsDir}/style.css \
+            ${staticAssetsDir}/app.js \
+            ${staticAssetsDir}/theme.js \
             ${buildConsoleDist}/hub-console.js \
             ${buildConsoleDist}/hub-console_bg.wasm \
             ${buildConsoleDist}/hub-console.css \
