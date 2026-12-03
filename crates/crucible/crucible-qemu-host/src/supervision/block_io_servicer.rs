@@ -1404,12 +1404,7 @@ impl QemuLiveBlockIoServicer {
             .map_err(|source| QemuLiveBlockIoServicerError::RegionAccess { source })?;
         let mut device = device.lock()?;
         let delivery = device
-            .advance_to_shmem(
-                guest_icount,
-                pair.second.header,
-                pair.second.entries,
-                pair.node_slot,
-            )
+            .advance_to_mapped_ring(guest_icount, pair.second, pair.node_slot)
             .map_err(|source| QemuLiveBlockIoServicerError::Device { source })?;
         *frames_delivered += delivery.delivered;
         let next_completion_icount = device.next_exact_local_event();

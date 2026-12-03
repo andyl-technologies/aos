@@ -48,9 +48,10 @@ pub(crate) fn classify_quantum_boundary(
     idle: &QemuNodeIdleState,
     ceiling: u64,
     stop_condition: QemuQuantumStopCondition,
+    settled: bool,
 ) -> QuantumBoundary {
     let current = idle.current_icount.retired;
-    if current >= ceiling {
+    if current >= ceiling || (settled && stop_condition == QemuQuantumStopCondition::Ceiling) {
         return QuantumBoundary::Reached { icount: current };
     }
     if let Some(deadline) = idle.next_deadline {
@@ -83,11 +84,21 @@ mod tests {
     #[test]
     fn reaching_the_ceiling_is_reached() {
         assert_eq!(
-            classify_quantum_boundary(&idle(100, None), 100, QemuQuantumStopCondition::Ceiling),
+            classify_quantum_boundary(
+                &idle(100, None),
+                100,
+                QemuQuantumStopCondition::Ceiling,
+                false,
+            ),
             QuantumBoundary::Reached { icount: 100 }
         );
         assert_eq!(
-            classify_quantum_boundary(&idle(150, None), 100, QemuQuantumStopCondition::Ceiling),
+            classify_quantum_boundary(
+                &idle(150, None),
+                100,
+                QemuQuantumStopCondition::Ceiling,
+                false,
+            ),
             QuantumBoundary::Reached { icount: 150 }
         );
     }
@@ -99,6 +110,7 @@ mod tests {
                 &idle(100, Some(200)),
                 100,
                 QemuQuantumStopCondition::NextAuthenticatedIdle,
+                false,
             ),
             QuantumBoundary::Reached { icount: 100 }
         );
@@ -107,7 +119,12 @@ mod tests {
     #[test]
     fn a_deadline_beyond_the_ceiling_is_paused() {
         assert_eq!(
-            classify_quantum_boundary(&idle(40, Some(200)), 100, QemuQuantumStopCondition::Ceiling),
+            classify_quantum_boundary(
+                &idle(40, Some(200)),
+                100,
+                QemuQuantumStopCondition::Ceiling,
+                false,
+            ),
             QuantumBoundary::Paused {
                 at: 40,
                 deadline: 200,
@@ -118,7 +135,12 @@ mod tests {
     #[test]
     fn an_explicit_quiesced_boundary_is_paused() {
         assert_eq!(
-            classify_quantum_boundary(&idle(40, Some(40)), 100, QemuQuantumStopCondition::Ceiling),
+            classify_quantum_boundary(
+                &idle(40, Some(40)),
+                100,
+                QemuQuantumStopCondition::Ceiling,
+                false,
+            ),
             QuantumBoundary::Paused {
                 at: 40,
                 deadline: 40,
@@ -129,7 +151,12 @@ mod tests {
     #[test]
     fn a_deadline_at_the_ceiling_is_not_paused() {
         assert_eq!(
-            classify_quantum_boundary(&idle(40, Some(100)), 100, QemuQuantumStopCondition::Ceiling),
+            classify_quantum_boundary(
+                &idle(40, Some(100)),
+                100,
+                QemuQuantumStopCondition::Ceiling,
+                false,
+            ),
             QuantumBoundary::Pending
         );
     }
@@ -137,7 +164,12 @@ mod tests {
     #[test]
     fn a_deadline_before_the_ceiling_is_pending() {
         assert_eq!(
-            classify_quantum_boundary(&idle(40, Some(80)), 100, QemuQuantumStopCondition::Ceiling),
+            classify_quantum_boundary(
+                &idle(40, Some(80)),
+                100,
+                QemuQuantumStopCondition::Ceiling,
+                false,
+            ),
             QuantumBoundary::Pending
         );
     }
@@ -145,7 +177,12 @@ mod tests {
     #[test]
     fn no_deadline_below_the_ceiling_is_pending() {
         assert_eq!(
-            classify_quantum_boundary(&idle(40, None), 100, QemuQuantumStopCondition::Ceiling),
+            classify_quantum_boundary(
+                &idle(40, None),
+                100,
+                QemuQuantumStopCondition::Ceiling,
+                false,
+            ),
             QuantumBoundary::Pending
         );
     }
@@ -157,11 +194,34 @@ mod tests {
                 &idle(40, Some(80)),
                 1_000_000,
                 QemuQuantumStopCondition::NextAuthenticatedIdle,
+                false,
             ),
             QuantumBoundary::Paused {
                 at: 40,
                 deadline: 80,
             }
+        );
+    }
+
+    #[test]
+    fn settlement_below_the_ceiling_is_reached() {
+        assert_eq!(
+            classify_quantum_boundary(
+                &idle(950, None),
+                999,
+                QemuQuantumStopCondition::Ceiling,
+                true,
+            ),
+            QuantumBoundary::Reached { icount: 950 }
+        );
+        assert_eq!(
+            classify_quantum_boundary(
+                &idle(950, None),
+                999,
+                QemuQuantumStopCondition::Ceiling,
+                false,
+            ),
+            QuantumBoundary::Pending
         );
     }
 }

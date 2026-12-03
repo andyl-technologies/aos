@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
 };
-use std::sync::{Arc, Mutex, TryLockError, mpsc};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use crucible_qemu_shmem::{
     AdvanceStopCondition, DirectedRing, FingerprintSampleSlot, FrameEntry, MappedDirectedRingMut,
@@ -21,7 +21,7 @@ use crucible_qemu_shmem::{
 };
 
 use crate::fault_command::{FaultCommandBridge, QemuFaultCommandApis};
-use crate::fingerprint_sampler::{CapturedFingerprintSample, PluginFingerprintSampling};
+use crate::fingerprint_sampler::PluginFingerprintSampling;
 use crate::{
     ExactDeadlineError, ExactDeadlineReader, ExactDeadlineReport, IdleHotLoopError,
     IdleParkRequest, IdleWakeCause, InboundFrameError, InboundFrameRing, NetworkRxError,
@@ -31,16 +31,17 @@ use crate::{
     QEMU_PLUGIN_REGISTER_BLK_CB_SYMBOL, QEMU_PLUGIN_REGISTER_BLK_EVENT_CB_SYMBOL,
     QEMU_PLUGIN_REGISTER_BLK_WAIT_CB_SYMBOL, QEMU_PLUGIN_REGISTER_CONTROL_BOUNDARY_CB_SYMBOL,
     QEMU_PLUGIN_REGISTER_NET_TX_CB_SYMBOL, QEMU_PLUGIN_REGISTER_SIM_SHMEM_DISPATCH_CB_SYMBOL,
+    QEMU_PLUGIN_REGISTER_SIM_SHMEM_SETTLEMENT_CB_SYMBOL,
     QEMU_PLUGIN_REGISTER_TIME_ADVANCE_CB_SYMBOL, QEMU_PLUGIN_REGISTER_VCPU_IDLE_RESUME_CB_SYMBOL,
     QEMU_PLUGIN_REGISTER_VCPU_INIT_CB_SYMBOL, QemuAdvanceTimeTicksFn, QemuCanonicalNetworkRx,
     QemuClockDeadlineFn, QemuForceVcpuExitFn, QemuIcountRawFn, QemuIdleWakeWait,
     QemuIdleWakeWaitStatus, QemuPluginExecutionModel, QemuPluginId, QemuPluginNetInjectFn,
     QemuPluginTargetArchitecture, QemuRegisterBlkCbFn, QemuRegisterBlkEventCbFn,
     QemuRegisterBlkWaitCbFn, QemuRegisterControlBoundaryCbFn, QemuRegisterNetTxCbFn,
-    QemuRegisterNinePCbFn, QemuRegisterSimShmemDispatchCbFn, QemuRegisterTimeAdvanceCbFn,
-    QemuRegisterVcpuIdleResumeCbFn, QemuRegisterVcpuInitCbFn, QueuedIdleAdvance,
-    QueuedIdleAdvanceError, RoundRobinError, SchedulerCeiling, TimeAdvanceCompletion,
-    VcpuHaltTracker, compute_idle_wake_plan,
+    QemuRegisterNinePCbFn, QemuRegisterSimShmemDispatchCbFn, QemuRegisterSimShmemSettlementCbFn,
+    QemuRegisterTimeAdvanceCbFn, QemuRegisterVcpuIdleResumeCbFn, QemuRegisterVcpuInitCbFn,
+    QueuedIdleAdvance, QueuedIdleAdvanceError, RoundRobinError, SchedulerCeiling,
+    TimeAdvanceCompletion, VcpuHaltTracker, compute_idle_wake_plan,
 };
 
 use super::{
@@ -51,7 +52,7 @@ use super::{
         LiveWhiteboxApis, crucible_qemu_plugin_live_whitebox_vcpu_init_cb,
         deliver_selectable_reply_on_vcpu_resume, rebind_selectable_pending_boundary,
     },
-    worker_quiescence::LiveWorkerQuiescence,
+    worker_quiescence::{LiveWorkerQuiescence, WORKER_FINGERPRINT, WorkerIdleGuard},
 };
 
 mod checkpoint_stop_witness;
@@ -60,15 +61,14 @@ mod control_callback_witness;
 pub(super) use control_callback_witness::ControlCallbackWitness;
 mod devices;
 mod error;
-mod fingerprint_worker;
 mod logical_restore;
 mod network_inbound;
 mod network_output_stop;
 mod preemption;
+mod settlement;
 pub use devices::LiveDeviceCallbackError;
 use devices::LiveDeviceCallbackState;
 pub use error::LiveVcpuTimeCallbackError;
-use fingerprint_worker::LiveFingerprintDigestWorker;
 use logical_restore::raw_icount_publication_is_superseded;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -90,6 +90,7 @@ pub(crate) struct LiveVcpuTimeCallbackCapabilities {
     pub(crate) register_vcpu_idle_resume: Option<QemuRegisterVcpuIdleResumeCbFn>,
     pub(crate) register_control_boundary: Option<QemuRegisterControlBoundaryCbFn>,
     pub(crate) register_sim_shmem_dispatch: Option<QemuRegisterSimShmemDispatchCbFn>,
+    pub(crate) register_sim_shmem_settlement: Option<QemuRegisterSimShmemSettlementCbFn>,
     pub(crate) register_time_advance_cb: Option<QemuRegisterTimeAdvanceCbFn>,
     pub(crate) arm_virtual_timer_witness: Option<crate::QemuArmVirtualTimerWitnessFn>,
     pub(crate) query_virtual_timer_witness: Option<crate::QemuQueryVirtualTimerWitnessFn>,
@@ -247,6 +248,11 @@ impl LiveVcpuTimeCallbackRegistrar {
                 symbol: QEMU_PLUGIN_REGISTER_SIM_SHMEM_DISPATCH_CB_SYMBOL,
             },
         )?;
+        let register_sim_shmem_settlement = self.capabilities.register_sim_shmem_settlement.ok_or(
+            LiveVcpuTimeCallbackError::CapabilityUnavailable {
+                symbol: QEMU_PLUGIN_REGISTER_SIM_SHMEM_SETTLEMENT_CB_SYMBOL,
+            },
+        )?;
         let register_time_advance_cb = self.capabilities.register_time_advance_cb.ok_or(
             LiveVcpuTimeCallbackError::CapabilityUnavailable {
                 symbol: QEMU_PLUGIN_REGISTER_TIME_ADVANCE_CB_SYMBOL,
@@ -306,6 +312,7 @@ impl LiveVcpuTimeCallbackRegistrar {
             register_vcpu_idle_resume,
             register_control_boundary,
             register_sim_shmem_dispatch,
+            register_sim_shmem_settlement,
             register_time_advance_cb,
             register_net_tx,
             network_rx,
@@ -394,6 +401,11 @@ impl OwnedCallbackRegistrar for LiveVcpuTimeCallbackRegistrar {
             Some(crucible_qemu_plugin_live_publish_icount_cb),
             Some(crucible_qemu_plugin_live_max_advance_icount_cb),
             Some(crucible_qemu_plugin_live_logical_ceiling_cb),
+            callback_state.cast(),
+        );
+        (capabilities.register_sim_shmem_settlement)(
+            Some(settlement::crucible_qemu_plugin_live_publish_settled_cb),
+            Some(settlement::crucible_qemu_plugin_live_exact_event_tick_cb),
             callback_state.cast(),
         );
         let completion_status = (capabilities.register_time_advance_cb)(
@@ -496,6 +508,7 @@ struct RequiredLiveVcpuTimeCapabilities {
     register_vcpu_idle_resume: QemuRegisterVcpuIdleResumeCbFn,
     register_control_boundary: QemuRegisterControlBoundaryCbFn,
     register_sim_shmem_dispatch: QemuRegisterSimShmemDispatchCbFn,
+    register_sim_shmem_settlement: QemuRegisterSimShmemSettlementCbFn,
     register_time_advance_cb: QemuRegisterTimeAdvanceCbFn,
     register_net_tx: QemuRegisterNetTxCbFn,
     network_rx: QemuCanonicalNetworkRx,
@@ -586,7 +599,10 @@ impl StableFingerprintSlotHandle {
 struct LiveFingerprintCallbackState {
     sampling: PluginFingerprintSampling,
     slot: StableFingerprintSlotHandle,
-    worker: LiveFingerprintDigestWorker,
+    // Keeps WORKER_FINGERPRINT parked in LiveWorkerQuiescence for QEMU's
+    // resource-manifest and hot-fork quiescence contracts while fingerprint
+    // capture runs synchronously inside the BQL-held control boundary.
+    idle_guard: WorkerIdleGuard,
 }
 
 /// Stable raw view of one directed ring retained by the mapping owner.
@@ -845,6 +861,9 @@ pub(crate) struct LiveVcpuTimeCallbackState {
     // borrowing the mutex-owned QEMU token or buffered network payloads.
     pending_idle_advance_active: AtomicBool,
     pending_idle_advance_raw_icount: AtomicU64,
+    /// One plus the sequence of the last zero-length advance this plugin
+    /// answered with a boundary publication, or zero before any.
+    answered_zero_length_advance: AtomicU64,
     pending_idle_advance_target_icount: AtomicU64,
     idle_advance_generation: AtomicU64,
     pending_idle_advance: Mutex<Option<LivePendingIdleAdvance>>,
@@ -1107,6 +1126,18 @@ enum IdleSchedulerWaitDisposition {
     RescanInQemu,
 }
 
+/// How a boundary publication classifies the node's reached icount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BoundaryIcountPublication {
+    /// A retirement boundary of a running node.
+    Reached,
+    /// A zero-length advance answer, which keeps an idle boundary published
+    /// at the same coordinate.
+    RetainingIdle,
+    /// QEMU's settlement through the sampled ceiling.
+    Settled(u64),
+}
+
 /// Releases exclusive fault-command pump ownership on every return path.
 struct FaultCommandPumpGuard<'a>(&'a AtomicBool);
 
@@ -1256,6 +1287,7 @@ impl LiveVcpuTimeCallbackState {
             logical_restore_continuation_generation: AtomicU32::new(0),
             pending_idle_advance_active: AtomicBool::new(false),
             pending_idle_advance_raw_icount: AtomicU64::new(0),
+            answered_zero_length_advance: AtomicU64::new(0),
             pending_idle_advance_target_icount: AtomicU64::new(0),
             idle_advance_generation: AtomicU64::new(0),
             pending_idle_advance: Mutex::new(None),
@@ -1329,9 +1361,9 @@ impl LiveVcpuTimeCallbackState {
     ///
     /// Called only when the launch enabled `fingerprint=on`; afterwards an
     /// explicit, quiesced main-loop control boundary captures a black-box
-    /// fingerprint sample and queues its detached preimages to a dedicated
-    /// digest worker. `slot` is the per-node [`FingerprintSampleSlot`] retained by
-    /// the same setup mapping owner as the node slot and directed rings.
+    /// fingerprint sample synchronously in-place and publishes it to `slot`.
+    /// `slot` is the per-node [`FingerprintSampleSlot`] retained by the same
+    /// setup mapping owner as the node slot and directed rings.
     pub(super) fn attach_fingerprint(
         mut self,
         sampling: PluginFingerprintSampling,
@@ -1339,21 +1371,21 @@ impl LiveVcpuTimeCallbackState {
         worker_quiescence: Arc<LiveWorkerQuiescence>,
     ) -> Result<Self, LiveVcpuTimeCallbackError> {
         let slot = StableFingerprintSlotHandle::new(slot);
-        let worker = LiveFingerprintDigestWorker::spawn(slot, worker_quiescence)?;
+        let idle_guard = worker_quiescence.idle(WORKER_FINGERPRINT);
         self.fingerprint = Some(LiveFingerprintCallbackState {
             sampling,
             slot,
-            worker,
+            idle_guard,
         });
         Ok(self)
     }
 
-    /// Replaces the vanished template fingerprint worker in a fork child.
+    /// Re-arms the synchronous fingerprint quiescence marker in a fork child.
     ///
-    /// The caller holds callback and worker admission, and the template queue
-    /// was proven empty before `fork(2)`. The inherited `JoinHandle` cannot be
-    /// joined in the child, so it is deliberately abandoned after the fresh
-    /// worker owns the same exact-address slot.
+    /// The caller holds callback and worker admission and has already reset
+    /// the child's parked-worker mask to zero. Abandon the inherited parent
+    /// guard after installing the child's parked marker so dropping it does
+    /// not clear the fresh child bit.
     pub(super) fn reinitialize_hot_fork_child_workers(
         &mut self,
         worker_quiescence: Arc<LiveWorkerQuiescence>,
@@ -1362,30 +1394,26 @@ impl LiveVcpuTimeCallbackState {
         let Some(fingerprint) = self.fingerprint.as_mut() else {
             return Ok(());
         };
-        let worker = LiveFingerprintDigestWorker::spawn(fingerprint.slot, worker_quiescence)?;
-        let inherited = std::mem::replace(&mut fingerprint.worker, worker);
+        let idle_guard = worker_quiescence.idle(WORKER_FINGERPRINT);
+        let inherited = std::mem::replace(&mut fingerprint.idle_guard, idle_guard);
         std::mem::forget(inherited);
         Ok(())
     }
 
-    /// Captures and publishes a requested fingerprint at a control boundary.
+    /// Captures and publishes a requested fingerprint synchronously at a control boundary.
     ///
-    /// A no-op unless the launch enabled `fingerprint=on`. The host first requests
-    /// a capture generation, then drives the main loop to the BQL-held control
-    /// boundary after device I/O quiesces. This call copies the sealed material
-    /// into the bounded worker queue and returns without hashing it. The worker
-    /// publishes the digest and acknowledges the capture request only after the
-    /// matching sample becomes visible. The vCPU count is
-    /// `self.vcpu_count` — the install-time
-    /// `smp_vcpus` QEMU reported to the plugin (`execution_model.smp_vcpus()`),
-    /// bound into this callback state at construction — so the sample covers
-    /// every configured vCPU.
+    /// A no-op unless the launch enabled `fingerprint=on`. The host first
+    /// requests a capture generation, then drives the main loop to the BQL-held
+    /// control boundary after device I/O quiesces. QEMU hashes dirty 4 KiB RAM
+    /// pages incrementally and streams the device projection directly into
+    /// BLAKE3 in-place, and this call publishes the resulting sample and
+    /// release-acknowledges `capture_request` before returning.
     ///
     /// # Errors
     ///
-    /// Returns [`LiveVcpuTimeCallbackError::FingerprintSample`] when boundary
-    /// introspection or capture fails, or a worker error when the bounded digest
-    /// worker cannot accept the exact-boundary capture.
+    /// Returns [`LiveVcpuTimeCallbackError::FingerprintSample`] when device I/O
+    /// has not quiesced, boundary introspection or digest capture fails, or
+    /// slot publication / capture acknowledgement fails.
     fn publish_fingerprint_sample(
         &self,
         icount: u64,
@@ -1401,14 +1429,32 @@ impl LiveVcpuTimeCallbackState {
                 message: String::from("device projection requested before device I/O quiesced"),
             });
         }
-        let captured = fingerprint
+        let sample = fingerprint
             .sampling
             .capture(icount, self.vcpu_count)
             .map_err(|source| LiveVcpuTimeCallbackError::FingerprintSample {
                 boundary,
                 message: source.to_string(),
             })?;
-        fingerprint.worker.submit(captured, capture_request)
+        fingerprint.slot.get().publish(&sample).map_err(|source| {
+            LiveVcpuTimeCallbackError::FingerprintSample {
+                boundary,
+                message: source.to_string(),
+            }
+        })?;
+        if !fingerprint
+            .slot
+            .get()
+            .acknowledge_capture_v1(capture_request)
+        {
+            return Err(LiveVcpuTimeCallbackError::FingerprintSample {
+                boundary,
+                message: format!(
+                    "fingerprint capture request {capture_request} changed before publication"
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn idle_advance_is_pending(&self) -> bool {
@@ -1658,16 +1704,16 @@ impl LiveVcpuTimeCallbackState {
     ) -> Result<(), LiveVcpuTimeCallbackError> {
         self.require_initialized_vcpu(vcpu_index)?;
         if self.publish_pause_for_boundary(raw_icount, true, false, None, "vcpu-resume")? {
-            return Ok(());
+            return self.retain_halt_bit_while_dispatchable(vcpu_index);
         }
         if self.preserve_network_output_stop(raw_icount, "vcpu-resume")? {
-            return Ok(());
+            return self.retain_halt_bit_while_dispatchable(vcpu_index);
         }
         let control_boundary_requested =
             PluginShmemOrdering::control_boundary_is_requested(self.slot.get());
         if self.idle_advance_is_pending() {
             if control_boundary_requested {
-                return Ok(());
+                return self.retain_halt_bit_while_dispatchable(vcpu_index);
             }
             return Err(LiveVcpuTimeCallbackError::ResumeWhileIdleAdvancePending);
         }
@@ -1682,7 +1728,7 @@ impl LiveVcpuTimeCallbackState {
             // host-selected guest-memory write. Settle that reply before the
             // control boundary, but retain halt tracking and the published
             // future idle deadline until the control callback acknowledges it.
-            return Ok(());
+            return self.retain_halt_bit_while_dispatchable(vcpu_index);
         }
         let was_halted = {
             let mut halted_vcpus = self.try_halted_vcpus()?;
@@ -1718,6 +1764,30 @@ impl LiveVcpuTimeCallbackState {
         checkpoint_handoff: bool,
         boundary: &'static str,
     ) -> Result<(), LiveVcpuTimeCallbackError> {
+        self.publish_boundary_icount(raw_icount, checkpoint_handoff, boundary, None)
+    }
+
+    pub(super) fn publish_boundary_icount(
+        &self,
+        raw_icount: u64,
+        checkpoint_handoff: bool,
+        boundary: &'static str,
+        settled_ceiling: Option<u64>,
+    ) -> Result<(), LiveVcpuTimeCallbackError> {
+        let publication = settled_ceiling.map_or(
+            BoundaryIcountPublication::Reached,
+            BoundaryIcountPublication::Settled,
+        );
+        self.publish_boundary_icount_as(raw_icount, checkpoint_handoff, boundary, publication)
+    }
+
+    pub(super) fn publish_boundary_icount_as(
+        &self,
+        raw_icount: u64,
+        checkpoint_handoff: bool,
+        boundary: &'static str,
+        publication: BoundaryIcountPublication,
+    ) -> Result<(), LiveVcpuTimeCallbackError> {
         if self.publish_pause_for_boundary(raw_icount, checkpoint_handoff, false, None, boundary)? {
             return Ok(());
         }
@@ -1747,8 +1817,20 @@ impl LiveVcpuTimeCallbackState {
         }
         let passed_delivery_floor_icount = self.last_icount.load(Ordering::Acquire);
         self.inject_due_network_inbound(current_icount, passed_delivery_floor_icount)?;
-        PluginShmemOrdering::publish_reached_icount(self.slot.get(), current_icount)
-            .map_err(|source| LiveVcpuTimeCallbackError::PublishIcount { source })?;
+        let slot = self.slot.get();
+        match publication {
+            BoundaryIcountPublication::Reached => {
+                PluginShmemOrdering::publish_reached_icount(slot, current_icount)
+            }
+            BoundaryIcountPublication::RetainingIdle => {
+                PluginShmemOrdering::publish_reached_icount_retaining_idle(slot, current_icount)
+            }
+            BoundaryIcountPublication::Settled(settled_ceiling) => {
+                PluginShmemOrdering::publish_settled_icount(slot, current_icount, settled_ceiling)
+                    .map(|_recorded| ())
+            }
+        }
+        .map_err(|source| LiveVcpuTimeCallbackError::PublishIcount { source })?;
         self.last_raw_icount.store(raw_icount, Ordering::Release);
         self.last_icount.store(current_icount, Ordering::Release);
         Ok(())
@@ -2201,12 +2283,60 @@ impl LiveVcpuTimeCallbackState {
         self.request_network_output_stop(original)
     }
 
+    /// Keeps a deferred resume's halt bit while recording that QEMU can run the vCPU.
+    ///
+    /// Early returns in [`Self::on_vcpu_resume`] defer wake publication, so the
+    /// halt bit must survive until a later resume or idle callback settles it.
+    /// QEMU fires resume only for a runnable vCPU, though, and may dispatch it
+    /// once the BQL drops. Marking it dispatchable keeps device waits from
+    /// arming an idle jump while it can still retire instructions.
+    fn retain_halt_bit_while_dispatchable(
+        &self,
+        vcpu_index: u32,
+    ) -> Result<(), LiveVcpuTimeCallbackError> {
+        self.try_halted_vcpus()?
+            .mark_dispatchable(vcpu_index)
+            .map_err(|source| LiveVcpuTimeCallbackError::VcpuHaltTracking { source })
+    }
+
+    /// Reports whether every vCPU is halted and parked, so an idle jump may move time.
+    ///
+    /// Both the initial async `virtio-blk` coroutine entry on the RR thread
+    /// (which immediately yields back to the running vCPU) and main-loop wake
+    /// retries while the RR thread executes guest code can fire `on_block_wait`
+    /// while a vCPU is still dispatchable. Arming an idle advance then would
+    /// pin a raw coordinate that the vCPU keeps retiring past, violating the
+    /// pending-jump invariant. Requiring every vCPU to be halted and parked
+    /// ensures no guest instructions can retire before QEMU's advance barrier
+    /// freezes dispatch. A borrowed halt tracker counts as not parked so the
+    /// waiter retries without moving time.
+    fn all_vcpus_halted_for_device_wait(&self) -> Result<bool, LiveVcpuTimeCallbackError> {
+        match self.try_halted_vcpus() {
+            Ok(halted_vcpus) => Ok(halted_vcpus.all_halted_and_parked()),
+            Err(LiveVcpuTimeCallbackError::HaltStateBorrowed) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn on_block_wait(&self, _request_id: u32) -> Result<(), LiveVcpuTimeCallbackError> {
         if self.idle_advance_is_pending() {
             return Ok(());
         }
+        if !self.all_vcpus_halted_for_device_wait()? {
+            // The guest still owns time: it advances by retiring instructions
+            // until the device deadline or until every vCPU halts, when the
+            // all-halted idle path plans the same wake.
+            return Ok(());
+        }
 
-        let current_icount = self.callback_current_icount_without_pause()?;
+        // Keep the one live sample: the jump below may arm only there.
+        let raw_icount_at_entry = self.last_raw_icount.load(Ordering::Acquire);
+        let sampled_raw_icount = (self.icount_raw)();
+        let current_icount = self.publish_callback_icount_without_pause(
+            raw_icount_at_entry,
+            sampled_raw_icount,
+            "device-current",
+        )?;
         let device_deadline = PluginShmemOrdering::device_completion_deadline_tick(self.slot.get());
         if device_deadline == 0 {
             // The host publishes the deterministic deadline before signalling
@@ -2229,21 +2359,29 @@ impl LiveVcpuTimeCallbackState {
         )
         .map_err(|source| LiveVcpuTimeCallbackError::IdleHotLoop { source })?;
         // A block coroutine can park before the vCPU gets another opportunity
-        // to query `max_advance_icount`. Advance only to the currently authorized
-        // scheduler boundary when the device completion lies in a later quantum;
-        // the host wake after publishing that later ceiling re-fires this hook.
-        let target_icount = plan.desired_wake_icount().min(ceiling_icount);
+        // to query `max_advance_icount`. A wake beyond the current ceiling
+        // leaves the clock where it is: the ceiling is an upper bound, not a
+        // wake target. The idle path settles the parked node and the host wake
+        // after publishing a later ceiling re-fires this hook.
+        let target_icount = plan.desired_wake_icount();
+        if target_icount > ceiling_icount {
+            return Ok(());
+        }
         if target_icount <= current_icount {
             // Virtual time already admits the response. If its ring write is
             // still physically pending, the next host wake retries the poll at
             // this same icount without exposing host timing to the guest.
             return Ok(());
         }
-        self.arm_and_enqueue_idle_advance_or_defer(
-            self.last_raw_icount.load(Ordering::Acquire),
-            target_icount,
-            None,
-        )?;
+        // Arm only at the live raw coordinate. A sample that was not committed
+        // (a preserved output stop, a superseded publication) leaves the
+        // published raw count apart from QEMU's, and a jump pinned there would
+        // fail the pending-jump invariant on the next read.
+        let raw_icount = self.last_raw_icount.load(Ordering::Acquire);
+        if raw_icount != sampled_raw_icount {
+            return Ok(());
+        }
+        self.arm_and_enqueue_idle_advance_or_defer(raw_icount, target_icount, None)?;
         Ok(())
     }
 

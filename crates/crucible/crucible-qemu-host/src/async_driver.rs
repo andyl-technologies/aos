@@ -140,6 +140,14 @@ pub trait QemuAsyncNodeStepTarget: QemuAsyncCrashEscalationTarget {
         None
     }
 
+    /// Attaches the pre-clamp discovery snapshot observed when the advance completed.
+    fn observe_completed_settlement(
+        &mut self,
+        _pending: &mut Self::PendingQuantum,
+        _snapshot: Option<crucible_qemu_shmem::NodeSlotSnapshot>,
+    ) {
+    }
+
     /// Finishes one quantum after the host-I/O runtime observed completion.
     ///
     /// # Errors

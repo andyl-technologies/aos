@@ -66,13 +66,16 @@ pub fn compute_idle_wake_plan(
         IdleWakeCause::InboundFrame,
     );
 
-    let (desired_wake_icount, cause) = earliest.unwrap_or_else(|| {
-        if device_io_holding_ticks {
-            (ceiling.icount(), IdleWakeCause::DeviceIoFreeze)
-        } else {
-            (ceiling.icount(), IdleWakeCause::SchedulerCeiling)
-        }
-    });
+    // The scheduler ceiling is an upper bound, never a wake target: a halted
+    // node with no timer, inbound frame, or device completion parks at its
+    // current icount so the host settles it through each ceiling without
+    // moving the guest clock.
+    let parked_cause = if device_io_holding_ticks {
+        IdleWakeCause::DeviceIoFreeze
+    } else {
+        IdleWakeCause::SchedulerCeiling
+    };
+    let (desired_wake_icount, cause) = earliest.unwrap_or((IDLE_WAKE_NONE, parked_cause));
 
     Ok(IdleWakePlan {
         current_icount,

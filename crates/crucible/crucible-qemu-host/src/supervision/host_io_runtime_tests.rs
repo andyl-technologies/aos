@@ -299,14 +299,26 @@ fn unacknowledged_device_wake_invalidates_an_idle_snapshot() {
     };
 
     assert_eq!(
-        classify_after_host_wake(&idle, 100, crate::QemuQuantumStopCondition::Ceiling, false,),
+        classify_after_host_wake(
+            &idle,
+            100,
+            crate::QemuQuantumStopCondition::Ceiling,
+            false,
+            false,
+        ),
         QuantumBoundary::Paused {
             at: 40,
             deadline: 200,
         }
     );
     assert_eq!(
-        classify_after_host_wake(&idle, 100, crate::QemuQuantumStopCondition::Ceiling, true,),
+        classify_after_host_wake(
+            &idle,
+            100,
+            crate::QemuQuantumStopCondition::Ceiling,
+            false,
+            true,
+        ),
         QuantumBoundary::Pending
     );
 }
@@ -319,7 +331,13 @@ fn unacknowledged_device_wake_preserves_a_reached_boundary() {
     };
 
     assert_eq!(
-        classify_after_host_wake(&idle, 100, crate::QemuQuantumStopCondition::Ceiling, true,),
+        classify_after_host_wake(
+            &idle,
+            100,
+            crate::QemuQuantumStopCondition::Ceiling,
+            false,
+            true,
+        ),
         QuantumBoundary::Reached { icount: 100 }
     );
 }
@@ -336,6 +354,7 @@ fn stale_scheduler_publication_cannot_complete_next_idle_advance() {
             &idle,
             1_000_000,
             crate::QemuQuantumStopCondition::NextAuthenticatedIdle,
+            false,
             true,
             false,
         ),
@@ -346,6 +365,7 @@ fn stale_scheduler_publication_cannot_complete_next_idle_advance() {
             &idle,
             1_000_000,
             crate::QemuQuantumStopCondition::NextAuthenticatedIdle,
+            false,
             false,
             false,
         ),
@@ -959,4 +979,36 @@ fn hot_fork_clone_requires_and_accepts_fresh_child_console()
     assert_eq!(child_spool.take()?, b"child-only");
     drop(child);
     Ok(())
+}
+
+#[test]
+fn active_device_io_freeze_holds_both_unpinned_and_due_idle_publications_pending() {
+    let slot = crucible_qemu_shmem::NodeSlot::default();
+    let ceiling = match authorize_advance_ceiling(0, 1_000, None) {
+        Ok(ceiling) => ceiling,
+        Err(error) => panic!("ceiling should authorize: {error}"),
+    };
+    assert!(
+        slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+            .is_ok()
+    );
+    slot.mark_device_io_active();
+    assert!(slot.publish_idle(500, IDLE_WAKE_NONE).is_ok());
+    assert!(device_io_freeze_is_pending(&slot.snapshot()));
+
+    // A due completion (`idle_wake_icount == current_icount`) while
+    // `device_io_active != 0` is awaiting guest polling, not a quiesced stop.
+    assert!(slot.publish_idle(500, 500).is_ok());
+    assert!(device_io_freeze_is_pending(&slot.snapshot()));
+
+    // A future device deadline above `current_icount` is not a zero-length
+    // freeze; clearing `device_io_active` releases the guard completely.
+    assert!(slot.publish_idle(500, 600).is_ok());
+    assert!(!device_io_freeze_is_pending(&slot.snapshot()));
+
+    slot.clear_device_io_active();
+    assert!(slot.publish_idle(500, 500).is_ok());
+    assert!(!device_io_freeze_is_pending(&slot.snapshot()));
+    assert!(slot.publish_idle(500, IDLE_WAKE_NONE).is_ok());
+    assert!(!device_io_freeze_is_pending(&slot.snapshot()));
 }

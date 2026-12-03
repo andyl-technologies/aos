@@ -29,6 +29,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
             register_vcpu_idle_resume: Some(test_register_vcpu_idle_resume),
             register_control_boundary: Some(test_register_control_boundary),
             register_sim_shmem_dispatch: Some(test_register_sim_dispatch),
+            register_sim_shmem_settlement: Some(test_register_sim_settlement),
             register_time_advance_cb: Some(test_register_time_advance_cb),
             register_net_tx: Some(test_register_net_tx),
             net_inject: Some(test_net_inject),
@@ -70,6 +71,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
             register_vcpu_idle_resume: Some(test_register_vcpu_idle_resume),
             register_control_boundary: Some(test_register_control_boundary),
             register_sim_shmem_dispatch: Some(test_register_sim_dispatch),
+            register_sim_shmem_settlement: Some(test_register_sim_settlement),
             register_time_advance_cb: Some(test_register_time_advance_cb),
             register_net_tx: Some(test_register_net_tx),
             net_inject: Some(test_net_inject),
@@ -127,6 +129,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
             register_vcpu_idle_resume: Some(test_register_vcpu_idle_resume),
             register_control_boundary: Some(test_register_control_boundary),
             register_sim_shmem_dispatch: None,
+            register_sim_shmem_settlement: Some(test_register_sim_settlement),
             register_time_advance_cb: Some(test_register_time_advance_cb),
             register_net_tx: Some(test_register_net_tx),
             net_inject: Some(test_net_inject),
@@ -166,6 +169,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
             register_vcpu_idle_resume: Some(test_register_vcpu_idle_resume),
             register_control_boundary: Some(test_register_control_boundary),
             register_sim_shmem_dispatch: Some(test_register_sim_dispatch),
+            register_sim_shmem_settlement: Some(test_register_sim_settlement),
             register_time_advance_cb: None,
             register_net_tx: Some(test_register_net_tx),
             net_inject: Some(test_net_inject),
@@ -205,6 +209,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
             register_vcpu_idle_resume: Some(test_register_vcpu_idle_resume),
             register_control_boundary: Some(test_register_control_boundary),
             register_sim_shmem_dispatch: Some(test_register_sim_dispatch),
+            register_sim_shmem_settlement: Some(test_register_sim_settlement),
             register_time_advance_cb: Some(test_register_time_advance_cb),
             register_net_tx: Some(test_register_net_tx),
             net_inject: Some(test_net_inject),
@@ -222,6 +227,24 @@ fn live_registrar_preflight_names_each_missing_capability() {
         Err(OwnedCallbackRegistrationError::LiveVcpuTime {
             source: LiveVcpuTimeCallbackError::CapabilityUnavailable {
                 symbol: QEMU_PLUGIN_REGISTER_BLK_WAIT_CB_SYMBOL,
+            },
+        })
+    ));
+
+    let mut missing_settlement_capabilities = missing_block_wait.capabilities;
+    missing_settlement_capabilities.register_block_wait = Some(test_register_block_wait);
+    missing_settlement_capabilities.register_sim_shmem_settlement = None;
+    let missing_settlement = LiveVcpuTimeCallbackRegistrar::new(
+        1,
+        execution_model,
+        crate::QemuPluginTargetArchitecture::X86_64,
+        missing_settlement_capabilities,
+    );
+    assert!(matches!(
+        missing_settlement.preflight(&args),
+        Err(OwnedCallbackRegistrationError::LiveVcpuTime {
+            source: LiveVcpuTimeCallbackError::CapabilityUnavailable {
+                symbol: QEMU_PLUGIN_REGISTER_SIM_SHMEM_SETTLEMENT_CB_SYMBOL,
             },
         })
     ));

@@ -879,7 +879,7 @@ on_rr_handoff(unsigned int from_vcpu, unsigned int to_vcpu,
 {
   (void)userdata;
 
-  if (trace_file == NULL || from_vcpu >= tracked_vcpus ||
+  if (trace_file == NULL || tracked_vcpus <= 1 || from_vcpu >= tracked_vcpus ||
       to_vcpu >= tracked_vcpus || rr_switch_quantum == 0) {
     return;
   }
@@ -1302,7 +1302,9 @@ qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char
   qemu_plugin_register_vcpu_init_cb(id, on_vcpu_init, NULL);
   qemu_plugin_register_vcpu_tb_trans_cb(id, on_tb_translate, NULL);
   qemu_plugin_register_control_boundary_cb(on_control_boundary, NULL);
-  qemu_plugin_register_rr_handoff_cb(on_rr_handoff, NULL);
+  if (tracked_vcpus > 1) {
+    qemu_plugin_register_rr_handoff_cb(on_rr_handoff, NULL);
+  }
   qemu_plugin_register_sim_shmem_observer_cb(
       on_sim_observe_icount, on_sim_observer_max_advance_icount, NULL);
   qemu_plugin_register_atexit_cb(id, on_plugin_exit, NULL);

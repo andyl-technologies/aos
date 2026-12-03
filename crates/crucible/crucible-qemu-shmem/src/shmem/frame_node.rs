@@ -18,7 +18,8 @@ pub use frame_entry::{
     FrameDeliveryAttemptError, FrameDeliveryState, FrameEntry, MAX_FRAME_DELIVERY_ATTEMPTS,
 };
 pub use futex::{
-    FutexError, FutexWait, FutexWaitOutcome, FutexWakeResult, RegionControlError, WakeAction,
+    FutexError, FutexWait, FutexWaitOutcome, FutexWakeResult, HostPublicationWaitOutcome,
+    RegionControlError, WakeAction,
 };
 pub use preemption_mailbox::{
     PreemptionMailboxError, PublishedPreemptionCommand, SchedulerPreemptionCommand,
@@ -257,5 +258,73 @@ mod advance_publication_tests {
         assert_eq!(snapshot.host_publication_signal, 2);
         assert_eq!(snapshot.host_publication_waiters, 0);
         assert!(slot.reserved_bytes_are_zero());
+    }
+
+    #[test]
+    fn publish_settled_icount_records_only_for_live_ceiling_advance() {
+        let slot = NodeSlot::new(KIND_VM);
+        slot.publish_scheduler_advance(ceiling(99), AdvanceStopCondition::Ceiling)
+            .unwrap_or_else(|error| panic!("ceiling publication should succeed: {error}"));
+        let (_, _, first_sequence) = slot
+            .load_scheduler_advance_publication()
+            .unwrap_or_else(|error| panic!("advance publication should decode: {error}"));
+
+        // Stale ceiling publishes the reached clock without recording settlement.
+        let stale = slot
+            .publish_settled_icount(50, 98)
+            .unwrap_or_else(|error| panic!("stale settlement should still publish clock: {error}"));
+        assert!(!stale);
+        assert_eq!(slot.snapshot().current_icount, 50);
+        assert!(!slot.snapshot().settles_current_advance());
+
+        // Matching ceiling records settlement tied to `first_sequence`.
+        let settled = slot
+            .publish_settled_icount(50, 99)
+            .unwrap_or_else(|error| panic!("matching settlement should publish: {error}"));
+        assert!(settled);
+        let snapshot = slot.snapshot();
+        assert_eq!(snapshot.current_icount, 50);
+        assert_eq!(snapshot.settled_ceiling_tick, 99);
+        assert_eq!(snapshot.answered_advance_sequence, first_sequence as u32);
+        assert!(snapshot.settles(99, first_sequence));
+        assert!(snapshot.settles_current_advance());
+
+        // A later advance invalidates the old settlement record.
+        slot.publish_scheduler_advance(ceiling(150), AdvanceStopCondition::Ceiling)
+            .unwrap_or_else(|error| panic!("second ceiling should publish: {error}"));
+        assert!(!slot.snapshot().settles_current_advance());
+        assert!(slot.snapshot().settles(99, first_sequence));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wait_host_publication_wakes_on_node_publication_and_times_out_when_quiet() {
+        use std::time::Duration;
+
+        let slot = Arc::new(NodeSlot::new(KIND_VM));
+        let initial = slot.host_publication_signal();
+        assert_eq!(
+            slot.wait_host_publication(initial, Duration::from_millis(1)),
+            Ok(HostPublicationWaitOutcome::TimedOut)
+        );
+
+        let observed = slot.host_publication_signal();
+        let waiter = {
+            let slot = Arc::clone(&slot);
+            std::thread::spawn(move || slot.wait_host_publication(observed, Duration::from_secs(5)))
+        };
+        while slot.host_publication_waiters() == 0 {
+            core::hint::spin_loop();
+        }
+        slot.mark_running();
+        let outcome = waiter
+            .join()
+            .unwrap_or_else(|_| panic!("waiter thread panicked"))
+            .unwrap_or_else(|error| panic!("wait_host_publication failed: {error}"));
+        assert!(matches!(
+            outcome,
+            HostPublicationWaitOutcome::Woken | HostPublicationWaitOutcome::AlreadyPublished
+        ));
+        assert_eq!(slot.host_publication_waiters(), 0);
     }
 }

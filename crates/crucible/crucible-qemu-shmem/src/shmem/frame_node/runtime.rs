@@ -81,7 +81,7 @@ impl NodeSlot {
             .store(witness.reserved, Ordering::Release);
         self.timer_witness_generation
             .store(witness.generation, Ordering::Release);
-        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.close_node_publication();
     }
 
     /// Publishes one scheduler advance with explicit completion semantics.
@@ -192,8 +192,21 @@ impl NodeSlot {
     /// Returns [`NodeSlotError::InvalidAdvanceStopCondition`] when the stable
     /// tuple contains an unknown current-ABI encoding.
     pub fn load_scheduler_advance(&self) -> Result<(u64, AdvanceStopCondition), NodeSlotError> {
-        let (ceiling, encoded, _) = self.load_scheduler_advance_raw();
-        Ok((ceiling, AdvanceStopCondition::decode(encoded)?))
+        let (ceiling, stop_condition, _) = self.load_scheduler_advance_publication()?;
+        Ok((ceiling, stop_condition))
+    }
+
+    /// Loads a scheduler ceiling paired with its stop condition and sequence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeSlotError::InvalidAdvanceStopCondition`] when the stable
+    /// tuple contains an unknown current-ABI encoding.
+    pub fn load_scheduler_advance_publication(
+        &self,
+    ) -> Result<(u64, AdvanceStopCondition, u64), NodeSlotError> {
+        let (ceiling, encoded, sequence) = self.load_scheduler_advance_raw();
+        Ok((ceiling, AdvanceStopCondition::decode(encoded)?, sequence))
     }
 
     /// Publishes that this node has plugin-submitted device I/O in flight.
@@ -241,6 +254,80 @@ impl NodeSlot {
         let current_ns = icount_to_virtual_ns(reached_icount);
         self.publish_state(reached_icount, current_ns, None, STATUS_RUNNING);
         Ok(())
+    }
+
+    /// Republishes the reached icount without demoting an idle boundary there.
+    ///
+    /// An answer to an advance that ends at the node's current coordinate adds
+    /// a fresh publication but retires nothing and wakes no vCPU. When the
+    /// node already published idle at `reached_icount`, the publication keeps
+    /// that classification and its wake deadline: only a vCPU resume makes
+    /// the node running again. Any other state publishes as
+    /// [`Self::publish_reached_icount`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeSlotError`] when the reached icount exceeds the published
+    /// ceiling.
+    pub fn publish_reached_icount_retaining_idle(
+        &self,
+        reached_icount: u64,
+    ) -> Result<(), NodeSlotError> {
+        self.check_node_may_advance_to(reached_icount)?;
+        let current_ns = icount_to_virtual_ns(reached_icount);
+        let idle_here = self.status.load(Ordering::Acquire) == STATUS_IDLE
+            && self.current_icount.load(Ordering::Acquire) == reached_icount;
+        let status = if idle_here {
+            STATUS_IDLE
+        } else {
+            STATUS_RUNNING
+        };
+        self.publish_state(reached_icount, current_ns, None, status);
+        Ok(())
+    }
+
+    /// Publishes the reached icount together with QEMU's settlement attestation.
+    ///
+    /// QEMU invokes this when the next instruction retirement would exceed
+    /// `settled_ceiling` and no exact event lies in `(reached_icount, settled_ceiling]`.
+    /// The settlement fields are recorded only while the live advance still
+    /// names `settled_ceiling` under [`AdvanceStopCondition::Ceiling`]; a stale
+    /// settlement publishes the reached clock alone and returns `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeSlotError`] when `reached_icount` exceeds the live
+    /// scheduler ceiling or the advance stop condition cannot be decoded.
+    pub fn publish_settled_icount(
+        &self,
+        reached_icount: u64,
+        settled_ceiling: u64,
+    ) -> Result<bool, NodeSlotError> {
+        let (max_advance_icount, stop_condition, advance_sequence) =
+            self.load_scheduler_advance_publication()?;
+        if reached_icount > max_advance_icount {
+            return Err(NodeSlotError::NodeAdvancePastCeiling {
+                next_icount: reached_icount,
+                max_advance_icount,
+            });
+        }
+        let settles = max_advance_icount == settled_ceiling
+            && stop_condition == AdvanceStopCondition::Ceiling;
+        let current_ns = icount_to_virtual_ns(reached_icount);
+        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.current_icount.store(reached_icount, Ordering::Release);
+        self.current_ns.store(current_ns, Ordering::Release);
+        self.status.store(STATUS_RUNNING, Ordering::Release);
+        if settles {
+            self.settled_ceiling_tick
+                .store(settled_ceiling, Ordering::Release);
+            self.answered_advance_sequence
+                .store(advance_sequence as u32, Ordering::Release);
+            self.settled_publication_sequence
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        self.close_node_publication();
+        Ok(settles)
     }
 
     /// Publishes that the node is idle and prepares the futex wait precondition.
@@ -292,22 +379,22 @@ impl NodeSlot {
         self.logical_time_raw_icount
             .store(raw_icount, Ordering::Release);
         self.status.store(STATUS_IDLE, Ordering::Release);
-        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.close_node_publication();
         Ok(())
     }
 
     /// Republishes the exact coordinate observed by a QEMU control callback.
     ///
-    /// At the scheduler ceiling, the callback publishes an exact idle boundary:
-    /// the vCPU has yielded, the ceiling prevents another dispatch, and QEMU has
-    /// already run the preceding device bottom halves. An existing idle
-    /// publication retains its future wake deadline so the scheduler can still
-    /// classify an early pause against the original quantum horizon. A
-    /// previously running node instead receives the exact ceiling as its idle
-    /// coordinate. Below the ceiling, the publication preserves the preceding
-    /// classification because an arbitrary main-loop yield is not proof of
-    /// scheduler idleness. Device work is represented independently by
-    /// `device_io_active`.
+    /// At the scheduler ceiling, or when settled through it, the callback
+    /// publishes an exact idle boundary: the vCPU has yielded, the ceiling
+    /// prevents another dispatch, and QEMU has already run the preceding
+    /// device bottom halves. An existing idle publication retains its future
+    /// wake deadline so the scheduler can still classify an early pause
+    /// against the original quantum horizon. A previously running node instead
+    /// receives the exact reached coordinate as its idle coordinate. Below the
+    /// ceiling, the publication preserves the preceding classification because
+    /// an arbitrary main-loop yield is not proof of scheduler idleness. Device
+    /// work is represented independently by `device_io_active`.
     ///
     /// # Errors
     ///
@@ -318,7 +405,8 @@ impl NodeSlot {
         reached_icount: u64,
         raw_icount: u64,
     ) -> Result<(), NodeSlotError> {
-        let (max_advance_icount, stop_condition) = self.load_scheduler_advance()?;
+        let (max_advance_icount, stop_condition, advance_sequence) =
+            self.load_scheduler_advance_publication()?;
         if reached_icount > max_advance_icount {
             return Err(NodeSlotError::NodeAdvancePastCeiling {
                 next_icount: reached_icount,
@@ -328,19 +416,25 @@ impl NodeSlot {
         validate_raw_retirement_at_tick(raw_icount, reached_icount)?;
         let current_ns = icount_to_virtual_ns(reached_icount);
         let was_idle = self.status.load(Ordering::Acquire) == STATUS_IDLE;
+        let settled = self.settled_publication_sequence.load(Ordering::Acquire) != 0
+            && self.answered_advance_sequence.load(Ordering::Acquire) == advance_sequence as u32
+            && self.settled_ceiling_tick.load(Ordering::Acquire) == max_advance_icount
+            && self.current_icount.load(Ordering::Acquire) == reached_icount;
         self.publish_gen.fetch_add(1, Ordering::AcqRel);
         self.current_icount.store(reached_icount, Ordering::Release);
         self.current_ns.store(current_ns, Ordering::Release);
         self.logical_time_raw_icount
             .store(raw_icount, Ordering::Release);
-        if reached_icount == max_advance_icount && stop_condition == AdvanceStopCondition::Ceiling {
+        if (reached_icount == max_advance_icount || settled)
+            && stop_condition == AdvanceStopCondition::Ceiling
+        {
             if !was_idle {
                 self.idle_wake_icount
                     .store(reached_icount, Ordering::Release);
             }
             self.status.store(STATUS_IDLE, Ordering::Release);
         }
-        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.close_node_publication();
         Ok(())
     }
 
@@ -419,7 +513,7 @@ impl NodeSlot {
         self.status.store(STATUS_IDLE, Ordering::Release);
         self.logical_time_restore_ack
             .store(request.generation, Ordering::Release);
-        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.close_node_publication();
         Ok(())
     }
 
@@ -427,14 +521,14 @@ impl NodeSlot {
     pub fn mark_running(&self) {
         self.publish_gen.fetch_add(1, Ordering::AcqRel);
         self.status.store(STATUS_RUNNING, Ordering::Release);
-        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.close_node_publication();
     }
 
     /// Marks a node as done after it observes shutdown.
     pub fn mark_done(&self) {
         self.publish_gen.fetch_add(1, Ordering::AcqRel);
         self.status.store(STATUS_DONE, Ordering::Release);
-        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.close_node_publication();
     }
 
     /// Returns a stable snapshot of the slot's published fields.
@@ -634,6 +728,7 @@ impl NodeSlot {
         let acknowledgement = request.wrapping_add(1);
         self.control_boundary_ack
             .store(acknowledgement, Ordering::Release);
+        self.signal_host_publication_best_effort();
         acknowledgement
     }
 
@@ -679,7 +774,7 @@ impl NodeSlot {
     /// Returns the cross-process host-publication futex signal word.
     #[must_use]
     pub fn host_publication_signal(&self) -> u32 {
-        self.host_publication_signal.load(Ordering::Acquire)
+        self.host_publication_signal.load(Ordering::SeqCst)
     }
 
     /// Returns the count of host waiters registered on `host_publication_signal`.
@@ -738,6 +833,17 @@ impl NodeSlot {
         }))
     }
 
+    fn close_node_publication(&self) {
+        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.signal_host_publication_best_effort();
+    }
+
+    fn signal_host_publication_best_effort(&self) {
+        // Notification only: waiting hosts use a bounded backstop timeout if
+        // the wake syscall fails.
+        let _ = self.signal_host_publication();
+    }
+
     fn publish_state(
         &self,
         current_icount: u64,
@@ -753,14 +859,14 @@ impl NodeSlot {
                 .store(idle_wake_icount, Ordering::Release);
         }
         self.status.store(status, Ordering::Release);
-        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.close_node_publication();
     }
 
     fn publish_device_io_active(&self, active: bool) {
         self.publish_gen.fetch_add(1, Ordering::AcqRel);
         self.device_io_active
             .store(u8::from(active), Ordering::Release);
-        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.close_node_publication();
     }
 
     pub(crate) fn validate_scheduler_ceiling(

@@ -772,6 +772,19 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
         })
     }
 
+    fn observe_completed_settlement(
+        &mut self,
+        pending: &mut QemuNodePendingQuantum,
+        snapshot: Option<crucible_qemu_shmem::NodeSlotSnapshot>,
+    ) {
+        if let Some(snapshot) = snapshot
+            && let Ok(pending) =
+                pending.downcast_mut::<QemuMappedPendingQuantum>("observe_completed_settlement")
+        {
+            pending.pending.discovery_settlement_snapshot = Some(snapshot);
+        }
+    }
+
     fn poll_quantum(
         &mut self,
         pending: &mut QemuNodePendingQuantum,

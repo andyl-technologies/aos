@@ -53,6 +53,28 @@ pub struct NodeSlotSnapshot {
     pub virtual_timer_witness: Option<VirtualTimerFireWitness>,
 }
 
+impl NodeSlotSnapshot {
+    /// Reports whether the node attested settlement through `ceiling` for one advance.
+    ///
+    /// Settlement means no instruction retirement and no exact event lies in
+    /// `(current_icount, ceiling]`. The settlement record is bound to the
+    /// advance publication sequence that installed `ceiling`, so a settlement
+    /// recorded for an earlier advance never completes a later one.
+    #[must_use]
+    pub const fn settles(&self, ceiling: u64, advance_sequence: u64) -> bool {
+        self.settled_publication_sequence != 0
+            && self.answered_advance_sequence == advance_sequence as u32
+            && self.settled_ceiling_tick == ceiling
+            && self.current_icount <= ceiling
+    }
+
+    /// Reports whether the node attested settlement through this snapshot's own advance.
+    #[must_use]
+    pub const fn settles_current_advance(&self) -> bool {
+        self.settles(self.max_advance_icount, self.advance_publication_sequence)
+    }
+}
+
 /// Exact native evidence for one completed `QEMU_CLOCK_VIRTUAL` callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtualTimerFireWitness {

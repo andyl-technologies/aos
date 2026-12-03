@@ -9,6 +9,9 @@ pub const STATUS_IDLE: u8 = 1;
 /// Node status: simulation complete.
 pub const STATUS_DONE: u8 = 2;
 
+/// Sentinel `idle_wake_icount` indicating a parked node has no scheduled wake.
+pub const IDLE_WAKE_NONE: u64 = u64::MAX;
+
 /// Scheduler advances until its ceiling or an unreachable idle deadline.
 pub const ADVANCE_STOP_CONDITION_CEILING: u8 = 0;
 /// Scheduler advances until the next authenticated all-vCPU idle publication.

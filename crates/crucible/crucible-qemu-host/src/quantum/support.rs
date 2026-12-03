@@ -134,12 +134,15 @@ pub(super) fn quantum_outcome(
     requested_horizon: Icount,
     published_ceiling: Icount,
     final_state: QemuNodeIdleState,
+    settled: bool,
 ) -> Result<AdvanceOutcome, QemuQuantumError> {
-    if final_state.current_icount.retired >= requested_horizon.retired {
+    if final_state.current_icount.retired >= requested_horizon.retired
+        || (settled && published_ceiling.retired >= requested_horizon.retired)
+    {
         return Ok(AdvanceOutcome::ReachedHorizon);
     }
     if (published_ceiling.retired < requested_horizon.retired
-        && final_state.current_icount.retired >= published_ceiling.retired)
+        && (final_state.current_icount.retired >= published_ceiling.retired || settled))
         || final_state.next_deadline.is_some()
     {
         return Ok(AdvanceOutcome::Paused {

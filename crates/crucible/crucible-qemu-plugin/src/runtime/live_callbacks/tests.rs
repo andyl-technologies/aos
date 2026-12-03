@@ -3,11 +3,8 @@
 use super::*;
 
 use std::cell::Cell;
-use std::ffi::CString;
-use std::fs::File;
-use std::io::Write as _;
-use std::os::fd::{FromRawFd as _, IntoRawFd as _};
 use std::sync::atomic::AtomicU8;
+use std::sync::mpsc;
 
 use crucible_qemu_shmem::{
     KIND_VM, RegionConfig, RegionHeader, RegionLayout, STATUS_IDLE, STATUS_RUNNING,
@@ -20,6 +17,7 @@ mod network_custody;
 mod network_output;
 mod preemption;
 mod preflight_cases;
+mod settlement;
 
 pub(super) extern "C" fn test_icount_raw() -> u64 {
     TEST_ICOUNT_RAW.get()
@@ -113,7 +111,7 @@ extern "C" fn test_fingerprint_read_rr_cursor(
 }
 
 extern "C" fn test_fingerprint_capture(
-    out: *mut crate::fingerprint_sampler::QemuFingerprintMaterialFds,
+    out: *mut crate::QemuFingerprintDigests,
 ) -> std::os::raw::c_int {
     if out.is_null() {
         return 1;
@@ -121,58 +119,27 @@ extern "C" fn test_fingerprint_capture(
 
     let seed = TEST_FINGERPRINT_CAPTURE_SEED.get() as u8;
     TEST_FINGERPRINT_CAPTURE_COUNT.set(TEST_FINGERPRINT_CAPTURE_COUNT.get() + 1);
-    let ram = test_sealed_fingerprint_memfd(seed);
-    let device = test_sealed_fingerprint_memfd(seed.wrapping_add(1));
-    let (Ok(ram), Ok(device)) = (ram, device) else {
-        return 1;
-    };
+    let mut ram_digest = [0_u8; crucible_qemu_shmem::FINGERPRINT_DIGEST_BYTES];
+    let mut device_digest = [0_u8; crucible_qemu_shmem::FINGERPRINT_DIGEST_BYTES];
     let mut schema = [0_u8; crucible_qemu_shmem::FINGERPRINT_DIGEST_BYTES];
-    for (index, byte) in schema.iter_mut().enumerate() {
-        *byte = 0xC0_u8.wrapping_add(index as u8);
+    for index in 0..crucible_qemu_shmem::FINGERPRINT_DIGEST_BYTES {
+        ram_digest[index] = seed.wrapping_add(index as u8);
+        device_digest[index] = seed.wrapping_add(1).wrapping_add(index as u8);
+        schema[index] = 0xC0_u8.wrapping_add(index as u8);
     }
     // SAFETY: `out` names the live aggregate output checked above.
     unsafe {
-        out.write(crate::fingerprint_sampler::QemuFingerprintMaterialFds {
-            ram_fd: ram.into_raw_fd(),
-            ram_material_length: 1,
+        out.write(crate::QemuFingerprintDigests {
+            ram_digest,
             ram_bytes: 1,
-            device_fd: device.into_raw_fd(),
-            device_material_length: 1,
+            ram_dirty_pages: 1,
+            device_digest,
             device_bytes: 1,
             device_schema_digest: schema,
             device_schema_sections: 1,
         });
     }
     0
-}
-
-fn test_sealed_fingerprint_memfd(seed: u8) -> std::io::Result<File> {
-    let name = CString::new("crucible-live-callback-test")
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-    // SAFETY: `name` is NUL-terminated and the flags request a sealable memfd.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_memfd_create,
-            name.as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        ) as std::os::raw::c_int
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the successful syscall transfers one owned descriptor.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(&[seed])?;
-    // SAFETY: `file` owns `fd`, and `lseek` does not retain it.
-    if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-    // SAFETY: `file` owns `fd`, and `fcntl` does not retain it.
-    if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(file)
 }
 
 mod fingerprint_capture;
@@ -1065,10 +1032,11 @@ fn live_idle_callback_queues_then_commits_only_from_normal_loop_completion() {
     state
         .on_vcpu_init(0)
         .unwrap_or_else(|error| panic!("vCPU should initialize: {error}"));
+    TEST_CLOCK_DEADLINE_PS.set(10);
 
-    state
-        .on_vcpu_idle(0, 0)
-        .unwrap_or_else(|error| panic!("idle callback should queue the jump: {error}"));
+    let idle_result = state.on_vcpu_idle(0, 0);
+    TEST_CLOCK_DEADLINE_PS.set(-1);
+    idle_result.unwrap_or_else(|error| panic!("idle callback should queue the jump: {error}"));
     let pending_snapshot = slot.snapshot();
     assert_eq!(pending_snapshot.current_icount, 0);
     assert_eq!(pending_snapshot.status, STATUS_IDLE);
@@ -1097,10 +1065,11 @@ fn live_idle_callback_parks_when_an_advance_still_owns_the_qemu_barrier() {
     state
         .on_vcpu_init(0)
         .unwrap_or_else(|error| panic!("vCPU should initialize: {error}"));
-    TEST_CLOCK_DEADLINE_PS.set(-1);
+    TEST_CLOCK_DEADLINE_PS.set(10);
     TEST_QUEUED_ADVANCE_STATUS.set(-libc::EBUSY);
 
     let result = state.on_vcpu_idle(0, 0);
+    TEST_CLOCK_DEADLINE_PS.set(-1);
     TEST_QUEUED_ADVANCE_STATUS.set(0);
 
     result.unwrap_or_else(|error| panic!("busy QEMU barrier should defer the idle vCPU: {error}"));

@@ -30,8 +30,9 @@ use std::time::Duration;
 
 use crucible_engine::model::ContentHash;
 use crucible_qemu_shmem::{
-    DequeuedFaultEvent, DequeuedFaultResult, HARD_FAULT_EVENT_CAPACITY, MappedSetupRegion,
-    STATUS_DONE, STATUS_IDLE, authorize_advance_ceiling, mmap_setup_region,
+    DequeuedFaultEvent, DequeuedFaultResult, HARD_FAULT_EVENT_CAPACITY, HostPublicationWaitOutcome,
+    IDLE_WAKE_NONE, MappedSetupRegion, STATUS_DONE, STATUS_IDLE, authorize_advance_ceiling,
+    mmap_setup_region,
 };
 
 use super::accelerator_io_servicer::QemuLiveAcceleratorServicer;
@@ -82,6 +83,8 @@ pub struct QemuLiveHostIoRuntime {
     device_wake_publish_generation: Option<u32>,
     /// Zero-length idle coordinate left by an exact checkpoint pause.
     checkpoint_idle_coordinate: Option<u64>,
+    /// Pre-clamp discovery snapshot preserved across post-quantum clamping.
+    completed_settlement_snapshot: Option<crucible_qemu_shmem::NodeSlotSnapshot>,
     /// Outbound producer frontier covered by the preceding completed quantum.
     completed_outbound_write_index: u64,
     block: Option<BlockIoServicing>,
@@ -152,9 +155,43 @@ pub trait QemuNinepFaultCoordinator: Send {
 }
 
 impl QemuLiveHostIoRuntime {
-    fn wait_for_poll_interval(&mut self, remaining: Duration) {
+    /// Parks on the slot's host-publication futex word until a new publication
+    /// arrives after `observed_signal` or the bounded liveness backstop elapses.
+    ///
+    /// Returns `true` when the wait ended because the backstop elapsed (or
+    /// fell back to sleep), and `false` when woken by a publication or signal.
+    pub(super) fn wait_for_node_publication(
+        &mut self,
+        observed_signal: u32,
+        remaining: Duration,
+    ) -> bool {
         self.performance.pending_sleep();
-        thread::sleep(self.poll_interval.min(remaining));
+        let backstop = self.poll_interval.min(remaining);
+        if backstop.is_zero() {
+            return false;
+        }
+        let Ok(slot) = self.region.node_slot(self.vm_slot) else {
+            thread::sleep(backstop);
+            return true;
+        };
+        match slot.wait_host_publication(observed_signal, backstop) {
+            Ok(HostPublicationWaitOutcome::TimedOut) => true,
+            Ok(_) => false,
+            Err(_) => {
+                thread::sleep(backstop);
+                true
+            }
+        }
+    }
+
+    pub(super) fn sample_host_publication_signal(
+        &self,
+    ) -> Result<u32, QemuAsyncDriverRuntimeError> {
+        Ok(self
+            .region
+            .node_slot(self.vm_slot)
+            .map_err(map_slot_error)?
+            .host_publication_signal())
     }
 
     /// Maps `shmem_fd`, clones `wake_fd`, and binds the runtime to `vm_slot`.
@@ -242,6 +279,7 @@ impl QemuLiveHostIoRuntime {
             advance_stop_condition: crate::QemuQuantumStopCondition::Ceiling,
             device_wake_publish_generation: None,
             checkpoint_idle_coordinate: None,
+            completed_settlement_snapshot: None,
             completed_outbound_write_index,
             block: None,
             ninep: None,
@@ -342,6 +380,7 @@ impl QemuLiveHostIoRuntime {
             .snapshot();
         self.wait_observation.begin(timeout);
         self.device_wake_publish_generation = None;
+        self.completed_settlement_snapshot = None;
         self.checkpoint_idle_coordinate = checkpoint_idle_coordinate(&initial);
         if self.checkpoint_idle_coordinate.is_some() {
             // A QMP-resumed checkpoint retains the plugin's completed
@@ -376,8 +415,8 @@ impl QemuLiveHostIoRuntime {
         if remaining.is_zero() {
             return Ok(QemuAsyncWaitOutcome::TimedOut);
         }
-        let attempts = bounded_poll_attempts(remaining, self.poll_interval);
-        for attempt in 0..attempts {
+        let mut backstop_timeouts: u64 = 0;
+        loop {
             let remaining = self.advance_wait_deadline.remaining().ok_or_else(|| {
                 QemuAsyncDriverRuntimeError::new(
                     "repoll advance completion",
@@ -390,6 +429,7 @@ impl QemuLiveHostIoRuntime {
             }
 
             self.service_console_output()?;
+            let publication_signal = self.sample_host_publication_signal()?;
             let snapshot = self
                 .region
                 .node_slot(self.vm_slot)
@@ -409,6 +449,7 @@ impl QemuLiveHostIoRuntime {
             }
             let output_stop = self.network_output_stop_write_index(&snapshot)?;
             let checkpoint_idle_unreleased = output_stop.is_none()
+                && !snapshot.settles_current_advance()
                 && checkpoint_idle_publication_is_unreleased(
                     self.checkpoint_idle_coordinate,
                     &snapshot,
@@ -438,13 +479,15 @@ impl QemuLiveHostIoRuntime {
                 self.scheduler_input_publish_generation,
                 &snapshot,
             );
-            let boundary = if checkpoint_idle_unreleased {
+            let device_io_freeze_pending = device_io_freeze_is_pending(&snapshot);
+            let boundary = if checkpoint_idle_unreleased || device_io_freeze_pending {
                 QuantumBoundary::Pending
             } else {
                 classify_after_scheduler_and_host_wake(
                     &idle,
                     snapshot.max_advance_icount,
                     self.advance_stop_condition,
+                    snapshot.settles_current_advance(),
                     scheduler_input_unobserved,
                     wake_unacknowledged,
                 )
@@ -453,6 +496,7 @@ impl QemuLiveHostIoRuntime {
                 QuantumBoundary::Reached { .. } | QuantumBoundary::Paused { .. } => {
                     self.scheduler_input_publish_generation = None;
                     self.checkpoint_idle_coordinate = None;
+                    self.completed_settlement_snapshot = Some(snapshot);
                     self.clamp_completed_quantum(&snapshot, timeout)?;
                     self.completed_outbound_write_index = self.outbound_write_index()?;
                     self.service_console_output()?;
@@ -464,7 +508,10 @@ impl QemuLiveHostIoRuntime {
                         self.checkpoint_idle_coordinate = None;
                         return Ok(QemuAsyncWaitOutcome::Completed);
                     }
-                    if self.device_wake_publish_generation.is_none() && attempt % 16 == 15 {
+                    if self.device_wake_publish_generation.is_none()
+                        && backstop_timeouts > 0
+                        && backstop_timeouts.is_multiple_of(16)
+                    {
                         if checkpoint_idle_unreleased {
                             let _request = self.signal_wake(None)?;
                         } else {
@@ -473,22 +520,23 @@ impl QemuLiveHostIoRuntime {
                     }
                 }
             }
-            if attempt + 1 < attempts {
-                let remaining = self.advance_wait_deadline.remaining().ok_or_else(|| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "repoll advance completion",
-                        "initial await did not establish a deadline",
-                    )
-                })?;
-                self.wait_observation.observe_remaining(remaining);
-                if remaining.is_zero() {
-                    return Ok(QemuAsyncWaitOutcome::TimedOut);
-                }
-                self.observe_pending_wait("advance-pending", &snapshot, None, remaining);
-                self.wait_for_poll_interval(remaining);
+            let remaining = self.advance_wait_deadline.remaining().ok_or_else(|| {
+                QemuAsyncDriverRuntimeError::new(
+                    "repoll advance completion",
+                    "initial await did not establish a deadline",
+                )
+            })?;
+            self.wait_observation.observe_remaining(remaining);
+            if remaining.is_zero() {
+                return Ok(QemuAsyncWaitOutcome::TimedOut);
+            }
+            self.observe_pending_wait("advance-pending", &snapshot, None, remaining);
+            if self.wait_for_node_publication(publication_signal, remaining) {
+                backstop_timeouts = backstop_timeouts.wrapping_add(1);
+            } else {
+                backstop_timeouts = 0;
             }
         }
-        Ok(QemuAsyncWaitOutcome::TimedOut)
     }
 }
 
@@ -680,6 +728,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         self.advance_stop_condition = fence
             .map(|fence| fence.stop_condition)
             .unwrap_or(crate::QemuQuantumStopCondition::Ceiling);
+        self.completed_settlement_snapshot = None;
         self.performance.arm();
         Ok(())
     }
@@ -705,10 +754,9 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
             ));
         }
         let request = self.signal_wake(None)?;
-        let attempts = bounded_poll_attempts(timeout, self.poll_interval);
         let deadline = HostSupervisionDeadline::start(timeout);
         let mut last_observed = None;
-        for attempt in 0..attempts {
+        loop {
             if !deadline.has_time_remaining() {
                 break;
             }
@@ -720,6 +768,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
                 "probe checkpoint device boundary",
             )?;
             self.service_console_output()?;
+            let publication_signal = self.sample_host_publication_signal()?;
             let snapshot = self
                 .region
                 .node_slot(self.vm_slot)
@@ -739,12 +788,10 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
             if control_boundary_request_is_acknowledged(request, &snapshot) {
                 return Ok(!device_progress && snapshot.device_io_active == 0);
             }
-            if attempt + 1 < attempts {
-                let Some(remaining) = deadline.remaining() else {
-                    break;
-                };
-                self.wait_for_poll_interval(remaining);
-            }
+            let Some(remaining) = deadline.remaining() else {
+                break;
+            };
+            self.wait_for_node_publication(publication_signal, remaining);
         }
         Err(QemuAsyncDriverRuntimeError::new(
             "probe checkpoint device boundary",
@@ -779,10 +826,10 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
             .request_capture_v1();
         let fingerprint_acknowledgement = fingerprint_request.wrapping_add(1);
         let request = self.signal_wake(Some(fingerprint_request))?;
-        let attempts = bounded_poll_attempts(timeout, self.poll_interval);
         let deadline = HostSupervisionDeadline::start(timeout);
         let mut last_observed = None;
-        for attempt in 0..attempts {
+        let mut backstop_timeouts: u64 = 0;
+        loop {
             if !deadline.has_time_remaining() {
                 break;
             }
@@ -794,6 +841,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
                 "publish current execution fingerprint",
             )?;
             self.service_console_output()?;
+            let publication_signal = self.sample_host_publication_signal()?;
             let snapshot = self
                 .region
                 .node_slot(self.vm_slot)
@@ -812,9 +860,10 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
             ));
             if control_boundary_request_is_acknowledged(request, &snapshot) {
                 if fingerprint_ack == fingerprint_acknowledgement {
-                    // The digest worker publishes the sample before its release
-                    // acknowledgement. This acquire load therefore makes the
-                    // exact sample visible through the independent mapping.
+                    // The plugin publishes the synchronous digest sample before
+                    // its release acknowledgement. This acquire load therefore
+                    // makes the exact sample visible through the independent
+                    // mapping.
                     return Ok(());
                 }
                 if fingerprint_ack != fingerprint_request {
@@ -827,14 +876,16 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
                     ));
                 }
             }
-            if attempt + 1 < attempts {
-                let Some(remaining) = deadline.remaining() else {
-                    break;
-                };
-                if attempt % 16 == 15 {
-                    self.write_wake_doorbell()?;
-                }
-                self.wait_for_poll_interval(remaining);
+            let Some(remaining) = deadline.remaining() else {
+                break;
+            };
+            if backstop_timeouts > 0 && backstop_timeouts.is_multiple_of(16) {
+                self.write_wake_doorbell()?;
+            }
+            if self.wait_for_node_publication(publication_signal, remaining) {
+                backstop_timeouts = backstop_timeouts.wrapping_add(1);
+            } else {
+                backstop_timeouts = 0;
             }
         }
 
@@ -973,9 +1024,9 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
                 return self.fail_checkpoint_pause(source);
             }
         }
-        let attempts = bounded_poll_attempts(remaining, self.poll_interval);
         let mut last_observed = None;
-        for attempt in 0..attempts {
+        let mut backstop_timeouts: u64 = 0;
+        loop {
             if !deadline
                 .remaining()
                 .is_some_and(|remaining| !remaining.is_zero())
@@ -983,6 +1034,10 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
                 break;
             }
 
+            let publication_signal = match self.sample_host_publication_signal() {
+                Ok(signal) => signal,
+                Err(source) => return self.fail_checkpoint_pause(source),
+            };
             let snapshot = match self.region.node_slot(self.vm_slot).map_err(map_slot_error) {
                 Ok(slot) => slot.snapshot(),
                 Err(source) => return self.fail_checkpoint_pause(source),
@@ -1041,26 +1096,32 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
                 self.write_wake_doorbell()?;
                 return Ok(());
             }
-            if attempt + 1 < attempts {
-                let Some(remaining) = deadline.remaining() else {
-                    break;
-                };
-                // Publishing the clamped ceiling already wakes the plugin's
-                // scheduler futex. Do not ring the main-loop eventfd here: a
-                // control-only wake can admit a latent block poll after the
-                // readiness probe and create a future completion that cannot
-                // retire at the frozen checkpoint coordinate. A reached
-                // boundary is different: QMP-connect wake pulsing may have
-                // consumed the coalesced callback token just before the pause
-                // request. Re-publish its acknowledged token periodically so
-                // coalescing cannot lose the required handoff.
-                if tokenized_checkpoint_control_wake
-                    && attempt % 16 == 15
-                    && let Err(source) = self.signal_wake(None)
-                {
-                    return self.fail_checkpoint_pause(source);
-                }
-                self.wait_for_poll_interval(remaining);
+            let Some(remaining) = deadline.remaining() else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            // Publishing the clamped ceiling already wakes the plugin's
+            // scheduler futex. Do not ring the main-loop eventfd here: a
+            // control-only wake can admit a latent block poll after the
+            // readiness probe and create a future completion that cannot
+            // retire at the frozen checkpoint coordinate. A reached
+            // boundary is different: QMP-connect wake pulsing may have
+            // consumed the coalesced callback token just before the pause
+            // request. Re-publish its acknowledged token periodically so
+            // coalescing cannot lose the required handoff.
+            if tokenized_checkpoint_control_wake
+                && backstop_timeouts > 0
+                && backstop_timeouts.is_multiple_of(16)
+                && let Err(source) = self.signal_wake(None)
+            {
+                return self.fail_checkpoint_pause(source);
+            }
+            if self.wait_for_node_publication(publication_signal, remaining) {
+                backstop_timeouts = backstop_timeouts.wrapping_add(1);
+            } else {
+                backstop_timeouts = 0;
             }
         }
         let detail = last_observed.map_or_else(
@@ -1494,6 +1555,12 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
 
     fn yield_to_control_plane(&mut self) -> Result<(), QemuAsyncDriverRuntimeError> {
         Ok(())
+    }
+
+    fn take_completed_settlement_snapshot(
+        &mut self,
+    ) -> Option<crucible_qemu_shmem::NodeSlotSnapshot> {
+        self.completed_settlement_snapshot.take()
     }
 
     fn await_child(
