@@ -111,6 +111,16 @@ def has_explicit_memory_resource_flag(bazel_arguments):
     return False
 
 
+def has_explicit_sandbox_delete_threads_flag(bazel_arguments):
+    """Returns True when the caller explicitly configured async sandbox tree deletion."""
+    for argument in bazel_arguments:
+        if argument == "--experimental_sandbox_async_tree_delete_idle_threads":
+            return True
+        if argument.startswith("--experimental_sandbox_async_tree_delete_idle_threads="):
+            return True
+    return False
+
+
 def server_usage(output_base):
     """Samples the private JVM separately from the waited command-line client."""
     try:
@@ -235,6 +245,7 @@ def main():
     jvm_processors = resolve_jvm_processors(effective_jobs)
     explicit_jobs = has_explicit_jobs_flag(bazel_arguments)
     explicit_memory_resource = has_explicit_memory_resource_flag(bazel_arguments)
+    explicit_sandbox_delete_threads = has_explicit_sandbox_delete_threads_flag(bazel_arguments)
 
     output_base = options.output_base.resolve()
     output_base.mkdir(parents=True, exist_ok=True)
@@ -345,6 +356,8 @@ def main():
             ])
         if not explicit_memory_resource:
             policy.append("--local_resources=memory=HOST_RAM*.75")
+        if not explicit_sandbox_delete_threads:
+            policy.append("--experimental_sandbox_async_tree_delete_idle_threads=auto")
         policy.append(f"--disk_cache={options.cache.resolve()}" if options.cache else "--disk_cache=")
         if "rules_rust" in config["modules"]:
             policy.extend([

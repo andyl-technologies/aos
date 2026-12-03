@@ -98,6 +98,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--@rules_rust//rust/settings:rustfmt.toml=//tools/bazel/rules:rustfmt.toml", arguments)
         self.assertNotIn("--local_resources=memory=2048", arguments)
         self.assertIn("--local_resources=memory=HOST_RAM*.75", arguments)
+        self.assertIn("--experimental_sandbox_async_tree_delete_idle_threads=auto", arguments)
         self.assertIn("--jobs=2", arguments)
         self.assertIn("--local_resources=cpu=2", arguments)
         self.assertIn("--host_jvm_args=-XX:ActiveProcessorCount=2", arguments)
@@ -150,6 +151,15 @@ class LauncherTests(unittest.TestCase):
                 args = json.loads(self.capture.read_text())["args"]
                 self.assertNotIn("--jobs=24", args)
                 self.assertNotIn("--local_resources=cpu=24", args)
+
+        result = self.invoke(
+            ["build", "--experimental_sandbox_async_tree_delete_idle_threads=8", "//:example"],
+            extra_env={"NIX_BUILD_CORES": "24"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads(self.capture.read_text())["args"]
+        self.assertNotIn("--experimental_sandbox_async_tree_delete_idle_threads=auto", args)
+        self.assertIn("--experimental_sandbox_async_tree_delete_idle_threads=8", args)
 
     def test_nix_sandbox_reuses_network_namespace_while_blocking_host_tools(self):
         result = self.invoke(["build", "//:example"], ["--nix-sandbox"])
