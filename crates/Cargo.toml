@@ -58,6 +58,7 @@ members = [
     "crucible/crucible-qemu-shmem",
     "crucible/crucible-ram",
     "crucible/crucible-session",
+    "crucible/crucible-sqlite-heap",
     "crucible/crucible-store",
     "crucible/crucible-store-s3",
     "crucible/crucible-test-support",
@@ -312,6 +313,7 @@ aos-activation-crucible = { path = "activation/aos-activation-crucible" }
 aos-assessment = { path = "release/aos-assessment" }
 aos-package-maintenance = { path = "release/aos-package-maintenance" }
 aos-maintain-engine = { path = "release/aos-maintain-engine" }
+crucible-sqlite-heap = { path = "crucible/crucible-sqlite-heap" }
 crucible-store = { path = "crucible/crucible-store" }
 aos-linux-fsverity = { path = "linux/aos-linux-fsverity" }
 aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }

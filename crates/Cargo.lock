@@ -3215,6 +3215,7 @@ name = "crucible-campaign"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crucible-sqlite-heap",
  "crucible-store",
  "crucible-test-support",
  "ed25519-dalek",
@@ -3504,11 +3505,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-sqlite-heap"
+version = "0.1.0"
+dependencies = [
+ "libsqlite3-sys",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "crucible-store"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "blake3",
+ "crucible-sqlite-heap",
  "rusqlite",
  "rustix",
  "tempfile",
