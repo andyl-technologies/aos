@@ -2,6 +2,13 @@ load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_library")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load(
+    "//tools/bazel/rules:test.bzl",
+    "aos_rust_clippy",
+    "aos_rust_doc",
+    "aos_rust_doc_test",
+    "aos_rust_integration_test",
+)
 
 package(default_visibility = ["//visibility:public"])
 
@@ -50,5 +57,30 @@ rust_library(
 
 rust_test(
     name = "aos_build_api_test",
+    crate = ":aos_build_api",
+)
+
+aos_rust_integration_test(
+    name = "decode_limits_test",
+    srcs = ["tests/decode_limits.rs"],
+    edition = "2021",
+    deps = [
+        ":aos_build_api",
+        "@aos_crates//:buffa",
+    ],
+)
+
+aos_rust_clippy(
+    name = "aos_build_api_clippy",
+    deps = [":aos_build_api"],
+)
+
+aos_rust_doc(
+    name = "aos_build_api_doc",
+    crate = ":aos_build_api",
+)
+
+aos_rust_doc_test(
+    name = "aos_build_api_doc_test",
     crate = ":aos_build_api",
 )

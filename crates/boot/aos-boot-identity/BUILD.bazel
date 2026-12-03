@@ -2,6 +2,13 @@ load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
 load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load(
+    "//tools/bazel/rules:test.bzl",
+    "aos_rust_clippy",
+    "aos_rust_doc",
+    "aos_rust_doc_test",
+    "aos_rust_integration_test",
+)
 
 package(default_visibility = ["//visibility:public"])
 
@@ -34,6 +41,34 @@ rust_binary(
 
 rust_test(
     name = "aos_boot_identity_test",
+    crate = ":aos_boot_identity",
+)
+
+aos_rust_integration_test(
+    name = "uki_cli_test",
+    srcs = ["tests/uki_cli.rs"],
+    data = [":aos-boot-identity"],
+    rustc_env = {
+        "CARGO_BIN_EXE_aos-boot-identity": "$(rootpath :aos-boot-identity)",
+    },
+    deps = [":aos_boot_identity"],
+)
+
+aos_rust_clippy(
+    name = "aos_boot_identity_clippy",
+    deps = [
+        ":aos-boot-identity",
+        ":aos_boot_identity",
+    ],
+)
+
+aos_rust_doc(
+    name = "aos_boot_identity_doc",
+    crate = ":aos_boot_identity",
+)
+
+aos_rust_doc_test(
+    name = "aos_boot_identity_doc_test",
     crate = ":aos_boot_identity",
 )
 

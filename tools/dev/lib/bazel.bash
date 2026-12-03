@@ -31,7 +31,36 @@ aos_dev_bazel() (
     trap 'rm -rf -- "${output_base%/output}"' EXIT
   fi
 
+  local subcommand=$1
   status=0
+  if [[ $subcommand == rust-project ]]; then
+    shift
+    local output_path="$aos_dev_root/rust-project.json"
+    local -a targets=()
+    while (( $# > 0 )); do
+      case $1 in
+        --output)
+          (( $# >= 2 )) || aos_dev_error 'bazel rust-project --output requires a path'
+          output_path=$2
+          shift 2
+          ;;
+        --output=*)
+          output_path=${1#*=}
+          shift
+          ;;
+        *)
+          targets+=("$1")
+          shift
+          ;;
+      esac
+    done
+    (( ${#targets[@]} > 0 )) || targets=('//crates/...')
+    AOS_DEV_ROOT="$aos_dev_root" AOS_BAZEL_OUTPUT_BASE="$output_base" \
+      "$launcher/bin/aos-bazel" "${cache_options[@]}" "${lifecycle_options[@]}" \
+      --rust-project-output "$output_path" -- "${targets[@]}" || status=$?
+    return "$status"
+  fi
+
   AOS_DEV_ROOT="$aos_dev_root" AOS_BAZEL_OUTPUT_BASE="$output_base" \
     "$launcher/bin/aos-bazel" "${cache_options[@]}" "${lifecycle_options[@]}" -- "$@" || status=$?
 

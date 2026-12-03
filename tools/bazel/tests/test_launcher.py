@@ -84,6 +84,8 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--nocache_test_results", arguments)
         self.assertIn("--sandbox_default_allow_network=false", arguments)
         self.assertIn("--override_repository=aos_tools=/declared/toolchains", arguments)
+        self.assertIn("--@rules_rust//rust/settings:clippy.toml=//tools/bazel/rules:clippy.toml", arguments)
+        self.assertIn("--@rules_rust//rust/settings:rustfmt.toml=//tools/bazel/rules:rustfmt.toml", arguments)
 
     def test_nix_sandbox_reuses_network_namespace_while_blocking_host_tools(self):
         result = self.invoke(["build", "//:example"], ["--nix-sandbox"])
@@ -184,6 +186,62 @@ class LauncherTests(unittest.TestCase):
         result = self.invoke(["build", "//:example"], ["--remote-socket", str(regular)])
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.capture.exists())
+
+    def test_rust_project_output_runs_aspect_and_exports_json(self):
+        spec = self.root / "sample.rust_analyzer_crate_spec.json"
+        spec.write_text(json.dumps({
+            "crate_id": "ID-crates/sample/src/lib.rs",
+            "display_name": "sample",
+            "edition": "2024",
+            "crate_type": "rlib",
+            "is_test": False,
+            "is_workspace_member": True,
+            "root_module": "__WORKSPACE__/crates/sample/src/lib.rs",
+            "source": {"include_dirs": [], "exclude_dirs": []},
+            "env": {},
+            "deps": [],
+            "aliases": {},
+            "cfg": ["debug_assertions"],
+            "target": "x86_64-unknown-linux-gnu",
+        }))
+        bazel = self.root / "bazel"
+        bazel.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "if sys.argv[1:] == ['--version']:\n"
+            "    print('bazel 9.2.0- (@non-git)')\n"
+            "    raise SystemExit(0)\n"
+            f"Path({str(self.capture)!r}).write_text(json.dumps({{'args': sys.argv[1:]}}))\n"
+            "for arg in sys.argv[1:]:\n"
+            "    if arg.startswith('--build_event_json_file='):\n"
+            "        bep = Path(arg.split('=', 1)[1])\n"
+            "        bep.write_text(\n"
+            f"            json.dumps({{'id': {{'namedSet': {{'id': '1'}}}}, 'namedSetOfFiles': {{'files': [{{'name': {spec.name!r}, 'uri': {spec.as_uri()!r}}}]}}}}) + '\\n' +\n"
+            "            json.dumps({'id': {'targetCompleted': {'label': '//crates/sample:sample'}}, 'completed': {'success': True, 'outputGroup': [{'name': 'rust_analyzer_crate_spec', 'fileSets': [{'id': '1'}]}]}}) + '\\n'\n"
+            "        )\n"
+        )
+        bazel.chmod(0o755)
+        out_file = self.root / "rust-project.json"
+        result = self.invoke(
+            ["//crates/sample:sample"],
+            ["--rust-project-output", str(out_file), "--rust-project-package", "//crates/extra:all"],
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads(self.capture.read_text())["args"]
+        self.assertIn("--aspects=@rules_rust//rust:defs.bzl%rust_analyzer_aspect", args)
+        self.assertIn("//crates/extra:all", args)
+        self.assertIn("//crates/sample:sample", args)
+
+        project = json.loads(out_file.read_text())
+        self.assertEqual(project["sysroot"], "/declared/toolchains")
+        self.assertEqual(project["sysroot_src"], "/declared/toolchains/developer/rust-src/library")
+        self.assertEqual(len(project["crates"]), 1)
+        self.assertEqual(project["crates"][0]["display_name"], "sample")
+        self.assertEqual(
+            project["crates"][0]["root_module"],
+            str((self.root / "crates/sample/src/lib.rs").resolve()),
+        )
 
 
 if __name__ == "__main__":

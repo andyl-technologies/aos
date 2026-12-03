@@ -3,6 +3,13 @@ load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
 load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load(
+    "//tools/bazel/rules:test.bzl",
+    "aos_rust_clippy",
+    "aos_rust_doc",
+    "aos_rust_doc_test",
+    "aos_rust_integration_test",
+)
 
 package(default_visibility = ["//visibility:public"])
 
@@ -181,6 +188,45 @@ rust_test(
         "@aos_crates//:uuid",
         "@aos_crates//:zstd",
     ],
+)
+
+aos_rust_integration_test(
+    name = "cli_separation_test",
+    srcs = ["tests/cli_separation.rs"],
+    data = [
+        ":aos",
+        ":aos-boot-configuration",
+        ":aos-package-runtime",
+        ":apm",
+        ":apr",
+    ],
+    env = {"PATH": TEST_TOOLS_PATH},
+    rustc_env = {
+        "CARGO_BIN_EXE_aos": "$(rootpath :aos)",
+        "CARGO_BIN_EXE_aos-boot-configuration": "$(rootpath :aos-boot-configuration)",
+        "CARGO_BIN_EXE_aos-package-runtime": "$(rootpath :aos-package-runtime)",
+        "CARGO_BIN_EXE_apm": "$(rootpath :apm)",
+        "CARGO_BIN_EXE_apr": "$(rootpath :apr)",
+    },
+    deps = [
+        "@aos_crates//:anyhow",
+        "@aos_crates//:tempfile",
+    ],
+)
+
+aos_rust_clippy(
+    name = "aos_cli_clippy",
+    deps = [":aos_cli"],
+)
+
+aos_rust_doc(
+    name = "aos_cli_doc",
+    crate = ":aos_cli",
+)
+
+aos_rust_doc_test(
+    name = "aos_cli_doc_test",
+    crate = ":aos_cli",
 )
 
 aos_package(

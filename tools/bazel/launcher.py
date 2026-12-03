@@ -95,6 +95,17 @@ def main():
     parser.add_argument("--shadow-workspace", action="store_true")
     parser.add_argument("--lock", type=Path)
     parser.add_argument("--metrics", type=Path)
+    parser.add_argument(
+        "--rust-project-output",
+        type=Path,
+        help="Run rust_analyzer_aspect and write rust-project.json to this path.",
+    )
+    parser.add_argument(
+        "--rust-project-package",
+        action="append",
+        default=[],
+        help="Target label or pattern to include when exporting rust-project.json.",
+    )
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args()
 
@@ -114,13 +125,25 @@ def main():
     arguments = options.arguments
     if arguments and arguments[0] == "--":
         arguments = arguments[1:]
-    if not arguments:
-        parser.error("a Bazel command is required")
-    if arguments[0] not in {
-        "build", "test", "run", "query", "cquery", "aquery",
-        "mod", "info", "clean", "version", "help", "shutdown",
-    }:
-        parser.error("unsupported offline Bazel command")
+    if options.rust_project_package and not options.rust_project_output:
+        parser.error("--rust-project-package requires --rust-project-output")
+
+    rust_project_bep = None
+    if options.rust_project_output:
+        if arguments and arguments[0] == "build":
+            arguments = arguments[1:]
+        rust_targets = list(options.rust_project_package) + list(arguments)
+        if not rust_targets:
+            rust_targets = ["//crates/..."]
+        arguments = ["build", *rust_targets]
+    else:
+        if not arguments:
+            parser.error("a Bazel command is required")
+        if arguments[0] not in {
+            "build", "test", "run", "query", "cquery", "aquery",
+            "mod", "info", "clean", "version", "help", "shutdown",
+        }:
+            parser.error("unsupported offline Bazel command")
 
     batch = config.get("batch", True) if options.batch is None else options.batch
     if arguments[0] == "shutdown" and batch:
@@ -147,7 +170,8 @@ def main():
     # output base survives `clean --expunge`, which removes the output base.
     output_lock = (output_base.parent / ".aos-launcher.lock").open("a")
     fcntl.flock(output_lock, fcntl.LOCK_EX)
-    workspace = options.workspace.resolve()
+    source_workspace = options.workspace.resolve()
+    workspace = source_workspace
     if options.shadow_workspace:
         if not options.lock:
             parser.error("a prepared lock is required for the development workspace")
@@ -242,6 +266,18 @@ def main():
             *remote_flags,
         ])
         policy.append(f"--disk_cache={options.cache.resolve()}" if options.cache else "--disk_cache=")
+        if "rules_rust" in config["modules"]:
+            policy.extend([
+                "--@rules_rust//rust/settings:clippy.toml=//tools/bazel/rules:clippy.toml",
+                "--@rules_rust//rust/settings:rustfmt.toml=//tools/bazel/rules:rustfmt.toml",
+            ])
+        if options.rust_project_output:
+            rust_project_bep = output_base / "tmp/rust-project-events.json"
+            policy.extend([
+                "--aspects=@rules_rust//rust:defs.bzl%rust_analyzer_aspect",
+                "--output_groups=rust_analyzer_crate_spec,rust_analyzer_proc_macro_dylib,rust_analyzer_src,rust_generated_srcs",
+                f"--build_event_json_file={rust_project_bep}",
+            ])
         if not options.cache and not options.remote_socket:
             policy.append("--nocache_test_results")
 
@@ -274,6 +310,32 @@ def main():
     server_before = server_usage(output_base) if not batch else None
     try:
         status = subprocess.call(command, cwd=workspace, env=environment)
+        if status == 0 and options.rust_project_output:
+            exporter = Path(__file__).resolve().parent / "metadata/export_rust_project.py"
+            if not exporter.is_file():
+                exporter = source_workspace / "tools/bazel/metadata/export_rust_project.py"
+            if not exporter.is_file():
+                parser.error(f"rust-project exporter not found: {exporter}")
+            status = subprocess.call(
+                [
+                    sys.executable,
+                    str(exporter),
+                    "--events",
+                    str(rust_project_bep),
+                    "--workspace",
+                    str(source_workspace),
+                    "--execroot",
+                    str(output_base / "execroot/_main"),
+                    "--output-base",
+                    str(output_base),
+                    "--sysroot",
+                    config["repositories"]["aos_tools"],
+                    "--output",
+                    str(options.rust_project_output),
+                ],
+                cwd=source_workspace,
+                env=environment,
+            )
     finally:
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         if options.metrics:

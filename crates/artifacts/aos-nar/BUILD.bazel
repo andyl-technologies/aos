@@ -1,6 +1,7 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_library")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -18,6 +19,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_features = ["compression"],
     crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
     deps = [
         "@aos_crates//:anyhow",
@@ -36,4 +38,19 @@ rust_test(
     deps = [
         "@aos_crates//:tempfile",
     ],
+)
+
+aos_rust_clippy(
+    name = "aos_nar_clippy",
+    deps = [":aos_nar"],
+)
+
+aos_rust_doc(
+    name = "aos_nar_doc",
+    crate = ":aos_nar",
+)
+
+aos_rust_doc_test(
+    name = "aos_nar_doc_test",
+    crate = ":aos_nar",
 )
