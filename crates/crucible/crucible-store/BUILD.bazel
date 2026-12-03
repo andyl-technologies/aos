@@ -18,6 +18,7 @@ LIB_SRCS = glob(
 )
 
 STORE_DEPS = [
+    "//crates/crucible/crucible-ram:crucible_ram",
     "//crates/crucible/crucible-sqlite-heap:crucible_sqlite_heap",
     "@aos_crates//:aes-gcm",
     "@aos_crates//:blake3",

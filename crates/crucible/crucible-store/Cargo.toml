@@ -15,6 +15,7 @@ test-support = []
 [dependencies]
 aes-gcm = { workspace = true, features = ["zeroize"] }
 blake3 = { workspace = true }
+crucible-ram = { workspace = true }
 crucible-sqlite-heap = { workspace = true }
 rustix = { workspace = true }
 rusqlite = { workspace = true, features = ["blob"] }

@@ -10,6 +10,10 @@
 //! - [`content_envelope`] owns the generic canonical child-bearing object
 //!   format used by storage, transfer, and closure walkers without depending
 //!   on campaign semantics.
+//! - [`decode_budget`] owns byte, item, and nesting-depth ceilings for bounded
+//!   streaming decode paths.
+//! - [`ram`] owns page-granular 4 KiB durable RAM storage and lazy
+//!   Merkle-authenticated restore.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -18,5 +22,6 @@
 pub mod content_envelope;
 pub mod content_store;
 pub mod decode_budget;
+pub mod ram;
 
 pub use decode_budget::{BudgetedReader, DecodeBudget, DecodeBudgetError};
