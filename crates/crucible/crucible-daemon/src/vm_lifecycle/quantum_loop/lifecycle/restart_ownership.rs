@@ -45,7 +45,7 @@ impl ProductionVmLifecycleLoop {
         scheduler_checkpoint: &SingleSchedulerCheckpoint,
     ) -> Result<PreparedLifecycleTerminalOwnership, SchedulerError> {
         let node = &intent.node;
-        let index = self.node_indexes.get(node).copied().ok_or_else(|| {
+        let index = self.caches.node_indexes.get(node).copied().ok_or_else(|| {
             SchedulerError::BoundaryViolation {
                 message: format!(
                     "terminal lifecycle node `{}` has no launch index",
@@ -53,23 +53,24 @@ impl ProductionVmLifecycleLoop {
                 ),
             }
         })?;
-        let current_directory = self.node_run_directories.get(node).ok_or_else(|| {
-            SchedulerError::BoundaryViolation {
+        let current_directory = self
+            .authority
+            .node_run_directories
+            .get(node)
+            .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: format!(
                     "terminal lifecycle node `{}` has no process-generation directory",
                     node.name
                 ),
+            })?;
+        let launch = self.caches.launch_configs.get(node).ok_or_else(|| {
+            SchedulerError::BoundaryViolation {
+                message: format!(
+                    "terminal lifecycle node `{}` has no launch configuration",
+                    node.name
+                ),
             }
         })?;
-        let launch =
-            self.launch_configs
-                .get(node)
-                .ok_or_else(|| SchedulerError::BoundaryViolation {
-                    message: format!(
-                        "terminal lifecycle node `{}` has no launch configuration",
-                        node.name
-                    ),
-                })?;
 
         let current_generation_ownership = self.prepare_lifecycle_generation_ownership(
             node,
@@ -79,9 +80,10 @@ impl ProductionVmLifecycleLoop {
             launch.clone(),
         )?;
         let remaining_branches = self
+            .arena
             .branch
             .iter()
-            .chain(self.continuation_branches.iter())
+            .chain(self.arena.continuation_branches.iter())
             .cloned()
             .collect::<Vec<_>>();
         let successor_app_random = launch
@@ -89,7 +91,7 @@ impl ProductionVmLifecycleLoop {
             .then(|| {
                 production_app_random_checkpoint_config(
                     scheduler_checkpoint,
-                    &self.scenario,
+                    &self.inputs.scenario,
                     &remaining_branches,
                     node,
                 )
@@ -99,6 +101,7 @@ impl ProductionVmLifecycleLoop {
             lifecycle_intent_may_require_successor_generation(intent.requested_transition)
                 .then(|| {
                     let run_directory = self
+                        .authority
                         ._run_directory
                         .path()
                         .join("lifecycle-generations")
@@ -132,7 +135,7 @@ impl ProductionVmLifecycleLoop {
         let mut launch = launch
             .with_run_directory(&run_directory)
             .with_process_generation(generation);
-        let debug_selected = self.config.debug.as_ref().is_some_and(|debug| {
+        let debug_selected = self.inputs.config.debug.as_ref().is_some_and(|debug| {
             debug.all_nodes
                 || debug
                     .node
@@ -160,6 +163,7 @@ impl ProductionVmLifecycleLoop {
             launch = launch.with_gdbstub(gdbstub);
         }
         let debug_backend_path = self
+            .authority
             .debug_backend_paths
             .contains_key(node)
             .then(|| private_backend_gdbstub_path(&run_directory));

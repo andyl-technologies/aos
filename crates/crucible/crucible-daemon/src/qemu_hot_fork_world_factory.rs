@@ -63,7 +63,7 @@ pub(crate) struct QemuHotForkSourceWorldKey {
 
 /// Authenticated semantic boundary represented by one retained source world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QemuHotForkSourceWorldBoundary {
+pub enum QemuHotForkSourceWorldBoundary {
     /// The source is at the lineage's canonical scenario-genesis boundary.
     CanonicalGenesis,
     /// The source is at one completely authenticated exact-checkpoint boundary.

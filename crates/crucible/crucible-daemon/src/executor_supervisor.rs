@@ -30,8 +30,8 @@ use crate::{
     AssignmentLedger, AssignmentPublish, AssignmentRecord, AttemptExecutionKey,
     AttemptExecutionOrigin, AttemptResultStageOutcome, AttemptResultStagingError,
     AttemptRuntimeState, AttemptStateCas, AttemptWorkerReconcileOutcome, CapturedAttemptCheckpoint,
-    CompletedFindingCandidate, ExactCheckpointResumeBasis, PreparedAttemptCheckpoint,
-    PreparedAttemptResult, StagedAttemptResult,
+    CompletedFindingCandidate, ExactCheckpointResumeBasis, PausedCheckpointPhase,
+    PreparedAttemptCheckpoint, PreparedAttemptResult, StagedAttemptResult,
 };
 use crucible_engine::ContentHash;
 
@@ -534,6 +534,10 @@ impl ExecutionCheckpointRequest {
     }
 }
 
+/// Per-attempt outcome returned when checkpointing all active runs during drain.
+pub type ActiveCheckpointRequestOutcome =
+    (AttemptExecutionKey, ExecutionId, CheckpointRequestOutcome);
+
 /// Durable outcome of requesting an exact checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckpointRequestOutcome {
@@ -916,6 +920,39 @@ impl<L, V> LocalExecutorSupervisor<L, V> {
         for active in self.active.values() {
             active.cancellation.cancel();
         }
+    }
+
+    /// Durably requests an exact checkpoint pause (`Paused(Raw)`) for every active run.
+    ///
+    /// Used by graceful daemon draining so in-flight attempts advance cleanly to
+    /// their next settled boundary, publish their raw checkpoint closure, and
+    /// persist `Paused(Raw)` before daemon shutdown. Queued attempts that have
+    /// not started on a worker are canceled or left untouched for restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LocalExecutorError`] when durable ledger advancement fails.
+    pub fn request_checkpoint_for_all_active(
+        &mut self,
+    ) -> Result<Vec<ActiveCheckpointRequestOutcome>, LocalExecutorError<L::Error>>
+    where
+        L: AssignmentLedger,
+        V: AttemptAdmissionValidator,
+    {
+        let targets = self
+            .active
+            .iter()
+            .filter(|(_execution, active)| active.worker_in_flight)
+            .map(|(&execution, active)| {
+                (AttemptExecutionKey::for_request(&active.request), execution)
+            })
+            .collect::<Vec<_>>();
+        let mut outcomes = Vec::with_capacity(targets.len());
+        for (key, execution) in targets {
+            let outcome = self.request_checkpoint(key, execution)?;
+            outcomes.push((key, execution, outcome));
+        }
+        Ok(outcomes)
     }
 }
 

@@ -27,7 +27,11 @@ use crate::{
     QemuHotForkAttemptReconciliation, QemuHotForkWorldChildSourceBasis,
 };
 
+pub(crate) mod anchor;
 mod lifecycle;
+pub use anchor::{
+    HotForkAnchorCatalog, HotForkAnchorKey, HotForkAnchorRoot, HotForkAnchorSelection,
+};
 pub(crate) use lifecycle::QemuHotForkProductionLifecycleContext;
 pub use lifecycle::{QemuProductionHotForkRetainedLineage, QemuProductionHotForkWorldLifecycle};
 

@@ -697,6 +697,26 @@ pub(super) fn console_stream_matches(
     expected_node: &NodeId,
     regex: &RegexProgram,
 ) -> bool {
+    if super::console_automaton::is_plain_literal_regex(&regex.pattern) {
+        let mut automaton =
+            super::console_automaton::ConsoleSubstringAutomaton::new(regex.pattern.as_bytes());
+        let mut matched_at_boundary = false;
+        for event in events {
+            let ObservableEventPayload::ConsoleOutput { node, bytes } = event.payload() else {
+                continue;
+            };
+            if node != expected_node {
+                continue;
+            }
+            if event.at() < at {
+                let _ = automaton.feed_detect_new_match(bytes);
+            } else if event.at() == at && automaton.feed_detect_new_match(bytes) {
+                matched_at_boundary = true;
+            }
+        }
+        return matched_at_boundary;
+    }
+
     let Ok(program) = regex::bytes::Regex::new(&regex.pattern) else {
         return false;
     };
@@ -736,14 +756,19 @@ where
         return false;
     };
     let at = evaluator.evaluation_point().at();
-    let events = evaluator.observable_events();
-    let matches_current = events.iter().any(|event| {
-        event.at() == at && coverage_event_matches(event.payload(), expected_node, resolved)
-    });
-    let seen_before = events.iter().any(|event| {
-        event.at() < at && coverage_event_matches(event.payload(), expected_node, resolved)
-    });
-    matches_current && !seen_before
+    let mut matches_current = false;
+    for event in evaluator.observable_events() {
+        if !coverage_event_matches(event.payload(), expected_node, resolved) {
+            continue;
+        }
+        if event.at() < at {
+            return false;
+        }
+        if event.at() == at {
+            matches_current = true;
+        }
+    }
+    matches_current
 }
 
 pub(super) fn coverage_event_matches(

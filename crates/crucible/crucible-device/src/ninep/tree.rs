@@ -42,6 +42,7 @@
 //! invalid UTF-8, unknown tags, truncation, excessive nesting, and trailing data.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::codec::{GetattrReply, Qid, QidType, StatfsReply};
 
@@ -156,7 +157,7 @@ impl Node {
 /// the content and the requested path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsTree {
-    root: Node,
+    root: Arc<Node>,
 }
 
 impl FsTree {
@@ -173,7 +174,9 @@ impl FsTree {
     /// `..`, contains `/`, or contains a NUL byte.
     pub fn try_new(root: Node) -> Result<Self, BadComponent> {
         validate_node(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root: Arc::new(root),
+        })
     }
 
     /// Decodes and validates a canonical immutable-tree artifact.
@@ -206,7 +209,7 @@ impl FsTree {
     /// Returns the root node.
     #[must_use]
     pub fn root(&self) -> &Node {
-        &self.root
+        self.root.as_ref()
     }
 
     /// Serializes the immutable tree into its canonical content-artifact bytes.
@@ -240,7 +243,7 @@ impl FsTree {
     /// name, so it never consults host directory order.
     #[must_use]
     pub fn resolve(&self, path: &[String]) -> Option<&Node> {
-        let mut node = &self.root;
+        let mut node = self.root.as_ref();
         for component in path {
             match node {
                 Node::Directory { children } => {

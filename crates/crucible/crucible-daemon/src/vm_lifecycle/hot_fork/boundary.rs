@@ -217,23 +217,30 @@ impl ProductionVmExactHotForkSourceBoundary {
             .count();
         let expected_failed_host_io = self.node_service_states.len() - expected_active_host_io;
 
-        if self.configuration != continuation.configuration
-            || self.scheduler != continuation.scheduler
-            || self.event_log_objects != continuation.event_log_objects
-            || self.signal_artifact_objects != continuation.signal_artifact_objects
-            || self.node_generations != continuation.node_generations
-            || self.node_service_states != continuation.node_service_states
-            || self.fault_checkpoint != continuation.fault_checkpoint.id()
-            || self.host_io.len() != continuation.node_service_states.len()
-            || continuation.active_host_io.len() != expected_active_host_io
-            || continuation.failed_host_io.len() != expected_failed_host_io
-            || continuation.nodes.len() != self.node_generations.len()
+        let arena = continuation.arena();
+        let Some(hot) = continuation.hot_attachment() else {
+            return false;
+        };
+        if self.configuration != arena.configuration
+            || self.scheduler != arena.scheduler
+            || self.event_log_objects != arena.event_log_objects
+            || self.signal_artifact_objects != arena.signal_artifact_objects
+            || self.node_generations != arena.node_generations
+            || self.node_service_states != arena.node_service_states
+            || arena
+                .fault_checkpoint
+                .as_ref()
+                .is_none_or(|checkpoint| self.fault_checkpoint != checkpoint.id())
+            || self.host_io.len() != arena.node_service_states.len()
+            || hot.active_host_io.len() != expected_active_host_io
+            || arena.failed_host_io.len() != expected_failed_host_io
+            || hot.nodes.len() != self.node_generations.len()
         {
             return false;
         }
 
         let mut matched_nodes = BTreeSet::new();
-        for boundary in &continuation.nodes {
+        for boundary in &hot.nodes {
             if !matched_nodes.insert(boundary.node.clone())
                 || !self.node_generations.contains_key(&boundary.node)
             {
@@ -250,12 +257,11 @@ impl ProductionVmExactHotForkSourceBoundary {
             };
             let actual = match service_state {
                 ProductionNodeServiceState::Running | ProductionNodeServiceState::PoweredOff => {
-                    continuation.active_host_io.get(node)
+                    hot.active_host_io.get(node)
                 }
-                ProductionNodeServiceState::PermanentlyFailed => continuation
-                    .failed_host_io
-                    .get(node)
-                    .map(|failed| &failed.host_io),
+                ProductionNodeServiceState::PermanentlyFailed => {
+                    arena.failed_host_io.get(node).map(|failed| &failed.host_io)
+                }
             };
             actual.is_some_and(|actual| expected.same_device_continuation(actual))
         })

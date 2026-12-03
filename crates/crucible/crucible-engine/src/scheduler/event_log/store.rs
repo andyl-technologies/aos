@@ -62,6 +62,7 @@ pub struct EventLog {
     pub(in crate::scheduler) events: u64,
     pub(in crate::scheduler) condition_base_events: u64,
     pub(in crate::scheduler) condition_prefix: ConditionEventLogPrefix,
+    pub(in crate::scheduler) run_journal: RunJournal,
 }
 
 impl EventLog {
@@ -110,6 +111,12 @@ impl EventLog {
         segment_store: EventLogSegmentStore,
     ) -> Self {
         let prefix = scheduler_event_log_prefix_for_resume(offset);
+        let run_journal =
+            if offset.events == 0 && offset.bytes == 0 && offset.appended_segment.is_none() {
+                RunJournal::new()
+            } else {
+                RunJournal::from_offset(offset, Arc::new(MemoryRunJournalSegmentStore::new()))
+            };
         Self {
             segment_store,
             segment_dependencies: Vec::new(),
@@ -121,7 +128,48 @@ impl EventLog {
             condition_prefix: ConditionEventLogPrefix::genesis()
                 .with_base_sequence(offset.events)
                 .with_event_log_offset(offset),
+            run_journal,
         }
+    }
+
+    /// Returns the running O(1) entry-prefix digest maintained by the Run Journal.
+    #[must_use]
+    pub const fn entry_prefix_digest(&self) -> EntryPrefixDigest {
+        self.run_journal.entry_prefix()
+    }
+
+    /// Returns the running O(1) causal-prefix digest maintained by the Run Journal.
+    #[must_use]
+    pub const fn causal_prefix_digest(&self) -> CausalPrefixDigest {
+        self.run_journal.causal_prefix()
+    }
+
+    /// Captures the current [`JournalPosition`] without forcing a segment seal.
+    #[must_use]
+    pub fn journal_position(&self) -> JournalPosition {
+        self.run_journal.capture_position()
+    }
+
+    /// Returns a cheap `Send + Sync` shared reader handle over the unified Run Journal.
+    #[must_use]
+    pub fn run_journal_handle(&self) -> RunJournalHandle {
+        self.run_journal.reader_handle()
+    }
+
+    /// Seals any open journal tail at the attempt's modeled stop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError::BoundaryViolation`] if the segment store or
+    /// manifest limits reject sealing.
+    pub fn seal_journal_at_modeled_stop(
+        &mut self,
+    ) -> Result<Option<RunJournalSegmentRef>, SchedulerError> {
+        self.run_journal
+            .seal_at_modeled_stop()
+            .map_err(|error| SchedulerError::BoundaryViolation {
+                message: format!("seal run journal at modeled stop: {error}"),
+            })
     }
 
     /// Returns the current shared-prefix offset.
@@ -254,6 +302,11 @@ impl EventLog {
             .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("scheduler emitted invalid condition event-log prefix: {error:?}"),
             })?;
+        self.run_journal.append_entries(&entries).map_err(|error| {
+            SchedulerError::BoundaryViolation {
+                message: format!("run journal rejected scheduler batch: {error}"),
+            }
+        })?;
 
         self.prefix = prefix;
         self.segment_dependencies.push(segment_hash);

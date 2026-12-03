@@ -365,11 +365,27 @@ fn checkpoint_request_stages_a_gc_root_and_releases_only_after_pause() {
         GetAttemptExecutionDisposition::Paused { checkpoint: root }
     );
 
+    let raw_replay = request(0x18, 0x35, epoch, resources(1, 2048, 4096));
+    assert_eq!(
+        supervisor
+            .submit_attempt(&raw_replay)
+            .expect("raw paused attempt waits for promotion")
+            .disposition(),
+        SubmitAttemptDisposition::NotCurrentPromotionPending
+    );
+    promote_paused(
+        &mut supervisor,
+        execution_key(&assignment),
+        execution,
+        root,
+        root,
+    );
+
     let replay = request(0x17, 0x35, epoch, resources(1, 2048, 4096));
     assert_eq!(
         supervisor
             .submit_attempt(&replay)
-            .expect("replay paused attempt")
+            .expect("replay promoted paused attempt")
             .disposition(),
         SubmitAttemptDisposition::AlreadyPaused {
             execution,
@@ -469,6 +485,13 @@ fn materialized_start_capture_is_durable_and_prelatched_before_dispatch() {
             .complete_checkpoint(&recovery_queued, root)
             .expect("complete captured start"),
         CheckpointCompletionOutcome::Paused
+    );
+    promote_paused(
+        &mut second,
+        execution_key(&recovery_request),
+        recovery_execution,
+        root,
+        root,
     );
 
     let resumed_assignment = request(0x64, 0x71, second_epoch, resources(1, 2048, 4096));
@@ -603,6 +626,13 @@ fn paused_execution_resumes_from_the_exact_root_and_survives_restart() {
             .expect("complete exact root"),
         CheckpointCompletionOutcome::Paused
     );
+    promote_paused(
+        &mut first,
+        execution_key(&initial),
+        prior_execution,
+        root,
+        root,
+    );
 
     let resumed_assignment = request(0x1e, 0x3d, first_epoch, resources(1, 2048, 4096));
     let resume = ResumeAttemptExecutionRequest::new(&resumed_assignment, prior_execution, root)
@@ -729,6 +759,13 @@ fn selected_savepoint_origin_survives_source_discard_resume_and_restart() {
             .expect("pause source capture"),
         CheckpointCompletionOutcome::Paused
     );
+    promote_paused(
+        &mut first,
+        source_key,
+        source_execution,
+        source_checkpoint,
+        source_checkpoint,
+    );
 
     let selection = campaign_fact(0x82);
     let selected = selected_savepoint_request(
@@ -772,6 +809,13 @@ fn selected_savepoint_origin_survives_source_discard_resume_and_restart() {
     first
         .complete_checkpoint(&selected_token, continuation_checkpoint)
         .expect("pause selected continuation");
+    promote_paused(
+        &mut first,
+        execution_key(&selected),
+        selected_execution,
+        continuation_checkpoint,
+        continuation_checkpoint,
+    );
 
     let mut ledger = first.into_ledger();
     let source_state = ledger
@@ -930,6 +974,13 @@ fn selected_savepoint_origin_without_own_checkpoint_survives_stale_epoch_recover
     first
         .complete_checkpoint(&source_token, source_checkpoint)
         .expect("pause source capture");
+    promote_paused(
+        &mut first,
+        source_key,
+        source_execution,
+        source_checkpoint,
+        source_checkpoint,
+    );
 
     let selection = campaign_fact(0x92);
     let selected = selected_savepoint_request(
@@ -2458,6 +2509,174 @@ fn checkpoint(byte: u8) -> ExactCheckpointId {
 
 fn typed_content_id(tag: &str, kind: &str, schema_version: u32, byte: u8) -> String {
     format!("{tag}@{kind}.{schema_version}.{}", encode_hex(&[byte; 32]))
+}
+
+fn promote_paused<L, V>(
+    supervisor: &mut LocalExecutorSupervisor<L, V>,
+    key: AttemptExecutionKey,
+    execution: ExecutionId,
+    raw: ExactCheckpointId,
+    promoted: ExactCheckpointId,
+) where
+    L: AssignmentLedger,
+    L::Error: std::fmt::Debug,
+    V: AttemptAdmissionValidator,
+{
+    assert_eq!(
+        supervisor
+            .stage_checkpoint_promotion(key, execution, raw, promoted)
+            .expect("stage paused checkpoint promotion"),
+        CheckpointPromotionStageOutcome::Staged
+    );
+    assert_eq!(
+        supervisor
+            .complete_checkpoint_promotion(key, execution, raw, promoted)
+            .expect("complete paused checkpoint promotion"),
+        CheckpointPromotionCompletionOutcome::Promoted
+    );
+}
+
+#[test]
+fn raw_paused_and_promoting_reject_submit_and_resume_until_promoted() {
+    let epoch = daemon_epoch(0xaa);
+    let capacity = ExecutorCapacity::new(1, 2, 4096, 8192, 64).expect("capacity");
+    let mut supervisor = LocalExecutorSupervisor::new(
+        MemoryAssignmentLedger::default(),
+        AllowAllAttemptAdmission,
+        epoch,
+        capacity,
+    );
+    let initial = request(0xaa, 0xbb, epoch, resources(1, 2048, 4096));
+    let key = execution_key(&initial);
+    let prior_execution = accepted_execution(
+        &supervisor
+            .submit_attempt(&initial)
+            .expect("accept initial execution"),
+    );
+    let queued = supervisor.next_queued().expect("queued execution");
+    supervisor
+        .checkpoint_attempt_execution(
+            &CheckpointAttemptExecutionRequest::new(&initial, prior_execution)
+                .expect("checkpoint request"),
+        )
+        .expect("request checkpoint");
+    let raw_root = checkpoint(0xc1);
+    let promoted_root = checkpoint(0xc2);
+    assert_eq!(
+        supervisor
+            .stage_checkpoint_publication(&queued, raw_root)
+            .expect("stage raw root"),
+        CheckpointPublicationOutcome::Staged
+    );
+    assert_eq!(
+        supervisor
+            .complete_checkpoint(&queued, raw_root)
+            .expect("complete raw pause"),
+        CheckpointCompletionOutcome::Paused
+    );
+
+    // Raw paused record rejects submit and resume with retryable NotCurrentPromotionPending
+    // without modifying the durable record or losing its promotion basis.
+    let raw_submit = request(0xab, 0xbb, epoch, resources(1, 2048, 4096));
+    assert_eq!(
+        supervisor
+            .submit_attempt(&raw_submit)
+            .expect("submit during raw pause")
+            .disposition(),
+        SubmitAttemptDisposition::NotCurrentPromotionPending
+    );
+    let raw_resume_assignment = request(0xac, 0xbb, epoch, resources(1, 2048, 4096));
+    let raw_resume =
+        ResumeAttemptExecutionRequest::new(&raw_resume_assignment, prior_execution, raw_root)
+            .expect("raw resume request");
+    assert_eq!(
+        supervisor
+            .resume_attempt_execution(&raw_resume)
+            .expect("resume during raw pause")
+            .disposition(),
+        ResumeAttemptExecutionDisposition::NotCurrentPromotionPending
+    );
+    assert!(matches!(
+        supervisor.ledger().load_attempt(key).expect("load raw pause"),
+        Some(AttemptRuntimeState::Paused {
+            checkpoint,
+            phase: PausedCheckpointPhase::Raw,
+            promotion_basis: Some(_),
+            ..
+        }) if checkpoint == raw_root
+    ));
+
+    // Staged CheckpointPromoting also rejects submit and resume with NotCurrentPromotionPending.
+    assert_eq!(
+        supervisor
+            .stage_checkpoint_promotion(key, prior_execution, raw_root, promoted_root)
+            .expect("stage promotion"),
+        CheckpointPromotionStageOutcome::Staged
+    );
+    let promoting_submit = request(0xad, 0xbb, epoch, resources(1, 2048, 4096));
+    assert_eq!(
+        supervisor
+            .submit_attempt(&promoting_submit)
+            .expect("submit during promotion")
+            .disposition(),
+        SubmitAttemptDisposition::NotCurrentPromotionPending
+    );
+    let promoting_resume_assignment = request(0xae, 0xbb, epoch, resources(1, 2048, 4096));
+    let promoting_resume =
+        ResumeAttemptExecutionRequest::new(&promoting_resume_assignment, prior_execution, raw_root)
+            .expect("promoting resume request");
+    assert_eq!(
+        supervisor
+            .resume_attempt_execution(&promoting_resume)
+            .expect("resume during promotion")
+            .disposition(),
+        ResumeAttemptExecutionDisposition::NotCurrentPromotionPending
+    );
+
+    // Completing promotion transitions to Paused(Promoted) and unlocks AlreadyPaused + Accepted.
+    assert_eq!(
+        supervisor
+            .complete_checkpoint_promotion(key, prior_execution, raw_root, promoted_root)
+            .expect("complete promotion"),
+        CheckpointPromotionCompletionOutcome::Promoted
+    );
+    assert!(matches!(
+        supervisor
+            .ledger()
+            .load_attempt(key)
+            .expect("load promoted pause"),
+        Some(AttemptRuntimeState::Paused {
+            checkpoint,
+            phase: PausedCheckpointPhase::Promoted,
+            promotion_basis: None,
+            ..
+        }) if checkpoint == promoted_root
+    ));
+    let promoted_submit = request(0xaf, 0xbb, epoch, resources(1, 2048, 4096));
+    assert_eq!(
+        supervisor
+            .submit_attempt(&promoted_submit)
+            .expect("submit after promotion")
+            .disposition(),
+        SubmitAttemptDisposition::AlreadyPaused {
+            execution: prior_execution,
+            checkpoint: promoted_root,
+        }
+    );
+    let promoted_resume_assignment = request(0xb0, 0xbb, epoch, resources(1, 2048, 4096));
+    let promoted_resume = ResumeAttemptExecutionRequest::new(
+        &promoted_resume_assignment,
+        prior_execution,
+        promoted_root,
+    )
+    .expect("promoted resume request");
+    assert!(matches!(
+        supervisor
+            .resume_attempt_execution(&promoted_resume)
+            .expect("resume promoted root")
+            .disposition(),
+        ResumeAttemptExecutionDisposition::Accepted { .. }
+    ));
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

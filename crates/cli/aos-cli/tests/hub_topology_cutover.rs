@@ -831,7 +831,10 @@ fn static_bundle_files() -> &'static [(&'static str, BundleInput)] {
             "fixtures/cases.json",
             BundleInput::Cutover("hub-topology-cutover-fixtures-v1.json"),
         ),
-        ("manifests/routes.md", BundleInput::Cutover("web-route-ledger-v1.md")),
+        (
+            "manifests/routes.md",
+            BundleInput::Cutover("web-route-ledger-v1.md"),
+        ),
         (
             "rules/database-restore.json",
             BundleInput::Cutover("hub-topology-cutover-database-restore-rules-v1.fixture.json"),

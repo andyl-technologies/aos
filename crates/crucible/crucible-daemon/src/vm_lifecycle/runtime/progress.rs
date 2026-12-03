@@ -176,15 +176,15 @@ impl RuntimeProgress {
 
 impl ProductionVmLifecycleLoop {
     pub(in crate::vm_lifecycle) fn report_runtime_progress(&self, stage: &str) {
-        let scheduler = self.inner.loop_impl();
-        let nodes = self.source.world().vm_nodes();
+        let scheduler = self.authority.inner.loop_impl();
+        let nodes = self.inputs.source.world().vm_nodes();
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(
             stderr,
             "CRUCIBLE-RUNTIME-PROGRESS-V1 stage={stage} quanta={} frontier_ps={} pending_network_outputs={} node_count={} omitted_nodes={} published_slot_status=unavailable tx_rx_counters=unavailable",
             scheduler.quanta(),
             scheduler.frontier().ticks,
-            self.inner.pending_network_output_count(),
+            self.authority.inner.pending_network_output_count(),
             nodes.len(),
             nodes.len().saturating_sub(MAX_REPORTED_NODES),
         );
@@ -194,16 +194,22 @@ impl ProductionVmLifecycleLoop {
             let scheduler_time = scheduler
                 .scheduler_time_for_node(&node.id)
                 .map(|time| time.ticks);
-            let backend_time =
-                crucible_engine::SimulationBackend::node_now(self.inner.backend(), &node.id)
-                    .map(|time| time.ticks);
+            let backend_time = crucible_engine::SimulationBackend::node_now(
+                self.authority.inner.backend(),
+                &node.id,
+            )
+            .map(|time| time.ticks);
             let state = self.production_node_fault_evidence(&node.id);
             let _ = writeln!(
                 stderr,
                 "CRUCIBLE-RUNTIME-PROGRESS-V1 stage={stage} node={:?} scheduler_time_ps={scheduler_time:?} backend_last_observed_tick_ps={backend_time:?} lifecycle_state={state:?}",
                 node.id.name,
             );
-            let boot = self.runtime_progress.guest_boot.get(&node.id.name);
+            let boot = self
+                .transients
+                .runtime_progress
+                .guest_boot
+                .get(&node.id.name);
             let console_tail = String::from_utf8_lossy(
                 boot.map_or(&[][..], |progress| progress.console_tail.as_slice()),
             );

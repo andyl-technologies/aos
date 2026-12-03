@@ -5,7 +5,7 @@ use super::*;
 impl ProductionVmLifecycleLoop {
     /// Enables one-RUN live-network choice pauses for a choice-search attempt.
     pub fn set_live_network_choice_pause(&mut self, enabled: bool) {
-        self.inner.set_live_network_choice_pause(enabled);
+        self.authority.inner.set_live_network_choice_pause(enabled);
     }
 
     /// Allows choice-free boot RUNs to use the host-concurrent scheduler.
@@ -13,13 +13,13 @@ impl ProductionVmLifecycleLoop {
     /// An unexpected selectable poisons the unpublished parallel batch. The
     /// campaign owner disables this mode at its authenticated readiness marker.
     pub fn set_choice_free_parallel_boot(&mut self, enabled: bool) {
-        self.inner.set_choice_free_parallel_boot(enabled);
+        self.authority.inner.set_choice_free_parallel_boot(enabled);
     }
 
     /// Returns the exact unresolved World-network choice at this boundary.
     #[must_use]
     pub fn live_network_preselection(&self) -> Option<crucible_engine::LiveNetworkPreselection> {
-        self.inner.live_network_preselection().cloned()
+        self.authority.inner.live_network_preselection().cloned()
     }
 
     /// Commits an authenticated branch selection while keeping the live frame
@@ -33,12 +33,17 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         selection: crucible_engine::SelectionDecision,
     ) -> Result<Vec<crucible_engine::SchedulerEventLogEntry>, SchedulerError> {
-        let prefix = self.pending_live_network_prefix.as_mut().ok_or_else(|| {
-            SchedulerError::BoundaryViolation {
+        let prefix = self
+            .transients
+            .pending_live_network_prefix
+            .as_mut()
+            .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: String::from("selected network replay has no production prefix"),
-            }
-        })?;
-        let append = self.inner.select_live_network_preselection(selection)?;
+            })?;
+        let append = self
+            .authority
+            .inner
+            .select_live_network_preselection(selection)?;
         prefix.decisions.clear();
         prefix.appends.clear();
         prefix.discoveries.clear();
@@ -51,12 +56,14 @@ impl ProductionVmLifecycleLoop {
     ///
     /// Returns [`SchedulerError`] if the reservation or its causal suffix is invalid.
     pub fn settle_live_network_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
-        let prefix = self.pending_live_network_prefix.take().ok_or_else(|| {
-            SchedulerError::BoundaryViolation {
+        let prefix = self
+            .transients
+            .pending_live_network_prefix
+            .take()
+            .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: String::from("live-network preselection has no production prefix"),
-            }
-        })?;
-        let outcome = self.inner.settle_live_network_preselection()?;
+            })?;
+        let outcome = self.authority.inner.settle_live_network_preselection()?;
         self.finish_quantum_after_backend(outcome, prefix)
     }
 
@@ -69,8 +76,10 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         expected: &crucible_engine::LiveNetworkPreselection,
     ) -> Result<(), SchedulerError> {
-        self.inner.handoff_live_network_preselection(expected)?;
-        self.pending_live_network_prefix.take();
+        self.authority
+            .inner
+            .handoff_live_network_preselection(expected)?;
+        self.transients.pending_live_network_prefix.take();
         Ok(())
     }
 
@@ -80,7 +89,7 @@ impl ProductionVmLifecycleLoop {
     /// materialization reaches the attempt's admitted start. Previously
     /// retained search frontiers remain replay evidence and are not emitted.
     pub fn enable_signal_fault_campaign_promotion(&mut self) {
-        self.promote_signal_fault_campaign_choices = true;
+        self.arena.promote_signal_fault_campaign_choices = true;
     }
 
     /// Installs the exact nonterminal frontier for the active modeled attempt.
@@ -97,7 +106,8 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         frontier: Option<VirtualTime>,
     ) -> Result<(), SchedulerError> {
-        self.inner
+        self.authority
+            .inner
             .loop_impl_mut()
             .set_attempt_stop_frontier(frontier)
     }
@@ -107,14 +117,16 @@ impl ProductionVmLifecycleLoop {
         branch: &crucible_engine::SignalFaultCampaignBranch,
     ) -> Result<(), SchedulerError> {
         let authenticated = if let Some((choice, expected)) = branch.expected_search_override() {
-            self.fault_runtime
+            self.arena
+                .fault_runtime
                 .lock()
                 .map_err(|_| SchedulerError::BoundaryViolation {
                     message: String::from("production fault runtime lock is poisoned"),
                 })?
                 .search_override_consumed(choice, &expected)
         } else {
-            self.inner
+            self.authority
+                .inner
                 .loop_impl()
                 .search_frontiers()
                 .iter()
@@ -140,10 +152,10 @@ impl ProductionVmLifecycleLoop {
         &self,
         first: usize,
     ) -> Result<Vec<crucible_engine::campaign::ChoiceDiscovery>, SchedulerError> {
-        if !self.promote_signal_fault_campaign_choices {
+        if !self.arena.promote_signal_fault_campaign_choices {
             return Ok(Vec::new());
         }
-        let frontiers = self.inner.loop_impl().search_frontiers();
+        let frontiers = self.authority.inner.loop_impl().search_frontiers();
         let current = frontiers
             .get(first..)
             .ok_or_else(|| SchedulerError::BoundaryViolation {
@@ -164,8 +176,8 @@ impl ProductionVmLifecycleLoop {
         let mut charged_records = BTreeSet::new();
         let mut charged_bytes = 0usize;
         let mut discoveries = Vec::with_capacity(current.len());
-        let configuration = self.inner.loop_impl().configuration();
-        let at = self.inner.loop_impl().frontier();
+        let configuration = self.authority.inner.loop_impl().configuration();
+        let at = self.authority.inner.loop_impl().frontier();
         for frontier in current
             .iter()
             .filter(|frontier| frontier.configuration == *configuration && frontier.at == at)

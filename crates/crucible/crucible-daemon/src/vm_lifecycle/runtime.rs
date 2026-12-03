@@ -37,9 +37,10 @@ impl ProductionVmLifecycleLoop {
     // Terminal firings already live in the checkpointed trigger state, so a
     // restored lifecycle can recover the settlement point without new state.
     fn terminal_settlement_target(&self) -> Option<VirtualTime> {
-        self.terminal_verdict.as_ref()?;
+        self.arena.terminal_verdict.as_ref()?;
 
-        self.trigger_graph
+        self.caches
+            .trigger_graph
             .events()
             .iter()
             .filter_map(|event| {
@@ -47,17 +48,17 @@ impl ProductionVmLifecycleLoop {
                 let mut violations = Vec::new();
                 collect_terminal_actions(&event.action, &mut passed, &mut violations);
                 (passed || !violations.is_empty())
-                    .then(|| self.trigger_state.last_firing(&event.id))
+                    .then(|| self.arena.trigger_state.last_firing(&event.id))
                     .flatten()
             })
             .max()
     }
 
     pub(super) fn terminal_stop_ready(&self) -> bool {
-        self.terminal_verdict.is_some()
+        self.arena.terminal_verdict.is_some()
             && self
                 .terminal_settlement_target()
-                .is_some_and(|at| self.inner.loop_impl().frontier() >= at)
+                .is_some_and(|at| self.authority.inner.loop_impl().frontier() >= at)
     }
 
     /// Copies the exact scenario-aware live-node profiles for background replay.
@@ -75,18 +76,18 @@ impl ProductionVmLifecycleLoop {
     pub fn replay_launch_profiles(
         &self,
     ) -> Result<Vec<ProductionVmNodeReplayLaunchProfile>, LifecycleApiError> {
-        let selectable_catalog_plans = self.inner.backend().selectable_catalog_plans();
+        let selectable_catalog_plans = self.authority.inner.backend().selectable_catalog_plans();
         let mut profiles = Vec::new();
         profiles
-            .try_reserve_exact(self.source.world().vm_nodes().len())
+            .try_reserve_exact(self.inputs.source.world().vm_nodes().len())
             .map_err(|_error| loop_factory_error("reserve production replay launch profiles"))?;
-        for node in self.source.world().vm_nodes() {
-            if self.node_service_states.get(&node.id)
+        for node in self.inputs.source.world().vm_nodes() {
+            if self.arena.node_service_states.get(&node.id)
                 == Some(&ProductionNodeServiceState::PermanentlyFailed)
             {
                 continue;
             }
-            let launch = self.launch_configs.get(&node.id).ok_or_else(|| {
+            let launch = self.caches.launch_configs.get(&node.id).ok_or_else(|| {
                 loop_factory_error(format!(
                     "production lifecycle has no replay launch profile for `{}`",
                     node.id.name
@@ -115,7 +116,7 @@ impl ProductionVmLifecycleLoop {
     /// Returns [`SchedulerError`] when the restored scheduler cannot project a
     /// coherent quiescence boundary.
     pub fn resume_state(&self) -> Result<ProductionVmLifecycleResumeState, SchedulerError> {
-        let scheduler = self.inner.loop_impl();
+        let scheduler = self.authority.inner.loop_impl();
         Ok(ProductionVmLifecycleResumeState::new(
             scheduler.configuration().clone(),
             scheduler.event_log().retained_entries().to_vec(),
@@ -123,7 +124,7 @@ impl ProductionVmLifecycleLoop {
             scheduler.quanta(),
             scheduler.frontier(),
             scheduler.quiescence()?,
-            self.terminal_verdict.clone(),
+            self.arena.terminal_verdict.clone(),
         ))
     }
 
@@ -132,7 +133,7 @@ impl ProductionVmLifecycleLoop {
     pub fn host_parallelism_evidence(
         &self,
     ) -> Option<&crucible_qemu_host::QemuHostParallelismEvidence> {
-        self.inner.backend().last_host_parallelism()
+        self.authority.inner.backend().last_host_parallelism()
     }
 
     /// Quarantines one live node and synchronously reaps its QEMU process.
@@ -142,11 +143,14 @@ impl ProductionVmLifecycleLoop {
     /// Returns [`SchedulerError`] when the node is absent or cannot be killed
     /// and synchronously reaped.
     pub fn quarantine_node(&mut self, node: &NodeId) -> Result<(), SchedulerError> {
-        let mut backend = self.inner.backend_mut().take(node).ok_or_else(|| {
-            SchedulerError::BoundaryViolation {
+        let mut backend = self
+            .authority
+            .inner
+            .backend_mut()
+            .take(node)
+            .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: format!("production lifecycle node `{}` is absent", node.name),
-            }
-        })?;
+            })?;
         let result = backend.force_quarantine_and_reap().map_err(|error| {
             SchedulerError::BoundaryViolation {
                 message: format!(
@@ -155,7 +159,10 @@ impl ProductionVmLifecycleLoop {
                 ),
             }
         });
-        self.inner.backend_mut().insert(node.clone(), backend);
+        self.authority
+            .inner
+            .backend_mut()
+            .insert(node.clone(), backend);
         result
     }
 
@@ -168,11 +175,14 @@ impl ProductionVmLifecycleLoop {
     pub fn canonical_scheduler_evidence(
         &self,
     ) -> Result<(Vec<u8>, Vec<ContentHash>), SchedulerError> {
-        let checkpoint = self.inner.loop_impl().checkpoint().map_err(|error| {
-            SchedulerError::BoundaryViolation {
+        let checkpoint = self
+            .authority
+            .inner
+            .loop_impl()
+            .checkpoint()
+            .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("encode production scheduler checkpoint evidence: {error}"),
-            }
-        })?;
+            })?;
         let segments = checkpoint.event_log_segment_dependencies().to_vec();
         let bytes =
             checkpoint
@@ -186,13 +196,13 @@ impl ProductionVmLifecycleLoop {
     /// Returns the exact segmented event-log offset at the current boundary.
     #[must_use]
     pub fn event_log_offset(&self) -> crucible_engine::EventLogOffset {
-        self.inner.loop_impl().event_log().offset()
+        self.authority.inner.loop_impl().event_log().offset()
     }
 
     /// Returns the absolute scheduler-quantum coordinate at the current boundary.
     #[must_use]
     pub fn completed_quanta(&self) -> u64 {
-        self.inner.loop_impl().quanta()
+        self.authority.inner.loop_impl().quanta()
     }
 
     /// Authenticates that one selected VM marker was already released on this branch.
@@ -203,7 +213,8 @@ impl ProductionVmLifecycleLoop {
         marker: &str,
         selected: ContentHash,
     ) -> bool {
-        self.inner
+        self.authority
+            .inner
             .network_output_interceptor()
             .campaign_marker_release_committed(node, marker, selected)
     }
@@ -215,6 +226,7 @@ impl ProductionVmLifecycleLoop {
     /// Returns an error if queue continuations cannot be authenticated.
     pub fn campaign_network_queues_empty(&self) -> Result<bool, SchedulerError> {
         Ok(self
+            .authority
             .inner
             .network_output_interceptor()
             .active_queue_evidence()?
@@ -238,17 +250,11 @@ impl ProductionVmLifecycleLoop {
         boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
     ) -> Result<ProductionExactCheckpointClosure, SchedulerError> {
         boundary()?;
-        if let Some(refusal) = self.exact_checkpoint_refusal()? {
-            return Err(SchedulerError::BoundaryViolation {
-                message: format!(
-                    "production lifecycle is not at an exact checkpoint-ready boundary: {refusal}"
-                ),
-            });
-        }
+        self.settle(SettlePurpose::ExactCheckpoint)?;
         boundary()?;
-        let configuration = self.inner.loop_impl().configuration().clone();
+        let configuration = self.authority.inner.loop_impl().configuration().clone();
         let identity = if matches!(
-            self.checkpoint_terminal_cause,
+            self.arena.checkpoint_terminal_cause,
             Some(CheckpointTerminalCause::Failed(_))
         ) {
             // A previous Snapshot may share this configuration but predate
@@ -260,8 +266,8 @@ impl ProductionVmLifecycleLoop {
         boundary()?;
         let mut boundary_error = None;
         let closure = checkpoint_store::open_exact_checkpoint_closure_with_boundary(
-            &self.config.run_state_root,
-            &self.source,
+            &self.inputs.config.run_state_root,
+            &self.inputs.source,
             identity,
             &mut || match boundary() {
                 Ok(()) => Ok(()),
@@ -296,13 +302,14 @@ impl ProductionVmLifecycleLoop {
     pub fn fault_evidence_snapshot(
         &self,
     ) -> Result<ProductionFaultEvidenceSnapshot, SchedulerError> {
-        let frontier = self.inner.loop_impl().frontier();
-        let runtime = self
-            .fault_runtime
-            .lock()
-            .map_err(|_| SchedulerError::BoundaryViolation {
-                message: String::from("production fault runtime lock is poisoned"),
-            })?;
+        let frontier = self.authority.inner.loop_impl().frontier();
+        let runtime =
+            self.arena
+                .fault_runtime
+                .lock()
+                .map_err(|_| SchedulerError::BoundaryViolation {
+                    message: String::from("production fault runtime lock is poisoned"),
+                })?;
         let resolved_effect_trace = match runtime
             .recorded_trace(crucible_engine::model::FaultReplayMode::RecomputedCause)
         {
@@ -331,7 +338,7 @@ impl ProductionVmLifecycleLoop {
         let emitted_events = runtime.emitted_events().to_vec();
         drop(runtime);
 
-        let network = self.inner.network_output_interceptor();
+        let network = self.authority.inner.network_output_interceptor();
         let resolved_effect_trace = super::network_faults::trace_with_campaign_network_records(
             resolved_effect_trace,
             network.campaign_effect_records(),
@@ -345,6 +352,7 @@ impl ProductionVmLifecycleLoop {
             crucible_engine::model::FaultReplayMode::LockedEffect,
         )?;
         let network_outages = self
+            .authority
             .inner
             .network_output_interceptor()
             .active_outages(frontier.ticks)?
@@ -357,16 +365,18 @@ impl ProductionVmLifecycleLoop {
             )
             .collect();
         let network_queues = self
+            .authority
             .inner
             .network_output_interceptor()
             .active_queue_evidence()?;
-        let devices = self
-            .block_devices
-            .lock()
-            .map_err(|_| SchedulerError::BoundaryViolation {
-                message: String::from("production block-device map lock is poisoned"),
-            })?;
-        let mut block_devices = Vec::with_capacity(devices.len() + self.failed_host_io.len());
+        let devices =
+            self.authority
+                .block_devices
+                .lock()
+                .map_err(|_| SchedulerError::BoundaryViolation {
+                    message: String::from("production block-device map lock is poisoned"),
+                })?;
+        let mut block_devices = Vec::with_capacity(devices.len() + self.arena.failed_host_io.len());
         for (device, handle) in devices.iter() {
             let (volatile_entries, volatile_entries_digest) = handle
                 .volatile_cache_evidence()
@@ -407,19 +417,18 @@ impl ProductionVmLifecycleLoop {
         }
         drop(devices);
 
-        for (node, failed) in &self.failed_host_io {
+        for (node, failed) in &self.arena.failed_host_io {
             let Some(block) = failed.host_io.block() else {
                 continue;
             };
-            let binding =
-                self.block_bindings
-                    .get(node)
-                    .ok_or_else(|| SchedulerError::BoundaryViolation {
-                        message: format!(
-                            "failed node `{}` retains block continuation without a World binding",
-                            node.name
-                        ),
-                    })?;
+            let binding = self.inputs.block_bindings.get(node).ok_or_else(|| {
+                SchedulerError::BoundaryViolation {
+                    message: format!(
+                        "failed node `{}` retains block continuation without a World binding",
+                        node.name
+                    ),
+                }
+            })?;
             let device =
                 block
                     .storage_device()
@@ -491,6 +500,7 @@ impl ProductionVmLifecycleLoop {
         block_devices.sort_by_key(|evidence| evidence.device);
 
         let nodes = self
+            .inputs
             .source
             .world()
             .vm_nodes()
@@ -517,7 +527,7 @@ impl ProductionVmLifecycleLoop {
     /// ordinary quanta until this count reaches zero.
     #[must_use]
     pub fn pending_network_output_count(&self) -> usize {
-        self.inner.pending_network_output_count()
+        self.authority.inner.pending_network_output_count()
     }
 
     pub(super) fn reposition_debug_world(
@@ -533,6 +543,7 @@ impl ProductionVmLifecycleLoop {
             });
         }
         let attach = self
+            .authority
             .debug_attach
             .as_ref()
             .ok_or_else(|| SchedulerError::BoundaryViolation {
@@ -559,13 +570,14 @@ impl ProductionVmLifecycleLoop {
                 ),
             });
         }
-        if self.inner.loop_impl().configuration().id() != request.current_configuration {
+        if self.authority.inner.loop_impl().configuration().id() != request.current_configuration {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from("debug runtime replacement current configuration is stale"),
             });
         }
 
         let target_evidence = self
+            .caches
             .debug_runtime_evidence
             .iter()
             .find(|evidence| evidence.matches_target(&request))
@@ -580,7 +592,12 @@ impl ProductionVmLifecycleLoop {
 
         let mut candidate = self.replay_debug_candidate(&request)?;
         if let Some(target_icount) = request.target_node_icount {
-            let landed_icount = candidate.inner.backend().node_now(&request.node)?.ticks;
+            let landed_icount = candidate
+                .authority
+                .inner
+                .backend()
+                .node_now(&request.node)?
+                .ticks;
             if landed_icount != target_icount.retired {
                 let _ = candidate.shutdown();
                 return Err(SchedulerError::BoundaryViolation {
@@ -599,6 +616,7 @@ impl ProductionVmLifecycleLoop {
             return Err(error);
         }
         let candidate_path = candidate
+            .authority
             .debug_backend_paths
             .get(&request.node)
             .cloned()
@@ -617,6 +635,7 @@ impl ProductionVmLifecycleLoop {
         })?;
 
         let promotion = self
+            .authority
             .debug_gateway
             .as_mut()
             .ok_or_else(|| SchedulerError::BoundaryViolation {
@@ -627,8 +646,8 @@ impl ProductionVmLifecycleLoop {
             Ok(generation) => generation,
             Err(error) => {
                 if error.promotion_requires_gateway_teardown() {
-                    self.debug_gateway_teardown_required = true;
-                    self.indeterminate_debug_candidate = Some(Box::new(candidate));
+                    self.authority.debug_gateway_teardown_required = true;
+                    self.authority.indeterminate_debug_candidate = Some(Box::new(candidate));
                     let teardown = self.reconcile_indeterminate_debug_ownership();
                     return Err(SchedulerError::BoundaryViolation {
                         message: format!(
@@ -649,9 +668,9 @@ impl ProductionVmLifecycleLoop {
 
         let mut refreshed_attach = attach;
         refreshed_attach.qemu_endpoint = candidate_path.to_string_lossy().into_owned();
-        candidate.debug_attach = Some(refreshed_attach);
-        candidate.debug_gateway = self.debug_gateway.take();
-        candidate.debug_runtime_evidence = self.debug_runtime_evidence.clone();
+        candidate.authority.debug_attach = Some(refreshed_attach);
+        candidate.authority.debug_gateway = self.authority.debug_gateway.take();
+        candidate.caches.debug_runtime_evidence = self.caches.debug_runtime_evidence.clone();
         let mut previous = std::mem::replace(self, candidate);
         let retired_world_cleanup = match previous.shutdown() {
             Ok(_) => DebugRetiredWorldCleanup::Reaped,
@@ -676,13 +695,13 @@ impl ProductionVmLifecycleLoop {
         let candidates = select_nearest_published_debug_checkpoint_candidates(
             &request.target,
             request.restore_checkpoint,
-            &self.checkpoint_targets,
+            &self.caches.checkpoint_targets,
         );
         for (_config_id, closure_id) in candidates {
             let Ok(checkpoint_set) = load_exact_checkpoint_set(
-                &self.config.run_state_root,
-                &self.scenario,
-                &self.source,
+                &self.inputs.config.run_state_root,
+                &self.inputs.scenario,
+                &self.inputs.source,
                 closure_id,
             ) else {
                 continue;
@@ -704,16 +723,18 @@ impl ProductionVmLifecycleLoop {
         &self,
         request: &DebugRuntimeRepositionRequest,
     ) -> Result<ProductionVmLifecycleLoop, SchedulerError> {
-        let replay_config = self.config.clone();
+        let replay_config = self.inputs.config.clone();
         let restore_checkpoint = self.select_nearest_debug_restore_checkpoint(request)?;
-        let replay_launcher = self.node_launcher.replay_candidate().map_err(|error| {
-            SchedulerError::BoundaryViolation {
+        let replay_launcher = self
+            .authority
+            .node_launcher
+            .replay_candidate()
+            .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("admit whole-world debug replay launch authority: {error}"),
-            }
-        })?;
+            })?;
         let mut replay = build_production_vm_lifecycle_loop_with_restore(
-            &self.scenario,
-            &self.source,
+            &self.inputs.scenario,
+            &self.inputs.source,
             &replay_config,
             restore_checkpoint,
             replay_launcher,
@@ -723,8 +744,8 @@ impl ProductionVmLifecycleLoop {
             message: format!("construct whole-world debug replay candidate: {error}"),
         })?;
         let target = &request.target;
-        let controls = self.recorded_controls.clone();
-        let mut configuration = replay.inner.loop_impl().configuration().clone();
+        let controls = self.arena.recorded_controls.clone();
+        let mut configuration = replay.authority.inner.loop_impl().configuration().clone();
         let mut control_index = controls
             .iter()
             .take_while(|recorded| {
@@ -732,11 +753,16 @@ impl ProductionVmLifecycleLoop {
             })
             .count();
         let max_quanta =
-            replay_config.maximum_scheduler_quanta(self.source.world().vm_nodes().len());
+            replay_config.maximum_scheduler_quanta(self.inputs.source.world().vm_nodes().len());
         for _ in 0..=max_quanta {
             if let Some(target_icount) = request.target_node_icount {
                 if configuration == *target {
-                    let current_icount = replay.inner.backend().node_now(&request.node)?.ticks;
+                    let current_icount = replay
+                        .authority
+                        .inner
+                        .backend()
+                        .node_now(&request.node)?
+                        .ticks;
                     if current_icount == target_icount.retired {
                         return Ok(replay);
                     }
@@ -749,7 +775,7 @@ impl ProductionVmLifecycleLoop {
                             ),
                         });
                     }
-                    if let Err(error) = replay.inner.backend_mut().step_node_to(
+                    if let Err(error) = replay.authority.inner.backend_mut().step_node_to(
                         &request.node,
                         VirtualTime {
                             ticks: target_icount.retired,
@@ -758,7 +784,12 @@ impl ProductionVmLifecycleLoop {
                         let _ = replay.shutdown();
                         return Err(SchedulerError::Backend(error));
                     }
-                    let landed_icount = replay.inner.backend().node_now(&request.node)?.ticks;
+                    let landed_icount = replay
+                        .authority
+                        .inner
+                        .backend()
+                        .node_now(&request.node)?
+                        .ticks;
                     if landed_icount != target_icount.retired {
                         let _ = replay.shutdown();
                         return Err(SchedulerError::BoundaryViolation {
@@ -803,7 +834,7 @@ impl ProductionVmLifecycleLoop {
                 Some(recorded) if recorded.configuration == configuration => {
                     let mut observed = BTreeMap::new();
                     for node in recorded.node_times.keys() {
-                        if replay.inner.backend().node_now(node).is_err() {
+                        if replay.authority.inner.backend().node_now(node).is_err() {
                             let _ = replay.shutdown();
                             return Err(SchedulerError::BoundaryViolation {
                                 message: format!(
@@ -812,7 +843,12 @@ impl ProductionVmLifecycleLoop {
                                 ),
                             });
                         }
-                        let at = match replay.inner.loop_impl().scheduler_time_for_node(node) {
+                        let at = match replay
+                            .authority
+                            .inner
+                            .loop_impl()
+                            .scheduler_time_for_node(node)
+                        {
                             Ok(at) => at,
                             Err(error) => {
                                 let _ = replay.shutdown();
@@ -871,17 +907,16 @@ impl ProductionVmLifecycleLoop {
     }
 
     pub(super) fn reconcile_indeterminate_debug_ownership(&mut self) -> Result<(), SchedulerError> {
-        if !self.debug_gateway_teardown_required {
+        if !self.authority.debug_gateway_teardown_required {
             return Ok(());
         }
-        let gateway =
-            self.debug_gateway
-                .as_mut()
-                .ok_or_else(|| SchedulerError::BoundaryViolation {
-                    message: String::from(
-                        "debug gateway teardown is required but its process handle is unavailable",
-                    ),
-                })?;
+        let gateway = self.authority.debug_gateway.as_mut().ok_or_else(|| {
+            SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "debug gateway teardown is required but its process handle is unavailable",
+                ),
+            }
+        })?;
         gateway
             .terminate()
             .map_err(|error| SchedulerError::BoundaryViolation {
@@ -889,12 +924,12 @@ impl ProductionVmLifecycleLoop {
                     "debug gateway ownership remains indeterminate; candidate runtime retained: {error}"
                 ),
             })?;
-        self.debug_gateway = None;
-        self.debug_attach = None;
-        self.debug_gateway_teardown_required = false;
-        if let Some(mut candidate) = self.indeterminate_debug_candidate.take() {
-            candidate.debug_gateway = None;
-            candidate.debug_attach = None;
+        self.authority.debug_gateway = None;
+        self.authority.debug_attach = None;
+        self.authority.debug_gateway_teardown_required = false;
+        if let Some(mut candidate) = self.authority.indeterminate_debug_candidate.take() {
+            candidate.authority.debug_gateway = None;
+            candidate.authority.debug_attach = None;
             candidate
                 .shutdown()
                 .map_err(|error| SchedulerError::BoundaryViolation {
@@ -907,10 +942,11 @@ impl ProductionVmLifecycleLoop {
     }
 
     pub(super) fn capture_debug_runtime_evidence(&mut self) -> Result<(), SchedulerError> {
-        if self.config.debug.is_none() {
+        if self.inputs.config.debug.is_none() {
             return Ok(());
         }
         let nodes = self
+            .inputs
             .source
             .world()
             .vm_nodes()
@@ -924,21 +960,31 @@ impl ProductionVmLifecycleLoop {
         let mut sampled_nodes = Vec::with_capacity(nodes.len());
         let mut first_metadata_error = None;
         for node in &nodes {
-            let now = match self.inner.backend().node_now(node) {
+            let now = match self.authority.inner.backend().node_now(node) {
                 Ok(now) => now,
                 Err(error) => {
                     first_metadata_error = Some(SchedulerError::Backend(error));
                     break;
                 }
             };
-            let scheduler_time = match self.inner.loop_impl().scheduler_time_for_node(node) {
+            let scheduler_time = match self
+                .authority
+                .inner
+                .loop_impl()
+                .scheduler_time_for_node(node)
+            {
                 Ok(time) => time,
                 Err(error) => {
                     first_metadata_error = Some(error);
                     break;
                 }
             };
-            if let Err(error) = self.inner.backend().validate_fingerprint_node(node) {
+            if let Err(error) = self
+                .authority
+                .inner
+                .backend()
+                .validate_fingerprint_node(node)
+            {
                 first_metadata_error = Some(SchedulerError::Backend(error));
                 break;
             }
@@ -949,9 +995,10 @@ impl ProductionVmLifecycleLoop {
         }
         let maximum_host_workers = sampled_nodes
             .len()
-            .min(self.config.maximum_host_workers)
+            .min(self.inputs.config.maximum_host_workers)
             .max(1);
         let fingerprints = self
+            .authority
             .inner
             .backend_mut()
             .fingerprints_at_boundary(&sampled_nodes, maximum_host_workers)?;
@@ -959,9 +1006,13 @@ impl ProductionVmLifecycleLoop {
             return Err(error);
         }
         let evidence = ProductionVmDebugRuntimeEvidence {
-            configuration: self.inner.loop_impl().configuration().id(),
-            event_log: self.inner.loop_impl().event_log_offset(),
-            scheduler: self.inner.loop_impl().materialized_scheduler_state(),
+            configuration: self.authority.inner.loop_impl().configuration().id(),
+            event_log: self.authority.inner.loop_impl().event_log_offset(),
+            scheduler: self
+                .authority
+                .inner
+                .loop_impl()
+                .materialized_scheduler_state(),
             node_icounts,
             node_times,
             fingerprints,
@@ -969,11 +1020,12 @@ impl ProductionVmLifecycleLoop {
             runtime: None,
         };
         if self
+            .caches
             .debug_runtime_evidence
             .last()
             .is_none_or(|last| !last.same_sample(&evidence))
         {
-            self.debug_runtime_evidence.push(evidence);
+            self.caches.debug_runtime_evidence.push(evidence);
         }
         Ok(())
     }
@@ -983,7 +1035,7 @@ impl ProductionVmLifecycleLoop {
         configuration: &Configuration,
         runtime: &RuntimeState,
     ) -> Result<RuntimeState, SchedulerError> {
-        if self.config.debug.is_none() {
+        if self.inputs.config.debug.is_none() {
             return Ok(runtime.clone());
         }
         let reduced = crucible_engine::reduce(&configuration.def, &configuration.schedule)
@@ -991,6 +1043,7 @@ impl ProductionVmLifecycleLoop {
                 message: format!("reduce graph runtime before debugger evidence binding: {error}"),
             })?;
         let latest_index = self
+            .caches
             .debug_runtime_evidence
             .len()
             .checked_sub(1)
@@ -999,10 +1052,10 @@ impl ProductionVmLifecycleLoop {
                     "production debugger runtime has no sampled boundary evidence to bind",
                 ),
             })?;
-        let evidence = &self.debug_runtime_evidence[latest_index];
+        let evidence = &self.caches.debug_runtime_evidence[latest_index];
         evidence.validate_graph_runtime(configuration.id(), reduced.id, runtime)?;
         let bound_runtime = evidence.bind_graph_runtime(runtime);
-        let evidence = &mut self.debug_runtime_evidence[latest_index];
+        let evidence = &mut self.caches.debug_runtime_evidence[latest_index];
         if !evidence.graph_runtimes.contains(runtime) {
             evidence.graph_runtimes.push(runtime.clone());
         }
@@ -1014,10 +1067,11 @@ impl ProductionVmLifecycleLoop {
         &self,
         runtime: &RuntimeState,
     ) -> Result<RuntimeState, SchedulerError> {
-        if self.config.debug.is_none() {
+        if self.inputs.config.debug.is_none() {
             return Ok(runtime.clone());
         }
         let evidence = self
+            .caches
             .debug_runtime_evidence
             .iter()
             .rev()
@@ -1043,14 +1097,14 @@ impl ProductionVmLifecycleLoop {
         runtime: &RuntimeState,
     ) -> Result<RuntimeState, SchedulerError> {
         let evidence = match coordinate {
-            crucible_engine::DebugCoordinate::EventSequence(sequence) => self
+            crucible_engine::DebugCoordinate::EventSequence(sequence) => self.caches
                 .debug_runtime_evidence
                 .iter()
                 .filter(|evidence| {
                     evidence.matches_graph_runtime(runtime) && evidence.runtime.is_some()
                 })
                 .find(|evidence| evidence.event_log.events > *sequence),
-            crucible_engine::DebugCoordinate::VirtualTime(time) => self
+            crucible_engine::DebugCoordinate::VirtualTime(time) => self.caches
                 .debug_runtime_evidence
                 .iter()
                 .rev()
@@ -1058,7 +1112,7 @@ impl ProductionVmLifecycleLoop {
                     evidence.matches_graph_runtime(runtime) && evidence.runtime.is_some()
                 })
                 .find(|evidence| evidence.scheduler_frontier(*time) <= *time),
-            crucible_engine::DebugCoordinate::NodeIcount { node, icount } => self
+            crucible_engine::DebugCoordinate::NodeIcount { node, icount } => self.caches
                 .debug_runtime_evidence
                 .iter()
                 .rev()
@@ -1072,12 +1126,12 @@ impl ProductionVmLifecycleLoop {
                         .is_some_and(|observed| observed <= icount)
                 }),
             crucible_engine::DebugCoordinate::Configuration(_)
-            | crucible_engine::DebugCoordinate::Checkpoint(_) => self
+            | crucible_engine::DebugCoordinate::Checkpoint(_) => self.caches
                 .debug_runtime_evidence
                 .iter()
                 .find(|evidence| evidence.runtime.as_ref() == Some(runtime))
                 .or_else(|| {
-                    self.debug_runtime_evidence.iter().rev().find(|evidence| {
+                    self.caches.debug_runtime_evidence.iter().rev().find(|evidence| {
                         evidence.matches_graph_runtime(runtime) && evidence.runtime.is_some()
                     })
                 }),
@@ -1110,6 +1164,7 @@ impl ProductionVmLifecycleLoop {
         graph_fallback: VirtualTime,
     ) -> Result<VirtualTime, SchedulerError> {
         let evidence = self
+            .caches
             .debug_runtime_evidence
             .iter()
             .find(|evidence| evidence.runtime.as_ref() == Some(runtime))
@@ -1125,20 +1180,21 @@ impl ProductionVmLifecycleLoop {
     pub(super) fn settle_genesis_entrypoints(
         &mut self,
     ) -> Result<Option<SchedulerEventLogAppend>, SchedulerError> {
-        if !self.initial_lifecycle_observations_pending {
+        if !self.arena.initial_lifecycle_observations_pending {
             return Ok(None);
         }
         // Initial node-state and fault observations turn the prefix into an
         // event boundary. Entrypoints must run first; conditional events still
         // wait for the ordinary pass over those initial observations.
         let entrypoints = EventGraph::new_for_world(
-            self.trigger_graph
+            self.caches
+                .trigger_graph
                 .events()
                 .iter()
                 .filter(|event| event.trigger.is_none())
                 .cloned()
                 .collect(),
-            &self.trigger_world,
+            &self.inputs.trigger_world,
         )
         .map_err(|error| SchedulerError::BoundaryViolation {
             message: format!("isolate initial trigger entrypoints: {error}"),
@@ -1146,7 +1202,7 @@ impl ProductionVmLifecycleLoop {
         if entrypoints.events().is_empty() {
             return Ok(None);
         }
-        let scheduler = self.inner.loop_impl();
+        let scheduler = self.authority.inner.loop_impl();
         let prefix = scheduler.condition_event_log_prefix();
         if prefix.point().kind() != crucible_engine::EventEvaluationKind::Genesis {
             return Err(SchedulerError::BoundaryViolation {
@@ -1156,14 +1212,19 @@ impl ProductionVmLifecycleLoop {
         let mut pass = ConditionEvaluationPass::from_log_prefix_ref(prefix, no_named_trigger_leaf)
             .with_timer_fires(scheduler.trigger_actions().armed_timers.clone())
             .with_scheduler_quiescence(scheduler.quiescence()?)
-            .with_world_white_box_policies(&self.trigger_world);
-        let firings = pass.evaluate_event_graph(&entrypoints, &mut self.trigger_state);
+            .with_world_white_box_policies(&self.inputs.trigger_world);
+        let firings = pass.evaluate_event_graph(&entrypoints, &mut self.arena.trigger_state);
         if firings.is_empty() {
             return Ok(None);
         }
-        merge_terminal_verdict(&mut self.terminal_verdict, &firings);
-        let append = self.inner.loop_impl_mut().apply_trigger_firings(&firings)?;
-        self.inner
+        merge_terminal_verdict(&mut self.arena.terminal_verdict, &firings);
+        let append = self
+            .authority
+            .inner
+            .loop_impl_mut()
+            .apply_trigger_firings(&firings)?;
+        self.authority
+            .inner
             .loop_impl_mut()
             .apply_queued_topology_changes_at_boundary()?;
         Ok(Some(append))
@@ -1173,22 +1234,23 @@ impl ProductionVmLifecycleLoop {
         &mut self,
     ) -> Result<Vec<SchedulerEventLogAppend>, SchedulerError> {
         let mut appends = Vec::new();
-        if self.initial_lifecycle_observations_pending {
-            let at = self.inner.loop_impl().frontier();
-            let initial_events = initial_node_state_events(&self.source, at);
+        if self.arena.initial_lifecycle_observations_pending {
+            let at = self.authority.inner.loop_impl().frontier();
+            let initial_events = initial_node_state_events(&self.inputs.source, at);
             appends.push(
-                self.inner
+                self.authority
+                    .inner
                     .loop_impl_mut()
                     .append_observable_events(initial_events)?,
             );
-            self.initial_lifecycle_observations_pending = false;
+            self.arena.initial_lifecycle_observations_pending = false;
         }
         for _ in 0..MAX_TRIGGER_SETTLE_BATCHES {
             // Rebuild this derived horizon from restored/settled authority before
             // quiescence evaluation. In particular, a consumed deadline must not
             // remain a stale blocker, and a newly armed timer must cap the next RUN.
-            let scheduler = self.inner.loop_impl();
-            let (wakeup, activation) = if self.terminal_verdict.is_some() {
+            let scheduler = self.authority.inner.loop_impl();
+            let (wakeup, activation) = if self.arena.terminal_verdict.is_some() {
                 let target = self.terminal_settlement_target().ok_or_else(|| {
                     SchedulerError::BoundaryViolation {
                         message: String::from(
@@ -1202,27 +1264,31 @@ impl ProductionVmLifecycleLoop {
                 // point until earlier network outputs are committed.
                 (wakeup, None)
             } else {
-                let wakeup = self.trigger_state.next_evaluation_deadline(
-                    &self.trigger_graph,
+                let wakeup = self.arena.trigger_state.next_evaluation_deadline(
+                    &self.caches.trigger_graph,
                     &scheduler.trigger_actions().armed_timers,
                     scheduler.frontier(),
                 )?;
-                let activation = self.trigger_state.next_activation_deadline(
-                    &self.trigger_graph,
+                let activation = self.arena.trigger_state.next_activation_deadline(
+                    &self.caches.trigger_graph,
                     &scheduler.trigger_actions().armed_timers,
                     scheduler.frontier(),
                 )?;
                 (wakeup, activation)
             };
-            self.inner
+            self.authority
+                .inner
                 .loop_impl_mut()
                 .set_trigger_wakeup(wakeup, activation)?;
-            if self.terminal_verdict.is_some() {
+            if self.arena.terminal_verdict.is_some() {
                 return Ok(appends);
             }
-            let assertion_outcomes = self.assertion_evaluator.observe_prefix(
-                self.inner.loop_impl().condition_event_log_prefix(),
-                &mut self.assertion_oracle,
+            let assertion_outcomes = self.arena.assertion_evaluator.observe_prefix(
+                self.authority
+                    .inner
+                    .loop_impl()
+                    .condition_event_log_prefix(),
+                &mut self.caches.assertion_oracle,
             );
             let assertion_events = assertion_outcomes
                 .iter()
@@ -1231,33 +1297,39 @@ impl ProductionVmLifecycleLoop {
             let assertions_changed = !assertion_events.is_empty();
             if assertions_changed {
                 appends.push(
-                    self.inner
+                    self.authority
+                        .inner
                         .loop_impl_mut()
                         .append_observable_events(assertion_events)?,
                 );
             }
 
-            let scheduler = self.inner.loop_impl();
+            let scheduler = self.authority.inner.loop_impl();
             let mut pass = ConditionEvaluationPass::from_log_prefix_ref(
                 scheduler.condition_event_log_prefix(),
                 no_named_trigger_leaf,
             )
             .with_timer_fires(scheduler.trigger_actions().armed_timers.clone())
             .with_scheduler_quiescence(scheduler.quiescence()?)
-            .with_world_white_box_policies(&self.trigger_world);
+            .with_world_white_box_policies(&self.inputs.trigger_world);
             let firings = pass.evaluate_event_graph_at_frontier(
-                &self.trigger_graph,
-                &mut self.trigger_state,
+                &self.caches.trigger_graph,
+                &mut self.arena.trigger_state,
                 scheduler.frontier(),
             );
             if firings.is_empty() && !assertions_changed {
                 return Ok(appends);
             }
             if !firings.is_empty() {
-                merge_terminal_verdict(&mut self.terminal_verdict, &firings);
-                let append = self.inner.loop_impl_mut().apply_trigger_firings(&firings)?;
+                merge_terminal_verdict(&mut self.arena.terminal_verdict, &firings);
+                let append = self
+                    .authority
+                    .inner
+                    .loop_impl_mut()
+                    .apply_trigger_firings(&firings)?;
                 appends.push(append);
-                self.inner
+                self.authority
+                    .inner
                     .loop_impl_mut()
                     .apply_queued_topology_changes_at_boundary()?;
             }

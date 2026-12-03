@@ -54,6 +54,15 @@ pub struct NinepVisibilityUpdate {
     pub data_lag_nanos: u64,
 }
 
+/// Folded per-path residue for committed updates strictly below the compaction floor.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompactedPathResidue {
+    /// Newest committed object version folded below the compaction floor.
+    pub latest: NinepObjectVersion,
+    /// Newest non-deleted data bytes folded below the compaction floor.
+    pub latest_live_data: Vec<u8>,
+}
+
 /// Checkpointed committed-versus-visible 9p object continuation.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NinepVisibilityState {
@@ -62,6 +71,12 @@ pub struct NinepVisibilityState {
     session_data_frontiers: BTreeMap<u64, u64>,
     updates: BTreeMap<u64, NinepVisibilityUpdate>,
     identities: BTreeMap<[u8; 32], u64>,
+    #[serde(default)]
+    compaction_floor: u64,
+    #[serde(default)]
+    compacted_residue: BTreeMap<String, CompactedPathResidue>,
+    #[serde(default)]
+    compacted_identities: BTreeMap<u64, [u8; 32]>,
 }
 
 /// Layered visibility result for one canonical absolute path.
@@ -88,10 +103,74 @@ impl NinepVisibilityState {
         self.session_metadata_frontiers.contains_key(&session)
     }
 
-    /// Returns the number of retained committed object versions.
+    /// Returns the number of live (uncompacted) committed object versions.
     #[must_use]
     pub fn object_version_count(&self) -> usize {
         self.updates.len()
+    }
+
+    /// Returns the exclusive sequence floor below which updates have been
+    /// folded into per-path residue.
+    #[must_use]
+    pub const fn compaction_floor(&self) -> u64 {
+        self.compaction_floor
+    }
+
+    /// Retires all retained session frontiers other than `active_session`.
+    pub fn retire_sessions_except(&mut self, active_session: u64) {
+        self.session_metadata_frontiers
+            .retain(|session, _| *session == active_session);
+        self.session_data_frontiers
+            .retain(|session, _| *session == active_session);
+    }
+
+    /// Folds universally visible updates strictly below every retained session's
+    /// data frontier into bounded per-path residue, returning the number of
+    /// updates compacted.
+    pub fn compact(&mut self) -> usize {
+        let Some(&min_data_frontier) = self.session_data_frontiers.values().min() else {
+            return 0;
+        };
+        if min_data_frontier <= self.compaction_floor {
+            return 0;
+        }
+        let mut target_floor = self.compaction_floor;
+        for seq in self.compaction_floor..min_data_frontier {
+            let Some(update) = self.updates.get(&seq) else {
+                break;
+            };
+            let writer_immediate = update.policy.scope == NinepVisibilityScope::WriterImmediate;
+            let lagged_event = matches!(update.release, NinepVisibilityRelease::OnEvent(_))
+                && update.data_lag_nanos > 0;
+            if writer_immediate || lagged_event {
+                break;
+            }
+            target_floor = seq.saturating_add(1);
+        }
+        if target_floor <= self.compaction_floor {
+            return 0;
+        }
+        let mut compacted = 0usize;
+        for seq in self.compaction_floor..target_floor {
+            if let Some(update) = self.updates.remove(&seq) {
+                self.compacted_identities
+                    .insert(seq, visibility_update_digest(&update));
+                let entry = self
+                    .compacted_residue
+                    .entry(update.object.path.clone())
+                    .or_insert_with(|| CompactedPathResidue {
+                        latest: update.object.clone(),
+                        latest_live_data: Vec::new(),
+                    });
+                if !update.object.deleted {
+                    entry.latest_live_data = update.object.data.clone();
+                }
+                entry.latest = update.object;
+                compacted += 1;
+            }
+        }
+        self.compaction_floor = target_floor;
+        compacted
     }
 
     /// Returns whether an authenticated update identity is already committed.
@@ -135,14 +214,34 @@ impl NinepVisibilityState {
     /// Returns [`DeviceError`] when retained state is non-canonical or internally
     /// inconsistent.
     pub fn validate(&self) -> Result<(), DeviceError> {
+        let expected_live = self
+            .next_sequence
+            .checked_sub(self.compaction_floor)
+            .ok_or(DeviceError::InvalidNinepFaultDirective {
+                reason: "9p visibility compaction floor exceeds next sequence",
+            })?;
         if self.updates.len() > HARD_NINEP_OBJECT_VERSIONS
-            || self.updates.len() != self.identities.len()
-            || self.next_sequence != u64::try_from(self.updates.len()).unwrap_or(u64::MAX)
-            || self.updates.keys().copied().ne(0..self.next_sequence)
+            || u64::try_from(self.updates.len()).unwrap_or(u64::MAX) != expected_live
+            || u64::try_from(self.identities.len()).unwrap_or(u64::MAX) != self.next_sequence
+            || u64::try_from(self.compacted_identities.len()).unwrap_or(u64::MAX)
+                != self.compaction_floor
+            || self
+                .updates
+                .keys()
+                .copied()
+                .ne(self.compaction_floor..self.next_sequence)
         {
             return Err(DeviceError::InvalidNinepFaultDirective {
                 reason: "9p visibility checkpoint indexes are inconsistent",
             });
+        }
+        for (path, residue) in &self.compacted_residue {
+            residue.latest.validate()?;
+            if residue.latest.path != *path {
+                return Err(DeviceError::InvalidNinepFaultDirective {
+                    reason: "9p visibility compacted residue path mismatch",
+                });
+            }
         }
         for (sequence, update) in &self.updates {
             update.object.validate()?;
@@ -197,22 +296,38 @@ impl NinepVisibilityState {
             });
         }
         if let Some(sequence) = self.identities.get(&update_id).copied() {
-            let existing =
-                self.updates
-                    .get(&sequence)
-                    .ok_or(DeviceError::InvalidNinepFaultDirective {
-                        reason: "9p visibility identity index is inconsistent",
-                    })?;
-            if existing.object == object
-                && existing.policy == policy
-                && existing.release == release
-                && existing.writer_session == writer_session
-                && existing.data_lag_nanos == data_lag_nanos
-            {
-                return Ok(sequence);
+            if let Some(existing) = self.updates.get(&sequence) {
+                if existing.object == object
+                    && existing.policy == policy
+                    && existing.release == release
+                    && existing.writer_session == writer_session
+                    && existing.data_lag_nanos == data_lag_nanos
+                {
+                    return Ok(sequence);
+                }
+                return Err(DeviceError::InvalidNinepFaultDirective {
+                    reason: "9p visibility update identity was reused",
+                });
+            }
+            if let Some(&expected_digest) = self.compacted_identities.get(&sequence) {
+                let candidate = NinepVisibilityUpdate {
+                    update_id,
+                    sequence,
+                    object,
+                    policy,
+                    release,
+                    writer_session,
+                    data_lag_nanos,
+                };
+                if visibility_update_digest(&candidate) == expected_digest {
+                    return Ok(sequence);
+                }
+                return Err(DeviceError::InvalidNinepFaultDirective {
+                    reason: "9p visibility update identity was reused",
+                });
             }
             return Err(DeviceError::InvalidNinepFaultDirective {
-                reason: "9p visibility update identity was reused",
+                reason: "9p visibility identity index is inconsistent",
             });
         }
         if self.updates.len() == HARD_NINEP_OBJECT_VERSIONS {
@@ -264,11 +379,16 @@ impl NinepVisibilityState {
         now_tick: u64,
         observed_events: &BTreeMap<[u8; 32], u64>,
     ) -> Result<(u64, u64), DeviceError> {
+        // Fold updates strictly below the previously observed data frontiers so
+        // callers reading `updates_between(before, after)` still see every
+        // transition produced by this call while resident history stays bounded.
+        let _ = self.compact();
         let mut metadata = self
             .session_metadata_frontiers
             .get(&session)
             .copied()
-            .unwrap_or_default();
+            .unwrap_or(self.compaction_floor)
+            .max(self.compaction_floor);
         while metadata < self.next_sequence {
             let update =
                 self.updates
@@ -290,7 +410,8 @@ impl NinepVisibilityState {
             .session_data_frontiers
             .get(&session)
             .copied()
-            .unwrap_or_default();
+            .unwrap_or(self.compaction_floor)
+            .max(self.compaction_floor);
         while data < self.next_sequence {
             let update =
                 self.updates
@@ -348,12 +469,15 @@ impl NinepVisibilityState {
         }) {
             return NinepVisibilityLookup::Deleted;
         }
-        let Some(metadata) = self
+        let live_metadata = self
             .updates
             .range(..metadata_frontier)
             .rev()
-            .find_map(|(_, update)| (update.object.path == path).then_some(&update.object))
-        else {
+            .find_map(|(_, update)| (update.object.path == path).then_some(&update.object));
+        let residue = (metadata_frontier >= self.compaction_floor)
+            .then(|| self.compacted_residue.get(path))
+            .flatten();
+        let Some(metadata) = live_metadata.or_else(|| residue.map(|entry| &entry.latest)) else {
             return NinepVisibilityLookup::Base;
         };
         if metadata.deleted {
@@ -364,13 +488,20 @@ impl NinepVisibilityState {
             .get(&session)
             .copied()
             .unwrap_or_default();
-        let data = self
+        let live_data = self
             .updates
             .range(..data_frontier)
             .rev()
             .find_map(|(_, update)| {
                 (update.object.path == path && !update.object.deleted)
                     .then_some(update.object.data.clone())
+            });
+        let data = live_data
+            .or_else(|| {
+                (data_frontier >= self.compaction_floor)
+                    .then(|| self.compacted_residue.get(path))
+                    .flatten()
+                    .map(|entry| entry.latest_live_data.clone())
             })
             .unwrap_or_default();
         let mut visible = metadata.clone();
@@ -426,5 +557,174 @@ fn release_coordinate(
         NinepVisibilityRelease::AtNanos(deadline) => Ok(Some(crate::ns_to_tick(deadline)?)),
         NinepVisibilityRelease::AtTicks(deadline) => Ok(Some(deadline)),
         NinepVisibilityRelease::OnEvent(event) => Ok(observed_events.get(&event).copied()),
+    }
+}
+
+fn visibility_update_digest(update: &NinepVisibilityUpdate) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"crucible.ninep.visibility-update.v1\0");
+    hasher.update(&update.update_id);
+    hasher.update(&update.sequence.to_be_bytes());
+    hasher.update(&(update.object.path.len() as u64).to_be_bytes());
+    hasher.update(update.object.path.as_bytes());
+    hasher.update(&(update.object.data.len() as u64).to_be_bytes());
+    hasher.update(&update.object.data);
+    hasher.update(&[u8::from(update.object.deleted)]);
+    hasher.update(&update.object.mode.to_be_bytes());
+    hasher.update(&update.object.version.to_be_bytes());
+    hasher.update(&[
+        match update.policy.scope {
+            NinepVisibilityScope::Global => 0,
+            NinepVisibilityScope::PerSession => 1,
+            NinepVisibilityScope::WriterImmediate => 2,
+        },
+        u8::from(update.policy.atomic_metadata_and_data),
+        u8::from(update.policy.retain_deleted_objects),
+    ]);
+    match update.release {
+        NinepVisibilityRelease::AtNanos(v) => {
+            hasher.update(&[0]);
+            hasher.update(&v.to_be_bytes());
+        }
+        NinepVisibilityRelease::AtTicks(v) => {
+            hasher.update(&[1]);
+            hasher.update(&v.to_be_bytes());
+        }
+        NinepVisibilityRelease::OnEvent(id) => {
+            hasher.update(&[2]);
+            hasher.update(&id);
+        }
+    }
+    hasher.update(&update.writer_session.to_be_bytes());
+    hasher.update(&update.data_lag_nanos.to_be_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+#[cfg(test)]
+// crucible-lint: allow panic-shortcut -- unit tests use expect for failure localization.
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn object(path: &str, data: &[u8], deleted: bool, version: u32) -> NinepObjectVersion {
+        NinepObjectVersion {
+            path: path.to_owned(),
+            data: data.to_vec(),
+            deleted,
+            mode: 0o100_644,
+            version,
+        }
+    }
+
+    fn global_policy() -> NinepVisibilityPolicy {
+        NinepVisibilityPolicy {
+            scope: NinepVisibilityScope::Global,
+            atomic_metadata_and_data: true,
+            retain_deleted_objects: true,
+        }
+    }
+
+    #[test]
+    fn compaction_folds_visible_prefix_and_preserves_lookup_and_idempotency() {
+        let mut state = NinepVisibilityState::default();
+        let u0 = [0x10; 32];
+        let u1 = [0x11; 32];
+        let u2 = [0x12; 32];
+        state
+            .commit(
+                u0,
+                object("/cfg", b"v1", false, 1),
+                global_policy(),
+                NinepVisibilityRelease::AtTicks(10),
+                1,
+                0,
+            )
+            .expect("commit u0");
+        state
+            .commit(
+                u1,
+                object("/cfg", b"v2", false, 2),
+                global_policy(),
+                NinepVisibilityRelease::AtTicks(20),
+                1,
+                0,
+            )
+            .expect("commit u1");
+        state
+            .commit(
+                u2,
+                object("/other", b"ok", false, 1),
+                global_policy(),
+                NinepVisibilityRelease::AtTicks(100),
+                1,
+                0,
+            )
+            .expect("commit u2");
+
+        assert_eq!(
+            state.advance_visibility(1, 25, &BTreeMap::new()),
+            Ok((2, 2))
+        );
+        assert_eq!(state.object_version_count(), 3);
+
+        // Next advance folds the previously observed prefix [0..2) into residue.
+        assert_eq!(
+            state.advance_visibility(1, 25, &BTreeMap::new()),
+            Ok((2, 2))
+        );
+        assert_eq!(state.compaction_floor(), 2);
+        assert_eq!(state.object_version_count(), 1);
+        state.validate().expect("valid compacted state");
+
+        assert_eq!(
+            state.lookup_object(1, "/cfg"),
+            NinepVisibilityLookup::Object(object("/cfg", b"v2", false, 2))
+        );
+        assert_eq!(
+            state.lookup_object(1, "/other"),
+            NinepVisibilityLookup::Base
+        );
+
+        // Re-committing a compacted update_id stays idempotent; reusing it with
+        // different bytes fails closed.
+        assert_eq!(
+            state
+                .commit(
+                    u0,
+                    object("/cfg", b"v1", false, 1),
+                    global_policy(),
+                    NinepVisibilityRelease::AtTicks(10),
+                    1,
+                    0,
+                )
+                .expect("idempotent compacted recommit"),
+            0
+        );
+        assert!(
+            state
+                .commit(
+                    u0,
+                    object("/cfg", b"tampered", false, 1),
+                    global_policy(),
+                    NinepVisibilityRelease::AtTicks(10),
+                    1,
+                    0,
+                )
+                .is_err()
+        );
+
+        // Retiring dead sessions allows compaction to advance when only active session moves.
+        state.retire_sessions_except(1);
+        assert_eq!(
+            state.advance_visibility(1, 100, &BTreeMap::new()),
+            Ok((3, 3))
+        );
+        assert_eq!(state.compact(), 1);
+        assert_eq!(state.compaction_floor(), 3);
+        assert_eq!(state.object_version_count(), 0);
+        assert_eq!(
+            state.lookup_object(1, "/other"),
+            NinepVisibilityLookup::Object(object("/other", b"ok", false, 1))
+        );
     }
 }

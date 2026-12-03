@@ -179,11 +179,18 @@ where
                     )
                     .map_err(Into::into);
                 }
-                AttemptRuntimeState::Paused { .. } => {}
-                AttemptRuntimeState::CheckpointPromoting { .. } => {
+                AttemptRuntimeState::Paused {
+                    phase: PausedCheckpointPhase::Promoted,
+                    ..
+                } => {}
+                AttemptRuntimeState::Paused {
+                    phase: PausedCheckpointPhase::Raw,
+                    ..
+                }
+                | AttemptRuntimeState::CheckpointPromoting { .. } => {
                     return ResumeAttemptExecutionResponse::new(
                         request,
-                        ResumeAttemptExecutionDisposition::NotCurrent,
+                        ResumeAttemptExecutionDisposition::NotCurrentPromotionPending,
                     )
                     .map_err(Into::into);
                 }
@@ -289,17 +296,36 @@ where
             }
         }
 
-        let AttemptRuntimeState::Paused {
-            execution: prior_execution,
-            checkpoint,
-            ..
-        } = current
-        else {
-            return ResumeAttemptExecutionResponse::new(
-                request,
-                ResumeAttemptExecutionDisposition::NotCurrent,
-            )
-            .map_err(Into::into);
+        let (prior_execution, checkpoint, phase) = match current {
+            AttemptRuntimeState::Paused {
+                execution,
+                checkpoint,
+                phase,
+                ..
+            } => (execution, checkpoint, phase),
+            AttemptRuntimeState::CheckpointPromoting {
+                execution: promoting_execution,
+                source_checkpoint,
+                promoted_checkpoint,
+                ..
+            } if current.execution_basis() == request.prior_execution_basis_digest()
+                && promoting_execution == request.prior_execution()
+                && (source_checkpoint == request.checkpoint()
+                    || promoted_checkpoint == request.checkpoint()) =>
+            {
+                return ResumeAttemptExecutionResponse::new(
+                    request,
+                    ResumeAttemptExecutionDisposition::NotCurrentPromotionPending,
+                )
+                .map_err(Into::into);
+            }
+            _ => {
+                return ResumeAttemptExecutionResponse::new(
+                    request,
+                    ResumeAttemptExecutionDisposition::NotCurrent,
+                )
+                .map_err(Into::into);
+            }
         };
         if current.execution_basis() != request.prior_execution_basis_digest()
             || prior_execution != request.prior_execution()
@@ -308,6 +334,13 @@ where
             return ResumeAttemptExecutionResponse::new(
                 request,
                 ResumeAttemptExecutionDisposition::NotCurrent,
+            )
+            .map_err(Into::into);
+        }
+        if phase != PausedCheckpointPhase::Promoted {
+            return ResumeAttemptExecutionResponse::new(
+                request,
+                ResumeAttemptExecutionDisposition::NotCurrentPromotionPending,
             )
             .map_err(Into::into);
         }
@@ -442,6 +475,7 @@ where
                 execution_basis: current_basis,
                 execution,
                 checkpoint,
+                phase: PausedCheckpointPhase::Promoted,
                 ..
             }) if current_basis == execution_basis => {
                 return self.persist_response(
@@ -452,15 +486,18 @@ where
                     },
                 );
             }
-            Some(AttemptRuntimeState::CheckpointPromoting {
+            Some(AttemptRuntimeState::Paused {
+                execution_basis: current_basis,
+                phase: PausedCheckpointPhase::Raw,
+                ..
+            })
+            | Some(AttemptRuntimeState::CheckpointPromoting {
                 execution_basis: current_basis,
                 ..
             }) if current_basis == execution_basis => {
                 return self.persist_response(
                     request,
-                    SubmitAttemptDisposition::Rejected {
-                        reason: ExecutorRejection::UnavailableInput,
-                    },
+                    SubmitAttemptDisposition::NotCurrentPromotionPending,
                 );
             }
             Some(
@@ -807,6 +844,7 @@ where
                     Some(AttemptRuntimeState::Paused {
                         execution: source_execution,
                         checkpoint: source_checkpoint,
+                        phase: PausedCheckpointPhase::Promoted,
                         ..
                     }) => AttemptExecutionOrigin::SelectedSavepoint {
                         certificate: selection,
@@ -816,6 +854,16 @@ where
                         source_checkpoint,
                         resume: None,
                     },
+                    Some(AttemptRuntimeState::Paused {
+                        phase: PausedCheckpointPhase::Raw,
+                        ..
+                    })
+                    | Some(AttemptRuntimeState::CheckpointPromoting { .. }) => {
+                        return self.persist_response(
+                            request,
+                            SubmitAttemptDisposition::NotCurrentPromotionPending,
+                        );
+                    }
                     None => AttemptExecutionOrigin::Initial,
                     Some(_) => {
                         return self.persist_response(

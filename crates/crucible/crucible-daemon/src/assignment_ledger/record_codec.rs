@@ -71,6 +71,7 @@ pub(super) fn encode_attempt_state(
             daemon_epoch,
             execution,
             checkpoint,
+            phase,
             promotion_basis,
             ..
         } => {
@@ -78,6 +79,10 @@ pub(super) fn encode_attempt_state(
             payload.extend_from_slice(&daemon_epoch.as_bytes());
             payload.extend_from_slice(&execution.as_bytes());
             push_bytes(&mut payload, checkpoint.to_text().as_bytes());
+            payload.push(match phase {
+                PausedCheckpointPhase::Raw => 0,
+                PausedCheckpointPhase::Promoted => 1,
+            });
             encode_checkpoint_promotion_basis(&mut payload, promotion_basis);
         }
         AttemptRuntimeState::CheckpointPromoting {
@@ -226,14 +231,24 @@ pub(super) fn decode_attempt_state(
             execution,
             checkpoint: parse_typed(cursor.bytes()?, ExactCheckpointId::parse)?,
         },
-        6 => AttemptRuntimeState::Paused {
-            execution_basis,
-            origin,
-            daemon_epoch,
-            execution,
-            checkpoint: parse_typed(cursor.bytes()?, ExactCheckpointId::parse)?,
-            promotion_basis: decode_checkpoint_promotion_basis(&mut cursor)?,
-        },
+        6 => {
+            let checkpoint = parse_typed(cursor.bytes()?, ExactCheckpointId::parse)?;
+            let phase = match cursor.byte()? {
+                0 => PausedCheckpointPhase::Raw,
+                1 => PausedCheckpointPhase::Promoted,
+                _ => return Err(corrupt("attempt-state-paused-phase-tag")),
+            };
+            let promotion_basis = decode_checkpoint_promotion_basis(&mut cursor)?;
+            AttemptRuntimeState::Paused {
+                execution_basis,
+                origin,
+                daemon_epoch,
+                execution,
+                checkpoint,
+                phase,
+                promotion_basis,
+            }
+        }
         7 => AttemptRuntimeState::CheckpointPromoting {
             execution_basis,
             origin,

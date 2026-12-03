@@ -108,6 +108,7 @@ where
         daemon_epoch,
         execution: runtime.execution(),
         checkpoint: raw,
+        phase: crate::PausedCheckpointPhase::Raw,
         promotion_basis: Some(CheckpointPromotionExecutionBasis::new_for_start_mode(
             resources,
             retention,
@@ -425,6 +426,7 @@ fn identical_replay_root_can_reconcile_a_later_pause_execution() {
         origin,
         daemon_epoch,
         checkpoint,
+        phase,
         promotion_basis,
         ..
     } = second.state
@@ -437,6 +439,7 @@ fn identical_replay_root_can_reconcile_a_later_pause_execution() {
         daemon_epoch,
         execution: second_execution,
         checkpoint,
+        phase,
         promotion_basis,
     };
     second.prepared.execution = second_execution;
@@ -718,6 +721,7 @@ pub(crate) fn prepare_repository_promotion_fixture(
         daemon_epoch,
         execution,
         checkpoint: raw_root,
+        phase: crate::PausedCheckpointPhase::Raw,
         promotion_basis: Some(CheckpointPromotionExecutionBasis::new(
             resources,
             ExecutionRetentionIntent::RetainOnFailure,
