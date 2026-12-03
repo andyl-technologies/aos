@@ -22,7 +22,11 @@ const BOUNDARY_LICENSE: &str = "MIT OR Apache-2.0";
 const PLUGIN_LICENSE: &str = "GPL-2.0-only";
 const PLUGIN_PACKAGE: &str = "crucible-qemu-plugin";
 const DEBUG_GATEWAY_PACKAGE: &str = "crucible-qemu-debug-gateway";
-const BOUNDARY_PACKAGES: &[&str] = &["crucible-qemu-protocol", "crucible-qemu-shmem"];
+const BOUNDARY_PACKAGES: &[&str] = &[
+    "crucible-qemu-protocol",
+    "crucible-qemu-shmem",
+    "crucible-ram",
+];
 
 /// Workspace bindings derived from third-party crates, with the upstream
 /// license each one must keep.
@@ -518,7 +522,7 @@ fn boundary_artifacts_and_code_docs_remain_explicit() -> Result<(), Box<dyn Erro
 fn expected_license(package: &str) -> &'static str {
     match package {
         PLUGIN_PACKAGE | DEBUG_GATEWAY_PACKAGE => PLUGIN_LICENSE,
-        "crucible-qemu-protocol" | "crucible-qemu-shmem" => BOUNDARY_LICENSE,
+        "crucible-qemu-protocol" | "crucible-qemu-shmem" | "crucible-ram" => BOUNDARY_LICENSE,
         _ => DERIVED_THIRD_PARTY_PACKAGES
             .iter()
             .find(|(name, _)| *name == package)

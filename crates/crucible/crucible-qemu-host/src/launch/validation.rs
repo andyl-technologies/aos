@@ -765,7 +765,7 @@ fn internal_output_chardev_ids(args: &[String]) -> Vec<String> {
             let model = fields.next()?;
             let internal_ringbuf = model.eq_ignore_ascii_case("ringbuf");
             let console_socket = value.eq_ignore_ascii_case(&format!(
-                "socket,id={QEMU_CONSOLE_CHARDEV_ID},path={QEMU_CONSOLE_SOCKET_FILE_NAME},server=on,wait=off"
+                "socket,id={QEMU_CONSOLE_CHARDEV_ID},path={QEMU_CONSOLE_SOCKET_FILE_NAME},server=on,wait=off,sim-decoupled-tx=on"
             ));
             if !internal_ringbuf && !console_socket {
                 return None;
@@ -853,7 +853,7 @@ fn validate_internal_chardev_option(
         "null" | "ringbuf" => Ok(()),
         "socket"
             if value.eq_ignore_ascii_case(&format!(
-                "socket,id={QEMU_CONSOLE_CHARDEV_ID},path={QEMU_CONSOLE_SOCKET_FILE_NAME},server=on,wait=off"
+                "socket,id={QEMU_CONSOLE_CHARDEV_ID},path={QEMU_CONSOLE_SOCKET_FILE_NAME},server=on,wait=off,sim-decoupled-tx=on"
             )) =>
         {
             Ok(())

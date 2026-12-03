@@ -1,0 +1,37 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:license.bzl", "aos_license_check")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "crucible-ram",
+    version = "0.1.0",
+    license_expression = "MIT OR Apache-2.0",
+    license_domain = "permissive-protocol",
+    description = "Page-granular BLAKE3-256 Merkle RAM identity and dirty tracking for Crucible",
+)
+
+rust_library(
+    name = "crucible_ram",
+    crate_name = "crucible_ram",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "@aos_crates//:blake3",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "crucible_ram_test",
+    crate = ":crucible_ram",
+)
+
+aos_license_check(
+    name = "license_check",
+    license_domain = "permissive-protocol",
+    roots = [":crucible_ram"],
+)

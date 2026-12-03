@@ -6,6 +6,7 @@
   "crucible-determinism"
   "crucible-qemu-shmem"
   "crucible-qemu-protocol"
+  "crucible-ram"
   "crucible-device"
   "crucible-qemu-debug-gateway"
   "crucible-qemu-host"

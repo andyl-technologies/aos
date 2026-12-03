@@ -95,7 +95,7 @@ fn console_capture_uses_only_the_run_directory_output_socket() {
         window
             == [
                 "-chardev",
-                "socket,id=crucible-console,path=crucible-console.sock,server=on,wait=off",
+                "socket,id=crucible-console,path=crucible-console.sock,server=on,wait=off,sim-decoupled-tx=on",
             ]
     }));
     assert!(validate_pre_spawn_qemu_launch_args(command.args()).is_ok());
@@ -107,7 +107,19 @@ fn console_capture_uses_only_the_run_directory_output_socket() {
         .collect::<Vec<_>>();
     assert_eq!(
         chardevs,
-        vec!["socket,id=crucible-console,path=crucible-console.sock,server=on,wait=off"]
+        vec![
+            "socket,id=crucible-console,path=crucible-console.sock,server=on,wait=off,sim-decoupled-tx=on"
+        ]
+    );
+    let mut legacy_args = command.args().to_vec();
+    for arg in &mut legacy_args {
+        if let Some(stripped) = arg.strip_suffix(",sim-decoupled-tx=on") {
+            *arg = stripped.to_owned();
+        }
+    }
+    assert!(
+        validate_pre_spawn_qemu_launch_args(&legacy_args).is_err(),
+        "console chardev without sim-decoupled-tx=on must fail pre-spawn validation"
     );
 }
 

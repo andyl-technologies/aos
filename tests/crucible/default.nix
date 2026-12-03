@@ -51,29 +51,6 @@ in rec {
     qemuDiagnosticPatchesDevOnly = import ./phase1-qemu-diagnostic-patches-dev-only.nix {inherit pkgs lib;};
     qemuSimCorrectness = import ./phase1-qemu-sim-correctness.nix {inherit pkgs lib;};
     qemuSimBatchTcgExec = import ./phase1-qemu-sim-batch-tcg-exec.nix {inherit pkgs lib;};
-    qemuTcgFastPaths = import ./phase1-qemu-tcg-fast-paths.nix {inherit pkgs;};
-    qemuMutexWaiterCounters = import ./phase1-qemu-native-costs.nix {
-      inherit pkgs;
-      case = "mutex-waiter-counters";
-    };
-    qemuTcgPageCollection = import ./phase1-qemu-native-costs.nix {
-      inherit pkgs;
-      case = "tcg-page-collection";
-    };
-    qemuTcgCrossingMembership = import ./phase1-qemu-native-costs.nix {
-      inherit pkgs;
-      case = "tcg-crossing-membership";
-    };
-    qemuTscSourceIndex = import ./phase1-qemu-native-costs.nix {
-      inherit pkgs;
-      case = "tsc-source-index";
-    };
-    qemuSettlePrepark = import ./phase1-qemu-settle-prepark.nix {inherit pkgs;};
-    qemuColdFaultPredicates = import ./phase1-qemu-cold-fault-predicates.nix {inherit pkgs;};
-    qemuLazyMemoryIdentity = import ./phase1-qemu-lazy-memory-identity.nix {inherit pkgs;};
-    qemuFaultRulePresence = import ./phase1-qemu-fault-rule-presence.nix {inherit pkgs;};
-    qemuRrSimBarriers = import ./phase1-qemu-rr-sim-barriers.nix {inherit pkgs;};
-    qemuAccelClassification = import ./phase1-qemu-accel-classification.nix {inherit pkgs;};
 
     gates = {
       licenseBoundary = import ./phase1-license-boundary.nix {

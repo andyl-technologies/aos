@@ -3124,6 +3124,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-ram"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "crucible-session"
 version = "0.1.0"
 dependencies = [

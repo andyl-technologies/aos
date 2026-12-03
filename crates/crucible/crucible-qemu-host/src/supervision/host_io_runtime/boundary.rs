@@ -132,6 +132,7 @@ impl QemuLiveHostIoRuntime {
 }
 
 /// Returns the number of poll attempts that fit within `timeout`, at least one.
+#[cfg(test)]
 pub(super) fn bounded_poll_attempts(timeout: Duration, poll_interval: Duration) -> u64 {
     let interval = poll_interval.as_micros().max(1);
     let budget = timeout.as_micros();
@@ -144,16 +145,17 @@ pub(super) fn bounded_poll_attempts(timeout: Duration, poll_interval: Duration) 
 /// both make an idle guest runnable. A snapshot from before QEMU consumes that
 /// wake no longer proves that the guest remains parked before its ceiling, so an
 /// early-idle pause requires a later stable plugin publication. A node already
-/// at its ceiling remains complete, however: the wake cannot authorize it to
-/// advance farther, and requiring another publication would deadlock with QEMU
-/// waiting for a strictly later ceiling.
+/// at its ceiling, or settled through it, remains complete, however: the wake
+/// cannot authorize it to advance farther, and requiring another publication
+/// would deadlock with QEMU waiting for a strictly later ceiling.
 pub(super) fn classify_after_host_wake(
     idle: &crate::QemuNodeIdleState,
     ceiling: u64,
     stop_condition: crate::QemuQuantumStopCondition,
+    settled: bool,
     device_wake_unacknowledged: bool,
 ) -> QuantumBoundary {
-    let boundary = classify_quantum_boundary(idle, ceiling, stop_condition);
+    let boundary = classify_quantum_boundary(idle, ceiling, stop_condition, settled);
     if device_wake_unacknowledged && matches!(boundary, QuantumBoundary::Paused { .. }) {
         return QuantumBoundary::Pending;
     }
@@ -168,13 +170,20 @@ pub(super) fn classify_after_scheduler_and_host_wake(
     idle: &crate::QemuNodeIdleState,
     ceiling: u64,
     stop_condition: crate::QemuQuantumStopCondition,
+    settled: bool,
     scheduler_input_unobserved: bool,
     device_wake_unacknowledged: bool,
 ) -> QuantumBoundary {
     if scheduler_input_unobserved {
         QuantumBoundary::Pending
     } else {
-        classify_after_host_wake(idle, ceiling, stop_condition, device_wake_unacknowledged)
+        classify_after_host_wake(
+            idle,
+            ceiling,
+            stop_condition,
+            settled,
+            device_wake_unacknowledged,
+        )
     }
 }
 
@@ -184,6 +193,23 @@ pub(super) fn device_wake_publication_is_unobserved(
     snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
 ) -> bool {
     initial_generation.is_some_and(|generation| snapshot.publish_gen == generation)
+}
+
+/// Returns whether an idle snapshot belongs to an active device I/O freeze.
+///
+/// While a synchronous device request is in flight (`device_io_active != 0`),
+/// the plugin publishes `STATUS_IDLE` with either `IDLE_WAKE_NONE` (awaiting
+/// a host-pinned completion deadline) or `idle_wake_icount <= current_icount`
+/// (once the completion is due and awaiting guest polling). Neither edge is a
+/// quiesced quantum boundary; the quantum must remain pending until the guest
+/// consumes the response and clears `device_io_active`.
+pub(super) fn device_io_freeze_is_pending(
+    snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
+) -> bool {
+    snapshot.device_io_active != 0
+        && snapshot.status == STATUS_IDLE
+        && (snapshot.idle_wake_icount == IDLE_WAKE_NONE
+            || snapshot.idle_wake_icount <= snapshot.current_icount)
 }
 
 /// Returns the coordinate of an idle publication that authorizes no future time.

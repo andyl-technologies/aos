@@ -53,8 +53,9 @@ fn idle_loop_computes_wake_from_timer_inbound_and_ceiling() {
         Ok(plan) => plan,
         Err(error) => panic!("ceiling wake plan should compute: {error}"),
     };
-    assert_eq!(ceiling_wins.desired_wake_icount(), 64);
+    assert_eq!(ceiling_wins.desired_wake_icount(), IDLE_WAKE_NONE);
     assert_eq!(ceiling_wins.cause(), IdleWakeCause::SchedulerCeiling);
+    assert!(ceiling_wins.parks_without_wake());
 }
 
 /// A published device-I/O completion deadline pulls the wake down to the
@@ -132,8 +133,9 @@ fn idle_loop_retracted_device_completion_freezes_to_ceiling() {
     };
     assert_eq!(plan.timer_deadline_icount(), Some(40));
     assert_eq!(plan.device_completion_deadline_tick(), None);
-    assert_eq!(plan.desired_wake_icount(), 1_000);
+    assert_eq!(plan.desired_wake_icount(), IDLE_WAKE_NONE);
     assert_eq!(plan.cause(), IdleWakeCause::DeviceIoFreeze);
+    assert!(plan.parks_without_wake());
 }
 
 /// A stale completion deadline in the past clamps forward to the current
@@ -201,9 +203,9 @@ fn idle_loop_device_io_freeze_suppresses_timer_deadline_until_scheduler_wake() {
 
     assert_eq!(request.plan().timer_deadline_icount(), Some(20));
     assert!(request.plan().device_io_holding_ticks());
-    assert_eq!(request.plan().desired_wake_icount(), 50);
+    assert_eq!(request.plan().desired_wake_icount(), IDLE_WAKE_NONE);
     assert_eq!(request.plan().cause(), IdleWakeCause::DeviceIoFreeze);
-    assert_eq!(slot.snapshot().idle_wake_icount, 50);
+    assert_eq!(slot.snapshot().idle_wake_icount, IDLE_WAKE_NONE);
 }
 
 #[test]
@@ -233,7 +235,7 @@ fn idle_loop_device_io_freeze_uses_pending_counter_when_flag_is_stale() {
 
     assert_eq!(request.plan().timer_deadline_icount(), Some(20));
     assert!(request.plan().device_io_holding_ticks());
-    assert_eq!(request.plan().desired_wake_icount(), 50);
+    assert_eq!(request.plan().desired_wake_icount(), IDLE_WAKE_NONE);
     assert_eq!(request.plan().cause(), IdleWakeCause::DeviceIoFreeze);
 }
 

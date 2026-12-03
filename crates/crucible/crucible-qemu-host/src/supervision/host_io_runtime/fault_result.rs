@@ -7,7 +7,7 @@ use crucible_qemu_shmem::{
     BufferedFaultResultPoll, DequeuedFaultResult, FaultTransportError, dequeue_fault_event,
     dequeue_fault_result_with_buffer, fault_event_pending,
 };
-use std::{thread, time::Duration};
+use std::time::Duration;
 
 pub(super) fn admit_fault_preparation_result(
     requested: usize,
@@ -154,6 +154,7 @@ impl QemuLiveHostIoRuntime {
                 "await fault result publication fence",
             )?;
             self.service_console_output()?;
+            let publication_signal = self.sample_host_publication_signal()?;
             let snapshot = self
                 .region
                 .node_slot(self.vm_slot)
@@ -162,11 +163,11 @@ impl QemuLiveHostIoRuntime {
             if control_boundary_request_is_acknowledged(request, &snapshot) {
                 return Ok(());
             }
-            if !deadline.has_time_remaining() {
+            let Some(remaining) = deadline.remaining() else {
                 break snapshot.control_boundary_ack;
-            }
+            };
             self.write_wake_doorbell()?;
-            thread::sleep(self.poll_interval);
+            self.wait_for_node_publication(publication_signal, remaining);
         };
         Err(QemuAsyncDriverRuntimeError::new(
             "await fault result publication fence",
@@ -192,6 +193,7 @@ impl QemuLiveHostIoRuntime {
         }
         let deadline = HostSupervisionDeadline::start(timeout);
         loop {
+            let publication_signal = self.sample_host_publication_signal()?;
             let request = self.signal_wake(None)?;
             self.drain_fault_events_for_pump(
                 maximum_event_records,
@@ -231,10 +233,10 @@ impl QemuLiveHostIoRuntime {
                     return Ok(result);
                 }
             }
-            if !deadline.has_time_remaining() {
+            let Some(remaining) = deadline.remaining() else {
                 break;
-            }
-            thread::sleep(self.poll_interval);
+            };
+            self.wait_for_node_publication(publication_signal, remaining);
         }
         Err(QemuAsyncDriverRuntimeError::new(
             "await fault result",
@@ -258,6 +260,7 @@ impl QemuLiveHostIoRuntime {
         let deadline = HostSupervisionDeadline::start(timeout);
         let mut payload_buffer = Vec::new();
         loop {
+            let publication_signal = self.sample_host_publication_signal()?;
             let request = self.signal_wake(None)?;
             self.drain_fault_events_for_pump(
                 maximum_event_records,
@@ -317,10 +320,10 @@ impl QemuLiveHostIoRuntime {
                     return Ok(result);
                 }
             }
-            if !deadline.has_time_remaining() {
+            let Some(remaining) = deadline.remaining() else {
                 break;
-            }
-            thread::sleep(self.poll_interval);
+            };
+            self.wait_for_node_publication(publication_signal, remaining);
         }
         Err(QemuAsyncDriverRuntimeError::new(
             "await fault preparation result",

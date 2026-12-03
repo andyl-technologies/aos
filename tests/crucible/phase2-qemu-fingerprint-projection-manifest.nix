@@ -217,22 +217,22 @@ in
           # it, and sim profiles place it after the realized device rows.
           # The preemption section remains in QMP's registry outside sim;
           # its VMState needed predicate only controls serialized state.
-          query_manifest q35-machine 38 \
-            4122e2e3244393e6fcc1b803c892c582d4d93271210d6061d4409226515564a1 \
+          query_manifest q35-machine 39 \
+            4a762908e2cfae3f778b921ca1b6444e7fe3e7db1da7de6e0f2769e211ec0968 \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel tcg -nodefaults -no-user-config -display none \
             -device virtio-rng-pci,bus=pcie.0,addr=0x1
 
-          query_manifest aarch64-machine 17 \
-            6322a0e9676ba933394062bfc10cb1f32cfae930a0d7649bb8a70208376760ed \
+          query_manifest aarch64-machine 18 \
+            65cc5523b7f4160d484e5b57dc33249af107cdef0fef9d34f4483e76fb313d56 \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57 \
             -accel tcg -nodefaults -no-user-config -display none \
             -device virtio-rng-pci,bus=pcie.0,addr=0x1
 
-          query_manifest q35-production-fault 40 \
-            4b3df49d1b4658595065b7c10ba0dac8d12b86552c64735da9aad02ce5d589f2 \
+          query_manifest q35-production-fault 41 \
+            66322782be2bf2d8de2239c5d5a7f27a5e69edf3eaf06e9c34e1df7d5a89b5bf \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -240,8 +240,8 @@ in
             -device virtio-rng-pci,bus=pcie.0,addr=0x1 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest q35-production-fault-smp4 49 \
-            546ea4e3ec33f5be75999484b08f9c8e03d454cb98f4e4d26200aacbc6659096 \
+          query_manifest q35-production-fault-smp4 50 \
+            048510e5daf216790b66c628128b69c938d2bd4fafb8c1cd527770274e2f11cf \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed -smp 4 \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -249,8 +249,8 @@ in
             -device virtio-rng-pci,bus=pcie.0,addr=0x1 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-fault 19 \
-            15dd503eb70f3a9ab73bf9f79236a6703fa607d3da852d6d9f8ffcb5d0f68f88 \
+          query_manifest aarch64-production-fault 20 \
+            42af32fd54fe3616479cefa8ecfb5f21281be50ee476b70f07d2f7234210b1b1 \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -258,8 +258,8 @@ in
             -device virtio-rng-pci,bus=pcie.0,addr=0x1 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-fault-smp4 25 \
-            e842bcaedece3242e0bbd334d19697265564388dcfe2c9ee2f8cb83c5097073d \
+          query_manifest aarch64-production-fault-smp4 26 \
+            64b188540d0f45105a7aa691911364d34a36a295241d353542af71ec34d11d4d \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off -smp 4 \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -267,8 +267,8 @@ in
             -device virtio-rng-pci,bus=pcie.0,addr=0x1 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest q35-production-9p 41 \
-            78d73fce98f565b20c9de1f346aa8b8e71231f9c0ce895369c55cd9d7ac4f921 \
+          query_manifest q35-production-9p 42 \
+            2a78d9f05c98ad9ea7d71f1c301ade1dfb457ed36f59ef17021dca4b9093dbd0 \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -278,8 +278,8 @@ in
             -device virtio-9p-pci,fsdev=crucible-9p-fsdev0,mount_tag=crucible,id=crucible-9p-device0,bus=pcie.0,addr=0x4 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest q35-production-network 41 \
-            b2ffeace2063a92223e606124058baafd105cdba1f5acac57dff494097ccf0cd \
+          query_manifest q35-production-network 42 \
+            25d8ad844353cfb7dc13722f5855f1017268c4e23fab0accad68ee8db8e44943 \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -289,8 +289,8 @@ in
             -device virtio-net-pci,netdev=crucible-netdev0,id=crucible-net-device0,mac=52:54:00:12:34:56,bus=pcie.0,addr=0x5 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest q35-production-accelerator 41 \
-            05239c861f4c1d9806ecd6bf6cca6c5e5ec007644653447392117fc86e0331df \
+          query_manifest q35-production-accelerator 42 \
+            46dad09878119ddc3c0ef2c5c5c22683d36ec98779fc110fbe69840d2343a74c \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -299,8 +299,8 @@ in
             -device virtio-crucible-accelerator-pci,id=crucible-accelerator0,disable-legacy=on,bus=pcie.0,addr=0x6 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest q35-production-debug-channel 41 \
-            c85cbee5fb39329725bc22dd5335c2f8b562de5fe74dee9fccfe96847e76cb65 \
+          query_manifest q35-production-debug-channel 42 \
+            5c7e3684502cf683d23654960e38eb56649ba7facb320092da164722f2048b6a \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -311,8 +311,8 @@ in
             -device virtserialport,bus=crucible-debug-serial.0,chardev=crucible-debug-activation,name=org.aos.crucible.debug \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest q35-production-shmem 42 \
-            90fa4b26dc5a199f7995ca9e4df2d47378e42679560f0dda99fb915c64b237bf \
+          query_manifest q35-production-shmem 43 \
+            39a4aba06535c814dcb1100ce3fa753b5c31b47eae8039f55d79a5707fa290ed \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -322,8 +322,8 @@ in
             -device virtio-blk-pci,drive=crucible-blk0,id=crucible-blk-device0,ioeventfd=off,bus=pcie.0,addr=0x3 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-shmem 21 \
-            b9fed81b883ac7788466bbb85a24811efb6458e5c8a57bb0bf78aa1c8d15b66a \
+          query_manifest aarch64-production-shmem 22 \
+            3787f4d78737c636e25575252a0ffcea8b833b55e3113dcb5b0253fcb65c8b70 \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -333,8 +333,8 @@ in
             -device virtio-blk-pci,drive=crucible-blk0,id=crucible-blk-device0,ioeventfd=off,bus=pcie.0,addr=0x3 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest q35-production-root-block 41 \
-            66c78c33101784f6a9cfaa7ac2e3f73f9046da32c8061e44797b733752d9abfe \
+          query_manifest q35-production-root-block 42 \
+            e861050e7b114d05b3f387adaed196b8a816d026920f3f8bad2466cc58a3a8ad \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -344,8 +344,8 @@ in
             -device virtio-blk-pci,drive=crucible-root,id=crucible-root-device,bus=pcie.0,addr=0x2 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest q35-production-console 41 \
-            6b89a00025fbd8b321c66b374ac056c55746c3e1b92a82d3c75c12172d5c2267 \
+          query_manifest q35-production-console 42 \
+            76c0e5fb4ee75b01a3d0f270d2080e74c78663c3b7597ead9c07b9555a131af0 \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -353,8 +353,8 @@ in
             -device virtio-rng-pci,bus=pcie.0,addr=0x1 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-root-block 20 \
-            126b3ef8d5e5d9808fa41bea3f190fd963f4bb5052879fd352a3106a9798f5b9 \
+          query_manifest aarch64-production-root-block 21 \
+            2b0e3fb969796c0a46f38540156ca5e586bd31d8c8ec1a336eb20db04f484009 \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -364,8 +364,8 @@ in
             -device virtio-blk-pci,drive=crucible-root,id=crucible-root-device,bus=pcie.0,addr=0x2 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-9p 20 \
-            f0a1a3c61739313f2be8f8d8b698488c3085ba8cd556629645a96a816d23e4b5 \
+          query_manifest aarch64-production-9p 21 \
+            040c0ee5809b626d4fb69bbf683c2619862f1b98f12a25210e4367788e084e91 \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -375,8 +375,8 @@ in
             -device virtio-9p-pci,fsdev=crucible-9p-fsdev0,mount_tag=crucible,id=crucible-9p-device0,bus=pcie.0,addr=0x4 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-network 20 \
-            25bdf71642fce594df8c3fcd8ef856e6a19cacebe8279bececc84a22116e6ad2 \
+          query_manifest aarch64-production-network 21 \
+            8107f15f521f54ff92f273f4620bf1a50a3b69f16d7c9d2e039d70816a131926 \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -386,8 +386,8 @@ in
             -device virtio-net-pci,netdev=crucible-netdev0,id=crucible-net-device0,mac=52:54:00:12:34:56,bus=pcie.0,addr=0x5 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-accelerator 20 \
-            6d429026f2fe0d48e0cdf48a2a05ea55a450c5e2323fd191f8f39999a7fcf6ff \
+          query_manifest aarch64-production-accelerator 21 \
+            b81c34342cb95847147150303e5ae10668be8e4ca500fb76aa6bf6833beb0718 \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -396,8 +396,8 @@ in
             -device virtio-crucible-accelerator-pci,id=crucible-accelerator0,disable-legacy=on,bus=pcie.0,addr=0x6 \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-debug-channel 20 \
-            88fbd79791e3540e9565a3e1f61ebec5611b1fba2e4389c2b6e3c7c5829606b9 \
+          query_manifest aarch64-production-debug-channel 21 \
+            b86845a7a2a986c8614012af7e0fe51a2662e61605ca07e58f94eb3a30b80539 \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -408,8 +408,8 @@ in
             -device virtserialport,bus=crucible-debug-serial.0,chardev=crucible-debug-activation,name=org.aos.crucible.debug \
             -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-console 19 \
-            15dd503eb70f3a9ab73bf9f79236a6703fa607d3da852d6d9f8ffcb5d0f68f88 \
+          query_manifest aarch64-production-console 20 \
+            42af32fd54fe3616479cefa8ecfb5f21281be50ee476b70f07d2f7234210b1b1 \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -421,16 +421,16 @@ in
 
           # Word splitting is deliberate: every token above is one canonical
           # QEMU argv element and contains no whitespace.
-          query_manifest q35-production-all-combined 48 \
-            3666338bd7d614539114f9c9e9b8a3220ac75093523ce65709b298ba6a927034 \
+          query_manifest q35-production-all-combined 49 \
+            fbd6c8faea945116aea0c72009b2ac6bb466a531c81d9f87c9e6c38ab8481e76 \
             ${qemuPackage}/bin/qemu-system-x86_64 \
             -machine pc-q35-9.2 -cpu qemu64,-rdrand,-rdseed \
             -accel sim,thread=single -icount shift=0,sleep=off \
             -nodefaults -no-user-config -display none -serial null \
             $common_all_devices -plugin ./fault-manifest-plugin.so
 
-          query_manifest aarch64-production-all-combined 26 \
-            0645d338114ec5305f6dc68acb452339f6fe39ba14e7c6f41c1032eb2259c2bc \
+          query_manifest aarch64-production-all-combined 27 \
+            63c16427399e5401e440bc3727f8e80abe0357b1e28392c3c550eaa757babd5a \
             ${qemuPackage}/bin/qemu-system-aarch64 \
             -machine virt-9.2 -cpu cortex-a57,pmu=off \
             -accel sim,thread=single -icount shift=0,sleep=off \
@@ -482,9 +482,9 @@ in
             -accel tcg -nodefaults -no-user-config -display none \
             -S -qmp stdio > "$out/q35-missing-rng.json"
           jq -e -s '
-            any(.[]; .return.sections? == 37 and
+            any(.[]; .return.sections? == 38 and
               .return.digest? ==
-                "58641db5293b417611ab56558e90b9ad1e78349443d80bd8d25afe24d12f2ee3")
+                "97590700dd2f867d33c4ac97d34611c151a868f5029125969958c46988aa557e")
           ' "$out/q35-missing-rng.json" > /dev/null
 
           {
@@ -512,35 +512,35 @@ in
           PASS
           gate=gate:qemu-fingerprint-projection-manifest
           schema_version=4
-          q35_machine_sections=38
-          q35_machine_digest=4122e2e3244393e6fcc1b803c892c582d4d93271210d6061d4409226515564a1
-          aarch64_machine_sections=17
-          aarch64_machine_digest=6322a0e9676ba933394062bfc10cb1f32cfae930a0d7649bb8a70208376760ed
-          q35_production_fault_sections=40
-          q35_production_fault_digest=4b3df49d1b4658595065b7c10ba0dac8d12b86552c64735da9aad02ce5d589f2
-          q35_production_fault_smp4_sections=49
-          q35_production_fault_smp4_digest=546ea4e3ec33f5be75999484b08f9c8e03d454cb98f4e4d26200aacbc6659096
-          aarch64_production_fault_sections=19
-          aarch64_production_fault_digest=15dd503eb70f3a9ab73bf9f79236a6703fa607d3da852d6d9f8ffcb5d0f68f88
-          aarch64_production_fault_smp4_sections=25
-          aarch64_production_fault_smp4_digest=e842bcaedece3242e0bbd334d19697265564388dcfe2c9ee2f8cb83c5097073d
-          q35_production_9p_sections=41
-          q35_production_network_sections=41
-          q35_production_accelerator_sections=41
-          q35_production_debug_channel_sections=41
-          q35_production_shmem_sections=42
-          aarch64_production_shmem_sections=21
-          q35_production_root_block_sections=41
-          q35_production_console_sections=41
-          aarch64_production_root_block_sections=20
-          aarch64_production_9p_sections=20
-          aarch64_production_network_sections=20
-          aarch64_production_accelerator_sections=20
-          aarch64_production_debug_channel_sections=20
-          q35_production_all_combined_sections=48
-          q35_production_all_combined_digest=3666338bd7d614539114f9c9e9b8a3220ac75093523ce65709b298ba6a927034
-          aarch64_production_all_combined_sections=26
-          aarch64_production_all_combined_digest=0645d338114ec5305f6dc68acb452339f6fe39ba14e7c6f41c1032eb2259c2bc
+          q35_machine_sections=39
+          q35_machine_digest=4a762908e2cfae3f778b921ca1b6444e7fe3e7db1da7de6e0f2769e211ec0968
+          aarch64_machine_sections=18
+          aarch64_machine_digest=65cc5523b7f4160d484e5b57dc33249af107cdef0fef9d34f4483e76fb313d56
+          q35_production_fault_sections=41
+          q35_production_fault_digest=66322782be2bf2d8de2239c5d5a7f27a5e69edf3eaf06e9c34e1df7d5a89b5bf
+          q35_production_fault_smp4_sections=50
+          q35_production_fault_smp4_digest=048510e5daf216790b66c628128b69c938d2bd4fafb8c1cd527770274e2f11cf
+          aarch64_production_fault_sections=20
+          aarch64_production_fault_digest=42af32fd54fe3616479cefa8ecfb5f21281be50ee476b70f07d2f7234210b1b1
+          aarch64_production_fault_smp4_sections=26
+          aarch64_production_fault_smp4_digest=64b188540d0f45105a7aa691911364d34a36a295241d353542af71ec34d11d4d
+          q35_production_9p_sections=42
+          q35_production_network_sections=42
+          q35_production_accelerator_sections=42
+          q35_production_debug_channel_sections=42
+          q35_production_shmem_sections=43
+          aarch64_production_shmem_sections=22
+          q35_production_root_block_sections=42
+          q35_production_console_sections=42
+          aarch64_production_root_block_sections=21
+          aarch64_production_9p_sections=21
+          aarch64_production_network_sections=21
+          aarch64_production_accelerator_sections=21
+          aarch64_production_debug_channel_sections=21
+          q35_production_all_combined_sections=49
+          q35_production_all_combined_digest=fbd6c8faea945116aea0c72009b2ac6bb466a531c81d9f87c9e6c38ab8481e76
+          aarch64_production_all_combined_sections=27
+          aarch64_production_all_combined_digest=63c16427399e5401e440bc3727f8e80abe0357b1e28392c3c550eaa757babd5a
           missing_expected_device_changes_manifest=true
           unexpected_unowned_device_fails_closed=true
           fixed_pci_address_collision_rejected=true

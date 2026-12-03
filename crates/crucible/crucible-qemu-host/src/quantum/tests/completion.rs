@@ -317,3 +317,98 @@ fn qemu_quantum_rejects_an_unacknowledged_or_device_active_clamp() {
         ));
     }
 }
+
+#[test]
+fn qemu_quantum_completes_on_settled_ceiling_below_horizon_and_rejects_stale_settlement() {
+    let slot = NodeSlot::default();
+    let inbound_ring = RingHeader::new();
+    let outbound_ring = RingHeader::new();
+    let mut inbound_entries = frame_entries(8);
+    let mut outbound_entries = frame_entries(8);
+    let mut hot_path = hot_path(
+        &slot,
+        &inbound_ring,
+        &mut inbound_entries,
+        &outbound_ring,
+        &mut outbound_entries,
+    );
+
+    let first = match hot_path.start_quantum(horizon(10), QemuQuantumStopCondition::Ceiling) {
+        Ok(pending) => pending,
+        Err(error) => panic!("first quantum start should publish ceiling: {error}"),
+    };
+    let settled = match slot.publish_settled_icount(7, 10) {
+        Ok(settled) => settled,
+        Err(error) => panic!("settled report should publish: {error}"),
+    };
+    assert!(settled);
+
+    let report = match hot_path.finish_quantum(first) {
+        Ok(report) => report,
+        Err(error) => panic!("settled quantum should complete: {error}"),
+    };
+    assert_eq!(report.outcome, AdvanceOutcome::ReachedHorizon);
+    assert_eq!(report.final_state.current_icount, icount(7));
+
+    // A later advance must not treat the earlier advance's settlement record as complete.
+    let second = match hot_path.start_quantum(horizon(10), QemuQuantumStopCondition::Ceiling) {
+        Ok(pending) => pending,
+        Err(error) => panic!("second quantum start should publish ceiling: {error}"),
+    };
+    assert!(matches!(
+        hot_path.poll_quantum(&second),
+        Err(QemuQuantumError::PluginReportNotPublished {
+            current_icount: 7,
+            ceiling: 10,
+        })
+    ));
+}
+
+#[test]
+fn running_clamp_does_not_promote_idle_wake_none_into_a_future_deadline() {
+    let slot = NodeSlot::default();
+    let inbound_ring = RingHeader::new();
+    let outbound_ring = RingHeader::new();
+    let mut inbound_entries = frame_entries(8);
+    let mut outbound_entries = frame_entries(8);
+    let mut hot_path = hot_path(
+        &slot,
+        &inbound_ring,
+        &mut inbound_entries,
+        &outbound_ring,
+        &mut outbound_entries,
+    );
+
+    let pending = match hot_path.start_quantum(horizon(10), QemuQuantumStopCondition::Ceiling) {
+        Ok(pending) => pending,
+        Err(error) => panic!("quantum start should publish ceiling: {error}"),
+    };
+    if let Err(error) = slot.publish_idle(4, crucible_qemu_shmem::IDLE_WAKE_NONE) {
+        panic!("plugin idle report should publish through shared node slot: {error}");
+    }
+    let clamp = match authorize_advance_ceiling(4, 4, None) {
+        Ok(clamp) => clamp,
+        Err(error) => panic!("completed coordinate should authorize a clamp: {error}"),
+    };
+    if let Err(error) =
+        slot.publish_scheduler_advance(clamp, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+    {
+        panic!("completed quantum clamp should publish: {error}");
+    }
+    if let Err(error) = slot.request_control_boundary(0, None) {
+        panic!("runtime clamp should request a control boundary: {error}");
+    }
+    if let Err(error) = slot.publish_control_boundary(4, 0) {
+        panic!("plugin should publish the requested control boundary: {error}");
+    }
+    slot.acknowledge_control_boundary();
+    slot.mark_running();
+
+    let report = match hot_path.finish_quantum(pending) {
+        Ok(report) => report,
+        Err(error) => panic!("attested running clamp should complete: {error}"),
+    };
+    assert_eq!(report.final_state.current_icount, icount(4));
+    assert_eq!(report.final_state.next_deadline, None);
+    assert_eq!(report.outcome, AdvanceOutcome::Paused { at: icount(4) });
+}

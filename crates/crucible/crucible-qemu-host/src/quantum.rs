@@ -295,6 +295,10 @@ pub struct QemuPendingQuantum {
     /// Fresh plugin publication required by delivery or next-idle semantics.
     pub completion_fence: Option<QemuAdvanceCompletionFence>,
     stop_condition: QemuQuantumStopCondition,
+    /// Advance publication sequence that installed [`Self::ceiling`].
+    settlement_sequence: u64,
+    /// Pre-clamp discovery snapshot preserved across post-quantum clamping.
+    pub(crate) discovery_settlement_snapshot: Option<NodeSlotSnapshot>,
     operation_start: usize,
     inbound_consumption: QemuInboundConsumptionBaseline,
 }
@@ -529,6 +533,14 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
                 operation: "publish scheduler inbox and ceiling",
                 source,
             })?;
+        let (_, _, settlement_sequence) = self
+            .view
+            .node_slot
+            .load_scheduler_advance_publication()
+            .map_err(|source| QemuQuantumError::NodeSlot {
+                operation: "read published scheduler advance",
+                source,
+            })?;
 
         Ok(QemuPendingQuantum {
             initial_state,
@@ -547,6 +559,8 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
                 stop_condition,
             }),
             stop_condition,
+            settlement_sequence,
+            discovery_settlement_snapshot: None,
             operation_start,
             inbound_consumption,
         })
@@ -583,6 +597,7 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
         if completed_clamp
             && final_state.next_deadline.is_none()
             && final_snapshot.idle_wake_icount > final_snapshot.current_icount
+            && final_snapshot.idle_wake_icount != crucible_qemu_shmem::IDLE_WAKE_NONE
         {
             // A release-acknowledged clamp may be followed immediately by a
             // vCPU-resume publication. Dispatch remains fenced at the completed
@@ -593,10 +608,21 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
                 retired: final_snapshot.idle_wake_icount,
             });
         }
+        let settled = final_snapshot.settles(pending.ceiling.retired, pending.settlement_sequence)
+            || (final_snapshot.max_advance_icount == pending.ceiling.retired
+                && final_snapshot.settles_current_advance())
+            || pending
+                .discovery_settlement_snapshot
+                .is_some_and(|discovery| {
+                    discovery.settles(pending.ceiling.retired, pending.settlement_sequence)
+                        || (discovery.max_advance_icount == pending.ceiling.retired
+                            && discovery.settles_current_advance())
+                });
         let boundary = classify_quantum_boundary(
             &final_state,
             pending.ceiling.retired,
             pending.stop_condition,
+            settled,
         );
         let stale_next_idle_boundary = pending.stop_condition
             == QemuQuantumStopCondition::NextAuthenticatedIdle
@@ -619,16 +645,23 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
         let inbound_frames_consumed =
             self.observe_inbound_consumption(pending, final_state.current_icount.retired)?;
         let emitted_frames = self.drain_emitted_outbound()?;
+        let settled_horizon = settled && pending.ceiling == pending.requested_horizon;
         let outcome = if (matches!(boundary, QuantumBoundary::Paused { .. })
             && pending.stop_condition == QemuQuantumStopCondition::NextAuthenticatedIdle)
             || (completed_clamp
+                && !settled_horizon
                 && final_state.current_icount.retired < pending.requested_horizon.retired)
         {
             AdvanceOutcome::Paused {
                 at: final_state.current_icount,
             }
         } else {
-            quantum_outcome(pending.requested_horizon, pending.ceiling, final_state)?
+            quantum_outcome(
+                pending.requested_horizon,
+                pending.ceiling,
+                final_state,
+                settled,
+            )?
         };
         let operations = self.operation_log[pending.operation_start..].to_vec();
         assert_qemu_quantum_hot_path_is_shmem_only(&operations)?;
