@@ -332,7 +332,8 @@ def direct_visibility_rendezvous(worker, tools, cursor, expected_source, timings
 
 
 def run_direct_concurrent_publications(client, worker, tools, sources, registries,
-                                       before_worker, expected_source, corpus_a):
+                                       before_worker, expected_source, corpus_a,
+                                       *, logged_in=False):
     """Start B from A's genuine Visibility event and retain every invocation."""
     processes, completed, originals, invocations = {}, {}, {}, []
     pages, page_intervals, failed_probes = [], [], []
@@ -340,8 +341,9 @@ def run_direct_concurrent_publications(client, worker, tools, sources, registrie
         "terminalCountersUnavailable": []}
     cursor = {**before_worker, "offset": before_worker["byteSize"]}
     stage_timings = {}
-    for signed in sources.values():
-        login_direct_publisher(client, tools, signed)
+    if not logged_in:
+        for signed in sources.values():
+            login_direct_publisher(client, tools, signed)
 
     def start(label, attempt):
         process = start_direct_publication(client, tools, registries[label]["registry"]["slug"],
@@ -430,7 +432,7 @@ def run_direct_concurrent_publications(client, worker, tools, sources, registrie
             "pendingPublicationLabels": sorted(set(processes) - set(completed)), "probes": sample["probes"]})
         failed_probes.extend(probe["exitCode"] for probe in sample["probes"] if probe["exitCode"] != 0)
         pages.append(sample["samples"])
-        time.sleep(0.2)
+        time.sleep(0.02 if sparse["interruption"] is None else 0.2)
     observation = {"version": 1, "invocations": invocations, "pageSamples": "".join(pages),
         "pageIntervals": page_intervals, "failedPageProbeExitCodes": failed_probes,
         "pacing": "none", "sparseRecovery": sparse,

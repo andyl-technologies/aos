@@ -838,6 +838,8 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
         tools["installedNativeExecutableSha256"])
     native_copy_capture = begin_native_copy_capture(native, tools, native_executable)
     provider_callers = observe_direct_provider_callers(s3, tools)
+    for signed in sources.values():
+        login_direct_publisher(client, tools, signed)
     workload_started = time.monotonic_ns()
     before_worker = direct_log_position(worker, tools["python"], process["logFile"])
     before_native = direct_log_position(native, tools["python"], "/var/lib/hybrid-native-observations/requests.jsonl")
@@ -858,7 +860,8 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
     workload_error = None
     try:
         publications, concurrent = run_direct_concurrent_publications(client, worker, tools,
-            sources, registries, before_worker, identity["identity"]["sourceDigest"], corpus_a)
+            sources, registries, before_worker, identity["identity"]["sourceDigest"], corpus_a,
+            logged_in=True)
         index_freshness = wait_direct_registry_indexes(controls, registries, sources)
     except BaseException as error:
         workload_error = error

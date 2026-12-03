@@ -85,7 +85,7 @@ def native_control_observations(text, body_root="/var/lib/hybrid-native-observat
             "response_body_bytes", "response_http_bytes",
         ):
             value = raw[field]
-            if field == "request_body_bytes" and value == "-":
+            if field == "request_body_bytes" and value in {"", "-"}:
                 observation[field] = None
                 continue
             if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,18}", value):
@@ -95,7 +95,7 @@ def native_control_observations(text, body_root="/var/lib/hybrid-native-observat
             raise ValueError("Native boundary status is invalid")
         for field in ("elapsed_seconds", "upstream_seconds"):
             value = raw[field]
-            if field == "upstream_seconds" and value == "-":
+            if field == "upstream_seconds" and value in {"", "-"}:
                 observation[field] = None
                 continue
             if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
@@ -105,9 +105,9 @@ def native_control_observations(text, body_root="/var/lib/hybrid-native-observat
                 raise ValueError("Native boundary timing is not finite")
             observation[field] = number
         upstream = raw["upstream_status"]
-        if upstream != "-" and not re.fullmatch(r"[1-5][0-9]{2}", upstream):
+        if upstream not in {"", "-"} and not re.fullmatch(r"[1-5][0-9]{2}", upstream):
             raise ValueError("Native boundary observation contains multiple upstream attempts")
-        observation["upstream_status"] = None if upstream == "-" else int(upstream)
+        observation["upstream_status"] = None if upstream in {"", "-"} else int(upstream)
         body = observation["request_body_bytes"]
         if body is not None and body > observation["request_http_bytes"]:
             raise ValueError("Native body exceeds its observed HTTP request")

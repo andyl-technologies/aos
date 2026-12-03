@@ -63,8 +63,8 @@ def provider_boundary_observations(text, callers):
             receipt[name] = _direct_runtime_integer(raw[name], wire=True)
         body = raw["request_body_bytes"]
         receipt["request_body_bytes"] = (
-            None if body == "-" and raw["transfer_encoding"] else
-            0 if body == "-" else _direct_runtime_integer(body, wire=True)
+            None if body in {"", "-"} and raw["transfer_encoding"] else
+            0 if body in {"", "-"} else _direct_runtime_integer(body, wire=True)
         )
         if not 100 <= receipt["status"] <= 599:
             raise ValueError("provider receipt has an invalid status")
