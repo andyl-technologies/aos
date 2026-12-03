@@ -175,6 +175,79 @@ rust_binary(
     ],
 )
 
+rust_binary(
+    name = "aos-release-fleet-fixture",
+    srcs = [
+        "tests/support/artifact_consumption_fixture.rs",
+        "tests/support/initrd_contract_fixture.rs",
+        "tests/support/native_deployment_fixture.rs",
+        "tests/support/release_fleet_fixture.rs",
+    ],
+    compile_data = [
+        "//crates/release/aos-release-format:test_support_srcs",
+    ],
+    crate_features = ["release-fleet-fixture"],
+    crate_root = "tests/support/release_fleet_fixture.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/artifacts/aos-artifact-evidence:aos_artifact_evidence",
+        "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/core/aos-core:aos_core",
+        "//crates/packages/aos-package-manager:aos_package_manager",
+        "//crates/release/aos-image-finalizer:aos_image_finalizer",
+        "//crates/release/aos-release-format:aos_release_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:ed25519-dalek",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:humantime",
+        "@aos_crates//:reqwest",
+        "@aos_crates//:rustls-pemfile",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:tokio",
+        "@aos_crates//:tokio-rustls",
+    ],
+)
+
+rust_binary(
+    name = "aos-ability-interruption-audit",
+    srcs = [
+        "tests/support/ability_audit_common.rs",
+        "tests/support/ability_interruption_audit.rs",
+    ],
+    crate_features = ["release-fleet-fixture"],
+    crate_root = "tests/support/ability_interruption_audit.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-core:aos_core",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_binary(
+    name = "aos-ability-authority-audit",
+    srcs = [
+        "tests/support/ability_audit_common.rs",
+        "tests/support/ability_authority_audit.rs",
+    ],
+    crate_features = ["release-fleet-fixture"],
+    crate_root = "tests/support/ability_authority_audit.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-core:aos_core",
+        "//crates/modules/aos-module-format:aos_module_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde_json",
+    ],
+)
+
 rust_test(
     name = "aos_cli_test",
     compile_data = [
@@ -242,4 +315,46 @@ aos_package(
         "bin/apm",
         "bin/apr",
     ],
+)
+
+aos_package(
+    name = "distribution",
+    artifacts = {
+        ":aos": "bin/aos",
+        ":aos-ability-authority-audit": "bin/aos-ability-authority-audit",
+        ":aos-ability-interruption-audit": "bin/aos-ability-interruption-audit",
+        ":aos-boot-configuration": "bin/aos-boot-configuration",
+        ":aos-package-runtime": "bin/aos-package-runtime",
+        ":aos-provisioning-configuration-evaluator": "bin/aos-provisioning-configuration-evaluator",
+        ":aos-release-fleet-fixture": "bin/aos-release-fleet-fixture",
+        ":apm": "bin/apm",
+        ":apr": "bin/apr",
+        "//crates/packages/aos-package-manager:aos-deployment-check": "bin/aos-deployment-check",
+        "//crates/packages/aos-package-manager:aos-image-rollout-boot": "bin/aos-image-rollout-boot",
+        "//crates/packages/aos-package-manager:aos-image-rollout-observer": "bin/aos-image-rollout-observer",
+        "//crates/packages/aos-package-manager:aos-image-rollout-provider": "bin/aos-image-rollout-provider",
+        "//crates/packages/aos-package-manager:aos-package-attestation-provider": "bin/aos-package-attestation-provider",
+        "//crates/release/aos-image-finalizer:aos-image-metadata": "bin/aos-image-metadata",
+    },
+    executables = [
+        "bin/aos",
+        "bin/aos-ability-authority-audit",
+        "bin/aos-ability-interruption-audit",
+        "bin/aos-boot-configuration",
+        "bin/aos-deployment-check",
+        "bin/aos-image-metadata",
+        "bin/aos-image-rollout-boot",
+        "bin/aos-image-rollout-observer",
+        "bin/aos-image-rollout-provider",
+        "bin/aos-package-attestation-provider",
+        "bin/aos-package-runtime",
+        "bin/aos-provisioning-configuration-evaluator",
+        "bin/aos-release-fleet-fixture",
+        "bin/apm",
+        "bin/apr",
+    ],
+    license_domain = "apache-host",
+    license_expression = "MIT",
+    package_name = "aos",
+    version = "0.1.0",
 )

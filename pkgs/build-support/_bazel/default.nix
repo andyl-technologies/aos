@@ -85,57 +85,65 @@
       };
     };
   };
-  aosBazelNativeLibraries = mkAosBazelNativeLibraries {
-    libraries = {
-      sqlite = {
-        package = pkgs.sqlite;
-        libraryFile = "lib/libsqlite3.so";
-        pkgConfigFiles = ["lib/pkgconfig/sqlite3.pc"];
-      };
-      zstd = {
-        package = pkgs.zstd;
-        libraryFile = "lib/libzstd.so";
-        pkgConfigFiles = ["lib/pkgconfig/libzstd.pc"];
-      };
-      zlib = {
-        package = pkgs.zlib;
-        libraryFile = "lib/libz.so";
-        pkgConfigFiles = ["lib/pkgconfig/zlib.pc"];
-      };
-      openssl_crypto = {
-        package = pkgs.openssl;
-        libraryFile = "lib/libcrypto.so";
-        pkgConfigFiles = ["lib/pkgconfig/libcrypto.pc"];
-      };
-      openssl = {
-        package = pkgs.openssl;
-        libraryFile = "lib/libssl.so";
-        pkgConfigFiles = [
-          "lib/pkgconfig/libssl.pc"
-          "lib/pkgconfig/openssl.pc"
-        ];
-        pkgConfigDependencies = ["openssl_crypto"];
-        prefixEnvironmentVariable = "OPENSSL_DIR";
-      };
-      libssh2 = {
-        package = pkgs.libssh2;
-        libraryFile = "lib/libssh2.so";
-        pkgConfigFiles = ["lib/pkgconfig/libssh2.pc"];
-        pkgConfigDependencies = ["openssl_crypto" "zlib"];
-        prefixEnvironmentVariable = "AOS_LIBSSH2_PREFIX";
-      };
-      libbpf = {
-        package = pkgs.libbpf;
-        libraryFile = "lib/libbpf.so";
-        pkgConfigFiles = ["lib/pkgconfig/libbpf.pc"];
-      };
-      json_c = {
-        package = pkgs.json-c;
-        libraryFile = "lib/libjson-c.so";
-        pkgConfigFiles = ["lib/pkgconfig/json-c.pc"];
+  mkAosBazelNativeLibrariesFor = targetPkgs: let
+    builder =
+      if targetPkgs.stdenv.isCross
+      then pkgs.buildPackages.mkAosBazelNativeLibraries
+      else mkAosBazelNativeLibraries;
+  in
+    builder {
+      platform = targetPkgs.stdenv.hostPlatform;
+      libraries = {
+        sqlite = {
+          package = targetPkgs.sqlite;
+          libraryFile = "lib/libsqlite3.so";
+          pkgConfigFiles = ["lib/pkgconfig/sqlite3.pc"];
+        };
+        zstd = {
+          package = targetPkgs.zstd;
+          libraryFile = "lib/libzstd.so";
+          pkgConfigFiles = ["lib/pkgconfig/libzstd.pc"];
+        };
+        zlib = {
+          package = targetPkgs.zlib;
+          libraryFile = "lib/libz.so";
+          pkgConfigFiles = ["lib/pkgconfig/zlib.pc"];
+        };
+        openssl_crypto = {
+          package = targetPkgs.openssl;
+          libraryFile = "lib/libcrypto.so";
+          pkgConfigFiles = ["lib/pkgconfig/libcrypto.pc"];
+        };
+        openssl = {
+          package = targetPkgs.openssl;
+          libraryFile = "lib/libssl.so";
+          pkgConfigFiles = [
+            "lib/pkgconfig/libssl.pc"
+            "lib/pkgconfig/openssl.pc"
+          ];
+          pkgConfigDependencies = ["openssl_crypto"];
+          prefixEnvironmentVariable = "OPENSSL_DIR";
+        };
+        libssh2 = {
+          package = targetPkgs.libssh2;
+          libraryFile = "lib/libssh2.so";
+          pkgConfigFiles = ["lib/pkgconfig/libssh2.pc"];
+          pkgConfigDependencies = ["openssl_crypto" "zlib"];
+          prefixEnvironmentVariable = "AOS_LIBSSH2_PREFIX";
+        };
+        libbpf = {
+          package = targetPkgs.libbpf;
+          libraryFile = "lib/libbpf.so";
+          pkgConfigFiles = ["lib/pkgconfig/libbpf.pc"];
+        };
+        json_c = {
+          package = targetPkgs.json-c;
+          libraryFile = "lib/libjson-c.so";
+          pkgConfigFiles = ["lib/pkgconfig/json-c.pc"];
+        };
       };
     };
-  };
+  aosBazelNativeLibraries = mkAosBazelNativeLibrariesFor pkgs;
   aosBazelStaticLibraries = mkAosBazelStaticLibraries {
     libraries = {
       sqlite = {
@@ -153,32 +161,59 @@
     };
   };
   aosBazelBpfTools = mkAosBazelBpfTools {};
-  aosBazelRuntimeTools = pkgs.runCommand "aos-bazel-runtime-tools" {} ''
-    mkdir -p "$out/bin"
-    ln -s ${pkgs.buildPackages.protobuf}/bin/protoc "$out/bin/protoc"
-    cat > "$out/configuration_image.env" <<'ENV'
-    AOS_MKFS_EROFS=${pkgs.erofs-utils}/bin/mkfs.erofs
-    AOS_FSCK_EROFS=${pkgs.erofs-utils}/bin/fsck.erofs
-    AOS_MOUNT=${pkgs.util-linux}/bin/mount
-    AOS_UMOUNT=${pkgs.util-linux}/bin/umount
-    ENV
-    cat > "$out/tools.bzl" <<'BZL'
-    NIX_STORE = "${pkgs.nix}/bin/nix-store"
-    SSL_CERT_FILE = "${pkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt"
-    TEST_TOOLS_PATH = "${pkgs.nix}/bin:${pkgs.git-minimal}/bin:${pkgs.openssh}/bin:${pkgs.zstd}/bin:${pkgs.bash}/bin:${pkgs.coreutils}/bin:${pkgs.findutils}/bin:${pkgs.grep}/bin:${pkgs.sed}/bin:${pkgs.procps-ng}/bin"
-    BZL
-    cat > "$out/BUILD.bazel" <<'BUILD'
-    exports_files(
-        [
-            "bin/protoc",
-            "configuration_image.env",
-            "tools.bzl",
-        ],
-        visibility = ["//visibility:public"],
-    )
-    BUILD
-    touch "$out/REPO.bazel"
-  '';
+  mkAosBazelRuntimeTools = {
+    runtimePkgs ? pkgs,
+    extraEnvFiles ? {},
+  }: let
+    buildHostPkgs = pkgs.buildPackages;
+    defaultEnvFiles = {
+      "configuration_image.env" = ''
+        AOS_MKFS_EROFS=${runtimePkgs.erofs-utils}/bin/mkfs.erofs
+        AOS_FSCK_EROFS=${runtimePkgs.erofs-utils}/bin/fsck.erofs
+        AOS_MOUNT=${runtimePkgs.util-linux}/bin/mount
+        AOS_UMOUNT=${runtimePkgs.util-linux}/bin/umount
+        AOS_PACKAGE_RUNTIME=/run/aos/aos-package-runtime
+      '';
+      "configuration_provider.env" = "";
+      "nftables.env" = "";
+      "zfs.env" = "";
+    };
+    envFiles = defaultEnvFiles // extraEnvFiles;
+    writeEnvFiles = lib.concatStringsSep "\n" (lib.mapAttrsToList (
+        name: content:
+          if content == ""
+          then ''touch "$out/${name}"''
+          else ''
+            cat > "$out/${name}" <<'AOS_ENV_EOF'
+            ${content}
+            AOS_ENV_EOF
+          ''
+      )
+      envFiles);
+    exportedEnvFiles = builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") (builtins.attrNames envFiles));
+  in
+    buildHostPkgs.runCommand "aos-bazel-runtime-tools" {} ''
+      mkdir -p "$out/bin"
+      ln -s ${buildHostPkgs.protobuf}/bin/protoc "$out/bin/protoc"
+      ${writeEnvFiles}
+      cat > "$out/tools.bzl" <<'BZL'
+      NIX_STORE = "${buildHostPkgs.nix}/bin/nix-store"
+      SSL_CERT_FILE = "${buildHostPkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt"
+      TEST_TOOLS_PATH = "${buildHostPkgs.nix}/bin:${buildHostPkgs.git-minimal}/bin:${buildHostPkgs.openssh}/bin:${buildHostPkgs.zstd}/bin:${buildHostPkgs.bash}/bin:${buildHostPkgs.coreutils}/bin:${buildHostPkgs.findutils}/bin:${buildHostPkgs.grep}/bin:${buildHostPkgs.sed}/bin:${buildHostPkgs.procps-ng}/bin"
+      BZL
+      cat > "$out/BUILD.bazel" <<'BUILD'
+      exports_files(
+          [
+              "bin/protoc",
+              "tools.bzl",
+      ${exportedEnvFiles}
+          ],
+          visibility = ["//visibility:public"],
+      )
+      BUILD
+      touch "$out/REPO.bazel"
+    '';
+  aosBazelRuntimeTools = mkAosBazelRuntimeTools {};
   aosBazelWasmCrates = mkAosBazelCargoDeps {
     name = "aos-bazel-wasm-crates";
     repositoryName = "aos_wasm_crates";
@@ -201,11 +236,15 @@
       "release/aos-release-format"
     ];
   };
+  accacheDeps = import ../../tools/_accache-deps.nix {
+    inherit lib;
+    fetchCargoDeps = pkgs.buildPackages.fetchCargoDeps;
+  };
   accacheBazelCrates = mkAosBazelCargoDeps {
     name = "accache-bazel-crates";
     repositoryName = "accache_crates";
     workspaceRoot = ../../../crates/accache;
-    cargoVendor = pkgs.accache.passthru.cargoDeps;
+    cargoVendor = accacheDeps.cargoDeps;
     excludeDirs = [];
     platforms = [
       "x86_64-unknown-linux-gnu"
@@ -226,6 +265,19 @@
       aos_static = aosBazelStaticLibraries;
       aos_wasm_crates = aosBazelWasmCrates;
     };
+  aosBazelCrossRepositories =
+    if pkgs.stdenv.isCross && pkgs.stdenv.hostPlatform.isLinux
+    then
+      pkgs.buildPackages.aosBazelRepositories
+      // {
+        aos_bpf_tools = pkgs.buildPackages.mkAosBazelBpfTools {
+          linuxHeaders = pkgs.linux-headers;
+          libbpf = pkgs.libbpf;
+        };
+        aos_native = mkAosBazelNativeLibrariesFor pkgs;
+        aos_runtime_tools = mkAosBazelRuntimeTools {runtimePkgs = pkgs;};
+      }
+    else null;
   mkAosBazelWorkspace = import ./workspace.nix {
     inherit pkgs lib;
     modules = aosBazelModules;
@@ -247,6 +299,39 @@
       "pkgs/security/aos-ebpf-net-policy.bpf.c"
       "pkgs/security/aos-ebpf-net-policy.c"
     ];
+  };
+  aosBazelCrossWorkspace =
+    if pkgs.stdenv.isCross && pkgs.stdenv.hostPlatform.isLinux
+    then
+      pkgs.buildPackages.mkAosBazelWorkspace {
+        root = ../../..;
+        toolchains = pkgs.buildPackages.mkAosBazelCrossToolchains {
+          crossPkgs = pkgs;
+        };
+        repositories = aosBazelCrossRepositories;
+        sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
+        extraFiles = [
+          "pkgs/security/BUILD.bazel"
+          "pkgs/security/aos-ebpf-lsm-policy.bpf.c"
+          "pkgs/security/aos-ebpf-lsm-policy.c"
+          "pkgs/security/aos-ebpf-net-policy.bpf.c"
+          "pkgs/security/aos-ebpf-net-policy.c"
+        ];
+      }
+    else null;
+  mkAosBazelFirstPartyPackage = import ./first-party.nix {
+    inherit
+      pkgs
+      lib
+      aosBazelWorkspace
+      aosBazelCrossWorkspace
+      aosBazelRepositories
+      aosBazelCrossRepositories
+      mkAosBazelRuntimeTools
+      mkAosBazelWorkspace
+      mkAosBazelBuild
+      mkAosBazelPackage
+      ;
   };
   mkAosBazelShell = {workspace ? aosBazelWorkspace}:
     (import ./development.nix {inherit pkgs lib workspace;}).shell;

@@ -1,7 +1,7 @@
 ##! aos-release-signer — file-backed release signing adapter
 ##!
-##! Builds the `aos-release-signer` binary from the shared `crates/` cargo
-##! workspace. `aos maintain release` commands invoke a deployment-configured signer
+##! Builds the `aos-release-signer` binary from the shared `crates/` workspace.
+##! `aos maintain release` commands invoke a deployment-configured signer
 ##! executable with the `sign-exchange-v1` operation; this adapter serves that
 ##! protocol from operator-owned key files for registries without an HSM, such
 ##! as `andyl/experimental`.
@@ -12,12 +12,13 @@
 ##! verification copies from the image assembly.
 {
   lib,
+  stdenv,
+  mkAosBazelFirstPartyPackage,
   mkAosCargoPackage,
   aosWorkspaceVendor,
 }: let
   version = "0.1.0";
-in
-  mkAosCargoPackage {
+  common = {
     platformSupport = {
       build = [
         {
@@ -52,26 +53,32 @@ in
       role = "public-package";
     };
     pname = "aos-release-signer";
+    inherit version;
     smokeTest = lib.qualification.providerExecutableProbe {
       name = "aos-release-signer";
       entryPoint = "bin/aos-release-signer";
     };
-    inherit version;
-    cargoDeps = aosWorkspaceVendor;
-
-    cargoFlags = "-p aos-release-signer";
-    cargoRoot = "crates";
-
-    buildDeps = [];
-    runtimeDeps = [];
-
-    # The workspace test suite, including this crate's unit tests, runs in the
-    # `aos` package's check phase; this derivation only installs the binary.
-    doCheck = false;
-
     meta = {
       description = "aos-release-signer — file-backed release signing adapter";
       homepage = "https://github.com/andyl/andyl-os";
       license = "Apache-2.0";
     };
-  }
+  };
+in
+  if stdenv.hostPlatform.isDarwin
+  then
+    mkAosCargoPackage (common
+      // {
+        cargoDeps = aosWorkspaceVendor;
+        cargoFlags = "-p aos-release-signer";
+        cargoRoot = "crates";
+        buildDeps = [];
+        runtimeDeps = [];
+        doCheck = false;
+      })
+  else
+    mkAosBazelFirstPartyPackage (common
+      // {
+        packageLabel = "//crates/release/aos-release-signer:package";
+        runtimeDeps = [];
+      })

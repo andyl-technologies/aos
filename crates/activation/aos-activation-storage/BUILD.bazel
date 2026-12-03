@@ -1,5 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:compile.bzl", "rust_library", "rust_static_binary")
 load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
@@ -47,11 +47,12 @@ STORAGE_BINS = {
 }
 
 [
-    rust_binary(
+    rust_static_binary(
         name = bin_name,
         srcs = [bin_src],
         crate_root = bin_src,
         package = PACKAGE,
+        rustc_env_files = ["@aos_runtime_tools//:zfs.env"] if bin_name == "aos-zfs-memory-policy" else [],
         deps = [
             ":aos_activation_storage",
             "//crates/modules/aos-module-format:aos_module_format",
@@ -76,4 +77,78 @@ aos_package(
         for bin_name in STORAGE_BINS
     },
     executables = ["bin/" + bin_name for bin_name in STORAGE_BINS],
+)
+
+aos_package(
+    name = "storage_format_package",
+    artifacts = {
+        ":aos-storage-format-provider": "bin/aos-storage-format-provider",
+    },
+    executables = ["bin/aos-storage-format-provider"],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-storage-format-provider",
+    version = "0.1.0",
+)
+
+aos_package(
+    name = "boot_transaction_storage_package",
+    artifacts = {
+        ":aos-boot-transaction-storage-provider": "bin/aos-boot-transaction-storage-provider",
+    },
+    executables = ["bin/aos-boot-transaction-storage-provider"],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-boot-transaction-storage-provider",
+    version = "0.1.0",
+)
+
+aos_package(
+    name = "cryptsetup_package",
+    artifacts = {
+        ":aos-cryptsetup-provider": "bin/aos-cryptsetup-provider",
+    },
+    executables = ["bin/aos-cryptsetup-provider"],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-cryptsetup-provider",
+    version = "0.1.0",
+)
+
+aos_package(
+    name = "zfs_package",
+    artifacts = {
+        ":aos-zfs-dataset-provider": "bin/aos-zfs-dataset-provider",
+        ":aos-zfs-maintenance": "bin/aos-zfs-maintenance",
+        ":aos-zfs-memory-policy": "bin/aos-zfs-memory-policy",
+        ":aos-zfs-pool-provider": "bin/aos-zfs-pool-provider",
+    },
+    executables = [
+        "bin/aos-zfs-dataset-provider",
+        "bin/aos-zfs-maintenance",
+        "bin/aos-zfs-memory-policy",
+        "bin/aos-zfs-pool-provider",
+    ],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-zfs-provider",
+    version = "0.1.0",
+)
+
+aos_package(
+    name = "storage_provisioning_package",
+    artifacts = {
+        ":aos-storage-provisioning-marker-observer": "bin/aos-storage-provisioning-marker-observer",
+        ":aos-storage-provisioning-provider": "bin/aos-storage-provisioning-provider",
+        "//crates/boot/aos-installer:aos-installer": "bin/aos-installer",
+    },
+    executables = [
+        "bin/aos-installer",
+        "bin/aos-storage-provisioning-marker-observer",
+        "bin/aos-storage-provisioning-provider",
+    ],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-storage-provisioning-provider",
+    version = "0.1.0",
 )

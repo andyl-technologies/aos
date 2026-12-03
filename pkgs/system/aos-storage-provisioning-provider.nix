@@ -2,11 +2,8 @@
 {
   lib,
   stdenv,
-  mkAosCargoPackage,
-  mkCargoArtifacts,
-  mkCargoDummySource,
-  aosWorkspaceVendor,
-  patchelf,
+  buildPackages,
+  mkAosBazelFirstPartyPackage,
   systemd,
   util-linux,
   mdadm,
@@ -28,50 +25,8 @@
   aos-boot-storage,
 }: let
   version = "0.1.0";
-  cargoDeps = aosWorkspaceVendor;
-  targetTriple =
-    {
-      "x86_64-linux" = "x86_64-unknown-linux-gnu";
-      "aarch64-linux" = "aarch64-unknown-linux-gnu";
-    }
-    .${
-      stdenv.hostPlatform.system
-    };
-  staticBuildSetup = ''
-    target_triple="$(rustc -vV | sed -n 's/^host: //p')"
-    test "$target_triple" = "${targetTriple}"
-    rustflags_var="CARGO_TARGET_$(printf '%s' "$target_triple" | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS"
-    mkdir -p "$TMPDIR/static-shim"
-    ln -s "$(dirname "$(cc -print-libgcc-file-name)")/libgcc_s.a" \
-      "$TMPDIR/static-shim/libgcc_eh.a"
-    export "$rustflags_var=-C target-feature=+crt-static -C relocation-model=static -L $TMPDIR/static-shim"
-    export CARGO_BUILD_TARGET="$target_triple"
-  '';
-  cargoArtifactContract = {
-    family = "aos-storage-provisioning-provider-static-release-and-test";
-    target = targetTriple;
-    rustflags = "-C target-feature=+crt-static -C relocation-model=static";
-    nativeInputs = map toString [patchelf];
-    licenseScope = "Apache-2.0";
-  };
-  cargoArtifacts = mkCargoArtifacts {
-    pname = "aos-storage-provisioning-provider-static-artifacts";
-    inherit version cargoDeps cargoArtifactContract;
-    src = mkCargoDummySource {
-      srcRoot = ../../crates;
-      name = "aos-storage-provisioning-provider-dummy-source";
-      cargoRoot = "crates";
-    };
-    cargoRoot = "crates";
-    cargoBuildCommands = [
-      "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-activation-storage --bin aos-storage-provisioning-provider --bin aos-storage-provisioning-marker-observer -p aos-installer --bin aos-installer"
-      "test --release --no-run --frozen --offline -j$NIX_BUILD_CORES -p aos-activation-storage -p aos-storage-layout -p aos-installer -p aos-boot-media"
-    ];
-    preBuild = staticBuildSetup;
-    buildDeps = [patchelf];
-  };
 in
-  mkAosCargoPackage {
+  mkAosBazelFirstPartyPackage {
     platformSupport = {
       build = [
         {
@@ -90,23 +45,18 @@ in
       role = "public-package";
     };
     pname = "aos-storage-provisioning-provider";
+    inherit version;
+    packageLabel = "//crates/activation/aos-activation-storage:storage_provisioning_package";
     smokeTest = lib.qualification.providerExecutableProbe {
       name = "aos-storage-provisioning-provider";
       entryPoint = "bin/aos-storage-provisioning-provider";
     };
 
-    inherit version cargoDeps cargoArtifacts cargoArtifactContract;
-    cargoRoot = "crates";
-    cargoNextest = true;
-    cargoFlags = "-p aos-activation-storage --bin aos-storage-provisioning-provider --bin aos-storage-provisioning-marker-observer -p aos-installer --bin aos-installer";
-    cargoTestFlags = "-p aos-activation-storage -p aos-storage-layout -p aos-installer -p aos-boot-media";
-    doCheck = true;
-    buildDeps = [patchelf];
+    buildDeps = [buildPackages.patchelf];
     runtimeDeps = [systemd util-linux mdadm e2fsprogs xfsprogs dosfstools efibootmgr gptfdisk openssl zstd bash coreutils jq aos];
 
     module = ./_aos-storage-provisioning-provider;
     moduleDeps = [aos-metadata-provider aos-nix-store-provider service-management storage-interface aos-boot-storage];
-    preBuild = staticBuildSetup;
 
     postInstall = ''
       # Repart invokes filesystem helpers by name. Its native caller clears the
@@ -127,22 +77,30 @@ in
           -e 's|@util-linux@|${util-linux}|g' \
           ${./_aos-storage-provisioning-provider/aos-storage-topology.sh} > "$out/bin/aos-storage-topology"
       chmod 0555 "$out/bin/aos-storage-topology"
-      ${bash}/bin/bash ${./_aos-storage-provisioning-provider/check-repart-helpers.sh} \
-        "$out/bin/aos-storage-repart" "$TMPDIR/repart-helper-check" "${coreutils}/bin/env" \
-        "${util-linux}/sbin/sfdisk" "${jq}/bin/jq"
+      ${lib.optionalString (!stdenv.isCross) ''
+        ${bash}/bin/bash ${./_aos-storage-provisioning-provider/check-repart-helpers.sh} \
+          "$out/bin/aos-storage-repart" "$TMPDIR/repart-helper-check" "${coreutils}/bin/env" \
+          "${util-linux}/sbin/sfdisk" "${jq}/bin/jq"
+      ''}
       test -x "$out/bin/aos-storage-provisioning-provider"
       test -x "$out/bin/aos-storage-provisioning-marker-observer"
       test -x "$out/bin/aos-installer"
-      if patchelf --print-interpreter "$out/bin/aos-storage-provisioning-provider" \
+      if ${buildPackages.patchelf}/bin/patchelf --print-interpreter "$out/bin/aos-storage-provisioning-provider" \
           > "$TMPDIR/provider.interpreter" 2>/dev/null; then
         printf '%s unexpectedly has ELF interpreter: ' aos-storage-provisioning-provider
         cat "$TMPDIR/provider.interpreter"
         exit 1
       fi
-      if patchelf --print-interpreter "$out/bin/aos-storage-provisioning-marker-observer" \
+      if ${buildPackages.patchelf}/bin/patchelf --print-interpreter "$out/bin/aos-storage-provisioning-marker-observer" \
           > "$TMPDIR/marker-observer.interpreter" 2>/dev/null; then
         printf '%s unexpectedly has ELF interpreter: ' aos-storage-provisioning-marker-observer
         cat "$TMPDIR/marker-observer.interpreter"
+        exit 1
+      fi
+      if ${buildPackages.patchelf}/bin/patchelf --print-interpreter "$out/bin/aos-installer" \
+          > "$TMPDIR/installer.interpreter" 2>/dev/null; then
+        printf '%s unexpectedly has ELF interpreter: ' aos-installer
+        cat "$TMPDIR/installer.interpreter"
         exit 1
       fi
     '';

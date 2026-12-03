@@ -1,5 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:compile.bzl", "rust_library", "rust_static_binary")
 load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
@@ -22,6 +22,7 @@ rust_library(
     ),
     crate_root = "src/lib.rs",
     package = PACKAGE,
+    rustc_env_files = ["@aos_runtime_tools//:nftables.env"],
     deps = [
         "//crates/activation/aos-activation:aos_activation",
         "//crates/core/aos-core:aos_core",
@@ -31,7 +32,7 @@ rust_library(
     ],
 )
 
-rust_binary(
+rust_static_binary(
     name = "aos-network-ruleset-provider",
     srcs = ["src/main.rs"],
     crate_root = "src/main.rs",
