@@ -51,6 +51,8 @@ members = [
     "crucible/crucible-device",
     "crucible/crucible-engine",
     "crucible/crucible-guest",
+    "crucible/crucible-node-format",
+    "crucible/crucible-node-transport",
     "crucible/crucible-qemu-debug-gateway",
     "crucible/crucible-qemu-host",
     "crucible/crucible-qemu-plugin",
@@ -374,6 +376,8 @@ aos-hub-db = { path = "hub/aos-hub-db" }
 aos-hub-client = { path = "hub/aos-hub-client" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
+crucible-node-format = { path = "crucible/crucible-node-format" }
+crucible-node-transport = { path = "crucible/crucible-node-transport" }
 crucible-ram = { path = "crucible/crucible-ram" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
 aos-sandbox = { path = "sandbox/aos-sandbox" }

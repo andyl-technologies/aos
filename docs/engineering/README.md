@@ -297,6 +297,10 @@ QEMU integration and transport:
   region layout and wake protocol.
 - [Host/plugin control protocol](crucible/control-protocol.md) specifies the
   framed socket protocol and version handshake.
+- [Universal simulation node contract (CNP/1)](crucible/node-contract.md)
+  covers `crucible-node-format`, `crucible-node-transport`, exact versus
+  quantized timing, `SimulationNode`, `WorldActivationBarrier`, and the
+  QEMU-SIM, `gem5 + DMTCP`, and opt-in KVM quantized providers.
 - [I/O sub-nodes](crucible/io-subnodes.md) covers deterministic disk, 9p, and
   network devices.
 - [Guest-host channel](crucible/guest-host-channel.md) covers the optional
