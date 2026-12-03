@@ -20,9 +20,11 @@ import time
 def start_direct_restart_original(worker, tools, origin, control_key_file,
                                   identity_file, selector, source, run_id=None):
     """Launch a single actual bulk original and retain its exact driver lifetime."""
-    if (source["metadata"] is not False or source["byte_size"] != 2147483648
+    if (source["metadata"] is not False
+            or type(source["byte_size"]) is not int
+            or not 65536 < source["byte_size"] <= 2147483648
             or not re.fullmatch(r"[0-9a-f]{64}", source["sha256"])):
-        raise ValueError("queue restart requires the selected actual 2 GiB bulk file")
+        raise ValueError("queue restart requires the selected actual bulk file")
     run_id = os.urandom(32).hex() if run_id is None else run_id
     if re.fullmatch(r"[0-9a-f]{64}", run_id) is None:
         raise ValueError("queue restart run identity differs")

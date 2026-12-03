@@ -95,7 +95,6 @@
     buildDeps = [pkgs.perl pkgs.pkg-config pkgs.openssl pkgs.sqlite pkgs.protobuf];
     runtimeDeps = [pkgs.openssl pkgs.sqlite pkgs.libssh2 pkgs.zlib];
     doCheck = true;
-    sharedBuildCache = false;
   };
 in
   assert import ./_hub-standalone-lock.nix

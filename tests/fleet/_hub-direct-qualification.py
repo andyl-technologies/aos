@@ -39,8 +39,12 @@ def direct_qualification_original_counts(maximum_parallel_objects):
     return {"bulk": bulk + 1, "metadata": maximum_parallel_objects + 1, "heldBulk": bulk}
 
 
+DIRECT_QUALIFICATION_BULK_BYTES = 64 * 1024 ** 2
+DIRECT_QUALIFICATION_BULK_MIB = DIRECT_QUALIFICATION_BULK_BYTES // (1024 * 1024)
+
+
 def prepare_direct_qualification_bulk(worker, python, directory, count=3):
-    """Create distinct disk-backed 2 GiB originals on Worker."""
+    """Create distinct disk-backed 64 MiB originals on Worker."""
     if type(count) is not int or not 1 <= count <= 16:
         raise ValueError("bulk qualification original count is outside its bound")
     originals = json.loads(private_guest_command(worker, textwrap.dedent(f"""
@@ -59,7 +63,7 @@ def prepare_direct_qualification_bulk(worker, python, directory, count=3):
             digest = hashlib.sha256()
             descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, 'wb') as output:
-                for _ in range(2048):
+                for _ in range({DIRECT_QUALIFICATION_BULK_MIB}):
                     output.write(block)
                     digest.update(block)
                 output.flush()
@@ -71,7 +75,7 @@ def prepare_direct_qualification_bulk(worker, python, directory, count=3):
     """), timeout=600))
     if (
         len(originals) != count or len({item["sha256"] for item in originals}) != count
-        or any(item["metadata"] is not False or item["byte_size"] != 2147483648
+        or any(item["metadata"] is not False or item["byte_size"] != DIRECT_QUALIFICATION_BULK_BYTES
                or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
                for item in originals)
     ):

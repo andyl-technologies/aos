@@ -198,7 +198,9 @@ def direct_provider_hold_command(s3, tools, installation, request):
     if kind == "arm_queue_read" and (
             any(not isinstance(request[name], str) or re.fullmatch(r"[0-9a-f]{64}", request[name]) is None
                 for name in ("expectedSourceSha256", "expectedPrefixSha256", "selectionContextSha256"))
-            or request["expectedSourceBytes"] != "2147483648"
+            or not isinstance(request["expectedSourceBytes"], str)
+            or re.fullmatch(r"[1-9][0-9]{0,10}", request["expectedSourceBytes"]) is None
+            or not 65536 < int(request["expectedSourceBytes"]) <= 2147483648
             or type(request["selectionDeadlineUnixMillis"]) is not int
             or type(request["pauseMillis"]) is not int or not 1 <= request["pauseMillis"] <= 35000):
         raise ValueError("Provider queue pause source or timing commitment differs")

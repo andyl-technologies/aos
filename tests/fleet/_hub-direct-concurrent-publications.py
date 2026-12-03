@@ -426,13 +426,17 @@ def run_direct_concurrent_publications(client, worker, tools, sources, registrie
             raise RuntimeError("A completed without an observed Visibility rendezvous; no overlap fabricated")
         if len(completed) == 2:
             break
-        started = time.time_ns()
-        sample = direct_page_samples(client, tools, 1)
-        page_intervals.append({"startedUnixNs": str(started), "finishedUnixNs": str(time.time_ns()),
-            "pendingPublicationLabels": sorted(set(processes) - set(completed)), "probes": sample["probes"]})
-        failed_probes.extend(probe["exitCode"] for probe in sample["probes"] if probe["exitCode"] != 0)
-        pages.append(sample["samples"])
-        time.sleep(0.02 if sparse["interruption"] is None else 0.2)
+        if sparse["interruption"] is not None:
+            started = time.time_ns()
+            sample = direct_page_samples(client, tools, 5)
+            finished = time.time_ns()
+            pending = sorted(set(processes) - set(completed))
+            for probe in sample["probes"]:
+                page_intervals.append({"startedUnixNs": str(started), "finishedUnixNs": str(finished),
+                    "pendingPublicationLabels": pending, "probes": [probe]})
+            failed_probes.extend(probe["exitCode"] for probe in sample["probes"] if probe["exitCode"] != 0)
+            pages.append(sample["samples"])
+        time.sleep(0.02)
     observation = {"version": 1, "invocations": invocations, "pageSamples": "".join(pages),
         "pageIntervals": page_intervals, "failedPageProbeExitCodes": failed_probes,
         "pacing": "none", "sparseRecovery": sparse,

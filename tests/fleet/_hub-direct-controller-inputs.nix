@@ -7,8 +7,12 @@
   separateDatabase ? true,
   readRevisionFixture ? null,
   nativeBodyObservationTools ? null,
+  sharedBazelCacheDir ? null,
+  sharedRustTargetDir ? null,
 }: let
-  aos = import source {};
+  aos = import source {
+    inherit sharedBazelCacheDir sharedRustTargetDir;
+  };
   spec = import (source + "/tests/fleet/hub-hybrid.nix") {
     inherit (aos) lib pkgs;
     mkSystem = import ./_hub-fixture-system.nix {inherit (aos) mkSystem;};
