@@ -18,9 +18,7 @@ impl DequeuedFaultEvent {
     pub fn canonical_length(&self) -> Result<usize, FaultEventError> {
         let payload_length =
             u32::try_from(self.payload.len()).map_err(|_| FaultEventError::Bounds)?;
-        if payload_length == 0
-            || payload_length > HARD_FAULT_PAYLOAD_BYTES
-            || self.header.payload_length != payload_length
+        if payload_length > HARD_FAULT_PAYLOAD_BYTES || self.header.payload_length != payload_length
         {
             return Err(FaultEventError::Bounds);
         }
@@ -115,7 +113,7 @@ fn decode(bytes: &[u8]) -> Result<(FaultEventHeaderV1, usize), FaultEventError> 
             .try_into()
             .map_err(|_| FaultEventError::CheckpointLength)?,
     );
-    if length == 0 || length > HARD_FAULT_PAYLOAD_BYTES {
+    if length > HARD_FAULT_PAYLOAD_BYTES {
         return Err(FaultEventError::Bounds);
     }
     if payload.len() != usize::try_from(length).map_err(|_| FaultEventError::CheckpointLength)? {

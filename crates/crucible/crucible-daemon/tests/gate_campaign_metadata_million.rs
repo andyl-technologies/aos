@@ -19,11 +19,10 @@ use crucible_campaign::{
     CampaignLineage, CampaignMode, CampaignPlannerDriver, CampaignPlannerStepOutcome,
     CampaignPolicy, CampaignRepository, CampaignSeed, CandidateSource, CanonicalFrontierPlanner,
     ChoiceClassContext, ChoiceCoordinate, ChoiceDomain, ChoiceOpportunity, ChoiceSource,
-    ChoiceValue, ControlRequest, DaemonEpoch, DebuggerAuthorityKey, DiscreteAlternative,
-    DiscreteDomain, ExactRational, ExplorerPolicy, FairnessPolicy, MAX_CAMPAIGN_SNAPSHOT_ANCESTRY,
-    PlannerAuthorityKey, PlannerClient, PlannerDisposition, PlanningBudget,
-    ProgressiveWideningPolicy, PuctPolicy, RetentionPolicy, ScenarioDefId, SelectableDeclaration,
-    StopCondition, WorkerSlotId,
+    ChoiceValue, ControlRequest, DaemonEpoch, DiscreteAlternative, DiscreteDomain, ExactRational,
+    ExplorerPolicy, FairnessPolicy, MAX_CAMPAIGN_SNAPSHOT_ANCESTRY, PlannerClient,
+    PlannerDisposition, PlanningBudget, ProgressiveWideningPolicy, PuctPolicy, RetentionPolicy,
+    ScenarioDefId, SelectableDeclaration, StopCondition, WorkerSlotId,
 };
 use crucible_daemon::{CanonicalPlannerProcessConfig, CanonicalPlannerProcessSupervisor};
 use crucible_store::content_store::{
@@ -254,14 +253,7 @@ fn run_corpus(
             None => blobs.clone(),
         };
     let refs = Arc::new(DirectoryRefBackend::new(root.join("refs")));
-    let planner_authority = PlannerAuthorityKey::from_bytes([0x91; 32])?;
-    let debugger_authority = DebuggerAuthorityKey::from_bytes([0x92; 32])?;
-    let repository = Arc::new(CampaignRepository::with_component_authorities(
-        repository_blobs,
-        refs.clone(),
-        planner_authority.clone(),
-        debugger_authority.clone(),
-    )?);
+    let repository = Arc::new(CampaignRepository::new(repository_blobs, refs.clone()));
     let scenario = ScenarioDefId::from_hash(CampaignHash::derive(
         "gate.campaign-million.scenario",
         b"single-lightweight-branch",
@@ -342,13 +334,10 @@ fn run_corpus(
     let worker_peak_rss = Arc::new(AtomicU64::new(0));
     let (supervisor, _cancellation) = CanonicalPlannerProcessSupervisor::new(config);
     let supervisor = supervisor.with_worker_peak_rss_observer(Arc::clone(&worker_peak_rss));
-    let client = PlannerClient::new(
-        campaign_store_profile::ProfilePlannerService::new(
-            AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor, planner_authority),
-            profiler.clone(),
-        ),
-        PlannerAuthorityKey::from_bytes([0x91; 32])?,
-    );
+    let client = PlannerClient::new(campaign_store_profile::ProfilePlannerService::new(
+        AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor),
+        profiler.clone(),
+    ));
     let mut planner = CampaignPlannerDriver::new(
         Arc::clone(&repository),
         client,
@@ -505,12 +494,10 @@ fn run_corpus(
     drop(blobs);
 
     let (cold_blobs, cold_maintenance) = sqlite_blob_graph(root)?;
-    let cold = CampaignRepository::with_component_authorities(
+    let cold = CampaignRepository::new(
         cold_blobs,
         Arc::new(DirectoryRefBackend::new(root.join("refs"))),
-        PlannerAuthorityKey::from_bytes([0x91; 32])?,
-        debugger_authority,
-    )?;
+    );
     progress.report(
         admissions / REQUEST_SIZE,
         "cold-queue",

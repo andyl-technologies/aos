@@ -57,7 +57,7 @@ pub(super) fn cli_exit_machine_readable_output_records_final_outcome() -> Result
         Some(&run_plan),
         None,
         None,
-        &mut NullBackendCommandRunner,
+        &mut LocalBackendCommandRunner,
     )?;
 
     let entries = backend_machine_readable_trace_entries(&outcome);

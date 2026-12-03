@@ -22,14 +22,14 @@ use crucible_campaign::{
     CampaignServiceOperation, CandidateGeneratorAlgorithm, CandidateGeneratorSpec, CandidateSource,
     CanonicalFrontierPlanner, ChoiceClassContext, ChoiceCoordinate, ChoiceDomain,
     ChoiceOpportunity, ChoicePolicy, ChoiceSource, ChoiceValue, ConfigurationId, ContinuationState,
-    ControlRequest, CoverageProjection, DebugSessionId, DebuggerAuthorityKey, DebuggerSubmission,
+    ControlRequest, CoverageProjection, DebugSessionId, DebuggerSubmission,
     ExplainCampaignAttemptRequest, ExplorerPolicy, FairnessPolicy,
-    GetCampaignFrontierObjectRequest, MeasurementSet, Observation, PlannerAuthorityKey,
-    PlannerDisposition, PlannerExecutionSupervisor, PlannerProposalDisposition, PlannerRequest,
-    PlanningBudget, ProgressiveWideningPolicy, PropertyVerdictSet, Proposal, PuctPolicy,
-    RepositoryCampaignService, RetentionPolicy, ScenarioDefId, SelectableDeclaration, Selection,
-    SelectionOrigin, StatisticalDistribution, StatisticalDrawPlan, StatisticalSamplingDesign,
-    StopCondition, StopOutcome, SupervisedPlannerExecution,
+    GetCampaignFrontierObjectRequest, MeasurementSet, Observation, PlannerDisposition,
+    PlannerExecutionSupervisor, PlannerProposalDisposition, PlannerRequest, PlanningBudget,
+    ProgressiveWideningPolicy, PropertyVerdictSet, Proposal, PuctPolicy, RepositoryCampaignService,
+    RetentionPolicy, ScenarioDefId, SelectableDeclaration, Selection, SelectionOrigin,
+    StatisticalDistribution, StatisticalDrawPlan, StatisticalSamplingDesign, StopCondition,
+    StopOutcome, SupervisedPlannerExecution,
 };
 use crucible_store::content_store::{
     ImmutableBlobBackend, MemoryBlobBackend, MemoryRefBackend, MutableRefBackend,
@@ -94,14 +94,7 @@ fn finite_and_generated_sources_converge_and_resume_after_restart() -> Result<()
         64 * 1024 * 1024,
     ));
     let refs: Arc<dyn MutableRefBackend> = Arc::new(MemoryRefBackend::new());
-    let planner_authority = PlannerAuthorityKey::from_bytes([0x21; 32])?;
-    let debugger_authority = DebuggerAuthorityKey::from_bytes([0x22; 32])?;
-    let repository = CampaignRepository::with_component_authorities(
-        Arc::clone(&blobs),
-        Arc::clone(&refs),
-        planner_authority.clone(),
-        debugger_authority.clone(),
-    )?;
+    let repository = CampaignRepository::new(Arc::clone(&blobs), Arc::clone(&refs));
     let (lineage, domain, opportunity) = publish_boolean_choice(&repository, "branch-point")?;
 
     let generator = CandidateGeneratorSpec::new(
@@ -174,8 +167,7 @@ fn finite_and_generated_sources_converge_and_resume_after_restart() -> Result<()
         BranchBudget::new(2, 2)?,
         StopCondition::NextChoice,
     )?;
-    let debugger_submission = DebuggerSubmission::authorize(
-        &debugger_authority,
+    let debugger_submission = DebuggerSubmission::new(
         finite_accepted.new_snapshot,
         debug_session,
         generated_request.clone(),
@@ -311,12 +303,7 @@ fn finite_and_generated_sources_converge_and_resume_after_restart() -> Result<()
     )?;
 
     drop(repository);
-    let restarted = CampaignRepository::with_component_authorities(
-        blobs,
-        refs,
-        planner_authority,
-        debugger_authority,
-    )?;
+    let restarted = CampaignRepository::new(blobs, refs);
     let restarted_head = restarted.head(BRANCH_CAMPAIGN)?;
     assert_eq!(restarted_head.snapshot_id(), observed);
     assert_execution_basis(
@@ -417,14 +404,7 @@ fn statistical_estimate_only_includes_policy_predeclared_executions() -> Result<
         64 * 1024 * 1024,
     ));
     let refs: Arc<dyn MutableRefBackend> = Arc::new(MemoryRefBackend::new());
-    let planner_authority = PlannerAuthorityKey::from_bytes([0x31; 32])?;
-    let debugger_authority = DebuggerAuthorityKey::from_bytes([0x32; 32])?;
-    let repository = CampaignRepository::with_component_authorities(
-        Arc::clone(&blobs),
-        Arc::clone(&refs),
-        planner_authority.clone(),
-        debugger_authority.clone(),
-    )?;
+    let repository = CampaignRepository::new(Arc::clone(&blobs), Arc::clone(&refs));
     let (lineage, domain, opportunity) = publish_modeled_boolean_choice(&repository)?;
     let model = opportunity
         .model_prior()
@@ -481,17 +461,14 @@ fn statistical_estimate_only_includes_policy_predeclared_executions() -> Result<
     let (engine, artifact, initial_state) = repository
         .publish_canonical_frontier_planner_basis()?
         .into_parts();
-    let planner = crucible_campaign::PlannerClient::new(
-        crucible_campaign::AuthorizedPlannerService::new(
+    let planner =
+        crucible_campaign::PlannerClient::new(crucible_campaign::AuthorizedPlannerService::new(
             CanonicalFrontierPlanner,
             RecordingPlannerSupervisor {
                 requests: Arc::clone(&recorded_requests),
                 proposals: Arc::clone(&recorded_proposals),
             },
-            planner_authority.clone(),
-        ),
-        planner_authority.clone(),
-    );
+        ));
     let mut driver = CampaignPlannerDriver::new(
         Arc::clone(&repository),
         planner,
@@ -564,13 +541,18 @@ fn statistical_estimate_only_includes_policy_predeclared_executions() -> Result<
         .project_statistical_estimate(STATISTICAL_CAMPAIGN, statistical_observed)?
         .endpoints()[0]
         .observation();
-    let statistical_basis = repository
-        .collect_finite_statistical_evidence(STATISTICAL_CAMPAIGN, statistical_observed)?
-        .draws()[0]
-        .execution()
-        .execution_basis()
-        .admission()
-        .id()?;
+    let statistical_basis = CampaignClient::new(RepositoryCampaignService::new(
+        repository.as_ref(),
+        AllowCampaignQueries,
+    ))
+    .explain_campaign_attempt(&ExplainCampaignAttemptRequest::new(
+        CampaignPrincipal::new("gate:branch-point-model")?,
+        CampaignName::new(STATISTICAL_CAMPAIGN)?,
+        statistical_observed,
+        statistical_attempt.id()?,
+    )?)?
+    .admission()
+    .id()?;
 
     let operator_request = intervention_request(
         &statistical_request,
@@ -636,12 +618,8 @@ fn statistical_estimate_only_includes_policy_predeclared_executions() -> Result<
         BranchRequestCause::Debugger(debug_session),
         StopCondition::EventCount(1),
     )?;
-    let debugger_submission = DebuggerSubmission::authorize(
-        &debugger_authority,
-        operator_observed,
-        debug_session,
-        debugger_request.clone(),
-    )?;
+    let debugger_submission =
+        DebuggerSubmission::new(operator_observed, debug_session, debugger_request.clone())?;
     let debugger_requested =
         repository.submit_debugger_branch_request(STATISTICAL_CAMPAIGN, &debugger_submission)?;
     let debugger_proposal = proposal_at_head(
@@ -836,12 +814,7 @@ fn statistical_estimate_only_includes_policy_predeclared_executions() -> Result<
 
     drop(driver);
     drop(repository);
-    let restarted = CampaignRepository::with_component_authorities(
-        blobs,
-        refs,
-        planner_authority,
-        debugger_authority,
-    )?;
+    let restarted = CampaignRepository::new(blobs, refs);
     let rebuilt = restarted.project_statistical_estimate(STATISTICAL_CAMPAIGN, completed_head)?;
     assert_eq!(rebuilt.endpoints(), estimate.endpoints());
     assert_explained_basis(

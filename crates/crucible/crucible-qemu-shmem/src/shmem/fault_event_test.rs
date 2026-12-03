@@ -261,3 +261,34 @@ fn drained_event_checkpoint_round_trips_and_rejects_trailing_bytes() {
         Err(FaultEventError::CheckpointLength)
     );
 }
+
+#[test]
+fn event_transport_and_checkpoint_round_trip_empty_payload() {
+    let ring = RingHeader::new();
+    let mut slots = vec![FaultEventSlotV1::new(); 2];
+    let arena_header = FaultPayloadArenaHeader::new();
+    let mut arena = vec![0_u8; 4096];
+    enqueue_fault_event(
+        &ring,
+        &mut slots,
+        &arena_header,
+        &mut arena,
+        65_536,
+        header(),
+        &[],
+    )
+    .expect("empty payload event enqueues");
+    let event = dequeue_fault_event(&ring, &mut slots, &arena_header, &arena, 65_536)
+        .expect("empty payload event transport")
+        .expect("one event is present");
+    assert_eq!(event.header.payload_offset, 0);
+    assert_eq!(event.header.payload_length, 0);
+    assert!(event.payload.is_empty());
+    let bytes = event
+        .canonical_bytes()
+        .expect("empty payload event encodes");
+    assert_eq!(
+        DequeuedFaultEvent::from_canonical_bytes(&bytes).expect("empty payload event decodes"),
+        event
+    );
+}

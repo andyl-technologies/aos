@@ -422,8 +422,7 @@ impl CampaignRepository {
         }
 
         let snapshot = self.read_snapshot(inspection.manifest().source_snapshot().content_id())?;
-        let (finding, _) = self.finding_with_proof(snapshot.snapshot.roots().findings, finding)?;
-        Ok(finding)
+        self.lookup_finding(snapshot.snapshot.roots().findings, finding)
     }
 
     /// Authenticates one exact-capable finding in a complete imported archive.

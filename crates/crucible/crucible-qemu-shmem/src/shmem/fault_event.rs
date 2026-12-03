@@ -236,8 +236,8 @@ impl FaultEventHeaderV1 {
             || self.binding_hash == [0; 32]
             || self.action_hash == [0; 32]
             || self.target_hash == [0; 32]
-            || self.payload_length == 0
             || self.payload_length > HARD_FAULT_PAYLOAD_BYTES
+            || (self.payload_length == 0 && self.payload_offset != 0)
         {
             return Err(FaultEventError::Invariant);
         }
@@ -328,9 +328,13 @@ pub fn enqueue_fault_event(
     let (write, index) = producer_ring_slot(ring, slots.len())?;
     let reservation = reserve_arena(arena_header, arena.len(), payload.len())?;
     copy_payload(arena, reservation.payload_start, payload)?;
-    header.payload_offset = arena_region_offset
-        .checked_add(reservation.payload_start % arena.len() as u64)
-        .ok_or(FaultTransportError::ArithmeticOverflow)?;
+    header.payload_offset = if payload.is_empty() {
+        0
+    } else {
+        arena_region_offset
+            .checked_add(reservation.payload_start % arena.len() as u64)
+            .ok_or(FaultTransportError::ArithmeticOverflow)?
+    };
     header.payload_length = u32::try_from(payload.len())
         .map_err(|_| FaultTransportError::PayloadTooLarge { len: payload.len() })?;
     header.payload_hash = *blake3::hash(payload).as_bytes();

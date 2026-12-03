@@ -1983,7 +1983,7 @@ pub(super) fn cli_run_workflow_executes_remote_daemon_session_against_production
         Some(&run_plan),
         None,
         None,
-        &mut NullBackendCommandRunner,
+        &mut LocalBackendCommandRunner,
     )?;
 
     assert_eq!(outcome.status, BackendCommandStatus::Passed);
@@ -2768,7 +2768,7 @@ pub(super) fn cli_verify_builtin_corpus_host_profiles() -> Result<(), Box<dyn Er
             None,
             Some(&verify_plan),
             None,
-            &mut NullBackendCommandRunner,
+            &mut LocalBackendCommandRunner,
         )?;
 
         assert_eq!(
@@ -3069,7 +3069,7 @@ pub(super) fn cli_verify_workflow_runs_fresh_local_double_reductions() -> Result
         None,
         Some(&verify_plan),
         None,
-        &mut NullBackendCommandRunner,
+        &mut LocalBackendCommandRunner,
     )
     .expect("fresh local double verify should run independent reductions");
 

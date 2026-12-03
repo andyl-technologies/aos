@@ -12,9 +12,9 @@ use crucible_campaign::{
     BranchRequestCause, BudgetGrant, CampaignArchiveInspection, CampaignArchivePolicy,
     CampaignCommandId, CampaignControlAction, CampaignHash, CampaignPrincipal, CampaignRepository,
     CampaignRepositoryError, CampaignService, CampaignState, CandidateSource, ChoiceDomain,
-    ChoiceValue, ControlRequest, DebugSessionId, DebuggerAuthorityKey, DebuggerSubmission,
-    ExplainCampaignAttemptRequest, PlannerAuthorityKey, Proposal, RepositoryCampaignService,
-    RepositoryCampaignServiceError, Selection, SelectionOrigin, StopCondition,
+    ChoiceValue, ControlRequest, DebugSessionId, DebuggerSubmission, ExplainCampaignAttemptRequest,
+    Proposal, RepositoryCampaignService, RepositoryCampaignServiceError, Selection,
+    SelectionOrigin, StopCondition,
 };
 use crucible_daemon::UnixPeerCampaignPolicy;
 use crucible_daemon::campaign_store_composition::{
@@ -118,17 +118,14 @@ pub(crate) fn run_finding_bundle_branch(
     secure_directory(&state.join("refs"))?;
 
     let authority = private.path().join("component-authority.bin");
-    let (planner_key, debugger_key, session) = write_private_authority(&authority)?;
-    let imported = CampaignRepository::with_component_authorities(
+    let session = write_private_authority(&authority)?;
+    let imported = CampaignRepository::new(
         Arc::new(DirectoryBlobBackend::new(
             "private-finding-branch",
             state.join("objects"),
         )),
         Arc::new(DirectoryRefBackend::new(state.join("refs"))),
-        planner_key,
-        debugger_key.clone(),
-    )
-    .map_err(branch_error)?;
+    );
     let imported_inspection = imported
         .inspect_campaign_archive(bundle.archive_id)
         .map_err(branch_error)?;
@@ -258,8 +255,7 @@ pub(crate) fn run_finding_bundle_branch(
     )
     .map_err(branch_error)?;
     let submission =
-        DebuggerSubmission::authorize(&debugger_key, branch_snapshot, session, request.clone())
-            .map_err(branch_error)?;
+        DebuggerSubmission::new(branch_snapshot, session, request.clone()).map_err(branch_error)?;
     let accepted = imported
         .submit_debugger_branch_request(BRANCH_NAME, &submission)
         .map_err(branch_error)?;
@@ -527,20 +523,17 @@ fn transfer_archive_objects(
     Ok(())
 }
 
-fn write_private_authority(
-    path: &Path,
-) -> Result<(PlannerAuthorityKey, DebuggerAuthorityKey, DebugSessionId), CliError> {
+fn write_private_authority(path: &Path) -> Result<DebugSessionId, CliError> {
     let mut material = [0_u8; 96];
     File::open("/dev/urandom")?.read_exact(&mut material)?;
-    let planner: [u8; 32] = material[..32].try_into().map_err(branch_error)?;
-    let debugger: [u8; 32] = material[32..64].try_into().map_err(branch_error)?;
-    if planner == debugger {
+    if material[..32].iter().all(|&b| b == 0)
+        || material[32..64].iter().all(|&b| b == 0)
+        || material[..32] == material[32..64]
+    {
         return Err(backend_error(
-            "private component authority keys are identical",
+            "private component authority keys are invalid",
         ));
     }
-    let planner_key = PlannerAuthorityKey::from_bytes(planner).map_err(branch_error)?;
-    let debugger_key = DebuggerAuthorityKey::from_bytes(debugger).map_err(branch_error)?;
     let session = DebugSessionId::from_hash(CampaignHash::derive(
         "crucible.finding-bundle-private-branch-session.v1",
         &material[64..],
@@ -548,7 +541,7 @@ fn write_private_authority(
     let mut record = b"CRUCCA01".to_vec();
     record.extend_from_slice(&material[..64]);
     write_private_file(path, &record)?;
-    Ok((planner_key, debugger_key, session))
+    Ok(session)
 }
 
 fn write_private_policy(path: &Path) -> Result<(), CliError> {

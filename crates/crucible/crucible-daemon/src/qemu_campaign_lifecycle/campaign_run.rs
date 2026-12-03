@@ -22,19 +22,20 @@ use crucible_campaign::{
     CampaignPrincipalAuthorizer, CampaignRepository, CampaignRepositoryError,
     CampaignServiceOperation, CampaignSnapshotId, CampaignState, CampaignSupervisor,
     CampaignSupervisorConfigError, CampaignSupervisorError, CampaignSupervisorStepOutcome,
-    CandidateSource, CreateCampaignRequest, DaemonEpoch, DebuggerAuthorityKey, DiscoveryRequest,
-    ExactCheckpointId, ExecutionRetentionIntent, ExecutorCompatibilityProfile, Observation,
-    ObservationId, ObservationStopProof, PlannerAuthorityKey, PlannerDisposition, PropertyVerdict,
-    RepositoryCampaignService, SavepointCaptureOutcome, SavepointCaptureRequest,
-    SavepointContinuationSelection, ScenarioDefId, StopCondition, StopOutcome,
-    SubmitCampaignBranchRequest, SubmitCampaignDiscoveryRequest,
+    CandidateSource, CreateCampaignRequest, DaemonEpoch, DiscoveryRequest, ExactCheckpointId,
+    ExecutionRetentionIntent, ExecutorCompatibilityProfile, Observation, ObservationId,
+    ObservationStopProof, PlannerDisposition, PropertyVerdict, RepositoryCampaignService,
+    SavepointCaptureOutcome, SavepointCaptureRequest, SavepointContinuationSelection,
+    ScenarioDefId, StopCondition, StopOutcome, SubmitCampaignBranchRequest,
+    SubmitCampaignDiscoveryRequest,
 };
 use crucible_engine::{Checkpoint, CheckpointKind, Configuration};
 use crucible_engine::{ScenarioDefForm, Schedule, Seed, VirtualTime};
 use crucible_store::content_store::{
-    ContentId, DirectoryBlobBackend, ImmutableBlobBackend, MemoryBlobBackend, MemoryRefBackend,
-    MutableRefBackend, ObjectKind,
+    ContentId, DirectoryBlobBackend, MemoryBlobBackend, MemoryRefBackend, ObjectKind,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crucible_store::content_store::{ImmutableBlobBackend, MutableRefBackend};
 use thiserror::Error;
 
 use super::{
@@ -1258,14 +1259,13 @@ where
     validate_fresh_qemu_scenario_resources(&request.scenario, request.resources)
         .map_err(GuardedDefaultCampaignRunError::Resource)?;
 
-    let (repository, planner_authority) = default_run_repository(
+    let repository = Arc::new(CampaignRepository::new(
         Arc::new(MemoryBlobBackend::new(
             "guarded-campaign-run-campaign",
             DEFAULT_RUN_REPOSITORY_BYTES,
         )),
         Arc::new(MemoryRefBackend::new()),
-    )?;
-    let repository = Arc::new(repository);
+    ));
     let store = CampaignExecutorStore::new(Arc::clone(&repository));
     let checkpoints = campaign_run_exact_checkpoint_store(&request)?;
     let exact_retention = Arc::new(CampaignRunFindingExactRetentionSource::new(
@@ -1321,7 +1321,6 @@ where
         runner,
         execution_evidence,
         repository,
-        planner_authority,
         exact_retention,
     )
 }
@@ -1376,8 +1375,7 @@ where
     R: CrucibleExecutionRunner,
     R::Error: Error + Send + Sync + 'static,
 {
-    let (repository, planner_authority) = default_run_repository(blobs, refs)?;
-    let repository = Arc::new(repository);
+    let repository = Arc::new(CampaignRepository::new(blobs, refs));
     let checkpoints = campaign_run_exact_checkpoint_store(&request)?;
     let exact_retention = Arc::new(CampaignRunFindingExactRetentionSource::new(
         CampaignExecutorStore::new(Arc::clone(&repository)),
@@ -1389,7 +1387,6 @@ where
         runner,
         execution_evidence,
         repository,
-        planner_authority,
         exact_retention,
     )
 }
@@ -1399,7 +1396,6 @@ fn run_guarded_default_campaign_with_repository<R>(
     runner: R,
     execution_evidence: QemuAttemptExecutionEvidence,
     repository: Arc<CampaignRepository>,
-    planner_authority: PlannerAuthorityKey,
     exact_retention: Arc<CampaignRunFindingExactRetentionSource>,
 ) -> Result<GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError<R::Error>>
 where
@@ -1567,7 +1563,7 @@ where
             .map_err(GuardedDefaultCampaignRunError::ExecutorCapacity)?,
         None => executor_service,
     };
-    let planner = local_campaign_planner(&repository, planner_authority, request.exploration)?;
+    let planner = local_campaign_planner(&repository, request.exploration)?;
     let executor = CampaignExecutorDriver::new(
         Arc::clone(&repository),
         crucible_campaign::ExecutorClient::new(executor_service),
@@ -1651,27 +1647,6 @@ where
         request.capture_reached_stop.as_deref(),
         request.resume_source.as_ref(),
     )
-}
-
-fn default_run_repository<E>(
-    blobs: Arc<dyn ImmutableBlobBackend>,
-    refs: Arc<dyn MutableRefBackend>,
-) -> Result<(CampaignRepository, PlannerAuthorityKey), GuardedDefaultCampaignRunError<E>>
-where
-    E: Error + 'static,
-{
-    let planner_authority = PlannerAuthorityKey::from_bytes([0x31; 32])
-        .map_err(GuardedDefaultCampaignRunError::Codec)?;
-    let debugger_authority = DebuggerAuthorityKey::from_bytes([0x47; 32])
-        .map_err(GuardedDefaultCampaignRunError::Codec)?;
-    let repository = CampaignRepository::with_component_authorities(
-        blobs,
-        refs,
-        planner_authority.clone(),
-        debugger_authority,
-    )
-    .map_err(GuardedDefaultCampaignRunError::Repository)?;
-    Ok((repository, planner_authority))
 }
 
 fn campaign_run_exact_checkpoint_store<E>(

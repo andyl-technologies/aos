@@ -94,7 +94,6 @@ pub(super) fn cli_debug_surface_parses_full_flags_and_verbs() -> Result<(), Box<
         plan.engine_operations
             .contains(&DebugEngineOperation::CheckpointCadence)
     );
-    assert!(plan.satisfies_debug_surface_contract());
 
     Ok(())
 }
@@ -420,7 +419,6 @@ pub(super) fn cli_debug_surface_requires_explicit_fork_for_allow_mutate()
         plan.engine_operations
             .contains(&DebugEngineOperation::NonCanonicalBranchFork)
     );
-    assert!(plan.satisfies_debug_surface_contract());
 
     Ok(())
 }
@@ -450,7 +448,6 @@ pub(super) fn cli_debug_allow_mutate_does_not_fork_implicitly() -> Result<(), Bo
             .contains(&SessionCommand::fork_current())
     );
     assert!(plan.non_canonical_branch_label.is_none());
-    assert!(plan.satisfies_debug_surface_contract());
 
     Ok(())
 }

@@ -11,12 +11,7 @@
 use super::*;
 use crate::CampaignBudgetLedger;
 
-type RequestAttemptPageScan = (
-    Vec<(Proposal, AttemptAdmission)>,
-    Option<ProposalId>,
-    MerkleMapLookupProof,
-    MerkleMapPageProof,
-);
+type RequestAttemptPageScan = (Vec<(Proposal, AttemptAdmission)>, Option<ProposalId>);
 
 impl CampaignRepository {
     /// Indexes each newly admitted proposal, including convergent causes.
@@ -232,13 +227,13 @@ impl CampaignRepository {
         after: Option<ProposalId>,
         limit: usize,
     ) -> Result<RequestAttemptPageScan, CampaignRepositoryError> {
-        let (index, index_proof) = self
+        let index = self
             .merkle
-            .get_with_proof(ledger.request_admissions(), request_admissions_key(request))?;
+            .get(ledger.request_admissions(), request_admissions_key(request))?;
         let index = index.unwrap_or(MerkleMap::empty_content_id()?);
-        let (page, page_proof) =
-            self.merkle
-                .scan_with_proof(index, after.map(request_proposal_key), limit)?;
+        let page = self
+            .merkle
+            .scan_checked(index, after.map(request_proposal_key), limit)?;
         let entries = page
             .entries()
             .iter()
@@ -268,7 +263,7 @@ impl CampaignRepository {
         } else {
             None
         };
-        Ok((entries, next_after, index_proof, page_proof))
+        Ok((entries, next_after))
     }
 
     /// Charges the ledger and the maximum two trie paths per indexed admission.

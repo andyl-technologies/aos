@@ -28,6 +28,7 @@ pub(super) struct DaemonMutualTlsPaths {
 }
 
 impl BackendSelectionPlan {
+    #[cfg(test)]
     pub(super) fn satisfies_hermetic_discovery(&self) -> bool {
         match (&self.target, &self.resolved_backend, self.requested_backend) {
             (BackendExecutionTarget::RemoteDaemon, None, _) => true,
@@ -147,6 +148,7 @@ pub(super) enum QemuDiscoverySource {
 }
 
 impl QemuDiscoverySource {
+    #[cfg(test)]
     const fn is_hermetic(self) -> bool {
         matches!(self, Self::Flag | Self::Environment | Self::AosPackageSet)
     }
@@ -194,17 +196,6 @@ pub(super) enum BackendSelectionReason {
     AutoQemuArtifactsSupplied,
     #[cfg(any(test, feature = "test-double"))]
     AutoFallbackDouble,
-}
-
-#[derive(Default)]
-pub(super) struct NullBackendRouteRecorder;
-
-impl BackendRouteRecorder for NullBackendRouteRecorder {
-    fn record_remote_daemon(&mut self, _daemon: &str) {}
-
-    fn record_local_backend(&mut self, _backend: &ResolvedLocalBackend) {}
-
-    fn record_backend_announcement(&mut self, _message: &str) {}
 }
 
 #[cfg(not(test))]
@@ -1118,6 +1109,7 @@ pub(super) fn subcommand_uses_backend_selection(command: &Commands) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(super) fn execute_backend_selection_plan(
     plan: &BackendSelectionPlan,
     quiet: bool,
@@ -1155,9 +1147,9 @@ pub(super) fn execute_backend_selection_plan(
 }
 
 #[derive(Default)]
-pub(super) struct NullBackendCommandRunner;
+pub(super) struct LocalBackendCommandRunner;
 
-impl BackendCommandRunner for NullBackendCommandRunner {
+impl BackendCommandRunner for LocalBackendCommandRunner {
     fn run_local(
         &mut self,
         backend: &ResolvedLocalBackend,

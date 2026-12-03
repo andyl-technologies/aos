@@ -88,12 +88,7 @@ fn reopened_repository(
     fixture: &GateFixture,
     blobs: Arc<dyn ImmutableBlobBackend>,
 ) -> Result<CampaignRepository, CampaignRepositoryError> {
-    CampaignRepository::with_component_authorities(
-        blobs,
-        fixture.refs.clone(),
-        fixture.planner_authority.clone(),
-        fixture.debugger_authority.clone(),
-    )
+    Ok(CampaignRepository::new(blobs, fixture.refs.clone()))
 }
 
 #[test]

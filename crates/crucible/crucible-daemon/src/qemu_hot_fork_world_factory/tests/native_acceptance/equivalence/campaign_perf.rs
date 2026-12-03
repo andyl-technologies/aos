@@ -66,19 +66,10 @@ pub(super) fn measure_campaign_planner_queue_at_boundary(
         )]),
     })
     .expect("build production campaign SQLite store graph");
-    let authority =
-        crucible_campaign::PlannerAuthorityKey::from_bytes([0x92; 32]).expect("planner authority");
-    let debugger_authority = crucible_campaign::DebuggerAuthorityKey::from_bytes([0x94; 32])
-        .expect("debugger authority");
-    let repository = Arc::new(
-        CampaignRepository::with_component_authorities(
-            Arc::new(blobs),
-            Arc::new(DirectoryRefBackend::new(storage_root.join("refs"))),
-            authority.clone(),
-            debugger_authority,
-        )
-        .expect("configure campaign component authorities"),
-    );
+    let repository = Arc::new(CampaignRepository::new(
+        Arc::new(blobs),
+        Arc::new(DirectoryRefBackend::new(storage_root.join("refs"))),
+    ));
     let scenario_artifact =
         encode_crucible_scenario_artifact(source).expect("encode performance scenario");
     repository
@@ -221,10 +212,10 @@ pub(super) fn measure_campaign_planner_queue_at_boundary(
     let worker = CanonicalPlannerProcessConfig::new(planner_executable, Duration::from_secs(60))
         .expect("packaged planner worker contract");
     let (supervisor, _cancellation) = CanonicalPlannerProcessSupervisor::new(worker);
-    let client = PlannerClient::new(
-        AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor, authority.clone()),
-        authority,
-    );
+    let client = PlannerClient::new(AuthorizedPlannerService::new(
+        CanonicalFrontierPlanner,
+        supervisor,
+    ));
     let mut planner = CampaignPlannerDriver::new(
         Arc::clone(&repository),
         client,

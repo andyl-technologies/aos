@@ -14,29 +14,25 @@ macro_rules! accepted_step {
 use std::collections::BTreeSet;
 use std::error::Error;
 
-#[path = "support/adaptive_campaign.rs"]
-mod adaptive_campaign_support;
 #[path = "support/guidance_search.rs"]
 mod guidance_search_support;
 
-use adaptive_campaign_support::*;
 use guidance_search_support::*;
 
 use crucible_engine::{
-    AdaptiveCampaignConfig, AdaptiveStrategyArm, AdaptiveStrategyConfig, AdaptiveStrategyCredit,
-    AdaptiveStrategyReward, AppRandomBranchConfig, AppRandomBranchError, AppRandomSampleBudget,
-    AppRandomSelectable, AppRandomSelectableError, AssertionProximityGuidanceSignal, Checkpoint,
-    CheckpointKind, Configuration, ContentHash, CoverageGuidanceSignal, Decision, EngineError,
+    AppRandomBranchConfig, AppRandomBranchError, AppRandomSampleBudget, AppRandomSelectable,
+    AppRandomSelectableError, AssertionProximityGuidanceSignal, Checkpoint, CheckpointKind,
+    Configuration, ContentHash, CoverageGuidanceSignal, Decision, EngineError,
     FrontierReductionPolicy, GuidanceScore, GuidanceSearchConfig, GuidanceSearchState,
     GuidanceSignal, GuidanceSignalComposition, GuidanceSignalInput, GuidanceSignalKind,
     GuidanceSignalWeight, Icount, IrqVector, MAX_APP_RANDOM_SAMPLES_PER_DRAW,
     MaterializationPolicy, MaterializationTrigger, NodeId, NodeTemplate,
     NoveltyRarityGuidanceSignal, PartialOrderReductionPolicy, Plan, PreemptionBranchConfig,
     PreemptionKind, Properties, ReadyPoint, RngDecision, RngStreamId, ScenarioDef, ScenarioDefForm,
-    SearchBudget, SearchFailureOracle, SearchStrategy, Seed, SelectionDecision, TemporalGraph,
-    VcpuId, WhiteBoxPolicy, World, WorldNode, app_random_branch_decisions, bake, instantiate,
-    lint_guidance_determinism_source, preemption_branch_choices, reduce,
-    run_adaptive_strategy_selection, try_step, validate_preemption_branch_schedule,
+    SearchBudget, SearchStrategy, Seed, SelectionDecision, TemporalGraph, VcpuId, WhiteBoxPolicy,
+    World, WorldNode, app_random_branch_decisions, bake, instantiate,
+    lint_guidance_determinism_source, preemption_branch_choices, reduce, try_step,
+    validate_preemption_branch_schedule,
 };
 
 #[test]
@@ -238,83 +234,6 @@ fn gate_guidance_signals_are_fixed_point_readers_only_in_integrated_search()
     assert_eq!(novelty_state.rarity().count(repeated_coverage), 2);
 
     Ok(())
-}
-
-#[test]
-fn gate_adaptive_strategy_selection_is_deterministic_and_fair() {
-    let config = AdaptiveStrategyConfig::enabled(
-        Seed::from_u64(0xada9),
-        vec![
-            AdaptiveStrategyArm::CoverageGuided,
-            AdaptiveStrategyArm::BreadthFirst,
-        ],
-        2,
-    );
-    let graph = BTreeSet::from([
-        ContentHash::from_canonical_material("crucible.test.adaptive.graph", "a"),
-        ContentHash::from_canonical_material("crucible.test.adaptive.graph", "b"),
-    ]);
-    let coverage_credit = AdaptiveStrategyCredit {
-        arm: AdaptiveStrategyArm::CoverageGuided,
-        configuration: *graph.iter().next().expect("fixture graph has nodes"),
-        reward: AdaptiveStrategyReward {
-            new_coverage: 10,
-            novelty_gain: 20,
-            assertion_proximity_progress: 30,
-            confirmed_failure: true,
-        },
-    };
-    let bfs_credit = AdaptiveStrategyCredit {
-        arm: AdaptiveStrategyArm::BreadthFirst,
-        configuration: *graph.iter().last().expect("fixture graph has nodes"),
-        reward: AdaptiveStrategyReward {
-            new_coverage: 1,
-            novelty_gain: 0,
-            assertion_proximity_progress: 0,
-            confirmed_failure: false,
-        },
-    };
-    let credits = vec![bfs_credit, coverage_credit];
-    let reversed_credits = vec![coverage_credit, bfs_credit];
-    let first = run_adaptive_strategy_selection(&config, &graph, &credits, SearchBudget::new(4));
-    let second =
-        run_adaptive_strategy_selection(&config, &graph, &reversed_credits, SearchBudget::new(4));
-    let disabled = run_adaptive_strategy_selection(
-        &AdaptiveStrategyConfig::disabled(config.seed),
-        &graph,
-        &credits,
-        SearchBudget::new(4),
-    );
-    let changed_identity = AdaptiveStrategyConfig::enabled(
-        Seed::from_u64(0xada9),
-        vec![AdaptiveStrategyArm::CoverageGuided],
-        0,
-    )
-    .campaign_identity();
-
-    assert_eq!(first, second);
-    assert_eq!(first.selections[0].arm, AdaptiveStrategyArm::BreadthFirst);
-    assert_eq!(first.selections[2].arm, AdaptiveStrategyArm::BreadthFirst);
-    assert!(
-        first
-            .selections
-            .iter()
-            .any(|selection| selection.arm == AdaptiveStrategyArm::CoverageGuided)
-    );
-    assert!(
-        disabled
-            .selections
-            .iter()
-            .all(|selection| selection.arm == AdaptiveStrategyArm::BreadthFirst)
-    );
-    assert_ne!(first.campaign_identity, changed_identity);
-    assert_ne!(first.graph_fingerprint, ContentHash::default());
-}
-
-#[test]
-fn gate_adaptive_strategy_selection_is_deterministic_and_fair_in_integrated_campaign()
--> Result<(), Box<dyn Error>> {
-    run_integrated_adaptive_campaign_gate()
 }
 
 #[test]

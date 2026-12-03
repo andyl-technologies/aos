@@ -520,22 +520,15 @@ fn candidate_budget_forgery_is_rejected_before_publication() {
 #[test]
 fn restarted_driver_retains_cross_page_blockers_without_settling_the_frontier() {
     let fixture = mixed_budget_fixture(false);
-    let authority = PlannerAuthorityKey::from_bytes([17; 32]).expect("planner authority");
-    let debugger = DebuggerAuthorityKey::from_bytes([23; 32]).expect("debugger authority");
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let restart = || {
-        let repository = Arc::new(
-            CampaignRepository::with_component_authorities(
-                fixture.repository.blobs.clone(),
-                fixture.repository.refs.clone(),
-                authority.clone(),
-                debugger.clone(),
-            )
-            .expect("cold authorized repository"),
-        );
+        let repository = Arc::new(CampaignRepository::new(
+            fixture.repository.blobs.clone(),
+            fixture.repository.refs.clone(),
+        ));
         let driver = CampaignPlannerDriver::new(
             Arc::clone(&repository),
-            canonical_planner_client(&authority, Arc::clone(&calls)),
+            canonical_planner_client(Arc::clone(&calls)),
             fixture.engine.clone(),
             fixture.artifact.clone(),
             fixture.state.clone(),

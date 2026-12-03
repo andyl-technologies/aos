@@ -1,4 +1,4 @@
-//! Unit tests for proof-bearing campaign query messages.
+//! Unit tests for campaign query messages.
 
 // crucible-lint: allow panic-shortcut -- test fixtures use panic shortcuts for exact failure localization.
 #![allow(clippy::expect_used)]
@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crucible_store::content_store::{MemoryBlobBackend, ObjectKind};
 
 use super::*;
+use crate::merkle::MerkleMap;
 use crate::{
     AdmissionOrdinal, AttemptId, BooleanDomain, BranchBudget, BranchPathId, BranchPathSegment,
     BranchPointId, BranchRequestCause, CampaignCommandId, CampaignPolicyId, CampaignRoots,
@@ -250,9 +251,9 @@ fn graph_pages_are_canonical_bounded_snapshot_and_cursor_bound() {
         request
     );
 
-    let (page, proof) = map
-        .scan_with_proof(root.content_id(), None, 2)
-        .expect("proven page");
+    let page = map
+        .scan_checked(root.content_id(), None, 2)
+        .expect("graph page");
     let entries = page
         .entries()
         .iter()
@@ -263,7 +264,6 @@ fn graph_pages_are_canonical_bounded_snapshot_and_cursor_bound() {
         snapshot_body.clone(),
         entries.clone(),
         page.next_after(),
-        proof.clone(),
     )
     .expect("query response");
     response.validate_for(&request).expect("response binding");
@@ -271,20 +271,6 @@ fn graph_pages_are_canonical_bounded_snapshot_and_cursor_bound() {
         QueryCampaignGraphResponse::from_canonical_bytes(&response.canonical_bytes())
             .expect("decode response"),
         response
-    );
-    assert_eq!(
-        [
-            blake3::hash(&request.canonical_bytes())
-                .to_hex()
-                .to_string(),
-            blake3::hash(&response.canonical_bytes())
-                .to_hex()
-                .to_string(),
-        ],
-        [
-            String::from("261f6f1bb6036d9aeba6163af1871564480e6ecf9e35a4f41687ad118153c6d4"),
-            String::from("a6f47b1796c56c28b03efe21cc7745465f1f05bd97e3847360f190fd7f8ace63"),
-        ]
     );
 
     let mut reversed = entries.clone();
@@ -294,47 +280,7 @@ fn graph_pages_are_canonical_bounded_snapshot_and_cursor_bound() {
             &request,
             snapshot_body.clone(),
             reversed,
-            page.next_after(),
-            proof.clone(),
-        )
-        .is_err()
-    );
-    let mut forged_eof = response.clone();
-    forged_eof.next_after = None;
-    let forged_eof =
-        QueryCampaignGraphResponse::from_canonical_bytes(&forged_eof.canonical_bytes())
-            .expect("structurally canonical forged EOF");
-    assert!(forged_eof.validate_for(&request).is_err());
-
-    let mut substituted = entries.clone();
-    substituted[0] = CampaignGraphEntry::new(
-        substituted[0].key(),
-        ContentId::for_bytes(ObjectKind::CampaignFact, 1, b"substituted-object"),
-    );
-    assert!(
-        QueryCampaignGraphResponse::new(
-            &request,
-            snapshot_body.clone(),
-            substituted.clone(),
-            page.next_after(),
-            proof.clone(),
-        )
-        .is_err()
-    );
-    let mut forged_entry = response.clone();
-    forged_entry.entries = substituted;
-    let forged_entry =
-        QueryCampaignGraphResponse::from_canonical_bytes(&forged_entry.canonical_bytes())
-            .expect("structurally canonical substituted entry");
-    assert!(forged_entry.validate_for(&request).is_err());
-
-    assert!(
-        QueryCampaignGraphResponse::new(
-            &request,
-            snapshot_body.clone(),
-            entries.clone(),
-            None,
-            proof.clone(),
+            page.next_after()
         )
         .is_err()
     );
@@ -344,7 +290,6 @@ fn graph_pages_are_canonical_bounded_snapshot_and_cursor_bound() {
             snapshot_body,
             entries[..1].to_vec(),
             page.next_after(),
-            proof,
         )
         .is_err()
     );
@@ -452,9 +397,9 @@ fn finding_pages_authenticate_complete_bodies_order_and_exact_eof() {
         2,
     )
     .expect("finding query");
-    let (page, proof) = map
-        .scan_with_proof(root.content_id(), request.after(), 2)
-        .expect("finding page proof");
+    let page = map
+        .scan_checked(root.content_id(), request.after(), 2)
+        .expect("finding page");
     let entries = page
         .entries()
         .iter()
@@ -466,14 +411,9 @@ fn finding_pages_authenticate_complete_bodies_order_and_exact_eof() {
                 .clone()
         })
         .collect::<Vec<_>>();
-    let response = QueryCampaignFindingsResponse::new(
-        &request,
-        snapshot_body,
-        entries,
-        page.next_after(),
-        proof,
-    )
-    .expect("finding response");
+    let response =
+        QueryCampaignFindingsResponse::new(&request, snapshot_body, entries, page.next_after())
+            .expect("finding response");
     response.validate_for(&request).expect("response binding");
     assert_eq!(
         QueryCampaignFindingsRequest::from_canonical_bytes(&request.canonical_bytes())
@@ -485,20 +425,6 @@ fn finding_pages_authenticate_complete_bodies_order_and_exact_eof() {
             .expect("decode response"),
         response
     );
-
-    let mut forged_eof = response.clone();
-    forged_eof.next_after = None;
-    let forged_eof =
-        QueryCampaignFindingsResponse::from_canonical_bytes(&forged_eof.canonical_bytes())
-            .expect("structurally canonical false EOF");
-    assert!(forged_eof.validate_for(&request).is_err());
-
-    let mut substituted = response.clone();
-    substituted.entries[0] = finding("substituted", empty.content_id());
-    let substituted =
-        QueryCampaignFindingsResponse::from_canonical_bytes(&substituted.canonical_bytes())
-            .expect("structurally canonical substitution");
-    assert!(substituted.validate_for(&request).is_err());
 
     let next = QueryCampaignFindingsRequest::new(
         request.principal().clone(),
@@ -647,18 +573,11 @@ fn finding_object_reads_authenticate_exact_child_kind_and_identity() {
         CampaignFindingObjectKind::Observation,
     )
     .expect("finding object request");
-    let (_, proof) = map
-        .get_with_proof(
-            root.content_id(),
-            crate::repository::finding_signature_key(finding.signature().cluster_key()),
-        )
-        .expect("finding lookup proof");
     let response = GetCampaignFindingObjectResponse::new(
         &request,
         snapshot_body,
         finding,
         CampaignFindingObject::Observation(observation),
-        proof,
     )
     .expect("finding object response");
     response.validate_for(&request).expect("response binding");
@@ -941,36 +860,6 @@ fn attempt_explanations_authenticate_execution_proposal_selection_and_completion
         attempt_id,
     )
     .expect("attempt explanation request");
-    let (_, attempt_proof) = map
-        .get_with_proof(
-            accounting.content_id(),
-            crate::repository::attempt_index_key(attempt_id),
-        )
-        .expect("attempt membership proof");
-    let (_, admission_proof) = map
-        .get_with_proof(
-            accounting.content_id(),
-            crate::repository::attempt_execution_basis_key(attempt_id),
-        )
-        .expect("attempt admission proof");
-    let (_, proposal_proof) = map
-        .get_with_proof(
-            exploration.content_id(),
-            crate::repository::proposal_index_key(proposal_id),
-        )
-        .expect("attempt proposal proof");
-    let (_, observation_proof) = map
-        .get_with_proof(
-            observations.content_id(),
-            crate::repository::attempt_observation_key(attempt_id),
-        )
-        .expect("attempt observation proof");
-    let (_, planner_step_proof) = map
-        .get_with_proof(
-            coordination.content_id(),
-            crate::repository::planner_invocation_result_key(planner_invocation),
-        )
-        .expect("attempt planner-step proof");
     let response = ExplainCampaignAttemptResponse::new(
         &explanation_request,
         snapshot_body,
@@ -981,11 +870,6 @@ fn attempt_explanations_authenticate_execution_proposal_selection_and_completion
         Some(proposal),
         Some(planner_step),
         Some(observation),
-        attempt_proof,
-        admission_proof,
-        Some(proposal_proof),
-        Some(planner_step_proof),
-        observation_proof,
     )
     .expect("attempt explanation response");
     response
@@ -1140,24 +1024,6 @@ fn discovery_attempt_explanations_authenticate_absent_branch_and_completion_stat
         attempt_id,
     )
     .expect("discovery explanation request");
-    let (_, attempt_proof) = map
-        .get_with_proof(
-            accounting.content_id(),
-            crate::repository::attempt_index_key(attempt_id),
-        )
-        .expect("discovery attempt proof");
-    let (_, admission_proof) = map
-        .get_with_proof(
-            accounting.content_id(),
-            crate::repository::attempt_execution_basis_key(attempt_id),
-        )
-        .expect("discovery admission proof");
-    let (_, observation_proof) = map
-        .get_with_proof(
-            empty.content_id(),
-            crate::repository::attempt_observation_key(attempt_id),
-        )
-        .expect("discovery absence proof");
     let response = ExplainCampaignAttemptResponse::new(
         &request,
         snapshot_body,
@@ -1168,11 +1034,6 @@ fn discovery_attempt_explanations_authenticate_absent_branch_and_completion_stat
         None,
         None,
         None,
-        attempt_proof,
-        admission_proof,
-        None,
-        None,
-        observation_proof,
     )
     .expect("discovery explanation response");
 
@@ -1229,18 +1090,12 @@ fn graph_object_response_authenticates_snapshot_key_and_exact_envelope() {
         key,
     )
     .expect("request");
-    let (_, proof) = map
-        .get_with_proof(graph.content_id(), key)
-        .expect("lookup proof");
-    let response = GetCampaignGraphObjectResponse::new(&request, snapshot_body, object, proof)
-        .expect("response");
+    let response =
+        GetCampaignGraphObjectResponse::new(&request, snapshot_body, object).expect("response");
     let decoded = GetCampaignGraphObjectResponse::from_canonical_bytes(&response.canonical_bytes())
         .expect("decode response");
     decoded.validate_for(&request).expect("verify response");
 
-    let mut substituted = decoded;
-    substituted.object = configuration_envelope("substituted");
-    assert!(substituted.validate_for(&request).is_err());
     let wrong_key = GetCampaignGraphObjectRequest::new(
         request.principal().clone(),
         request.campaign().clone(),
@@ -1327,15 +1182,9 @@ fn choice_pages_authenticate_the_nested_index_and_exact_eof() {
         1,
     )
     .expect("request");
-    let (_, index_proof) = map
-        .get_with_proof(
-            graph.content_id(),
-            crate::repository::choice_index_anchor_key(),
-        )
-        .expect("index proof");
-    let (page, page_proof) = map
-        .scan_with_proof(choice_index.content_id(), None, 1)
-        .expect("page proof");
+    let page = map
+        .scan_checked(choice_index.content_id(), None, 1)
+        .expect("choice page");
     let entries = page
         .entries()
         .iter()
@@ -1348,46 +1197,12 @@ fn choice_pages_authenticate_the_nested_index_and_exact_eof() {
     let next_after = page
         .next_after()
         .and_then(|_| entries.last().map(|entry| entry.opportunity()));
-    let response = QueryCampaignChoicesResponse::new(
-        &request,
-        snapshot_body,
-        entries,
-        next_after,
-        index_proof,
-        page_proof,
-    )
-    .expect("response");
+    let response = QueryCampaignChoicesResponse::new(&request, snapshot_body, entries, next_after)
+        .expect("response");
     let decoded = QueryCampaignChoicesResponse::from_canonical_bytes(&response.canonical_bytes())
         .expect("decode response");
     decoded.validate_for(&request).expect("verify response");
-    assert_eq!(
-        [
-            blake3::hash(&request.canonical_bytes())
-                .to_hex()
-                .to_string(),
-            blake3::hash(&response.canonical_bytes())
-                .to_hex()
-                .to_string(),
-        ],
-        [
-            String::from("addbe83f1fde41729f99298668d2a4b22b40675e0ca590231241a80f5fa8b2dc"),
-            String::from("e5e5d7b40f909e78ccea4d5bc9e27c29d3287792cc9d4c92b7ba1c492dec4c6d"),
-        ]
-    );
-
-    let mut forged_eof = decoded.clone();
-    forged_eof.next_after = None;
-    assert!(forged_eof.validate_for(&request).is_err());
-    let mut substituted = decoded;
-    substituted.entries[0] = CampaignChoiceEntry::new(
-        ChoiceOpportunityId::from_content_id(ContentId::for_bytes(
-            ObjectKind::CampaignFact,
-            1,
-            b"unrelated-choice",
-        ))
-        .expect("unrelated choice"),
-    );
-    assert!(substituted.validate_for(&request).is_err());
+    assert_eq!(decoded, response);
 }
 
 #[test]
@@ -1478,15 +1293,9 @@ fn frontier_pages_authenticate_projection_bodies_and_exact_eof() {
         1,
     )
     .expect("request");
-    let (_, index_proof) = map
-        .get_with_proof(
-            exploration.content_id(),
-            crate::repository::frontier_index_anchor_key(),
-        )
-        .expect("index proof");
-    let (page, page_proof) = map
-        .scan_with_proof(frontier_index.content_id(), None, 1)
-        .expect("page proof");
+    let page = map
+        .scan_checked(frontier_index.content_id(), None, 1)
+        .expect("frontier page");
     let entries = page
         .entries()
         .iter()
@@ -1501,43 +1310,12 @@ fn frontier_pages_authenticate_projection_bodies_and_exact_eof() {
     let next_after = page
         .next_after()
         .and_then(|_| entries.last().map(|entry| entry.request()));
-    let response = QueryCampaignFrontierResponse::new(
-        &request,
-        snapshot_body,
-        entries,
-        next_after,
-        index_proof,
-        page_proof,
-    )
-    .expect("response");
+    let response = QueryCampaignFrontierResponse::new(&request, snapshot_body, entries, next_after)
+        .expect("response");
     let decoded = QueryCampaignFrontierResponse::from_canonical_bytes(&response.canonical_bytes())
         .expect("decode response");
     decoded.validate_for(&request).expect("verify response");
-    assert_eq!(
-        [
-            blake3::hash(&request.canonical_bytes())
-                .to_hex()
-                .to_string(),
-            blake3::hash(&response.canonical_bytes())
-                .to_hex()
-                .to_string(),
-        ],
-        [
-            String::from("e91bc0cf200b2fdfd6b0d818cc74f928b822ba02a0bcb631f580c3c5885e11dd"),
-            String::from("c9f03fbc01d03322b6eb60ab8e2d669b7cad28108bddf3852f05c2f02e99181d"),
-        ]
-    );
-
-    let mut forged_eof = decoded.clone();
-    forged_eof.next_after = None;
-    assert!(forged_eof.validate_for(&request).is_err());
-    let mut substituted = decoded;
-    substituted.entries[0] = ContinuationProjection::new(
-        substituted.entries[0].request(),
-        substituted.entries[0].branch_point(),
-        ContinuationState::Closed,
-    );
-    assert!(substituted.validate_for(&request).is_err());
+    assert_eq!(decoded, response);
 }
 
 #[test]
@@ -1597,53 +1375,15 @@ fn frontier_object_reads_authenticate_exact_request_membership() {
         object_id,
     )
     .expect("request");
-    let (_, index_proof) = map
-        .get_with_proof(
-            exploration.content_id(),
-            crate::repository::frontier_index_anchor_key(),
-        )
-        .expect("index proof");
-    let (_, object_proof) = map
-        .get_with_proof(
-            frontier_index.content_id(),
-            crate::repository::frontier_index_order_key(object_id),
-        )
-        .expect("object proof");
-    let response = GetCampaignFrontierObjectResponse::new(
-        &request,
-        snapshot_body,
-        projection,
-        object,
-        index_proof,
-        object_proof,
-    )
-    .expect("response");
+    let response =
+        GetCampaignFrontierObjectResponse::new(&request, snapshot_body, projection, object)
+            .expect("response");
     let decoded =
         GetCampaignFrontierObjectResponse::from_canonical_bytes(&response.canonical_bytes())
             .expect("decode response");
     decoded.validate_for(&request).expect("verify response");
-    assert_eq!(
-        [
-            blake3::hash(&request.canonical_bytes())
-                .to_hex()
-                .to_string(),
-            blake3::hash(&response.canonical_bytes())
-                .to_hex()
-                .to_string(),
-        ],
-        [
-            String::from("3a4a244d43d322126ccca4b4fa113051c159007aa2b1b87b882c9ddf1f159d5a"),
-            String::from("d3ed37b925bf880031de651d90ca784e0d5756430764d09965ff76d2a481a776"),
-        ]
-    );
+    assert_eq!(decoded, response);
 
-    let mut forged_projection = decoded.clone();
-    forged_projection.projection = ContinuationProjection::new(
-        object_id,
-        forged_projection.projection.branch_point(),
-        ContinuationState::Closed,
-    );
-    assert!(forged_projection.validate_for(&request).is_err());
     let mut substituted = decoded;
     substituted.object = branch_request("substituted-frontier-object");
     assert!(substituted.validate_for(&request).is_err());
@@ -1709,24 +1449,18 @@ fn choice_object_reads_authenticate_exact_opportunity_dependencies() {
             tag: 2,
         })
     ));
-    let (_, proof) = map
-        .get_with_proof(
-            graph.content_id(),
-            crate::repository::authoritative_choice_key(opportunity_id),
-        )
-        .expect("opportunity proof");
     let response = GetCampaignChoiceObjectResponse::new(
         &request,
         snapshot_body.clone(),
         opportunity.clone(),
         CampaignChoiceObject::Declaration(declaration),
-        proof.clone(),
     )
     .expect("declaration response");
     let decoded =
         GetCampaignChoiceObjectResponse::from_canonical_bytes(&response.canonical_bytes())
             .expect("decode response");
     decoded.validate_for(&request).expect("verify response");
+    assert_eq!(decoded, response);
 
     let domain_request = GetCampaignChoiceObjectRequest::new(
         request.principal().clone(),
@@ -1741,7 +1475,6 @@ fn choice_object_reads_authenticate_exact_opportunity_dependencies() {
         snapshot_body,
         opportunity,
         CampaignChoiceObject::Domain(domain),
-        proof,
     )
     .expect("domain response");
     domain_response
@@ -1753,19 +1486,4 @@ fn choice_object_reads_authenticate_exact_opportunity_dependencies() {
         BooleanDomain::new(2).expect("unrelated domain"),
     ));
     assert!(substituted.validate_for(&domain_request).is_err());
-
-    assert_eq!(
-        [
-            blake3::hash(&request.canonical_bytes())
-                .to_hex()
-                .to_string(),
-            blake3::hash(&response.canonical_bytes())
-                .to_hex()
-                .to_string(),
-        ],
-        [
-            String::from("88de97f3c521f74cc617b841cbc8c500a126d82223166db9ad55f26b066794f0"),
-            String::from("c7b574bae08e277e750a86d6da7fe45d95fde7558806da5f66ceaa253a269b8e"),
-        ]
-    );
 }

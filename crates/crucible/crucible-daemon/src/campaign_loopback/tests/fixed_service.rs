@@ -146,9 +146,9 @@ impl CampaignService for FixedCampaignService {
         request: &QueryCampaignGraphRequest,
     ) -> Result<QueryCampaignGraphResponse, Self::Error> {
         let (snapshot, map, root) = fixed_query_snapshot();
-        let (page, proof) = map
-            .scan_with_proof(root, request.after(), request.limit() as usize)
-            .expect("proven graph page");
+        let page = map
+            .scan_checked(root, request.after(), request.limit() as usize)
+            .expect("graph page");
         Ok(QueryCampaignGraphResponse::new(
             request,
             snapshot,
@@ -157,7 +157,6 @@ impl CampaignService for FixedCampaignService {
                 .map(|(key, object)| crucible_campaign::CampaignGraphEntry::new(*key, *object))
                 .collect(),
             page.next_after(),
-            proof,
         )
         .expect("graph response"))
     }
@@ -167,21 +166,17 @@ impl CampaignService for FixedCampaignService {
         request: &QueryCampaignFindingsRequest,
     ) -> Result<QueryCampaignFindingsResponse, Self::Error> {
         let (snapshot, map, _) = fixed_query_snapshot();
-        let (page, proof) = map
-            .scan_with_proof(
+        let page = map
+            .scan_checked(
                 snapshot.roots().findings,
                 request.after(),
                 request.limit() as usize,
             )
-            .expect("proven finding page");
-        Ok(QueryCampaignFindingsResponse::new(
-            request,
-            snapshot,
-            Vec::new(),
-            page.next_after(),
-            proof,
+            .expect("finding page");
+        Ok(
+            QueryCampaignFindingsResponse::new(request, snapshot, Vec::new(), page.next_after())
+                .expect("finding response"),
         )
-        .expect("finding response"))
     }
 
     fn get_campaign_planner_rankings(
@@ -216,12 +211,9 @@ impl CampaignService for FixedCampaignService {
         &self,
         request: &GetCampaignGraphObjectRequest,
     ) -> Result<GetCampaignGraphObjectResponse, Self::Error> {
-        let (snapshot, map, root) = fixed_query_snapshot();
-        let (_, proof) = map
-            .get_with_proof(root, request.key())
-            .expect("graph-object proof");
+        let (snapshot, _, _) = fixed_query_snapshot();
         Ok(
-            GetCampaignGraphObjectResponse::new(request, snapshot, fixed_graph_object().1, proof)
+            GetCampaignGraphObjectResponse::new(request, snapshot, fixed_graph_object().1)
                 .expect("graph-object response"),
         )
     }
@@ -231,22 +223,19 @@ impl CampaignService for FixedCampaignService {
         request: &QueryCampaignChoicesRequest,
     ) -> Result<QueryCampaignChoicesResponse, Self::Error> {
         let (snapshot, map, graph) = fixed_query_snapshot();
-        let (_, index_proof) = map
-            .get_with_proof(graph, CampaignChoiceEntry::index_anchor_key())
-            .expect("choice index proof");
         let choice_index = map
             .get(graph, CampaignChoiceEntry::index_anchor_key())
             .expect("choice index lookup")
             .expect("choice index root");
-        let (page, page_proof) = map
-            .scan_with_proof(
+        let page = map
+            .scan_checked(
                 choice_index,
                 request
                     .after()
                     .map(|after| CampaignChoiceEntry::new(after).index_key()),
                 request.limit() as usize,
             )
-            .expect("choice page proof");
+            .expect("choice page");
         let entries = page
             .entries()
             .iter()
@@ -259,15 +248,10 @@ impl CampaignService for FixedCampaignService {
         let next_after = page
             .next_after()
             .and_then(|_| entries.last().map(|entry| entry.opportunity()));
-        Ok(QueryCampaignChoicesResponse::new(
-            request,
-            snapshot,
-            entries,
-            next_after,
-            index_proof,
-            page_proof,
+        Ok(
+            QueryCampaignChoicesResponse::new(request, snapshot, entries, next_after)
+                .expect("choice response"),
         )
-        .expect("choice response"))
     }
 
     fn query_campaign_request_attempts(
@@ -283,12 +267,6 @@ impl CampaignService for FixedCampaignService {
     ) -> Result<QueryCampaignFrontierResponse, Self::Error> {
         let (snapshot, map, _) = fixed_query_snapshot();
         let exploration = snapshot.roots().exploration;
-        let (_, index_proof) = map
-            .get_with_proof(
-                exploration,
-                CampaignHash::derive("crucible.campaign-exploration-frontier-index.v1", b""),
-            )
-            .expect("frontier index proof");
         let frontier_index = map
             .get(
                 exploration,
@@ -296,15 +274,15 @@ impl CampaignService for FixedCampaignService {
             )
             .expect("frontier index lookup")
             .expect("frontier index root");
-        let (page, page_proof) = map
-            .scan_with_proof(
+        let page = map
+            .scan_checked(
                 frontier_index,
                 request
                     .after()
                     .map(|after| CampaignHash::from_bytes(after.content_id().digest())),
                 request.limit() as usize,
             )
-            .expect("frontier page proof");
+            .expect("frontier page");
         let projection = fixed_frontier_projection();
         let entries = page
             .entries()
@@ -317,44 +295,22 @@ impl CampaignService for FixedCampaignService {
         let next_after = page
             .next_after()
             .and_then(|_| entries.last().map(|entry| entry.request()));
-        Ok(QueryCampaignFrontierResponse::new(
-            request,
-            snapshot,
-            entries,
-            next_after,
-            index_proof,
-            page_proof,
+        Ok(
+            QueryCampaignFrontierResponse::new(request, snapshot, entries, next_after)
+                .expect("frontier response"),
         )
-        .expect("frontier response"))
     }
 
     fn get_campaign_frontier_object(
         &self,
         request: &GetCampaignFrontierObjectRequest,
     ) -> Result<GetCampaignFrontierObjectResponse, Self::Error> {
-        let (snapshot, map, _) = fixed_query_snapshot();
-        let exploration = snapshot.roots().exploration;
-        let anchor = CampaignHash::derive("crucible.campaign-exploration-frontier-index.v1", b"");
-        let (_, index_proof) = map
-            .get_with_proof(exploration, anchor)
-            .expect("frontier-object index proof");
-        let frontier_index = map
-            .get(exploration, anchor)
-            .expect("frontier-object index lookup")
-            .expect("frontier-object index root");
-        let (_, object_proof) = map
-            .get_with_proof(
-                frontier_index,
-                CampaignHash::from_bytes(request.request().content_id().digest()),
-            )
-            .expect("frontier-object membership proof");
+        let (snapshot, _, _) = fixed_query_snapshot();
         Ok(GetCampaignFrontierObjectResponse::new(
             request,
             snapshot,
             fixed_frontier_projection(),
             branch_submission("network-recovery").request().clone(),
-            index_proof,
-            object_proof,
         )
         .expect("frontier-object response"))
     }
@@ -363,20 +319,14 @@ impl CampaignService for FixedCampaignService {
         &self,
         request: &GetCampaignChoiceObjectRequest,
     ) -> Result<GetCampaignChoiceObjectResponse, Self::Error> {
-        let (snapshot, map, graph) = fixed_query_snapshot();
+        let (snapshot, _, _) = fixed_query_snapshot();
         let (declaration, domain, opportunity) = fixed_choice_objects();
-        let (_, proof) = map
-            .get_with_proof(
-                graph,
-                CampaignChoiceEntry::new(request.opportunity()).graph_key(),
-            )
-            .expect("choice-object opportunity proof");
         let object = match request.kind() {
             CampaignChoiceObjectKind::Declaration => CampaignChoiceObject::Declaration(declaration),
             CampaignChoiceObjectKind::Domain => CampaignChoiceObject::Domain(domain),
         };
         Ok(
-            GetCampaignChoiceObjectResponse::new(request, snapshot, opportunity, object, proof)
+            GetCampaignChoiceObjectResponse::new(request, snapshot, opportunity, object)
                 .expect("choice-object response"),
         )
     }

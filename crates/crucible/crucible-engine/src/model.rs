@@ -85,7 +85,6 @@ const FAILURE_TRIAGE_RESULT_DIFF_DOMAIN: &str = "crucible.failure-triage.result-
 const FAILURE_COVERAGE_CLASS_ALGORITHM: &str = "crucible.failure-signature.coverage-class.top16.v1";
 const SIGNATURE_POLICY_SCHEMA_VERSION: u16 = 1;
 const GUIDANCE_SCORE_ONE_MICRO: u64 = 1_000_000;
-const ADAPTIVE_CONFIRMED_FAILURE_REWARD: u64 = 1_000_000_000_000;
 
 mod dag_store;
 
@@ -145,8 +144,8 @@ pub use runtime::*;
 pub use scenario::*;
 pub use scenario_selectables::*;
 use store_artifacts::*;
+use temporal_graph::maps_equal_except_key;
 pub use temporal_graph::*;
-use temporal_graph::{debug_configuration_prefix, maps_equal_except_key};
 pub use time::*;
 use toml_codec::*;
 pub use topology_faults::*;

@@ -100,7 +100,7 @@ impl CrucibleShmemBlockDevice {
     }
 
     /// Appends the typed `-blockdev`/`-device` argument pair for this device.
-    pub(crate) fn append_qemu_args(&self, args: &mut Vec<String>) {
+    pub fn append_qemu_args(&self, args: &mut Vec<String>) {
         args.push("-blockdev".to_owned());
         args.push(self.qemu_blockdev_argument());
         args.push("-device".to_owned());
@@ -146,7 +146,7 @@ impl CrucibleShmemBlockDevice {
     /// [`QemuLaunchCommandError::InvalidCrucibleShmemBlockSize`] when the length
     /// is zero, not a whole multiple of the sector size, or above the modeled
     /// maximum.
-    pub(crate) fn validate(&self) -> Result<(), QemuLaunchCommandError> {
+    pub fn validate(&self) -> Result<(), QemuLaunchCommandError> {
         validate_option_token("crucible_shmem_block_node_name", &self.block_node_name)?;
         validate_option_token("crucible_shmem_block_device_id", &self.device_id)?;
         if self.size_bytes == 0
