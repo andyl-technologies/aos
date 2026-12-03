@@ -1,0 +1,127 @@
+{
+ "base": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "f",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+     }
+    }
+   }
+  ]
+ },
+ "ours": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "f",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "a",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+       }
+      },
+      {
+       "name": "s",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:4444444444444444444444444444444444444444444444444444444444444444"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "n",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "a",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "theirs": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "f",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "b",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:3333333333333333333333333333333333333333333333333333333333333333"
+        }
+       }
+      },
+      {
+       "name": "s",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:4444444444444444444444444444444444444444444444444444444444444444"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "n",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "b",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:3333333333333333333333333333333333333333333333333333333333333333"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "policy": "fail"
+}

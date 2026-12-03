@@ -1,0 +1,22 @@
+{
+ "old": {
+  "type": "dir",
+  "entries": []
+ },
+ "new": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "a/b",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+     }
+    }
+   }
+  ]
+ }
+}

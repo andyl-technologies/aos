@@ -1,0 +1,167 @@
+{
+  "objects": [
+    {
+      "id": "c1",
+      "children": [
+        "t1"
+      ]
+    },
+    {
+      "id": "t1",
+      "children": [
+        "b1"
+      ]
+    },
+    {
+      "id": "c2",
+      "children": [
+        "t2",
+        "c1"
+      ]
+    },
+    {
+      "id": "t2",
+      "children": [
+        "b1",
+        "s1"
+      ]
+    }
+  ],
+  "store": [
+    {
+      "domain": "public",
+      "packs": [
+        {
+          "id": "p1",
+          "members": [
+            "c1",
+            "t1",
+            "b1"
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "name": "heads/main",
+          "commit": "c1"
+        },
+        {
+          "name": "tags/v1",
+          "commit": "c1"
+        }
+      ]
+    },
+    {
+      "domain": "private:lab",
+      "packs": [
+        {
+          "id": "q1",
+          "members": [
+            "c2",
+            "t2",
+            "s1"
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "name": "heads/work",
+          "commit": "c2"
+        }
+      ]
+    },
+    {
+      "domain": "private:other",
+      "packs": [
+        {
+          "id": "r1",
+          "members": [
+            "s1",
+            "x9"
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "name": "heads/x",
+          "commit": "x9"
+        }
+      ]
+    }
+  ],
+  "readable": [
+    "public"
+  ],
+  "queries": [
+    {
+      "query": "has",
+      "domain": "public",
+      "ids": [
+        "b1",
+        "s1"
+      ]
+    },
+    {
+      "query": "has",
+      "domain": "private:lab",
+      "ids": [
+        "s1",
+        "c2"
+      ]
+    },
+    {
+      "query": "index",
+      "domain": "public",
+      "pack": "p1"
+    },
+    {
+      "query": "index",
+      "domain": "private:lab",
+      "pack": "q1"
+    },
+    {
+      "query": "presign",
+      "domain": "public",
+      "pack": "p1"
+    },
+    {
+      "query": "presign",
+      "domain": "private:lab",
+      "pack": "q1"
+    },
+    {
+      "query": "ref",
+      "domain": "public",
+      "name": "heads/main"
+    },
+    {
+      "query": "ref",
+      "domain": "private:lab",
+      "name": "heads/work"
+    },
+    {
+      "query": "refs",
+      "domain": "public",
+      "prefix": "heads"
+    },
+    {
+      "query": "refs",
+      "domain": "private:lab"
+    },
+    {
+      "query": "publish",
+      "domain": "public",
+      "commit": "c1"
+    },
+    {
+      "query": "publish",
+      "domain": "public",
+      "commit": "c2"
+    },
+    {
+      "query": "publish",
+      "domain": "private:lab",
+      "commit": "c1"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{"copied": ["c2", "t2", "s1"],
+ "answers":
+ [{"present": [true, true, true, true, false]},
+  {"members": ["c2", "t2", "s1"]},
+  {"commit": "c2"},
+  {"accepted": true},
+  {"present": [false]}]}

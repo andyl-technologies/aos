@@ -1,0 +1,62 @@
+{
+  "issuers": [
+    "issuer-1",
+    "issuer-2"
+  ],
+  "now": 500,
+  "token": {
+    "subject": "team-build",
+    "expiry": 1000,
+    "holder": "team-key",
+    "grants": [
+      {
+        "domain": "public",
+        "pattern": "heads/**",
+        "verbs": [
+          "commit",
+          "fork"
+        ]
+      }
+    ],
+    "signature": {
+      "key": "issuer-1"
+    },
+    "blocks": [
+      {
+        "holder": "job-key",
+        "signature": {
+          "key": "team-key"
+        },
+        "grants": [
+          {
+            "domain": "public",
+            "pattern": "heads/main",
+            "verbs": [
+              "fork"
+            ]
+          },
+          {
+            "domain": "public",
+            "pattern": "heads/pr/7",
+            "verbs": [
+              "commit"
+            ]
+          }
+        ],
+        "caveats": [
+          {
+            "before": 500
+          }
+        ]
+      }
+    ]
+  },
+  "request": {
+    "domain": "public",
+    "ref": "heads/pr/7",
+    "verb": "commit"
+  },
+  "possession": {
+    "key": "job-key"
+  }
+}

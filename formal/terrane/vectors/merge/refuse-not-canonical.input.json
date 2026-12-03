@@ -1,0 +1,38 @@
+{
+ "base": {
+  "type": "dir",
+  "entries": []
+ },
+ "ours": {
+  "type": "dir",
+  "entries": []
+ },
+ "theirs": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "b",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+     }
+    }
+   },
+   {
+    "name": "a",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+     }
+    }
+   }
+  ]
+ },
+ "policy": "ours"
+}

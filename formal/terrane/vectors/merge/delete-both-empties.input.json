@@ -1,0 +1,86 @@
+{
+ "base": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "d",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "a",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+        }
+       }
+      },
+      {
+       "name": "b",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "ours": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "d",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "a",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "theirs": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "d",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "b",
+       "node": {
+        "type": "file",
+        "executable": false,
+        "size": 1,
+        "content": {
+         "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+        }
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "policy": "fail"
+}

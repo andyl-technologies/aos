@@ -1,0 +1,21 @@
+{"edits":
+ [{"put": "0100", "node": {"file": {"text": "", "executable": true}}},
+  {"put": "0611", "node": {"file": {"text": "", "executable": false}}},
+  {"put": "0644", "node": {"file": {"text": "", "executable": false}}},
+  {"put": "0654", "node": {"file": {"text": "", "executable": false}}},
+  {"put": "0700", "node": {"file": {"text": "", "executable": true}}},
+  {"put": "0755", "node": {"file": {"text": "", "executable": true}}},
+  {"put": "0444", "node": {"file": {"text": "", "executable": false}}},
+  {"put": "0555", "node": {"file": {"text": "", "executable": true}}},
+  {"put": "4755", "node": {"file": {"text": "", "executable": true}}}],
+ "committed":
+ {"dir":
+  {"4755": {"file": {"text": "", "executable": true}},
+   "0755": {"file": {"text": "", "executable": true}},
+   "0700": {"file": {"text": "", "executable": true}},
+   "0654": {"file": {"text": "", "executable": false}},
+   "0644": {"file": {"text": "", "executable": false}},
+   "0611": {"file": {"text": "", "executable": false}},
+   "0555": {"file": {"text": "", "executable": true}},
+   "0444": {"file": {"text": "", "executable": false}},
+   "0100": {"file": {"text": "", "executable": true}}}}}

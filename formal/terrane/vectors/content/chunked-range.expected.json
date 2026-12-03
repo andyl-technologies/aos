@@ -1,0 +1,33 @@
+{"ref":
+ {"chunked":
+  {"manifest":
+   {"size": 40,
+    "chunks":
+    [["chunk:6462b660a1fecc3d6973", 10],
+     ["chunk:a0995d7c91", 5],
+     ["chunk:7945f4a7ca7ca5dd2a", 9],
+     ["chunk:99dd35d65c", 5],
+     ["chunk:53b99c12ee37748026", 9],
+     ["chunk:4135", 2]]}}},
+ "read":
+ "6462b660a1fecc3d6973a0995d7c917945f4a7ca7ca5dd2a99dd35d65c53b99c12ee377480264135",
+ "range": "a0995d7c917945f4a7ca7ca5",
+ "objects":
+ [{"length": 150,
+   "kind": "manifest",
+   "id":
+   {"manifest":
+    {"size": 40,
+     "chunks":
+     [["chunk:6462b660a1fecc3d6973", 10],
+      ["chunk:a0995d7c91", 5],
+      ["chunk:7945f4a7ca7ca5dd2a", 9],
+      ["chunk:99dd35d65c", 5],
+      ["chunk:53b99c12ee37748026", 9],
+      ["chunk:4135", 2]]}}},
+  {"length": 10, "kind": "chunk", "id": "chunk:6462b660a1fecc3d6973"},
+  {"length": 5, "kind": "chunk", "id": "chunk:a0995d7c91"},
+  {"length": 9, "kind": "chunk", "id": "chunk:7945f4a7ca7ca5dd2a"},
+  {"length": 5, "kind": "chunk", "id": "chunk:99dd35d65c"},
+  {"length": 9, "kind": "chunk", "id": "chunk:53b99c12ee37748026"},
+  {"length": 2, "kind": "chunk", "id": "chunk:4135"}]}
