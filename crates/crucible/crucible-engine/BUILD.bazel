@@ -1,5 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
 package(default_visibility = ["//visibility:public"])
@@ -60,6 +60,14 @@ rust_library(
     deps = ENGINE_DEPS + [
         "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
     ],
+)
+
+rust_binary(
+    name = "crucible-debugger-live-fixture",
+    srcs = ["examples/crucible-debugger-live-fixture.rs"],
+    crate_root = "examples/crucible-debugger-live-fixture.rs",
+    package = PACKAGE,
+    deps = [":crucible_engine"],
 )
 
 rust_test(

@@ -50,8 +50,11 @@ The debugger gateway (`crucible-debug-gateway`, GPL-2.0-only) is built inside
 
 ## One workspace, one lockfile
 
-Every Cargo consumer (controller, debugger gateway, plugin, guest, fleet store,
-and the test checks) builds from the same inputs:
+Every Crucible Rust package (controller, debugger gateway, plugin, guest, fleet
+store, and the optional ability adapter) builds from the shared `crates/`
+workspace and monorepo `Cargo.lock` through `mkAosBazelFirstPartyPackage`
+(using the Nix-rendered `@aos_crates` repository backed by
+`aosWorkspaceVendor`), while Cargo-based policy gates share the same inputs:
 
 - `pkgs/tools/crucible/_source.nix` filters the repository into
   `crucible-workspace-src`. It keeps `crates/`, `docs/`, `tests/crucible/`, the
@@ -64,12 +67,12 @@ and the test checks) builds from the same inputs:
   `aosWorkspaceVendor` (`fetchCargoVendor`). Crucible keeps no second
   dependency pin; `_cargo-deps-hash.nix` exposes the vendor hash for manifests.
 
-Each package selects its members with `-p` flags. The controller excludes the
-GPL-side `crucible-qemu-plugin` and `crucible-qemu-debug-gateway`; the plugin
-and gateway build only themselves. Each Cargo artifact family carries a
-`cargoArtifactContract` naming its license scope (`Apache-2.0` or
-`GPL-2.0-only`), so prebuilt dependency artifacts are never shared across the
-process boundary.
+Each package selects its Bazel `aos_package` target within its declared license
+domain (`apache-host`, `permissive-protocol`, or `gpl-qemu`). The controller
+excludes the GPL-side `crucible-qemu-plugin` and
+`crucible-qemu-debug-gateway`; the plugin and gateway build only their own
+targets and are verified by the Bazel license-domain rules and Nix closure
+checks (`disallowedReferences` and `disallowedRequisites`).
 
 Crucible ships without any dependency on the sibling `ratchet` evaluator
 engine. The content-addressed store and dependency-gated invalidation it needs
@@ -140,11 +143,12 @@ The patched output also installs per-component license files and an
 
 ## The plugin
 
-`crucible-qemu-plugin.nix` builds `-p crucible-qemu-plugin` with
-`mkCargoPackage` against the `qemu-crucible` output. Before compiling, it:
+`crucible-qemu-plugin.nix` builds `//crates/crucible/crucible-qemu-plugin:distribution_package`
+with `mkAosBazelFirstPartyPackage` against the `qemu-crucible` output. It:
 
-- exports `CRUCIBLE_QEMU_BUILD_ID`, `CRUCIBLE_QEMU_ATOMIC_PATCH_HASH`, and
-  `CRUCIBLE_SHMEM_HEADER_HASH` from `qemu-crucible.passthru`;
+- injects `CRUCIBLE_QEMU_BUILD_ID`, `CRUCIBLE_QEMU_ATOMIC_PATCH_HASH`, and
+  `CRUCIBLE_SHMEM_HEADER_HASH` from `qemu-crucible.passthru` via
+  `extraRuntimeEnv."crucible_plugin.env"`;
 - checks that the installed `qemu-plugin.h` exports the Crucible plugin APIs
   (`qemu_plugin_read_vcpu_regs`, `qemu_plugin_rr_cursor`,
   `qemu_plugin_inject_preemption`);
@@ -174,23 +178,13 @@ their MIT option) but no Apache-only host crate.
 
 ## The controller
 
-`crucible-controller` builds the Apache workspace members and runs its checks
-inside the package build:
-
-- `cargo nextest` over the controller members with the
-  `crucible-cli/test-double` feature (bounded to 16 test threads, with a 4,096
-  open-file soft limit for the test-binary inventory);
-- `cargo test -p crucible-test-support --test gate_license_boundary`;
-- `cargo clippy --all-targets ... -D warnings`;
-- `cargo doc` with `RUSTDOCFLAGS="-D warnings -D missing_docs"`, and hermetic
-  doctests.
-
-Cross builds compile every target and defer execution to the native build.
-After the checks, `preInstall` rebuilds the installed `crucible` binary
-*without* test features, and `postInstall` fails if `--help` still offers
-the `double` backend or `selftest --with-qemu`. The package also installs the
-`crucible-debugger-live-fixture` and `crucible-e2e-determinism-scenario`
-example binaries.
+`crucible-controller` builds `//crates/crucible/crucible-cli:controller_package`
+via `mkAosBazelFirstPartyPackage`, shipping the production `crucible` binary
+without test features alongside the `crucible-debugger-live-fixture` and
+`crucible-e2e-determinism-scenario` helper binaries. `postInstall` fails if
+`--help` still offers the `double` backend or `selftest --with-qemu`. Unit
+tests, Clippy, rustdoc, doctests, license-boundary gates, and ABI conformance
+run in their dedicated Bazel and Crucible check derivations.
 
 The process boundary is enforced on the closure: `disallowedReferences` and
 `disallowedRequisites` list `qemu-crucible`, `crucible-qemu-plugin`,

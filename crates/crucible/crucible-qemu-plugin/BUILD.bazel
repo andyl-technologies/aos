@@ -21,6 +21,7 @@ rust_shared_library(
     srcs = PLUGIN_SRCS,
     crate_root = "src/lib.rs",
     package = PACKAGE,
+    rustc_env_files = ["@aos_runtime_tools//:crucible_plugin.env"],
     deps = [
         "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
         "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
@@ -58,5 +59,13 @@ aos_package(
     package = PACKAGE,
     artifacts = {
         ":crucible_qemu_plugin": "lib/qemu/plugins/crucible-qemu-plugin.so",
+    },
+)
+
+aos_package(
+    name = "distribution_package",
+    package = PACKAGE,
+    artifacts = {
+        ":crucible_qemu_plugin": "lib/libcrucible_qemu_plugin.so",
     },
 )

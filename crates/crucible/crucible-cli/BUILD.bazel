@@ -98,3 +98,18 @@ aos_package(
     },
     executables = ["bin/crucible"],
 )
+
+aos_package(
+    name = "controller_package",
+    package = PACKAGE,
+    artifacts = {
+        ":crucible": "bin/crucible",
+        "//crates/crucible/crucible-engine:crucible-debugger-live-fixture": "bin/crucible-debugger-live-fixture",
+        "//crates/crucible/crucible-daemon:crucible-e2e-determinism-scenario": "bin/crucible-e2e-determinism-scenario",
+    },
+    executables = [
+        "bin/crucible",
+        "bin/crucible-debugger-live-fixture",
+        "bin/crucible-e2e-determinism-scenario",
+    ],
+)

@@ -957,13 +957,11 @@
       lib.concatMap (
         required:
           lib.optionals (!(hasInfix required normalizedCruciblePackageNix)) [
-            "pkgs/tools/crucible/crucible.nix: missing clippy gate wiring `${required}`"
+            "pkgs/tools/crucible/crucible.nix: missing controller packaging wiring `${required}`"
           ]
       ) [
-        "cargoclippy"
-        "--all-targets"
-        "rust.dev"
-        "-Dwarnings"
+        "mkAosBazelFirstPartyPackage"
+        "//crates/crucible/crucible-cli:controller_package"
         "workspaceCargoFlags"
       ];
   in
@@ -1062,11 +1060,11 @@
       requiredRustTierText;
     packageHookFailures =
       lib.optionals (!(
-        hasInfix "doCheck=true" (normalize cruciblePackageNix)
-        && hasInfix "cargoTestFlags=" (normalize cruciblePackageNix)
-        && hasInfix "--featurescrucible-cli/test-double" (normalize cruciblePackageNix)
+        hasInfix "mkAosBazelFirstPartyPackage" (normalize cruciblePackageNix)
+        && hasInfix "disallowedReferences=forbiddenControllerRuntimePaths" (normalize cruciblePackageNix)
+        && hasInfix "disallowedRequisites=forbiddenControllerRuntimePaths" (normalize cruciblePackageNix)
       )) [
-        "pkgs/tools/crucible/crucible.nix: missing package test hook for Rust custom static-analysis tier"
+        "pkgs/tools/crucible/crucible.nix: missing controller boundary packaging hook"
       ];
   in
     rustTierFailures ++ packageHookFailures;

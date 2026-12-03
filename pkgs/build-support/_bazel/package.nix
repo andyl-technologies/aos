@@ -22,6 +22,7 @@
   outputPackages ? null,
   outputChecks ? null,
   disallowedReferences ? null,
+  disallowedRequisites ? null,
   nukeRefsKeep ? null,
   NIX_LDFLAGS ? null,
   dontStrip ? null,
@@ -83,6 +84,7 @@ in
     // lib.optionalAttrs (outputPackages != null) {inherit outputPackages;}
     // lib.optionalAttrs (outputChecks != null) {inherit outputChecks;}
     // lib.optionalAttrs (disallowedReferences != null) {inherit disallowedReferences;}
+    // lib.optionalAttrs (disallowedRequisites != null) {inherit disallowedRequisites;}
     // lib.optionalAttrs (NIX_LDFLAGS != null) {inherit NIX_LDFLAGS;}
     // lib.optionalAttrs (dontStrip != null) {inherit dontStrip;}
     // lib.optionalAttrs (dontPatchELF != null) {inherit dontPatchELF;}

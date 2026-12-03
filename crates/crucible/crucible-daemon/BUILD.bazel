@@ -1,5 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
 package(default_visibility = ["//visibility:public"])
@@ -67,6 +67,18 @@ rust_library(
         "//crates/crucible/crucible-engine:crucible_engine_test_double_support",
         "//crates/crucible/crucible-qemu-host:crucible_qemu_host_test_support",
         "//crates/crucible/crucible-session:crucible_session_test_support",
+    ],
+)
+
+rust_binary(
+    name = "crucible-e2e-determinism-scenario",
+    srcs = ["examples/crucible-e2e-determinism-scenario.rs"],
+    crate_root = "examples/crucible-e2e-determinism-scenario.rs",
+    package = PACKAGE,
+    deps = [
+        ":crucible_daemon",
+        "//crates/crucible/crucible-device:crucible_device",
+        "//crates/crucible/crucible-engine:crucible_engine",
     ],
 )
 

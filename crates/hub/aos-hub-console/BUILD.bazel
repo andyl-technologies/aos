@@ -1,6 +1,7 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library", "rust_shared_library")
 load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
 package(default_visibility = ["//visibility:public"])
@@ -63,8 +64,22 @@ rust_shared_library(
     compile_data = ["assets/app.css"],
     crate_root = "src/lib.rs",
     package = PACKAGE,
+    rustc_flags = [
+        "-Copt-level=s",
+        "-Ccodegen-units=1",
+        "-Cstrip=symbols",
+    ],
     target_compatible_with = ["@platforms//cpu:wasm32"],
     deps = CONSOLE_DEPS,
+)
+
+aos_package(
+    name = "wasm_package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos_hub_console_wasm": "aos_hub_console.wasm",
+    },
+    target_compatible_with = ["@platforms//cpu:wasm32"],
 )
 
 rust_binary(

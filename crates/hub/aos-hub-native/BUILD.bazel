@@ -71,6 +71,18 @@ HUB_DEPS = [
     "//crates/hub/aos-hub-service:aos_hub_service",
 ]
 
+HUB_POSTGRES_DEPS = [
+    "//crates/hub/aos-hub-db:aos_hub_db_postgres",
+    "//crates/hub/aos-hub-model:aos_hub_model",
+    "//crates/hub/aos-hub-service:aos_hub_service_postgres",
+]
+
+HUB_ALL_DIALECTS_DEPS = [
+    "//crates/hub/aos-hub-db:aos_hub_db_all_dialects",
+    "//crates/hub/aos-hub-model:aos_hub_model",
+    "//crates/hub/aos-hub-service:aos_hub_service_all_dialects",
+]
+
 rust_library(
     name = "aos_hub_native",
     crate_name = "aos_hub_native",
@@ -79,6 +91,33 @@ rust_library(
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + HUB_DEPS,
+)
+
+rust_library(
+    name = "aos_hub_native_postgres",
+    crate_name = "aos_hub_native",
+    crate_features = ["postgres"],
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + HUB_POSTGRES_DEPS,
+)
+
+rust_library(
+    name = "aos_hub_native_all_dialects",
+    testonly = True,
+    crate_name = "aos_hub_native",
+    crate_features = [
+        "postgres",
+        "mysql",
+        "required-live-dialects",
+    ],
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + HUB_ALL_DIALECTS_DEPS,
 )
 
 rust_library(
@@ -115,6 +154,58 @@ rust_binary(
         "@aos_crates//:axum",
         "@aos_crates//:clap",
         "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "aos-hub-postgres",
+    crate_features = ["postgres"],
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_hub_native_postgres",
+    ] + COMMON_DEPS + HUB_POSTGRES_DEPS,
+)
+
+rust_binary(
+    name = "aos-hub-egress-postgres",
+    crate_features = ["postgres"],
+    srcs = ["src/bin/aos-hub-egress.rs"],
+    crate_root = "src/bin/aos-hub-egress.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_hub_native_postgres",
+        "//crates/hub/aos-hub-db:aos_hub_db_postgres",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:axum",
+        "@aos_crates//:clap",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "aos_hub_dialect_contract",
+    srcs = [
+        "tests/common/mod.rs",
+        "tests/dialect.rs",
+    ],
+    crate_features = [
+        "postgres",
+        "mysql",
+        "required-live-dialects",
+    ],
+    crate_root = "tests/dialect.rs",
+    edition = "2021",
+    env = {"PATH": TEST_TOOLS_PATH},
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    tags = ["aos-license:apache-host"],
+    deps = COMMON_DEPS + HUB_ALL_DIALECTS_DEPS + [
+        ":aos_hub_native_all_dialects",
+        "//crates/artifacts/aos-oci-types:aos_oci_types",
+        "@aos_crates//:futures",
+        "@aos_crates//:rusqlite",
+        "@aos_crates//:sqlx",
     ],
 )
 
@@ -158,4 +249,27 @@ aos_package(
         "bin/aos-hub",
         "bin/aos-hub-egress",
     ],
+)
+
+aos_package(
+    name = "postgres_package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-hub-postgres": "bin/aos-hub",
+        ":aos-hub-egress-postgres": "bin/aos-hub-egress",
+    },
+    executables = [
+        "bin/aos-hub",
+        "bin/aos-hub-egress",
+    ],
+)
+
+aos_package(
+    name = "dialect_tests_package",
+    testonly = True,
+    package = PACKAGE,
+    artifacts = {
+        ":aos_hub_dialect_contract": "bin/aos-hub-dialect-contract",
+    },
+    executables = ["bin/aos-hub-dialect-contract"],
 )
