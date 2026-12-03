@@ -990,6 +990,159 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
+    dev-parity-workspace = pkgs.mkAosBazelWorkspace {
+      root = ../..;
+      sourceDirectories = [
+        "api/proto"
+        "tools/bazel/metadata"
+        "tools/bazel/toolchains"
+        "tools/bazel/rules"
+        "crates/activation/aos-activation"
+        "crates/artifacts/aos-artifact-evidence"
+        "crates/artifacts/aos-nar"
+        "crates/artifacts/aos-oci"
+        "crates/artifacts/aos-oci-types"
+        "crates/bindings/libssh2-sys"
+        "crates/boot/aos-boot-identity"
+        "crates/boot/aos-boot-media"
+        "crates/boot/aos-boot-runtime"
+        "crates/boot/aos-platform-metadata"
+        "crates/boot/aos-recovery"
+        "crates/boot/aos-storage-layout"
+        "crates/cli/aos-cli"
+        "crates/cli/aos-cli-ui"
+        "crates/cli/aos-closure-analysis"
+        "crates/cli/aos-nix-docs"
+        "crates/core/aos-core"
+        "crates/crucible/crucible-qemu-protocol"
+        "crates/crucible/crucible-test-support"
+        "crates/hub/aos-hub-api"
+        "crates/hub/aos-hub-client"
+        "crates/linux/aos-linux-project-quota"
+        "crates/linux/aos-systemd-client"
+        "crates/modules/aos-module-docs"
+        "crates/modules/aos-module-format"
+        "crates/nix/aos-nix"
+        "crates/packages/aos-build-api"
+        "crates/packages/aos-build-client"
+        "crates/packages/aos-build-server"
+        "crates/packages/aos-deployment"
+        "crates/packages/aos-deployment-format"
+        "crates/packages/aos-nix-cache"
+        "crates/packages/aos-package-manager"
+        "crates/registry/aos-registry-authoring"
+        "crates/registry/aos-registry-client"
+        "crates/registry/aos-registry-format"
+        "crates/release/aos-image-finalizer"
+        "crates/release/aos-package-maintenance"
+        "crates/release/aos-release-coordinator"
+        "crates/release/aos-release-format"
+        "crates/transfer/aos-transfer"
+      ];
+      analysisTargets = [
+        "//crates/artifacts/aos-nar:aos_nar_clippy"
+        "//crates/artifacts/aos-nar:aos_nar_doc"
+        "//crates/boot/aos-boot-identity:aos_boot_identity_clippy"
+        "//crates/boot/aos-boot-identity:aos_boot_identity_doc"
+        "//crates/cli/aos-cli:aos_cli_doc"
+        "//crates/core/aos-core:aos_core_clippy"
+        "//crates/core/aos-core:aos_core_doc"
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_clippy"
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_doc"
+        "//crates/packages/aos-build-api:aos_build_api_clippy"
+        "//crates/packages/aos-build-api:aos_build_api_doc"
+        "//crates/packages/aos-nix-cache:aos_nix_cache_doc"
+      ];
+    };
+    dev-parity-clippy-and-doc = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-dev-parity-clippy-and-doc";
+      workspace = dev-parity-workspace;
+      targets = [
+        "//crates/artifacts/aos-nar:aos_nar_clippy"
+        "//crates/artifacts/aos-nar:aos_nar_doc"
+        "//crates/boot/aos-boot-identity:aos_boot_identity_clippy"
+        "//crates/boot/aos-boot-identity:aos_boot_identity_doc"
+        "//crates/cli/aos-cli:aos_cli_doc"
+        "//crates/core/aos-core:aos_core_clippy"
+        "//crates/core/aos-core:aos_core_doc"
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_clippy"
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_doc"
+        "//crates/packages/aos-build-api:aos_build_api_clippy"
+        "//crates/packages/aos-build-api:aos_build_api_doc"
+        "//crates/packages/aos-nix-cache:aos_nix_cache_doc"
+      ];
+    };
+    dev-parity-tests = pkgs.mkAosBazelCheck {
+      pname = "aos-bazel-dev-parity-tests";
+      workspace = dev-parity-workspace;
+      targets = [
+        "//crates/artifacts/aos-nar:aos_nar_doc_test"
+        "//crates/boot/aos-boot-identity:aos_boot_identity_doc_test"
+        "//crates/boot/aos-boot-identity:uki_cli_test"
+        "//crates/cli/aos-cli:aos_cli_doc_test"
+        "//crates/cli/aos-cli:cli_separation_test"
+        "//crates/core/aos-core:aos_core_doc_test"
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_doc_test"
+        "//crates/packages/aos-build-api:aos_build_api_doc_test"
+        "//crates/packages/aos-build-api:decode_limits_test"
+        "//crates/packages/aos-nix-cache:aos_nix_cache_doc_test"
+        "//crates/packages/aos-nix-cache:conditional_writes_test"
+      ];
+    };
+    dev-parity =
+      pkgs.runCommand "aos-bazel-dev-parity-check" {
+        buildDeps = [
+          pkgs.bazel
+          pkgs.openjdk
+          pkgs.python3
+          dev-parity-clippy-and-doc
+          dev-parity-tests
+        ];
+      } ''
+        mkdir -p "$TMPDIR/ws"
+        cp -a ${dev-parity-workspace.source}/. "$TMPDIR/ws/"
+        chmod -R u+w "$TMPDIR/ws"
+        cp ${dev-parity-workspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/ws/MODULE.bazel.lock"
+
+        ${pkgs.python3}/bin/python3 ${../../tools/bazel/launcher.py} \
+          --config ${dev-parity-workspace.configuration} --workspace "$TMPDIR/ws" \
+          --output-base "$TMPDIR/out-ra" --nix-sandbox \
+          --rust-project-output "$TMPDIR/rust-project.json" \
+          -- //crates/core/aos-core:aos_core //crates/packages/aos-build-api:aos_build_api //crates/boot/aos-boot-identity:aos_boot_identity
+
+        ${pkgs.python3}/bin/python3 - "$TMPDIR/rust-project.json" "$TMPDIR/ws" <<'PY'
+        import json
+        import sys
+        from pathlib import Path
+
+        project = json.loads(Path(sys.argv[1]).read_text())
+        ws = Path(sys.argv[2]).resolve()
+        sysroot = Path(project["sysroot"])
+        sysroot_src = Path(project["sysroot_src"])
+        assert sysroot.is_dir(), f"missing sysroot: {sysroot}"
+        assert sysroot_src.is_dir(), f"missing sysroot_src: {sysroot_src}"
+        assert (sysroot_src / "core/src/lib.rs").is_file(), f"missing core lib.rs under {sysroot_src}"
+
+        crates = project["crates"]
+        by_name = {c["display_name"]: c for c in crates}
+        for name in ["aos_core", "aos_build_api", "aos_boot_identity"]:
+            assert name in by_name, f"missing workspace crate {name} in rust-project.json"
+            entry = by_name[name]
+            assert entry["is_workspace_member"], f"expected {name} to be workspace member"
+            assert Path(entry["root_module"]).is_file(), f"missing root_module for {name}: {entry['root_module']}"
+            assert entry["root_module"].startswith(str(ws)), f"root_module not under workspace: {entry['root_module']}"
+
+        assert by_name["aos_build_api"]["env"].get("OUT_DIR"), "expected build-script OUT_DIR on aos_build_api"
+        assert any(c.get("is_proc_macro") and c.get("proc_macro_dylib_path") for c in crates), \
+            "expected proc-macro crate with dylib path in rust-project.json"
+        for crate in crates:
+            for dep in crate["deps"]:
+                assert 0 <= dep["crate"] < len(crates), f"out-of-range dep index in {crate['display_name']}: {dep}"
+        PY
+
+        mkdir -p "$out"
+        cp "$TMPDIR/rust-project.json" "$out/rust-project.json"
+      '';
     # Verify real first-party Rust crates compile, pass unit tests, install via
     # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
     workspace-rust =
@@ -1127,7 +1280,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web crucible cross-static-ebpf policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web crucible cross-static-ebpf dev-parity policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';

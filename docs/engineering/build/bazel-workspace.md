@@ -57,8 +57,17 @@ network-isolated Nix sandboxes and in direct host development builds.
   `@aos_runtime_tools` provides Nix-built build/runtime helpers such as
   `protoc`, CA certificates, and boot tools.
 - `tools/bazel/rules/` wraps Rust and C/C++ compilation with explicit AOS
-  license-domain enforcement (`apache-host`, `permissive-protocol`, `gpl-qemu`)
-  and versioned `aos_package` export manifests verified by `mkAosBazelPackage`.
+  license-domain enforcement (`apache-host`, `permissive-protocol`, `gpl-qemu`),
+  workspace Clippy lint configuration (`//tools/bazel/rules:workspace_lints`
+  and `clippy.toml` / `rustfmt.toml`), developer parity macros (`aos_rust_clippy`,
+  `aos_rust_doc`, `aos_rust_doc_test`, `aos_rust_integration_test` in
+  `tools/bazel/rules/test.bzl`), and versioned `aos_package` export manifests
+  verified by `mkAosBazelPackage`.
+- `tools/bazel/metadata/export_rust_project.py`, `tools/bazel/launcher.py`
+  (`--rust-project-output`), and `aos-dev bazel rust-project` run
+  `@rules_rust//rust:defs.bzl%rust_analyzer_aspect` offline to emit a
+  `rust-project.json` pointing `rust-analyzer` at the AOS `rust-src` sysroot,
+  proc-macro dylibs, build-script `OUT_DIR`s, and workspace crates.
 
 ## Isolation, caching, and local backend injection
 
@@ -92,6 +101,7 @@ isolates the network namespace and Bazel reuses it.
 nix-build -A checks.build.bazel.all --no-out-link
 aos-dev build check build.bazel.all --no-out-link
 aos-dev bazel build //tools/bazel/tests/fixture:package
+aos-dev bazel rust-project //crates/...
 ```
 
 `checks.build.bazel.all` runs offline fixture compilation and execution
@@ -106,7 +116,8 @@ and offline `wasm32-unknown-unknown` compilation for Hub/registry web targets
 (`hub-and-web`), Crucible crates, packaged binaries/plugin, negative
 license-boundary checks, and full workspace `BUILD.bazel` completeness
 (`crucible`), `aarch64-linux` cross-compilation, static ELF binaries, and
-eBPF CO-RE object/loader builds (`cross-static-ebpf`), and
-launcher/package/renderer policy tests (`policy`). When
+eBPF CO-RE object/loader builds (`cross-static-ebpf`), Clippy, rustdoc,
+doctests, `tests/` integration tests, and `rust-project.json` export
+(`dev-parity`), and launcher/package/renderer policy tests (`policy`). When
 `sharedBazelCacheDir` is configured, `checks.build.bazel.cache` also proves
 cache reuse across separate Nix derivations.
