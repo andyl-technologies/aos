@@ -1,0 +1,63 @@
+{
+  "policy": {
+    "users": 100,
+    "admins": 200,
+    "sandboxUids": 1048576
+  },
+  "capacity": 4,
+  "requests": [
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "id": 1,
+      "do": "create"
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "id": 1,
+      "do": "remove"
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "id": 1,
+      "do": "share",
+      "grants": [
+        {
+          "user": 1001,
+          "role": "viewer"
+        }
+      ]
+    },
+    {
+      "uid": 1001,
+      "groups": [
+        100
+      ],
+      "id": 1,
+      "do": "share",
+      "grants": [
+        {
+          "user": 1001,
+          "role": "viewer"
+        }
+      ]
+    },
+    {
+      "uid": 500,
+      "groups": [
+        200
+      ],
+      "id": 1,
+      "do": "share",
+      "grants": []
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{"problems":
+ [{"problem": "base"},
+  {"subject": "/nix/store", "problem": "root"},
+  {"subject": "/etc/passwd", "problem": "root"},
+  {"problem": "workdir"},
+  {"subject": "a", "problem": "attachmentPath"},
+  {"subject": "b", "problem": "attachmentPath"},
+  {"subject": "s", "problem": "secretPath"},
+  {"subject": "/nix/cache", "problem": "cachePath"},
+  {"subject": "/work/target", "problem": "cachePath"},
+  {"subject": "/mnt", "problem": "cachePath"},
+  {"subject": "/var/cache/x", "problem": "cacheSeed"}]}

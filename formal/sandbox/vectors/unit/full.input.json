@@ -1,0 +1,99 @@
+{
+  "spec": {
+    "version": 1,
+    "name": "dev",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 2147483648,
+      "cpu": 200,
+      "tasks": 4096,
+      "disk": 10737418240
+    },
+    "store": "closure",
+    "roots": [
+      "/nix/store/zc5n7d4h-dev-env"
+    ],
+    "fuse": true,
+    "network": {
+      "dns": true,
+      "allow": [
+        {
+          "to": "internet",
+          "port": 443,
+          "proto": "tcp"
+        },
+        {
+          "to": "cidr",
+          "range": "198.51.100.0/24",
+          "port": 5432,
+          "proto": "tcp"
+        },
+        {
+          "to": "sandbox",
+          "sandbox": 7,
+          "port": 6379
+        }
+      ],
+      "publish": [
+        {
+          "hostAddress": "127.0.0.1",
+          "hostPort": 8080,
+          "sandboxPort": 80
+        }
+      ]
+    },
+    "attachments": [
+      {
+        "name": "src",
+        "host": "/home/u/src/proj",
+        "write": true
+      },
+      {
+        "name": "deps",
+        "export": {
+          "sandbox": 7,
+          "name": "r1"
+        }
+      }
+    ],
+    "secrets": [
+      {
+        "name": "token",
+        "file": "/home/u/.config/aos/token",
+        "env": "API_TOKEN"
+      },
+      {
+        "name": "session"
+      }
+    ],
+    "sockets": [
+      {
+        "name": "ssh-agent",
+        "path": "/run/user/1000/agent.sock",
+        "env": "SSH_AUTH_SOCK"
+      }
+    ],
+    "caches": [
+      {
+        "path": "/var/cache/bazel",
+        "seed": "/srv/cache/bazel"
+      },
+      {
+        "path": "/var/cache/go"
+      }
+    ],
+    "user": 1000,
+    "group": 1000,
+    "workdir": "/work",
+    "env": [
+      {
+        "name": "LANG",
+        "value": "C.UTF-8"
+      }
+    ]
+  },
+  "id": 42,
+  "slot": 3,
+  "uidBase": 1073741824,
+  "init": "/nix/store/3kq9d0v1m2xa-aos-sbx-init"
+}

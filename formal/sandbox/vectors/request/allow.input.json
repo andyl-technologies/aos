@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "do": "allow",
+  "sandbox": 1,
+  "rule": {
+    "to": "internet",
+    "port": 443,
+    "proto": "tcp"
+  }
+}

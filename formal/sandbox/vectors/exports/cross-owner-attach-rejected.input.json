@@ -1,0 +1,32 @@
+{
+  "owners": [
+    {
+      "id": 1,
+      "owner": 1000
+    },
+    {
+      "id": 2,
+      "owner": 1001
+    }
+  ],
+  "ops": [
+    {
+      "do": "publish",
+      "id": 1,
+      "name": 1,
+      "tree": "private"
+    },
+    {
+      "do": "attach",
+      "consumer": 2,
+      "exporter": 1,
+      "name": 1
+    },
+    {
+      "do": "attach",
+      "consumer": 1,
+      "exporter": 1,
+      "name": 99
+    }
+  ]
+}

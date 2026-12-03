@@ -1,0 +1,9 @@
+{
+  "events": [
+    {
+      "event": "spawn",
+      "detached": false,
+      "limit": 0
+    }
+  ]
+}

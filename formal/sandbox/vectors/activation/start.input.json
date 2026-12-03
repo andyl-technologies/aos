@@ -1,0 +1,15 @@
+{
+  "runtime": {
+    "rootfs": false,
+    "net": false,
+    "store": false,
+    "binds": false,
+    "publish": false,
+    "unit": false
+  },
+  "steps": [
+    {
+      "step": "start"
+    }
+  ]
+}

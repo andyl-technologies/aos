@@ -1,0 +1,5 @@
+{"verdicts": [true, false, true, false, true, false],
+ "chain":
+ [{"to": "resolver", "port": 53},
+  {"to": "external", "port": 443, "address": 900},
+  {"to": "external", "address": 901}]}

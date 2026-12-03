@@ -1,0 +1,15 @@
+{
+  "kind": "path",
+  "cwd": "/home/u/proj",
+  "inputs": [
+    "src",
+    "./src/",
+    "/srv/cache",
+    "a//b/./c",
+    "..",
+    "src/../../etc",
+    "/",
+    "",
+    "."
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "views": [
+    {
+      "id": 1,
+      "key": 10,
+      "writer": {
+        "sandbox": 1
+      }
+    },
+    {
+      "id": 1,
+      "key": 20,
+      "writer": {
+        "host": 1000
+      }
+    },
+    {
+      "id": 1,
+      "key": 30,
+      "writer": {
+        "sandbox": 1
+      }
+    },
+    {
+      "id": 2,
+      "key": 10,
+      "writer": {
+        "host": 1000
+      }
+    },
+    {
+      "id": 2,
+      "key": 20,
+      "writer": {
+        "host": 1000
+      }
+    },
+    {
+      "id": 2,
+      "key": 30,
+      "writer": null
+    }
+  ]
+}

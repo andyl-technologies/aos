@@ -1,0 +1,22 @@
+{"sandboxes":
+ [{"slot": 0,
+   "phase": "frozen",
+   "owner": 1000,
+   "id": 1,
+   "access":
+   [{"user": 2000, "role": "operator"}, {"user": 3000, "role": "operator"}]},
+  {"slot": 1, "phase": "stopped", "owner": 2000, "id": 2, "access": []},
+  {"slot": 2, "phase": "stopped", "owner": 2000, "id": 4, "access": []}],
+ "responses":
+ ["ok",
+  "ok",
+  "ok",
+  "denied",
+  "conflict",
+  "denied",
+  "ok",
+  "ok",
+  "rejected",
+  "ok",
+  "ok"],
+ "audit": 11}

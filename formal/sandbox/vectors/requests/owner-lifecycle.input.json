@@ -1,0 +1,90 @@
+{
+  "policy": {
+    "users": 100,
+    "admins": 10,
+    "sandboxUids": 100000
+  },
+  "capacity": 4,
+  "requests": [
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "create",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "start",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "exec",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "freeze",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "snapshot",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "thaw",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "stop",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "remove",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "start",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "create",
+      "id": 1
+    }
+  ]
+}

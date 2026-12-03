@@ -1,0 +1,5 @@
+{
+  "do": "attach",
+  "sandbox": 42,
+  "name": "src"
+}

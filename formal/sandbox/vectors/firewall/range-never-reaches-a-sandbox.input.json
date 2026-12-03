@@ -1,0 +1,40 @@
+{
+  "id": 42,
+  "address": "10.207.0.5",
+  "gateway": "10.207.0.1",
+  "subnet": "10.207.0.0/24",
+  "peers": [
+    {
+      "id": 7,
+      "address": "10.207.0.6"
+    }
+  ],
+  "network": {
+    "allow": [
+      {
+        "to": "cidr",
+        "range": "10.207.0.0/24"
+      }
+    ]
+  },
+  "packets": [
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.6",
+      "transport": "tcp",
+      "port": 22,
+      "route": {
+        "sandbox": 7
+      },
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.6",
+      "transport": "tcp",
+      "port": 22,
+      "route": "external",
+      "established": false
+    }
+  ]
+}

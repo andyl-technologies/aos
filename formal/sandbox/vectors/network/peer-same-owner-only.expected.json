@@ -1,0 +1,2 @@
+{"verdicts": [true, false, false],
+ "chain": [{"to": "peer", "port": 5432, "id": 2}]}

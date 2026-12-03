@@ -1,0 +1,23 @@
+{
+  "base": "/nix/store/base-img",
+  "seeded": "seed",
+  "ops": [
+    {
+      "do": "setRoots",
+      "roots": [
+        "/nix/store/pkg"
+      ]
+    },
+    {
+      "do": "write",
+      "upper": "mutated"
+    },
+    {
+      "do": "snapshot",
+      "name": 7
+    }
+  ],
+  "checkSnapshots": [
+    7
+  ]
+}

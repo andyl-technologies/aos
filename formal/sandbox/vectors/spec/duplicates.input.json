@@ -1,0 +1,53 @@
+{
+  "spec": {
+    "version": 1,
+    "name": "dev",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 2147483648,
+      "cpu": 200,
+      "tasks": 4096,
+      "disk": 10737418240
+    },
+    "attachments": [
+      {
+        "name": "a",
+        "host": "/x"
+      },
+      {
+        "name": "a",
+        "host": "/y"
+      }
+    ],
+    "secrets": [
+      {
+        "name": "s"
+      },
+      {
+        "name": "s"
+      }
+    ],
+    "caches": [
+      {
+        "path": "/var/c"
+      },
+      {
+        "path": "/var/c"
+      }
+    ],
+    "network": {
+      "publish": [
+        {
+          "hostAddress": "127.0.0.1",
+          "hostPort": 8080,
+          "sandboxPort": 80
+        },
+        {
+          "hostAddress": "127.0.0.1",
+          "hostPort": 8080,
+          "sandboxPort": 81
+        }
+      ]
+    }
+  }
+}

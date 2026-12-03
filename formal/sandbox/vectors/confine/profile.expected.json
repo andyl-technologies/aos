@@ -1,0 +1,121 @@
+{
+  "deniedSyscalls": [
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+    "userfaultfd",
+    "add_key",
+    "keyctl",
+    "request_key"
+  ],
+  "devices": [
+    "null",
+    "zero",
+    "full",
+    "random",
+    "urandom",
+    "tty",
+    "ptmx"
+  ],
+  "droppedCaps": [
+    "CAP_AUDIT_CONTROL",
+    "CAP_AUDIT_WRITE",
+    "CAP_SYS_BOOT",
+    "CAP_MKNOD",
+    "CAP_NET_RAW",
+    "CAP_NET_BROADCAST",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_SYS_TTY_CONFIG"
+  ],
+  "families": [
+    "AF_UNIX",
+    "AF_INET",
+    "AF_INET6",
+    "AF_NETLINK"
+  ],
+  "forbiddenCaps": [
+    "CAP_SYS_MODULE",
+    "CAP_SYS_RAWIO",
+    "CAP_SYS_TIME",
+    "CAP_SYS_BOOT",
+    "CAP_BPF",
+    "CAP_PERFMON",
+    "CAP_NET_ADMIN",
+    "CAP_NET_RAW",
+    "CAP_MKNOD",
+    "CAP_AUDIT_CONTROL",
+    "CAP_AUDIT_READ",
+    "CAP_MAC_ADMIN",
+    "CAP_MAC_OVERRIDE",
+    "CAP_SYSLOG",
+    "CAP_WAKE_ALARM",
+    "CAP_BLOCK_SUSPEND",
+    "CAP_CHECKPOINT_RESTORE",
+    "CAP_SYS_PACCT"
+  ],
+  "guestSysctls": [
+    [
+      "net.ipv4.ip_unprivileged_port_start",
+      "0"
+    ],
+    [
+      "net.ipv4.ping_group_range",
+      "0 65535"
+    ],
+    [
+      "net.ipv6.conf.all.disable_ipv6",
+      "1"
+    ]
+  ],
+  "hostSysctls": [
+    [
+      "dev.tty.legacy_tiocsti",
+      "0"
+    ],
+    [
+      "kernel.unprivileged_bpf_disabled",
+      "1"
+    ],
+    [
+      "kernel.dmesg_restrict",
+      "1"
+    ],
+    [
+      "kernel.kptr_restrict",
+      "1"
+    ],
+    [
+      "kernel.yama.ptrace_scope",
+      "1"
+    ],
+    [
+      "net.ipv4.ip_forward",
+      "1"
+    ]
+  ],
+  "initRules": [
+    "foreignAbi",
+    "netfilterSocket",
+    "terminalInject"
+  ],
+  "keptCaps": [
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
+    "CAP_FOWNER",
+    "CAP_FSETID",
+    "CAP_IPC_OWNER",
+    "CAP_KILL",
+    "CAP_LEASE",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_SETFCAP",
+    "CAP_SETGID",
+    "CAP_SETPCAP",
+    "CAP_SETUID",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_CHROOT",
+    "CAP_SYS_NICE",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_RESOURCE"
+  ]
+}
