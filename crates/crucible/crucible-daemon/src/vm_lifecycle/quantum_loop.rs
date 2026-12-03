@@ -586,6 +586,17 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
             self.report_runtime_progress("before-quantum");
         }
         let result = self.drive_quantum_runtime(request);
+        if let Ok(outcome) = &result
+            && let Some(stride) = self.config.checkpoint_stride
+            && stride > 0
+            && self.inner.loop_impl().quanta() > 0
+            && self.inner.loop_impl().quanta().is_multiple_of(stride)
+            && self.exact_checkpoint_refusal().ok().flatten().is_none()
+        {
+            // Opportunistic stride capture is a performance optimization for
+            // debug time travel; failure does not abort forward execution.
+            let _ = self.capture_exact_checkpoint_set(&outcome.configuration);
+        }
         let stage_observed = result.as_ref().is_ok_and(|outcome| {
             self.runtime_progress
                 .observe(outcome, self.source.world().vm_nodes())
@@ -859,6 +870,11 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
         self.debug_gateway = Some(gateway);
         self.debug_attach = Some(info.clone());
         Ok(info)
+    }
+
+    fn debug_node_icount(&self, node: &NodeId) -> Result<Option<Icount>, SchedulerError> {
+        let now = self.inner.backend().node_now(node)?;
+        Ok(Some(Icount { retired: now.ticks }))
     }
 
     fn reposition_debug_runtime(

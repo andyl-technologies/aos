@@ -365,8 +365,21 @@ impl<L: QuantumLoop> Engine<L> {
             SessionCommand::DebugReverseStep { request, reply } => match self.state {
                 EngineState::Running | EngineState::Paused { .. } => {
                     let attach = self.current_debug_attach("debug-reverse-step")?;
+                    let mut request = request.clone();
+                    if request.grain == DebugReverseStepGrain::Instruction
+                        && request.current_node_icount.is_none()
+                    {
+                        request.current_node_icount = self
+                            .quantum_loop
+                            .debug_node_icount(&attach.gdbstub.node)?
+                            .or_else(|| {
+                                self.runtime.as_ref().and_then(|rt| {
+                                    rt.node_icounts.get(&attach.gdbstub.node).copied()
+                                })
+                            });
+                    }
                     let mut candidate_graph = self.graph.clone();
-                    let mut report = candidate_graph.debug_reverse_step(&attach, request)?;
+                    let mut report = candidate_graph.debug_reverse_step(&attach, &request)?;
                     let _refreshed =
                         self.reposition_debug_runtime(&attach, candidate_graph, &mut report.goto)?;
                     reply.complete(Ok(report));

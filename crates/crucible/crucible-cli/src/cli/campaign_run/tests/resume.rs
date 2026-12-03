@@ -129,7 +129,7 @@ fn campaign_resume_route_accepts_only_standard_selection_free_workflows() {
     interactive.execution_mode = RunExecutionMode::Interactive;
     interactive.startup_commands = vec![SessionCommandKind::Start];
     interactive.accepted_interactive_commands = run_interactive_session_command_set();
-    assert!(!guarded_campaign_resume_eligible(&interactive, &evidence));
+    assert!(guarded_campaign_resume_eligible(&interactive, &evidence));
     let mut changed_controls = default;
     changed_controls.initial_control_commands.clear();
     assert!(!guarded_campaign_resume_eligible(

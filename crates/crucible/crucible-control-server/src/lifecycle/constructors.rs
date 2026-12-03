@@ -51,7 +51,9 @@ where
             sessions: BTreeMap::new(),
             next_session_id: 1,
             next_epoch: 1,
-            loop_factory: Box::new(loop_factory),
+            loop_factory: Arc::new(Box::new(loop_factory)),
+            retained_loop_factory: None,
+            active_create_session_preparations: Arc::new(AtomicU64::new(0)),
             resume_replay_closure_validator: None,
             resume_observation_loop_factory: None,
             resume_observation_preparation_timeout: RESUME_OBSERVATION_PREPARATION_TIMEOUT,
@@ -63,5 +65,41 @@ where
             retain_stopped_sessions: false,
             _loop: PhantomData,
         }
+    }
+
+    /// Builds a lifecycle control plane from a source-aware loop factory with lifetime retention.
+    ///
+    /// Each created session binds the returned [`SessionLifetimeRetention`] to
+    /// the live runtime so per-session host directories and leases stay alive
+    /// until the session is explicitly destroyed or the control plane drops.
+    #[must_use]
+    pub fn new_with_retained_source_factory<F>(
+        server_name: impl Into<String>,
+        scenarios: Vec<ScenarioCatalogEntry>,
+        loop_factory: F,
+    ) -> Self
+    where
+        F: Fn(
+                &ScenarioDef,
+                Option<&ScenarioDefForm>,
+                Seed,
+            ) -> Result<(L, SessionLifetimeRetention), LifecycleApiError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let mut plane = Self::new_with_fallible_source_factory(
+            server_name,
+            scenarios,
+            |_scenario, _source, _seed| {
+                Err(LifecycleApiError::LoopFactory {
+                    message: String::from(
+                        "retained source factory should handle session construction",
+                    ),
+                })
+            },
+        );
+        plane.retained_loop_factory = Some(Arc::new(loop_factory));
+        plane
     }
 }

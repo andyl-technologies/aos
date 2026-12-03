@@ -1,5 +1,8 @@
 //! Standalone gateway control, replacement, and RSP relay tests.
 
+// crucible-lint: allow panic-shortcut -- fixture setup uses panic shortcuts for failure localization.
+#![allow(clippy::expect_used)]
+
 use std::thread;
 
 use super::operator_relay::{

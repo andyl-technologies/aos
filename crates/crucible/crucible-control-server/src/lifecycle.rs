@@ -9,11 +9,14 @@ use std::time::Duration;
 
 use crucible_engine::{
     Checkpoint, CheckpointKind, Configuration, ContentHash, DebugAttachReport, DebugGdbEndpoint,
-    Decision, DeliveryOrderDecision, EngineError, EventAttributeValue, EventDiagnosticPayload,
-    EventLevel, EventLogOffset, ExecutionFingerprint, FingerprintSample, GdbListen,
-    GenesisCheckpoint, NodeId, QuantumLoop, QuantumOutcome, QuantumRequest, ScenarioDef,
-    ScenarioDefForm, Schedule, SchedulerError, SchedulerEventLogEntry, SchedulerQuiescence, Seed,
-    TemporalGraph, VirtualTime, WhiteBoxPolicy, bake,
+    Decision, EngineError, GdbListen, GenesisCheckpoint, NodeId, QuantumLoop, ScenarioDef,
+    ScenarioDefForm, Schedule, Seed, TemporalGraph, VirtualTime, WhiteBoxPolicy, bake,
+};
+#[cfg(any(test, feature = "test-double"))]
+use crucible_engine::{
+    DeliveryOrderDecision, EventAttributeValue, EventDiagnosticPayload, EventLevel, EventLogOffset,
+    ExecutionFingerprint, FingerprintSample, QuantumOutcome, QuantumRequest, SchedulerError,
+    SchedulerEventLogEntry, SchedulerQuiescence,
 };
 #[cfg(test)]
 use crucible_session::CheckpointRef;
@@ -107,12 +110,14 @@ pub struct DebugRepositionDispatch {
 /// reports terminal quiescence after each quantum so lifecycle-created sessions
 /// can exercise the real `Start`/`Continue`/streaming/terminal-state path
 /// without a QEMU backend.
+#[cfg(any(test, feature = "test-double"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuiescentLifecycleLoop {
     quanta: u64,
     event_log_events: u64,
 }
 
+#[cfg(any(test, feature = "test-double"))]
 impl QuiescentLifecycleLoop {
     /// Builds a quiescent lifecycle loop with a zero virtual-time frontier.
     #[must_use]
@@ -130,6 +135,7 @@ impl QuiescentLifecycleLoop {
     }
 }
 
+#[cfg(any(test, feature = "test-double"))]
 impl QuantumLoop for QuiescentLifecycleLoop {
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
         self.quanta = self.quanta.saturating_add(1);
@@ -185,6 +191,7 @@ impl QuantumLoop for QuiescentLifecycleLoop {
     }
 }
 
+#[cfg(any(test, feature = "test-double"))]
 impl QuiescentLifecycleLoop {
     fn diagnostic_entry(&self, frontier: VirtualTime) -> SchedulerEventLogEntry {
         let mut details = BTreeMap::new();
@@ -252,6 +259,13 @@ pub type ResumeReplayClosureValidator = Box<
         + Sync,
 >;
 
+#[path = "lifecycle/create_session.rs"]
+mod create_session;
+pub use create_session::RetainedLifecycleLoopFactory;
+pub(crate) use create_session::{
+    CreateSessionPreparationPermit, PendingCreateSession, PreparedCreateSession,
+};
+
 #[path = "lifecycle/observation_resume.rs"]
 mod observation_resume;
 pub(crate) use observation_resume::{
@@ -270,7 +284,9 @@ pub struct LifecycleControlPlane<L, F> {
     sessions: BTreeMap<SessionId, SessionRuntime>,
     next_session_id: u64,
     next_epoch: u64,
-    loop_factory: F,
+    loop_factory: Arc<F>,
+    retained_loop_factory: Option<RetainedLifecycleLoopFactory<L>>,
+    active_create_session_preparations: Arc<AtomicU64>,
     resume_replay_closure_validator: Option<ResumeReplayClosureValidator>,
     resume_observation_loop_factory: Option<ResumeObservationLoopFactory<L>>,
     resume_observation_preparation_timeout: Duration,
@@ -411,11 +427,22 @@ where
         &mut self,
         request: CreateSessionRequest,
     ) -> Result<CreateSessionResponse, LifecycleApiError> {
-        if let Some(limit) = self.max_sessions
-            && self.sessions.len() >= limit
-        {
-            return Err(LifecycleApiError::SessionLimitReached { limit });
-        }
+        let pending = self.prepare_create_session(request)?;
+        let prepared = pending.build()?;
+        self.commit_create_session(prepared).await
+    }
+
+    /// Validates a `CreateSession` request and reserves capacity for off-lock construction.
+    ///
+    /// Callers with a shared `Arc<Mutex<LifecycleControlPlane>>` invoke this
+    /// under the registry lock, release the lock while running
+    /// [`PendingCreateSession::build`] on a blocking worker thread, and then
+    /// re-acquire the lock for [`Self::commit_create_session`].
+    pub(crate) fn prepare_create_session(
+        &self,
+        request: CreateSessionRequest,
+    ) -> Result<PendingCreateSession<L, F>, LifecycleApiError> {
+        let permit = self.acquire_create_session_preparation()?;
         let scenario = self.resolve_scenario(&request)?;
         let scenario_form = inline_scenario_form(&request);
         let configuration = Configuration::genesis(scenario.clone());
@@ -423,10 +450,39 @@ where
         let debug_genesis = scenario_form
             .map(|source| debug_genesis_checkpoint(&configuration, source))
             .transpose()?;
-        let loop_instance = (self.loop_factory)(&scenario, scenario_form, request.seed)?;
         let white_box_policies = self.white_box_policies_for_source(scenario_form);
-        let engine = Engine::new(configuration, graph, loop_instance)
-            .with_white_box_policies(white_box_policies);
+        Ok(PendingCreateSession {
+            request,
+            scenario,
+            configuration,
+            graph,
+            debug_genesis,
+            white_box_policies,
+            loop_factory: Arc::clone(&self.loop_factory),
+            retained_loop_factory: self.retained_loop_factory.clone(),
+            permit,
+        })
+    }
+
+    /// Starts the constructed session actor and inserts it into the registry.
+    pub(crate) async fn commit_create_session(
+        &mut self,
+        prepared: PreparedCreateSession<L>,
+    ) -> Result<CreateSessionResponse, LifecycleApiError> {
+        if let Some(limit) = self.max_sessions
+            && self.sessions.len() >= limit
+        {
+            if let Some(retention) = prepared.retention.as_ref() {
+                let _ = retention.destroyed();
+            }
+            return Err(LifecycleApiError::SessionLimitReached { limit });
+        }
+        let engine = Engine::new(
+            prepared.configuration,
+            prepared.graph,
+            prepared.loop_instance,
+        )
+        .with_white_box_policies(prepared.white_box_policies);
         let (sender, receiver) = mpsc::channel(self.mailbox_capacity);
         let actor = SessionActor::new(engine, receiver)
             .with_terminal_command_keepalive(self.retain_stopped_sessions);
@@ -436,7 +492,7 @@ where
         let state_transitions = actor.state_transition_bus();
         let actor_task = tokio::spawn(async move { actor.run().await });
 
-        let session_ref = self.next_session_ref(request.seed);
+        let session_ref = self.next_session_ref(prepared.request.seed);
         let runtime = SessionRuntime {
             session: session_ref,
             sender,
@@ -446,19 +502,22 @@ where
             state_transitions,
             debug_access: DebugCoordinator::new(),
             debug_operation_gate: Arc::new(Mutex::new(())),
-            debug_genesis,
+            debug_genesis: prepared.debug_genesis,
             access: SessionAccess::ReadWrite,
-            _lifetime_retention: None,
+            _lifetime_retention: prepared.retention,
             actor_task,
         };
 
         if let Err(error) = start_runtime(
             &runtime,
-            request.start_paused,
+            prepared.request.start_paused,
             self.startup_max_actor_yields,
         )
         .await
         {
+            if let Some(retention) = runtime._lifetime_retention.as_ref() {
+                let _ = retention.destroyed();
+            }
             cleanup_runtime(runtime).await;
             return Err(error);
         }
@@ -468,6 +527,25 @@ where
         Ok(CreateSessionResponse {
             session: session_ref,
             state,
+        })
+    }
+
+    fn acquire_create_session_preparation(
+        &self,
+    ) -> Result<CreateSessionPreparationPermit, LifecycleApiError> {
+        let active_u64 = self
+            .active_create_session_preparations
+            .load(Ordering::Acquire);
+        let active = usize::try_from(active_u64).unwrap_or(usize::MAX);
+        if let Some(limit) = self.max_sessions
+            && self.sessions.len().saturating_add(active) >= limit
+        {
+            return Err(LifecycleApiError::SessionLimitReached { limit });
+        }
+        self.active_create_session_preparations
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(CreateSessionPreparationPermit {
+            active: Arc::clone(&self.active_create_session_preparations),
         })
     }
 
@@ -1648,10 +1726,24 @@ where
         request: CreateSessionRequest,
     ) -> ControlClientFuture<'_, CreateSessionResponse> {
         Box::pin(async move {
+            let pending = self
+                .control_plane
+                .lock()
+                .await
+                .prepare_create_session(request)
+                .map_err(ControlClientError::from)?;
+            let prepared = tokio::task::spawn_blocking(move || pending.build())
+                .await
+                .map_err(|error| {
+                    ControlClientError::from(LifecycleApiError::LoopFactory {
+                        message: format!("session construction task failed: {error}"),
+                    })
+                })?
+                .map_err(ControlClientError::from)?;
             self.control_plane
                 .lock()
                 .await
-                .create_session(request)
+                .commit_create_session(prepared)
                 .await
                 .map_err(ControlClientError::from)
         })

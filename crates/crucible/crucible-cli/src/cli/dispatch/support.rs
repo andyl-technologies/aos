@@ -402,6 +402,12 @@ pub(crate) fn savepoint_handle_bytes(
     );
     artifact_line(&mut text, &["label", &plan.label]);
     artifact_line(&mut text, &["checkpoint", checkpoint]);
+    if let Some(exact_checkpoint) = outcome.savepoint_exact_checkpoint {
+        artifact_line(
+            &mut text,
+            &["exact-checkpoint", &exact_checkpoint.to_string()],
+        );
+    }
     artifact_line(
         &mut text,
         &[

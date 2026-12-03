@@ -42,6 +42,201 @@ pub(super) fn parked_selectable_step(
     })
 }
 
+impl QemuNodeSet {
+    /// Advances one node to `ceiling` with any scheduler-authorized preemptions.
+    ///
+    /// Preemptions are validated and staged before guest execution begins, then
+    /// tracked across bounded quantum reissues so every plugin-acknowledged
+    /// preemption that executed at or before the returned stop coordinate is
+    /// reported in [`StepObservation::applied_preemptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the node is absent or closed, a preemption
+    /// targets another node or exceeds the single-preemption mailbox limit, or
+    /// the bounded step fails.
+    pub fn step_node_to_with_preemptions(
+        &mut self,
+        node: &NodeId,
+        ceiling: VirtualTime,
+        preemptions: &[crucible_engine::PreemptionDecision],
+    ) -> Result<StepObservation, BackendError> {
+        if preemptions.len() > 1 {
+            return Err(BackendError::Rejected {
+                message: format!(
+                    "QEMU node `{}` supports at most one scheduler preemption per RUN, got {}",
+                    node.name,
+                    preemptions.len(),
+                ),
+            });
+        }
+        for decision in preemptions {
+            if decision.node != *node {
+                return Err(BackendError::Rejected {
+                    message: format!(
+                        "QEMU preemption targets node `{}` rather than `{}`",
+                        decision.node.name, node.name,
+                    ),
+                });
+            }
+        }
+        if let Some(parked) = self.parked_campaign_marker(node)? {
+            return Ok(StepObservation {
+                requested_ceiling: ceiling,
+                reached: VirtualTime {
+                    ticks: parked.physical_icount.retired,
+                },
+                outcome: crucible_engine::AdvanceOutcome::Paused {
+                    at: parked.physical_icount,
+                },
+                physical_stop: BackendPhysicalStop::CampaignMarker,
+                applied_preemptions: Vec::new(),
+            });
+        }
+        if let Some(pending) = self.pending_selectable_requests.get(node) {
+            return parked_selectable_step(node, pending, ceiling);
+        }
+        self.arm_selected_fault_event_staging(node)?;
+        let mut previous = SimulationBackend::now(self.node_mut(node)?);
+        if let Some(decision) = preemptions.first() {
+            self.node_mut(node)?
+                .apply(&BackendEffect::Preemption(decision.clone()), previous)?;
+        }
+        let mut applied_preemptions = Vec::new();
+        let mut last_stagnant_pause = None;
+        for reissue in 0..=MAX_STEP_REISSUES {
+            let (mut observation, final_state, inbound_frames_consumed, effective_ceiling) = {
+                let backend = self.node_mut(node)?;
+                let observation = backend.step_to(ceiling)?;
+                (
+                    observation,
+                    backend.last_step_final_state(),
+                    backend.last_step_inbound_frames_consumed(),
+                    backend.last_step_ceiling(),
+                )
+            };
+            applied_preemptions.append(&mut observation.applied_preemptions);
+            if let crucible_engine::AdvanceOutcome::Paused { at } = observation.outcome {
+                match self.retain_pending_selectable_request(node)? {
+                    PendingSelectableRetention::NewlyRetained { boundary_tick_ps }
+                        if boundary_tick_ps == at.retired =>
+                    {
+                        // The plugin retains the exact request while native
+                        // VMStop prevents more guest execution. Return to the
+                        // modeled driver so it can select and enqueue a reply.
+                        observation.reached = VirtualTime { ticks: at.retired };
+                        observation.physical_stop = BackendPhysicalStop::GuestSelectable;
+                        observation.applied_preemptions = applied_preemptions;
+                        return Ok(observation);
+                    }
+                    PendingSelectableRetention::NewlyRetained { boundary_tick_ps } => {
+                        return Err(BackendError::Rejected {
+                            message: format!(
+                                "QEMU node `{}` selectable boundary {} differs from physical pause {}",
+                                node.name, boundary_tick_ps, at.retired,
+                            ),
+                        });
+                    }
+                    PendingSelectableRetention::AlreadyRetained => {
+                        return Err(BackendError::Rejected {
+                            message: format!(
+                                "QEMU node `{}` cannot step with an unresolved selectable request",
+                                node.name,
+                            ),
+                        });
+                    }
+                    PendingSelectableRetention::Absent => {}
+                }
+                if self.retain_campaign_marker_if_paused(node, at)? {
+                    observation.reached = VirtualTime { ticks: at.retired };
+                    observation.physical_stop = BackendPhysicalStop::CampaignMarker;
+                    observation.applied_preemptions = applied_preemptions;
+                    return Ok(observation);
+                }
+            }
+            if observation.physical_stop == BackendPhysicalStop::NetworkOutput
+                || observation.reached == ceiling
+            {
+                observation.applied_preemptions = applied_preemptions;
+                return Ok(observation);
+            }
+            // The hot path caps a quantum at the delivery tick of the earliest
+            // staged inbound frame, a fact of the host's own delivery ledger.
+            // A park reported under that cap attests nothing beyond it, even
+            // when the plugin published it before observing the frame, so it
+            // never settles the node through the scheduler ceiling.
+            let quantum_covers_ceiling =
+                effective_ceiling.is_none_or(|effective| effective.retired >= ceiling.ticks);
+            if let crucible_engine::AdvanceOutcome::Paused { .. } = observation.outcome
+                && let Some(deadline) = final_state.and_then(|state| state.next_deadline)
+                && deadline.retired > ceiling.ticks
+                && quantum_covers_ceiling
+            {
+                observation.reached = ceiling;
+                observation.physical_stop = BackendPhysicalStop::Idle;
+                observation.applied_preemptions = applied_preemptions;
+                return Ok(observation);
+            }
+            if matches!(
+                observation.outcome,
+                crucible_engine::AdvanceOutcome::Paused { .. }
+            ) {
+                // A delivery-capped quantum can stop exactly where an idle
+                // timer is also due. Both causes are within the original
+                // scheduler horizon, so resume through a fresh quantum.
+                // The monotone-progress check below still rejects a plugin
+                // that reports the same reachable deadline twice.
+                // An inbound frame already staged in the shared-memory ring can
+                // likewise cap a running (non-idle) quantum. The hot path drains
+                // it before returning; issue a fresh quantum for the remainder.
+            }
+            if observation.reached <= previous {
+                if consumed_input_without_retiring(&observation, previous, inbound_frames_consumed)
+                {
+                    // Consuming an input due at the current coordinate is real
+                    // boundary progress even though it retires no guest
+                    // instruction. Reissue once that complete batch has left
+                    // the ring; the bounded loop still rejects a backend that
+                    // cannot subsequently move or consume another due batch.
+                    last_stagnant_pause = None;
+                    continue;
+                }
+                if let Some(boundary) = stagnant_pause_boundary(&observation, previous, final_state)
+                    && last_stagnant_pause.as_ref() != Some(&boundary)
+                {
+                    // A fresh timer or control boundary can become visible at
+                    // the current coordinate without retiring an instruction.
+                    // Reissue it once; only an identical repeated boundary is
+                    // a stall. Distinct boundaries remain bounded by the outer
+                    // reissue limit.
+                    last_stagnant_pause = Some(boundary);
+                    continue;
+                }
+                return Err(BackendError::Rejected {
+                    message: format!(
+                        "QEMU node `{}` stalled at {} while stepping to {} after {reissue} reissues: effective ceiling {:?}, outcome {:?}, completed state {:?}, consumed inbound {}",
+                        node.name,
+                        observation.reached.ticks,
+                        ceiling.ticks,
+                        effective_ceiling,
+                        observation.outcome,
+                        final_state,
+                        inbound_frames_consumed,
+                    ),
+                });
+            }
+            previous = observation.reached;
+            last_stagnant_pause = None;
+        }
+        Err(BackendError::Rejected {
+            message: format!(
+                "QEMU node `{}` did not reach {} within {} reissues",
+                node.name, ceiling.ticks, MAX_STEP_REISSUES
+            ),
+        })
+    }
+}
+
 impl SimulationBackend for QemuNodeSet {
     fn dispatch_contract(&self) -> crucible_engine::BackendDispatchContract {
         // This adapter implements the selected installed protocol, not the
@@ -121,150 +316,7 @@ impl SimulationBackend for QemuNodeSet {
         node: &NodeId,
         ceiling: VirtualTime,
     ) -> Result<StepObservation, BackendError> {
-        if let Some(parked) = self.parked_campaign_marker(node)? {
-            return Ok(StepObservation {
-                requested_ceiling: ceiling,
-                reached: VirtualTime {
-                    ticks: parked.physical_icount.retired,
-                },
-                outcome: crucible_engine::AdvanceOutcome::Paused {
-                    at: parked.physical_icount,
-                },
-                physical_stop: BackendPhysicalStop::CampaignMarker,
-                applied_preemptions: Vec::new(),
-            });
-        }
-        if let Some(pending) = self.pending_selectable_requests.get(node) {
-            return parked_selectable_step(node, pending, ceiling);
-        }
-        self.arm_selected_fault_event_staging(node)?;
-        let mut previous = SimulationBackend::now(self.node_mut(node)?);
-        let mut last_stagnant_pause = None;
-        for reissue in 0..=MAX_STEP_REISSUES {
-            let (mut observation, final_state, inbound_frames_consumed, effective_ceiling) = {
-                let backend = self.node_mut(node)?;
-                let observation = backend.step_to(ceiling)?;
-                (
-                    observation,
-                    backend.last_step_final_state(),
-                    backend.last_step_inbound_frames_consumed(),
-                    backend.last_step_ceiling(),
-                )
-            };
-            if let crucible_engine::AdvanceOutcome::Paused { at } = observation.outcome {
-                match self.retain_pending_selectable_request(node)? {
-                    PendingSelectableRetention::NewlyRetained { boundary_tick_ps }
-                        if boundary_tick_ps == at.retired =>
-                    {
-                        // The plugin retains the exact request while native
-                        // VMStop prevents more guest execution. Return to the
-                        // modeled driver so it can select and enqueue a reply.
-                        observation.reached = VirtualTime { ticks: at.retired };
-                        observation.physical_stop = BackendPhysicalStop::GuestSelectable;
-                        return Ok(observation);
-                    }
-                    PendingSelectableRetention::NewlyRetained { boundary_tick_ps } => {
-                        return Err(BackendError::Rejected {
-                            message: format!(
-                                "QEMU node `{}` selectable boundary {} differs from physical pause {}",
-                                node.name, boundary_tick_ps, at.retired,
-                            ),
-                        });
-                    }
-                    PendingSelectableRetention::AlreadyRetained => {
-                        return Err(BackendError::Rejected {
-                            message: format!(
-                                "QEMU node `{}` cannot step with an unresolved selectable request",
-                                node.name,
-                            ),
-                        });
-                    }
-                    PendingSelectableRetention::Absent => {}
-                }
-                if self.retain_campaign_marker_if_paused(node, at)? {
-                    observation.reached = VirtualTime { ticks: at.retired };
-                    observation.physical_stop = BackendPhysicalStop::CampaignMarker;
-                    return Ok(observation);
-                }
-            }
-            if observation.physical_stop == BackendPhysicalStop::NetworkOutput
-                || observation.reached == ceiling
-            {
-                return Ok(observation);
-            }
-            // The hot path caps a quantum at the delivery tick of the earliest
-            // staged inbound frame, a fact of the host's own delivery ledger.
-            // A park reported under that cap attests nothing beyond it, even
-            // when the plugin published it before observing the frame, so it
-            // never settles the node through the scheduler ceiling.
-            let quantum_covers_ceiling =
-                effective_ceiling.is_none_or(|effective| effective.retired >= ceiling.ticks);
-            if let crucible_engine::AdvanceOutcome::Paused { .. } = observation.outcome
-                && let Some(deadline) = final_state.and_then(|state| state.next_deadline)
-                && deadline.retired > ceiling.ticks
-                && quantum_covers_ceiling
-            {
-                observation.reached = ceiling;
-                observation.physical_stop = BackendPhysicalStop::Idle;
-                return Ok(observation);
-            }
-            if matches!(
-                observation.outcome,
-                crucible_engine::AdvanceOutcome::Paused { .. }
-            ) {
-                // A delivery-capped quantum can stop exactly where an idle
-                // timer is also due. Both causes are within the original
-                // scheduler horizon, so resume through a fresh quantum.
-                // The monotone-progress check below still rejects a plugin
-                // that reports the same reachable deadline twice.
-                // An inbound frame already staged in the shared-memory ring can
-                // likewise cap a running (non-idle) quantum. The hot path drains
-                // it before returning; issue a fresh quantum for the remainder.
-            }
-            if observation.reached <= previous {
-                if consumed_input_without_retiring(&observation, previous, inbound_frames_consumed)
-                {
-                    // Consuming an input due at the current coordinate is real
-                    // boundary progress even though it retires no guest
-                    // instruction. Reissue once that complete batch has left
-                    // the ring; the bounded loop still rejects a backend that
-                    // cannot subsequently move or consume another due batch.
-                    last_stagnant_pause = None;
-                    continue;
-                }
-                if let Some(boundary) = stagnant_pause_boundary(&observation, previous, final_state)
-                    && last_stagnant_pause.as_ref() != Some(&boundary)
-                {
-                    // A fresh timer or control boundary can become visible at
-                    // the current coordinate without retiring an instruction.
-                    // Reissue it once; only an identical repeated boundary is
-                    // a stall. Distinct boundaries remain bounded by the outer
-                    // reissue limit.
-                    last_stagnant_pause = Some(boundary);
-                    continue;
-                }
-                return Err(BackendError::Rejected {
-                    message: format!(
-                        "QEMU node `{}` stalled at {} while stepping to {} after {reissue} reissues: effective ceiling {:?}, outcome {:?}, completed state {:?}, consumed inbound {}",
-                        node.name,
-                        observation.reached.ticks,
-                        ceiling.ticks,
-                        effective_ceiling,
-                        observation.outcome,
-                        final_state,
-                        inbound_frames_consumed,
-                    ),
-                });
-            }
-            previous = observation.reached;
-            last_stagnant_pause = None;
-        }
-        Err(BackendError::Rejected {
-            message: format!(
-                "QEMU node `{}` did not reach {} within {} reissues",
-                node.name, ceiling.ticks, MAX_STEP_REISSUES
-            ),
-        })
+        self.step_node_to_with_preemptions(node, ceiling, &[])
     }
 
     fn drain_observable_events(&mut self) -> Result<Vec<ObservableEvent>, BackendError> {

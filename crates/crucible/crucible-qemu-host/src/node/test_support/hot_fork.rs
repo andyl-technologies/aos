@@ -155,6 +155,9 @@ struct ScriptedShmemHotPath {
         VecDeque<crucible_qemu_protocol::selectable_catalog_plan::SelectablePlanPendingRequest>,
     quantum_boundaries: VecDeque<QemuTestQuantumBoundary>,
     quantum_completed: bool,
+    published_preemption_sequence: u32,
+    consumed_preemption_sequence: u32,
+    pending_preemption: Option<(u32, crucible_qemu_shmem::SchedulerPreemptionCommand)>,
 }
 
 #[derive(Clone, Copy)]
@@ -301,6 +304,9 @@ pub fn scripted_hot_fork_source_with_script_for_test(
             deferred_selectable_requests,
             quantum_boundaries,
             quantum_completed: false,
+            published_preemption_sequence: 0,
+            consumed_preemption_sequence: 0,
+            pending_preemption: None,
         },
         ScriptedQmpMachineControl {
             #[cfg(feature = "test-support")]
@@ -584,6 +590,12 @@ impl QemuShmemHotPathChannel for ScriptedShmemHotPath {
             ),
         };
         self.current_icount = final_state.current_icount;
+        if let Some((sequence, command)) = self.pending_preemption
+            && command.ceiling_tick <= horizon
+        {
+            self.consumed_preemption_sequence = sequence;
+            self.pending_preemption = None;
+        }
 
         Ok(QemuAsyncQuantumCompletion {
             ceiling: Icount { retired: horizon },
@@ -597,9 +609,22 @@ impl QemuShmemHotPathChannel for ScriptedShmemHotPath {
 
     fn publish_preemption_command(
         &mut self,
-        _command: crucible_qemu_shmem::SchedulerPreemptionCommand,
-    ) -> Result<(), QemuNodeChannelError> {
-        Ok(())
+        command: crucible_qemu_shmem::SchedulerPreemptionCommand,
+    ) -> Result<u32, QemuNodeChannelError> {
+        if self.published_preemption_sequence != self.consumed_preemption_sequence {
+            return Err(QemuNodeChannelError::new(
+                "publish_preemption_command",
+                "a prior scheduler preemption command remains unconsumed",
+            ));
+        }
+        let sequence = self.published_preemption_sequence.wrapping_add(1);
+        self.published_preemption_sequence = sequence;
+        self.pending_preemption = Some((sequence, command));
+        Ok(sequence)
+    }
+
+    fn consumed_preemption_sequence(&mut self) -> Result<u32, QemuNodeChannelError> {
+        Ok(self.consumed_preemption_sequence)
     }
 
     fn enqueue_fault_command(

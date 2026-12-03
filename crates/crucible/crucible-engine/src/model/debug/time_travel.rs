@@ -123,6 +123,12 @@ pub struct DebugRuntimeRepositionRequest {
     pub target_runtime: RuntimeState,
     /// Fat/thin replay-oracle proof binding the target checkpoint to the target configuration.
     pub replay_oracle: ReplayOracleCheck,
+    /// Exact retired-instruction target for `reverse-step instruction` or `goto icount`.
+    ///
+    /// When `Some`, the backend restores from the nearest exact checkpoint at or
+    /// before this counter (or genesis if none) and replays deterministically to
+    /// this exact per-node instruction count.
+    pub target_node_icount: Option<Icount>,
 }
 
 impl DebugRuntimeRepositionRequest {
@@ -152,6 +158,13 @@ impl DebugRuntimeRepositionRequest {
                 actual: goto.replay_oracle.fat_checkpoint,
             });
         }
+        let target_node_icount = match &goto.target_coordinate {
+            DebugCoordinate::NodeIcount {
+                node: coord_node,
+                icount,
+            } if *coord_node == node => Some(*icount),
+            _ => None,
+        };
         Ok(Self {
             node,
             current_configuration: goto.current_configuration,
@@ -162,6 +175,7 @@ impl DebugRuntimeRepositionRequest {
             target_checkpoint: goto.target_checkpoint,
             target_runtime: goto.runtime.runtime.clone(),
             replay_oracle: goto.replay_oracle.clone(),
+            target_node_icount,
         })
     }
 
@@ -270,8 +284,10 @@ impl DebugRuntimeRepositionReport {
 /// Reverse-step grain mirrored from the forward debugger step surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DebugReverseStepGrain {
-    /// Mirror of forward instruction stepping.
+    /// Step backward by one retired guest instruction (`icount -> icount - 1`).
     Instruction,
+    /// Step backward by one recorded schedule decision (`schedule.len() - 1`).
+    Decision,
     /// Mirror of forward quantum stepping.
     Quantum,
     /// Mirror of forward event stepping.
@@ -284,8 +300,9 @@ pub enum DebugReverseStepGrain {
 
 impl DebugReverseStepGrain {
     /// The closed reverse-step set expected by the debug CLI.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Instruction,
+        Self::Decision,
         Self::Quantum,
         Self::Event,
         Self::Assertion,
@@ -306,6 +323,8 @@ pub struct DebugReverseStepRequest {
     pub event_coordinates: BTreeMap<u64, Configuration>,
     /// Exclusive upper bound for event-log entries considered current.
     pub current_event_sequence: Option<u64>,
+    /// Live retired-instruction count of the attached node for `Instruction` stepping.
+    pub current_node_icount: Option<Icount>,
 }
 
 impl DebugReverseStepRequest {
@@ -322,6 +341,7 @@ impl DebugReverseStepRequest {
             event_log,
             event_coordinates: BTreeMap::new(),
             current_event_sequence: None,
+            current_node_icount: None,
         }
     }
 
@@ -339,6 +359,13 @@ impl DebugReverseStepRequest {
         self
     }
 
+    /// Supplies the live retired-instruction count of the attached node.
+    #[must_use]
+    pub const fn with_current_node_icount(mut self, icount: Icount) -> Self {
+        self.current_node_icount = Some(icount);
+        self
+    }
+
     pub(in crate::model) fn current_event_sequence_limit(&self) -> u64 {
         self.current_event_sequence.unwrap_or(u64::MAX)
     }
@@ -351,6 +378,8 @@ pub struct DebugReverseStepReport {
     pub grain: DebugReverseStepGrain,
     /// Event-log sequence selected for event-like grains.
     pub target_event_sequence: Option<u64>,
+    /// Exact retired-instruction target resolved for [`DebugReverseStepGrain::Instruction`].
+    pub target_node_icount: Option<Icount>,
     /// Configuration selected as the target coordinate.
     pub target_configuration: ContentHash,
     /// Delegated `goto` report for the resolved coordinate.

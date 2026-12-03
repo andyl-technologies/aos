@@ -6,18 +6,18 @@
 //! attempt guard into the lifecycle node launcher.
 
 use crate::{ProductionVmLifecycleConfig, ProductionVmLifecycleLoop};
-use crucible_campaign::{AttemptResourceLimits, ExecutionRetentionIntent};
-use crucible_engine::{ScenarioDef, ScenarioDefForm};
+use crucible_campaign::{AttemptResourceLimits, ExactCheckpointId, ExecutionRetentionIntent};
+use crucible_engine::{Configuration, ScenarioDef, ScenarioDefForm};
 use crucible_qemu_host::{LinuxQemuAttemptHostConfig, QemuVmRealizationError};
 use thiserror::Error;
 
 use super::{
     QemuAttemptProductionVmLifecycleError, QemuAttemptProductionVmLifecycleFactory,
-    QemuFreshScenarioResourceError, validate_fresh_qemu_scenario_resources,
+    QemuExactResumeBasis, QemuFreshScenarioResourceError, validate_fresh_qemu_scenario_resources,
 };
 use crate::{
-    AttemptExecutionContext, ComposedQemuAttemptResourceGuardFactory, ExecutionCancellation,
-    ExecutionCheckpointRequest, LinuxQemuAttemptHostResourceFactory,
+    AttemptExecutionContext, ComposedQemuAttemptResourceGuardFactory, ExactCheckpointStore,
+    ExecutionCancellation, ExecutionCheckpointRequest, LinuxQemuAttemptHostResourceFactory,
     MAX_QEMU_ATTEMPT_GENERATION_NODES,
 };
 
@@ -81,6 +81,59 @@ pub fn build_guarded_interactive_qemu_session(
 
     factory
         .begin_fresh(scenario, source, &context)
+        .map_err(InteractiveQemuSessionError::Lifecycle)
+}
+
+/// Restores one production-QEMU lifecycle directly from a durable exact checkpoint.
+///
+/// Source identity, node cardinality, and fixed aggregate resources are checked
+/// before opening the Linux host allocator. The returned lifecycle is restored
+/// directly at `checkpoint` without replaying from genesis.
+///
+/// # Errors
+///
+/// Returns [`InteractiveQemuSessionError`] when the scenario identity or fixed
+/// resource baseline is invalid, the Linux host allocator cannot be opened, or
+/// restoring `checkpoint` from `checkpoints` fails.
+#[allow(clippy::too_many_arguments)]
+pub fn build_guarded_resumed_qemu_session(
+    checkpoints: &ExactCheckpointStore,
+    checkpoint: ExactCheckpointId,
+    scenario: &ScenarioDef,
+    source: &ScenarioDefForm,
+    configuration: &Configuration,
+    lifecycle_config: ProductionVmLifecycleConfig,
+    host_config: LinuxQemuAttemptHostConfig,
+    resources: AttemptResourceLimits,
+) -> Result<ProductionVmLifecycleLoop, InteractiveQemuSessionError> {
+    validate_source(scenario, source)?;
+    if configuration.def != *scenario {
+        return Err(InteractiveQemuSessionError::ScenarioIdentityMismatch);
+    }
+    validate_fresh_qemu_scenario_resources(source, resources)
+        .map_err(InteractiveQemuSessionError::ScenarioResources)?;
+
+    let host = LinuxQemuAttemptHostResourceFactory::open(host_config)
+        .map_err(InteractiveQemuSessionError::Host)?;
+    let resource_guards = ComposedQemuAttemptResourceGuardFactory::new(host);
+    let context = AttemptExecutionContext::new(
+        resources,
+        ExecutionRetentionIntent::Discard,
+        ExecutionCancellation::default(),
+        ExecutionCheckpointRequest::default(),
+        crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
+    )
+    .with_resume_checkpoint(Some(checkpoint));
+    let mut factory =
+        QemuAttemptProductionVmLifecycleFactory::new(lifecycle_config, resource_guards);
+
+    factory
+        .begin_resume(
+            checkpoints,
+            checkpoint,
+            QemuExactResumeBasis::new(scenario, source, configuration, None),
+            &context,
+        )
         .map_err(InteractiveQemuSessionError::Lifecycle)
 }
 

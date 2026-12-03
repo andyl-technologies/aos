@@ -213,6 +213,7 @@ fn embedded_terminal_savepoint_evidence(
         schedule,
         configuration,
         checkpoint,
+        exact_checkpoint: None,
         replay_closure,
         source_observation_proof: None,
         source_observation_evidence: None,

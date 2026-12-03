@@ -9,7 +9,7 @@ publish = false
 default = []
 destructive-recovery-faults = ["crucible-daemon/destructive-recovery-faults"]
 packaged-midpoint-flight = []
-test-double = ["crucible-session/test-double"]
+test-double = ["crucible-session/test-double", "crucible-control-server/test-double"]
 
 [[bin]]
 name = "crucible"
@@ -53,6 +53,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 crucible-control-api = { path = "../crucible-control-api" }
+crucible-control-server = { path = "../crucible-control-server", features = ["test-double"] }
 crucible-store = { path = "../crucible-store" }
 crucible-engine = { path = "../crucible-engine", features = ["test-support"] }
 crucible-daemon = { path = "../crucible-daemon", features = ["test-support"] }

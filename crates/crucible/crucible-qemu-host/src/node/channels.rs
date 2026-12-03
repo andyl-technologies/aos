@@ -258,7 +258,15 @@ pub trait QemuShmemHotPathChannel: Send {
     fn publish_preemption_command(
         &mut self,
         command: SchedulerPreemptionCommand,
-    ) -> Result<(), QemuNodeChannelError>;
+    ) -> Result<u32, QemuNodeChannelError>;
+
+    /// Returns the latest preemption sequence acknowledged by the live plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuNodeChannelError`] when the shared-memory slot cannot be
+    /// observed.
+    fn consumed_preemption_sequence(&mut self) -> Result<u32, QemuNodeChannelError>;
 
     /// Publishes one authenticated fault command at a scheduler boundary.
     ///

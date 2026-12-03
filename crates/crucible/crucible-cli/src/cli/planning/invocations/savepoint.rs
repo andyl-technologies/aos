@@ -60,6 +60,7 @@ pub(crate) fn decode_savepoint_handle(bytes: &[u8]) -> Result<SavepointHandle, C
     let mut schema = None;
     let mut label = None;
     let mut checkpoint = None;
+    let mut exact_checkpoint = None;
     let mut scenario = None;
     let mut scenario_payload = None;
     let mut schedule_payload = None;
@@ -93,6 +94,18 @@ pub(crate) fn decode_savepoint_handle(bytes: &[u8]) -> Result<SavepointHandle, C
                 require_field_count(line_index, tag, &fields, 2)?;
                 let parsed = parse_blake3_content_hash("checkpoint", &fields[1])?;
                 set_once(&mut checkpoint, line_index, tag, parsed)?;
+            }
+            "exact-checkpoint" => {
+                require_field_count(line_index, tag, &fields, 2)?;
+                let parsed =
+                    crucible_campaign::ExactCheckpointId::parse(&fields[1]).map_err(|error| {
+                        artifact_line_error(
+                            line_index,
+                            tag,
+                            &format!("exact checkpoint id is invalid: {error}"),
+                        )
+                    })?;
+                set_once(&mut exact_checkpoint, line_index, tag, parsed)?;
             }
             "scenario" => {
                 require_field_count(line_index, tag, &fields, 3)?;
@@ -358,6 +371,7 @@ pub(crate) fn decode_savepoint_handle(bytes: &[u8]) -> Result<SavepointHandle, C
     Ok(SavepointHandle {
         label: label.ok_or_else(|| missing_line("label"))?,
         checkpoint,
+        exact_checkpoint,
         scenario_id_hex,
         scenario_label,
         scenario_payload: scenario_payload.ok_or_else(|| missing_line("scenario-payload"))?,

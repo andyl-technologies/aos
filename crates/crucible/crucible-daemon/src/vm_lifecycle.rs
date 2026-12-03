@@ -181,6 +181,7 @@ pub struct ProductionVmLifecycleConfig {
     fault_replay: Option<ResolvedEffectTrace>,
     world_artifacts: Option<Arc<dyn DagStore>>,
     bounded_scheduler_preemption: Option<BoundedSchedulerPreemptionFlights>,
+    checkpoint_stride: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -269,6 +270,7 @@ impl std::fmt::Debug for ProductionVmLifecycleConfig {
                 "bounded_scheduler_preemption_configured",
                 &self.bounded_scheduler_preemption.is_some(),
             )
+            .field("checkpoint_stride", &self.checkpoint_stride)
             .finish()
     }
 }

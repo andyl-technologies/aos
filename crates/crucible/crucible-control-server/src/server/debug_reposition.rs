@@ -256,6 +256,7 @@ fn parse_debug_reverse_step_request(
     let holder = parse_debug_holder(lines.next())?;
     let grain = match parse_wire_line(lines.next(), "grain=")? {
         "instruction" => crucible_engine::DebugReverseStepGrain::Instruction,
+        "decision" => crucible_engine::DebugReverseStepGrain::Decision,
         "quantum" => crucible_engine::DebugReverseStepGrain::Quantum,
         "event" => crucible_engine::DebugReverseStepGrain::Event,
         "assertion" => crucible_engine::DebugReverseStepGrain::Assertion,

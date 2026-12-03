@@ -565,7 +565,7 @@ pub use qemu_campaign_lifecycle::{
     QemuExactCheckpointRefusal, QemuFreshAttemptDriver, QemuFreshAttemptLifecycle,
     QemuFreshDriveOutcome, QemuFreshExecutionRunnerError, QemuFreshGenesisCheckpointCandidate,
     QemuFreshGenesisCheckpointError, QemuFreshStartMaterialization, QemuFreshStartReplayError,
-    build_guarded_interactive_qemu_session,
+    build_guarded_interactive_qemu_session, build_guarded_resumed_qemu_session,
 };
 pub(crate) use qemu_campaign_lifecycle::{
     QemuAttemptProductionVmLifecycleFactory, QemuFreshAttemptLifecycleFactory,

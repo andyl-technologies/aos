@@ -805,7 +805,7 @@ pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<
             render_campaign_choice_value(&report, cli.output_format())?
         }
         CampaignCommand::Replay(_) => {
-            let report = query_campaign_replay(&client, principal, &args.command)?;
+            let report = query_campaign_replay(cli, &client, principal, &args.command)?;
             render_campaign_replay(&report, cli.output_format())?
         }
         CampaignCommand::FindingBundle(_) => {

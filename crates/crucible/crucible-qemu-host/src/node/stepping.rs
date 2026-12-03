@@ -2,7 +2,113 @@
 
 use super::*;
 
+/// Tracks one scheduler-commanded preemption from staging through plugin consumption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum QemuScheduledPreemption {
+    /// Staged by the scheduler and waiting for publication before its RUN.
+    Staged(crucible_engine::PreemptionDecision),
+    /// Published to the shared-memory preemption mailbox under `sequence`.
+    Published {
+        decision: crucible_engine::PreemptionDecision,
+        sequence: u32,
+    },
+}
+
+impl QemuScheduledPreemption {
+    pub(super) const fn decision(&self) -> &crucible_engine::PreemptionDecision {
+        match self {
+            Self::Staged(decision) | Self::Published { decision, .. } => decision,
+        }
+    }
+}
+
+pub(super) fn scheduler_preemption_command(
+    decision: &crucible_engine::PreemptionDecision,
+    deadline_tick: u64,
+    ceiling_tick: u64,
+) -> Result<SchedulerPreemptionCommand, BackendError> {
+    if decision.at.ticks < deadline_tick || decision.at.ticks > ceiling_tick {
+        return Err(BackendError::Rejected {
+            message: format!(
+                "scheduler preemption at {} is outside backend RUN window [{deadline_tick}, {ceiling_tick}]",
+                decision.at.ticks
+            ),
+        });
+    }
+    let kind = match decision.kind {
+        crucible_engine::PreemptionKind::VcpuSwitch { from_vcpu, to_vcpu } => {
+            ShmemSchedulerPreemptionKind::VcpuSwitch {
+                from_vcpu: from_vcpu.index,
+                to_vcpu: to_vcpu.index,
+            }
+        }
+        crucible_engine::PreemptionKind::InterruptAt { target_vcpu, irq } => {
+            ShmemSchedulerPreemptionKind::InterruptAt {
+                target_vcpu: target_vcpu.index,
+                irq: irq.vector,
+            }
+        }
+    };
+    Ok(SchedulerPreemptionCommand {
+        at_tick: decision.at.ticks,
+        deadline_tick,
+        ceiling_tick,
+        kind,
+    })
+}
+
 impl QemuNode {
+    /// Publishes any staged scheduler preemption to the shared-memory mailbox.
+    ///
+    /// Leaves an already-published preemption untouched so reissued quanta
+    /// observe the original sequence without double-publishing.
+    pub(super) fn publish_pending_preemption(
+        &mut self,
+        ceiling: Icount,
+    ) -> Result<(), BackendError> {
+        let Some(QemuScheduledPreemption::Staged(decision)) = self.pending_preemption.as_ref()
+        else {
+            return Ok(());
+        };
+        let command =
+            scheduler_preemption_command(decision, self.last_observed_time.ticks, ceiling.retired)?;
+        let sequence = self
+            .channels
+            .shmem_hot_path
+            .publish_preemption_command(command)
+            .map_err(|source| {
+                QemuNodeError::from_channel(QemuNodeChannelPlane::ShmemHotPath, source)
+            })?;
+        let decision = decision.clone();
+        self.pending_preemption = Some(QemuScheduledPreemption::Published { decision, sequence });
+        Ok(())
+    }
+
+    /// Collects the published scheduler preemption once the plugin acknowledges
+    /// its sequence and guest execution reaches `decision.at`.
+    pub(super) fn collect_applied_preemptions(
+        &mut self,
+        reached: VirtualTime,
+    ) -> Result<Vec<crucible_engine::PreemptionDecision>, BackendError> {
+        let Some(QemuScheduledPreemption::Published { decision, sequence }) =
+            self.pending_preemption.as_ref()
+        else {
+            return Ok(Vec::new());
+        };
+        let consumed = self
+            .channels
+            .shmem_hot_path
+            .consumed_preemption_sequence()
+            .map_err(|source| {
+                QemuNodeError::from_channel(QemuNodeChannelPlane::ShmemHotPath, source)
+            })?;
+        if consumed == *sequence && reached.ticks >= decision.at.ticks {
+            let decision = decision.clone();
+            self.pending_preemption = None;
+            return Ok(vec![decision]);
+        }
+        Ok(Vec::new())
+    }
     /// Returns the fixed channel roles owned by this node.
     #[must_use]
     pub const fn channel_roles(&self) -> [QemuNodeChannelPlane; 3] {

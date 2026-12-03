@@ -47,20 +47,22 @@ fn qemu_node_publishes_scheduler_preemption_before_owned_run() -> Result<(), Box
         ],
     )?;
 
+    let decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant { ticks: 27 },
+        kind: crucible_engine::PreemptionKind::InterruptAt {
+            target_vcpu: crucible_engine::VcpuId { index: 1 },
+            irq: crucible_engine::IrqVector { vector: 48 },
+        },
+    };
     SimulationBackend::step_to(&mut node, VirtualTime { ticks: 23 })?;
     SimulationBackend::apply(
         &mut node,
-        &BackendEffect::Preemption(crucible_engine::PreemptionDecision {
-            node: node_id("vm-a"),
-            at: crucible_engine::SimInstant { ticks: 27 },
-            kind: crucible_engine::PreemptionKind::InterruptAt {
-                target_vcpu: crucible_engine::VcpuId { index: 1 },
-                irq: crucible_engine::IrqVector { vector: 48 },
-            },
-        }),
+        &BackendEffect::Preemption(decision.clone()),
         VirtualTime { ticks: 23 },
     )?;
-    SimulationBackend::step_to(&mut node, VirtualTime { ticks: 29 })?;
+    let observation = SimulationBackend::step_to(&mut node, VirtualTime { ticks: 29 })?;
+    assert_eq!(observation.applied_preemptions, vec![decision]);
 
     let calls = recorded(&log);
     let command_index = calls
@@ -102,19 +104,21 @@ fn qemu_node_keeps_exact_preemption_after_an_idle_time_jump() -> Result<(), Box<
 
     // The VM can advance logical time without retiring any instruction.
     node.last_observed_time = VirtualTime { ticks: 1_000 };
+    let decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant { ticks: 1_001 },
+        kind: crucible_engine::PreemptionKind::InterruptAt {
+            target_vcpu: crucible_engine::VcpuId { index: 1 },
+            irq: crucible_engine::IrqVector { vector: 48 },
+        },
+    };
     SimulationBackend::apply(
         &mut node,
-        &BackendEffect::Preemption(crucible_engine::PreemptionDecision {
-            node: node_id("vm-a"),
-            at: crucible_engine::SimInstant { ticks: 1_001 },
-            kind: crucible_engine::PreemptionKind::InterruptAt {
-                target_vcpu: crucible_engine::VcpuId { index: 1 },
-                irq: crucible_engine::IrqVector { vector: 48 },
-            },
-        }),
+        &BackendEffect::Preemption(decision.clone()),
         VirtualTime { ticks: 1_000 },
     )?;
-    SimulationBackend::step_to(&mut node, VirtualTime { ticks: 1_050 })?;
+    let observation = SimulationBackend::step_to(&mut node, VirtualTime { ticks: 1_050 })?;
+    assert_eq!(observation.applied_preemptions, vec![decision]);
 
     assert!(
         recorded(&log).contains(&ChannelCall::ShmemPreemption(SchedulerPreemptionCommand {
@@ -128,6 +132,388 @@ fn qemu_node_keeps_exact_preemption_after_an_idle_time_jump() -> Result<(), Box<
         }))
     );
     SimulationBackend::shutdown(&mut node)?;
+    Ok(())
+}
+
+#[test]
+fn qemu_node_reports_applied_vcpu_switch_preemption_from_consumed_sequence()
+-> Result<(), Box<dyn Error>> {
+    let log = shared_log();
+    let mut node = scripted_node_with_runtime(
+        Arc::clone(&log),
+        false,
+        false,
+        false,
+        [
+            QemuAsyncWaitOutcome::Completed,
+            QemuAsyncWaitOutcome::Completed,
+        ],
+    )?;
+
+    let decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant { ticks: 18 },
+        kind: crucible_engine::PreemptionKind::VcpuSwitch {
+            from_vcpu: crucible_engine::VcpuId { index: 0 },
+            to_vcpu: crucible_engine::VcpuId { index: 1 },
+        },
+    };
+    SimulationBackend::step_to(&mut node, VirtualTime { ticks: 10 })?;
+    SimulationBackend::apply(
+        &mut node,
+        &BackendEffect::Preemption(decision.clone()),
+        VirtualTime { ticks: 10 },
+    )?;
+    let observation = SimulationBackend::step_to(&mut node, VirtualTime { ticks: 25 })?;
+
+    assert_eq!(observation.applied_preemptions, vec![decision]);
+    assert!(
+        recorded(&log).contains(&ChannelCall::ShmemPreemption(SchedulerPreemptionCommand {
+            at_tick: 18,
+            deadline_tick: 10,
+            ceiling_tick: 25,
+            kind: ShmemSchedulerPreemptionKind::VcpuSwitch {
+                from_vcpu: 0,
+                to_vcpu: 1,
+            },
+        }))
+    );
+
+    SimulationBackend::shutdown(&mut node)?;
+    Ok(())
+}
+
+#[test]
+fn qemu_node_does_not_report_unconsumed_scheduler_preemption() -> Result<(), Box<dyn Error>> {
+    let log = shared_log();
+    let mut node = scripted_node_with_options(
+        Arc::clone(&log),
+        ScriptedNodeOptions {
+            leave_preemptions_unconsumed: true,
+            ..ScriptedNodeOptions::default()
+        },
+        [QemuAsyncWaitOutcome::Completed],
+    )?;
+
+    let decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant { ticks: 12 },
+        kind: crucible_engine::PreemptionKind::InterruptAt {
+            target_vcpu: crucible_engine::VcpuId { index: 0 },
+            irq: crucible_engine::IrqVector { vector: 33 },
+        },
+    };
+    SimulationBackend::apply(
+        &mut node,
+        &BackendEffect::Preemption(decision),
+        VirtualTime { ticks: 0 },
+    )?;
+    let observation = SimulationBackend::step_to(&mut node, VirtualTime { ticks: 20 })?;
+
+    assert!(observation.applied_preemptions.is_empty());
+    SimulationBackend::shutdown(&mut node)?;
+    Ok(())
+}
+
+#[test]
+fn qemu_node_set_tracks_preemption_acknowledgement_across_inbound_capped_reissues()
+-> Result<(), Box<dyn Error>> {
+    let log = shared_log();
+    let node = scripted_node_with_options(
+        Arc::clone(&log),
+        ScriptedNodeOptions {
+            network_output: Some(ScriptedNetworkOutput {
+                emit_tick: 0,
+                stopped_tick: 15,
+                outcome: AdvanceOutcome::Paused {
+                    at: Icount { retired: 15 },
+                },
+                next_deadline: None,
+                frames: 0,
+            }),
+            cap_quanta_at_staged_inbound: true,
+            ..ScriptedNodeOptions::default()
+        },
+        [
+            QemuAsyncWaitOutcome::Completed,
+            QemuAsyncWaitOutcome::Completed,
+        ],
+    )?;
+    let vm_a = node_id("vm-a");
+    let mut nodes = QemuNodeSet::new();
+    nodes.insert(vm_a.clone(), node);
+
+    // Stage an inbound frame at tick 15 so the first quantum is capped at 15,
+    // deferring plugin acknowledgement of the ceiling-29 preemption until reissue.
+    SimulationBackend::apply(
+        &mut nodes,
+        &BackendEffect::DeliverInput(BackendInput {
+            node: vm_a.clone(),
+            payload: vec![1, 2, 3],
+        }),
+        VirtualTime { ticks: 15 },
+    )?;
+    let decision = crucible_engine::PreemptionDecision {
+        node: vm_a.clone(),
+        at: crucible_engine::SimInstant { ticks: 27 },
+        kind: crucible_engine::PreemptionKind::VcpuSwitch {
+            from_vcpu: crucible_engine::VcpuId { index: 0 },
+            to_vcpu: crucible_engine::VcpuId { index: 1 },
+        },
+    };
+
+    let observation = nodes.step_node_to_with_preemptions(
+        &vm_a,
+        VirtualTime { ticks: 29 },
+        std::slice::from_ref(&decision),
+    )?;
+
+    assert_eq!(observation.reached, VirtualTime { ticks: 29 });
+    assert_eq!(observation.applied_preemptions, vec![decision]);
+    let published_count = recorded(&log)
+        .iter()
+        .filter(|call| matches!(call, ChannelCall::ShmemPreemption(_)))
+        .count();
+    assert_eq!(published_count, 1);
+
+    SimulationBackend::shutdown(&mut nodes)?;
+    Ok(())
+}
+
+fn two_node_concurrent_admissions()
+-> Result<Vec<crucible_engine::PreparedRunAdmission>, Box<dyn Error>> {
+    let nodes = ["vm-a", "vm-b"]
+        .into_iter()
+        .map(|name| {
+            crucible_engine::WorldNodeDef::Vm(crucible_engine::WorldNode {
+                id: node_id(name),
+                arch: crucible_engine::VmArchitecture::X86_64,
+                memory_mib: crucible_engine::NodeTemplate::DEFAULT_MEMORY_MIB,
+                cmdline: String::new(),
+                ready_point: crucible_engine::ReadyPoint::FixedIcount {
+                    icount: Icount { retired: 0 },
+                },
+                white_box: crucible_engine::WhiteBoxPolicy::Disabled,
+                smp_vcpus: 2,
+                kernel: None,
+                root_image: None,
+                initrd: None,
+            })
+        })
+        .collect::<Vec<_>>();
+    let world = crucible_engine::model::World::from_node_defs_and_links(nodes, Vec::new())?;
+    let runtime = crucible_engine::SchedulerLivenessScenario::from_runnable_world(
+        "concurrent-preemption-fixture",
+        4,
+        crucible_engine::SimInstant { ticks: 40 },
+        0,
+        &world,
+    );
+    let scheduler = crucible_engine::SingleScheduler::from_world(
+        runtime,
+        &world,
+        &crucible_engine::model::MemoryDagStore::new(),
+        crucible_engine::WorldIoLayoutPolicy::default(),
+    )?;
+    Ok(scheduler.prepare_run_admissions_for_test(2)?)
+}
+
+#[test]
+fn qemu_node_set_concurrent_runs_publish_and_report_vcpu_switch_and_interrupt_preemptions()
+-> Result<(), Box<dyn Error>> {
+    use crucible_engine::{
+        ConcurrentBackendRun, ConcurrentBackendRunResult, ConcurrentSimulationBackend,
+    };
+
+    let admissions = two_node_concurrent_admissions()?;
+    let admission_a = admissions
+        .iter()
+        .find(|admission| admission.node() == &node_id("vm-a"))
+        .cloned()
+        .ok_or("missing vm-a admission")?;
+    let admission_b = admissions
+        .iter()
+        .find(|admission| admission.node() == &node_id("vm-b"))
+        .cloned()
+        .ok_or("missing vm-b admission")?;
+    let ceiling_a = admission_a.dispatch_horizon().icount.retired;
+    let ceiling_b = admission_b.dispatch_horizon().icount.retired;
+
+    let log_a = shared_log();
+    let log_b = shared_log();
+    let mut nodes = QemuNodeSet::new();
+    nodes.insert(
+        node_id("vm-a"),
+        scripted_node_with_options(
+            Arc::clone(&log_a),
+            ScriptedNodeOptions {
+                network_output: Some(ScriptedNetworkOutput {
+                    emit_tick: 0,
+                    stopped_tick: ceiling_a,
+                    outcome: AdvanceOutcome::ReachedHorizon,
+                    next_deadline: None,
+                    frames: 0,
+                }),
+                ..ScriptedNodeOptions::default()
+            },
+            [QemuAsyncWaitOutcome::Completed],
+        )?,
+    );
+    nodes.insert(
+        node_id("vm-b"),
+        scripted_node_with_options(
+            Arc::clone(&log_b),
+            ScriptedNodeOptions {
+                network_output: Some(ScriptedNetworkOutput {
+                    emit_tick: 0,
+                    stopped_tick: ceiling_b,
+                    outcome: AdvanceOutcome::ReachedHorizon,
+                    next_deadline: None,
+                    frames: 0,
+                }),
+                ..ScriptedNodeOptions::default()
+            },
+            [QemuAsyncWaitOutcome::Completed],
+        )?,
+    );
+
+    let switch_decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant {
+            ticks: ceiling_a / 2,
+        },
+        kind: crucible_engine::PreemptionKind::VcpuSwitch {
+            from_vcpu: crucible_engine::VcpuId { index: 0 },
+            to_vcpu: crucible_engine::VcpuId { index: 1 },
+        },
+    };
+    let irq_decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-b"),
+        at: crucible_engine::SimInstant {
+            ticks: ceiling_b / 2,
+        },
+        kind: crucible_engine::PreemptionKind::InterruptAt {
+            target_vcpu: crucible_engine::VcpuId { index: 1 },
+            irq: crucible_engine::IrqVector { vector: 52 },
+        },
+    };
+
+    let results = nodes.execute_concurrent_runs(
+        vec![
+            ConcurrentBackendRun {
+                admission: admission_a,
+                preemptions: vec![switch_decision.clone()],
+            },
+            ConcurrentBackendRun {
+                admission: admission_b,
+                preemptions: vec![irq_decision.clone()],
+            },
+        ],
+        2,
+    )?;
+
+    assert_eq!(results.len(), 2);
+    let ConcurrentBackendRunResult::Completed(outcome_a) = &results[0] else {
+        panic!("expected completed outcome for vm-a, got {:?}", results[0]);
+    };
+    let ConcurrentBackendRunResult::Completed(outcome_b) = &results[1] else {
+        panic!("expected completed outcome for vm-b, got {:?}", results[1]);
+    };
+    assert_eq!(outcome_a.node, node_id("vm-a"));
+    assert_eq!(outcome_a.step.applied_preemptions, vec![switch_decision]);
+    assert_eq!(outcome_b.node, node_id("vm-b"));
+    assert_eq!(outcome_b.step.applied_preemptions, vec![irq_decision]);
+
+    assert!(
+        recorded(&log_a).contains(&ChannelCall::ShmemPreemption(SchedulerPreemptionCommand {
+            at_tick: ceiling_a / 2,
+            deadline_tick: 0,
+            ceiling_tick: ceiling_a,
+            kind: ShmemSchedulerPreemptionKind::VcpuSwitch {
+                from_vcpu: 0,
+                to_vcpu: 1,
+            },
+        }))
+    );
+    assert!(
+        recorded(&log_b).contains(&ChannelCall::ShmemPreemption(SchedulerPreemptionCommand {
+            at_tick: ceiling_b / 2,
+            deadline_tick: 0,
+            ceiling_tick: ceiling_b,
+            kind: ShmemSchedulerPreemptionKind::InterruptAt {
+                target_vcpu: 1,
+                irq: 52,
+            },
+        }))
+    );
+
+    SimulationBackend::shutdown(&mut nodes)?;
+    Ok(())
+}
+
+#[test]
+fn qemu_node_set_concurrent_runs_reject_invalid_preemptions_before_dispatch()
+-> Result<(), Box<dyn Error>> {
+    use crucible_engine::{ConcurrentBackendRun, ConcurrentSimulationBackend};
+
+    let log_a = shared_log();
+    let mut nodes = QemuNodeSet::new();
+    nodes.insert(
+        node_id("vm-a"),
+        scripted_node_with_runtime(
+            Arc::clone(&log_a),
+            false,
+            false,
+            false,
+            [QemuAsyncWaitOutcome::Completed],
+        )?,
+    );
+
+    let admission_a = two_node_concurrent_admissions()?
+        .into_iter()
+        .find(|admission| admission.node() == &node_id("vm-a"))
+        .ok_or("missing vm-a admission")?;
+
+    let foreign = crucible_engine::PreemptionDecision {
+        node: node_id("vm-b"),
+        at: crucible_engine::SimInstant { ticks: 1 },
+        kind: crucible_engine::PreemptionKind::VcpuSwitch {
+            from_vcpu: crucible_engine::VcpuId { index: 0 },
+            to_vcpu: crucible_engine::VcpuId { index: 1 },
+        },
+    };
+    assert!(matches!(
+        nodes.execute_concurrent_runs(
+            vec![ConcurrentBackendRun {
+                admission: admission_a.clone(),
+                preemptions: vec![foreign],
+            }],
+            1,
+        ),
+        Err(BackendError::Rejected { message }) if message.contains("received preemption for `vm-b`")
+    ));
+
+    let valid = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant { ticks: 1 },
+        kind: crucible_engine::PreemptionKind::InterruptAt {
+            target_vcpu: crucible_engine::VcpuId { index: 0 },
+            irq: crucible_engine::IrqVector { vector: 40 },
+        },
+    };
+    assert!(matches!(
+        nodes.execute_concurrent_runs(
+            vec![ConcurrentBackendRun {
+                admission: admission_a,
+                preemptions: vec![valid.clone(), valid],
+            }],
+            1,
+        ),
+        Err(BackendError::Rejected { message }) if message.contains("at most one scheduler preemption")
+    ));
+    assert!(recorded(&log_a).is_empty());
+
+    SimulationBackend::shutdown(&mut nodes)?;
     Ok(())
 }
 

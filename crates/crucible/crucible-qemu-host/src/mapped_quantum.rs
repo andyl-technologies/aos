@@ -805,10 +805,14 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
     fn publish_preemption_command(
         &mut self,
         command: crucible_qemu_shmem::SchedulerPreemptionCommand,
-    ) -> Result<(), QemuNodeChannelError> {
+    ) -> Result<u32, QemuNodeChannelError> {
         QemuMappedQuantumShmemHotPath::publish_preemption_command(self, command)
-            .map(|_| ())
             .map_err(|source| source.into_channel_error("publish_preemption_command"))
+    }
+
+    fn consumed_preemption_sequence(&mut self) -> Result<u32, QemuNodeChannelError> {
+        QemuMappedQuantumShmemHotPath::consumed_preemption_sequence(self)
+            .map_err(|source| source.into_channel_error("consumed_preemption_sequence"))
     }
 
     fn enqueue_fault_command(

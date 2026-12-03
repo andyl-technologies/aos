@@ -47,6 +47,7 @@ pub(super) struct SaveWorkflowReport {
     pub(super) run: RunWorkflowReport,
     pub(super) oracle: SavepointOracleProof,
     pub(super) boundary_evidence: SaveBoundaryEvidence,
+    pub(super) exact_checkpoint: Option<crucible_campaign::ExactCheckpointId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,6 +219,7 @@ pub(super) struct ResumeHandleEvidence {
     pub(super) schedule: Schedule,
     pub(super) configuration: crucible_engine::Configuration,
     pub(super) checkpoint: Checkpoint,
+    pub(super) exact_checkpoint: Option<crucible_campaign::ExactCheckpointId>,
     pub(super) replay_closure:
         crucible_daemon::qemu_campaign_lifecycle::GuardedCampaignReplayClosure,
     /// Retains a v6 source claim until campaign-owned replay reproduces it.

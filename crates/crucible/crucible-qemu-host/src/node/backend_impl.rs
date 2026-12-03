@@ -84,20 +84,7 @@ impl SimulationBackend for QemuNode {
         let icount_ceiling = Icount {
             retired: ceiling.ticks,
         };
-        if let Some(decision) = self.pending_preemption.as_ref() {
-            let command = scheduler_preemption_command(
-                decision,
-                self.last_observed_time.ticks,
-                icount_ceiling.retired,
-            )?;
-            self.channels
-                .shmem_hot_path
-                .publish_preemption_command(command)
-                .map_err(|source| {
-                    QemuNodeError::from_channel(QemuNodeChannelPlane::ShmemHotPath, source)
-                })?;
-            self.pending_preemption = None;
-        }
+        self.publish_pending_preemption(icount_ceiling)?;
         let report = self
             .advance_to_ceiling_report(icount_ceiling)
             .map_err(BackendError::from)?;
@@ -109,6 +96,7 @@ impl SimulationBackend for QemuNode {
         if emitted_network_output {
             observation.physical_stop = BackendPhysicalStop::NetworkOutput;
         }
+        observation.applied_preemptions = self.collect_applied_preemptions(observation.reached)?;
         self.console_observation_boundary = observation.reached;
         Ok(observation)
     }
@@ -199,17 +187,22 @@ impl SimulationBackend for QemuNode {
                 })
             }
             BackendEffect::Noop => Ok(()),
-            BackendEffect::Preemption(decision) => {
-                if self.pending_preemption.is_some() {
-                    return Err(BackendError::Rejected {
-                        message: String::from(
-                            "qemu backend already has a pending scheduler preemption",
-                        ),
-                    });
+            BackendEffect::Preemption(decision) => match self.pending_preemption.as_ref() {
+                None => {
+                    self.pending_preemption =
+                        Some(stepping::QemuScheduledPreemption::Staged(decision.clone()));
+                    Ok(())
                 }
-                self.pending_preemption = Some(decision.clone());
-                Ok(())
-            }
+                Some(stepping::QemuScheduledPreemption::Published {
+                    decision: published,
+                    ..
+                }) if published == decision => Ok(()),
+                Some(_) => Err(BackendError::Rejected {
+                    message: String::from(
+                        "qemu backend already has a pending scheduler preemption",
+                    ),
+                }),
+            },
             BackendEffect::Shutdown => self
                 .shutdown_child()
                 .map(|_| ())
@@ -267,41 +260,6 @@ impl SimulationBackend for QemuNode {
             .map(|_| ())
             .map_err(BackendError::from)
     }
-}
-
-fn scheduler_preemption_command(
-    decision: &crucible_engine::PreemptionDecision,
-    deadline_tick: u64,
-    ceiling_tick: u64,
-) -> Result<SchedulerPreemptionCommand, BackendError> {
-    if decision.at.ticks < deadline_tick || decision.at.ticks > ceiling_tick {
-        return Err(BackendError::Rejected {
-            message: format!(
-                "scheduler preemption at {} is outside backend RUN window [{deadline_tick}, {ceiling_tick}]",
-                decision.at.ticks
-            ),
-        });
-    }
-    let kind = match decision.kind {
-        crucible_engine::PreemptionKind::VcpuSwitch { from_vcpu, to_vcpu } => {
-            ShmemSchedulerPreemptionKind::VcpuSwitch {
-                from_vcpu: from_vcpu.index,
-                to_vcpu: to_vcpu.index,
-            }
-        }
-        crucible_engine::PreemptionKind::InterruptAt { target_vcpu, irq } => {
-            ShmemSchedulerPreemptionKind::InterruptAt {
-                target_vcpu: target_vcpu.index,
-                irq: irq.vector,
-            }
-        }
-    };
-    Ok(SchedulerPreemptionCommand {
-        at_tick: decision.at.ticks,
-        deadline_tick,
-        ceiling_tick,
-        kind,
-    })
 }
 
 /// Returns the node clock after one completed advance.
