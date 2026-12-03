@@ -109,7 +109,12 @@ pub struct NodeSlot {
     pub(crate) timer_witness_completed: AtomicU32,
     pub(crate) timer_witness_reserved: AtomicU32,
     pub(crate) advance_publication_sequence: AtomicU64,
-    pub(crate) _pad4: [u8; 40],
+    pub(crate) settled_ceiling_tick: AtomicU64,
+    pub(crate) settled_publication_sequence: AtomicU32,
+    pub(crate) answered_advance_sequence: AtomicU32,
+    pub(crate) host_publication_signal: AtomicU32,
+    pub(crate) host_publication_waiters: AtomicU32,
+    pub(crate) _pad4: [u8; 16],
 }
 
 impl Clone for NodeSlot {
@@ -198,7 +203,20 @@ impl Clone for NodeSlot {
                 self.timer_witness_reserved.load(Ordering::Acquire),
             ),
             advance_publication_sequence: AtomicU64::new(advance_publication_sequence),
-            _pad4: [0; 40],
+            settled_ceiling_tick: AtomicU64::new(self.settled_ceiling_tick.load(Ordering::Acquire)),
+            settled_publication_sequence: AtomicU32::new(
+                self.settled_publication_sequence.load(Ordering::Acquire),
+            ),
+            answered_advance_sequence: AtomicU32::new(
+                self.answered_advance_sequence.load(Ordering::Acquire),
+            ),
+            host_publication_signal: AtomicU32::new(
+                self.host_publication_signal.load(Ordering::Acquire),
+            ),
+            host_publication_waiters: AtomicU32::new(
+                self.host_publication_waiters.load(Ordering::Acquire),
+            ),
+            _pad4: [0; 16],
         }
     }
 }
@@ -309,6 +327,21 @@ pub const NODE_SLOT_TIMER_WITNESS_RESERVED_OFFSET: usize =
 /// Byte offset of the scheduler advance-publication sequence.
 pub const NODE_SLOT_ADVANCE_PUBLICATION_SEQUENCE_OFFSET: usize =
     core::mem::offset_of!(NodeSlot, advance_publication_sequence);
+/// Byte offset of the plugin-settled ceiling tick.
+pub const NODE_SLOT_SETTLED_CEILING_TICK_OFFSET: usize =
+    core::mem::offset_of!(NodeSlot, settled_ceiling_tick);
+/// Byte offset of the plugin-published settled-advance sequence.
+pub const NODE_SLOT_SETTLED_PUBLICATION_SEQUENCE_OFFSET: usize =
+    core::mem::offset_of!(NodeSlot, settled_publication_sequence);
+/// Byte offset of the advance-publication sequence answered by the plugin.
+pub const NODE_SLOT_ANSWERED_ADVANCE_SEQUENCE_OFFSET: usize =
+    core::mem::offset_of!(NodeSlot, answered_advance_sequence);
+/// Byte offset of the cross-process host-publication futex signal word.
+pub const NODE_SLOT_HOST_PUBLICATION_SIGNAL_OFFSET: usize =
+    core::mem::offset_of!(NodeSlot, host_publication_signal);
+/// Byte offset of the count of registered host-publication futex waiters.
+pub const NODE_SLOT_HOST_PUBLICATION_WAITERS_OFFSET: usize =
+    core::mem::offset_of!(NodeSlot, host_publication_waiters);
 /// Byte offset of the remaining forward-compatible bytes.
 pub const NODE_SLOT_PAD4_OFFSET: usize = core::mem::offset_of!(NodeSlot, _pad4);
 /// Wire size of one [`NodeSlot`].
@@ -354,6 +387,11 @@ const _: () = assert!(NODE_SLOT_TIMER_WITNESS_FIRED_RAW_ICOUNT_OFFSET == 192);
 const _: () = assert!(NODE_SLOT_TIMER_WITNESS_COMPLETED_OFFSET == 200);
 const _: () = assert!(NODE_SLOT_TIMER_WITNESS_RESERVED_OFFSET == 204);
 const _: () = assert!(NODE_SLOT_ADVANCE_PUBLICATION_SEQUENCE_OFFSET == 208);
-const _: () = assert!(NODE_SLOT_PAD4_OFFSET == 216);
+const _: () = assert!(NODE_SLOT_SETTLED_CEILING_TICK_OFFSET == 216);
+const _: () = assert!(NODE_SLOT_SETTLED_PUBLICATION_SEQUENCE_OFFSET == 224);
+const _: () = assert!(NODE_SLOT_ANSWERED_ADVANCE_SEQUENCE_OFFSET == 228);
+const _: () = assert!(NODE_SLOT_HOST_PUBLICATION_SIGNAL_OFFSET == 232);
+const _: () = assert!(NODE_SLOT_HOST_PUBLICATION_WAITERS_OFFSET == 236);
+const _: () = assert!(NODE_SLOT_PAD4_OFFSET == 240);
 const _: () = assert!(NODE_SLOT_SIZE == 256);
 const _: () = assert!(NODE_SLOT_ALIGN == 128);

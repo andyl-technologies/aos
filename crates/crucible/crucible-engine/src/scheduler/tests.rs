@@ -34,6 +34,8 @@ mod ordering;
 mod production_backend;
 #[path = "tests/run_admission.rs"]
 mod run_admission;
+#[path = "tests/settled_bounds.rs"]
+mod settled_bounds;
 
 #[test]
 fn pending_network_boundary_release_settles_before_a_far_quantum() {
@@ -578,10 +580,11 @@ fn quantum_outcome_carries_step_decisions() {
         "crucible.test.scheduler.quantum-outcome",
         "scenario=stub",
     ));
-    let decision = crate::Decision::RngDraw(crate::RngDecision {
-        stream: crate::RngStreamId::from_name("scheduler"),
-        value: 7,
-    });
+    let decision = crate::Decision::RngDraw(crate::RngDecision::ordinal(
+        crate::RngStreamId::from_name("scheduler"),
+        0,
+        7,
+    ));
     let child = accepted_step!(&config, decision.clone());
     let outcome = QuantumOutcome {
         configuration: child,

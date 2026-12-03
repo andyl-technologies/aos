@@ -322,7 +322,8 @@ impl QemuHotForkSourceWorldProvider for QemuSingleHotForkSourceWorldProvider {
         let source = match source.into_exclusive_source() {
             Ok(source) => source,
             Err(source) => {
-                let _retained_for_process_lifetime = Box::leak(source);
+                poison_source_world_owner(&source.source_owner());
+                drop(source);
                 return;
             }
         };
@@ -341,8 +342,9 @@ impl QemuHotForkSourceWorldProvider for QemuSingleHotForkSourceWorldProvider {
         }
         match source.into_reusable() {
             Ok(source) => self.source = Some(source),
-            Err(failure) => {
-                let _retained_for_process_lifetime = Box::leak(Box::new(failure));
+            Err(mut failure) => {
+                failure.poison();
+                drop(failure);
             }
         }
     }
@@ -781,7 +783,7 @@ where
             Ok(source) => source,
             Err(_error) => {
                 self.sources.abandon();
-                let _retained_source_lease = Box::leak(Box::new(source_lease));
+                drop(source_lease);
                 return Err(AttemptWorkerFailure::Retryable(Self::Error::Source(
                     String::from("retained source-world lock is poisoned"),
                 )));
@@ -877,7 +879,7 @@ where
     fn quarantine(&mut self, mut lifecycle: Self::Lifecycle) {
         lifecycle.quarantine();
         self.sources.abandon();
-        let _retained_for_process_lifetime = Box::leak(Box::new(lifecycle));
+        drop(lifecycle);
     }
 }
 
@@ -1169,7 +1171,8 @@ where
         let Some(source_lease) = source_lease.take() else {
             complete.quarantine();
             resources.quarantine();
-            let _retained_source_owner = Box::leak(Box::new(source_world));
+            poison_source_world_owner(&source_world);
+            drop((source_world, resources));
             return ProductionLifecycleStartOutcome::failed(
                 AttemptWorkerFailure::Terminal(
                     QemuProductionHotForkWorldLifecycleFactoryError::Assembly(String::from(
@@ -1256,9 +1259,9 @@ where
                     CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine,
                 );
             };
-            let retained = (source_lease, source_world, resources);
-            let _retained_for_process_lifetime = Box::leak(Box::new(retained));
-            drop(assembly);
+            resources.quarantine();
+            poison_source_world_owner(&source_world);
+            drop((source_lease, source_world, resources, assembly));
             return ProductionLifecycleStartOutcome::failed(
                 AttemptWorkerFailure::Retryable(
                     QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
@@ -1281,7 +1284,8 @@ where
             message.push_str(
                 "; exact source-world checkout identity changed during preflight rollback",
             );
-            let _retained_for_process_lifetime = Box::leak(Box::new(source_lease));
+            poison_source_world_owner(&source_lease.source_owner());
+            drop(source_lease);
             return ProductionLifecycleStartOutcome::failed(
                 AttemptWorkerFailure::Retryable(
                     QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
@@ -1292,7 +1296,8 @@ where
         if !source_lease.reauthenticates_source() {
             message
                 .push_str("; exact source-world reauthentication failed after preflight rollback");
-            let _retained_for_process_lifetime = Box::leak(Box::new(source_lease));
+            poison_source_world_owner(&source_lease.source_owner());
+            drop(source_lease);
             return ProductionLifecycleStartOutcome::failed(
                 AttemptWorkerFailure::Retryable(
                     QemuProductionHotForkWorldLifecycleFactoryError::Assembly(message),
@@ -1388,12 +1393,14 @@ where
             failure_message.push_str(
                 "; exact source-world checkout identity changed before rollback recovery",
             );
-            let _retained_for_process_lifetime = Box::leak(Box::new(source_lease));
+            poison_source_world_owner(&source_lease.source_owner());
+            drop(source_lease);
             return CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine;
         }
         if !source_lease.reauthenticates_source() {
             failure_message.push_str("; exact source-world reauthentication failed after rollback");
-            let _retained_for_process_lifetime = Box::leak(Box::new(source_lease));
+            poison_source_world_owner(&source_lease.source_owner());
+            drop(source_lease);
             return CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine;
         }
         self.sources.restore(source_lease);
@@ -1532,23 +1539,10 @@ where
     Ok(())
 }
 
-struct QuarantinedHotForkWorld<G>
-where
-    G: QemuAttemptProcessResourceGuard,
-{
-    _source_world: Arc<Mutex<ProductionVmHotForkSourceWorld>>,
-    _resources: QemuHotForkWorldResourceOwner<G>,
-    _assembly: ProductionAssembly<G>,
-}
-
-struct QuarantinedHotForkRollbackWorld<G>
-where
-    G: QemuAttemptProcessResourceGuard,
-{
-    _source_world: Arc<Mutex<ProductionVmHotForkSourceWorld>>,
-    _recovered_source: Option<Arc<Mutex<ProductionVmHotForkSourceWorld>>>,
-    _resources: QemuHotForkWorldResourceOwner<G>,
-    _children: BTreeMap<crucible_engine::NodeId, ProductionChild<G>>,
+fn poison_source_world_owner(source_world: &Arc<Mutex<ProductionVmHotForkSourceWorld>>) {
+    if let Ok(mut guard) = source_world.try_lock() {
+        guard.poison();
+    }
 }
 
 fn quarantine_failed_rollback<G>(
@@ -1563,13 +1557,11 @@ fn quarantine_failed_rollback<G>(
         child.quarantine_rollback();
     }
     resources.quarantine();
-    let quarantine = QuarantinedHotForkRollbackWorld {
-        _source_world: source_world,
-        _recovered_source: recovered_source,
-        _resources: resources,
-        _children: children,
-    };
-    let _retained_for_process_lifetime = Box::leak(Box::new(quarantine));
+    poison_source_world_owner(&source_world);
+    if let Some(recovered) = recovered_source.as_ref() {
+        poison_source_world_owner(recovered);
+    }
+    drop((source_world, recovered_source, resources, children));
 }
 
 fn quarantine_failed_assembly<G>(
@@ -1586,16 +1578,12 @@ fn quarantine_failed_assembly<G>(
 {
     if let Some(mut child) = child {
         child.quarantine();
-        let _retained_child = Box::leak(Box::new(child));
+        drop(child);
     }
     assembly.quarantine();
     resources.quarantine();
-    let quarantine = QuarantinedHotForkWorld {
-        _source_world: source_world,
-        _resources: resources,
-        _assembly: assembly,
-    };
-    let _retained_for_process_lifetime = Box::leak(Box::new(quarantine));
+    poison_source_world_owner(&source_world);
+    drop((source_world, resources, assembly));
 }
 
 mod runner;

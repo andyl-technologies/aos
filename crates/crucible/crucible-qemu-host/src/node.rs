@@ -573,6 +573,7 @@ pub struct QemuNode {
     setup_fault_command_sequence_floor: u64,
     next_fault_event_sequence: u64,
     fault_event_terminal_failure: Option<String>,
+    fault_coordinator_installed: bool,
 }
 
 impl QemuNode {
@@ -659,7 +660,9 @@ impl QemuNode {
             .install_block_fault_coordinator(coordinator)
             .map_err(|source| {
                 QemuNodeError::from_async_driver(crate::QemuAsyncDriverError::Runtime(source))
-            })
+            })?;
+        self.fault_coordinator_installed = true;
+        Ok(())
     }
 
     /// Installs the production signal coordinator for this node's 9p device.
@@ -677,7 +680,15 @@ impl QemuNode {
             .install_ninep_fault_coordinator(coordinator)
             .map_err(|source| {
                 QemuNodeError::from_async_driver(crate::QemuAsyncDriverError::Runtime(source))
-            })
+            })?;
+        self.fault_coordinator_installed = true;
+        Ok(())
+    }
+
+    /// Returns whether a block or 9p fault coordinator is installed on this node.
+    #[must_use]
+    pub(crate) const fn has_fault_coordinator(&self) -> bool {
+        self.fault_coordinator_installed
     }
 
     /// Activates the dormant guest-introspection bootstrap after a non-canonical fork.
@@ -828,6 +839,7 @@ impl QemuNode {
             setup_fault_command_sequence_floor: initial_fault_command_sequence,
             next_fault_event_sequence: 1,
             fault_event_terminal_failure: None,
+            fault_coordinator_installed: false,
         }
     }
 
@@ -1953,27 +1965,6 @@ impl QemuNode {
         }?;
         let advance = output_boundary.map_or(advance, |at| AdvanceOutcome::Paused { at });
         self.last_observed_time = virtual_time_from_advance_outcome(ceiling, advance);
-        // crucible-lint: allow host-nondeterminism-state -- this opt-in diagnostic reads an already published boundary and changes no scheduler state.
-        if std::env::var_os("CRUCIBLE_PHASE4_CLOCK_TRACE").is_some()
-            && let Ok(calibration) = self.logical_time_calibration()
-            && (5_823_790_656..=5_825_708_109).contains(&calibration.raw_icount)
-            && calibration.logical_icount <= 555_385_025_750
-        {
-            // crucible-lint: allow direct-diagnostic -- the opt-in trace is captured from packaged-VM stderr.
-            eprintln!(
-                "CRUCIBLE-PHASE4-CLOCK-TRACE pid={} ceiling={} outcome={advance:?} logical={} raw={} bias={:?} raw_mod4096={} next_deadline={:?} inbound={} outputs={}",
-                self.process_id(),
-                ceiling.retired,
-                calibration.logical_icount,
-                calibration.raw_icount,
-                calibration.offset(),
-                calibration.raw_icount % 4096,
-                self.last_step_final_state
-                    .and_then(|state| state.next_deadline),
-                self.last_step_inbound_frames_consumed,
-                self.pending_network_outputs.len(),
-            );
-        }
         Ok(advance)
     }
 

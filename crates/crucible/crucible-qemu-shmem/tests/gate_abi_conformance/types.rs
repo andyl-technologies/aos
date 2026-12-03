@@ -108,6 +108,11 @@ pub(super) struct NodeSlotState {
     pub(super) timer_witness_fired_raw_icount: u64,
     pub(super) timer_witness_completed: u32,
     pub(super) timer_witness_reserved: u32,
+    pub(super) settled_ceiling_tick: u64,
+    pub(super) settled_publication_sequence: u32,
+    pub(super) answered_advance_sequence: u32,
+    pub(super) host_publication_signal: u32,
+    pub(super) host_publication_waiters: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,5 +165,6 @@ pub(super) struct AcceleratorEntryState {
     pub(super) job_kind: u16,
     pub(super) queue_id: u16,
     pub(super) service_units: u64,
+    pub(super) submit_icount: u64,
     pub(super) data: Vec<u8>,
 }

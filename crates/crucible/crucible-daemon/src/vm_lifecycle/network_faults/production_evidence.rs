@@ -1,5 +1,7 @@
 //! Emits exact per-kind production conformance rows from causal tests.
 
+#![cfg(test)]
+
 use std::io::Write as _;
 
 pub(in crate::vm_lifecycle) fn record_production_effect_rows(

@@ -497,6 +497,7 @@ fn contact_and_restore_admission_use_authored_aggregate_coordinates() {
         semantic_version: NETWORK_ADAPTER_CHECKPOINT_VERSION,
         coordinate: None,
         coordinate_sequence: 0,
+        per_coordinate_sequence: BTreeMap::new(),
         journal_sequence: 0,
         observations:
             super::super::super::storage_faults::ProductionFaultObservationJournal::default(),
@@ -544,6 +545,7 @@ fn contact_and_restore_admission_use_authored_aggregate_coordinates() {
         semantic_version: NETWORK_ADAPTER_CHECKPOINT_VERSION,
         coordinate: Some(11),
         coordinate_sequence: 1,
+        per_coordinate_sequence: BTreeMap::from([(11, 1)]),
         journal_sequence: 2,
         observations:
             super::super::super::storage_faults::ProductionFaultObservationJournal::default(),

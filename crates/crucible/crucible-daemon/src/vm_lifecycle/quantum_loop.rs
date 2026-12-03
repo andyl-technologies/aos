@@ -518,16 +518,30 @@ impl ProductionVmLifecycleLoop {
                     });
                 }
             }
-            let maximum_host_workers = self
-                .inner
-                .backend()
-                .len()
-                .min(self.config.maximum_host_workers)
-                .clamp(1, MAX_PRODUCTION_QEMU_HOST_WORKERS);
+            let effective_max_host_workers =
+                if construction::shared_multi_node_fault_coordinators_active(
+                    self.inner.backend().len(),
+                    &self.block_bindings,
+                    &self.ninep_bindings,
+                    &self.node_service_states,
+                    self.source.world().fault_topology(),
+                ) {
+                    // Cross-node block/9p coordinators and storage arrays share
+                    // mutex-guarded fault runtime, cursor, journal, and device state.
+                    // Serializing host workers in canonical node order eliminates
+                    // OS-thread lock-arrival races.
+                    1
+                } else {
+                    self.inner
+                        .backend()
+                        .len()
+                        .min(self.config.maximum_host_workers)
+                        .clamp(1, MAX_PRODUCTION_QEMU_HOST_WORKERS)
+                };
             let concurrent = crucible_session::drive_engine_concurrent_quantum(
                 &mut self.inner,
                 request,
-                maximum_host_workers,
+                effective_max_host_workers,
             )?;
             let mut outcome = merge_host_concurrent_outcomes(concurrent.outcomes)?;
             if self.inner.live_network_preselection().is_some() {

@@ -124,21 +124,16 @@ pub struct LinuxQemuHotForkSourceWorldAttemptLaunchError {
 /// Complete authority retained after a source-world launch failure.
 ///
 /// Explicit no-child failures can be recovered with
-/// [`Self::into_recoverable_parts`]. Ambiguous and post-fork failures retain
-/// the source lifecycle, prepared destination, and child launch authority as
-/// one process-lifetime quarantine if this owner is dropped.
-#[must_use = "recover a proven no-child failure or retain its quarantine owner"]
+/// [`Self::into_recoverable_parts`]. Ambiguous and post-fork failures force-kill
+/// any stranded child launch, poison the source world so it skips unsafe
+/// rollback, and release owned descriptors cleanly when this owner is dropped.
+#[must_use = "recover a proven no-child failure or drop it to poison and clean up"]
 pub struct LinuxQemuHotForkSourceWorldFailureOwner {
     source_world: Option<Arc<Mutex<ProductionVmHotForkSourceWorld>>>,
     run_directory: Option<Box<QemuPreparedRunDirectory>>,
     stranded_launch: Option<Box<QemuHotForkChildLaunch<LinuxQemuHotForkChildProcessAuthority>>>,
     unresolved_child: bool,
-}
-
-struct LinuxQemuHotForkSourceWorldQuarantine {
-    _source_world: Arc<Mutex<ProductionVmHotForkSourceWorld>>,
-    _run_directory: Option<Box<QemuPreparedRunDirectory>>,
-    _stranded_launch: Option<Box<QemuHotForkChildLaunch<LinuxQemuHotForkChildProcessAuthority>>>,
+    poisoned: bool,
 }
 
 enum SourceWorldChildLaunchError {
@@ -274,6 +269,7 @@ impl LinuxQemuHotForkSourceWorldFailureOwner {
             run_directory: run_directory.map(Box::new),
             stranded_launch: stranded_launch.map(Box::new),
             unresolved_child,
+            poisoned: false,
         }
     }
 
@@ -282,7 +278,8 @@ impl LinuxQemuHotForkSourceWorldFailureOwner {
     /// # Errors
     ///
     /// Returns this owner unchanged when QEMU may have created a child. Dropping
-    /// that returned owner transfers every retained capability into quarantine.
+    /// that returned owner kills any stranded child, poisons the source world,
+    /// and releases retained descriptors cleanly.
     pub fn into_recoverable_parts(
         mut self,
     ) -> Result<
@@ -292,7 +289,7 @@ impl LinuxQemuHotForkSourceWorldFailureOwner {
         ),
         Self,
     > {
-        if self.unresolved_child {
+        if self.unresolved_child || self.poisoned {
             return Err(self);
         }
         let Some(source_world) = self.source_world.take() else {
@@ -305,18 +302,23 @@ impl LinuxQemuHotForkSourceWorldFailureOwner {
 
 impl Drop for LinuxQemuHotForkSourceWorldFailureOwner {
     fn drop(&mut self) {
-        if !self.unresolved_child {
+        if self.poisoned || !self.unresolved_child {
             return;
         }
-        let Some(source_world) = self.source_world.take() else {
-            return;
-        };
-        let quarantine = LinuxQemuHotForkSourceWorldQuarantine {
-            _source_world: source_world,
-            _run_directory: self.run_directory.take(),
-            _stranded_launch: self.stranded_launch.take(),
-        };
-        let _retained_for_process_lifetime = Box::leak(Box::new(quarantine));
+        self.poisoned = true;
+        if let Some(stranded_launch) = self.stranded_launch.take() {
+            let (_parent, process, child_qmp, diagnostics, host_continuation) =
+                stranded_launch.into_parts();
+            let _ = process.kill();
+            drop((process, child_qmp, diagnostics, host_continuation));
+        }
+        drop(self.run_directory.take());
+        if let Some(source_world) = self.source_world.take() {
+            if let Ok(mut world) = source_world.lock() {
+                world.poison();
+            }
+            drop(source_world);
+        }
     }
 }
 

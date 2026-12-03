@@ -217,4 +217,45 @@ mod advance_publication_tests {
         );
         assert!(!slot.is_runnable_after_idle_publish());
     }
+
+    #[test]
+    fn settled_advance_and_host_publication_signal_round_trip() {
+        let slot = NodeSlot::new(KIND_VM);
+        assert_eq!(slot.settled_ceiling_tick(), 0);
+        assert_eq!(slot.settled_publication_sequence(), 0);
+        assert_eq!(slot.answered_advance_sequence(), 0);
+        assert_eq!(slot.host_publication_signal(), 0);
+        assert_eq!(slot.host_publication_waiters(), 0);
+
+        let seq = slot
+            .publish_settled_advance(512, 4)
+            .unwrap_or_else(|error| panic!("settled advance should publish: {error}"));
+        assert_eq!(seq, 1);
+        assert_eq!(slot.settled_ceiling_tick(), 512);
+        assert_eq!(slot.settled_publication_sequence(), 1);
+        assert_eq!(slot.answered_advance_sequence(), 4);
+        assert_eq!(slot.host_publication_signal(), 1);
+
+        assert_eq!(slot.register_host_publication_waiter(), 1);
+        let wake = slot
+            .signal_host_publication()
+            .unwrap_or_else(|error| panic!("signal with waiter should succeed: {error}"));
+        assert!(matches!(
+            wake,
+            Some(WakeAction::Wake {
+                previous: 1,
+                new: 2,
+                ..
+            })
+        ));
+        assert_eq!(slot.unregister_host_publication_waiter(), 0);
+
+        let snapshot = slot.snapshot();
+        assert_eq!(snapshot.settled_ceiling_tick, 512);
+        assert_eq!(snapshot.settled_publication_sequence, 1);
+        assert_eq!(snapshot.answered_advance_sequence, 4);
+        assert_eq!(snapshot.host_publication_signal, 2);
+        assert_eq!(snapshot.host_publication_waiters, 0);
+        assert!(slot.reserved_bytes_are_zero());
+    }
 }

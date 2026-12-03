@@ -139,6 +139,7 @@ pub fn check_scheduler_liveness(
 pub(super) struct RuntimeSchedulerNode {
     pub(super) id: SchedulerNodeId,
     pub(super) counter: NodeCounter,
+    pub(super) attested_settled_gap: Option<super::settled_attestation::AttestedSettledGap>,
     pub(super) time_mapping: NodeTimeMapping,
     pub(super) last_checkpoint: Option<SchedulerNodeCheckpoint>,
     pub(super) activity: SchedulerNodeActivity,
@@ -152,6 +153,7 @@ impl From<SchedulerScenarioNode> for RuntimeSchedulerNode {
         Self {
             id: node.id,
             counter: node.counter,
+            attested_settled_gap: None,
             time_mapping: NodeTimeMapping::default(),
             last_checkpoint: None,
             activity: node.activity,

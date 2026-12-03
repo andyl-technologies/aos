@@ -591,14 +591,16 @@ fn failed_target_cleanup_after_first_child_rejection_keeps_the_source_unavailabl
     ));
     assert!(!factory.sources.available());
     assert_eq!(observations.finishes.load(Ordering::SeqCst), 1);
-    assert!(linux_process_identity(source_process).is_ok_and(|identity| identity.is_some()));
+    // Poisoned rollback failure reaps the source and releases the guard
+    // instead of leaking them for the daemon process lifetime.
+    assert!(linux_process_identity(source_process).is_ok_and(|identity| identity.is_none()));
     let guard = observations
         .guard_liveness
         .lock()
         .expect("guard liveness registry")
         .as_ref()
         .and_then(Weak::upgrade);
-    assert!(guard.is_some());
+    assert!(guard.is_none());
 }
 
 #[test]
@@ -631,8 +633,8 @@ fn indeterminate_child_failure_quarantines_complete_world_during_sibling_launch(
     assert!(!factory.sources.available());
     assert_eq!(observations.finishes.load(Ordering::SeqCst), 0);
     assert_eq!(observations.quarantines.load(Ordering::SeqCst), 1);
-    assert!(linux_process_identity(first_source_process).is_ok_and(|identity| identity.is_some()));
-    assert!(linux_process_identity(second_source_process).is_ok_and(|identity| identity.is_some()));
+    assert!(linux_process_identity(first_source_process).is_ok_and(|identity| identity.is_none()));
+    assert!(linux_process_identity(second_source_process).is_ok_and(|identity| identity.is_none()));
     let retained_children = observations
         .retained_child_processes
         .lock()
@@ -661,7 +663,7 @@ fn indeterminate_child_failure_quarantines_complete_world_during_sibling_launch(
         .expect("guard liveness registry")
         .as_ref()
         .and_then(Weak::upgrade);
-    assert!(guard.is_some());
+    assert!(guard.is_none());
 }
 
 #[cfg(feature = "destructive-recovery-faults")]

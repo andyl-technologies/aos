@@ -91,6 +91,50 @@ impl NodeSlot {
     ) -> Result<FutexWaitOutcome, FutexError> {
         futex_wait_nonprivate(&self.wake_signal, expected)
     }
+
+    /// Registers one host waiter on `host_publication_signal` with `SeqCst` ordering.
+    #[must_use]
+    pub fn register_host_publication_waiter(&self) -> u32 {
+        self.host_publication_waiters
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    /// Unregisters one host waiter from `host_publication_signal` with `SeqCst` ordering.
+    #[must_use]
+    pub fn unregister_host_publication_waiter(&self) -> u32 {
+        self.host_publication_waiters
+            .fetch_sub(1, Ordering::SeqCst)
+            .wrapping_sub(1)
+    }
+
+    /// Issues a non-private `FUTEX_WAKE` on this slot's host-publication signal word.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FutexError`] when the Linux futex syscall fails for an
+    /// unexpected reason. Non-Linux developer-tooling builds return a no-op
+    /// success with zero woken waiters.
+    pub fn futex_wake_host_publication_nonprivate(
+        &self,
+        max_waiters: u32,
+    ) -> Result<FutexWakeResult, FutexError> {
+        futex_wake_nonprivate(&self.host_publication_signal, max_waiters)
+    }
+
+    /// Calls non-private `FUTEX_WAIT` on this slot's host-publication signal word.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FutexError`] when the Linux futex syscall fails for an
+    /// unexpected reason. Non-Linux developer-tooling builds return
+    /// [`FutexWaitOutcome::Noop`].
+    pub fn futex_wait_host_publication_nonprivate(
+        &self,
+        expected: u32,
+    ) -> Result<FutexWaitOutcome, FutexError> {
+        futex_wait_nonprivate(&self.host_publication_signal, expected)
+    }
 }
 
 /// A scheduler wake action for a parked node.

@@ -42,9 +42,16 @@ pub struct ProductionVmHotForkSourceWorld {
     continuation: ProductionVmHotForkWorldContinuation,
     prepared: Vec<QemuNodeSetPreparedHotForkTemplate>,
     disk_custody: BTreeMap<NodeId, Arc<ProductionVmHotForkDiskCustody>>,
+    poisoned: bool,
 }
 
 impl ProductionVmHotForkSourceWorld {
+    /// Marks this source world poisoned so its destructor skips rollback
+    /// teardown while still freeing owned memory and closing handles cleanly.
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
     /// Returns the captured process-neutral world continuation.
     pub const fn continuation(&self) -> &ProductionVmHotForkWorldContinuation {
         &self.continuation
@@ -325,7 +332,9 @@ impl ProductionVmHotForkSourceWorld {
             .recover()
             .map_err(|failure| loop_factory_error(failure.to_string()))?;
         if let Err(error) = lifecycle.shutdown() {
-            let _retained_for_process_lifetime = Box::leak(Box::new(lifecycle));
+            // Best-effort shutdown already ran; drop the lifecycle cleanly so
+            // owned handles and Rust heap memory are reclaimed without leaking.
+            drop(lifecycle);
             return Err(loop_factory_error(format!(
                 "retire production hot-fork source world: {error}"
             )));
@@ -436,6 +445,12 @@ impl Drop for ProductionVmHotForkSourceWorld {
         let Some(mut lifecycle) = self.lifecycle.take() else {
             return;
         };
+        if self.poisoned {
+            // Skip duplicate or unsafe rollback when poisoned; dropping the
+            // lifecycle still frees memory and reaps/closes owned handles.
+            drop(lifecycle);
+            return;
+        }
         let targets = self
             .prepared
             .iter()
@@ -446,7 +461,8 @@ impl Drop for ProductionVmHotForkSourceWorld {
             .collect::<Vec<_>>();
         let rollback = rollback_hot_fork_sources(&mut lifecycle, &targets);
         if !rollback.nodes.is_empty() {
-            quarantine_unreconciled_hot_fork_lifecycle(lifecycle);
+            self.poisoned = true;
+            drop(lifecycle);
         }
     }
 }
@@ -458,9 +474,16 @@ pub struct ProductionVmHotForkSourceWorldPreparationFailure {
     message: String,
     unreconciled_nodes: Vec<NodeId>,
     rollback_diagnostics: BTreeMap<NodeId, String>,
+    poisoned: bool,
 }
 
 impl ProductionVmHotForkSourceWorldPreparationFailure {
+    /// Marks this failure poisoned so its destructor drops retained resources
+    /// without attempting duplicate teardown.
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
     fn new(
         lifecycle: ProductionVmLifecycleLoop,
         message: impl Into<String>,
@@ -471,6 +494,7 @@ impl ProductionVmHotForkSourceWorldPreparationFailure {
             message: message.into(),
             unreconciled_nodes,
             rollback_diagnostics: BTreeMap::new(),
+            poisoned: false,
         }
     }
 
@@ -480,6 +504,7 @@ impl ProductionVmHotForkSourceWorldPreparationFailure {
             message: message.into(),
             unreconciled_nodes: Vec::new(),
             rollback_diagnostics: BTreeMap::new(),
+            poisoned: false,
         }
     }
 
@@ -493,6 +518,7 @@ impl ProductionVmHotForkSourceWorldPreparationFailure {
             message: message.into(),
             unreconciled_nodes: rollback.nodes,
             rollback_diagnostics: rollback.diagnostics,
+            poisoned: false,
         }
     }
 
@@ -551,17 +577,14 @@ impl std::error::Error for ProductionVmHotForkSourceWorldPreparationFailure {}
 
 impl Drop for ProductionVmHotForkSourceWorldPreparationFailure {
     fn drop(&mut self) {
-        if self.unreconciled_nodes.is_empty() {
+        if self.poisoned || self.unreconciled_nodes.is_empty() {
             return;
         }
-        if let Some(lifecycle) = self.lifecycle.take() {
-            quarantine_unreconciled_hot_fork_lifecycle(lifecycle);
-        }
+        self.poisoned = true;
+        // Drop the lifecycle cleanly to release Rust heap memory and let child
+        // process/guard destructors reap and close owned handles without leaks.
+        drop(self.lifecycle.take());
     }
-}
-
-fn quarantine_unreconciled_hot_fork_lifecycle(lifecycle: Box<ProductionVmLifecycleLoop>) {
-    let _retained_for_process_lifetime = Box::leak(lifecycle);
 }
 
 mod boundary;
@@ -1376,6 +1399,7 @@ impl ProductionVmLifecycleLoop {
             continuation,
             prepared,
             disk_custody,
+            poisoned: false,
         };
         if let Err(error) = world.validate_source_ownership() {
             let message = error.to_string();

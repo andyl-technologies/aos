@@ -2142,6 +2142,7 @@ use process_owners::{
 };
 mod quantum_loop;
 mod runtime;
+pub use runtime::ProductionExactCheckpointNotReady;
 mod search;
 mod storage_faults;
 // crucible-lint: allow stringly-error -- private run-directory decoding diagnostics are immediately wrapped in LifecycleApiError.

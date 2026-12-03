@@ -98,6 +98,32 @@ fn reject_fresh_fault_replay_on_restore(
     Ok(())
 }
 
+/// Reports whether multiple live nodes share mutable production fault or
+/// storage coordinators that must not race across OS worker threads.
+pub(super) fn shared_multi_node_fault_coordinators_active(
+    live_node_count: usize,
+    block_bindings: &BTreeMap<NodeId, storage_faults::ProductionBlockBinding>,
+    ninep_bindings: &BTreeMap<NodeId, storage_faults::ProductionNinepBinding>,
+    node_service_states: &BTreeMap<NodeId, ProductionNodeServiceState>,
+    topology: &crucible_engine::model::WorldFaultTopology,
+) -> bool {
+    if live_node_count <= 1 {
+        return false;
+    }
+    if !topology.storage_arrays.is_empty() {
+        return true;
+    }
+    let live_coordinated_nodes = block_bindings
+        .keys()
+        .chain(ninep_bindings.keys())
+        .filter(|node| {
+            node_service_states.get(*node) != Some(&ProductionNodeServiceState::PermanentlyFailed)
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
+    live_coordinated_nodes > 1
+}
+
 pub(super) fn build_production_vm_lifecycle_loop_with_restore(
     scenario: &ScenarioDef,
     source: &ScenarioDefForm,
@@ -478,6 +504,7 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
         .with_completion_timeout(config.completion_timeout)
         .with_unbounded_advance_completion(config.unbounded_advance_completion)
         .with_console_capture()
+        .with_guest_derived_code_buffer()
         .with_process_generation(generation)
         .with_fault_resource_limits(source.plan().fault_signals().resource_limits());
         if campaign_marker_parking {

@@ -171,7 +171,7 @@ Every binary form starts with a NUL-terminated magic:
 | Plan | `crucible.plan.v6\0` |
 | Properties | `crucible.properties.v2\0` |
 | Seed | `crucible.seed.v1\0` |
-| Schedule | `crucible.schedule.v4\0` |
+| Schedule | `crucible.schedule.v5\0` |
 | Reproduction artifact | `crucible.reproduction-artifact.v9\0` |
 
 ## World

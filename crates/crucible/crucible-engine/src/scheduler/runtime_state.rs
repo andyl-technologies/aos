@@ -381,11 +381,16 @@ impl WorldNetworkLinkRuntime {
         frame: &crucible_device::Frame,
         policy: crucible_device::PastDeliveryPolicy,
     ) -> Result<crate::LinkEmitDecisionRecord, crucible_device::DeviceError> {
-        crate::device::emit_link_frame_with_recorded_stream_at_position(
+        // A directed link has one producer, so the frame id it stamped is
+        // that producer's own sequence and names the frame's draws.
+        crate::device::emit_link_frame_with_keyed_draws(
             seed,
-            &self.rng_stream,
-            &self.fault_id,
-            rng_position,
+            crate::LinkFrameDrawSite {
+                stream: &self.rng_stream,
+                direction: self.direction,
+                producer_sequence: u64::from(frame.frame_id),
+                rng_position,
+            },
             &mut self.link,
             frame,
             policy,
@@ -399,10 +404,14 @@ impl WorldNetworkLinkRuntime {
         draws: crucible_device::FrameDraws,
         policy: crucible_device::PastDeliveryPolicy,
     ) -> Result<crate::LinkEmitDecisionRecord, crucible_device::DeviceError> {
+        // The injected draws replace the seeded ones at the same addresses.
         crate::device::emit_link_frame_with_injected_draws_at_position(
-            &self.rng_stream,
-            &self.fault_id,
-            rng_position,
+            crate::LinkFrameDrawSite {
+                stream: &self.rng_stream,
+                direction: self.direction,
+                producer_sequence: u64::from(frame.frame_id),
+                rng_position,
+            },
             &mut self.link,
             frame,
             draws,

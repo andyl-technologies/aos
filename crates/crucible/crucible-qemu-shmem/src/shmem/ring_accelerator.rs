@@ -128,9 +128,10 @@ pub struct AcceleratorEntry {
     flags: u16,
     data_len: u32,
     service_units: u64,
+    submit_icount: u64,
     output_capacity: u32,
     data: [u8; ACCELERATOR_ENTRY_DATA_BYTES],
-    _reserved: [u8; 52],
+    _reserved: [u8; 44],
 }
 
 impl Default for AcceleratorEntry {
@@ -147,9 +148,10 @@ impl Default for AcceleratorEntry {
             flags: 0,
             data_len: 0,
             service_units: 0,
+            submit_icount: 0,
             output_capacity: 0,
             data: [0; ACCELERATOR_ENTRY_DATA_BYTES],
-            _reserved: [0; 52],
+            _reserved: [0; 44],
         }
     }
 }
@@ -188,6 +190,9 @@ pub const ACCELERATOR_ENTRY_DATA_LEN_OFFSET: usize =
 /// Byte offset of deterministic service units.
 pub const ACCELERATOR_ENTRY_SERVICE_UNITS_OFFSET: usize =
     core::mem::offset_of!(AcceleratorEntry, service_units);
+/// Byte offset of the guest instruction count when the request was submitted.
+pub const ACCELERATOR_ENTRY_SUBMIT_ICOUNT_OFFSET: usize =
+    core::mem::offset_of!(AcceleratorEntry, submit_icount);
 /// Byte offset of the maximum result bytes accepted by the submitter.
 pub const ACCELERATOR_ENTRY_OUTPUT_CAPACITY_OFFSET: usize =
     core::mem::offset_of!(AcceleratorEntry, output_capacity);
@@ -201,8 +206,10 @@ const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, sequence) == 0);
 const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, generation) == 8);
 const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, device_id) == 16);
 const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, class) == 48);
-const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, output_capacity) == 72);
-const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, data) == 76);
+const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, service_units) == 64);
+const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, submit_icount) == 72);
+const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, output_capacity) == 80);
+const _: () = assert!(core::mem::offset_of!(AcceleratorEntry, data) == 84);
 const _: () = assert!(ACCELERATOR_ENTRY_SIZE == 4_736);
 const _: () = assert!(ACCELERATOR_ENTRY_ALIGN == 64);
 
@@ -226,6 +233,7 @@ impl AcceleratorEntry {
         status: u16,
         completion: bool,
         service_units: u64,
+        submit_icount: u64,
         output_capacity: u32,
         data: &[u8],
     ) -> Result<Self, AcceleratorEntryError> {
@@ -263,6 +271,7 @@ impl AcceleratorEntry {
                 }
             })?,
             service_units,
+            submit_icount,
             output_capacity,
             ..Self::default()
         };
@@ -289,6 +298,7 @@ impl AcceleratorEntry {
         job_kind: u16,
         queue_id: u16,
         service_units: u64,
+        submit_icount: u64,
         output_capacity: u32,
     ) -> Result<Self, AcceleratorEntryError> {
         let mut entry = Self::new(
@@ -301,6 +311,7 @@ impl AcceleratorEntry {
             0,
             false,
             service_units,
+            submit_icount,
             output_capacity,
             &[],
         )?;
@@ -356,6 +367,12 @@ impl AcceleratorEntry {
         self.service_units
     }
 
+    /// Returns the guest instruction count recorded when the request was submitted.
+    #[must_use]
+    pub const fn submit_icount(self) -> u64 {
+        self.submit_icount
+    }
+
     /// Returns the maximum completion payload accepted by the guest request.
     #[must_use]
     pub const fn output_capacity(self) -> u32 {
@@ -403,7 +420,7 @@ impl AcceleratorEntry {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, AcceleratorEntryError> {
         self.validate_ref()?;
         let data = self.data()?;
-        let mut bytes = Vec::with_capacity(78 + data.len());
+        let mut bytes = Vec::with_capacity(112 + data.len());
         bytes.extend_from_slice(b"crucible.accelerator-entry.v1\0");
         bytes.extend_from_slice(&self.sequence.to_le_bytes());
         bytes.extend_from_slice(&self.generation.to_le_bytes());
@@ -414,6 +431,7 @@ impl AcceleratorEntry {
         bytes.extend_from_slice(&self.status.to_le_bytes());
         bytes.extend_from_slice(&self.flags.to_le_bytes());
         bytes.extend_from_slice(&self.service_units.to_le_bytes());
+        bytes.extend_from_slice(&self.submit_icount.to_le_bytes());
         bytes.extend_from_slice(&self.output_capacity.to_le_bytes());
         bytes.extend_from_slice(&self.data_len.to_le_bytes());
         bytes.extend_from_slice(data);
@@ -431,7 +449,7 @@ impl AcceleratorEntry {
         let payload = bytes
             .strip_prefix(MAGIC)
             .ok_or(AcceleratorEntryError::CanonicalDecode)?;
-        const FIXED: usize = 8 + 8 + 32 + 2 + 2 + 2 + 2 + 2 + 8 + 4 + 4;
+        const FIXED: usize = 8 + 8 + 32 + 2 + 2 + 2 + 2 + 2 + 8 + 8 + 4 + 4;
         if payload.len() < FIXED {
             return Err(AcceleratorEntryError::CanonicalDecode);
         }
@@ -485,6 +503,11 @@ impl AcceleratorEntry {
                 .and_then(|field| field.try_into().ok())
                 .ok_or(AcceleratorEntryError::CanonicalDecode)?,
         );
+        let submit_icount = u64::from_le_bytes(
+            take(8)
+                .and_then(|field| field.try_into().ok())
+                .ok_or(AcceleratorEntryError::CanonicalDecode)?,
+        );
         let output_capacity = u32::from_le_bytes(
             take(4)
                 .and_then(|field| field.try_into().ok())
@@ -519,6 +542,7 @@ impl AcceleratorEntry {
                 job_kind,
                 queue_id,
                 service_units,
+                submit_icount,
                 output_capacity,
             )?
         } else if flags <= 1 {
@@ -532,6 +556,7 @@ impl AcceleratorEntry {
                 status,
                 flags == 1,
                 service_units,
+                submit_icount,
                 output_capacity,
                 data,
             )?
@@ -624,11 +649,17 @@ mod tests {
             0,
             false,
             4,
+            512,
             4,
             &[1, 2, 3, 4],
         )
         .unwrap_or_else(|error| panic!("entry should build: {error}"));
+        assert_eq!(entry.submit_icount(), 512);
         assert_eq!(entry.data(), Ok(&[1, 2, 3, 4][..]));
+        let encoded = entry
+            .canonical_bytes()
+            .unwrap_or_else(|error| panic!("entry should encode: {error}"));
+        assert_eq!(AcceleratorEntry::from_canonical_bytes(&encoded), Ok(entry));
         let mut malformed = entry;
         malformed.data[4] = 1;
         assert_eq!(
@@ -640,12 +671,20 @@ mod tests {
     #[test]
     fn cancellation_repeats_a_canonical_job_envelope_without_payload() {
         let cancellation =
-            AcceleratorEntry::cancellation(7, 8, [9; 32], AcceleratorClass::Tpu, 1, 0, 12, 64)
+            AcceleratorEntry::cancellation(7, 8, [9; 32], AcceleratorClass::Tpu, 1, 0, 12, 700, 64)
                 .unwrap_or_else(|error| panic!("cancellation should build: {error}"));
         assert!(cancellation.is_cancellation());
         assert!(!cancellation.is_completion());
+        assert_eq!(cancellation.submit_icount(), 700);
         assert_eq!(cancellation.data(), Ok(&[][..]));
         assert_eq!(cancellation.output_capacity(), 64);
+        let encoded = cancellation
+            .canonical_bytes()
+            .unwrap_or_else(|error| panic!("cancellation should encode: {error}"));
+        assert_eq!(
+            AcceleratorEntry::from_canonical_bytes(&encoded),
+            Ok(cancellation)
+        );
     }
 
     #[test]
@@ -669,6 +708,7 @@ mod tests {
             0,
             false,
             1_000,
+            100,
             4,
             &[1, 0, 2, 0, 1, 0, 2, 3, 4, 5],
         )
@@ -683,6 +723,7 @@ mod tests {
             0,
             false,
             1_000,
+            200,
             4,
             &[1, 0, 2, 0, 1, 0, 2, 3, 4, 5],
         )

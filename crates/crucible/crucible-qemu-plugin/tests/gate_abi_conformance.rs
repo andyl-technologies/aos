@@ -18,7 +18,7 @@ use crucible_qemu_shmem::{ABI_VERSION, NODE_SLOT_SIZE, REGION_MAGIC};
 #[test]
 fn plugin_links_expected_protocol_and_shmem_abi_versions() {
     assert_eq!(CONTROL_PROTOCOL_VERSION, 3);
-    assert_eq!(ABI_VERSION, 30);
+    assert_eq!(ABI_VERSION, 31);
     assert_eq!(NODE_SLOT_SIZE, 256);
     assert_eq!(&REGION_MAGIC.to_le_bytes(), b"CRUCSHM1");
 }

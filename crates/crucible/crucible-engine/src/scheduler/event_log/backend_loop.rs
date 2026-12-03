@@ -6,6 +6,7 @@ use crate::BackendEffect;
 mod admission;
 mod backend_shutdown;
 mod cap_boundary;
+mod custody_release;
 mod device_group;
 mod dispatch_boundary;
 mod fixed_input;
@@ -646,10 +647,11 @@ where
             if network_outputs.is_empty() {
                 continue;
             }
-            appends.extend(self.network_output_interceptor.intercept_network_outputs(
+            appends.extend(admission::intercept_at_release_times(
+                &mut self.network_output_interceptor,
                 &mut self.loop_impl,
                 &mut self.backend,
-                frontier,
+                &self.frozen_network_output_times,
                 &mut self.pending_network_outputs,
                 &mut network_outputs,
             )?);

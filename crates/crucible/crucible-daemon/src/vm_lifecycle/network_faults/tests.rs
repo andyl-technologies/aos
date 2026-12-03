@@ -29,19 +29,19 @@ fn production_fault_cursor_sequences_only_within_one_coordinate() {
 fn production_journal_sequence_never_reuses_an_a_b_a_coordinate() {
     let mut cursor = ProductionFaultEvaluationCursor::default();
     let first = cursor
-        .next_sequence(10)
+        .next_sequence(100)
         .unwrap_or_else(|error| panic!("{error}"));
     let second = cursor
-        .next_sequence(20)
+        .next_sequence(150)
         .unwrap_or_else(|error| panic!("{error}"));
     let third = cursor
-        .next_sequence(10)
+        .next_sequence(100)
         .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!((first.same_coordinate, first.journal), (0, 0));
     assert_eq!((second.same_coordinate, second.journal), (0, 1));
-    assert_eq!((third.same_coordinate, third.journal), (0, 2));
-    assert_eq!(cursor.coordinate, Some(10));
-    assert_eq!(cursor.coordinate_sequence, 0);
+    assert_eq!((third.same_coordinate, third.journal), (1, 2));
+    assert_eq!(cursor.last_coordinate(), Some(100));
+    assert_eq!(cursor.last_coordinate_sequence(), 1);
     assert_eq!(cursor.journal_sequence, 3);
 }
 use crucible_engine::model::{
@@ -1316,6 +1316,7 @@ fn shared_medium_checkpoint_joins_pending_frames_and_hashes_every_reservation_fi
         semantic_version: NETWORK_ADAPTER_CHECKPOINT_VERSION,
         coordinate: Some(30),
         coordinate_sequence: 1,
+        per_coordinate_sequence: BTreeMap::from([(30, 1)]),
         journal_sequence: 2,
         observations: super::storage_faults::ProductionFaultObservationJournal::default(),
         effect_state: state.clone(),

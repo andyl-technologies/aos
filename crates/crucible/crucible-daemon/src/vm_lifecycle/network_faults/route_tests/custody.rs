@@ -558,6 +558,7 @@ fn custody_checkpoint_rejects_broken_contact_graph_joins() {
                 semantic_version: NETWORK_ADAPTER_CHECKPOINT_VERSION,
                 coordinate: Some(release),
                 coordinate_sequence: 0,
+                per_coordinate_sequence: BTreeMap::from([(release, 0)]),
                 journal_sequence: 1,
                 observations:
                     super::super::storage_faults::ProductionFaultObservationJournal::default(),
@@ -584,6 +585,7 @@ fn custody_checkpoint_rejects_broken_contact_graph_joins() {
                 semantic_version: NETWORK_ADAPTER_CHECKPOINT_VERSION,
                 coordinate: Some(release),
                 coordinate_sequence: 0,
+                per_coordinate_sequence: BTreeMap::from([(release, 0)]),
                 journal_sequence: 1,
                 observations:
                     super::super::storage_faults::ProductionFaultObservationJournal::default(),
@@ -611,6 +613,7 @@ fn custody_checkpoint_rejects_broken_contact_graph_joins() {
                 semantic_version: NETWORK_ADAPTER_CHECKPOINT_VERSION,
                 coordinate: Some(release),
                 coordinate_sequence: 0,
+                per_coordinate_sequence: BTreeMap::from([(release, 0)]),
                 journal_sequence: 1,
                 observations:
                     super::super::storage_faults::ProductionFaultObservationJournal::default(),
@@ -654,6 +657,7 @@ fn custody_checkpoint_rejects_broken_contact_graph_joins() {
                 semantic_version: NETWORK_ADAPTER_CHECKPOINT_VERSION,
                 coordinate: Some(release),
                 coordinate_sequence: 0,
+                per_coordinate_sequence: BTreeMap::from([(release, 0)]),
                 journal_sequence: 1,
                 observations:
                     super::super::storage_faults::ProductionFaultObservationJournal::default(),

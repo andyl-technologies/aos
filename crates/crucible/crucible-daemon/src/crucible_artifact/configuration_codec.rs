@@ -304,7 +304,7 @@ fn decode_crucible_configuration_artifact_structural(
         artifact.payload_schema(),
         CRUCIBLE_CONFIGURATION_PAYLOAD_SCHEMA_V4,
     )?;
-    if !artifact.payload().starts_with(CRUCIBLE_SCHEDULE_V4_MAGIC) {
+    if !artifact.payload().starts_with(CRUCIBLE_SCHEDULE_V5_MAGIC) {
         return Err(CrucibleArtifactError::UnsupportedScheduleEncoding);
     }
     let schedule = Schedule::from_compact_binary(artifact.payload()).map_err(|source| {

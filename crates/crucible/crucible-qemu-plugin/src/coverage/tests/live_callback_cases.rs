@@ -189,10 +189,17 @@ fn paused_restore_resets_scoreboard_map_and_setup_ring_before_reemission() {
     );
     assert_eq!(CALLBACK_MODEL_SEEN_VALUE.load(Ordering::SeqCst), 0);
     assert_eq!(
-        reset_live_coverage_for_restore(8),
+        reset_live_coverage_for_restore(7),
         Err(CoverageError::RestoreGenerationReused {
             applied: 7,
-            requested: 8,
+            requested: 7,
+        })
+    );
+    assert_eq!(
+        reset_live_coverage_for_restore(6),
+        Err(CoverageError::RestoreGenerationReused {
+            applied: 7,
+            requested: 6,
         })
     );
 
@@ -203,6 +210,76 @@ fn paused_restore_resets_scoreboard_map_and_setup_ring_before_reemission() {
     assert_eq!(observations[0].current_icount(), 900);
     assert_eq!(observations[0].guest_pc(), 0x4010);
     assert!(observations[0].was_new());
+}
+
+#[test]
+fn coverage_restore_accepts_strictly_monotonic_sequential_generations() {
+    let _callback_model_guard = crate::runtime::isolate_coverage_callback_model_for_test();
+    CALLBACK_MODEL_TRANSLATION_CALLBACK.store(0, Ordering::SeqCst);
+    CALLBACK_MODEL_EXEC_CALLBACK.store(0, Ordering::SeqCst);
+    CALLBACK_MODEL_ICOUNT.store(10, Ordering::SeqCst);
+    CALLBACK_MODEL_SCOREBOARD_SET_CALLS.store(0, Ordering::SeqCst);
+    let callback = coverage_callback(PluginCoverage::new(PluginSwitch::On, 16));
+    let coverage_header = RingHeader::new();
+    let mut coverage_entries = vec![CoverageEntry::default(); 16];
+    let output = callback_model_shmem_producer(&coverage_header, &mut coverage_entries);
+    let mut owner = LiveBasicBlockCoverage::register(
+        0xC0DE,
+        callback,
+        callback_model_apis(),
+        output,
+        Arc::new(LiveCallbackQuiescence::new()),
+    )
+    .unwrap_or_else(|error| panic!("coverage callback model should register: {error}"));
+
+    let translate_address = CALLBACK_MODEL_TRANSLATION_CALLBACK.load(Ordering::SeqCst);
+    let translate =
+        // SAFETY: the registration stub stored this exact translation callback ABI.
+        unsafe { std::mem::transmute::<usize, QemuVcpuTbTransCbFn>(translate_address) };
+    let mut tb = TestTb {
+        guest_pc: 0x4010,
+        insns: vec![TestInsn { size: 4 }],
+    };
+    translate(
+        std::ptr::from_mut(&mut tb).cast::<QemuPluginTb>(),
+        CALLBACK_MODEL_TRANSLATION_USERDATA.load(Ordering::SeqCst) as *mut c_void,
+    );
+    let execute_address = CALLBACK_MODEL_EXEC_CALLBACK.load(Ordering::SeqCst);
+    let execute =
+        // SAFETY: translation registered this exact execution callback ABI.
+        unsafe { std::mem::transmute::<usize, QemuVcpuTbExecCbFn>(execute_address) };
+    let userdata = CALLBACK_MODEL_EXEC_USERDATA.load(Ordering::SeqCst);
+
+    for generation in 1_u32..=3 {
+        reset_live_coverage_for_restore(generation).unwrap_or_else(|error| {
+            panic!("coverage reset for generation {generation} should succeed: {error}")
+        });
+        assert!(owner.map_entries().iter().all(|entry| *entry == 0));
+
+        let icount = u64::from(generation) * 100;
+        CALLBACK_MODEL_ICOUNT.store(icount, Ordering::SeqCst);
+        execute(1, userdata as *mut c_void);
+        let observations = owner.drain_observations();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].current_icount(), icount);
+        assert_eq!(observations[0].guest_pc(), 0x4010);
+        assert!(observations[0].was_new());
+    }
+
+    assert_eq!(
+        reset_live_coverage_for_restore(3),
+        Err(CoverageError::RestoreGenerationReused {
+            applied: 3,
+            requested: 3,
+        })
+    );
+    assert_eq!(
+        reset_live_coverage_for_restore(2),
+        Err(CoverageError::RestoreGenerationReused {
+            applied: 3,
+            requested: 2,
+        })
+    );
 }
 
 #[test]

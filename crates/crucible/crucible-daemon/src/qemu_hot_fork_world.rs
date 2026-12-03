@@ -262,6 +262,7 @@ where
     expected: BTreeMap<NodeId, ExpectedWorldSource>,
     children: BTreeMap<NodeId, C>,
     published: bool,
+    poisoned: bool,
 }
 
 impl<C> QemuHotForkWorldAssembly<C>
@@ -292,6 +293,7 @@ where
             expected,
             children: BTreeMap::new(),
             published: false,
+            poisoned: false,
         }
     }
 
@@ -314,10 +316,16 @@ where
     }
 
     pub(crate) fn quarantine(&mut self) {
+        if self.poisoned {
+            return;
+        }
+        self.poisoned = true;
         let children = std::mem::take(&mut self.children);
         for (_node, mut child) in children {
+            // `quarantine()` marks the child's reconciliation phase as
+            // `Quarantined` so dropping it skips duplicate teardown while
+            // freeing memory and closing owned handles cleanly.
             child.quarantine();
-            std::mem::forget(child);
         }
     }
 
@@ -412,7 +420,7 @@ where
     C: QemuHotForkWorldChild,
 {
     fn drop(&mut self) {
-        if self.published {
+        if self.published || self.poisoned {
             return;
         }
         self.quarantine();
@@ -439,8 +447,10 @@ where
 {
     pub(crate) fn quarantine(self) {
         for (_node, mut child) in self.children {
+            // `quarantine()` marks the child's reconciliation phase as
+            // `Quarantined` so dropping it skips duplicate teardown while
+            // freeing memory and closing owned handles cleanly.
             child.quarantine();
-            std::mem::forget(child);
         }
     }
 }
@@ -648,6 +658,7 @@ mod tests {
             ]),
             children: BTreeMap::new(),
             published: false,
+            poisoned: false,
         };
         assembly
             .admit_child(
