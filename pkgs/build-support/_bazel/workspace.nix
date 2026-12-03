@@ -11,7 +11,7 @@
   extraFiles ? [],
   toolchains ? defaultToolchains,
   repositories ? defaultRepositories,
-  jobs ? 4,
+  jobs ? null,
   analysisTargets ? ["//tools/bazel/tests/fixture:rust_app" "//tools/bazel/tests/fixture:cpp_app"],
 }: let
   rootString = toString root;

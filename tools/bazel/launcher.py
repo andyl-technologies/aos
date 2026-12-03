@@ -50,6 +50,77 @@ def shadow_workspace(source, output_base, lock):
     return destination
 
 
+def resolve_jobs(config, host_env=None):
+    """Selects Bazel job concurrency from config, NIX_BUILD_CORES, or host CPUs."""
+    configured = config.get("jobs")
+    if configured is not None:
+        if isinstance(configured, bool) or not isinstance(configured, int) or configured < 1:
+            raise ValueError(f"configured jobs must be a positive integer, got {configured!r}")
+        return configured
+
+    env = os.environ if host_env is None else host_env
+    raw_nix_cores = env.get("NIX_BUILD_CORES", "").strip()
+    if raw_nix_cores:
+        try:
+            nix_cores = int(raw_nix_cores)
+        except ValueError:
+            nix_cores = 0
+        if nix_cores > 0:
+            return nix_cores
+
+    # Nix uses NIX_BUILD_CORES=0 (or unset) to request all available CPUs.
+    return os.cpu_count() or 1
+
+
+def resolve_jvm_heap_mib(meminfo_path=Path("/proc/meminfo")):
+    """Sizes the Bazel JVM heap to ~25% of host RAM, clamped to [2 GiB, 16 GiB]."""
+    try:
+        for line in meminfo_path.read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                total_kib = int(line.split()[1])
+                total_mib = total_kib // 1024
+                return max(2048, min(total_mib // 4, 16384))
+    except (OSError, ValueError, IndexError):
+        pass
+    return 4096
+
+
+def resolve_jvm_processors(effective_jobs):
+    """Bounds JVM processor count to avoid excessive GC threads on very wide hosts."""
+    return max(1, min(effective_jobs, 64))
+
+
+def has_explicit_jobs_flag(bazel_arguments):
+    """Returns True when the caller already passed --jobs or -j."""
+    for argument in bazel_arguments:
+        if argument in {"--jobs", "-j"} or argument.startswith("--jobs="):
+            return True
+        if argument.startswith("-j") and len(argument) > 2 and argument[2:].isdigit():
+            return True
+    return False
+
+
+def has_explicit_memory_resource_flag(bazel_arguments):
+    """Returns True when the caller explicitly configured local memory resources."""
+    for index, argument in enumerate(bazel_arguments):
+        if argument.startswith("--local_resources=memory="):
+            return True
+        if argument == "--local_resources" and index + 1 < len(bazel_arguments):
+            if bazel_arguments[index + 1].startswith("memory="):
+                return True
+    return False
+
+
+def has_explicit_sandbox_delete_threads_flag(bazel_arguments):
+    """Returns True when the caller explicitly configured async sandbox tree deletion."""
+    for argument in bazel_arguments:
+        if argument == "--experimental_sandbox_async_tree_delete_idle_threads":
+            return True
+        if argument.startswith("--experimental_sandbox_async_tree_delete_idle_threads="):
+            return True
+    return False
+
+
 def server_usage(output_base):
     """Samples the private JVM separately from the waited command-line client."""
     try:
@@ -164,6 +235,18 @@ def main():
     if any(argument.startswith(forbidden) for argument in bazel_arguments):
         parser.error("toolchain/environment overrides and remote services are not supported")
 
+    # Resolve host parallelism before constructing the sanitized Bazel env so
+    # NIX_BUILD_CORES never leaks into action/repository cache keys.
+    try:
+        effective_jobs = resolve_jobs(config)
+    except ValueError as error:
+        parser.error(str(error))
+    jvm_heap_mib = resolve_jvm_heap_mib()
+    jvm_processors = resolve_jvm_processors(effective_jobs)
+    explicit_jobs = has_explicit_jobs_flag(bazel_arguments)
+    explicit_memory_resource = has_explicit_memory_resource_flag(bazel_arguments)
+    explicit_sandbox_delete_threads = has_explicit_sandbox_delete_threads_flag(bazel_arguments)
+
     output_base = options.output_base.resolve()
     output_base.mkdir(parents=True, exist_ok=True)
     # Serialize shadow-tree updates as well as Bazel itself. A lock beside the
@@ -264,13 +347,21 @@ def main():
             "--host_action_env=SOURCE_DATE_EPOCH=1",
             "--test_output=errors",
             f"--shell_executable={config['bash']}",
-            f"--jobs={config['jobs']}",
-            "--local_resources=memory=2048",
             *remote_flags,
         ])
+        if not explicit_jobs:
+            policy.extend([
+                f"--jobs={effective_jobs}",
+                f"--local_resources=cpu={effective_jobs}",
+            ])
+        if not explicit_memory_resource:
+            policy.append("--local_resources=memory=HOST_RAM*.75")
+        if not explicit_sandbox_delete_threads:
+            policy.append("--experimental_sandbox_async_tree_delete_idle_threads=auto")
         policy.append(f"--disk_cache={options.cache.resolve()}" if options.cache else "--disk_cache=")
         if "rules_rust" in config["modules"]:
             policy.extend([
+                "--@rules_rust//rust/settings:pipelined_compilation=true",
                 "--@rules_rust//rust/settings:clippy.toml=//tools/bazel/rules:clippy.toml",
                 "--@rules_rust//rust/settings:rustfmt.toml=//tools/bazel/rules:rustfmt.toml",
             ])
@@ -294,8 +385,8 @@ def main():
         [config["bazel"]]
         + (["--batch"] if batch else [f"--max_idle_secs={options.server_idle_seconds}"])
         + [
-            "--host_jvm_args=-Xmx2g",
-            f"--host_jvm_args=-XX:ActiveProcessorCount={config['jobs']}",
+            f"--host_jvm_args=-Xmx{jvm_heap_mib}m",
+            f"--host_jvm_args=-XX:ActiveProcessorCount={jvm_processors}",
             f"--output_base={output_base}",
             f"--output_user_root={output_base / 'user'}",
             f"--server_javabase={config['jdk']}",

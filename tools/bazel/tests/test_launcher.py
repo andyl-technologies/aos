@@ -40,16 +40,25 @@ class LauncherTests(unittest.TestCase):
             "repositories": {"aos_tools": "/declared/toolchains"},
         }))
 
-    def invoke(self, arguments, options=()):
+    def invoke(self, arguments, options=(), extra_env=None, unset_env=()):
         environment = dict(os.environ) | {
             "RUSTFLAGS": "ambient flags", "LD_LIBRARY_PATH": "/ambient/libraries",
             "CARGO_HOME": "/ambient/cargo", "EXAMPLE_CREDENTIAL": "private",
         }
+        for name in unset_env:
+            environment.pop(name, None)
+        if extra_env:
+            environment.update(extra_env)
         return subprocess.run([
             sys.executable, str(LAUNCHER), "--config", str(self.config),
             "--workspace", str(self.root), "--output-base", str(self.root / "output"),
             *options, "--", *arguments,
         ], env=environment, capture_output=True, text=True)
+
+    def write_config(self, **overrides):
+        data = json.loads(self.config.read_text())
+        data.update(overrides)
+        self.config.write_text(json.dumps(data))
 
     def test_uncached_build_is_isolated_and_cannot_enable_downloads(self):
         result = self.invoke(["build", "//:example", "--repository_disable_download=false"])
@@ -84,8 +93,73 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("--nocache_test_results", arguments)
         self.assertIn("--sandbox_default_allow_network=false", arguments)
         self.assertIn("--override_repository=aos_tools=/declared/toolchains", arguments)
+        self.assertIn("--@rules_rust//rust/settings:pipelined_compilation=true", arguments)
         self.assertIn("--@rules_rust//rust/settings:clippy.toml=//tools/bazel/rules:clippy.toml", arguments)
         self.assertIn("--@rules_rust//rust/settings:rustfmt.toml=//tools/bazel/rules:rustfmt.toml", arguments)
+        self.assertNotIn("--local_resources=memory=2048", arguments)
+        self.assertIn("--local_resources=memory=HOST_RAM*.75", arguments)
+        self.assertIn("--experimental_sandbox_async_tree_delete_idle_threads=auto", arguments)
+        self.assertIn("--jobs=2", arguments)
+        self.assertIn("--local_resources=cpu=2", arguments)
+        self.assertIn("--host_jvm_args=-XX:ActiveProcessorCount=2", arguments)
+        jvm_heap_flags = [arg for arg in arguments if arg.startswith("--host_jvm_args=-Xmx")]
+        self.assertEqual(len(jvm_heap_flags), 1)
+        self.assertTrue(jvm_heap_flags[0].endswith("m"))
+        heap_mib = int(jvm_heap_flags[0].removeprefix("--host_jvm_args=-Xmx").removesuffix("m"))
+        self.assertGreaterEqual(heap_mib, 2048)
+        self.assertLessEqual(heap_mib, 16384)
+
+    def test_dynamic_jobs_respects_nix_build_cores_without_leaking_to_env(self):
+        self.write_config(jobs=None)
+
+        result = self.invoke(["build", "//:example"], extra_env={"NIX_BUILD_CORES": "24"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        invocation = json.loads(self.capture.read_text())
+        self.assertNotIn("NIX_BUILD_CORES", invocation["env"])
+        args = invocation["args"]
+        self.assertIn("--jobs=24", args)
+        self.assertIn("--local_resources=cpu=24", args)
+        self.assertIn("--host_jvm_args=-XX:ActiveProcessorCount=24", args)
+        self.assertNotIn("--local_resources=memory=2048", args)
+        self.assertIn("--local_resources=memory=HOST_RAM*.75", args)
+
+        # NIX_BUILD_CORES=0 and unset both fall back to all host CPUs uncapped.
+        expected_cpus = os.cpu_count() or 1
+        expected_jvm_procs = max(1, min(expected_cpus, 64))
+        for env_case in ({"NIX_BUILD_CORES": "0"}, {}):
+            with self.subTest(env_case=env_case):
+                result = self.invoke(
+                    ["build", "//:example"],
+                    extra_env=env_case,
+                    unset_env=("NIX_BUILD_CORES",) if not env_case else (),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                invocation = json.loads(self.capture.read_text())
+                self.assertNotIn("NIX_BUILD_CORES", invocation["env"])
+                args = invocation["args"]
+                self.assertIn(f"--jobs={expected_cpus}", args)
+                self.assertIn(f"--local_resources=cpu={expected_cpus}", args)
+                self.assertIn(f"--host_jvm_args=-XX:ActiveProcessorCount={expected_jvm_procs}", args)
+
+    def test_explicit_caller_jobs_flag_is_not_overridden(self):
+        self.write_config(jobs=None)
+
+        for flag in (["--jobs=8"], ["-j", "8"], ["-j8"]):
+            with self.subTest(flag=flag):
+                result = self.invoke(["build", *flag, "//:example"], extra_env={"NIX_BUILD_CORES": "24"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = json.loads(self.capture.read_text())["args"]
+                self.assertNotIn("--jobs=24", args)
+                self.assertNotIn("--local_resources=cpu=24", args)
+
+        result = self.invoke(
+            ["build", "--experimental_sandbox_async_tree_delete_idle_threads=8", "//:example"],
+            extra_env={"NIX_BUILD_CORES": "24"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads(self.capture.read_text())["args"]
+        self.assertNotIn("--experimental_sandbox_async_tree_delete_idle_threads=auto", args)
+        self.assertIn("--experimental_sandbox_async_tree_delete_idle_threads=8", args)
 
     def test_nix_sandbox_reuses_network_namespace_while_blocking_host_tools(self):
         result = self.invoke(["build", "//:example"], ["--nix-sandbox"])

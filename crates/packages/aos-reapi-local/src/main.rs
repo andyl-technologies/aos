@@ -22,9 +22,9 @@ struct Cli {
     #[arg(long)]
     enable_execution: bool,
 
-    /// Maximum concurrent local execution actions.
-    #[arg(long, default_value_t = 4)]
-    jobs: usize,
+    /// Maximum concurrent local execution actions (defaults to available CPUs).
+    #[arg(long)]
+    jobs: Option<usize>,
 
     /// Optional soft cache size cap in GiB.
     #[arg(long)]
@@ -54,11 +54,19 @@ async fn main() -> ExitCode {
         .max_size_gib
         .map(|gib| gib.saturating_mul(1024 * 1024 * 1024));
 
+    let default_jobs = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let jobs = match cli.jobs {
+        Some(0) | None => default_jobs,
+        Some(count) => count,
+    };
+
     let config = ServerConfig {
         socket_path: cli.socket,
         cache_dir: cli.cache_dir,
         enable_execution: cli.enable_execution,
-        jobs: cli.jobs,
+        jobs,
         max_size_bytes,
         socket_mode,
     };
