@@ -6,7 +6,7 @@ no host tools.
 First-party Linux Rust packages (the `aos`/`apm`/`apr` CLIs, `accache`,
 `aos-reapi-local`, native activation and runtime providers, Hub services and
 WebAssembly distributions, and the Crucible packages) are built through the
-first-party Bazel workspace (`mkAosBazelFirstPartyPackage`; see
+first-party Bazel workspace (`mkAosBazelPackage`; see
 [bazel-workspace.md](bazel-workspace.md)). Third-party Rust packages, Darwin
 cross-compilation fallbacks (`aos` and `aos-hub`), and Cargo/nextest test
 suites use the Cargo builders documented below, where third-party dependencies

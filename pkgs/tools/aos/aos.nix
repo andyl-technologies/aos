@@ -2,7 +2,7 @@
 {
   lib,
   mkDerivation,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   mkAosCargoPackage,
   mkCargoArtifacts,
   mkCargoDummySource,
@@ -702,7 +702,7 @@
       ''
     }
   '';
-  aosBazelPackage = mkAosBazelFirstPartyPackage {
+  aosBazelPackage = mkAosBazelPackage {
     platformSupport = commonPlatformSupport;
     pname = "aos";
     inherit version;

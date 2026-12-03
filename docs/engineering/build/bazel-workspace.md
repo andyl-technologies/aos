@@ -63,14 +63,15 @@ network-isolated Nix sandboxes and in direct host development builds.
   `aos_rust_doc`, `aos_rust_doc_test`, `aos_rust_integration_test` in
   `tools/bazel/rules/test.bzl`), and versioned `aos_package` export manifests
   verified by `mkAosBazelPackage`.
-- `pkgs/build-support/_bazel/first-party.nix` (`mkAosBazelFirstPartyPackage`)
-  packages every first-party Linux Rust crate and helper into ordinary AOS
-  derivations across both native and `aarch64-linux` cross builds: the `aos` /
-  `apm` / `apr` CLIs, `accache`, `aos-reapi-local`, native activation and
-  runtime providers (including static ELF providers and CO-RE eBPF programs),
-  Hub services (`aos-hub`, `aos-hub-dialect-tests`, and the `wasm32`
-  `aos-hub-console-dist` / `aos-hub-worker-dist` asset pipelines), and the
-  Crucible components (`crucible-controller`, `crucible-debug-gateway`,
+- `pkgs/build-support/_bazel/package.nix` (`mkAosBazelPackage`) builds and
+  installs every first-party Linux Rust crate and helper into ordinary AOS
+  derivations across both native and `aarch64-linux` cross builds (and can also
+  install directly from an existing `mkAosBazelBuild` when `build` is supplied):
+  the `aos` / `apm` / `apr` CLIs, `accache`, `aos-reapi-local`, native
+  activation and runtime providers (including static ELF providers and CO-RE
+  eBPF programs), Hub services (`aos-hub`, `aos-hub-dialect-tests`, and the
+  `wasm32` `aos-hub-console-dist` / `aos-hub-worker-dist` asset pipelines), and
+  the Crucible components (`crucible-controller`, `crucible-debug-gateway`,
   `crucible-qemu-plugin`, `crucible-guest`, `crucible-fleet-store`, and
   `aos-ability-crucible`) while enforcing the Apache/GPL process and closure
   boundary. Darwin cross-compilation fallbacks (`aos`, `aos-hub`) and

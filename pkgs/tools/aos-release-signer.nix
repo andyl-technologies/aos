@@ -13,7 +13,7 @@
 {
   lib,
   stdenv,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   mkAosCargoPackage,
   aosWorkspaceVendor,
 }: let
@@ -77,7 +77,7 @@ in
         doCheck = false;
       })
   else
-    mkAosBazelFirstPartyPackage (common
+    mkAosBazelPackage (common
       // {
         packageLabel = "//crates/release/aos-release-signer:package";
         runtimeDeps = [];
