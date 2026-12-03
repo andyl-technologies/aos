@@ -7,12 +7,15 @@ impl ProductionVmLifecycleLoop {
         &self,
         node: &NodeId,
     ) -> Result<ProductionNodeFaultEvidence, SchedulerError> {
-        let generation = self.node_generations.get(node).copied().ok_or_else(|| {
-            SchedulerError::BoundaryViolation {
+        let generation = self
+            .authority
+            .node_generations
+            .get(node)
+            .copied()
+            .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: format!("production node `{}` has no generation", node.name),
-            }
-        })?;
-        let service_state = match self.node_service_states.get(node) {
+            })?;
+        let service_state = match self.arena.node_service_states.get(node) {
             Some(ProductionNodeServiceState::Running) => "running",
             Some(ProductionNodeServiceState::PoweredOff) => "powered_off",
             Some(ProductionNodeServiceState::PermanentlyFailed) => "permanently_failed",
@@ -22,15 +25,15 @@ impl ProductionVmLifecycleLoop {
                 });
             }
         };
-        let scheduler_activity = self.inner.loop_impl().vm_node_activity(node)?;
-        let backend_owned = self.inner.backend().contains(node);
+        let scheduler_activity = self.authority.inner.loop_impl().vm_node_activity(node)?;
+        let backend_owned = self.authority.inner.backend().contains(node);
         let backend_identity = if backend_owned {
-            Some(self.inner.backend().process_identity(node)?)
+            Some(self.authority.inner.backend().process_identity(node)?)
         } else {
             None
         };
-        let manifest_identity = self.run_manifest.processes.get(&node.name);
-        let staged_identity = self.run_manifest.staged_processes.get(&node.name);
+        let manifest_identity = self.authority.run_manifest.processes.get(&node.name);
+        let staged_identity = self.authority.run_manifest.staged_processes.get(&node.name);
         let process_ownership = match (backend_identity.as_ref(), manifest_identity) {
             (Some(backend), Some(manifest)) if backend == manifest && staged_identity.is_none() => {
                 "exact"

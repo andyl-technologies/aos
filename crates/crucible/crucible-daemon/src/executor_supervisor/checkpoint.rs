@@ -260,6 +260,7 @@ where
                     daemon_epoch,
                     execution,
                     checkpoint,
+                    phase: crate::PausedCheckpointPhase::Raw,
                     promotion_basis: Some(
                         crate::CheckpointPromotionExecutionBasis::new_for_start_mode(
                             queued.request.resources(),

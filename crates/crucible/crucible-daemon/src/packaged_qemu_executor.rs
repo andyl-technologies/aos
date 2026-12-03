@@ -91,11 +91,15 @@ use crate::{
     reconcile_pending_finding_candidates,
 };
 
+pub mod authority_journal;
 mod exact_pin_materializer;
 mod hot_fork;
 mod status;
 #[cfg(test)]
 mod tests;
+
+pub use authority_journal::RunAuthorityJournalError;
+use authority_journal::{LinuxRunAuthorityReconciler, reconcile_packaged_run_authority};
 
 pub use exact_pin_materializer::PackagedExactPinMaterializerError;
 use exact_pin_materializer::{
@@ -530,7 +534,10 @@ impl AttachedPackagedQemuExecutor {
                 let materializer_result = exact_pin_materializer.join();
                 let hot_fork_result = hot_fork_owner
                     .as_ref()
-                    .map(|owner| owner.orderly_shutdown())
+                    .map(|owner| {
+                        owner.demote_published_boundaries()?;
+                        owner.orderly_shutdown()
+                    })
                     .unwrap_or(Ok(()));
                 combine_packaged_qemu_join_results(
                     service_result,
@@ -1169,9 +1176,16 @@ where
     );
 
     // Acquire process-wide ownership before mutating any native run-state
-    // namespace. A competing daemon must fail without retiring live state.
+    // namespace. Reconcile durable run-authority journals and any legacy
+    // `run-state.json` records strictly before retiring ephemeral namespaces.
     let gc_exclusion = repository.acquire_gc_exclusion_guard()?;
     let mut ledger = DirectoryAssignmentLedger::open(&config.ledger_root)?;
+    let mut authority_reconciler = LinuxRunAuthorityReconciler;
+    reconcile_packaged_run_authority(
+        config.lifecycle.run_state_root(),
+        config.daemon_epoch,
+        &mut authority_reconciler,
+    )?;
     reconcile_packaged_native_catalogs(config.lifecycle.run_state_root())?;
     let prepared_result_root =
         prepare_packaged_prepared_result_namespace(config.lifecycle.run_state_root())?;
@@ -1834,6 +1848,9 @@ pub enum PackagedQemuExecutorError {
         /// Roots deferred after the stalled pass.
         remaining: usize,
     },
+    /// Durable run-authority journal acquisition or startup reclamation failed.
+    #[error(transparent)]
+    AuthorityJournal(#[from] RunAuthorityJournalError),
     /// Abandoned attempt-local native checkpoint state could not be reconciled.
     #[error(transparent)]
     NativeCatalogRecovery(#[from] PackagedNativeCatalogRecoveryError),

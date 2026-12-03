@@ -279,7 +279,7 @@ pub(super) fn read_schedule_binary(
     for _ in 0..count {
         decisions.push(read_decision_binary(reader)?);
     }
-    let schedule = Schedule { decisions };
+    let schedule = Schedule::from_vec(decisions);
     validate_serialized_id("schedule", expected, schedule.content_hash())?;
     Ok(schedule)
 }

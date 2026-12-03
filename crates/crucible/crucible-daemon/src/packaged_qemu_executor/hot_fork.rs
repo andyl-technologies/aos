@@ -30,6 +30,8 @@ pub type PackagedQemuHotForkSourceShutdownError =
 pub(super) trait PackagedQemuHotForkSourceOwner: Send {
     fn orderly_shutdown(&self) -> Result<(), PackagedQemuHotForkSourceShutdownError>;
 
+    fn demote_published_boundaries(&self) -> Result<usize, PackagedQemuHotForkSourceShutdownError>;
+
     fn retention_admin(&self) -> Arc<dyn crate::HotCheckpointFallbackRetentionAdmin>;
 }
 
@@ -80,6 +82,12 @@ where
                     );
                 }
             })
+    }
+
+    fn demote_published_boundaries(&self) -> Result<usize, PackagedQemuHotForkSourceShutdownError> {
+        self.pool
+            .demote_published_boundaries()
+            .map(|demotions| demotions.len())
     }
 
     fn retention_admin(&self) -> Arc<dyn crate::HotCheckpointFallbackRetentionAdmin> {
@@ -734,7 +742,10 @@ where
                     QemuHotForkWorldExecutionRunner::new(hot_factory, QemuFreshModeledDriver);
                 runners.push((
                     PackagedQemuInitialExecutionRunner::HotFork(
-                        crate::QemuHotFirstExecutionRouter::new(hot_runner, fallback),
+                        crate::QemuHotFirstExecutionRouter::new(hot_runner, fallback)
+                            .with_anchor_catalog(Arc::new(std::sync::Mutex::new(
+                                crate::qemu_hot_fork_world::HotForkAnchorCatalog::new(),
+                            ))),
                     ),
                     evidence,
                 ));

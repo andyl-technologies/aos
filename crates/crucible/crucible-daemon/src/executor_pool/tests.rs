@@ -2793,6 +2793,7 @@ fn raw_pause_restart_rejects_an_inconsistent_execution_basis_before_repository_r
         daemon_epoch: epoch,
         execution,
         checkpoint,
+        phase: crate::PausedCheckpointPhase::Raw,
         promotion_basis: Some(CheckpointPromotionExecutionBasis::new(
             resources,
             retention,
@@ -3198,6 +3199,7 @@ fn paused_recovery_for_checkpoint(
         daemon_epoch: request.daemon_epoch(),
         execution,
         checkpoint,
+        phase: crate::PausedCheckpointPhase::Raw,
         promotion_basis: Some(CheckpointPromotionExecutionBasis::new_for_start_mode(
             request.resources(),
             request.retention(),
@@ -3242,6 +3244,7 @@ fn raw_pause_recovery_for_request(
         daemon_epoch: request.daemon_epoch(),
         execution,
         checkpoint,
+        phase: crate::PausedCheckpointPhase::Raw,
         promotion_basis: Some(CheckpointPromotionExecutionBasis::new_for_start_mode(
             request.resources(),
             request.retention(),
@@ -3840,4 +3843,174 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "condition timed out");
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn graceful_drain_checkpoints_active_runs_to_paused_raw_and_demotes_hot_sources() {
+    struct DrainCheckpointWorker {
+        started: Arc<AtomicBool>,
+        allow_publish: Arc<AtomicBool>,
+        closure: crate::ProductionExactCheckpointClosure,
+    }
+
+    impl LocalAttemptWorker for DrainCheckpointWorker {
+        type Error = &'static str;
+
+        fn execute(&mut self, queued: QueuedAttempt) -> AttemptWorkResult<Self::Error> {
+            self.started.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !queued.checkpoint_request().is_requested() {
+                if queued.cancellation().is_canceled() || Instant::now() >= deadline {
+                    return AttemptWorkResult::new(
+                        queued,
+                        Err(AttemptWorkerFailure::Canceled(
+                            "canceled before drain checkpoint",
+                        )),
+                    );
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            while !self.allow_publish.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let captured = CapturedAttemptCheckpoint::from_production_closure(self.closure.clone());
+            AttemptWorkResult::new(
+                queued,
+                Ok(AttemptExecutionProduct::exact_checkpoint(captured)),
+            )
+        }
+    }
+
+    let temporary = tempfile::tempdir().expect("drain fixture dir");
+    let fixture = build_authenticated_production_checkpoint_codec_fixture(
+        &temporary.path().join("native-drain"),
+    )
+    .expect("build authenticated production checkpoint fixture");
+    let epoch = DaemonEpoch::from_bytes([0xb1; 16]).expect("daemon epoch");
+    let started = Arc::new(AtomicBool::new(false));
+    let allow_publish = Arc::new(AtomicBool::new(false));
+    let observer = Arc::new(RecordingPausedCheckpointObserver::default());
+    let pool = LocalExecutorWorkerPool::start_with_checkpoint_observer(
+        capability(epoch),
+        store(),
+        checkpoint_store(),
+        vec![DrainCheckpointWorker {
+            started: Arc::clone(&started),
+            allow_publish: Arc::clone(&allow_publish),
+            closure: fixture.closure().clone(),
+        }],
+        Arc::clone(&observer) as Arc<dyn PausedCheckpointObserver>,
+        None,
+    )
+    .expect("drain worker pool");
+    let mut service = pool.service();
+    let req = request(epoch, 0xb2);
+    let accepted = service.submit_attempt(&req).expect("submit active run");
+    let SubmitAttemptDisposition::Accepted { execution } = accepted.disposition() else {
+        panic!("expected accepted execution");
+    };
+    wait_until(Duration::from_secs(2), || started.load(Ordering::Acquire));
+
+    let demotion_called = Arc::new(AtomicBool::new(false));
+    let demotion_flag = Arc::clone(&demotion_called);
+    let drain_handle = thread::spawn(move || {
+        pool.drain_active_runs_to_paused_raw_with_hot_demotion(
+            ExecutorDrainPolicy::with_checkpoint_timeout(Duration::from_secs(5)),
+            move || {
+                demotion_flag.store(true, Ordering::Release);
+                Ok::<usize, ()>(2)
+            },
+        )
+    });
+
+    // While draining, new submissions must be rejected with `Draining`, while
+    // status reads remain served.
+    wait_until(Duration::from_secs(2), || {
+        matches!(
+            service.submit_attempt(&request(epoch, 0xb3)),
+            Err(LocalExecutorPoolServiceError::Draining)
+        )
+    });
+    let status_req = GetAttemptExecutionRequest::new(&req, execution).expect("status request");
+    let during_drain = service
+        .get_attempt_execution(&status_req)
+        .expect("status read remains available during drain");
+    assert_eq!(
+        during_drain.disposition(),
+        GetAttemptExecutionDisposition::CheckpointRequested
+    );
+
+    // Release the worker to finish publishing its Paused(Raw) checkpoint.
+    allow_publish.store(true, Ordering::Release);
+    let drain_report = drain_handle
+        .join()
+        .expect("drain thread should join")
+        .expect("graceful drain should succeed");
+    assert_eq!(drain_report.checkpoint_requested, 1);
+    assert!(drain_report.drained_within_timeout);
+    assert_eq!(drain_report.hot_sources_demoted, 2);
+    assert!(demotion_called.load(Ordering::Acquire));
+    assert_eq!(drain_report.pool_report.checkpoints_paused(), 1);
+    assert_eq!(
+        observer
+            .checkpoints
+            .lock()
+            .expect("paused checkpoints")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn graceful_drain_cancels_straggler_after_checkpoint_timeout() {
+    struct StragglerWorker {
+        started: Arc<AtomicBool>,
+        observed_cancel: Arc<AtomicBool>,
+    }
+
+    impl LocalAttemptWorker for StragglerWorker {
+        type Error = &'static str;
+
+        fn execute(&mut self, queued: QueuedAttempt) -> AttemptWorkResult<Self::Error> {
+            self.started.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !queued.cancellation().is_canceled() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            self.observed_cancel
+                .store(queued.cancellation().is_canceled(), Ordering::Release);
+            AttemptWorkResult::new(
+                queued,
+                Err(AttemptWorkerFailure::Canceled(
+                    "straggler canceled after drain timeout",
+                )),
+            )
+        }
+    }
+
+    let epoch = DaemonEpoch::from_bytes([0xb4; 16]).expect("daemon epoch");
+    let started = Arc::new(AtomicBool::new(false));
+    let observed_cancel = Arc::new(AtomicBool::new(false));
+    let pool = pool(
+        epoch,
+        vec![StragglerWorker {
+            started: Arc::clone(&started),
+            observed_cancel: Arc::clone(&observed_cancel),
+        }],
+    );
+    let mut service = pool.service();
+    let req = request(epoch, 0xb5);
+    let _ = service.submit_attempt(&req).expect("submit straggler");
+    wait_until(Duration::from_secs(2), || started.load(Ordering::Acquire));
+
+    let drain_report = pool
+        .drain_active_runs_to_paused_raw(ExecutorDrainPolicy {
+            checkpoint_timeout: Duration::from_millis(40),
+            fallback_cancel_after_timeout: true,
+            shutdown_timeout: Duration::from_secs(5),
+        })
+        .expect("drain fallback cancel should join cleanly");
+    assert_eq!(drain_report.checkpoint_requested, 1);
+    assert!(!drain_report.drained_within_timeout);
+    assert!(observed_cancel.load(Ordering::Acquire));
 }

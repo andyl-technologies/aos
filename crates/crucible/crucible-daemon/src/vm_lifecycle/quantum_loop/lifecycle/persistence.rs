@@ -343,24 +343,24 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         limits: FaultResourceLimits,
     ) -> Result<(), SchedulerError> {
-        let (runtime_event_records, runtime_event_log_bytes) = {
-            let runtime =
-                self.fault_runtime
-                    .lock()
-                    .map_err(|_| SchedulerError::BoundaryViolation {
+        let (runtime_event_records, runtime_event_log_bytes) =
+            {
+                let runtime = self.arena.fault_runtime.lock().map_err(|_| {
+                    SchedulerError::BoundaryViolation {
                         message: String::from("production fault runtime lock is poisoned"),
-                    })?;
-            runtime
-                .lifecycle_journal_resource_usage()
-                .map_err(|error| match error {
-                    crucible_qemu_host::ProductionFaultRuntimeError::ResourceLimit(error) => {
-                        map_journal_limit(error, runtime.resource_limits())
                     }
-                    error => SchedulerError::BoundaryViolation {
-                        message: format!("measure lifecycle journal resource base: {error}"),
-                    },
-                })?
-        };
+                })?;
+                runtime
+                    .lifecycle_journal_resource_usage()
+                    .map_err(|error| match error {
+                        crucible_qemu_host::ProductionFaultRuntimeError::ResourceLimit(error) => {
+                            map_journal_limit(error, runtime.resource_limits())
+                        }
+                        error => SchedulerError::BoundaryViolation {
+                            message: format!("measure lifecycle journal resource base: {error}"),
+                        },
+                    })?
+            };
         self.admit_lifecycle_state_encoding(
             limits,
             runtime_event_records,
@@ -391,13 +391,17 @@ impl ProductionVmLifecycleLoop {
         runtime_event_log_bytes: u64,
         allow_storage_growth: bool,
     ) -> Result<usize, SchedulerError> {
-        validate_borrowed_run_state_strings(&self.run_manifest, &self.lifecycle_journal)
-            .map_err(|message| SchedulerError::BoundaryViolation { message })?;
+        validate_borrowed_run_state_strings(
+            &self.authority.run_manifest,
+            &self.authority.lifecycle_journal,
+        )
+        .map_err(|message| SchedulerError::BoundaryViolation { message })?;
         let lifecycle_records = self
+            .authority
             .lifecycle_journal
             .nodes
             .len()
-            .checked_add(self.lifecycle_journal.completed_exits.len())
+            .checked_add(self.authority.lifecycle_journal.completed_exits.len())
             .ok_or_else(|| lifecycle_resource_error("event_records", usize::MAX, 1, limits))?;
         limits
             .reserve(
@@ -411,8 +415,8 @@ impl ProductionVmLifecycleLoop {
             version: PRODUCTION_RUN_STATE_VERSION,
             runtime_event_records,
             runtime_event_log_bytes,
-            manifest: &self.run_manifest,
-            journal: &self.lifecycle_journal,
+            manifest: &self.authority.run_manifest,
+            journal: &self.authority.lifecycle_journal,
         };
         serde_json::to_writer_pretty(&mut counter, &state).map_err(|error| {
             SchedulerError::BoundaryViolation {
@@ -421,7 +425,8 @@ impl ProductionVmLifecycleLoop {
         })?;
         let (publication_growth, numeric_growth) = if allow_storage_growth {
             let publication_growth =
-                self.lifecycle_journal
+                self.authority
+                    .lifecycle_journal
                     .nodes
                     .iter()
                     .try_fold(0_usize, |total, node| {
@@ -459,12 +464,15 @@ impl ProductionVmLifecycleLoop {
                 u64::try_from(required).unwrap_or(u64::MAX),
             )
             .map_err(|error| map_journal_limit(error, limits))?;
-        let current = self.lifecycle_persistence.encoding.capacity();
+        let current = self.authority.lifecycle_persistence.encoding.capacity();
         if allow_storage_growth {
-            ensure_lifecycle_encoding_capacity(&mut self.lifecycle_persistence.encoding, required)
-                .map_err(|additional| {
-                    lifecycle_resource_error("event_log_bytes", current, additional, limits)
-                })?;
+            ensure_lifecycle_encoding_capacity(
+                &mut self.authority.lifecycle_persistence.encoding,
+                required,
+            )
+            .map_err(|additional| {
+                lifecycle_resource_error("event_log_bytes", current, additional, limits)
+            })?;
         } else if current < required {
             return Err(lifecycle_resource_error(
                 "event_log_bytes",
@@ -473,65 +481,66 @@ impl ProductionVmLifecycleLoop {
                 limits,
             ));
         }
-        self.lifecycle_persistence.runtime_event_records = runtime_event_records;
-        self.lifecycle_persistence.runtime_event_log_bytes = runtime_event_log_bytes;
+        self.authority.lifecycle_persistence.runtime_event_records = runtime_event_records;
+        self.authority.lifecycle_persistence.runtime_event_log_bytes = runtime_event_log_bytes;
         Ok(required)
     }
 
     pub(in crate::vm_lifecycle) fn persist_lifecycle_state(
         &mut self,
     ) -> Result<(), SchedulerError> {
-        let limits = self.source.plan().fault_signals().resource_limits();
+        let limits = self.inputs.source.plan().fault_signals().resource_limits();
         self.refresh_lifecycle_state_resource_usage(limits)?;
-        self.lifecycle_persistence.encoding.clear();
+        self.authority.lifecycle_persistence.encoding.clear();
         let state = ProductionRunStateRef {
             version: PRODUCTION_RUN_STATE_VERSION,
-            runtime_event_records: self.lifecycle_persistence.runtime_event_records,
-            runtime_event_log_bytes: self.lifecycle_persistence.runtime_event_log_bytes,
-            manifest: &self.run_manifest,
-            journal: &self.lifecycle_journal,
+            runtime_event_records: self.authority.lifecycle_persistence.runtime_event_records,
+            runtime_event_log_bytes: self.authority.lifecycle_persistence.runtime_event_log_bytes,
+            manifest: &self.authority.run_manifest,
+            journal: &self.authority.lifecycle_journal,
         };
         serde_json::to_writer_pretty(
             FixedJournalWriter {
-                destination: &mut self.lifecycle_persistence.encoding,
+                destination: &mut self.authority.lifecycle_persistence.encoding,
             },
             &state,
         )
         .map_err(|_| {
             lifecycle_resource_error(
                 "event_log_bytes",
-                self.lifecycle_persistence.encoding.capacity(),
+                self.authority.lifecycle_persistence.encoding.capacity(),
                 1,
                 limits,
             )
         })?;
-        let mut file = File::create(&self.lifecycle_persistence.next).map_err(|error| {
-            SchedulerError::BoundaryViolation {
-                message: format!(
-                    "create lifecycle transaction journal {}: {error}",
-                    self.lifecycle_persistence.next.display()
-                ),
-            }
-        })?;
-        file.write_all(&self.lifecycle_persistence.encoding)
+        let mut file =
+            File::create(&self.authority.lifecycle_persistence.next).map_err(|error| {
+                SchedulerError::BoundaryViolation {
+                    message: format!(
+                        "create lifecycle transaction journal {}: {error}",
+                        self.authority.lifecycle_persistence.next.display()
+                    ),
+                }
+            })?;
+        file.write_all(&self.authority.lifecycle_persistence.encoding)
             .and_then(|()| file.sync_all())
             .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!(
                     "flush lifecycle transaction journal {}: {error}",
-                    self.lifecycle_persistence.next.display()
+                    self.authority.lifecycle_persistence.next.display()
                 ),
             })?;
         fs::rename(
-            &self.lifecycle_persistence.next,
-            &self.lifecycle_persistence.path,
+            &self.authority.lifecycle_persistence.next,
+            &self.authority.lifecycle_persistence.path,
         )
         .map_err(|error| SchedulerError::BoundaryViolation {
             message: format!(
                 "commit lifecycle transaction journal {}: {error}",
-                self.lifecycle_persistence.path.display()
+                self.authority.lifecycle_persistence.path.display()
             ),
         })?;
-        File::open(self._run_directory.path())
+        File::open(self.authority._run_directory.path())
             .and_then(|directory| directory.sync_all())
             .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("flush lifecycle journal directory: {error}"),

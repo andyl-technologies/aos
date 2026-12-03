@@ -358,6 +358,7 @@ fn scoped_capture_state_rejects_semantic_and_mismatched_promotion_shapes() {
         daemon_epoch: capture.daemon_epoch(),
         execution: execution(0x58),
         checkpoint: checkpoint(0x59),
+        phase: PausedCheckpointPhase::Raw,
         promotion_basis: Some(CheckpointPromotionExecutionBasis::new_for_start_mode(
             capture.resources(),
             capture.retention(),
@@ -478,6 +479,7 @@ fn checkpoint_states_round_trip_and_remain_gc_roots_after_restart() {
         daemon_epoch: request.daemon_epoch(),
         execution,
         checkpoint: raw_checkpoint,
+        phase: PausedCheckpointPhase::Raw,
         promotion_basis,
     };
     let promoting = AttemptRuntimeState::CheckpointPromoting {
@@ -559,6 +561,7 @@ fn current_checkpoint_promotion_basis_must_match_the_execution_digest() {
         daemon_epoch: request.daemon_epoch(),
         execution: execution(0x5b),
         checkpoint: checkpoint(0x7c),
+        phase: PausedCheckpointPhase::Raw,
         promotion_basis: Some(CheckpointPromotionExecutionBasis::new(
             mismatched_resources,
             request.retention(),
@@ -584,6 +587,7 @@ fn materialized_start_capture_basis_round_trips_and_rejects_unknown_modes() {
         daemon_epoch: capture.daemon_epoch(),
         execution: execution(0x6a),
         checkpoint: checkpoint(0x8b),
+        phase: PausedCheckpointPhase::Raw,
         promotion_basis: Some(CheckpointPromotionExecutionBasis::new_for_start_mode(
             capture.resources(),
             capture.retention(),
@@ -605,6 +609,7 @@ fn materialized_start_capture_basis_round_trips_and_rejects_unknown_modes() {
         daemon_epoch: execute.daemon_epoch(),
         execution: execution(0x6b),
         checkpoint: checkpoint(0x8c),
+        phase: PausedCheckpointPhase::Raw,
         promotion_basis: Some(CheckpointPromotionExecutionBasis::new(
             execute.resources(),
             execute.retention(),
@@ -1210,6 +1215,57 @@ fn checkpoint(byte: u8) -> ExactCheckpointId {
         encode_hex(&[byte; 32])
     ))
     .expect("checkpoint")
+}
+
+#[test]
+fn paused_phase_round_trips_and_rejects_promoted_with_promotion_basis() {
+    let req = request(0x3a, 0x5a, 1);
+    let key = AttemptExecutionKey::new(req.lineage(), req.attempt());
+    let raw = AttemptRuntimeState::Paused {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7a),
+        checkpoint: checkpoint(0x8a),
+        phase: PausedCheckpointPhase::Raw,
+        promotion_basis: Some(CheckpointPromotionExecutionBasis::new(
+            req.resources(),
+            req.retention(),
+            req.retention_policy(),
+        )),
+    };
+    let promoted = AttemptRuntimeState::Paused {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7a),
+        checkpoint: checkpoint(0x8b),
+        phase: PausedCheckpointPhase::Promoted,
+        promotion_basis: None,
+    };
+    assert_eq!(
+        decode_attempt_state(&encode_attempt_state(key, raw)).expect("decode raw pause"),
+        (key, raw)
+    );
+    assert_eq!(
+        decode_attempt_state(&encode_attempt_state(key, promoted)).expect("decode promoted pause"),
+        (key, promoted)
+    );
+
+    let invalid_promoted = AttemptRuntimeState::Paused {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7a),
+        checkpoint: checkpoint(0x8c),
+        phase: PausedCheckpointPhase::Promoted,
+        promotion_basis: Some(CheckpointPromotionExecutionBasis::new(
+            req.resources(),
+            req.retention(),
+            req.retention_policy(),
+        )),
+    };
+    assert!(decode_attempt_state(&encode_attempt_state(key, invalid_promoted)).is_err());
 }
 
 fn execution(byte: u8) -> ExecutionId {

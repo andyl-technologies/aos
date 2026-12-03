@@ -71,6 +71,7 @@ never identity.
 | [Exploration and guidance](exploration.md) | Candidate sources and generators, PUCT (predictor upper confidence bound for trees) tree search, guidance signals, beam and Pareto survival, statistical mode, minimization |
 | [Coordinator and executor](coordinator-and-executor.md) | Component authority, lazy frontier, daemon runtime, attempt reservations, executor service, recovery |
 | [Hot fork and checkpoints](hot-fork-and-checkpoints.md) | Realization tiers, the QEMU hot-fork protocol, child isolation, world fork, exact closures, pause and transfer |
+| [Run Arena, Run Authority Journal, and Run Journal](run-arena-and-journal.md) | Five-class run state separation, `Raw \| Promoted` pause admission, demanded exact hot-fork routing, durable authority reclamation, unified segmented Run Journal, and O(1) streaming evaluation |
 | [Storage](storage.md) | Content envelope, blob and ref backends, composition graph, durability, transfer, retention, garbage collection |
 | [Observability and findings](observability-and-findings.md) | Measurements, event streams, findings, reproduction artifacts, explanation |
 | [Security and operations](security-and-operations.md) | Trust domains, resource admission, license boundary, compatibility, authorization, failure handling |

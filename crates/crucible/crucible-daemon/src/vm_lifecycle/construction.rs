@@ -138,6 +138,26 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
         ));
     }
 
+    if let Some(checkpoint) = restore_checkpoint.take() {
+        let _state_root_v0 = checkpoint.state_root_v0().map_err(|error| {
+            loop_factory_error(format!(
+                "compute diagnostic state-root v0 for exact checkpoint: {error}"
+            ))
+        })?;
+        let frozen = checkpoint.into_frozen_run().map_err(|error| {
+            loop_factory_error(format!(
+                "freeze authenticated exact checkpoint before restore: {error}"
+            ))
+        })?;
+        restore_checkpoint = Some(
+            ProductionVmExactCheckpointSet::from_frozen_run(frozen).map_err(|error| {
+                loop_factory_error(format!(
+                    "restore authenticated exact checkpoint from frozen run: {error}"
+                ))
+            })?,
+        );
+    }
+
     if config.branch.is_some() && !config.continuation_branches.is_empty() {
         return Err(loop_factory_error(
             "single and ordered production branch configurations cannot coexist",
@@ -1483,87 +1503,99 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
         }
     }
     let mut lifecycle = ProductionVmLifecycleLoop {
-        runtime_progress: runtime::progress::RuntimeProgress::from_environment(),
-        inner,
-        trigger_graph,
-        trigger_state: restore_checkpoint
-            .as_ref()
-            .map_or_else(EventGraphState::default, |checkpoint| {
-                checkpoint.trigger_state.clone()
-            }),
-        trigger_world: source.world().clone(),
-        assertion_evaluator: HostAssertionEvaluator::new(source.properties())
-            .with_world_white_box_policies(source.world()),
-        assertion_oracle: BlackBoxHostOracle,
-        terminal_verdict: restore_checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.terminal_verdict.clone()),
-        checkpoint_terminal_cause: restore_checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.terminal_cause.clone()),
-        initial_lifecycle_observations_pending: restore_checkpoint
-            .as_ref()
-            .is_none_or(|checkpoint| checkpoint.initial_lifecycle_observations_pending),
-        branch: active_branch,
-        continuation_branches,
-        signal_fault_branches,
-        promote_signal_fault_campaign_choices: false,
-        pending_live_network_prefix: None,
-        pending_held_host_outcomes: None,
-        launch_configs,
-        block_bindings,
-        ninep_bindings,
-        block_devices,
-        failed_host_io,
-        storage_fault_observations,
-        fault_runtime,
-        fault_replay_installed,
-        fault_search_overrides_installed,
-        node_indexes,
-        node_run_directories,
-        immutable_root_images,
-        node_generations,
-        node_leases,
-        node_lease_cleanup_failed: false,
-        node_service_states,
-        lifecycle_journal,
-        lifecycle_persistence: LifecycleStatePersistence::new(run_directory.path())
-            .map_err(loop_factory_error)?,
-        run_manifest,
-        scenario: scenario.clone(),
-        source: source.clone(),
-        config: config.clone(),
-        checkpoint_targets,
-        exact_ram_parents,
-        repository_exact_ram_rebase,
-        recorded_controls: restore_checkpoint
-            .as_ref()
-            .map_or_else(Vec::new, |checkpoint| checkpoint.recorded_controls.clone()),
-        signal_artifact_objects,
-        debug_backend_paths,
-        debug_gateway: None,
-        debug_attach: None,
-        debug_gateway_teardown_required: false,
-        indeterminate_debug_candidate: None,
-        debug_runtime_evidence: Vec::new(),
-        node_launcher,
-        _run_directory: run_directory,
-        hot_fork_backing_files,
-        retained_hot_fork_disk_owners: retained_hot_fork_disk_files
-            .into_iter()
-            .map(|file| Box::new(file) as Box<dyn Send>)
-            .collect(),
-        retained_resource_owners: Vec::new(),
+        arena: RunArena {
+            trigger_state: restore_checkpoint
+                .as_ref()
+                .map_or_else(EventGraphState::default, |checkpoint| {
+                    checkpoint.trigger_state.clone()
+                }),
+            assertion_evaluator: HostAssertionEvaluator::new(source.properties())
+                .with_world_white_box_policies(source.world()),
+            terminal_verdict: restore_checkpoint
+                .as_ref()
+                .and_then(|checkpoint| checkpoint.terminal_verdict.clone()),
+            checkpoint_terminal_cause: restore_checkpoint
+                .as_ref()
+                .and_then(|checkpoint| checkpoint.terminal_cause.clone()),
+            initial_lifecycle_observations_pending: restore_checkpoint
+                .as_ref()
+                .is_none_or(|checkpoint| checkpoint.initial_lifecycle_observations_pending),
+            branch: active_branch,
+            continuation_branches,
+            signal_fault_branches,
+            promote_signal_fault_campaign_choices: false,
+            failed_host_io,
+            fault_runtime,
+            fault_replay_installed,
+            fault_search_overrides_installed,
+            node_service_states,
+            recorded_controls: restore_checkpoint.as_ref().map_or_else(
+                || Arc::new(Vec::new()),
+                |checkpoint| Arc::new(checkpoint.recorded_controls.clone()),
+            ),
+        },
+        inputs: RunInputs {
+            scenario: scenario.clone(),
+            source: source.clone(),
+            config: config.clone(),
+            trigger_world: source.world().clone(),
+            block_bindings,
+            ninep_bindings,
+            immutable_root_images,
+            signal_artifact_objects,
+        },
+        authority: RunAuthority {
+            inner,
+            block_devices,
+            node_run_directories,
+            node_generations,
+            node_leases,
+            node_lease_cleanup_failed: false,
+            lifecycle_journal,
+            lifecycle_persistence: LifecycleStatePersistence::new(run_directory.path())
+                .map_err(loop_factory_error)?,
+            run_manifest,
+            debug_backend_paths,
+            debug_gateway: None,
+            debug_attach: None,
+            debug_gateway_teardown_required: false,
+            indeterminate_debug_candidate: None,
+            node_launcher,
+            _run_directory: run_directory,
+            retained_hot_fork_disk_owners: retained_hot_fork_disk_files
+                .into_iter()
+                .map(|file| Box::new(file) as Box<dyn Send>)
+                .collect(),
+            retained_resource_owners: Vec::new(),
+            hot_fork_backing_files,
+        },
+        caches: RunCaches {
+            trigger_graph,
+            assertion_oracle: BlackBoxHostOracle,
+            launch_configs,
+            node_indexes,
+            checkpoint_targets,
+            exact_ram_parents,
+            repository_exact_ram_rebase,
+            debug_runtime_evidence: Vec::new(),
+        },
+        transients: RunTransients {
+            runtime_progress: runtime::progress::RuntimeProgress::from_environment(),
+            pending_live_network_prefix: None,
+            pending_held_host_outcomes: None,
+            storage_fault_observations,
+        },
     };
     if let Some(checkpoint) = &restore_checkpoint {
         let prefix = lifecycle
+            .authority
             .inner
             .loop_impl()
             .condition_event_log_prefix()
             .clone();
         if let Err(error) = checkpoint
             .assertion_state
-            .restore_into(&mut lifecycle.assertion_evaluator, &prefix)
+            .restore_into(&mut lifecycle.arena.assertion_evaluator, &prefix)
         {
             let cleanup = QuantumLoop::shutdown(&mut lifecycle);
             return Err(loop_factory_error(format!(

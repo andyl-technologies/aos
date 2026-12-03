@@ -51,6 +51,7 @@ fn restored_trigger_deadline(inactive: bool) -> Result<(), Box<dyn std::error::E
     if inactive {
         for node in world.vm_nodes() {
             lifecycle
+                .authority
                 .inner
                 .loop_impl_mut()
                 .set_vm_node_activity(&node.id, SchedulerNodeActivity::Halted)?;
@@ -59,35 +60,36 @@ fn restored_trigger_deadline(inactive: bool) -> Result<(), Box<dyn std::error::E
     lifecycle.settle_genesis_entrypoints()?;
     lifecycle.settle_trigger_graph()?;
     assert_eq!(
-        lifecycle.inner.loop_impl().trigger_wakeup(),
+        lifecycle.authority.inner.loop_impl().trigger_wakeup(),
         Some(SimInstant { ticks: 3 })
     );
 
     // The wakeup itself is not checkpoint authority. Recreate it from the
     // portable trigger continuation and scheduler-owned armed timers.
-    let saved = lifecycle.trigger_state.to_compact_binary();
+    let saved = lifecycle.arena.trigger_state.to_compact_binary();
     lifecycle
+        .authority
         .inner
         .loop_impl_mut()
         .set_trigger_wakeup(None, None)?;
-    lifecycle.trigger_state = EventGraphState::from_compact_binary(&saved)?;
+    lifecycle.arena.trigger_state = EventGraphState::from_compact_binary(&saved)?;
     lifecycle.settle_trigger_graph()?;
     assert_eq!(
-        lifecycle.inner.loop_impl().trigger_wakeup(),
+        lifecycle.authority.inner.loop_impl().trigger_wakeup(),
         Some(SimInstant { ticks: 3 })
     );
 
     // Drive the scheduler model directly; this unit test intentionally owns no
     // real QEMU backend. The packaged flight covers the actual RUN boundary.
     for _ in 0..if inactive { 1 } else { world.vm_nodes().len() } {
-        let scheduler = lifecycle.inner.loop_impl_mut();
+        let scheduler = lifecycle.authority.inner.loop_impl_mut();
         scheduler.drive_quantum(QuantumRequest {
             configuration: scheduler.configuration().clone(),
             control: Vec::new(),
         })?;
     }
     assert_eq!(
-        lifecycle.inner.loop_impl().frontier(),
+        lifecycle.authority.inner.loop_impl().frontier(),
         VirtualTime { ticks: 3 }
     );
     let appends = lifecycle.settle_trigger_graph()?;
@@ -95,7 +97,7 @@ fn restored_trigger_deadline(inactive: bool) -> Result<(), Box<dyn std::error::E
         matches!(entry.payload(), crucible_engine::SchedulerEventLogPayload::TriggerFired(firing)
             if firing.event() == &crucible_engine::EventId::from_name("complete") && firing.at() == VirtualTime { ticks: 3 })
     }));
-    assert_eq!(lifecycle.inner.loop_impl().trigger_wakeup(), None);
+    assert_eq!(lifecycle.authority.inner.loop_impl().trigger_wakeup(), None);
     assert!(matches!(
         lifecycle.terminal_verdict_for_stop(),
         Some(QuantumTerminalVerdict::Passed)
@@ -133,7 +135,7 @@ fn terminal_network_pass_waits_for_the_shared_frontier_to_commit_prior_output()
     let mut lifecycle = production_loop_without_backends(&scenario);
     lifecycle.settle_genesis_entrypoints()?;
     lifecycle.settle_trigger_graph()?;
-    lifecycle.initial_lifecycle_observations_pending = false;
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
     assert!(lifecycle.exact_checkpoint_ready()?);
 
     let mut frame = vec![0_u8; 60];
@@ -151,12 +153,14 @@ fn terminal_network_pass_waits_for_the_shared_frontier_to_commit_prior_output()
         fault_continuation: crucible_engine::BackendNetworkFaultContinuation::default(),
     };
     lifecycle
+        .authority
         .inner
         .network_transaction_parts_mut()
         .3
         .push(pending);
     assert!(!lifecycle.exact_checkpoint_ready()?);
     lifecycle
+        .authority
         .inner
         .loop_impl_mut()
         .append_observable_events(vec![ObservableEvent::network_delivered(
@@ -167,42 +171,46 @@ fn terminal_network_pass_waits_for_the_shared_frontier_to_commit_prior_output()
 
     lifecycle.settle_trigger_graph()?;
 
-    assert_eq!(lifecycle.inner.pending_network_output_count(), 1);
+    assert_eq!(lifecycle.authority.inner.pending_network_output_count(), 1);
     assert_eq!(
-        lifecycle.inner.loop_impl().frontier(),
+        lifecycle.authority.inner.loop_impl().frontier(),
         VirtualTime { ticks: 0 }
     );
     assert_eq!(
-        lifecycle.inner.loop_impl().trigger_wakeup(),
+        lifecycle.authority.inner.loop_impl().trigger_wakeup(),
         Some(SimInstant { ticks: 3 })
     );
     assert!(lifecycle.terminal_verdict_for_stop().is_none());
     assert!(matches!(
-        lifecycle.terminal_verdict,
+        lifecycle.arena.terminal_verdict,
         Some(QuantumTerminalVerdict::Passed)
     ));
 
     // The cap lets every modeled node reach the pass point without running
     // beyond it. The sender's earlier frame is admitted exactly once there.
     for _ in 0..world.vm_nodes().len() {
-        let scheduler = lifecycle.inner.loop_impl_mut();
+        let scheduler = lifecycle.authority.inner.loop_impl_mut();
         scheduler.drive_quantum(QuantumRequest {
             configuration: scheduler.configuration().clone(),
             control: Vec::new(),
         })?;
     }
     assert_eq!(
-        lifecycle.inner.loop_impl().frontier(),
+        lifecycle.authority.inner.loop_impl().frontier(),
         VirtualTime { ticks: 3 }
     );
 
     // This model-only test has no QEMU backend to publish a quantum. Restore
     // the adapter at the scheduler's committed frontier with the same queued
     // frame, then exercise its ordinary network settlement path.
-    let scheduler = lifecycle.inner.loop_impl().clone();
-    let interceptor = lifecycle.inner.network_output_interceptor().clone();
-    let pending = std::mem::take(lifecycle.inner.network_transaction_parts_mut().3);
-    lifecycle.inner = BackendQuantumLoop::from_restored_network_state(
+    let scheduler = lifecycle.authority.inner.loop_impl().clone();
+    let interceptor = lifecycle
+        .authority
+        .inner
+        .network_output_interceptor()
+        .clone();
+    let pending = std::mem::take(lifecycle.authority.inner.network_transaction_parts_mut().3);
+    lifecycle.authority.inner = BackendQuantumLoop::from_restored_network_state(
         scheduler,
         QemuNodeSet::new(),
         interceptor,
@@ -210,11 +218,13 @@ fn terminal_network_pass_waits_for_the_shared_frontier_to_commit_prior_output()
         VirtualTime { ticks: 3 },
     );
     lifecycle
+        .authority
         .inner
         .settle_pending_network_outputs_at_current_frontier()?;
-    assert_eq!(lifecycle.inner.pending_network_output_count(), 0);
+    assert_eq!(lifecycle.authority.inner.pending_network_output_count(), 0);
     assert!(lifecycle.exact_checkpoint_ready()?);
     let repeated = lifecycle
+        .authority
         .inner
         .settle_pending_network_outputs_at_current_frontier()?;
     let (decisions, configuration, appends) = repeated.into_parts();
@@ -223,7 +233,7 @@ fn terminal_network_pass_waits_for_the_shared_frontier_to_commit_prior_output()
     assert!(appends.is_empty());
 
     lifecycle.settle_trigger_graph()?;
-    assert_eq!(lifecycle.inner.loop_impl().trigger_wakeup(), None);
+    assert_eq!(lifecycle.authority.inner.loop_impl().trigger_wakeup(), None);
     assert!(matches!(
         lifecycle.terminal_verdict_for_stop(),
         Some(QuantumTerminalVerdict::Passed)

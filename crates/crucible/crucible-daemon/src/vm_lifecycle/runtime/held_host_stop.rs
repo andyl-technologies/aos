@@ -21,15 +21,15 @@ impl ProductionVmLifecycleLoop {
     pub fn drain_pending_selectable_requests(
         &mut self,
     ) -> Result<Vec<crucible_qemu_host::QemuNodeSelectablePendingRequest>, SchedulerError> {
-        if self.pending_held_host_outcomes.is_some()
-            || self.inner.live_network_preselection().is_some()
+        if self.transients.pending_held_host_outcomes.is_some()
+            || self.authority.inner.live_network_preselection().is_some()
         {
             return Ok(Vec::new());
         }
-        let witness = self.inner.held_host_stop_witness();
+        let witness = self.authority.inner.held_host_stop_witness();
         if let Some(witness) = &witness {
-            self.inner.validate_held_host_stop(witness)?;
-        } else if self.inner.has_unsettled_host_continuation() {
+            self.authority.inner.validate_held_host_stop(witness)?;
+        } else if self.authority.inner.has_unsettled_host_continuation() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from(
                     "guest requests cannot bypass an unsettled physical continuation",
@@ -37,6 +37,7 @@ impl ProductionVmLifecycleLoop {
             });
         }
         let mut pending = self
+            .authority
             .inner
             .backend_mut()
             .drain_pending_selectable_requests()?;
@@ -68,7 +69,8 @@ impl ProductionVmLifecycleLoop {
             .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: String::from("guest selectable pause boundary overflowed"),
             })?;
-        self.inner
+        self.authority
+            .inner
             .backend_network_output_time(pending.node(), Icount { retired: ticks })
     }
 
@@ -96,12 +98,12 @@ impl ProductionVmLifecycleLoop {
         reply: &crucible_qemu_protocol::SelectionReply,
     ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
         validate_selectable_reply_pairing(&decision, pending.pending(), reply)?;
-        if self.pending_held_host_outcomes.is_some() {
+        if self.transients.pending_held_host_outcomes.is_some() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from("guest reply preceded retained peer publication"),
             });
         }
-        let witness = self.inner.held_host_stop_witness();
+        let witness = self.authority.inner.held_host_stop_witness();
         if let Some(witness) = &witness {
             if witness.node() != pending.node()
                 || witness.kind() != crucible_engine::HeldHostStopKind::GuestSelectable
@@ -110,7 +112,7 @@ impl ProductionVmLifecycleLoop {
                     message: String::from("guest reply differs from the canonical held stop"),
                 });
             }
-        } else if self.inner.has_unsettled_host_continuation() {
+        } else if self.authority.inner.has_unsettled_host_continuation() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from(
                     "guest reply cannot bypass an unsettled physical continuation",
@@ -154,18 +156,21 @@ impl ProductionVmLifecycleLoop {
             )
         };
         let (append, outcomes) = if let Some(witness) = witness {
-            self.inner
+            self.authority
+                .inner
                 .settle_held_host_stop(&witness, |scheduler, backend, _| {
                     release(scheduler, backend)
                 })?
         } else {
             // Admission and restored pending requests have no concurrent RUN loan.
             let frozen = self
+                .authority
                 .inner
                 .pending_network_output_times_for_node(pending.node())?;
-            let (scheduler, backend) = self.inner.parts_mut();
+            let (scheduler, backend) = self.authority.inner.parts_mut();
             let append = release(scheduler, backend)?;
-            self.inner
+            self.authority
+                .inner
                 .retain_pending_network_output_times(pending.node(), frozen);
             (append, Vec::new())
         };
@@ -183,7 +188,11 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         node: &NodeId,
     ) -> Result<Option<crucible_qemu_host::QemuParkedCampaignMarker>, SchedulerError> {
-        Ok(self.inner.backend_mut().parked_campaign_marker(node)?)
+        Ok(self
+            .authority
+            .inner
+            .backend_mut()
+            .parked_campaign_marker(node)?)
     }
 
     /// Releases one VM only after its atomic network selection is committed.
@@ -199,6 +208,7 @@ impl ProductionVmLifecycleLoop {
         selected: ContentHash,
     ) -> Result<(), SchedulerError> {
         let proof = self
+            .authority
             .inner
             .backend_mut()
             .parked_campaign_marker(node)?
@@ -210,7 +220,8 @@ impl ProductionVmLifecycleLoop {
                 message: String::from("selected network marker phase changed before release"),
             });
         }
-        self.inner
+        self.authority
+            .inner
             .network_output_interceptor()
             .validate_campaign_marker_release(
                 node,
@@ -220,12 +231,12 @@ impl ProductionVmLifecycleLoop {
                 proof.physical_icount,
                 selected,
             )?;
-        if self.pending_held_host_outcomes.is_some() {
+        if self.transients.pending_held_host_outcomes.is_some() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from("marker release preceded retained peer publication"),
             });
         }
-        let witness = self.inner.held_host_stop_witness();
+        let witness = self.authority.inner.held_host_stop_witness();
         if let Some(witness) = &witness {
             if witness.node() != node
                 || witness.kind() != crucible_engine::HeldHostStopKind::CampaignMarker
@@ -234,14 +245,14 @@ impl ProductionVmLifecycleLoop {
                     message: String::from("marker release differs from the canonical held stop"),
                 });
             }
-        } else if self.inner.has_unsettled_host_continuation() {
+        } else if self.authority.inner.has_unsettled_host_continuation() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from(
                     "marker release cannot bypass an unsettled physical continuation",
                 ),
             });
         }
-        let released_configuration = self.inner.loop_impl().configuration().clone();
+        let released_configuration = self.authority.inner.loop_impl().configuration().clone();
         let release = |backend: &mut QemuNodeSet,
                        network: &mut ProductionFaultNetworkInterceptor| {
             // The ledger advances only after the genuine backend release succeeds.
@@ -263,11 +274,15 @@ impl ProductionVmLifecycleLoop {
             )
         };
         let outcomes = if let Some(witness) = witness {
-            self.inner
+            self.authority
+                .inner
                 .settle_held_host_stop(&witness, |_, backend, network| release(backend, network))?
                 .1
         } else {
-            let (backend, network) = self.inner.backend_and_network_output_interceptor_mut();
+            let (backend, network) = self
+                .authority
+                .inner
+                .backend_and_network_output_interceptor_mut();
             release(backend, network)?;
             Vec::new()
         };
@@ -283,9 +298,9 @@ impl ProductionVmLifecycleLoop {
         let Some(last) = outcomes.last() else {
             return Ok(());
         };
-        let inconsistent = last.configuration != *self.inner.loop_impl().configuration()
-            || last.event_log_offset != self.inner.loop_impl().event_log_offset();
-        self.pending_held_host_outcomes = Some(quantum_loop::PendingHeldHostOutcomes {
+        let inconsistent = last.configuration != *self.authority.inner.loop_impl().configuration()
+            || last.event_log_offset != self.authority.inner.loop_impl().event_log_offset();
+        self.transients.pending_held_host_outcomes = Some(quantum_loop::PendingHeldHostOutcomes {
             released_configuration,
             outcomes,
             // An inconsistent physical publication must remain owned for retirement.
@@ -305,7 +320,8 @@ impl ProductionVmLifecycleLoop {
     pub(in crate::vm_lifecycle) fn require_published_host_continuation(
         &self,
     ) -> Result<(), SchedulerError> {
-        if self.pending_held_host_outcomes.is_some() || self.inner.has_unsettled_host_continuation()
+        if self.transients.pending_held_host_outcomes.is_some()
+            || self.authority.inner.has_unsettled_host_continuation()
         {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from(

@@ -508,8 +508,8 @@ fn reaped_generation_finishes_only_its_exact_linear_lease() {
     let mut lifecycle = production_loop_without_backends(&source);
     let node = node();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    lifecycle.node_generations.insert(node.clone(), 3);
-    lifecycle.node_leases.insert(
+    lifecycle.authority.node_generations.insert(node.clone(), 3);
+    lifecycle.authority.node_leases.insert(
         node.clone(),
         Box::new(RecordingNodeLease {
             identity: ProductionVmNodeGeneration::new(node.clone(), 3)
@@ -525,7 +525,7 @@ fn reaped_generation_finishes_only_its_exact_linear_lease() {
         .unwrap_or_else(|error| panic!("exact reaped lease should finish: {error}"));
 
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(!lifecycle.node_leases.contains_key(&node));
+    assert!(!lifecycle.authority.node_leases.contains_key(&node));
 }
 
 #[test]
@@ -534,8 +534,8 @@ fn mismatched_generation_lease_fails_closed_without_release() {
     let mut lifecycle = production_loop_without_backends(&source);
     let node = node();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    lifecycle.node_generations.insert(node.clone(), 4);
-    lifecycle.node_leases.insert(
+    lifecycle.authority.node_generations.insert(node.clone(), 4);
+    lifecycle.authority.node_leases.insert(
         node.clone(),
         Box::new(RecordingNodeLease {
             identity: ProductionVmNodeGeneration::new(node.clone(), 3)
@@ -553,7 +553,7 @@ fn mismatched_generation_lease_fails_closed_without_release() {
 
     assert!(error.to_string().contains("mismatched generation lease"));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert!(!lifecycle.node_leases.contains_key(&node));
+    assert!(!lifecycle.authority.node_leases.contains_key(&node));
 }
 
 #[test]
@@ -568,9 +568,15 @@ fn generation_lease_cleanup_continues_after_an_earlier_mismatch() {
     };
     let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    lifecycle.node_generations.insert(first.clone(), 2);
-    lifecycle.node_generations.insert(second.clone(), 5);
-    lifecycle.node_leases.insert(
+    lifecycle
+        .authority
+        .node_generations
+        .insert(first.clone(), 2);
+    lifecycle
+        .authority
+        .node_generations
+        .insert(second.clone(), 5);
+    lifecycle.authority.node_leases.insert(
         first.clone(),
         Box::new(RecordingNodeLease {
             identity: ProductionVmNodeGeneration::new(first.clone(), 1)
@@ -580,7 +586,7 @@ fn generation_lease_cleanup_continues_after_an_earlier_mismatch() {
             fail: false,
         }),
     );
-    lifecycle.node_leases.insert(
+    lifecycle.authority.node_leases.insert(
         second.clone(),
         Box::new(RecordingNodeLease {
             identity: ProductionVmNodeGeneration::new(second.clone(), 5)
@@ -599,8 +605,8 @@ fn generation_lease_cleanup_continues_after_an_earlier_mismatch() {
     assert!(error.to_string().contains("mismatched generation lease"));
     assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(!lifecycle.node_leases.contains_key(&first));
-    assert!(!lifecycle.node_leases.contains_key(&second));
+    assert!(!lifecycle.authority.node_leases.contains_key(&first));
+    assert!(!lifecycle.authority.node_leases.contains_key(&second));
 }
 
 fn initially_violated_scenario() -> ScenarioDefForm {
@@ -1013,78 +1019,92 @@ pub(in crate::vm_lifecycle) fn production_loop_without_backends(
         .unwrap_or_else(|error| panic!("test run directory should build: {error}"));
 
     let mut lifecycle = ProductionVmLifecycleLoop {
-        runtime_progress: runtime::progress::RuntimeProgress::default(),
-        inner: BackendQuantumLoop::with_network_output_interceptor(scheduler, nodes, interceptor),
-        trigger_graph,
-        trigger_state: EventGraphState::default(),
-        trigger_world: source.world().clone(),
-        assertion_evaluator: HostAssertionEvaluator::new(source.properties())
-            .with_world_white_box_policies(source.world()),
-        assertion_oracle: BlackBoxHostOracle,
-        terminal_verdict: None,
-        checkpoint_terminal_cause: None,
-        initial_lifecycle_observations_pending: true,
-        branch: None,
-        continuation_branches: VecDeque::new(),
-        signal_fault_branches: VecDeque::new(),
-        promote_signal_fault_campaign_choices: false,
-        pending_live_network_prefix: None,
-        pending_held_host_outcomes: None,
-        launch_configs: BTreeMap::new(),
-        block_bindings: BTreeMap::new(),
-        ninep_bindings: BTreeMap::new(),
-        block_devices: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-        failed_host_io: BTreeMap::new(),
-        storage_fault_observations,
-        fault_runtime,
-        fault_replay_installed: false,
-        fault_search_overrides_installed: false,
-        node_indexes: BTreeMap::new(),
-        node_run_directories: BTreeMap::new(),
-        immutable_root_images: BTreeMap::new(),
-        node_generations: BTreeMap::new(),
-        node_leases: BTreeMap::new(),
-        node_lease_cleanup_failed: false,
-        node_service_states: BTreeMap::new(),
-        lifecycle_journal: ProductionLifecycleJournal {
-            version: 1,
-            transaction: 0,
-            phase: ProductionLifecycleJournalPhase::Idle,
-            nodes: Vec::new().into(),
-            completed_exits: Vec::new().into(),
+        arena: RunArena {
+            trigger_state: EventGraphState::default(),
+            assertion_evaluator: HostAssertionEvaluator::new(source.properties())
+                .with_world_white_box_policies(source.world()),
+            terminal_verdict: None,
+            checkpoint_terminal_cause: None,
+            initial_lifecycle_observations_pending: true,
+            branch: None,
+            continuation_branches: VecDeque::new(),
+            signal_fault_branches: VecDeque::new(),
+            promote_signal_fault_campaign_choices: false,
+            failed_host_io: BTreeMap::new(),
+            fault_runtime,
+            fault_replay_installed: false,
+            fault_search_overrides_installed: false,
+            node_service_states: BTreeMap::new(),
+            recorded_controls: Arc::new(Vec::new()),
         },
-        lifecycle_persistence: LifecycleStatePersistence::new(run_directory.path())
-            .unwrap_or_else(|error| panic!("test lifecycle state should initialize: {error}")),
-        run_manifest: ProductionRunManifest {
-            version: 2,
-            scenario: scenario.id().to_hex(),
-            owner: linux_process_identity(std::process::id())
-                .unwrap_or_else(|error| panic!("test process identity should read: {error}"))
-                .unwrap_or_else(|| panic!("test process should have a Linux identity")),
-            processes: process_owners::ProductionProcessOwners::new(),
-            staged_processes: process_owners::ProductionProcessOwners::new(),
-            clean_shutdown: false,
-            recovered_after_host_exit: false,
+        inputs: RunInputs {
+            scenario,
+            source: source.clone(),
+            config,
+            trigger_world: source.world().clone(),
+            block_bindings: BTreeMap::new(),
+            ninep_bindings: BTreeMap::new(),
+            immutable_root_images: BTreeMap::new(),
+            signal_artifact_objects: Arc::new(BTreeMap::new()),
         },
-        scenario,
-        source: source.clone(),
-        config,
-        checkpoint_targets: BTreeMap::new(),
-        exact_ram_parents: BTreeMap::new(),
-        repository_exact_ram_rebase: None,
-        recorded_controls: Vec::new(),
-        signal_artifact_objects: Arc::new(BTreeMap::new()),
-        debug_backend_paths: BTreeMap::new(),
-        debug_gateway: None,
-        debug_attach: None,
-        debug_gateway_teardown_required: false,
-        indeterminate_debug_candidate: None,
-        debug_runtime_evidence: Vec::new(),
-        node_launcher: Box::new(PackagedProductionVmNodeLauncher),
-        _run_directory: run_directory,
-        retained_hot_fork_disk_owners: Vec::new(),
-        retained_resource_owners: Vec::new(),
-        hot_fork_backing_files: BTreeMap::new(),
+        authority: RunAuthority {
+            inner: BackendQuantumLoop::with_network_output_interceptor(
+                scheduler,
+                nodes,
+                interceptor,
+            ),
+            block_devices: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            node_run_directories: BTreeMap::new(),
+            node_generations: BTreeMap::new(),
+            node_leases: BTreeMap::new(),
+            node_lease_cleanup_failed: false,
+            lifecycle_journal: ProductionLifecycleJournal {
+                version: 1,
+                transaction: 0,
+                phase: ProductionLifecycleJournalPhase::Idle,
+                nodes: Vec::new().into(),
+                completed_exits: Vec::new().into(),
+            },
+            lifecycle_persistence: LifecycleStatePersistence::new(run_directory.path())
+                .unwrap_or_else(|error| panic!("test lifecycle state should initialize: {error}")),
+            run_manifest: ProductionRunManifest {
+                version: 2,
+                scenario: source.scenario_def().id().to_hex(),
+                owner: linux_process_identity(std::process::id())
+                    .unwrap_or_else(|error| panic!("test process identity should read: {error}"))
+                    .unwrap_or_else(|| panic!("test process should have a Linux identity")),
+                processes: process_owners::ProductionProcessOwners::new(),
+                staged_processes: process_owners::ProductionProcessOwners::new(),
+                clean_shutdown: false,
+                recovered_after_host_exit: false,
+            },
+            debug_backend_paths: BTreeMap::new(),
+            debug_gateway: None,
+            debug_attach: None,
+            debug_gateway_teardown_required: false,
+            indeterminate_debug_candidate: None,
+            node_launcher: Box::new(PackagedProductionVmNodeLauncher),
+            _run_directory: run_directory,
+            retained_hot_fork_disk_owners: Vec::new(),
+            retained_resource_owners: Vec::new(),
+            hot_fork_backing_files: BTreeMap::new(),
+        },
+        caches: RunCaches {
+            trigger_graph,
+            assertion_oracle: BlackBoxHostOracle,
+            launch_configs: BTreeMap::new(),
+            node_indexes: BTreeMap::new(),
+            checkpoint_targets: BTreeMap::new(),
+            exact_ram_parents: BTreeMap::new(),
+            repository_exact_ram_rebase: None,
+            debug_runtime_evidence: Vec::new(),
+        },
+        transients: RunTransients {
+            runtime_progress: runtime::progress::RuntimeProgress::default(),
+            pending_live_network_prefix: None,
+            pending_held_host_outcomes: None,
+            storage_fault_observations,
+        },
     };
     lifecycle
         .reserve_lifecycle_state_encoding(source.plan().fault_signals().resource_limits(), 0, 0)
@@ -1096,20 +1116,26 @@ pub(in crate::vm_lifecycle) fn production_loop_without_backends(
 fn empty_branch_override_retains_its_scheduler_event_and_quantum() {
     let source = nonterminal_signal_replay_scenario();
     let mut lifecycle = production_loop_without_backends(&source);
-    lifecycle.initial_lifecycle_observations_pending = false;
-    let configuration = lifecycle.inner.loop_impl().configuration().clone();
-    let frontier = lifecycle.inner.loop_impl().frontier();
-    lifecycle.branch = Some(ProductionVmBranchConfig {
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
+    let configuration = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
+    let frontier = lifecycle.authority.inner.loop_impl().frontier();
+    lifecycle.arena.branch = Some(ProductionVmBranchConfig {
         base: configuration.clone(),
         frontier,
         seed: None,
     });
     lifecycle
+        .authority
         .inner
         .loop_impl_mut()
         .set_branch_frontier_cap(frontier)
         .unwrap_or_else(|error| panic!("branch frontier should install: {error}"));
-    let quanta = lifecycle.inner.loop_impl().quanta();
+    let quanta = lifecycle.authority.inner.loop_impl().quanta();
 
     let outcome = lifecycle
         .drive_quantum(QuantumRequest {
@@ -1119,25 +1145,34 @@ fn empty_branch_override_retains_its_scheduler_event_and_quantum() {
         .unwrap_or_else(|error| panic!("empty branch override should apply: {error}"));
 
     assert!(!outcome.event_log_entries.is_empty());
-    assert_eq!(lifecycle.inner.loop_impl().quanta(), quanta + 1);
-    assert!(lifecycle.branch.is_none());
+    assert_eq!(lifecycle.authority.inner.loop_impl().quanta(), quanta + 1);
+    assert!(lifecycle.arena.branch.is_none());
 }
 
 #[test]
 fn branch_reseed_changes_the_live_scheduler_seed_at_its_source_boundary() {
     let source = nonterminal_signal_replay_scenario();
     let mut lifecycle = production_loop_without_backends(&source);
-    lifecycle.initial_lifecycle_observations_pending = false;
-    let configuration = lifecycle.inner.loop_impl().configuration().clone();
-    let frontier = lifecycle.inner.loop_impl().frontier();
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
+    let configuration = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
+    let frontier = lifecycle.authority.inner.loop_impl().frontier();
     let seed = Seed::from_u64(0x51ec_7ed0);
-    assert_ne!(lifecycle.inner.loop_impl().future_decision_seed(), seed);
-    lifecycle.branch = Some(ProductionVmBranchConfig {
+    assert_ne!(
+        lifecycle.authority.inner.loop_impl().future_decision_seed(),
+        seed
+    );
+    lifecycle.arena.branch = Some(ProductionVmBranchConfig {
         base: configuration.clone(),
         frontier,
         seed: Some(seed),
     });
     lifecycle
+        .authority
         .inner
         .loop_impl_mut()
         .set_branch_frontier_cap(frontier)
@@ -1150,25 +1185,34 @@ fn branch_reseed_changes_the_live_scheduler_seed_at_its_source_boundary() {
         })
         .unwrap_or_else(|error| panic!("branch reseed should apply: {error}"));
 
-    assert_eq!(lifecycle.inner.loop_impl().future_decision_seed(), seed);
-    assert!(lifecycle.branch.is_none());
+    assert_eq!(
+        lifecycle.authority.inner.loop_impl().future_decision_seed(),
+        seed
+    );
+    assert!(lifecycle.arena.branch.is_none());
 }
 
 #[test]
 fn ordered_branch_reseeds_advance_without_dropping_a_generation() {
     let source = nonterminal_signal_replay_scenario();
     let mut lifecycle = production_loop_without_backends(&source);
-    lifecycle.initial_lifecycle_observations_pending = false;
-    let configuration = lifecycle.inner.loop_impl().configuration().clone();
-    let frontier = lifecycle.inner.loop_impl().frontier();
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
+    let configuration = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
+    let frontier = lifecycle.authority.inner.loop_impl().frontier();
     let first_seed = Seed::from_u64(29);
     let second_seed = Seed::from_u64(47);
-    lifecycle.branch = Some(ProductionVmBranchConfig {
+    lifecycle.arena.branch = Some(ProductionVmBranchConfig {
         base: configuration.clone(),
         frontier,
         seed: Some(first_seed),
     });
     lifecycle
+        .arena
         .continuation_branches
         .push_back(ProductionVmBranchConfig {
             base: configuration.clone(),
@@ -1176,6 +1220,7 @@ fn ordered_branch_reseeds_advance_without_dropping_a_generation() {
             seed: Some(second_seed),
         });
     lifecycle
+        .authority
         .inner
         .loop_impl_mut()
         .set_branch_frontier_cap(frontier)
@@ -1188,10 +1233,10 @@ fn ordered_branch_reseeds_advance_without_dropping_a_generation() {
         })
         .unwrap_or_else(|error| panic!("first branch reseed should apply: {error}"));
     assert_eq!(
-        lifecycle.inner.loop_impl().future_decision_seed(),
+        lifecycle.authority.inner.loop_impl().future_decision_seed(),
         first_seed
     );
-    assert!(lifecycle.branch.is_some());
+    assert!(lifecycle.arena.branch.is_some());
 
     lifecycle
         .drive_quantum(QuantumRequest {
@@ -1200,11 +1245,11 @@ fn ordered_branch_reseeds_advance_without_dropping_a_generation() {
         })
         .unwrap_or_else(|error| panic!("second branch reseed should apply: {error}"));
     assert_eq!(
-        lifecycle.inner.loop_impl().future_decision_seed(),
+        lifecycle.authority.inner.loop_impl().future_decision_seed(),
         second_seed
     );
-    assert!(lifecycle.branch.is_none());
-    assert!(lifecycle.continuation_branches.is_empty());
+    assert!(lifecycle.arena.branch.is_none());
+    assert!(lifecycle.arena.continuation_branches.is_empty());
 }
 
 #[test]
@@ -1499,12 +1544,13 @@ fn production_queued_broadcast_lifecycle() -> ProductionVmLifecycleLoop {
     )
     .unwrap_or_else(|error| panic!("broadcast scenario should build: {error}"));
     let mut lifecycle = production_loop_without_backends(&source);
-    lifecycle.initial_lifecycle_observations_pending = false;
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
     lifecycle.set_live_network_choice_pause(true);
 
     let mut payload = vec![0_u8; 60];
     payload[..6].copy_from_slice(&[0xff; 6]);
     lifecycle
+        .authority
         .inner
         .network_transaction_parts_mut()
         .3
@@ -1525,7 +1571,12 @@ fn production_queued_broadcast_lifecycle() -> ProductionVmLifecycleLoop {
 #[test]
 fn production_queued_broadcast_reserves_before_a_backend_run() {
     let mut lifecycle = production_queued_broadcast_lifecycle();
-    let parent = lifecycle.inner.loop_impl().configuration().clone();
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
     let outcome = lifecycle
         .drive_quantum(QuantumRequest {
             configuration: parent.clone(),
@@ -1567,6 +1618,7 @@ fn production_queued_broadcast_reserves_before_a_backend_run() {
     .discovery()
     .unwrap_or_else(|error| panic!("signal prefix should publish: {error}"));
     lifecycle
+        .transients
         .pending_live_network_prefix
         .as_mut()
         .unwrap_or_else(|| panic!("queued choice carries its production prefix"))
@@ -1591,7 +1643,12 @@ fn production_queued_broadcast_reserves_before_a_backend_run() {
 #[test]
 fn production_selected_preselection_returns_only_its_new_event_append() {
     let mut lifecycle = production_queued_broadcast_lifecycle();
-    let parent = lifecycle.inner.loop_impl().configuration().clone();
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
     let reserved = lifecycle
         .drive_quantum(QuantumRequest {
             configuration: parent,
@@ -1625,11 +1682,16 @@ fn production_selected_preselection_returns_only_its_new_event_append() {
 #[test]
 fn production_failed_boundary_cannot_publish_a_queued_reservation() {
     let mut lifecycle = production_queued_broadcast_lifecycle();
-    lifecycle.node_launcher = Box::new(FailingFinishLauncher {
+    lifecycle.authority.node_launcher = Box::new(FailingFinishLauncher {
         finish_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         fail_boundary: true,
     });
-    let parent = lifecycle.inner.loop_impl().configuration().clone();
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
     let error = lifecycle
         .drive_quantum(QuantumRequest {
             configuration: parent.clone(),
@@ -1646,7 +1708,10 @@ fn production_failed_boundary_cannot_publish_a_queued_reservation() {
     let choice = lifecycle
         .live_network_preselection()
         .unwrap_or_else(|| panic!("unpublished choice remains quarantined"));
-    assert_eq!(lifecycle.inner.loop_impl().configuration(), &parent);
+    assert_eq!(
+        lifecycle.authority.inner.loop_impl().configuration(),
+        &parent
+    );
     assert!(lifecycle.settle_live_network_preselection().is_err());
     assert!(
         lifecycle
@@ -1659,7 +1724,12 @@ fn production_failed_boundary_cannot_publish_a_queued_reservation() {
 fn choice_free_boot_rejects_a_due_queued_choice_before_any_run() {
     let mut lifecycle = production_queued_broadcast_lifecycle();
     lifecycle.set_choice_free_parallel_boot(true);
-    let parent = lifecycle.inner.loop_impl().configuration().clone();
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
 
     let error = lifecycle
         .drive_quantum(QuantumRequest {
@@ -1668,7 +1738,10 @@ fn choice_free_boot_rejects_a_due_queued_choice_before_any_run() {
         })
         .expect_err("queued choice violates the audited boot prefix");
     assert!(error.to_string().contains("choice-free parallel boot"));
-    assert_eq!(lifecycle.inner.loop_impl().configuration(), &parent);
+    assert_eq!(
+        lifecycle.authority.inner.loop_impl().configuration(),
+        &parent
+    );
 
     let choice = lifecycle
         .live_network_preselection()
@@ -1686,9 +1759,14 @@ fn production_lifecycle_pauses_on_a_new_live_signal_fault_frontier() {
     let source = finite_signal_replay_scenario();
     let mut lifecycle = production_loop_without_backends(&source);
     lifecycle.enable_signal_fault_campaign_promotion();
-    lifecycle.initial_lifecycle_observations_pending = false;
-    let parent = lifecycle.inner.loop_impl().configuration().clone();
-    let at = lifecycle.inner.loop_impl().frontier();
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
+    let at = lifecycle.authority.inner.loop_impl().frontier();
 
     let outcome = lifecycle
         .drive_quantum(QuantumRequest {
@@ -1718,8 +1796,13 @@ fn production_lifecycle_pauses_on_a_new_live_signal_fault_frontier() {
 fn production_lifecycle_does_not_export_live_frontiers_without_promotion_opt_in() {
     let source = finite_signal_replay_scenario();
     let mut lifecycle = production_loop_without_backends(&source);
-    lifecycle.initial_lifecycle_observations_pending = false;
-    let parent = lifecycle.inner.loop_impl().configuration().clone();
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
 
     let result = lifecycle.drive_quantum(QuantumRequest {
         configuration: parent,
@@ -1729,29 +1812,45 @@ fn production_lifecycle_does_not_export_live_frontiers_without_promotion_opt_in(
     if let Ok(outcome) = result {
         assert!(outcome.discovered_choices.is_empty());
     }
-    assert_eq!(lifecycle.inner.loop_impl().search_frontiers().len(), 1);
+    assert_eq!(
+        lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .search_frontiers()
+            .len(),
+        1
+    );
 }
 
 #[test]
 fn production_lifecycle_authenticates_typed_signal_branch_before_checkpointing() {
     let source = finite_signal_replay_scenario();
     let mut discovery = production_loop_without_backends(&source);
-    discovery.initial_lifecycle_observations_pending = false;
-    let parent = discovery.inner.loop_impl().configuration().clone();
+    discovery.arena.initial_lifecycle_observations_pending = false;
+    let parent = discovery
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
     discovery
         .evaluate_signal_fault_boundary()
         .unwrap_or_else(|error| panic!("finite producer boundary should evaluate: {error}"));
     let choices = discovery
+        .arena
         .fault_runtime
         .lock()
         .unwrap_or_else(|_| panic!("fault runtime should remain healthy"))
         .drain_search_choices();
     discovery
+        .authority
         .inner
         .loop_impl_mut()
         .record_pending_signal_fault_search_frontiers(choices)
         .unwrap_or_else(|error| panic!("runtime frontier should record: {error}"));
     let frontier = discovery
+        .authority
         .inner
         .loop_impl()
         .search_frontiers()
@@ -1768,9 +1867,10 @@ fn production_lifecycle_authenticates_typed_signal_branch_before_checkpointing()
         .unwrap_or_else(|error| panic!("sentinel branch should resolve: {error}"));
 
     let mut lifecycle = production_loop_without_backends(&source);
-    lifecycle.initial_lifecycle_observations_pending = false;
-    lifecycle.signal_fault_branches = VecDeque::from([branch.clone()]);
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
+    lifecycle.arena.signal_fault_branches = VecDeque::from([branch.clone()]);
     lifecycle
+        .authority
         .inner
         .loop_impl_mut()
         .set_branch_frontier_cap(branch.frontier())
@@ -1786,19 +1886,25 @@ fn production_lifecycle_authenticates_typed_signal_branch_before_checkpointing()
     assert_eq!(outcome.configuration, *branch.selected());
     assert_eq!(outcome.decisions, branch.decisions());
     assert!(outcome.discovered_choices.is_empty());
-    assert!(lifecycle.signal_fault_branches.is_empty());
+    assert!(lifecycle.arena.signal_fault_branches.is_empty());
 }
 
 #[test]
 fn production_lifecycle_rejects_typed_signal_branch_without_producer_choice() {
     let source = nonterminal_signal_replay_scenario();
     let mut lifecycle = production_loop_without_backends(&source);
-    lifecycle.initial_lifecycle_observations_pending = false;
-    let parent = lifecycle.inner.loop_impl().configuration().clone();
-    let frontier = lifecycle.inner.loop_impl().frontier();
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
+    let frontier = lifecycle.authority.inner.loop_impl().frontier();
     let branch = promoted_signal_branch(&parent, frontier, b"missing-promoted-signal", 1);
-    lifecycle.signal_fault_branches = VecDeque::from([branch.clone()]);
+    lifecycle.arena.signal_fault_branches = VecDeque::from([branch.clone()]);
     lifecycle
+        .authority
         .inner
         .loop_impl_mut()
         .set_branch_frontier_cap(branch.frontier())
@@ -1816,14 +1922,17 @@ fn production_lifecycle_rejects_typed_signal_branch_without_producer_choice() {
             .to_string()
             .contains("no exact observed producer choice")
     );
-    assert_eq!(lifecycle.signal_fault_branches, VecDeque::from([branch]));
+    assert_eq!(
+        lifecycle.arena.signal_fault_branches,
+        VecDeque::from([branch])
+    );
 }
 #[test]
 fn lifecycle_reports_launch_authority_cleanup_after_backend_shutdown() {
     let source = initially_violated_scenario();
     let finish_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut lifecycle = production_loop_without_backends(&source);
-    lifecycle.node_launcher = Box::new(FailingFinishLauncher {
+    lifecycle.authority.node_launcher = Box::new(FailingFinishLauncher {
         finish_calls: Arc::clone(&finish_calls),
         fail_boundary: false,
     });
@@ -1852,14 +1961,15 @@ fn lifecycle_retains_aggregate_launcher_after_generation_lease_failure() {
         },
     );
     lifecycle
+        .authority
         .retained_hot_fork_disk_owners
         .push(Box::new(RecordingRetainedResource {
             finish_order: Arc::clone(&order),
             label: "disk-resource",
         }));
     let node = node();
-    lifecycle.node_generations.insert(node.clone(), 9);
-    lifecycle.node_leases.insert(
+    lifecycle.authority.node_generations.insert(node.clone(), 9);
+    lifecycle.authority.node_leases.insert(
         node.clone(),
         Box::new(RecordingNodeLease {
             identity: ProductionVmNodeGeneration::new(node, 9)
@@ -1869,7 +1979,7 @@ fn lifecycle_retains_aggregate_launcher_after_generation_lease_failure() {
             fail: true,
         }),
     );
-    lifecycle.node_launcher = Box::new(RecordingFinishLauncher {
+    lifecycle.authority.node_launcher = Box::new(RecordingFinishLauncher {
         finish_order: Arc::clone(&order),
     });
 
@@ -1892,8 +2002,8 @@ fn lifecycle_retains_aggregate_launcher_after_generation_lease_failure() {
             .unwrap_or_else(|_| panic!("finish-order recorder should remain healthy")),
         vec!["lease"]
     );
-    assert_eq!(lifecycle.retained_resource_owners.len(), 1);
-    assert_eq!(lifecycle.retained_hot_fork_disk_owners.len(), 1);
+    assert_eq!(lifecycle.authority.retained_resource_owners.len(), 1);
+    assert_eq!(lifecycle.authority.retained_hot_fork_disk_owners.len(), 1);
 
     let repeated = QuantumLoop::shutdown(&mut lifecycle)
         .err()
@@ -1905,8 +2015,8 @@ fn lifecycle_retains_aggregate_launcher_after_generation_lease_failure() {
             .unwrap_or_else(|_| panic!("finish-order recorder should remain healthy")),
         vec!["lease"]
     );
-    assert_eq!(lifecycle.retained_resource_owners.len(), 1);
-    assert_eq!(lifecycle.retained_hot_fork_disk_owners.len(), 1);
+    assert_eq!(lifecycle.authority.retained_resource_owners.len(), 1);
+    assert_eq!(lifecycle.authority.retained_hot_fork_disk_owners.len(), 1);
 }
 
 #[test]
@@ -1921,14 +2031,18 @@ fn lifecycle_releases_retained_resources_after_lease_before_aggregate_launcher()
         },
     );
     lifecycle
+        .authority
         .retained_hot_fork_disk_owners
         .push(Box::new(RecordingRetainedResource {
             finish_order: Arc::clone(&order),
             label: "disk-resource",
         }));
     let node = node();
-    lifecycle.node_generations.insert(node.clone(), 11);
-    lifecycle.node_leases.insert(
+    lifecycle
+        .authority
+        .node_generations
+        .insert(node.clone(), 11);
+    lifecycle.authority.node_leases.insert(
         node.clone(),
         Box::new(RecordingNodeLease {
             identity: ProductionVmNodeGeneration::new(node, 11)
@@ -1938,7 +2052,7 @@ fn lifecycle_releases_retained_resources_after_lease_before_aggregate_launcher()
             fail: false,
         }),
     );
-    lifecycle.node_launcher = Box::new(RecordingFinishLauncher {
+    lifecycle.authority.node_launcher = Box::new(RecordingFinishLauncher {
         finish_order: Arc::clone(&order),
     });
 
@@ -1951,8 +2065,8 @@ fn lifecycle_releases_retained_resources_after_lease_before_aggregate_launcher()
             .unwrap_or_else(|_| panic!("finish-order recorder should remain healthy")),
         vec!["lease", "disk-resource", "launcher"]
     );
-    assert!(lifecycle.retained_hot_fork_disk_owners.is_empty());
-    assert_eq!(lifecycle.retained_resource_owners.len(), 1);
+    assert!(lifecycle.authority.retained_hot_fork_disk_owners.is_empty());
+    assert_eq!(lifecycle.authority.retained_resource_owners.len(), 1);
 
     QuantumLoop::shutdown(&mut lifecycle)
         .unwrap_or_else(|error| panic!("repeated cleanup should remain successful: {error}"));
@@ -2107,7 +2221,7 @@ fn virtual_time_coordinate_selects_the_latest_boundary_not_after_the_target() {
     let configuration = hash("configuration");
     let reduced_state = hash("reduced-state");
     let graph = graph_runtime(configuration, reduced_state);
-    lifecycle.debug_runtime_evidence = vec![
+    lifecycle.caches.debug_runtime_evidence = vec![
         bound_evidence(configuration, reduced_state, 10, 11, 1),
         bound_evidence(configuration, reduced_state, 20, 21, 2),
         bound_evidence(configuration, reduced_state, 100, 101, 3),
@@ -2133,7 +2247,7 @@ fn node_icount_coordinate_does_not_alias_a_later_same_configuration_boundary() {
     let configuration = hash("configuration");
     let reduced_state = hash("reduced-state");
     let graph = graph_runtime(configuration, reduced_state);
-    lifecycle.debug_runtime_evidence = vec![
+    lifecycle.caches.debug_runtime_evidence = vec![
         bound_evidence(configuration, reduced_state, 10, 11, 1),
         bound_evidence(configuration, reduced_state, 20, 21, 2),
         bound_evidence(configuration, reduced_state, 100, 101, 3),
@@ -2199,7 +2313,12 @@ mod initial_terminal_boundary {
             crucible_engine::Seed::from_u64(42),
         )?;
         let mut lifecycle = production_loop_without_backends(&source);
-        let configuration = lifecycle.inner.loop_impl().configuration().clone();
+        let configuration = lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .configuration()
+            .clone();
         let outcome = lifecycle.drive_quantum(QuantumRequest {
             configuration: configuration.clone(),
             control: Vec::new(),
@@ -2246,7 +2365,12 @@ mod initial_terminal_boundary {
             crucible_engine::Seed::from_u64(42),
         )?;
         let mut lifecycle = production_loop_without_backends(&source);
-        let configuration = lifecycle.inner.loop_impl().configuration().clone();
+        let configuration = lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .configuration()
+            .clone();
         let outcome = lifecycle.drive_quantum(QuantumRequest {
             configuration,
             control: Vec::new(),
@@ -2284,8 +2408,13 @@ mod initial_terminal_boundary {
     fn initial_terminal_assertion_returns_without_advancing_a_backend() {
         let source = initially_violated_scenario();
         let mut lifecycle = production_loop_without_backends(&source);
-        let configuration = lifecycle.inner.loop_impl().configuration().clone();
-        let frontier = lifecycle.inner.loop_impl().frontier();
+        let configuration = lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .configuration()
+            .clone();
+        let frontier = lifecycle.authority.inner.loop_impl().frontier();
 
         let outcome = lifecycle
             .drive_quantum(QuantumRequest {

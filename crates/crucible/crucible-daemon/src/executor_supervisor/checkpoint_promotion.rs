@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     AssignmentLedger, AttemptAdmissionValidator, AttemptExecutionKey, AttemptRuntimeState,
-    CheckpointPromotionExecutionBasis,
+    CheckpointPromotionExecutionBasis, PausedCheckpointPhase,
 };
 
 /// Durable outcome of reserving a replay-validated paused-root replacement.
@@ -177,6 +177,7 @@ where
                     execution_basis,
                     execution,
                     checkpoint,
+                    phase: PausedCheckpointPhase::Raw,
                     promotion_basis: Some(promotion_basis),
                     ..
                 }),
@@ -224,7 +225,7 @@ where
         Ok(match state {
             Some(AttemptRuntimeState::Paused {
                 execution: current,
-                promotion_basis: None,
+                phase: PausedCheckpointPhase::Promoted,
                 ..
             }) if current == execution => true,
             Some(current) => current.execution() != execution,
@@ -256,6 +257,7 @@ where
                 execution_basis,
                 execution,
                 checkpoint,
+                phase: PausedCheckpointPhase::Raw,
                 promotion_basis: Some(promotion_basis),
                 ..
             }) => Some(PausedCheckpointPromotionRecovery {
@@ -293,6 +295,7 @@ where
                     execution_basis,
                     execution,
                     checkpoint,
+                    phase: PausedCheckpointPhase::Raw,
                     promotion_basis: Some(promotion_basis),
                     ..
                 } => visitor(CheckpointPromotionRestartWork::Paused(
@@ -362,6 +365,7 @@ where
                 daemon_epoch,
                 execution: current_execution,
                 checkpoint,
+                phase: PausedCheckpointPhase::Raw,
                 promotion_basis,
             } if current_execution == execution && checkpoint == source_checkpoint => {
                 let next = AttemptRuntimeState::CheckpointPromoting {
@@ -397,6 +401,7 @@ where
             AttemptRuntimeState::Paused {
                 execution: current_execution,
                 checkpoint,
+                phase: PausedCheckpointPhase::Promoted,
                 ..
             } if current_execution == execution && checkpoint == promoted_checkpoint => {
                 Ok(CheckpointPromotionStageOutcome::AlreadyPromoted)
@@ -449,6 +454,7 @@ where
                     daemon_epoch,
                     execution,
                     checkpoint: promoted_checkpoint,
+                    phase: PausedCheckpointPhase::Promoted,
                     // A replay-validated replacement is already safe to
                     // resume. Retaining the raw-promotion basis would enqueue
                     // the completed comparison again after every daemon
@@ -465,6 +471,7 @@ where
             AttemptRuntimeState::Paused {
                 execution: current_execution,
                 checkpoint,
+                phase: PausedCheckpointPhase::Promoted,
                 ..
             } if current_execution == execution && checkpoint == promoted_checkpoint => {
                 Ok(CheckpointPromotionCompletionOutcome::AlreadyPromoted)
@@ -521,6 +528,7 @@ where
                     daemon_epoch,
                     execution,
                     checkpoint: source_checkpoint,
+                    phase: PausedCheckpointPhase::Raw,
                     promotion_basis,
                 };
                 let advance = self.advance_attempt(key, current, Some(next))?;
@@ -532,6 +540,7 @@ where
             AttemptRuntimeState::Paused {
                 execution: current_execution,
                 checkpoint,
+                phase: PausedCheckpointPhase::Raw,
                 ..
             } if current_execution == execution && checkpoint == source_checkpoint => {
                 Ok(CheckpointPromotionCompletionOutcome::Reverted)

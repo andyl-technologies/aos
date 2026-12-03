@@ -105,12 +105,14 @@ impl ProductionVmHotForkDiskCustody {
     ) -> Result<(), SchedulerError> {
         if !self.source_identity_current(
             lifecycle
+                .authority
                 .inner
                 .backend()
                 .process_identity(node)
                 .ok()
                 .as_ref(),
             lifecycle
+                .authority
                 .node_leases
                 .get(node)
                 .map(|lease| lease.identity()),
@@ -120,6 +122,7 @@ impl ProductionVmHotForkDiskCustody {
             ));
         }
         let graph = lifecycle
+            .authority
             .inner
             .backend_mut()
             .query_hot_fork_source_graph(
@@ -135,12 +138,14 @@ impl ProductionVmHotForkDiskCustody {
         self.authenticate_graph_receipt(&graph)?;
         if !self.source_identity_current(
             lifecycle
+                .authority
                 .inner
                 .backend()
                 .process_identity(node)
                 .ok()
                 .as_ref(),
             lifecycle
+                .authority
                 .node_leases
                 .get(node)
                 .map(|lease| lease.identity()),
@@ -219,10 +224,17 @@ impl ProductionVmLifecycleLoop {
         SchedulerError,
     > {
         if self
+            .authority
             .node_leases
             .get(node)
             .is_none_or(|lease| lease.identity() != &prior.source_generation)
-            || self.inner.backend().process_identity(node).ok().as_ref()
+            || self
+                .authority
+                .inner
+                .backend()
+                .process_identity(node)
+                .ok()
+                .as_ref()
                 != Some(&prior.source_process)
             || !prior.current()?
         {
@@ -268,13 +280,14 @@ impl ProductionVmLifecycleLoop {
     > {
         #[cfg(any(test, feature = "test-support"))]
         if self
+            .authority
             .node_leases
             .get(node)
             .is_some_and(|lease| lease.scripted_vmstate_only_hot_fork())
         {
             return Ok(None);
         }
-        let launch = self.launch_configs.get(node).ok_or_else(|| {
+        let launch = self.caches.launch_configs.get(node).ok_or_else(|| {
             hot_fork_boundary_error(format!(
                 "hot-fork node `{}` has no launch profile",
                 node.name
@@ -300,11 +313,12 @@ impl ProductionVmLifecycleLoop {
                 hot_fork_boundary_error("rooted hot-fork launch lost its authored boot image")
             })?
             .to_owned();
-        let expected_boot = *self.immutable_root_images.get(node).ok_or_else(|| {
+        let expected_boot = *self.inputs.immutable_root_images.get(node).ok_or_else(|| {
             hot_fork_boundary_error("rooted hot-fork node lost its authored boot-image hash")
         })?;
 
         let process = self
+            .authority
             .inner
             .backend()
             .process_identity(node)
@@ -312,6 +326,7 @@ impl ProductionVmLifecycleLoop {
                 hot_fork_boundary_error(format!("read hot-fork source process: {error}"))
             })?;
         let first = self
+            .authority
             .inner
             .backend_mut()
             .begin_hot_fork_disk_seal(node)
@@ -327,6 +342,7 @@ impl ProductionVmLifecycleLoop {
         let original_root = match prior {
             Some(custody) => custody.files.open_current_overlay()?,
             None => self
+                .authority
                 .node_leases
                 .get(node)
                 .ok_or_else(|| {
@@ -362,7 +378,7 @@ impl ProductionVmLifecycleLoop {
                         "construct exact hot-fork root request: {error}",
                     ))
                 })?;
-        let lease = self.node_leases.get_mut(node).ok_or_else(|| {
+        let lease = self.authority.node_leases.get_mut(node).ok_or_else(|| {
             hot_fork_boundary_error("hot-fork source lost its original generation lease")
         })?;
         let (detached, detached_path) = lease
@@ -380,20 +396,22 @@ impl ProductionVmLifecycleLoop {
             .map_err(|error| {
                 hot_fork_boundary_error(format!("bind detached overlay to original cwd: {error}"))
             })?;
-        self.inner
+        self.authority
+            .inner
             .backend_mut()
             .add_hot_fork_detached_root_overlay(node, &request, &detached_name)
             .map_err(|error| {
                 hot_fork_boundary_error(format!("register detached hot-fork overlay: {error}",))
             })?;
-        self.node_leases
+        self.authority
+            .node_leases
             .get(node)
             .ok_or_else(|| hot_fork_boundary_error("source lost its original generation lease"))?
             .authenticate_hot_fork_overlay_name(process.process_id, &detached, &detached_path)
             .map_err(|error| {
                 hot_fork_boundary_error(format!("recheck detached overlay binding: {error}"))
             })?;
-        if self.inner.backend().process_identity(node).ok() != Some(process.clone()) {
+        if self.authority.inner.backend().process_identity(node).ok() != Some(process.clone()) {
             return Err(hot_fork_boundary_error(
                 "source process changed during detached overlay admission",
             ));
@@ -403,6 +421,7 @@ impl ProductionVmLifecycleLoop {
         // revalidates these generations, and retains its own barrier only after
         // the fresh overlays and read-only snapshots are installed.
         let current = self
+            .authority
             .inner
             .backend_mut()
             .query_hot_fork_disk_seal(node)
@@ -421,6 +440,7 @@ impl ProductionVmLifecycleLoop {
             ));
         }
         let sealed = self
+            .authority
             .inner
             .backend_mut()
             .seal_hot_fork_disk_roots(node, &current, std::slice::from_ref(&request))
@@ -430,7 +450,7 @@ impl ProductionVmLifecycleLoop {
                 )
             })?;
 
-        let lease = self.node_leases.get(node).ok_or_else(|| {
+        let lease = self.authority.node_leases.get(node).ok_or_else(|| {
             hot_fork_boundary_error("sealed hot-fork source lost its original generation lease")
         })?;
         let snapshot = original_root;
@@ -451,10 +471,11 @@ impl ProductionVmLifecycleLoop {
         )?;
         if let Some(prior) = prior {
             custody.files.retain_prior_backings(&prior.files)?;
-        } else if let Some(backings) = self.hot_fork_backing_files.get(node) {
+        } else if let Some(backings) = self.authority.hot_fork_backing_files.get(node) {
             custody.files.retain_adopted_backings(backings)?;
         }
         let latest = self
+            .authority
             .inner
             .backend_mut()
             .query_hot_fork_disk_seal(node)
@@ -463,7 +484,7 @@ impl ProductionVmLifecycleLoop {
             })?;
         if !custody.native_current(&latest)
             || !custody.current()?
-            || self.inner.backend().process_identity(node).ok() != Some(process)
+            || self.authority.inner.backend().process_identity(node).ok() != Some(process)
         {
             return Err(hot_fork_boundary_error(
                 "sealed disk basis changed before template preparation",

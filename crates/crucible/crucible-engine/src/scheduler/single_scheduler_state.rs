@@ -134,7 +134,7 @@ impl SingleScheduler {
         )?;
 
         let frontier = frontier_for(&nodes, None)?;
-        let trigger_actions = TriggerActionState::default();
+        let trigger_actions = Arc::new(TriggerActionState::default());
 
         let world_scheduling_nodes = scenario
             .trigger_static_topology
@@ -912,6 +912,30 @@ impl SingleScheduler {
         &self.event_log
     }
 
+    /// Returns a cheap `Send + Sync` reader handle over the scheduler's unified Run Journal.
+    #[must_use]
+    pub fn run_journal_handle(&self) -> RunJournalHandle {
+        self.event_log.run_journal_handle()
+    }
+
+    /// Captures the scheduler's current [`JournalPosition`] without forcing a segment seal.
+    #[must_use]
+    pub fn journal_position(&self) -> JournalPosition {
+        self.event_log.journal_position()
+    }
+
+    /// Returns the running O(1) entry-prefix digest of the scheduler's event stream.
+    #[must_use]
+    pub const fn entry_prefix_digest(&self) -> EntryPrefixDigest {
+        self.event_log.entry_prefix_digest()
+    }
+
+    /// Returns the running O(1) causal-prefix digest of the scheduler's event stream.
+    #[must_use]
+    pub const fn causal_prefix_digest(&self) -> CausalPrefixDigest {
+        self.event_log.causal_prefix_digest()
+    }
+
     /// Returns the scheduler-owned condition-evaluation prefix.
     #[must_use]
     pub fn condition_event_log_prefix(&self) -> &ConditionEventLogPrefix {
@@ -1117,12 +1141,12 @@ impl SingleScheduler {
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
         self.validate_trigger_firings(firings)?;
         let mut entries = self.trigger_firing_entries(firings)?;
-        let mut trigger_actions = self.trigger_actions.clone();
+        let mut trigger_actions = Arc::clone(&self.trigger_actions);
         let mut action_entries = Vec::new();
         for firing in firings.iter() {
             let mut path = Vec::new();
             apply_trigger_action(
-                &mut trigger_actions,
+                Arc::make_mut(&mut trigger_actions),
                 self.trigger_static_topology.as_ref(),
                 firing,
                 firing.action(),

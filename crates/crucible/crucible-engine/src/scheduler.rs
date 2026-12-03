@@ -101,6 +101,7 @@ mod inactive_time;
 mod io_inventory;
 mod liveness;
 mod run_admission;
+pub mod run_journal;
 mod runtime_state;
 mod scenario;
 mod settled_attestation;
@@ -123,6 +124,14 @@ pub(crate) use event_codec::{
 pub use event_log::*;
 pub use liveness::*;
 pub use run_admission::{PreparedRunAdmission, PreparedRunInputInventory};
+pub use run_journal::{
+    CausalPrefixDigest, DEFAULT_MAXIMUM_EVENT_LOG_BYTES, DirectoryRunJournalSegmentStore,
+    EntryPrefixDigest, JournalPosition, MAX_RUN_JOURNAL_SEALED_SEGMENTS,
+    MemoryRunJournalSegmentStore, RUN_JOURNAL_SEAL_TARGET_BYTES,
+    RUN_JOURNAL_SEGMENT_HARD_MAX_BYTES, RUN_JOURNAL_SEGMENT_SCHEMA_VERSION, RunJournal,
+    RunJournalAppendSummary, RunJournalError, RunJournalHandle, RunJournalSegmentRef,
+    RunJournalSegmentStore, SealReceipt, SegmentChainDigest,
+};
 pub use runtime_state::*;
 pub use scenario::*;
 pub use topology::*;

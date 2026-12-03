@@ -5,7 +5,7 @@
 //! attempt identity, so restart recovery does not materialize daemon history in
 //! memory. Every file is bounded, checksummed, strictly decoded, and published
 //! through an fsynced staging file followed by an atomic link or rename.
-//! Startup accepts only a bounded inventory of exact v15 attempt records; stale
+//! Startup accepts only a bounded inventory of exact v16 attempt records; stale
 //! staging names and every noncurrent record shape fail closed.
 //! Retention administration is a separate mutable capability whose fence binds
 //! one combined operational-root scan to a persistent generation.
@@ -42,9 +42,9 @@ mod record_codec;
 use record_codec::*;
 
 const ASSIGNMENT_MAGIC: &[u8] = b"crucible.executor.assignment-record.v1\0";
-const ATTEMPT_STATE_MAGIC: &[u8] = b"crucible.executor.attempt-state-record.v15\0";
+const ATTEMPT_STATE_MAGIC: &[u8] = b"crucible.executor.attempt-state-record.v16\0";
 const ASSIGNMENT_CHECKSUM_DOMAIN: &str = "crucible.executor.assignment-record.v1";
-const ATTEMPT_STATE_CHECKSUM_DOMAIN: &str = "crucible.executor.attempt-state-record.v15";
+const ATTEMPT_STATE_CHECKSUM_DOMAIN: &str = "crucible.executor.attempt-state-record.v16";
 const RETENTION_STATE_MAGIC: &[u8] = b"crucible.executor.assignment-retention-state.v1\0";
 const RETENTION_STATE_CHECKSUM_DOMAIN: &str = "crucible.executor.assignment-retention-state.v1";
 const RETENTION_GENERATION_DOMAIN: &str = "crucible.executor.assignment-retention-generation.v1";
@@ -400,6 +400,20 @@ impl AttemptExecutionKey {
     }
 }
 
+/// Explicit replay-promotion phase of a durable paused checkpoint record.
+///
+/// Resume admission accepts only [`Self::Promoted`]. A [`Self::Raw`] record
+/// awaits replay-oracle validation and returns a retryable
+/// `not-current(promotion-pending)` disposition on submit and resume without
+/// losing its promotion work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PausedCheckpointPhase {
+    /// Raw captured checkpoint awaiting replay-oracle validation and promotion.
+    Raw,
+    /// Replay-validated checkpoint eligible for resume admission.
+    Promoted,
+}
+
 /// Durable operational state for one scoped attempt execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttemptRuntimeState {
@@ -450,6 +464,8 @@ pub enum AttemptRuntimeState {
         execution: ExecutionId,
         /// Complete durable exact-checkpoint root.
         checkpoint: ExactCheckpointId,
+        /// Explicit promotion phase distinguishing raw captures from resumable promoted roots.
+        phase: PausedCheckpointPhase,
         /// Resource/retention basis needed for automatic promotion recovery.
         promotion_basis: Option<CheckpointPromotionExecutionBasis>,
     },
@@ -769,6 +785,16 @@ impl AttemptRuntimeState {
             return false;
         }
 
+        if matches!(
+            self,
+            Self::Paused {
+                phase: PausedCheckpointPhase::Promoted,
+                promotion_basis: Some(_),
+                ..
+            }
+        ) {
+            return false;
+        }
         let promotion_basis = match self {
             Self::Paused {
                 promotion_basis, ..
@@ -779,8 +805,17 @@ impl AttemptRuntimeState {
             _ => None,
         };
         if scoped_capture
-            && matches!(self, Self::Paused { .. } | Self::CheckpointPromoting { .. })
-            && promotion_basis.is_none()
+            && matches!(
+                self,
+                Self::Paused {
+                    phase: PausedCheckpointPhase::Raw,
+                    promotion_basis: None,
+                    ..
+                } | Self::CheckpointPromoting {
+                    promotion_basis: None,
+                    ..
+                }
+            )
         {
             return false;
         }
