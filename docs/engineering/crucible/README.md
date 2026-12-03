@@ -77,6 +77,9 @@ Foundations:
 QEMU integration and transport:
 
 - [QEMU integration](qemu-integration.md): host-side launch and supervision.
+- [Bounded host RAM, paging, and scalable store](host-paged-ram.md):
+  `RamPolicy`, cgroup memory limits, SQLite heap controls, B-tree packed index,
+  `DecodeBudget`, bounded RPC resume payloads, and paused-boundary RAM paging.
 - [QEMU patch](qemu-patch.md): the atomic QEMU integration patch.
 - [QEMU plugin](qemu-plugin.md): the in-QEMU plugin.
 - [Shared-memory ABI](shmem-abi.md): the public data-plane layout.

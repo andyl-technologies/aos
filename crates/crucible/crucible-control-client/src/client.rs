@@ -679,12 +679,8 @@ impl ControlClient for RpcControlClient {
         request: ResumeSessionRequest,
     ) -> ControlClientFuture<'_, ResumeSessionResponse> {
         Box::pin(async move {
-            let body = self
-                .post_rpc_body(
-                    RESUME_SESSION_RPC_PATH,
-                    encode_resume_session_request(&request),
-                )
-                .await?;
+            let encoded = encode_resume_session_request(&request)?;
+            let body = self.post_rpc_body(RESUME_SESSION_RPC_PATH, encoded).await?;
             decode_resume_session_response(&body)
         })
     }
@@ -930,7 +926,23 @@ fn encode_create_session_request(request: &CreateSessionRequest) -> Vec<u8> {
     output.into_bytes()
 }
 
-fn encode_resume_session_request(request: &ResumeSessionRequest) -> Vec<u8> {
+fn encode_resume_session_request(
+    request: &ResumeSessionRequest,
+) -> Result<Vec<u8>, ControlClientError> {
+    let scenario_binary = request.scenario.to_compact_binary();
+    let schedule_binary = request.schedule.to_compact_binary();
+    let checkpoint_binary = request.checkpoint.to_compact_binary();
+    let model_wire_bytes = scenario_binary
+        .len()
+        .saturating_add(schedule_binary.len())
+        .saturating_add(checkpoint_binary.len())
+        .saturating_mul(2);
+    crucible_control_api::validate_inline_resume_payload_bytes(
+        "resume-model-envelope",
+        model_wire_bytes,
+        crucible_control_api::RESUME_INLINE_MODEL_ENVELOPE_MAX_BYTES,
+    )?;
+
     let mut output = String::new();
     output.push_str("crucible.rpc/resume-session-request\n");
     push_line(&mut output, "scenario-id", &request.scenario.id().to_hex());
@@ -947,20 +959,17 @@ fn encode_resume_session_request(request: &ResumeSessionRequest) -> Vec<u8> {
     push_line(
         &mut output,
         "scenario-payload",
-        &hex_encode(&request.scenario.to_compact_binary()),
+        &hex_encode(&scenario_binary),
     );
     push_line(&mut output, "seed", &request.seed.to_hex());
-    push_line(
-        &mut output,
-        "schedule",
-        &hex_encode(&request.schedule.to_compact_binary()),
-    );
-    push_line(
-        &mut output,
-        "checkpoint",
-        &hex_encode(&request.checkpoint.to_compact_binary()),
-    );
+    push_line(&mut output, "schedule", &hex_encode(&schedule_binary));
+    push_line(&mut output, "checkpoint", &hex_encode(&checkpoint_binary));
     if let Some(closure) = &request.replay_closure {
+        crucible_control_api::validate_inline_resume_payload_bytes(
+            "resume-replay-closure",
+            closure.payload_len(),
+            crucible_control_api::RESUME_REPLAY_CLOSURE_MAX_BYTES,
+        )?;
         push_line(
             &mut output,
             "campaign-replay-closure-version",
@@ -983,6 +992,11 @@ fn encode_resume_session_request(request: &ResumeSessionRequest) -> Vec<u8> {
         );
     }
     let source = &request.observation_source;
+    crucible_control_api::validate_inline_resume_payload_bytes(
+        "resume-observation-source",
+        source.payload_len(),
+        crucible_control_api::RESUME_OBSERVATION_SOURCE_MAX_BYTES,
+    )?;
     push_line(
         &mut output,
         "campaign-observation-source-version",
@@ -1013,7 +1027,13 @@ fn encode_resume_session_request(request: &ResumeSessionRequest) -> Vec<u8> {
         "campaign-observation-source-evidence",
         &hex_encode(source.evidence()),
     );
-    output.into_bytes()
+    let bytes = output.into_bytes();
+    crucible_control_api::validate_inline_resume_payload_bytes(
+        "resume-session-rpc-body",
+        bytes.len(),
+        crucible_control_api::RESUME_SESSION_RPC_INLINE_MAX_BYTES,
+    )?;
+    Ok(bytes)
 }
 
 fn encode_destroy_session_request(request: &DestroySessionRequest) -> Vec<u8> {

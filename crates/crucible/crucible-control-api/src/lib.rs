@@ -37,13 +37,16 @@ pub use lifecycle::{
     DebugRepositionResult, DestroySessionRequest, DestroySessionResponse, GetReproductionRequest,
     GetReproductionResponse, LIFECYCLE_SESSION_MAILBOX_CAPACITY,
     LIFECYCLE_SESSION_STARTUP_MAX_ACTOR_YIELDS, LifecycleApiError, LifecycleResourceLimit,
-    ListScenariosResponse, ListSessionsResponse, RESUME_OBSERVATION_PREPARATION_CAPACITY,
-    RESUME_OBSERVATION_PREPARATION_TIMEOUT, RESUME_OBSERVATION_SOURCE_MAX_BYTES,
-    RESUME_REPLAY_CLOSURE_MAX_BYTES, ReproductionCommandDecodeError, ReproductionCommandPayload,
-    ReproductionCommandRecord, ReproductionCommandResult, ResumeObservationSource,
+    ListScenariosResponse, ListSessionsResponse, RESUME_INLINE_MODEL_ENVELOPE_MAX_BYTES,
+    RESUME_OBSERVATION_PREPARATION_CAPACITY, RESUME_OBSERVATION_PREPARATION_TIMEOUT,
+    RESUME_OBSERVATION_SOURCE_MAX_BYTES, RESUME_PAYLOAD_CHUNK_MAX_BYTES,
+    RESUME_REPLAY_CLOSURE_MAX_BYTES, RESUME_SESSION_RPC_INLINE_MAX_BYTES,
+    RESUME_STAGED_PAYLOAD_MAX_BYTES, ReproductionCommandDecodeError, ReproductionCommandPayload,
+    ReproductionCommandRecord, ReproductionCommandResult, ResumeDurableArtifactRef,
+    ResumeObservationSource, ResumePayloadAssembler, ResumePayloadChunk, ResumePayloadKind,
     ResumeReplayClosure, ResumeSessionRequest, ResumeSessionResponse, ScenarioCatalogEntry,
     ScenarioCatalogSource, ScenarioSummary, SessionId, SessionRef, SessionRetentionUpdateError,
-    SessionSummary,
+    SessionSummary, split_resume_payload_chunks, validate_inline_resume_payload_bytes,
 };
 pub mod open_set;
 pub use open_set::{

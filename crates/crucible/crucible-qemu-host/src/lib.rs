@@ -80,6 +80,9 @@ mod production_fault_sink;
 mod qmp;
 mod quantum;
 mod quantum_boundary;
+#[cfg(target_os = "linux")]
+pub mod ram_paging;
+pub mod ram_policy;
 mod realization;
 mod shutdown;
 #[cfg(target_os = "linux")]
@@ -163,6 +166,8 @@ pub use linux_attempt_process::{
     LinuxQemuHotForkChildProcessAuthority, MAX_LINUX_QEMU_PROCESS_FINISH_TIMEOUT,
     MIN_LINUX_QEMU_PROCESS_FINISH_TIMEOUT,
 };
+#[cfg(target_os = "linux")]
+pub use linux_cgroup::{LinuxQemuCgroupError, LinuxQemuCgroupLimits};
 #[cfg(target_os = "linux")]
 pub use live_plugin_gate::{
     LivePluginInstallAdmission, LivePluginInstallGateConfig, LivePluginInstallGateError,
@@ -299,6 +304,16 @@ pub use quantum::{
     QemuPendingQuantum, QemuQuantumError, QemuQuantumOperation, QemuQuantumOperationPlane,
     QemuQuantumReport, QemuQuantumShmemConfig, QemuQuantumShmemHotPath, QemuQuantumShmemView,
     assert_qemu_quantum_hot_path_is_shmem_only,
+};
+#[cfg(target_os = "linux")]
+pub use ram_paging::{
+    EvictionReport, FaultServiceStats, HOST_PAGE_SIZE, PageResidencyBitset, PagedRamRegion,
+    PausedRestoreMode, RamPagingError, RestoreReport, UserfaultfdAvailability, UserfaultfdPager,
+    probe_userfaultfd, select_paused_restore_mode,
+};
+pub use ram_policy::{
+    CgroupMemoryControls, MemoryBudget, MemoryBudgetError, MemoryBudgetPermit, RamPolicy,
+    RamPolicyError, SwapMode,
 };
 pub use realization::{
     QemuBakedGenesisSnapshot, QemuReplayOracleEvidence, QemuReplayOracleMatch,

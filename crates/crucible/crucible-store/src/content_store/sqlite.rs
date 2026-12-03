@@ -24,6 +24,7 @@ use super::admin::{
     InventoryCounter, PhysicalRepairAuthority, persistent_inventory_generation,
     physical_storage_identity,
 };
+use super::sqlite_heap::{SqliteHeapPolicy, shrink_connection_and_release};
 use super::*;
 
 const DATABASE_FILE: &str = "objects.sqlite3";
@@ -43,18 +44,39 @@ const READ_STATEMENT_CACHE_CAPACITY: usize = 2;
 pub struct SqliteBlobBackend {
     name: String,
     root: PathBuf,
-    connection: Arc<Mutex<Connection>>,
+    // Drop the read-only connection before the writer so SQLite can cleanly
+    // checkpoint the WAL when the last backend handle closes.
     read_connection: Arc<Mutex<Connection>>,
+    connection: Arc<Mutex<Connection>>,
 }
 
 impl SqliteBlobBackend {
-    /// Opens or creates a durable SQLite object database at `root`.
+    /// Opens or creates a durable SQLite object database at `root` using the
+    /// default [`SqliteHeapPolicy`].
     ///
     /// # Errors
     ///
     /// Returns an I/O, SQLite, or metadata error if the database cannot be
     /// initialized or its persisted inventory identity is malformed.
     pub fn open(name: impl Into<String>, root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        Self::open_with_heap_policy(name, root, SqliteHeapPolicy::default())
+    }
+
+    /// Opens or creates a durable SQLite object database at `root` with an
+    /// explicit [`SqliteHeapPolicy`] bounding the process-wide SQLite heap and
+    /// per-connection page caches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O, SQLite, or metadata error if heap limits cannot be
+    /// installed, the database cannot be initialized, or its persisted
+    /// inventory identity is malformed.
+    pub fn open_with_heap_policy(
+        name: impl Into<String>,
+        root: impl Into<PathBuf>,
+        heap_policy: SqliteHeapPolicy,
+    ) -> Result<Self, StoreError> {
+        let _ = heap_policy.install_process_limits()?;
         let root = root.into();
         super::directory::create_dir_all_durable(&root)?;
 
@@ -76,6 +98,7 @@ impl SqliteBlobBackend {
         connection
             .execute_batch("PRAGMA auto_vacuum=FULL;")
             .map_err(|source| database_error("configure-sqlite-auto-vacuum", source))?;
+        heap_policy.configure_connection(&connection)?;
         let auto_vacuum: i64 = connection
             .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
             .map_err(|source| database_error("read-sqlite-auto-vacuum-mode", source))?;
@@ -134,6 +157,7 @@ impl SqliteBlobBackend {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|source| database_error("open-sqlite-blob-reader", source))?;
+        heap_policy.configure_connection(&read_connection)?;
         // Retain only the two read query plans. Every execution still reads
         // current rows and authenticates their bytes; no object data is cached.
         read_connection.set_prepared_statement_cache_capacity(READ_STATEMENT_CACHE_CAPACITY);
@@ -144,6 +168,27 @@ impl SqliteBlobBackend {
             connection: Arc::new(Mutex::new(connection)),
             read_connection: Arc::new(Mutex::new(read_connection)),
         })
+    }
+
+    /// Shrinks both connections' SQLite page caches and asks the native SQLite
+    /// allocator to release reclaimable memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Poisoned`] if either connection lock is poisoned.
+    pub fn release_cached_memory(&self) -> Result<i32, StoreError> {
+        let write_connection = self.lock_connection()?;
+        let write_released = shrink_connection_and_release(&write_connection);
+        drop(write_connection);
+
+        let read_connection = self
+            .read_connection
+            .lock()
+            .map_err(|_| StoreError::Poisoned {
+                operation: "lock-sqlite-blob-reader",
+            })?;
+        let read_released = shrink_connection_and_release(&read_connection);
+        Ok(write_released.saturating_add(read_released))
     }
 
     /// Returns the physical SQLite database directory.
@@ -478,6 +523,7 @@ impl BlobInventoryFence for SqliteInventoryFence<'_> {
             .map_err(|source| database_error("commit-sqlite-blob-delete", source))?;
         self.generation = self.generation.checked_add(1).ok_or(StoreError::Quota)?;
         checkpoint_reclaimed_pages(&self.connection)?;
+        let _ = shrink_connection_and_release(&self.connection);
         Ok(PlannedDeleteDisposition::Deleted)
     }
 

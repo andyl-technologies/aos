@@ -38,9 +38,14 @@ mod observation;
 mod planner_service;
 mod policy;
 mod repository;
+mod sqlite_heap;
 mod statistics;
 
 pub use model::{CampaignBudgetError, CampaignBudgetLedger};
+pub use sqlite_heap::{
+    NativeHeapError as SqliteNativeHeapError, SqliteHeapPolicy, SqliteHeapStats,
+    configure_sqlite_heap_limits, release_sqlite_heap_memory, sqlite_heap_stats,
+};
 
 pub use archive::{
     ArchiveInventoryDisposition, ArchiveObjectEntry, CampaignArchiveCheckpointResolver,

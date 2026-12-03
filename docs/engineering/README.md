@@ -234,6 +234,10 @@ QEMU integration and transport:
 
 - [QEMU integration](crucible/qemu-integration.md) covers host-side launch,
   supervision, and QMP.
+- [Bounded host RAM, paging, and scalable store](crucible/host-paged-ram.md)
+  covers `RamPolicy`, cgroup-v2 memory limits, `crucible-sqlite-heap`, the
+  B-tree packed index, `DecodeBudget`, bounded RPC resume payloads, and
+  paused-boundary RAM paging.
 - [The atomic QEMU patch](crucible/qemu-patch.md) covers what the patch adds,
   its capability catalog, file licenses, and regeneration.
 - [The in-QEMU plugin](crucible/qemu-plugin.md) covers the virtual clock, idle
