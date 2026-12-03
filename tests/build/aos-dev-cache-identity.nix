@@ -67,10 +67,23 @@ in
     && plain.pkgs.${name}.version == rustShared.pkgs.${name}.version)
   ["bash" "coreutils" "gnumake" "sed" "grep" "findutils" "gawk" "diffutils" "tar" "gzip" "patch"];
   assert builtins.all (name: plain.pkgs.${name}.drvPath == compilerShared.pkgs.${name}.drvPath)
-  ["accache" "rust" "go" "llvm" "gcc-libs" "openjdk" "bazel"];
-  assert compilerShared.pkgs.aos.ACCACHE_DIR == "/custom/compiler-cache";
-  assert compilerShared.pkgs.aos.ACCACHE_STATE_DIR == "/custom/compiler-state";
+  ["accache" "aos-reapi-local" "rust" "go" "llvm" "gcc-libs" "openjdk" "bazel"];
+  # Shipped Linux `aos` is built through Bazel; Cargo/accache cache identity is
+  # verified on `aos.passthru.tests` (which runs the Cargo workspace suite).
+  assert plain.pkgs.aos.drvPath == compilerShared.pkgs.aos.drvPath;
+  assert plain.pkgs.aos.drvPath == goOnly.pkgs.aos.drvPath;
+  assert plain.pkgs.aos.drvPath == rustShared.pkgs.aos.drvPath;
+  assert plain.pkgs.aos.drvPath != shared.pkgs.aos.drvPath;
+  assert plain.pkgs.aos.drvPath != bazelOnly.pkgs.aos.drvPath;
+  assert plain.pkgs.aos.drvPath != bazelRemoteOnly.pkgs.aos.drvPath;
+  assert plain.pkgs.aos.drvPath != bazelRemoteExec.pkgs.aos.drvPath;
+  assert plain.pkgs.aos.passthru.bazelBuild.drvPath != bazelOnly.pkgs.aos.passthru.bazelBuild.drvPath;
+  assert plain.pkgs.aos.passthru.bazelBuild.drvPath != bazelRemoteOnly.pkgs.aos.passthru.bazelBuild.drvPath;
+  assert bazelRemoteOnly.pkgs.aos.passthru.bazelBuild.drvPath != bazelRemoteExec.pkgs.aos.passthru.bazelBuild.drvPath;
+  assert compilerShared.pkgs.aos.passthru.tests.ACCACHE_DIR == "/custom/compiler-cache";
+  assert compilerShared.pkgs.aos.passthru.tests.ACCACHE_STATE_DIR == "/custom/compiler-state";
   assert !(plain.pkgs.aos ? ACCACHE_MANIFEST);
+  assert !(plain.pkgs.aos.passthru.tests ? ACCACHE_MANIFEST);
   assert !(compilerShared.pkgs.rust ? ACCACHE_MANIFEST);
   assert plain.pkgs.dwarves.drvPath != compilerShared.pkgs.dwarves.drvPath;
   assert plain.pkgs.boringssl.drvPath != compilerShared.pkgs.boringssl.drvPath;
@@ -121,25 +134,25 @@ in
   assert bazelRemoteExec.pkgs.envoy.AOS_BAZEL_REMOTE_SOCKET == "/custom/bazel-remote.sock";
   assert bazelRemoteExec.pkgs.envoy.AOS_BAZEL_REMOTE_EXEC == "1";
   assert builtins.all (name: plain.pkgs.${name}.drvPath == bazelRemoteOnly.pkgs.${name}.drvPath)
-  ["accache" "rust" "go" "llvm" "gcc-libs" "openjdk" "bazel"];
+  ["accache" "aos-reapi-local" "rust" "go" "llvm" "gcc-libs" "openjdk" "bazel"];
   assert builtins.all (name: plain.pkgs.${name}.drvPath == bazelRemoteExec.pkgs.${name}.drvPath)
-  ["accache" "rust" "go" "llvm" "gcc-libs" "openjdk" "bazel"];
+  ["accache" "aos-reapi-local" "rust" "go" "llvm" "gcc-libs" "openjdk" "bazel"];
   assert !(bazelRemoteOnly.pkgs.bazel ? AOS_BAZEL_REMOTE_SOCKET);
   assert !(bazelRemoteExec.pkgs.bazel ? AOS_BAZEL_REMOTE_SOCKET);
-  assert builtins.match "/custom/rust-cache/aos-[0-9a-f]+" rustTargetOnly.pkgs.aos.CARGO_TARGET_DIR != null;
-  assert !(rustTargetOnly.pkgs.aos ? CARGO_INCREMENTAL);
+  assert builtins.match "/custom/rust-cache/aos-[0-9a-f]+" rustTargetOnly.pkgs.aos.passthru.tests.CARGO_TARGET_DIR != null;
+  assert !(rustTargetOnly.pkgs.aos.passthru.tests ? CARGO_INCREMENTAL);
   assert plain.pkgs.rust.drvPath == rustShared.pkgs.rust.drvPath;
   assert plain.pkgs.go.drvPath == rustShared.pkgs.go.drvPath;
   assert plain.pkgs.llvm.drvPath == rustShared.pkgs.llvm.drvPath;
   assert plain.pkgs.gcc-libs.drvPath == rustShared.pkgs.gcc-libs.drvPath;
   assert plain.pkgs.openjdk.drvPath == rustShared.pkgs.openjdk.drvPath;
-  assert plain.pkgs.aos.drvPath != rustShared.pkgs.aos.drvPath;
+  assert plain.pkgs.aos.passthru.tests.drvPath != rustShared.pkgs.aos.passthru.tests.drvPath;
   assert plain.pkgs.aos.passthru.cargoArtifacts.drvPath == rustShared.pkgs.aos.passthru.cargoArtifacts.drvPath;
-  assert !(rustShared.pkgs.aos ? RUSTC_WRAPPER);
-  assert builtins.match "/aos-build-cache/rust/aos-[0-9a-f]+" rustShared.pkgs.aos.CARGO_TARGET_DIR != null;
-  assert rustShared.pkgs.aos.CARGO_INCREMENTAL == "1";
-  assert !(rustIncrementalOnly.pkgs.aos ? CARGO_TARGET_DIR);
-  assert rustIncrementalOnly.pkgs.aos.CARGO_INCREMENTAL == "1";
+  assert !(rustShared.pkgs.aos.passthru.tests ? RUSTC_WRAPPER);
+  assert builtins.match "/aos-build-cache/rust/aos-[0-9a-f]+" rustShared.pkgs.aos.passthru.tests.CARGO_TARGET_DIR != null;
+  assert rustShared.pkgs.aos.passthru.tests.CARGO_INCREMENTAL == "1";
+  assert !(rustIncrementalOnly.pkgs.aos.passthru.tests ? CARGO_TARGET_DIR);
+  assert rustIncrementalOnly.pkgs.aos.passthru.tests.CARGO_INCREMENTAL == "1";
   assert crossPlain.pkgs.rust.drvPath == crossShared.pkgs.rust.drvPath;
   assert crossPlain.pkgs.go.drvPath == crossShared.pkgs.go.drvPath;
   assert crossPlain.pkgs.llvm.drvPath == crossShared.pkgs.llvm.drvPath;

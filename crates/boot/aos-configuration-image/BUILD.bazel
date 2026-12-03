@@ -1,5 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:compile.bzl", "rust_library", "rust_static_binary")
 load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
@@ -39,7 +39,7 @@ rust_library(
     ],
 )
 
-rust_binary(
+rust_static_binary(
     name = "aos-configuration-lower",
     srcs = ["src/main.rs"],
     crate_root = "src/main.rs",
@@ -53,7 +53,7 @@ rust_binary(
     ],
 )
 
-rust_binary(
+rust_static_binary(
     name = "aos-configuration-mount",
     srcs = ["src/mount_main.rs"],
     crate_root = "src/mount_main.rs",
@@ -67,15 +67,11 @@ rust_binary(
     ],
 )
 
-rust_binary(
+rust_static_binary(
     name = "aos-configuration-boot",
     srcs = ["src/boot_main.rs"],
-    compile_data = ["//crates/cli/aos-cli:aos-package-runtime"],
     crate_root = "src/boot_main.rs",
     package = PACKAGE,
-    rustc_env = {
-        "AOS_PACKAGE_RUNTIME": "$(execpath //crates/cli/aos-cli:aos-package-runtime)",
-    },
     rustc_env_files = ["@aos_runtime_tools//:configuration_image.env"],
     deps = [
         ":aos_configuration_image",
@@ -83,7 +79,7 @@ rust_binary(
     ],
 )
 
-rust_binary(
+rust_static_binary(
     name = "aos-certificate-bundle",
     srcs = ["src/certificate_main.rs"],
     crate_root = "src/certificate_main.rs",
@@ -106,11 +102,13 @@ aos_package(
     package = PACKAGE,
     artifacts = {
         ":aos-certificate-bundle": "bin/aos-certificate-bundle",
+        ":aos-configuration-boot": "bin/aos-configuration-boot",
         ":aos-configuration-lower": "bin/aos-configuration-lower",
         ":aos-configuration-mount": "bin/aos-configuration-mount",
     },
     executables = [
         "bin/aos-certificate-bundle",
+        "bin/aos-configuration-boot",
         "bin/aos-configuration-lower",
         "bin/aos-configuration-mount",
     ],

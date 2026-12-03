@@ -1,6 +1,6 @@
 load("@aos_runtime_tools//:tools.bzl", "NIX_STORE")
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library", "rust_static_binary")
 load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
@@ -90,6 +90,36 @@ rust_binary(
     ],
 )
 
+rust_library(
+    name = "aos_boot_runtime_minimal",
+    crate_name = "aos_boot_runtime",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_features = [],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_static_binary(
+    name = "aos-boot-preparation-provider",
+    srcs = ["src/bin/aos-boot-preparation-provider.rs"],
+    crate_root = "src/bin/aos-boot-preparation-provider.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_boot_runtime_minimal",
+        "@aos_crates//:anyhow",
+    ],
+)
+
 rust_test(
     name = "aos_boot_runtime_test",
     crate = ":aos_boot_runtime",
@@ -111,4 +141,16 @@ aos_package(
         "bin/aos-systemd-image-stage",
         "bin/aos-systemd-initrd-store",
     ],
+)
+
+aos_package(
+    name = "boot_preparation_package",
+    artifacts = {
+        ":aos-boot-preparation-provider": "bin/aos-boot-preparation-provider",
+    },
+    executables = ["bin/aos-boot-preparation-provider"],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-boot-preparation-provider",
+    version = "0.1.0",
 )

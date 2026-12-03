@@ -1,13 +1,11 @@
 ##! aos-filesystem-provider - package-owned mutable filesystem realization
 {
   lib,
-  mkAosCargoPackage,
-  aosWorkspaceVendor,
+  mkAosBazelFirstPartyPackage,
 }: let
   version = "0.1.0";
-  cargoDeps = aosWorkspaceVendor;
 in
-  mkAosCargoPackage {
+  mkAosBazelFirstPartyPackage {
     platformSupport = {
       build = [
         {
@@ -26,17 +24,15 @@ in
       role = "public-package";
     };
     pname = "aos-filesystem-provider";
+    packageName = "aos-activation-filesystem";
+    inherit version;
+    packageLabel = "//crates/activation/aos-activation-filesystem:package";
     smokeTest = lib.qualification.providerExecutableProbe {
       name = "aos-filesystem-provider";
       entryPoint = "bin/aos-filesystem-provider";
     };
 
-    inherit version cargoDeps;
-    cargoRoot = "crates";
-    cargoFlags = "-p aos-activation-filesystem";
-    cargoTestFlags = "-p aos-activation-filesystem";
-    doCheck = true;
-
+    runtimeDeps = [];
     module = ./_aos-filesystem-provider;
 
     meta = {

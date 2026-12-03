@@ -73,3 +73,27 @@ aos_package(
         "bin/aos-systemd-native-resource-provider",
     ],
 )
+
+aos_package(
+    name = "systemd_provider_package",
+    artifacts = {
+        ":aos-systemd-credential-encrypt": "bin/aos-systemd-credential-encrypt",
+        ":aos-systemd-native-resource-provider": "bin/aos-systemd-native-resource-provider",
+        "//crates/boot/aos-boot-runtime:aos-systemd-boot-measurements": "bin/aos-systemd-boot-measurements",
+        "//crates/boot/aos-boot-runtime:aos-systemd-boot-platform": "bin/aos-systemd-boot-platform",
+        "//crates/boot/aos-boot-runtime:aos-systemd-image-stage": "bin/aos-systemd-image-stage",
+        "//crates/boot/aos-boot-runtime:aos-systemd-initrd-store": "bin/aos-systemd-initrd-store",
+    },
+    executables = [
+        "bin/aos-systemd-boot-measurements",
+        "bin/aos-systemd-boot-platform",
+        "bin/aos-systemd-credential-encrypt",
+        "bin/aos-systemd-image-stage",
+        "bin/aos-systemd-initrd-store",
+        "bin/aos-systemd-native-resource-provider",
+    ],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-systemd-provider",
+    version = "0.1.0",
+)

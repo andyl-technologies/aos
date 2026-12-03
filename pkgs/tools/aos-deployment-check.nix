@@ -1,32 +1,19 @@
 ##! Native package deployment validation for source-built artifact producers.
 {
   lib,
-  mkAosCargoPackage,
-  aosWorkspaceVendor,
-  buildPackages,
+  mkAosBazelFirstPartyPackage,
+  gcc-libs,
   openssl,
   sqlite,
   libssh2,
   zlib,
+  zstd,
 }:
-mkAosCargoPackage {
+mkAosBazelFirstPartyPackage {
   pname = "aos-deployment-check";
   version = "0.1.0";
-  cargoDeps = aosWorkspaceVendor;
-  cargoRoot = "crates";
-  cargoFlags = "-p aos-package-manager --bin aos-deployment-check";
-  cargoTestFlags = "-p aos-package-manager --bin aos-deployment-check";
-  doCheck = true;
-  buildDeps = [buildPackages.pkg-config buildPackages.protobuf buildPackages.cmake buildPackages.perl];
-  runtimeDeps = [openssl sqlite libssh2 zlib];
-  cargoEnv = {
-    AOS_LIBSSH2_PREFIX = "${libssh2}";
-    OPENSSL_DIR = "${openssl}";
-    OPENSSL_LIB_DIR = "${openssl}/lib";
-    OPENSSL_INCLUDE_DIR = "${openssl}/include";
-    OPENSSL_NO_VENDOR = "1";
-    OPENSSL_STATIC = "0";
-  };
+  packageLabel = "//crates/packages/aos-package-manager:deployment_check_package";
+  runtimeDeps = [gcc-libs openssl sqlite libssh2 zlib zstd];
   smokeTest = lib.qualification.commandProbe {
     primary = {
       input = "The native deployment validator executable.";
