@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "do": "snapshot",
+  "sandbox": 1,
+  "name": "snap1"
+}

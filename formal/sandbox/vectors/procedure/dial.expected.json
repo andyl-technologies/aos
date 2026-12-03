@@ -1,0 +1,6 @@
+{"effects":
+ ["lock 42",
+  "check authorize",
+  "audit",
+  "call aos-sbx-exec dial --id=42",
+  "reply"]}

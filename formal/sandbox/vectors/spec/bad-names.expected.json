@@ -1,0 +1,6 @@
+{"problems":
+ [{"problem": "name"},
+  {"subject": "..", "problem": "attachmentName"},
+  {"subject": "-rf", "problem": "attachmentName"},
+  {"subject": "a/b", "problem": "secretName"},
+  {"subject": "", "problem": "socketName"}]}

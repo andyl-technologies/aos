@@ -1,0 +1,14 @@
+{"runtime":
+ {"unit": false,
+  "store": true,
+  "rootfs": true,
+  "publish": false,
+  "net": true,
+  "binds": false},
+ "recovered":
+ {"unit": false,
+  "store": false,
+  "rootfs": false,
+  "publish": false,
+  "net": false,
+  "binds": false}}

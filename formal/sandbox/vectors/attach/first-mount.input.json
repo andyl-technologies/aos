@@ -1,0 +1,7 @@
+{
+  "want": {
+    "object": 7,
+    "access": "read"
+  },
+  "stack": []
+}

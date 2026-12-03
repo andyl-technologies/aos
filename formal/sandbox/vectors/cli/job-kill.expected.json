@@ -1,0 +1,5 @@
+{"words": ["job", "kill"],
+ "sends": "job",
+ "rest": [],
+ "flags": [{"value": "9", "name": "signal"}],
+ "args": ["dev", "3"]}

@@ -1,0 +1,28 @@
+{
+  "results": [
+    {
+      "active": false,
+      "phase": "removed"
+    },
+    {
+      "active": false,
+      "phase": "removed"
+    },
+    {
+      "active": false,
+      "phase": "removed"
+    },
+    {
+      "active": false,
+      "phase": "stopped"
+    },
+    {
+      "active": true,
+      "phase": "running"
+    },
+    {
+      "active": true,
+      "phase": "frozen"
+    }
+  ]
+}

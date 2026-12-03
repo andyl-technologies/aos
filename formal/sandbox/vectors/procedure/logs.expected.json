@@ -1,0 +1,2 @@
+{"effects":
+ ["check authorize", "audit", "call aos-sbx-logs read --id=42", "reply"]}

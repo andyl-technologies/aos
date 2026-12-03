@@ -1,0 +1,45 @@
+{
+  "policy": {
+    "users": 100,
+    "admins": 200,
+    "sandboxUids": 1048576
+  },
+  "peer": {
+    "uid": 1000,
+    "groups": [
+      100
+    ]
+  },
+  "sandboxes": [
+    {
+      "id": 1,
+      "owner": 1000,
+      "phase": "running",
+      "access": [],
+      "address": 167772162
+    },
+    {
+      "id": 2,
+      "owner": 1000,
+      "phase": "stopped",
+      "access": []
+    },
+    {
+      "id": 3,
+      "owner": 1001,
+      "phase": "running",
+      "access": [
+        {
+          "user": 1000,
+          "role": "operator"
+        }
+      ],
+      "address": 167772164
+    }
+  ],
+  "queryIds": [
+    1,
+    2,
+    3
+  ]
+}

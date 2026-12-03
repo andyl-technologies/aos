@@ -1,0 +1,39 @@
+{
+  "base": "/nix/store/base-img",
+  "seeded": "seed-v0",
+  "ops": [
+    {
+      "do": "setRoots",
+      "roots": [
+        "/nix/store/a",
+        "/nix/store/b"
+      ]
+    },
+    {
+      "do": "write",
+      "upper": "v1"
+    },
+    {
+      "do": "snapshot",
+      "name": 1
+    },
+    {
+      "do": "write",
+      "upper": "v2"
+    },
+    {
+      "do": "setRoots",
+      "roots": [
+        "/nix/store/c"
+      ]
+    },
+    {
+      "do": "restore",
+      "name": 1
+    }
+  ],
+  "checkSnapshots": [
+    1,
+    2
+  ]
+}

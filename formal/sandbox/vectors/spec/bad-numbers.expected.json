@@ -1,0 +1,11 @@
+{"problems":
+ [{"problem": "version"},
+  {"problem": "memory"},
+  {"problem": "cpu"},
+  {"problem": "tasks"},
+  {"problem": "user"},
+  {"subject": "lower", "problem": "env"},
+  {"subject": "1X", "problem": "env"},
+  {"subject": "0", "problem": "allowPort"},
+  {"subject": "1", "problem": "allowPort"},
+  {"subject": "0", "problem": "publishPort"}]}

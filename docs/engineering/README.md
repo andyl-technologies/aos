@@ -128,6 +128,13 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   security identities and the shared deterministic update and vulnerability
   assessment engine.
 
+## Local sandboxes
+
+- [Local sandboxes](sandbox/README.md) gives the single-host sandbox design,
+  its components, and the store mount model.
+- [Formal model](sandbox/formal-model.md) covers the Lean specification, its
+  theorems and platform assumptions, and the conformance vectors.
+
 ## OCI containers
 
 - [OCI containers](oci-containers/README.md) gives the build and distribution

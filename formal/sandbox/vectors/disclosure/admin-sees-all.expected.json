@@ -1,0 +1,33 @@
+{
+  "list": [
+    {
+      "id": 1,
+      "owner": 1000,
+      "phase": "running"
+    },
+    {
+      "id": 2,
+      "owner": 1001,
+      "phase": "stopped"
+    }
+  ],
+  "ownerPeers": [],
+  "status": [
+    {
+      "id": 1,
+      "owner": 1000,
+      "phase": "running",
+      "status": "visible"
+    },
+    {
+      "id": 2,
+      "owner": 1001,
+      "phase": "stopped",
+      "status": "visible"
+    },
+    {
+      "id": 3,
+      "status": "notFound"
+    }
+  ]
+}

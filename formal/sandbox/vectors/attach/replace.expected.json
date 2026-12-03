@@ -1,0 +1,2 @@
+{"visible": {"object": 8, "access": "read"},
+ "steps": [{"step": "beneath", "object": 8, "access": "read"}, {"step": "pop"}]}

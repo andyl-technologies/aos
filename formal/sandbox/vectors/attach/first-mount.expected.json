@@ -1,0 +1,2 @@
+{"visible": {"object": 7, "access": "read"},
+ "steps": [{"step": "mount", "object": 7, "access": "read"}]}

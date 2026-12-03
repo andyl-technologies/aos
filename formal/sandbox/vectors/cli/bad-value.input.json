@@ -1,0 +1,8 @@
+{
+  "argv": [
+    "create",
+    "dev",
+    "--allow",
+    "example.com:443"
+  ]
+}

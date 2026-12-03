@@ -1,0 +1,8 @@
+{
+  "verb": "exec",
+  "sandbox": 42,
+  "peerUid": 2000,
+  "peerPid": 4242,
+  "result": "denied",
+  "detail": "sh"
+}

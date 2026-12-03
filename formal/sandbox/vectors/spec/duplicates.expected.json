@@ -1,0 +1,5 @@
+{"problems":
+ [{"problem": "duplicatePublish"},
+  {"problem": "duplicateAttachment"},
+  {"problem": "duplicateSecret"},
+  {"problem": "duplicateCache"}]}

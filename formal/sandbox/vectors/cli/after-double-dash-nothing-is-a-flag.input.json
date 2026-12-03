@@ -1,0 +1,9 @@
+{
+  "argv": [
+    "snapshot",
+    "create",
+    "--",
+    "dev",
+    "--json"
+  ]
+}

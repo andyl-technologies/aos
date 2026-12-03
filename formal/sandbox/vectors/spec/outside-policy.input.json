@@ -1,0 +1,124 @@
+{
+  "spec": {
+    "version": 1,
+    "name": "dev",
+    "base": "/nix/store/other-image",
+    "limits": {
+      "memory": 17179869184,
+      "cpu": 800,
+      "tasks": 10000,
+      "disk": 32212254720
+    },
+    "network": {
+      "allow": [
+        {
+          "to": "cidr",
+          "range": "192.0.2.0/24"
+        },
+        {
+          "to": "cidr",
+          "range": "10.50.3.0/24"
+        },
+        {
+          "to": "cidr",
+          "range": "10.0.0.0/8"
+        }
+      ],
+      "publish": [
+        {
+          "hostAddress": "127.0.0.1",
+          "hostPort": 80,
+          "sandboxPort": 80
+        },
+        {
+          "hostAddress": "0.0.0.0",
+          "hostPort": 8080,
+          "sandboxPort": 80
+        },
+        {
+          "hostAddress": "127.0.0.1",
+          "hostPort": 9000,
+          "sandboxPort": 80
+        },
+        {
+          "hostAddress": "127.0.0.1",
+          "hostPort": 8001,
+          "sandboxPort": 80
+        }
+      ]
+    },
+    "attachments": [
+      {
+        "name": "etc",
+        "host": "/etc"
+      },
+      {
+        "name": "other",
+        "host": "/home/user2/x"
+      },
+      {
+        "name": "prefix",
+        "host": "/home/u2"
+      },
+      {
+        "name": "ok",
+        "host": "/home/u/x"
+      }
+    ],
+    "secrets": [
+      {
+        "name": "shadow",
+        "file": "/etc/shadow"
+      }
+    ],
+    "sockets": [
+      {
+        "name": "docker",
+        "path": "/run/docker.sock"
+      }
+    ],
+    "caches": [
+      {
+        "path": "/var/c",
+        "seed": "/tmp/seed"
+      }
+    ]
+  },
+  "policy": {
+    "users": 100,
+    "admins": 10,
+    "uidBase": 1073741824,
+    "projectBase": 5000,
+    "subnet": "10.207.0.0/24",
+    "capacity": 4,
+    "pool": 42949672960,
+    "maxPerUser": 2,
+    "maxDisk": 21474836480,
+    "maxMemory": 8589934592,
+    "maxCpu": 400,
+    "maxTasks": 8192,
+    "images": [
+      "/nix/store/7z1c5l2w9kq3-aos-base-image"
+    ],
+    "attachRoots": [
+      "~",
+      "/srv/cache"
+    ],
+    "secretRoots": [
+      "/home/u/.config/aos"
+    ],
+    "socketRoots": [
+      "/run/user/1000"
+    ],
+    "destinations": [
+      "198.51.100.0/24",
+      "10.50.0.0/16"
+    ],
+    "internet": true,
+    "publishLow": 8000,
+    "publishHigh": 8999,
+    "init": "/nix/store/3kq9d0v1m2xa-aos-sbx-init"
+  },
+  "home": "/home/u",
+  "admin": false
+}

@@ -1,0 +1,12 @@
+{
+  "argv": [
+    "configure",
+    "42",
+    "--memory",
+    "512M",
+    "--fuse",
+    "off",
+    "--cache",
+    "/var/cache/go"
+  ]
+}

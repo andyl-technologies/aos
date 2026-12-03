@@ -1,0 +1,28 @@
+{
+  "mode": "closure",
+  "graph": [
+    {
+      "path": "a",
+      "refs": [
+        "b"
+      ]
+    },
+    {
+      "path": "b",
+      "refs": [
+        "a"
+      ]
+    }
+  ],
+  "desired": [],
+  "roots": [],
+  "mounted": [],
+  "requests": [
+    {
+      "kind": "realize",
+      "outputs": [
+        "a"
+      ]
+    }
+  ]
+}

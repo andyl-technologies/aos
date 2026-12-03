@@ -1,0 +1,34 @@
+{
+  "spec": {
+    "version": 1,
+    "name": "Dev",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 2147483648,
+      "cpu": 200,
+      "tasks": 4096,
+      "disk": 10737418240
+    },
+    "attachments": [
+      {
+        "name": "..",
+        "host": "/home/u/x"
+      },
+      {
+        "name": "-rf",
+        "host": "/home/u/y"
+      }
+    ],
+    "secrets": [
+      {
+        "name": "a/b"
+      }
+    ],
+    "sockets": [
+      {
+        "name": "",
+        "path": "/run/x"
+      }
+    ]
+  }
+}

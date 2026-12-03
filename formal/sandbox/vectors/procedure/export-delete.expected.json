@@ -1,0 +1,8 @@
+{"effects":
+ ["lock host",
+  "lock 42",
+  "check authorize",
+  "check unattached",
+  "audit",
+  "call aos-sbx-tree export-delete --id=42 --name=r1",
+  "reply"]}

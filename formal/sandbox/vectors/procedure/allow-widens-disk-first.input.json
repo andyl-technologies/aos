@@ -1,0 +1,5 @@
+{
+  "do": "allow",
+  "sandbox": 42,
+  "active": true
+}

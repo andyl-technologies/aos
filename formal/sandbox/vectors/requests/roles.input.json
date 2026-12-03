@@ -1,0 +1,133 @@
+{
+  "policy": {
+    "users": 100,
+    "admins": 10,
+    "sandboxUids": 100000
+  },
+  "capacity": 4,
+  "requests": [
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "create",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "share",
+      "id": 1,
+      "grants": [
+        {
+          "user": 2000,
+          "role": "viewer"
+        },
+        {
+          "group": 300,
+          "role": "operator"
+        }
+      ]
+    },
+    {
+      "uid": 2000,
+      "groups": [],
+      "do": "view",
+      "id": 1
+    },
+    {
+      "uid": 2000,
+      "groups": [],
+      "do": "start",
+      "id": 1
+    },
+    {
+      "uid": 3000,
+      "groups": [
+        300
+      ],
+      "do": "start",
+      "id": 1
+    },
+    {
+      "uid": 3000,
+      "groups": [
+        300
+      ],
+      "do": "exec",
+      "id": 1
+    },
+    {
+      "uid": 3000,
+      "groups": [
+        300
+      ],
+      "do": "attach",
+      "id": 1
+    },
+    {
+      "uid": 3000,
+      "groups": [
+        300
+      ],
+      "do": "share",
+      "id": 1,
+      "grants": [
+        {
+          "user": 3000,
+          "role": "operator"
+        }
+      ]
+    },
+    {
+      "uid": 5000,
+      "groups": [
+        100
+      ],
+      "do": "view",
+      "id": 1
+    },
+    {
+      "uid": 4000,
+      "groups": [
+        10
+      ],
+      "do": "stop",
+      "id": 1
+    },
+    {
+      "uid": 4000,
+      "groups": [
+        10
+      ],
+      "do": "configure",
+      "id": 1
+    },
+    {
+      "uid": 4000,
+      "groups": [
+        10
+      ],
+      "do": "share",
+      "id": 1,
+      "grants": []
+    },
+    {
+      "uid": 2000,
+      "groups": [],
+      "do": "view",
+      "id": 1
+    },
+    {
+      "uid": 1000,
+      "groups": [
+        100
+      ],
+      "do": "view",
+      "id": 9
+    }
+  ]
+}

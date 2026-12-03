@@ -1,0 +1,16 @@
+{
+  "views": [
+    {
+      "id": 5,
+      "key": 1,
+      "writer": {
+        "sandbox": 5
+      }
+    },
+    {
+      "id": 5,
+      "key": 2,
+      "writer": null
+    }
+  ]
+}

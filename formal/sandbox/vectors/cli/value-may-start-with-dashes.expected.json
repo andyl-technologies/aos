@@ -1,0 +1,5 @@
+{"words": ["logs"],
+ "sends": "logs",
+ "rest": [],
+ "flags": [{"value": "--yesterday", "name": "since"}],
+ "args": ["dev"]}

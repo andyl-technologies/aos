@@ -1,0 +1,7 @@
+{"effects":
+ ["lock 42",
+  "check authorize",
+  "audit",
+  "call aos-sbx-net rules --id=42",
+  "write spec 42",
+  "reply"]}

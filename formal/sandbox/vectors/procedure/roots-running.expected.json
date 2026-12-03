@@ -1,0 +1,8 @@
+{"effects":
+ ["lock 42",
+  "check authorize",
+  "check spec",
+  "audit",
+  "write spec 42",
+  "call aos-sbx-store sync --id=42",
+  "reply"]}

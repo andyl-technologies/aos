@@ -1,0 +1,33 @@
+{
+  "events": [
+    {
+      "event": "op",
+      "op": "start"
+    },
+    {
+      "event": "spawn",
+      "detached": false,
+      "limit": 0
+    },
+    {
+      "event": "spawn",
+      "detached": true,
+      "limit": 10
+    },
+    {
+      "event": "exit",
+      "id": 0,
+      "code": 0
+    },
+    {
+      "event": "write",
+      "id": 1,
+      "bytes": 4
+    },
+    {
+      "event": "exit",
+      "id": 1,
+      "code": 3
+    }
+  ]
+}

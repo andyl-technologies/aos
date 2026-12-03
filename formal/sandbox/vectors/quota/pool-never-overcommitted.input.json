@@ -1,0 +1,34 @@
+{
+  "capacity": 100,
+  "requests": [
+    {
+      "do": "admit",
+      "id": 1,
+      "quota": 60
+    },
+    {
+      "do": "admit",
+      "id": 2,
+      "quota": 40
+    },
+    {
+      "do": "admit",
+      "id": 3,
+      "quota": 1
+    },
+    {
+      "do": "remove",
+      "id": 1
+    },
+    {
+      "do": "admit",
+      "id": 3,
+      "quota": 60
+    },
+    {
+      "do": "admit",
+      "id": 4,
+      "quota": 1
+    }
+  ]
+}

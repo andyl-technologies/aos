@@ -1,0 +1,8 @@
+{
+  "argv": [
+    "logs",
+    "dev",
+    "--since",
+    "--yesterday"
+  ]
+}

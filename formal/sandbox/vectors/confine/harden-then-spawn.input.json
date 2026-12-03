@@ -1,0 +1,8 @@
+{
+  "mode": "init",
+  "events": [
+    "harden",
+    "spawn",
+    "spawn"
+  ]
+}

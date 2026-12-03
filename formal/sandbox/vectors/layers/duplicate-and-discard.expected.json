@@ -1,0 +1,15 @@
+{
+  "base": "/nix/store/base-img",
+  "forkRoots": [],
+  "forkUpper": "init",
+  "results": [
+    "ok",
+    "rejected",
+    "ok",
+    "rejected",
+    "rejected"
+  ],
+  "roots": [],
+  "snapshots": [],
+  "upper": "init"
+}

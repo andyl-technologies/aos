@@ -1,0 +1,6 @@
+{"effects":
+ ["lock 42",
+  "check authorize",
+  "audit",
+  "call aos-sbx-rootfs snapshot --id=42 --name=before",
+  "reply"]}

@@ -1,0 +1,4 @@
+{"results": ["ok", "denied", "denied", "ok", "denied"],
+ "published":
+ [{"port": 1024, "loopback": true, "id": 1, "address": 1},
+  {"port": 8080, "loopback": true, "id": 1, "address": 1}]}

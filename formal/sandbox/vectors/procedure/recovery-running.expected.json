@@ -1,0 +1,5 @@
+{"effects":
+ ["lock 42",
+  "call aos-sbx-net rules --id=42",
+  "call aos-sbx-store sync --id=42",
+  "call aos-sbx-bind sync --id=42"]}

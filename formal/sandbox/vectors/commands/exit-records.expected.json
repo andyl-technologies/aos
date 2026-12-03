@@ -1,0 +1,10 @@
+{"phase": "running",
+ "next": 2,
+ "commands":
+ [{"written": 4,
+   "limit": 10,
+   "id": 1,
+   "dropped": 0,
+   "done": 3,
+   "detached": true,
+   "captured": 4}]}

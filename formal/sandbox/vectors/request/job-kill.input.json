@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "do": "job",
+  "sandbox": 42,
+  "job": 3,
+  "action": {
+    "kill": 15
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "base": "/nix/store/base-img",
+  "seeded": "init",
+  "ops": [
+    {
+      "do": "snapshot",
+      "name": 1
+    },
+    {
+      "do": "snapshot",
+      "name": 1
+    },
+    {
+      "do": "discard",
+      "name": 1
+    },
+    {
+      "do": "discard",
+      "name": 1
+    },
+    {
+      "do": "restore",
+      "name": 1
+    }
+  ],
+  "checkSnapshots": [
+    1
+  ]
+}

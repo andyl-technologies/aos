@@ -1,0 +1,5 @@
+{"words": ["exec"],
+ "sends": "exec",
+ "rest": ["id"],
+ "flags": [{"value": "A=b", "name": "env"}, {"value": "0", "name": "user"}],
+ "args": ["dev"]}

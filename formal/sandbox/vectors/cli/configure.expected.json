@@ -1,0 +1,8 @@
+{"words": ["configure"],
+ "sends": "configure",
+ "rest": [],
+ "flags":
+ [{"value": "512M", "name": "memory"},
+  {"value": "off", "name": "fuse"},
+  {"value": "/var/cache/go", "name": "cache"}],
+ "args": ["42"]}
