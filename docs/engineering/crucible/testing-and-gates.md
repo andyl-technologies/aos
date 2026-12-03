@@ -66,20 +66,14 @@ workspace member that no runtime crate may depend on. Its module map:
 | --- | --- |
 | `lib.rs` | `CANONICAL_GATES`, `canonical_gates()`, `find_gate()`, `HARNESS_COMPONENTS` |
 | `gate_targets` | `GATE_TARGETS`: canonical gate name to isolable Cargo test target |
-| `phase_plan` | `PHASE_GATE_ORDER`, layer precedences, the advanced-feature ladder |
 | `fingerprint` | Execution-fingerprint definition, sampling, and stream comparison |
 | `divergence` | First-divergence location, icount bisection, state dumps |
 | `replay_oracle` | Fat-versus-thin checkpoint comparison and in-search sampling |
 | `abi` | Golden-vector comparison with separate version and byte drift |
 | `adversarial` | Hostile host profiles and run comparison |
-| `e2e` | Mock-backend end-to-end determinism driver |
+| `e2e` | Mock reproduction fixtures used by CLI unit tests |
 | `reproduction` | The versioned reproduction-artifact format |
 | `segment_replay` | Checkpoint-segment parallel replay with ordered joining |
-| `perf` | The cost-model substrate of `gate:perf-bench` |
-| `assertion` | Test-only determinism assertion labels (`crucible-assert.v1`) |
-| `campaign_gates` | Executable contracts of the campaign gates |
-| `schema_registry` | `SCHEMA_REGISTRY`: the canonical versioned-schema registry (`data/schema-registry.tsv`) and its typed row parser |
-| `workspace_crates` | `crucible_crates()`: the Crucible crate list that workspace-wide lints iterate |
 
 ## Test layers
 
@@ -104,8 +98,7 @@ supplemental; the canonical execution gates run the shipped QEMU and plugin.
                         gate:adversarial-determinism, gate:e2e-determinism
 ```
 
-`DeterminismLayer` in `crates/crucible/crucible-test-support/src/phase_plan.rs`
-names the same five layers. The diagram places each gate at the layer of the
+The diagram places each gate at the layer of the
 code it executes. `gate:layer0-determinism` runs production QEMU and is owned
 by `crucible-qemu-host`, so it sits at L2 here, but it is the gate that proves
 the L0 property; the [layer precedences](#layer-precedences) therefore list
@@ -256,13 +249,8 @@ supplemental unit coverage.
 
 ## Gate ordering
 
-`PHASE_GATE_ORDER` in `crates/crucible/crucible-test-support/src/phase_plan.rs`
-records every ordered gate occurrence, including gates that occur more than
-once, separately from the one-row-per-gate catalog. Each `PhaseGateOccurrence`
-carries the `PhasePlanPhase`, the gate name, the Nix attribute path that must
-be green, its `PhaseGateKind`, a purpose, whether it needs the in-process
-double, and whether it is the terminal acceptance gate. The block below lists
-the occurrences in code order as `phase gate attr-path`:
+Ordered gate occurrences are wired across `tests/crucible/default.nix`. The
+block below lists the occurrences in phase order as `phase gate attr-path`:
 
 ```text
   phase0  phase0:blockers                     checks.crucible.phase0.gates.blockers
@@ -427,11 +415,7 @@ sets also hold checks that are not ordered occurrences, such as
 `phase1.gates.hostObservableSchedule`, the campaign entries in phase4 and
 phase5, the hot-fork entries in phase7, and all of `phase9.gates`.
 
-Gate checks share predicates from `tests/crucible/_lib.nix`: `hasInfix`,
-`failuresFor` (needles missing from a source file), and `forbiddenFor` (needles
-that must stay absent). A check reads its sources with `builtins.readFile`,
-collects failures, and throws at evaluation time if any exist. A built gate
-writes `$out/result` with a `PASS` line plus `gate=` and `check=` lines.
+A built gate writes `$out/result` with a `PASS` line plus `gate=` and `check=` lines.
 
 Three wrappers in `tests/crucible/default.nix` encode the ordering:
 
@@ -457,13 +441,8 @@ and replay-oracle raw gates. CI-facing aliases in the repository `default.nix`
 (for example `crucible-e2e-determinism`, which builds
 `phase4.gates.e2eDeterminism.rawGate`) point into the same tree.
 
-Consistency between the code and the wiring is checked from both sides:
-`tests/gate_catalog.rs` requires a `gate = "<name>";` CI target in
-`tests/crucible/phase1-phase-gate-wiring.nix` for every non-`CatalogOnly` gate,
-and `tests/phase_plan.rs` requires an `attrPath = "<path>";` in
-`tests/crucible/default.nix` for every ordered occurrence. The Nix mirrors are
-`checks.crucible.phase1.gateCatalog`, `checks.crucible.phase1.phaseGateWiring`,
-and `checks.crucible.phase1.phaseGateOrdering`.
+Consistency between the code and the Nix wiring is maintained directly in
+`tests/crucible/default.nix`.
 
 ## The in-process QEMU double
 
@@ -686,10 +665,8 @@ non-empty fingerprint streams, and identical reproduction artifacts. The
 `quiet-single-core` artifact is then replayed from an empty content store under
 `loaded-io-stall-four-core`, and the replay must be byte-identical. Raw profile
 and replay output, canonical identities, artifact digests, and the closure
-identity are retained in the gate output for diagnosis. The phase7 occurrence
-(`tests/crucible/phase7-e2e-determinism.nix`) re-runs the native acceptance
-together with the CLI artifact tests, and builds only after the
-license-boundary, perf-bench, and release-manifest checks.
+identity are retained in the gate output for diagnosis. The phase7 e2e determinism occurrence re-runs the native acceptance
+together with the CLI artifact tests.
 
 `crates/crucible/crucible-test-support/src/e2e.rs` holds the mock-backend driver
 shared by the engine's `gate_e2e_determinism_concurrency` and the CLI's

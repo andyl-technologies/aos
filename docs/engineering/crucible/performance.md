@@ -9,32 +9,15 @@ real QEMU-backed runs.
 
 Two kinds of evidence are kept apart throughout:
 
-- **Modeled evidence.** `crates/crucible/crucible-test-support/src/perf.rs`
-  and its `perf/` submodules evaluate a closed-form cost model with no QEMU.
-  They prove *relations* between the model's terms, such as idle time adding
-  zero wall-clock or parallelism never falling as lookahead grows.
+- **Modeled evidence.** The cost model evaluates closed-form relations
+  with no QEMU, such as idle time adding zero wall-clock or parallelism
+  never falling as lookahead grows.
 - **Measured evidence.** Separate checks run real QEMU/TCG processes and
   record timings, ratios, and identity witnesses. Only a few of them enforce
   thresholds; the rest retain timings without a portable pass/fail limit.
 
-The perf gate result itself states the split:
-`evidence_scope=deterministic-cost-model` and
-`live_qemu_acceptance=not-established-by-this-check`.
-
 Terms such as lookahead, horizon, quantum, tick, and ceiling are defined in
 the [glossary](glossary.md).
-
-## Code map
-
-| Path | Owns |
-| --- | --- |
-| `crates/crucible/crucible-test-support/src/perf/model.rs` | The closed-form cost model and its constants |
-| `crates/crucible/crucible-test-support/src/perf/corpus.rs` | Canonical corpus, baseline, and host profile |
-| `crates/crucible/crucible-test-support/src/perf/sweeps.rs` | Latency, core-count, rendezvous, and fleet sweeps |
-| `crates/crucible/crucible-test-support/src/perf/admission.rs` | Host-parallelism admission register |
-| `crates/crucible/crucible-test-support/src/perf/gate.rs`, `perf/report.rs` | `run_perf_bench_gate` and `PerfBenchReport` |
-| `crates/crucible/crucible-test-support/tests/gate_perf_bench.rs` and `gate_perf_bench/` | The gate test target, syscall accounting, and hot-path source scan |
-| `tests/crucible/phase7-perf-bench.nix` | The Nix gate and its live dependency checks |
 
 ## The cost model
 
@@ -89,8 +72,7 @@ enter a content hash or change state, time, or the canonical log.
 
 ### The evaluator
 
-`crates/crucible/crucible-test-support/src/perf/model.rs` implements the model
-over abstract integer units:
+The cost model evaluates abstract integer units:
 
 - `BenchScenario` carries `BenchNode`s (`busy_instructions`, `idle_ticks`),
   directed `BenchLink`s (`latency_ticks`), `tcg_ips`, `cores`,
@@ -144,8 +126,7 @@ or the reverse.
 
 ### Corpus and baseline
 
-`crates/crucible/crucible-test-support/src/perf/corpus.rs` owns the canonical
-input:
+The canonical benchmark corpus defines:
 
 - `canonical_bench_corpus` returns one scenario, `perf-reference-fanout`: a
   `coordinator` (2,000,000 busy instructions) feeding four independent
@@ -223,15 +204,10 @@ current integration in an `AdvanceSyscallCount`:
 This is bookkeeping, not observed syscalls, and it does not count QEMU-side
 eventfd reads or event-loop polls.
 
-Arithmetic cannot see source-level I/O, so the gate test target adds a source
-scan. `crates/crucible/crucible-test-support/tests/gate_perf_bench/hot_path_io.rs`
-holds an explicit inventory of hot-path owners, plus targeted QEMU patch
-sources. Among the owners, all under `crates/crucible/crucible-qemu-host/src/`,
-are `async_driver/driver.rs`, `async_driver/hot_path.rs`,
-`supervision/host_io_runtime.rs`, and `supervision/block_io_servicer.rs`. Each
-owner carries identity markers, and the scan fails if socket, QMP, or
-plugin-control APIs appear in that scope. Moving or replacing an owner
-requires updating the inventory.
+Hot-path owners under `crates/crucible/crucible-qemu-host/src/`
+(`async_driver/driver.rs`, `async_driver/hot_path.rs`,
+`supervision/host_io_runtime.rs`, and `supervision/block_io_servicer.rs`)
+must not call socket, QMP, or plugin-control APIs on the per-quantum hot path.
 
 ### Report
 
@@ -269,8 +245,7 @@ outright (see [determinism.md](determinism.md)).
 
 ### The register
 
-`crates/crucible/crucible-test-support/src/perf/admission.rs` defines the
-canonical register, `canonical_host_parallelism_admissions`:
+The canonical host-parallelism admission register (`canonical_host_parallelism_admissions`) lists:
 
 | Mechanism id | Class | Argument | Proving gates |
 | --- | --- | --- | --- |
@@ -335,9 +310,8 @@ all: it describes a different scenario.
 
 ## The Nix gate
 
-`checks.crucible.phase7.gates.perfBench` (`tests/crucible/phase7-perf-bench.nix`)
-runs `cargo test -p crucible-test-support --test gate_perf_bench` and then
-requires `PASS` plus specific evidence lines from five live dependency checks:
+Live measured checks under `tests/crucible/default.nix` cover five
+live-QEMU evidence dimensions:
 
 | Dependency check | Evidence required |
 | --- | --- |

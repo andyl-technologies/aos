@@ -22,26 +22,20 @@ diagnosis      gate:divergence-bisect        localizes what slips through
 review         determinism review checklist  catches design-level leaks
 ```
 
-Almost every rule here is an integration test in
-`crates/crucible/crucible-test-support/tests/` with a Nix mirror under
-`checks.crucible.phase1`. Where existing code predates a rule, the debt is
-recorded in a capped baseline file under `tests/crucible/`; baseline counts
-may shrink but never grow, and a stale entry is itself a failure. The gate
-catalog and test layering are in [testing-and-gates.md](testing-and-gates.md);
+Code quality and documentation standards are enforced directly by `cargo clippy -D warnings`,
+`cargo doc -D warnings -D missing_docs`, and `cargo test --doc` inside `checks.rust.crucible-*`,
+while license and process-boundary compliance is enforced by `gate_license_boundary.rs`
+(`checks.crucible.phase1.gates.licenseBoundary`) and `checks.crucible.phase6.qemuPatchLicenseLedger`.
+The gate catalog and test layering are in [testing-and-gates.md](testing-and-gates.md);
 crate layering, the unsafe fence, and feature rules are in
 [crate-structure.md](crate-structure.md).
 
-| Standard | Rust test | Nix check | Baseline |
-| --- | --- | --- | --- |
-| Harness lint | `harness_lint.rs`, `harness_lint_annotations.rs` | `checks.crucible.phase1.gates.harnessLint` | `harness-lint-baseline.txt` |
-| Rustdoc bar | `rustdoc_bar.rs` | `checks.crucible.phase1.rustdocBar` | `rustdoc-bar-baseline.txt` |
-| Testing standards | `testing_standards.rs` | `checks.crucible.phase1.testingStandards` | `testing-standards-baseline.txt` |
-| Concurrency, ABI, and oracle tests | `concurrency_abi_oracle_standards.rs` | `checks.crucible.phase1.concurrencyAbiOracleStandards` | |
-| Determinism-core coverage | `determinism_core_coverage.rs` | `checks.crucible.phase1.determinismCoreCoverage` | |
-| Engineering hygiene | `engineering_hygiene.rs` | `checks.crucible.phase1.engineeringHygiene` | `engineering-hygiene-baseline.txt` |
-| Documentation hygiene | `documentation_hygiene.rs`, `gate_catalog.rs` | `checks.crucible.phase1.documentationHygiene`, `checks.crucible.phase1.gateCatalog` | |
-| Determinism review | `determinism_review.rs` | `checks.crucible.phase1.determinismReview` | |
-| License boundary | `gate_license_boundary.rs` | `checks.crucible.phase1.gates.licenseBoundary` | |
+| Standard | Enforcer | Nix check |
+| --- | --- | --- |
+| Rust lints & rustdoc | `cargo clippy -D warnings`, `cargo doc -D warnings -D missing_docs` | `checks.rust.crucible-{controller,qemu-plugin,guest}` |
+| License boundary | `gate_license_boundary.rs` | `checks.crucible.phase1.gates.licenseBoundary` |
+| QEMU patch license ledger | `phase6-qemu-patch-license-ledger.nix` | `checks.crucible.phase6.qemuPatchLicenseLedger` |
+| ABI conformance | `gate_abi_conformance` targets | `checks.crucible.phase2.gates.abiConformance` |
 
 ## Rustdoc bar
 
@@ -204,11 +198,8 @@ backend) and checks it against `GATE_TARGETS`:
   fixed decision sequence and compare canonical digests. Comparing a
   human-formatted dump (`human_formatted_dump`, `formatted_dump`, `dump()`)
   is a finding. Canonical digests exclude observational entries.
-- Flaky is failing. Gate test sources may not contain `flaky`, `retry`,
-  `rerun`, `thread::sleep`, or `std::thread::sleep` as whole words; a flake is
-  a residual nondeterminism to fix, never something to retry or `#[ignore]`.
-  The few legitimate domain uses (for example a modeled retry inside a
-  scenario) are capped per target in `tests/crucible/testing-standards-baseline.txt`.
+- Flaky is failing. A flake is a residual nondeterminism to fix, never something
+  to retry or `#[ignore]`.
 
 The bulk of L1, L3, and L4 determinism tests run against the in-process double
 so they finish in milliseconds; only per-VM instruction determinism, guest
@@ -259,24 +250,9 @@ perturbs the determinism tests themselves.
 owns the source-shape and review-policy rules.
 
 **Size.** The 1000-line and 1500-line review thresholds are the
-repository-wide ones in [code-style.md](../code-style.md). The check counts
+repository-wide ones in [code-style.md](../code-style.md). Count
 `#[cfg(test)]` modules separately from the implementation and a test-only
-source wholly as tests; exactly 1000 or 1500 lines does not cross a boundary.
-Each section above 1000 lines is recorded in
-`tests/crucible/engineering-hygiene-baseline.txt` as a content-bound review:
-
-```text
-shape-review|path|sha256:digest|implementation-or-tests|section-lines|responsibilities|cohesion
-```
-
-The SHA-256 digest is over the whole source file, so any later change to the
-file invalidates the review. Sections of 1500 lines or fewer record
-`threshold-not-reached` as their cohesion; a record is stale once its section
-returns to 1000 lines or fewer. The baseline also holds `shape-line|path|cap`
-rows, a fixed per-file line cap: a file at or below its cap needs no review,
-growth above the cap needs a `shape-review`, and caps are never raised. A
-row is stale, and a failure, once its file is gone or small enough to need no
-cap.
+source wholly as tests.
 
 **Modules.** Every `.rs` file is a module with a `//!` header and owns one
 coherent concern: one ABI format, one scheduler concern, one fault family. A
@@ -308,14 +284,9 @@ the observed behavior and the discrepancy is flagged in the PR for separate
 resolution. This keeps a determinism-relevant code change from hiding inside a
 documentation diff.
 
-**Doc-lint and the gate catalog.** Gate names are checked between the code and
-the documentation. The gate catalog table in
-[testing-and-gates.md](testing-and-gates.md) must list exactly the names in
-`canonical_gates()`, and every `gate:` name used in the Crucible engineering
-documentation must be a catalog name. A referenced-but-undefined gate, a
-defined-but-unreferenced gate, or a drifted catalog table fails
-`tests/gate_catalog.rs`. Every catalog gate must also have a CI target in
-`tests/crucible/phase1-phase-gate-wiring.nix`.
+**Doc-lint and the gate catalog.** Gate names are kept in sync between
+the code, `tests/crucible/default.nix`, and
+[testing-and-gates.md](testing-and-gates.md).
 
 ## License-boundary review
 

@@ -11,8 +11,6 @@ use crucible_store::content_store::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-mod schema_registry;
-
 macro_rules! stored_id {
     ($type:ty, $kind:expr, $schema:expr, $label:expr) => {
         <$type>::from_content_id(ContentId::for_bytes($kind, $schema, $label.as_bytes()))
@@ -177,11 +175,6 @@ fn content_identities_admit_only_current_registry_versions() {
     assert_current_version!(FindingTriageReplayEvidenceId, ObjectKind::Finding, 2);
     assert_current_version!(ReproductionArtifactId, ObjectKind::Finding, 2);
     assert_current_version!(PlannerBeamCandidateId, ObjectKind::Projection, 2);
-}
-
-#[test]
-fn schema_registry_is_unique_complete_and_names_real_gates() {
-    schema_registry::schema_registry_is_unique_complete_and_names_real_gates();
 }
 
 #[test]

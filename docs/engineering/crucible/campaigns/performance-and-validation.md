@@ -2,13 +2,10 @@
 
 Campaigns are useful only if logical width is cheap and active execution stays
 bounded. Correctness gates prove equivalence among realization tiers;
-performance gates prove that hot forking actually improves the cost model. The
-canonical gate catalog is `crucible_test_support::campaign_gates`, and each
+performance gates prove that hot forking actually improves the cost model. Each
 gate is wired to a check in `tests/crucible/default.nix`.
 
-Source: the gate catalog in
-[`crucible-test-support/src/campaign_gates.rs`](../../../../crates/crucible/crucible-test-support/src/campaign_gates.rs);
-the Nix wiring in
+Source: the Nix wiring in
 [`tests/crucible/default.nix`](../../../../tests/crucible/default.nix).
 
 Relationship to the parent pages: [performance](../performance.md) covers
@@ -211,21 +208,13 @@ independently, repeat submits and completions at every boundary, race
 cancellation against completion, and check golden wire vectors without
 constructing Rust-native values.
 
-## Release acceptance
+## Release verification
 
-`gate:campaign-release-acceptance` is executable and fail-closed. Its inputs
-are declared in `tests/crucible/campaign-release-acceptance-contract.toml`: it
-accepts only authenticated PASS results for `gate:campaign-gate-matrix`,
-`gate:campaign-operational-continuity`, `gate:campaign-replay`,
-`gate:hot-fork-scaling`, `gate:campaign-required-gates`, and
-`gate:e2e-determinism`, and the required-gates aggregate binds each release
-claim to the exact result bytes of its gate. The release manifest binds the
-Crucible package, patched QEMU, plugin, guest kernel, root image, ABI, and
-license-boundary identities. Missing inputs, changed digests, extra or missing
-claim gates, symlinked evidence, and incompatible schemas block acceptance.
-Release does not depend on operator sign-off, a destructive drill, a
-long-running flight, a signer quorum, or a second physical host. Contribution
-authorization and QEMU licensing remain independent release requirements.
+Release verification runs the live QEMU campaign, hot-fork, metadata, Envoy,
+end-to-end determinism, ABI conformance, and license-boundary checks directly
+under `checks.crucible.*`, `checks.fleet.crucible-*`, and `checks.rust.crucible-*`.
+Contribution authorization and QEMU licensing remain independent release
+requirements.
 
 ### Same-host determinism flight
 

@@ -72,7 +72,7 @@ resolves to `Apache-2.0`).
 | L2 | `crucible-guest` | lib + bin `crucible-guest` | Apache-2.0 | unsafe boundary | Optional in-guest emitter for white-box markers over the doorbell; never required by a core capability. See [guest-host-channel.md](guest-host-channel.md). |
 | L2 | `crucible-qemu-debug-gateway` | lib + bin `crucible-debug-gateway` | GPL-2.0-only | safe | Separate debugger gateway process over the owned-byte debug protocol and QEMU's RSP endpoint. See [time-travel-debugging.md](time-travel-debugging.md). |
 | L3 | `crucible-engine` | lib | Apache-2.0 | safe | Execution-model vocabulary, the single scheduler, temporal graph, faults, assertions, event log, and the backend traits. See [execution-model.md](execution-model.md). |
-| L3 | `crucible-store` | lib + bin `crucible-fleet-store` | Apache-2.0 | safe | BLAKE3 content keys, a `put`/`get`/`has` store with local, in-memory, and fleet-shared implementations, and dependency-gated invalidation. |
+| L3 | `crucible-store` | lib | Apache-2.0 | safe | Streaming, domain-separated immutable-blob and mutable-ref backends (`content_store`) plus canonical object envelopes (`content_envelope`). |
 | L3 | `crucible-campaign` | lib | Apache-2.0 | safe | Immutable, content-addressed campaign identities, facts, planning state, and component contracts. |
 | L4 | `crucible-session` | lib | Apache-2.0 | safe | `SessionDriver`, `Engine`, and `SessionActor`: one live runtime state driven at quantum boundaries. See [session.md](session.md). |
 | L4 | `crucible-control-api` | lib | Apache-2.0 | safe | Transport-independent control contracts, frozen RPC encodings, and compatibility rules; starts no server or actor. See [control-api.md](control-api.md). |
@@ -279,11 +279,6 @@ crate-type = ["cdylib"]
 name = "crucible"
 path = "src/main.rs"
 
-# crates/crucible/crucible-store/Cargo.toml
-[[bin]]
-name = "crucible-fleet-store"
-path = "src/bin/crucible-fleet-store.rs"
-
 # crates/crucible/crucible-qemu-debug-gateway/Cargo.toml
 [[bin]]
 name = "crucible-debug-gateway"
@@ -303,9 +298,8 @@ in [packaging.md](packaging.md).
 
 ## Determinism and QEMU boundaries
 
-The harness lint partitions the crates by how much host nondeterminism they may
-touch. The lists live in
-`crates/crucible/crucible-test-support/tests/support/harness_lint/common.rs`.
+The determinism boundary partitions the crates by how much host nondeterminism they may
+touch:
 
 - **Reduction path** (`REDUCTION_PATH_PACKAGES`): `crucible-determinism`,
   `crucible-test-support`, `crucible-engine`, `crucible-qemu-protocol`,
@@ -322,23 +316,17 @@ touch. The lists live in
   `crucible-daemon`, and `crucible-qemu-host` may depend on `crucible-engine`
   directly. A value that must affect a run goes through the seeded decision
   source in `crucible-determinism`.
-- **Everything else** is scanned with the reduction-path rules and reported as
-  "not a host-nondeterminism boundary"; existing findings are capped in
-  `tests/crucible/harness-lint-baseline.txt` and may only shrink.
+- **Everything else** follows the reduction-path determinism rules.
 
 The in-VM crates are on the determinism-critical path too, but their
 determinism is intra-VM hermeticity, proven by the execution-fingerprint gates
 rather than by host-side import rules.
 
-QEMU-specific code is likewise confined. `tests/engineering_hygiene.rs`
-treats `crucible-qemu-debug-gateway`, `crucible-daemon`, `crucible-qemu-host`,
-and `crucible-qemu-plugin` as the QEMU boundary packages: other crates may not
-depend on them or use QEMU-specific tokens (`qemu`, `QMP`, `savevm`, `loadvm`,
-`crucible_qemu`, and case variants) outside comments and strings. The two
+QEMU-specific code is likewise confined to `crucible-qemu-debug-gateway`,
+`crucible-daemon`, `crucible-qemu-host`, and `crucible-qemu-plugin`. Other
+crates may not depend on them or use QEMU-specific implementation APIs. The two
 public protocol crates are exempt by name because they define permissive
-process protocols, not a QEMU implementation. Existing debt is listed as
-`qemu-token` and `qemu-manifest` rows in
-`tests/crucible/engineering-hygiene-baseline.txt`.
+process protocols, not a QEMU implementation.
 
 ## Standalone dependencies
 

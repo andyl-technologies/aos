@@ -35,14 +35,10 @@ the [reference](../../users/crucible/reference.md).
 | `.../trigger/conditions/host_oracle.rs` | `HostAssertionOracle`, `BlackBoxHostOracle`, `LintedHostAssertionOracle`, `lint_host_assertion_harness_source` |
 | `.../scheduler/control_state.rs` | `AssertionRunVerdict`, `AssertionVerdictFailure` |
 | `crates/crucible/crucible-daemon/src/vm_lifecycle/runtime.rs` | Live per-boundary assertion observation in the VM runtime |
-| `crates/crucible/crucible-test-support/src/assertion.rs` | Determinism-gate assertion vocabulary (`crucible-assert.v1`), not runtime assertions |
 
 All `.../` paths are under `crates/crucible/crucible-engine/src/`.
 
-Runtime assertion semantics and evaluation are owned by `crucible-engine`. The
-`crucible_test_support::assertion` module is a separate, test-only vocabulary of
-digest-equality, total-order-stability, and decision-stream-stability checks
-used by determinism gates; its report identifier `crucible-assert.v1` is stable.
+Runtime assertion semantics and evaluation are owned by `crucible-engine`.
 
 ## Design in brief
 

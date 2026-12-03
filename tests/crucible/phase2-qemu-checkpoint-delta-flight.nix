@@ -8,8 +8,7 @@
     },
   attrPath ? "checks.crucible.phase2.qemuCheckpointDeltaFlight",
   dependencies ? [],
-  campaignComposition ? null,
-  testing ? import ../../lib/testing {inherit pkgs lib;},
+  testing ? null,
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
@@ -54,11 +53,6 @@
       sourceCheck
     ]
     ++ dependencies;
-  campaignRuntimeEnvironment = {
-    CC = "${pkgs.gcc}/bin/cc";
-    LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
-    PKG_CONFIG_PATH = lib.makePkgConfigPath [pkgs.glib.dev pkgs.pcre2 pkgs.sqlite];
-  };
   configureScript = ''
     set -eu
     export CARGO_HOME="$TMPDIR/cargo"
@@ -315,7 +309,8 @@
       printf 'attr_path=%s\n' '${attrPath}'
     } >> "$out/result"
   '';
-  authoritativeGate = pkgs.mkDerivation {
+in
+  pkgs.mkDerivation {
     pname = "crucible-phase2-qemu-checkpoint-delta-flight";
     version = "0";
     LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
@@ -346,39 +341,4 @@
         script = runFlightScript;
       }
     ];
-  };
-  modeRuntimeScript = ''
-    cp -R ${crucibleSrc} source
-    chmod -R u+w source
-    cd source
-    ${configureScript}
-    ${buildFixturesScript}
-    ${runFlightScript}
-  '';
-in
-  if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit pkgs lib testing runtimeInputs;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:checkpoint-delta-flight";
-      authoritativeAttr = attrPath;
-      authoritativeResultIdentity = "restore_latency_measurement=descriptor-restore-through-cont-ack";
-      executionFamily = "qemu-runtime";
-      name = "checkpoint-delta-flight";
-      runtimeClosures = [
-        crucibleSrc
-        cargoDeps
-        checkpointPluginSource
-        checkpointGuestSource
-        checkpointGuestLinkerScript
-        directResetSource
-        directResetLinkerScript
-      ];
-      runtimeScript = modeRuntimeScript;
-      runtimeEnvironment = campaignRuntimeEnvironment;
-      timeout = 3600;
-      memoryMiB = 4096;
-      varSizeMiB = 8192;
-    }
-  else authoritativeGate
+  }

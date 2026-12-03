@@ -37,7 +37,7 @@ QEMU and plugin through `--qemu` and `--plugin` so the generated lineage uses
 their authenticated build identity and current protocol versions. This binds
 all five VM roles to the actual guest image and produces new scenario, lineage,
 and policy identities.
-[Release acceptance](../../engineering/crucible/campaigns/performance-and-validation.md#release-acceptance)
+[Release acceptance](../../engineering/crucible/campaigns/performance-and-validation.md#release-verification)
 requires separate packaged gates for this five-VM Envoy workload and for the
 same-host deterministic replay profiles.
 

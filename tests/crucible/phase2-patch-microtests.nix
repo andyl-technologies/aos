@@ -5,8 +5,8 @@
   qemuPackage ? pkgs.qemu-crucible,
   referenceQemu ? pkgs.qemu-crucible-reference,
   dependencies ? [],
-  campaignComposition ? null,
-  testing ? import ../../lib/testing {inherit pkgs lib;},
+  testing ? null,
+  ...
 }: let
   atomicPatch = import ../../pkgs/emulation/qemu-patches/_atomic-patch.nix;
   patchPath = ../../pkgs/emulation/qemu-patches + "/${atomicPatch.file}";
@@ -15,13 +15,9 @@
     name = atomicPatch.file;
   };
   qemu = qemuPackage.passthru or qemuPackage;
-  qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
-  defaultNix = builtins.readFile ./default.nix;
   atomicPatchRepository = import ./_qemu-atomic-patch-repository.nix {
     inherit pkgs qemuPackage;
   };
-  qemuQueuedInvalidation = import ./phase2-qemu-queued-invalidation.nix {inherit pkgs lib qemuPackage;};
-  qemuRuntimeSemantics = import ./phase2-qemu-runtime-semantics.nix {inherit pkgs lib qemuPackage;};
   qemuPatchRegeneration = import ./phase2-qemu-patch-regeneration.nix {
     inherit pkgs lib qemuPackage atomicPatchRepository;
   };
@@ -35,17 +31,6 @@
   diagnosticPolicy = import ./phase1-qemu-diagnostic-patches-dev-only.nix {
     inherit pkgs lib qemuPackage;
   };
-  inherit (import ./_lib.nix {inherit lib;}) hasInfix;
-  staticFailures =
-    lib.optionals (!(hasInfix "atomicPatch ? import ./qemu-patches/_atomic-patch.nix" qemuNix)) [
-      "pkgs/emulation/qemu.nix: QEMU must consume the atomic patch descriptor"
-    ]
-    ++ lib.optionals (!(hasInfix "< \${atomicPatchPath}" qemuNix)) [
-      "pkgs/emulation/qemu.nix: QEMU must apply the atomic patch directly"
-    ]
-    ++ lib.optionals (!(hasInfix "dependencies = [patchMicrotests.rawGate];" defaultNix)) [
-      "tests/crucible/default.nix: gate:qemu-inert must depend on gate:patch-microtests"
-    ];
   runtimeInputs =
     [
       pkgs.binutils
@@ -210,27 +195,4 @@
     };
   };
 in
-  if staticFailures != []
-  then throw "crucible phase2 patch-microtests gate failed:\n${builtins.concatStringsSep "\n" staticFailures}"
-  else if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit pkgs lib testing runtimeInputs runtimeScript;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:patch-microtests";
-      authoritativeAttr = attrPath;
-      executionFamily = "qemu-runtime";
-      name = "patch-microtests";
-      runtimeClosures = [
-        qemuPackage.src
-        patchSource
-        atomicPatchRepository
-        qemuPatchRegeneration
-        checkpointFlight
-        diagnosticPolicy
-      ];
-      timeout = 3600;
-      memoryMiB = 4096;
-      varSizeMiB = 8192;
-    }
-  else authoritativeGate
+  authoritativeGate

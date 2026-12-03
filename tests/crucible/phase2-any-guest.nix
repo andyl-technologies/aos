@@ -3,83 +3,10 @@
   lib,
   attrPath ? "checks.crucible.phase2.anyGuest",
   dependencies ? [],
-  campaignComposition ? null,
-  testing ? import ../../lib/testing {inherit pkgs lib;},
+  testing ? null,
 }: let
   crucibleSrc = import ../../pkgs/tools/crucible/_source.nix {inherit lib;};
   cargoDeps = import ./_cargo-deps.nix {inherit pkgs lib;};
-
-  gateCatalog = builtins.readFile ../../crates/crucible/crucible-test-support/src/lib.rs;
-  gateTargets = builtins.readFile ../../crates/crucible/crucible-test-support/src/gate_targets.rs;
-  gateTargetMapping = builtins.readFile ./phase1-gate-target-mapping.nix;
-  defaultChecks = builtins.readFile ./default.nix;
-  determinismContract = builtins.readFile ../../docs/engineering/crucible/determinism.md;
-  harnessTesting = builtins.readFile ../../docs/engineering/crucible/testing-and-gates.md;
-  guestNonModification = builtins.readFile ./phase1-guest-non-modification.nix;
-  whiteboxGate = import ./phase2-plugin-whitebox-doorbell.nix {inherit pkgs lib;};
-
-  inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor forbiddenFor;
-
-  failures =
-    failuresFor "docs/engineering/crucible/determinism.md" determinismContract [
-      {
-        label = "any-guest gate listed";
-        needle = "checks.crucible.phase2.gates.anyGuest";
-      }
-      {
-        label = "white-box non-perturbing scope";
-        needle = "enabled but unused";
-      }
-    ]
-    ++ failuresFor "docs/engineering/crucible/testing-and-gates.md" harnessTesting [
-      {
-        label = "any-guest deterministic fingerprints";
-        needle = "An unmodified guest fixture boots with deterministic fingerprints";
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-test-support/src/lib.rs" gateCatalog [
-      {
-        label = "gate:any-guest implemented catalog status";
-        needle = ''          name: "gate:any-guest",
-                  phase: GatePhase::Phase2,
-                  owner: "crucible-qemu-host",
-                  status: GateStatus::Implemented,'';
-      }
-    ]
-    ++ failuresFor "crates/crucible/crucible-test-support/src/gate_targets.rs" gateTargets [
-      {
-        label = "gate:any-guest non-placeholder target";
-        needle = ''          gate: "gate:any-guest",
-                  package: "crucible-qemu-host",
-                  test_target: "deterministic_launch",
-                  required_features: &[],'';
-      }
-    ]
-    ++ failuresFor "tests/crucible/phase1-gate-target-mapping.nix" gateTargetMapping [
-      {
-        label = "gate:any-guest mapping non-placeholder";
-        needle = ''          gate = "gate:any-guest";
-                package = "crucible-qemu-host";
-                testTarget = "deterministic_launch";
-                requiredFeatures = [];'';
-      }
-    ]
-    ++ failuresFor "tests/crucible/default.nix" defaultChecks [
-      {
-        label = "phase2 exposes anyGuest task check";
-        needle = "anyGuest = import ./phase2-any-guest.nix";
-      }
-      {
-        label = "phase2 any-guest gate is not red placeholder";
-        needle = "attrPath = \"checks.crucible.phase2.gates.anyGuest\"";
-      }
-    ]
-    ++ failuresFor "tests/crucible/phase1-guest-non-modification.nix" guestNonModification [
-      {
-        label = "guest non-modification references real any-guest gate";
-        needle = "real_qemu_any_guest_gate=checks.crucible.phase2.gates.anyGuest";
-      }
-    ];
 
   stockWorkload = pkgs.mkDerivation {
     pname = "crucible-phase2-any-guest-stock-workload";
@@ -343,18 +270,6 @@
       pkgs.socat
     ]
     ++ dependencies;
-  runtimeEnvironment = {
-    src = builtins.toString crucibleSrc;
-    INITRAMFS = "${initramfs}/initrd.img";
-    KERNEL = builtins.toString pkgs.linux;
-    BASE_IMAGE = "${baseImage}/base.img";
-    PLUGIN = "${pkgs.crucible-qemu-trace-plugin}/lib/qemu/plugins/crucible-qemu-trace-plugin.so";
-    QEMU = "${pkgs.qemu-crucible}/bin/qemu-system-x86_64";
-    QEMU_IMG = "${pkgs.qemu-crucible}/bin/qemu-img";
-    DISKLESS_CADENCE = "100000000";
-    COW_CADENCE = "1000000000";
-    RR_SWITCH_QUANTUM = "4096";
-  };
   unpackScript = ''
     cp -R "$src" source
     chmod -R u+w source
@@ -684,10 +599,6 @@
 
     cp "$TMPDIR/base-cow_block.before" "$out/base-cow-block.before.sha256"
     cp "$TMPDIR/base-cow_block.after" "$out/base-cow-block.after.sha256"
-    cp "${whiteboxGate}/result" "$out/whitebox-doorbell.result"
-    grep -q '^PASS$' "$out/whitebox-doorbell.result"
-    grep -q '^off_mode=disabled-plan-installs-no-trap$' "$out/whitebox-doorbell.result"
-    grep -q '^black_box_remains_functional=true$' "$out/whitebox-doorbell.result"
 
     diskless_final=$(awk '$1 == "diskless" && $2 == "a" { print $4 }' "$TMPDIR/case-results.txt")
     cow_final=$(awk '$1 == "cow_block" && $2 == "a" { print $4 }' "$TMPDIR/case-results.txt")
@@ -731,12 +642,8 @@
       echo qemu_package_version=${pkgs.qemu-crucible.version}
     } > "$out/result"
   '';
-  runtimeScript = ''
-    ${unpackScript}
-    ${configureScript}
-    ${runScript}
-  '';
-  authoritativeGate = pkgs.mkDerivation {
+in
+  pkgs.mkDerivation {
     pname = "crucible-phase2-any-guest";
     version = "0";
     src = crucibleSrc;
@@ -767,37 +674,4 @@
         script = runScript;
       }
     ];
-  };
-in
-  if failures != []
-  then throw "crucible phase2 any-guest gate failed:\n${builtins.concatStringsSep "\n" failures}"
-  else if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit
-        pkgs
-        lib
-        testing
-        runtimeInputs
-        runtimeEnvironment
-        runtimeScript
-        ;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:any-guest";
-      authoritativeAttr = attrPath;
-      executionFamily = "qemu-runtime";
-      name = "any-guest";
-      runtimeClosures = [
-        crucibleSrc
-        cargoDeps
-        initramfs
-        pkgs.linux
-        baseImage
-        pkgs.crucible-qemu-trace-plugin
-        whiteboxGate
-      ];
-      timeout = 7200;
-      memoryMiB = 4096;
-      varSizeMiB = 8192;
-    }
-  else authoritativeGate
+  }

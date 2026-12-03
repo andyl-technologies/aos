@@ -368,8 +368,7 @@ disallowed-types = [
 ]
 ```
 
-The harness lint (`crates/crucible/crucible-test-support/tests/harness_lint.rs`,
-check `checks.crucible.phase0.gates.harnessLint`) scans reduction paths for
+Clippy's disallowed-types lint and determinism gates guard reduction paths against
 these and related hazards. Ordered collections (`BTreeMap`, `BTreeSet`) are
 used wherever iteration order can reach state or output.
 

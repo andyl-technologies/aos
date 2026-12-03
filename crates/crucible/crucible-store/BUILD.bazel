@@ -1,6 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
-load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
 package(default_visibility = ["//visibility:public"])
@@ -48,25 +47,8 @@ rust_library(
     deps = STORE_DEPS,
 )
 
-rust_binary(
-    name = "crucible-fleet-store",
-    srcs = ["src/bin/crucible-fleet-store.rs"],
-    crate_root = "src/bin/crucible-fleet-store.rs",
-    package = PACKAGE,
-    deps = [":crucible_store"],
-)
-
 rust_test(
     name = "crucible_store_test",
     crate = ":crucible_store",
     deps = ["@aos_crates//:tempfile"],
-)
-
-aos_package(
-    name = "package",
-    package = PACKAGE,
-    artifacts = {
-        ":crucible-fleet-store": "bin/crucible-fleet-store",
-    },
-    executables = ["bin/crucible-fleet-store"],
 )

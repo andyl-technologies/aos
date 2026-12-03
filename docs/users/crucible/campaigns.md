@@ -12,7 +12,7 @@ reference owner. The built-in store uses a SQLite immutable-object leaf and
 durable directory refs; an explicit store deployment may use a composed graph.
 
 The repository defines release qualification in the
-[automated packaged-QEMU matrix](../../engineering/crucible/campaigns/performance-and-validation.md#release-acceptance).
+[automated packaged-QEMU matrix](../../engineering/crucible/campaigns/performance-and-validation.md#release-verification).
 Its determinism gate exercises a three-VM nginx, curl, and I/O-probe scenario under
 live TCG with same-host one-, two-, and four-core profiles and bounded scheduling
 and I/O jitter. It checks byte-identical artifacts and results. Separate
