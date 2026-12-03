@@ -450,6 +450,19 @@ pub trait QuantumLoop {
         .into())
     }
 
+    /// Returns the attached node's current retired-instruction count when a live backend owns it.
+    ///
+    /// Pure/in-memory loops return `Ok(None)`, allowing the temporal graph to
+    /// fall back to its modeled runtime `node_icounts`. Production QEMU loops
+    /// return the exact retired instruction counter from the live guest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when the backend cannot observe `node`.
+    fn debug_node_icount(&self, _node: &NodeId) -> Result<Option<Icount>, SchedulerError> {
+        Ok(None)
+    }
+
     /// Atomically replaces the live runtime at a resolved debugger coordinate.
     ///
     /// Implementations must leave the current runtime usable when candidate

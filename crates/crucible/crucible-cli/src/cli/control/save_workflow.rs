@@ -247,5 +247,6 @@ where
             proof: breakpoint_firing
                 .map_or(SaveBoundaryProof::Coordinate, SaveBoundaryProof::Breakpoint),
         },
+        exact_checkpoint: None,
     })
 }

@@ -395,6 +395,33 @@ impl GuardedDefaultCampaignRunRequest {
         self
     }
 
+    /// Authenticates and captures a recorded checkpoint source without continuing it.
+    ///
+    /// Used when an interactive resume falls back to genesis replay because no
+    /// durable exact checkpoint was present in the local checkpoint store.
+    #[must_use]
+    pub fn with_resume_source_capture_only(
+        mut self,
+        schedule: Schedule,
+        closure: GuardedCampaignReplayClosure,
+        checkpoint: Checkpoint,
+        checkpoints: Arc<ExactCheckpointStore>,
+    ) -> Self {
+        let stop = StopCondition::VirtualTimePicoseconds(checkpoint.virtual_time.ticks);
+        self.initial_schedule = schedule;
+        self.initial_replay_closure = Some(closure);
+        self.discovery_stop = stop.clone();
+        self.resume_source = Some(GuardedDefaultCampaignResumeSource {
+            checkpoint,
+            final_stop: stop,
+            checkpoints,
+            source_observation_proof: None,
+            source_observation_evidence: None,
+            capture_only: true,
+        });
+        self
+    }
+
     /// Authenticates and captures a portable observation source without continuing it.
     ///
     /// The campaign stops after exact source replay and physical checkpoint

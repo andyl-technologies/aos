@@ -375,7 +375,7 @@ pub struct QemuNode {
     // Console polling proves availability only at the scheduler-requested boundary.
     console_observation_boundary: VirtualTime,
     gdbstub: Option<QemuGdbstubChannelConfig>,
-    pending_preemption: Option<crucible_engine::PreemptionDecision>,
+    pending_preemption: Option<stepping::QemuScheduledPreemption>,
     bounded_scheduler_preemption: Option<crate::BoundedSchedulerPreemptionEvidenceClaim>,
     selectable_resume_pending: bool,
     network_output_resume_pending: bool,

@@ -180,7 +180,25 @@ impl ProductionVmLifecycleConfig {
             fault_replay: None,
             world_artifacts: None,
             bounded_scheduler_preemption: None,
+            checkpoint_stride: None,
         }
+    }
+
+    /// Returns the opportunistic exact-checkpoint stride in scheduler quanta, when set.
+    #[must_use]
+    pub const fn checkpoint_stride(&self) -> Option<u64> {
+        self.checkpoint_stride
+    }
+
+    /// Captures an exact checkpoint every `stride` scheduler quanta for fast debug time travel.
+    ///
+    /// A `stride` of `0` disables opportunistic stride capture. When enabled,
+    /// `goto` and `reverse-step` restore from the nearest cached checkpoint
+    /// prefix instead of replaying from genesis.
+    #[must_use]
+    pub const fn with_checkpoint_stride(mut self, stride: u64) -> Self {
+        self.checkpoint_stride = if stride > 0 { Some(stride) } else { None };
+        self
     }
 
     /// Returns this configuration with one pidfd-authenticated host preemption sequence.

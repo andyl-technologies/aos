@@ -184,10 +184,25 @@ impl ConcurrentSimulationBackend for QemuNodeSet {
 
         let mut selected = BTreeSet::new();
         for run in &runs {
-            if !run.preemptions.is_empty() {
-                return Err(BackendError::Unsupported {
-                    capability: "authenticated concurrent QEMU preemptions",
+            if run.preemptions.len() > 1 {
+                return Err(BackendError::Rejected {
+                    message: format!(
+                        "QEMU host worker RUN for `{}` supports at most one scheduler preemption, got {}",
+                        run.node().name,
+                        run.preemptions.len(),
+                    ),
                 });
+            }
+            for decision in &run.preemptions {
+                if decision.node != *run.node() {
+                    return Err(BackendError::Rejected {
+                        message: format!(
+                            "QEMU host worker RUN for `{}` received preemption for `{}`",
+                            run.node().name,
+                            decision.node.name,
+                        ),
+                    });
+                }
             }
             if !selected.insert(run.node().clone()) {
                 return Err(BackendError::Rejected {
@@ -273,7 +288,11 @@ impl ConcurrentSimulationBackend for QemuNodeSet {
                                 // The sealed record binds actor planning only.
                                 // The installed control-3 channels and genuine
                                 // host-I/O runtime own this bounded execution.
-                                let result = one.step_node_to(run.node(), run.ceiling());
+                                let result = one.step_node_to_with_preemptions(
+                                    run.node(),
+                                    run.ceiling(),
+                                    &run.preemptions,
+                                );
                                 active.fetch_sub(1, Ordering::SeqCst);
                                 let step = result?;
                                 let rng_evidence = one.drain_rng_evidence()?;

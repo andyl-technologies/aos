@@ -25,8 +25,14 @@ use crucible_daemon::qemu_campaign_lifecycle::{
     GuardedDefaultCampaignWatchFrame, run_guarded_default_campaign,
 };
 
+#[path = "campaign_run/checkpoint_store.rs"]
+pub(crate) mod checkpoint_store;
 #[path = "campaign_run/execution.rs"]
 mod execution;
+use checkpoint_store::{
+    DurableCheckpointLookup, lookup_durable_exact_checkpoint, open_durable_exact_checkpoint_store,
+    resolve_save_checkpoint_store_root,
+};
 use execution::execute_local_qemu_campaign;
 
 /// Returns whether the shared campaign owner can resume this logical checkpoint exactly.
@@ -34,11 +40,19 @@ pub(super) fn guarded_campaign_resume_eligible(
     plan: &ResumeInvocationPlan,
     evidence: &ResumeHandleEvidence,
 ) -> bool {
-    plan.execution_mode == RunExecutionMode::ToCompletion
-        && plan.startup_commands == [SessionCommandKind::Start, SessionCommandKind::Continue]
+    let mode_and_commands_ok = match plan.execution_mode {
+        RunExecutionMode::ToCompletion => {
+            plan.startup_commands == [SessionCommandKind::Start, SessionCommandKind::Continue]
+                && plan.accepted_interactive_commands.is_empty()
+                && guarded_resume_stop(plan, evidence).is_ok()
+        }
+        RunExecutionMode::Interactive => {
+            plan.startup_commands == [SessionCommandKind::Start]
+                && !plan.accepted_interactive_commands.is_empty()
+        }
+    };
+    mode_and_commands_ok
         && plan.initial_control_commands == [SessionCommandKind::Query]
-        && plan.accepted_interactive_commands.is_empty()
-        && guarded_resume_stop(plan, evidence).is_ok()
         && campaign_resume_evidence_supported(evidence)
 }
 
@@ -67,7 +81,7 @@ fn campaign_resume_evidence_supported(evidence: &ResumeHandleEvidence) -> bool {
         .is_ok()
 }
 
-/// Resumes one local-QEMU checkpoint through campaign ownership.
+/// Resumes one local-QEMU checkpoint through durable exact restore or campaign genesis fallback.
 pub(crate) fn run_local_qemu_campaign_resume_workflow(
     backend: &ResolvedLocalBackend,
     resume_plan: &ResumeInvocationPlan,
@@ -79,7 +93,168 @@ pub(crate) fn run_local_qemu_campaign_resume_workflow(
         ));
     }
 
-    run_local_qemu_campaign_continuation_workflow(backend, resume_plan, evidence)
+    let deployment_path =
+        resolve_guarded_campaign_deployment_path(resume_plan.campaign_deployment.as_deref())?;
+    let deployment = load_campaign_run_deployment(&deployment_path)?;
+    let resources = guarded_run_resources(deployment.resources, None)?;
+
+    match lookup_durable_exact_checkpoint(resume_plan, evidence, resources.maximum_disk_bytes()) {
+        DurableCheckpointLookup::Available {
+            checkpoints,
+            checkpoint_id,
+            ..
+        } => run_local_qemu_direct_exact_resume_workflow(
+            backend,
+            resume_plan,
+            evidence,
+            &checkpoints,
+            checkpoint_id,
+            deployment.host,
+            resources,
+        ),
+        DurableCheckpointLookup::MissingFallback { notice } => {
+            eprintln!("{notice}");
+            if resume_plan.execution_mode == RunExecutionMode::Interactive {
+                run_local_qemu_interactive_fallback_resume_workflow(
+                    backend,
+                    resume_plan,
+                    evidence,
+                    deployment,
+                    resources,
+                )
+            } else {
+                run_local_qemu_campaign_continuation_workflow(backend, resume_plan, evidence)
+            }
+        }
+    }
+}
+
+fn run_local_qemu_direct_exact_resume_workflow(
+    backend: &ResolvedLocalBackend,
+    resume_plan: &ResumeInvocationPlan,
+    evidence: &ResumeHandleEvidence,
+    checkpoints: &ExactCheckpointStore,
+    checkpoint_id: crucible_campaign::ExactCheckpointId,
+    host: crucible_daemon::LinuxQemuAttemptHostConfig,
+    resources: AttemptResourceLimits,
+) -> Result<ResumeWorkflowReport, CliError> {
+    let lifecycle = production_qemu_lifecycle_config(backend)?;
+    let resumed_loop = crucible_daemon::build_guarded_resumed_qemu_session(
+        checkpoints,
+        checkpoint_id,
+        &evidence.scenario,
+        &evidence.scenario_form,
+        &evidence.configuration,
+        lifecycle,
+        host,
+        resources,
+    )
+    .map_err(|error| campaign_run_error("restore durable exact checkpoint for resume", error))?;
+    let driver = if resume_plan.execution_mode == RunExecutionMode::Interactive {
+        ResumeInteractiveCommandDriver::Stdin
+    } else {
+        ResumeInteractiveCommandDriver::Preparsed(&[])
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run_resumed_loop_actor_with_driver_async(
+        resume_plan,
+        evidence.clone(),
+        resumed_loop,
+        driver,
+    ))
+}
+
+fn run_local_qemu_interactive_fallback_resume_workflow(
+    backend: &ResolvedLocalBackend,
+    resume_plan: &ResumeInvocationPlan,
+    evidence: &ResumeHandleEvidence,
+    deployment: super::packaged_executor::GuardedCampaignRunDeployment,
+    resources: AttemptResourceLimits,
+) -> Result<ResumeWorkflowReport, CliError> {
+    let qemu_build_id = match backend {
+        ResolvedLocalBackend::Qemu { qemu_build_id, .. } => qemu_build_id.clone(),
+        #[cfg(any(test, feature = "test-double"))]
+        ResolvedLocalBackend::Double => {
+            return Err(backend_error(
+                "interactive QEMU resume requires a resolved production backend",
+            ));
+        }
+    };
+    let lifecycle = production_qemu_lifecycle_config(backend)?;
+    let checkpoint_directory = tempfile::Builder::new()
+        .prefix("crucible-interactive-resume-")
+        .tempdir()
+        .map_err(|error| campaign_run_error("create transient exact checkpoint store", error))?;
+    let checkpoint_root = checkpoint_directory.path().to_path_buf();
+    let checkpoint_backend: Arc<dyn ImmutableBlobBackend> = Arc::new(DirectoryBlobBackend::new(
+        "interactive-resume-fallback-checkpoints",
+        &checkpoint_root,
+    ));
+    let checkpoints = Arc::new(
+        ExactCheckpointStore::new(checkpoint_backend, resources.maximum_disk_bytes())
+            .map_err(|error| campaign_run_error("open exact checkpoint store", error))?,
+    );
+    let request = GuardedDefaultCampaignRunRequest::new(
+        evidence.scenario_form.clone(),
+        evidence.scenario.seed(),
+        env!("CARGO_PKG_VERSION"),
+        qemu_build_id,
+        lifecycle.clone(),
+        deployment.host.clone(),
+        resources,
+    );
+    let request =
+        apply_guarded_campaign_determinism_policy(request, deployment.verify_determinism_findings);
+    let request = if let (Some(proof), Some(source_evidence)) = (
+        evidence.source_observation_proof.as_deref(),
+        evidence.source_observation_evidence.as_deref(),
+    ) {
+        request.with_observation_resume_source_capture_only(
+            evidence.schedule.clone(),
+            evidence.replay_closure.clone(),
+            evidence.checkpoint.clone(),
+            GuardedDefaultCampaignObservationSource::new(proof.clone(), source_evidence.clone()),
+            Arc::clone(&checkpoints),
+        )
+    } else {
+        request.with_resume_source_capture_only(
+            evidence.schedule.clone(),
+            evidence.replay_closure.clone(),
+            evidence.checkpoint.clone(),
+            Arc::clone(&checkpoints),
+        )
+    };
+    let result = run_guarded_default_campaign(request)
+        .map_err(|error| {
+            campaign_run_error("replay savepoint source for interactive resume", error)
+        })
+        .and_then(|campaign| {
+            let captured = campaign
+                .resume()
+                .and_then(|proof| proof.source_savepoint())
+                .ok_or_else(|| {
+                    campaign_run_error_message(
+                        "interactive resume fallback did not capture an exact checkpoint",
+                    )
+                })?;
+            run_local_qemu_direct_exact_resume_workflow(
+                backend,
+                resume_plan,
+                evidence,
+                &checkpoints,
+                captured.checkpoint(),
+                deployment.host,
+                resources,
+            )
+        });
+    complete_transient_checkpoint_workflow(
+        checkpoints,
+        checkpoint_directory,
+        &checkpoint_root,
+        result,
+    )
 }
 
 fn run_local_qemu_campaign_continuation_workflow(
@@ -310,21 +485,11 @@ pub(super) fn run_local_qemu_campaign_save_workflow(
         }
     };
     let stop = guarded_campaign_save_stop(save_plan)?;
-    // The physical closure authenticates this one replay. The exported
-    // versioned handle and logical DAG closure remain the durable savepoint.
-    let checkpoint_directory = tempfile::Builder::new()
-        .prefix("crucible-campaign-save-")
-        .tempdir()
-        .map_err(|error| campaign_run_error("create transient exact checkpoint store", error))?;
-    let checkpoint_root = checkpoint_directory.path().to_path_buf();
-    let checkpoint_backend: Arc<dyn ImmutableBlobBackend> = Arc::new(DirectoryBlobBackend::new(
-        "guarded-campaign-savepoints",
-        &checkpoint_root,
-    ));
-    let checkpoints = Arc::new(
-        ExactCheckpointStore::new(checkpoint_backend, resources.maximum_disk_bytes())
-            .map_err(|error| campaign_run_error("open exact checkpoint store", error))?,
-    );
+    // Persist the physical exact checkpoint closure durably so subsequent
+    // `crucible resume` invocations can restore directly without replaying from genesis.
+    let checkpoint_root = resolve_save_checkpoint_store_root(save_plan);
+    let checkpoints =
+        open_durable_exact_checkpoint_store(&checkpoint_root, resources.maximum_disk_bytes())?;
     let lifecycle = production_qemu_lifecycle_config(backend)?;
     let scenario = run_plan.scenario.scenario_form().clone();
     let seed = run_plan
@@ -346,13 +511,7 @@ pub(super) fn run_local_qemu_campaign_save_workflow(
         .map_err(|error| {
             campaign_run_error("capture savepoint through shared campaign owner", error)
         })
-        .and_then(|campaign| campaign_save_workflow_report(save_plan, &campaign, &stop));
-    let report = complete_transient_checkpoint_workflow(
-        checkpoints,
-        checkpoint_directory,
-        &checkpoint_root,
-        report,
-    )?;
+        .and_then(|campaign| campaign_save_workflow_report(save_plan, &campaign, &stop))?;
 
     let mut outcome =
         finish_save_workflow_outcome(thin_plan, backend_plan, ergonomics_plan, save_plan, report)?;
@@ -428,6 +587,7 @@ fn campaign_save_workflow_report(
                 campaign.terminal().observation_evidence(),
             )?,
         },
+        exact_checkpoint: Some(savepoint.checkpoint()),
     })
 }
 

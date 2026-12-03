@@ -169,7 +169,7 @@ pub(in crate::model) fn debug_cached_prefix_matches_replay_oracle(
 pub(in crate::model) fn debug_reverse_step_target(
     request: &DebugReverseStepRequest,
 ) -> Result<DebugResolvedReverseStepTarget, EngineError> {
-    if request.grain == DebugReverseStepGrain::Instruction {
+    if request.grain == DebugReverseStepGrain::Decision {
         if request.current.schedule.is_empty() {
             return Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
                 grain: request.grain,
@@ -222,7 +222,7 @@ pub(in crate::model) fn debug_entry_matches_reverse_grain(
         (DebugReverseStepGrain::Event, payload) => debug_payload_is_event_grain(payload),
         (DebugReverseStepGrain::Assertion, payload) => debug_payload_is_assertion_grain(payload),
         (DebugReverseStepGrain::Timer, payload) => debug_payload_is_timer_grain(payload),
-        (DebugReverseStepGrain::Instruction, _) => false,
+        (DebugReverseStepGrain::Instruction | DebugReverseStepGrain::Decision, _) => false,
         _ => false,
     }
 }

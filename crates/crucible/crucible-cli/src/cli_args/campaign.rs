@@ -128,6 +128,12 @@ pub(crate) struct CampaignReplayArgs {
     /// Replay the authenticated minimized reproduction when present.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) minimized: bool,
+    /// Inject and require authenticated bounded host scheduler preemption during live QEMU replay.
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with = "hash_only")]
+    pub(crate) bounded_scheduler_preemption: bool,
+    /// Verify only the authenticated model reproduction hash without launching QEMU.
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with = "bounded_scheduler_preemption")]
+    pub(crate) hash_only: bool,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]

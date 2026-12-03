@@ -8,7 +8,13 @@ description = "Crucible lifecycle dispatch, actor adapters, and authenticated HT
 
 [features]
 default = []
+test-double = []
 test-support = ["crucible-engine/test-support"]
+
+[[test]]
+name = "gate_lifecycle_unary"
+path = "tests/gate_lifecycle_unary.rs"
+required-features = ["test-double"]
 
 [lints]
 workspace = true

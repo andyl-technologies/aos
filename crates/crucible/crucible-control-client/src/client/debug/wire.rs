@@ -88,6 +88,7 @@ pub(super) fn encode_debug_reverse_step_request(
 ) -> Vec<u8> {
     let grain = match grain {
         crucible_engine::DebugReverseStepGrain::Instruction => "instruction",
+        crucible_engine::DebugReverseStepGrain::Decision => "decision",
         crucible_engine::DebugReverseStepGrain::Quantum => "quantum",
         crucible_engine::DebugReverseStepGrain::Event => "event",
         crucible_engine::DebugReverseStepGrain::Assertion => "assertion",

@@ -29,7 +29,7 @@ pub struct QemuHotForkNodeStateContinuation {
     last_step_final_state: Option<QemuNodeIdleState>,
     last_step_inbound_frames_consumed: usize,
     console_observation_boundary: VirtualTime,
-    pending_preemption: Option<crucible_engine::PreemptionDecision>,
+    pending_preemption: Option<super::stepping::QemuScheduledPreemption>,
     next_network_output_sequence: u64,
     fault_capabilities: Vec<FaultCapabilityRowV1>,
     ready_markers: std::collections::BTreeSet<crucible_engine::model::FaultObjectId>,

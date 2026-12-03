@@ -1,6 +1,9 @@
 //! SPDX-License-Identifier: GPL-2.0-only
 //! Process-boundary lifecycle tests for the standalone debugger gateway.
 
+// crucible-lint: allow panic-shortcut -- fixture setup uses panic shortcuts for failure localization.
+#![allow(clippy::expect_used)]
+
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};

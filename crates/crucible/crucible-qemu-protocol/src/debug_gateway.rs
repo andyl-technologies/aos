@@ -323,17 +323,7 @@ pub enum DebugGatewayMessageKind {
     BackendAbort = 5,
     /// Carries GDB Remote Serial Protocol bytes.
     RspData = 6,
-    /// Opens a native guest argv-exec stream.
-    ExecOpen = 7,
-    /// Opens a guest interactive PTY stream.
-    PtyOpen = 8,
-    /// Opens an SSH-compatible guest byte bridge.
-    SshOpen = 9,
-    /// Carries bytes for an exec, PTY, or SSH-compatible stream.
-    ChannelData = 10,
-    /// Half-closes or closes one multiplexed stream.
-    ChannelClose = 11,
-    /// Acknowledges a control operation or stream open.
+    /// Acknowledges a control operation.
     Ack = 12,
     /// Routes an RSP continue/step request to the scheduler-owning host.
     RunControl = 13,
@@ -362,11 +352,6 @@ impl DebugGatewayMessageKind {
             4 => Ok(Self::BackendCommit),
             5 => Ok(Self::BackendAbort),
             6 => Ok(Self::RspData),
-            7 => Ok(Self::ExecOpen),
-            8 => Ok(Self::PtyOpen),
-            9 => Ok(Self::SshOpen),
-            10 => Ok(Self::ChannelData),
-            11 => Ok(Self::ChannelClose),
             12 => Ok(Self::Ack),
             13 => Ok(Self::RunControl),
             14 => Ok(Self::BackendStatus),
@@ -383,16 +368,7 @@ impl DebugGatewayMessageKind {
     /// Returns whether this message must name a nonzero multiplexed stream.
     #[must_use]
     pub const fn requires_stream(self) -> bool {
-        matches!(
-            self,
-            Self::RspData
-                | Self::ExecOpen
-                | Self::PtyOpen
-                | Self::SshOpen
-                | Self::ChannelData
-                | Self::ChannelClose
-                | Self::RunControl
-        )
+        matches!(self, Self::RspData | Self::RunControl)
     }
 }
 
@@ -644,7 +620,11 @@ mod tests {
     #[test]
     fn stream_and_size_invariants_fail_closed() {
         assert!(matches!(
-            DebugGatewayFrame::v1(DebugGatewayMessageKind::PtyOpen, 0, Vec::new()),
+            DebugGatewayFrame::v1(DebugGatewayMessageKind::RspData, 0, Vec::new()),
+            Err(DebugGatewayEncodeError::StreamRequired { .. })
+        ));
+        assert!(matches!(
+            DebugGatewayFrame::v1(DebugGatewayMessageKind::RunControl, 0, Vec::new()),
             Err(DebugGatewayEncodeError::StreamRequired { .. })
         ));
         assert!(matches!(
@@ -653,9 +633,24 @@ mod tests {
         ));
         let oversized = vec![0_u8; DEBUG_GATEWAY_MAX_PAYLOAD + 1];
         assert!(matches!(
-            DebugGatewayFrame::v1(DebugGatewayMessageKind::ChannelData, 1, oversized),
+            DebugGatewayFrame::v1(DebugGatewayMessageKind::RspData, 1, oversized),
             Err(DebugGatewayEncodeError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn retired_guest_channel_tags_are_rejected_as_unknown() {
+        for tag in 7..=11 {
+            let mut raw = [0_u8; DEBUG_GATEWAY_HEADER_LEN];
+            raw[..8].copy_from_slice(&DEBUG_GATEWAY_MAGIC);
+            raw[8..10].copy_from_slice(&DEBUG_GATEWAY_PROTOCOL_VERSION.to_be_bytes());
+            raw[10] = tag;
+            raw[12..16].copy_from_slice(&1_u32.to_be_bytes());
+            assert_eq!(
+                decode_debug_gateway_frame(&raw),
+                Err(DebugGatewayDecodeError::UnknownKind { tag })
+            );
+        }
     }
 
     #[test]

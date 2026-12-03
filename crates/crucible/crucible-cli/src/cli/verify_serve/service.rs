@@ -4,6 +4,9 @@
 //! module. This module owns host service setup and cleanup, including the
 //! packaged campaign executor and its separate operational watchdog.
 
+#[path = "daemon_sessions.rs"]
+mod daemon_sessions;
+
 use super::packaged_executor::{
     load_campaign_run_deployment, prepare_cli_packaged_executor,
     resolve_guarded_campaign_deployment_path,
@@ -11,10 +14,23 @@ use super::packaged_executor::{
 use super::*;
 use crate::cli_campaign_import::apply_campaign_import_manifests;
 use crate::cli_campaign_store::load_campaign_repository_store;
+use daemon_sessions::{build_daemon_production_qemu_session, resolve_serve_production_qemu};
 
 const DEFAULT_CAMPAIGN_MAINTENANCE_WRITE_BACK_TRANSFERS: u32 = 64;
 const DEFAULT_CAMPAIGN_MAINTENANCE_S3_NODES: u16 = 8;
 const DEFAULT_CAMPAIGN_MAINTENANCE_S3_UPLOADS: u16 = 128;
+
+fn serve_uses_test_double(cli: &Cli, args: &ServeArgs) -> bool {
+    #[cfg(any(test, feature = "test-double"))]
+    {
+        !args.production_qemu && matches!(cli.backend, Backend::Double)
+    }
+    #[cfg(not(any(test, feature = "test-double")))]
+    {
+        let _ = (cli, args);
+        false
+    }
+}
 
 pub(crate) fn run_serve_invocation(cli: &Cli, args: &ServeArgs) -> Result<(), CliError> {
     if cli.daemon.is_some() {
@@ -22,7 +38,7 @@ pub(crate) fn run_serve_invocation(cli: &Cli, args: &ServeArgs) -> Result<(), Cl
             "serve hosts the daemon and cannot itself use --daemon",
         ));
     }
-    validate_serve_invocation(args)?;
+    validate_serve_invocation_for_backend(cli.backend, args)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -51,32 +67,15 @@ where
         ),
         _ => None,
     };
-    let mut production_qemu_build_id = None;
-    let mut production_config = if args.production_qemu {
-        let backend = require_selftest_qemu_backend(cli)?;
-        let qemu_build_id = match &backend {
-            ResolvedLocalBackend::Qemu { qemu_build_id, .. } => qemu_build_id,
-            #[cfg(any(test, feature = "test-double"))]
-            ResolvedLocalBackend::Double => {
-                return Err(serve_error(
-                    "production QEMU resolved a test-double backend",
-                ));
-            }
-        };
-        production_qemu_build_id = Some(qemu_build_id.clone());
-        let mut config = production_qemu_lifecycle_config(&backend)?;
-        if let Some(interval) = packaged_executor::production_rendezvous_interval(
-            args.qemu_rendezvous_ticks,
-            args.campaign_packaged_executor.is_some(),
-        ) {
-            config = config.with_rendezvous_interval_ticks(interval);
-        }
-        if let Some(budget) = args.qemu_quantum_budget {
-            config = config.with_quantum_budget(budget);
-        }
-        Some(config)
-    } else {
+    let use_test_double = serve_uses_test_double(cli, args);
+    let resolved_production = if use_test_double {
         None
+    } else {
+        Some(resolve_serve_production_qemu(
+            cli,
+            args,
+            &debug_authorization,
+        )?)
     };
     let listener = tokio::net::TcpListener::bind(&args.listen)
         .await
@@ -102,39 +101,49 @@ where
     } else {
         LifecycleServerMode::read_write()
     };
-    if args.production_qemu {
-        let campaign_config = production_config
-            .take()
-            .ok_or_else(|| serve_error("production QEMU configuration disappeared"))?;
-        let config = production_session_lifecycle_config(campaign_config, &debug_authorization);
-        let packaged_campaign_config = config.clone();
-        let observation_config = config.clone();
-        let observation_qemu_build_id = production_qemu_build_id
-            .take()
-            .ok_or_else(|| serve_error("production QEMU identity disappeared"))?;
+    if let Some(resolved_production) = resolved_production {
+        let packaged_campaign_config = resolved_production.config.clone();
+        let session_resolved = resolved_production.clone();
+        let session_deployment = cli.campaign_deployment.clone();
+        let observation_resolved = resolved_production;
         let observation_deployment = cli.campaign_deployment.clone();
-        let mut control_plane = LifecycleControlPlane::new_with_fallible_source_factory(
-            "crucible-cli-qemu-daemon",
+        let mut control_plane = LifecycleControlPlane::new_with_retained_source_factory(
+            "crucible-cli-daemon",
             Vec::new(),
-            move |_scenario, _source, _seed| -> Result<
-                crucible_daemon::ProductionVmLifecycleLoop,
-                crucible_control_api::LifecycleApiError,
-            > {
-                Err(crucible_control_api::LifecycleApiError::LoopFactory {
-                    message: String::from(
-                        "production QEMU daemon creates nodes only through guarded campaign attempts",
-                    ),
-                })
+            move |scenario, source, _seed| {
+                build_daemon_production_qemu_session(
+                    &session_resolved,
+                    session_deployment.as_deref(),
+                    scenario,
+                    source,
+                )
             },
         )
+        .with_terminal_session_retention(true)
         .with_resume_observation_loop_factory(move |request, configuration, context| {
+            let (observation_config, observation_qemu_build_id) = match (
+                observation_resolved.config.clone(),
+                observation_resolved.qemu_build_id.clone(),
+            ) {
+                (Some(config), Some(build_id)) => (config, build_id),
+                _ => observation_resolved
+                    .lazy_inputs
+                    .resolve_runtime()
+                    .map_err(|error| {
+                        crucible_control_api::LifecycleApiError::ResumeObservationSource {
+                            message: format!(
+                                "resolve production QEMU runtime for observation resume: {error}"
+                            ),
+                        }
+                    })?,
+            };
             let deployment_path =
                 resolve_guarded_campaign_deployment_path(observation_deployment.as_deref())
-                    .map_err(
-                        |error| crucible_control_api::LifecycleApiError::ResumeObservationSource {
+                    .map_err(|error| {
+                        crucible_control_api::LifecycleApiError::ResumeObservationSource {
                             message: format!("resolve guarded campaign deployment: {error}"),
-                        },
-                    )?;
+                        }
+                    })?;
             let deployment = load_campaign_run_deployment(&deployment_path).map_err(|error| {
                 crucible_control_api::LifecycleApiError::ResumeObservationSource {
                     message: format!("load guarded campaign deployment: {error}"),
@@ -142,8 +151,8 @@ where
             })?;
             crucible_daemon::qemu_campaign_lifecycle::RemoteObservationResumeFactory::new(
                 env!("CARGO_PKG_VERSION"),
-                observation_qemu_build_id.clone(),
-                observation_config.clone(),
+                observation_qemu_build_id,
+                observation_config,
                 deployment.host,
                 deployment.resources,
                 deployment.verify_determinism_findings,
@@ -164,7 +173,7 @@ where
             });
         let campaign_service = open_local_campaign_service(
             args,
-            Some(&packaged_campaign_config),
+            packaged_campaign_config.as_ref(),
             Some(campaign_debug_lifecycle),
             None,
         )?;
@@ -180,28 +189,38 @@ where
         )
         .await;
     }
-    let mut control_plane = LifecycleControlPlane::new(
-        "crucible-cli-daemon",
-        Vec::new(),
-        |_scenario: &crucible_engine::ScenarioDef, _seed| QuiescentLifecycleLoop::new(),
-    )
-    .with_resume_replay_closure_validator(validate_remote_resume_replay_closure);
-    if let Some(max_sessions) = args.max_sessions {
-        control_plane = control_plane.with_max_sessions(max_sessions);
+    #[cfg(any(test, feature = "test-double"))]
+    {
+        let mut control_plane = LifecycleControlPlane::new(
+            "crucible-cli-daemon",
+            Vec::new(),
+            |_scenario: &crucible_engine::ScenarioDef, _seed| QuiescentLifecycleLoop::new(),
+        )
+        .with_terminal_session_retention(true)
+        .with_resume_replay_closure_validator(validate_remote_resume_replay_closure);
+        if let Some(max_sessions) = args.max_sessions {
+            control_plane = control_plane.with_max_sessions(max_sessions);
+        }
+        let control_plane = Arc::new(tokio::sync::Mutex::new(control_plane));
+        let campaign_service = open_local_campaign_service(args, None, None, None)?;
+        announce_campaign_service(cli, campaign_service.as_ref());
+        run_bound_daemon_services(
+            listener,
+            control_plane,
+            mode,
+            tls_acceptor,
+            debug_authorization,
+            shutdown,
+            campaign_service,
+        )
+        .await
     }
-    let control_plane = Arc::new(tokio::sync::Mutex::new(control_plane));
-    let campaign_service = open_local_campaign_service(args, None, None, None)?;
-    announce_campaign_service(cli, campaign_service.as_ref());
-    run_bound_daemon_services(
-        listener,
-        control_plane,
-        mode,
-        tls_acceptor,
-        debug_authorization,
-        shutdown,
-        campaign_service,
-    )
-    .await
+    #[cfg(not(any(test, feature = "test-double")))]
+    {
+        Err(serve_error(
+            "production QEMU runtime was unexpectedly absent for serve",
+        ))
+    }
 }
 
 fn announce_campaign_service(cli: &Cli, service: Option<&PreparedLocalCampaignService>) {
@@ -859,7 +878,22 @@ pub(crate) fn serve_shutdown_signal() -> Result<impl Future<Output = Result<(), 
     })
 }
 
+#[cfg(test)]
 pub(crate) fn validate_serve_invocation(args: &ServeArgs) -> Result<(), CliError> {
+    validate_serve_invocation_for_backend(Backend::Auto, args)
+}
+
+pub(crate) fn validate_serve_invocation_for_backend(
+    backend: Backend,
+    args: &ServeArgs,
+) -> Result<(), CliError> {
+    #[cfg(any(test, feature = "test-double"))]
+    let is_double = !args.production_qemu && matches!(backend, Backend::Double);
+    #[cfg(not(any(test, feature = "test-double")))]
+    let is_double = {
+        let _ = backend;
+        false
+    };
     if args.max_sessions == Some(0) {
         return Err(usage_error("--max-sessions must be greater than zero"));
     }
@@ -868,9 +902,9 @@ pub(crate) fn validate_serve_invocation(args: &ServeArgs) -> Result<(), CliError
             "--qemu-rendezvous-ticks must be greater than zero",
         ));
     }
-    if args.qemu_rendezvous_ticks.is_some() && !args.production_qemu {
+    if args.qemu_rendezvous_ticks.is_some() && is_double {
         return Err(usage_error(
-            "--qemu-rendezvous-ticks requires --production-qemu",
+            "--qemu-rendezvous-ticks cannot be used with --backend double",
         ));
     }
     if args.qemu_quantum_budget == Some(0) {
@@ -878,9 +912,9 @@ pub(crate) fn validate_serve_invocation(args: &ServeArgs) -> Result<(), CliError
             "--qemu-quantum-budget must be greater than zero",
         ));
     }
-    if args.qemu_quantum_budget.is_some() && !args.production_qemu {
+    if args.qemu_quantum_budget.is_some() && is_double {
         return Err(usage_error(
-            "--qemu-quantum-budget requires --production-qemu",
+            "--qemu-quantum-budget cannot be used with --backend double",
         ));
     }
     let campaign_fields = [
@@ -899,9 +933,9 @@ pub(crate) fn validate_serve_invocation(args: &ServeArgs) -> Result<(), CliError
     }
     let _ = campaign_store_maintenance_config(args)?;
     validate_campaign_runtime_attachments(args)?;
-    if args.campaign_packaged_executor.is_some() && !args.production_qemu {
+    if args.campaign_packaged_executor.is_some() && is_double {
         return Err(usage_error(
-            "--campaign-packaged-executor requires --production-qemu",
+            "--campaign-packaged-executor cannot be used with --backend double",
         ));
     }
     if args.campaign_socket.is_some()

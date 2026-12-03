@@ -13,7 +13,7 @@
 //! private operator Unix listener relays allowlisted read-only RSP traffic
 //! across backend replacement. An owner control transition admits guest writes
 //! only after a noncanonical fork. Run control crosses the scheduler ownership
-//! protocol; guest channels fail closed until their shared-memory routes are active.
+//! protocol.
 
 #![forbid(unsafe_code)]
 
@@ -202,13 +202,6 @@ impl GatewayProcess {
             }
             DebugGatewayMessageKind::RunControl => Err(String::from(
                 "run control must use the ownership dispatcher",
-            )),
-            DebugGatewayMessageKind::ExecOpen
-            | DebugGatewayMessageKind::PtyOpen
-            | DebugGatewayMessageKind::SshOpen
-            | DebugGatewayMessageKind::ChannelData
-            | DebugGatewayMessageKind::ChannelClose => Err(String::from(
-                "guest debug transport is not available in this gateway build",
             )),
             DebugGatewayMessageKind::HelloAck
             | DebugGatewayMessageKind::Ack
@@ -599,11 +592,6 @@ fn request_error_code(kind: DebugGatewayMessageKind) -> DebugGatewayErrorCode {
         DebugGatewayMessageKind::OperatorStatus
         | DebugGatewayMessageKind::OperatorAccess
         | DebugGatewayMessageKind::SchedulerLease => DebugGatewayErrorCode::InvalidRequest,
-        DebugGatewayMessageKind::ExecOpen
-        | DebugGatewayMessageKind::PtyOpen
-        | DebugGatewayMessageKind::SshOpen
-        | DebugGatewayMessageKind::ChannelData
-        | DebugGatewayMessageKind::ChannelClose => DebugGatewayErrorCode::Unsupported,
         DebugGatewayMessageKind::Hello
         | DebugGatewayMessageKind::HelloAck
         | DebugGatewayMessageKind::Ack

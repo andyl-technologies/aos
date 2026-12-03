@@ -156,6 +156,9 @@ pub(crate) struct SaveArgs {
     /// Write the exported savepoint handle here. Default: --artifact-dir.
     #[arg(long, value_name = "path")]
     pub(crate) out: Option<PathBuf>,
+    /// Durable exact checkpoint store directory.
+    #[arg(long, value_name = "dir")]
+    pub(crate) checkpoint_store: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -180,6 +183,9 @@ pub(crate) struct ResumeArgs {
     /// Stream the live status line.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) watch: bool,
+    /// Durable exact checkpoint store directory.
+    #[arg(long, value_name = "dir")]
+    pub(crate) checkpoint_store: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -480,8 +486,10 @@ pub(crate) enum DebugVerbArgs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum DebugStepGrainArg {
-    /// Instruction-scale coordinate.
+    /// Instruction-scale coordinate (`icount -> icount - 1`).
     Instruction,
+    /// Schedule decision (`schedule.len() - 1`).
+    Decision,
     /// Scheduler quantum.
     Quantum,
     /// Event-log entry.
@@ -496,6 +504,7 @@ impl DebugStepGrainArg {
     pub(crate) fn reverse_grain(self) -> crucible_engine::DebugReverseStepGrain {
         match self {
             Self::Instruction => crucible_engine::DebugReverseStepGrain::Instruction,
+            Self::Decision => crucible_engine::DebugReverseStepGrain::Decision,
             Self::Quantum => crucible_engine::DebugReverseStepGrain::Quantum,
             Self::Event => crucible_engine::DebugReverseStepGrain::Event,
             Self::Assertion => crucible_engine::DebugReverseStepGrain::Assertion,
@@ -619,8 +628,7 @@ pub(crate) struct ServeArgs {
         requires_all = [
             "campaign_socket",
             "campaign_component_authority",
-            "campaign_executor_socket",
-            "production_qemu"
+            "campaign_executor_socket"
         ],
         conflicts_with = "read_only"
     )]

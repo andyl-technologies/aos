@@ -2423,3 +2423,88 @@ fn production_debug_evidence_restores_the_recorded_scheduler_frontier() {
         VirtualTime { ticks: 99 }
     );
 }
+
+#[test]
+fn production_vm_lifecycle_config_wires_checkpoint_stride() {
+    let base = ProductionVmLifecycleConfig::new("qemu", "plugin", "kernel", "root", "state");
+    assert_eq!(base.checkpoint_stride(), None);
+
+    let strided = base.clone().with_checkpoint_stride(16);
+    assert_eq!(strided.checkpoint_stride(), Some(16));
+
+    let disabled = strided.with_checkpoint_stride(0);
+    assert_eq!(disabled.checkpoint_stride(), None);
+}
+
+#[test]
+fn debug_goto_selects_nearest_published_checkpoint_prefix_before_genesis() {
+    let scenario = ScenarioDef::from_canonical_material(
+        "crucible.test.vm-lifecycle.debug-checkpoint-prefix",
+        "debug-checkpoint-prefix",
+    );
+    let genesis = Configuration::genesis(scenario);
+    let first = try_step(
+        &genesis,
+        Decision::DeliveryOrder(crucible_engine::DeliveryOrderDecision {
+            at: VirtualTime { ticks: 1 },
+            order: Vec::new(),
+        }),
+    )
+    .expect("first step");
+    let second = try_step(
+        &first,
+        Decision::DeliveryOrder(crucible_engine::DeliveryOrderDecision {
+            at: VirtualTime { ticks: 2 },
+            order: Vec::new(),
+        }),
+    )
+    .expect("second step");
+    let third = try_step(
+        &second,
+        Decision::DeliveryOrder(crucible_engine::DeliveryOrderDecision {
+            at: VirtualTime { ticks: 3 },
+            order: Vec::new(),
+        }),
+    )
+    .expect("third step");
+
+    let first_closure = hash("closure-first");
+    let second_closure = hash("closure-second");
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        first.id(),
+        quantum_loop::ExactCheckpointPublicationState::Published(first_closure),
+    );
+    targets.insert(
+        second.id(),
+        quantum_loop::ExactCheckpointPublicationState::Published(second_closure),
+    );
+    targets.insert(
+        third.id(),
+        quantum_loop::ExactCheckpointPublicationState::Preparing,
+    );
+
+    // Without a matching preferred restore, selects nearest published prefix (`second`, then `first`).
+    let ordered =
+        select_nearest_published_debug_checkpoint_candidates(&third, genesis.id(), &targets);
+    assert_eq!(
+        ordered,
+        vec![(second.id(), second_closure), (first.id(), first_closure)]
+    );
+
+    // When preferred restore names a valid published prefix, it is prioritized first.
+    let preferred =
+        select_nearest_published_debug_checkpoint_candidates(&third, first.id(), &targets);
+    assert_eq!(
+        preferred,
+        vec![(first.id(), first_closure), (second.id(), second_closure)]
+    );
+
+    // Empty checkpoint table falls back cleanly to genesis (empty candidate list).
+    let empty = select_nearest_published_debug_checkpoint_candidates(
+        &third,
+        genesis.id(),
+        &BTreeMap::new(),
+    );
+    assert!(empty.is_empty());
+}

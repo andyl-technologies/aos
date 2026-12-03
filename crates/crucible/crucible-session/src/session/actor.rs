@@ -787,7 +787,10 @@ where
         let history_operation = match &command {
             SessionCommand::DebugReverseStep { request, .. }
                 if self.debug_history_floor > 0
-                    && request.grain != DebugReverseStepGrain::Instruction
+                    && !matches!(
+                        request.grain,
+                        DebugReverseStepGrain::Instruction | DebugReverseStepGrain::Decision
+                    )
                     && request
                         .current_event_sequence
                         .is_some_and(|sequence| sequence <= self.debug_history_floor) =>

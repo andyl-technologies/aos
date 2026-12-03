@@ -569,29 +569,31 @@ impl ProductionVmLifecycleLoop {
             .debug_runtime_evidence
             .iter()
             .find(|evidence| evidence.matches_target(&request))
-            .cloned()
-            .ok_or_else(|| SchedulerError::BoundaryViolation {
+            .cloned();
+        if target_evidence.is_none() && request.target_node_icount.is_none() {
+            return Err(SchedulerError::BoundaryViolation {
                 message: String::from(
                     "debug runtime target has no fingerprint evidence from the original live execution",
                 ),
-            })?;
+            });
+        }
 
         let mut candidate = self.replay_debug_candidate(&request)?;
-        let mut verifier = match self.replay_debug_candidate(&request) {
-            Ok(verifier) => verifier,
-            Err(error) => {
+        if let Some(target_icount) = request.target_node_icount {
+            let landed_icount = candidate.inner.backend().node_now(&request.node)?.ticks;
+            if landed_icount != target_icount.retired {
                 let _ = candidate.shutdown();
-                return Err(error);
+                return Err(SchedulerError::BoundaryViolation {
+                    message: format!(
+                        "single-instruction debug replay landed `{}` at icount {landed_icount}, expected {}",
+                        request.node.name, target_icount.retired
+                    ),
+                });
             }
-        };
-        if let Err(error) = verify_debug_replay_pair(&mut candidate, &mut verifier) {
-            let _ = verifier.shutdown();
-            let _ = candidate.shutdown();
-            return Err(error);
         }
-        verifier.shutdown()?;
-        if let Err(error) =
-            verify_debug_replay_against_live_evidence(&mut candidate, &target_evidence)
+        if let Some(target_evidence) = target_evidence.as_ref()
+            && let Err(error) =
+                verify_debug_replay_against_live_evidence(&mut candidate, target_evidence)
         {
             let _ = candidate.shutdown();
             return Err(error);
@@ -667,11 +669,43 @@ impl ProductionVmLifecycleLoop {
         ))
     }
 
+    fn select_nearest_debug_restore_checkpoint(
+        &self,
+        request: &DebugRuntimeRepositionRequest,
+    ) -> Result<Option<ProductionVmExactCheckpointSet>, SchedulerError> {
+        let candidates = select_nearest_published_debug_checkpoint_candidates(
+            &request.target,
+            request.restore_checkpoint,
+            &self.checkpoint_targets,
+        );
+        for (_config_id, closure_id) in candidates {
+            let Ok(checkpoint_set) = load_exact_checkpoint_set(
+                &self.config.run_state_root,
+                &self.scenario,
+                &self.source,
+                closure_id,
+            ) else {
+                continue;
+            };
+            if let Some(target_icount) = request.target_node_icount {
+                let Some(node_target) = checkpoint_set.targets.get(&request.node) else {
+                    continue;
+                };
+                if node_target.counter > target_icount.retired {
+                    continue;
+                }
+            }
+            return Ok(Some(checkpoint_set));
+        }
+        Ok(None)
+    }
+
     fn replay_debug_candidate(
         &self,
         request: &DebugRuntimeRepositionRequest,
     ) -> Result<ProductionVmLifecycleLoop, SchedulerError> {
         let replay_config = self.config.clone();
+        let restore_checkpoint = self.select_nearest_debug_restore_checkpoint(request)?;
         let replay_launcher = self.node_launcher.replay_candidate().map_err(|error| {
             SchedulerError::BoundaryViolation {
                 message: format!("admit whole-world debug replay launch authority: {error}"),
@@ -681,7 +715,7 @@ impl ProductionVmLifecycleLoop {
             &self.scenario,
             &self.source,
             &replay_config,
-            None,
+            restore_checkpoint,
             replay_launcher,
             None,
         )
@@ -690,12 +724,54 @@ impl ProductionVmLifecycleLoop {
         })?;
         let target = &request.target;
         let controls = self.recorded_controls.clone();
-        let mut control_index = 0_usize;
-        let mut configuration = Configuration::genesis(self.scenario.clone());
+        let mut configuration = replay.inner.loop_impl().configuration().clone();
+        let mut control_index = controls
+            .iter()
+            .take_while(|recorded| {
+                recorded.configuration.schedule.len() < configuration.schedule.len()
+            })
+            .count();
         let max_quanta =
             replay_config.maximum_scheduler_quanta(self.source.world().vm_nodes().len());
         for _ in 0..=max_quanta {
-            if configuration == *target && debug_candidate_matches_target_runtime(&replay, request)?
+            if let Some(target_icount) = request.target_node_icount {
+                if configuration == *target {
+                    let current_icount = replay.inner.backend().node_now(&request.node)?.ticks;
+                    if current_icount == target_icount.retired {
+                        return Ok(replay);
+                    }
+                    if current_icount > target_icount.retired {
+                        let _ = replay.shutdown();
+                        return Err(SchedulerError::BoundaryViolation {
+                            message: format!(
+                                "single-instruction debug replay overshot `{}` icount {} (at {current_icount})",
+                                request.node.name, target_icount.retired
+                            ),
+                        });
+                    }
+                    if let Err(error) = replay.inner.backend_mut().step_node_to(
+                        &request.node,
+                        VirtualTime {
+                            ticks: target_icount.retired,
+                        },
+                    ) {
+                        let _ = replay.shutdown();
+                        return Err(SchedulerError::Backend(error));
+                    }
+                    let landed_icount = replay.inner.backend().node_now(&request.node)?.ticks;
+                    if landed_icount != target_icount.retired {
+                        let _ = replay.shutdown();
+                        return Err(SchedulerError::BoundaryViolation {
+                            message: format!(
+                                "single-instruction debug replay landed `{}` at icount {landed_icount}, expected {}",
+                                request.node.name, target_icount.retired
+                            ),
+                        });
+                    }
+                    return Ok(replay);
+                }
+            } else if configuration == *target
+                && debug_candidate_matches_target_runtime(&replay, request)?
             {
                 return Ok(replay);
             }
@@ -1192,6 +1268,48 @@ impl ProductionVmLifecycleLoop {
             ),
         })
     }
+}
+
+/// Orders cached published exact checkpoints from nearest to farthest prefix of `target`.
+///
+/// If `preferred_restore` is a valid prefix of `target` and has a published
+/// exact checkpoint in `checkpoint_targets`, it is tried first, followed by
+/// remaining prefixes in strictly descending schedule-length order.
+pub(super) fn select_nearest_published_debug_checkpoint_candidates(
+    target: &Configuration,
+    preferred_restore: ContentHash,
+    checkpoint_targets: &BTreeMap<ContentHash, quantum_loop::ExactCheckpointPublicationState>,
+) -> Vec<(ContentHash, ContentHash)> {
+    let mut prefix_ids = Vec::with_capacity(target.schedule.len());
+    for len in (1..=target.schedule.len()).rev() {
+        let Ok(prefix) = target.schedule.prefix(len) else {
+            continue;
+        };
+        let config = Configuration {
+            def: target.def.clone(),
+            schedule: prefix,
+        };
+        prefix_ids.push(config.id());
+    }
+
+    let mut ordered = Vec::new();
+    if prefix_ids.contains(&preferred_restore)
+        && let Some(quantum_loop::ExactCheckpointPublicationState::Published(closure_id)) =
+            checkpoint_targets.get(&preferred_restore)
+    {
+        ordered.push((preferred_restore, *closure_id));
+    }
+    for config_id in prefix_ids {
+        if config_id == preferred_restore {
+            continue;
+        }
+        if let Some(quantum_loop::ExactCheckpointPublicationState::Published(closure_id)) =
+            checkpoint_targets.get(&config_id)
+        {
+            ordered.push((config_id, *closure_id));
+        }
+    }
+    ordered
 }
 
 #[cfg(test)]

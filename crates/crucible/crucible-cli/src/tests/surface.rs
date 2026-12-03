@@ -1391,8 +1391,9 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "property",
                 "marker",
                 "out",
+                "checkpoint_store",
             ][..],
-            "about=Run to a savepoint and export it as a resumable checkpoint\nusage=Usage: crucible save [OPTIONS] --at <virtual-time|quiescence|property|marker> <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nat=Where to stop and save. Required\nlabel=Human label for the savepoint\nmax_virtual_time=Coordinate for --at virtual-time\nproperty=Assertion selector for --at property\nmarker=Guest marker selector for --at marker\nout=Write the exported savepoint handle here. Default: --artifact-dir\n",
+            "about=Run to a savepoint and export it as a resumable checkpoint\nusage=Usage: crucible save [OPTIONS] --at <virtual-time|quiescence|property|marker> <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nat=Where to stop and save. Required\nlabel=Human label for the savepoint\nmax_virtual_time=Coordinate for --at virtual-time\nproperty=Assertion selector for --at property\nmarker=Guest marker selector for --at marker\nout=Write the exported savepoint handle here. Default: --artifact-dir\ncheckpoint_store=Durable exact checkpoint store directory\n",
         ),
         (
             "resume",
@@ -1402,8 +1403,9 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "max_virtual_time",
                 "interactive",
                 "watch",
+                "checkpoint_store",
             ][..],
-            "about=Resume a run from a checkpoint or savepoint\nusage=Usage: crucible resume [OPTIONS] <SAVEPOINT>\nsavepoint=A current portable savepoint handle\nuntil=Terminal condition, as in `run`\nmax_virtual_time=Stop with Timeout past this virtual time\ninteractive=Drive the resumed session interactively (as in `run`)\nwatch=Stream the live status line\n",
+            "about=Resume a run from a checkpoint or savepoint\nusage=Usage: crucible resume [OPTIONS] <SAVEPOINT>\nsavepoint=A current portable savepoint handle\nuntil=Terminal condition, as in `run`\nmax_virtual_time=Stop with Timeout past this virtual time\ninteractive=Drive the resumed session interactively (as in `run`)\nwatch=Stream the live status line\ncheckpoint_store=Durable exact checkpoint store directory\n",
         ),
         (
             "replay",
@@ -1630,29 +1632,41 @@ pub(super) fn cli_parser_enforces_every_normatively_required_input() {
         );
     }
 
+    let packaged_serve = match Cli::try_parse_from([
+        "crucible",
+        "serve",
+        "--listen",
+        "127.0.0.1:0",
+        "--campaign-socket",
+        "/tmp/campaign.sock",
+        "--campaign-state",
+        "/tmp/campaign-state",
+        "--campaign-policy",
+        "/tmp/campaign-policy",
+        "--campaign-component-authority",
+        "/tmp/component-authority",
+        "--campaign-runtime",
+        "attached",
+        "--campaign-executor-socket",
+        "/tmp/executor.sock",
+        "--campaign-packaged-executor",
+        "/tmp/executor.toml",
+    ]) {
+        Ok(cli) => cli,
+        Err(error) => {
+            panic!("packaged campaign execution uses production QEMU by default: {error}")
+        }
+    };
+    let Commands::Serve(packaged_serve_args) = &packaged_serve.command else {
+        panic!("expected serve command");
+    };
     assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--campaign-socket",
-            "/tmp/campaign.sock",
-            "--campaign-state",
-            "/tmp/campaign-state",
-            "--campaign-policy",
-            "/tmp/campaign-policy",
-            "--campaign-component-authority",
-            "/tmp/component-authority",
-            "--campaign-runtime",
-            "attached",
-            "--campaign-executor-socket",
-            "/tmp/executor.sock",
-            "--campaign-packaged-executor",
-            "/tmp/executor.toml",
-        ])
+        cli_verify_serve::validate_serve_invocation_for_backend(
+            Backend::Double,
+            packaged_serve_args,
+        )
         .is_err(),
-        "packaged campaign execution must require the production QEMU backend"
+        "packaged campaign execution must reject --backend double"
     );
 
     assert!(Cli::try_parse_from(["crucible", "verify", "--compare", "left", "right"]).is_ok());
@@ -2189,42 +2203,67 @@ principal = "operator"
 
 #[test]
 pub(super) fn cli_serve_quantum_budget_requires_production_qemu_and_positive_limit() {
-    for arguments in [
-        ["--qemu-quantum-budget", "0", "--production-qemu"],
-        ["--qemu-quantum-budget", "250000", "--read-only"],
-    ] {
-        let mut argv = vec![
+    for argv in [
+        vec![
             "crucible",
             "serve",
             "--listen",
             "127.0.0.1:0",
             "--trusted-unauthenticated-bind",
-        ];
-        argv.extend(arguments);
+            "--qemu-quantum-budget",
+            "0",
+            "--production-qemu",
+        ],
+        vec![
+            "crucible",
+            "--backend",
+            "double",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--trusted-unauthenticated-bind",
+            "--qemu-quantum-budget",
+            "250000",
+        ],
+    ] {
         let cli = Cli::parse_from(argv);
         let Commands::Serve(args) = &cli.command else {
             panic!("expected serve command");
         };
         assert!(matches!(
-            validate_serve_invocation(args),
+            validate_serve_invocation_for_backend(cli.backend, args),
             Err(CliError::Usage(_))
         ));
     }
 
-    let cli = Cli::parse_from([
-        "crucible",
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--trusted-unauthenticated-bind",
-        "--production-qemu",
-        "--qemu-quantum-budget",
-        "250000",
-    ]);
-    let Commands::Serve(args) = &cli.command else {
-        panic!("expected serve command");
-    };
-    validate_serve_invocation(args).expect("positive production-QEMU budget");
+    for argv in [
+        vec![
+            "crucible",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--trusted-unauthenticated-bind",
+            "--qemu-quantum-budget",
+            "250000",
+        ],
+        vec![
+            "crucible",
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--trusted-unauthenticated-bind",
+            "--production-qemu",
+            "--qemu-quantum-budget",
+            "250000",
+        ],
+    ] {
+        let cli = Cli::parse_from(argv);
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve command");
+        };
+        validate_serve_invocation_for_backend(cli.backend, args)
+            .expect("positive production-QEMU budget");
+    }
 }
 
 #[test]

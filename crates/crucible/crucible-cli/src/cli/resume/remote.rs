@@ -278,6 +278,7 @@ pub(in super::super) fn finish_save_workflow_outcome(
         run,
         oracle,
         boundary_evidence,
+        exact_checkpoint,
     } = report;
     let savepoint_replay_closure = run.campaign_replay_closure.clone();
     let mut outcome = finish_run_workflow_outcome(
@@ -324,6 +325,7 @@ pub(in super::super) fn finish_save_workflow_outcome(
     outcome.savepoint_oracle = Some(oracle);
     outcome.save_boundary_evidence = Some(boundary_evidence);
     outcome.savepoint_replay_closure = savepoint_replay_closure;
+    outcome.savepoint_exact_checkpoint = exact_checkpoint;
     Ok(outcome)
 }
 
