@@ -71,6 +71,10 @@ impl ProductionVmHotForkSourceWorld {
     ) -> Result<(), LifecycleApiError> {
         let retained = self
             .continuation
+            .hot_attachment_mut()
+            .ok_or_else(|| {
+                loop_factory_error("hot-fork continuation lost its hot tier attachment")
+            })?
             .immutable_root_images
             .get_mut(node)
             .ok_or_else(|| loop_factory_error("test immutable-root node is absent"))?;
@@ -85,13 +89,16 @@ impl ProductionVmHotForkSourceWorld {
     /// does not authorize source reuse.
     #[cfg(any(test, feature = "test-support"))]
     pub fn mark_reuse_boundary_advanced_for_test(&mut self) {
-        self.continuation.initial_lifecycle_observations_pending = false;
+        self.continuation
+            .frozen
+            .frozen_arena
+            .initial_lifecycle_observations_pending = false;
     }
 
     /// Replaces the captured scheduler for cross-crate boundary-refusal tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn replace_scheduler_for_test(&mut self, scheduler: SingleSchedulerCheckpoint) {
-        self.continuation.scheduler = Arc::new(scheduler);
+        self.continuation.frozen.frozen_arena.scheduler = Arc::new(scheduler);
     }
 
     /// Mints a process-neutral continuation for one child world.
@@ -145,6 +152,7 @@ impl ProductionVmHotForkSourceWorld {
             hot_fork_boundary_error("production hot-fork source world lost its lifecycle owner")
         })?;
         lifecycle
+            .authority
             .inner
             .backend_mut()
             .prepared_hot_fork_source(prepared)
@@ -178,6 +186,7 @@ impl ProductionVmHotForkSourceWorld {
             hot_fork_boundary_error("production hot-fork source world lost its lifecycle owner")
         })?;
         lifecycle
+            .authority
             .inner
             .backend_mut()
             .map_prepared_hot_fork_sources_concurrent(&self.prepared, operations, operation)
@@ -238,6 +247,7 @@ impl ProductionVmHotForkSourceWorld {
             hot_fork_boundary_error("production hot-fork source world lost its lifecycle owner")
         })?;
         lifecycle
+            .authority
             .inner
             .backend_mut()
             .retained_hot_fork_source(prepared)
@@ -349,6 +359,7 @@ impl ProductionVmHotForkSourceWorld {
         for prepared in &self.prepared {
             let node = prepared.node();
             let generation = lifecycle
+                .authority
                 .node_generations
                 .get(node)
                 .copied()
@@ -360,7 +371,7 @@ impl ProductionVmHotForkSourceWorld {
                 })?;
             let expected = ProductionVmNodeGeneration::new(node.clone(), generation)
                 .map_err(|error| hot_fork_boundary_error(error.to_string()))?;
-            let lease = lifecycle.node_leases.get(node).ok_or_else(|| {
+            let lease = lifecycle.authority.node_leases.get(node).ok_or_else(|| {
                 hot_fork_boundary_error(format!(
                     "prepared source `{}` has no retained lease",
                     node.name
@@ -372,19 +383,20 @@ impl ProductionVmHotForkSourceWorld {
                     node.name
                 )));
             }
-            if !lifecycle.node_run_directories.contains_key(node) {
+            if !lifecycle.authority.node_run_directories.contains_key(node) {
                 return Err(hot_fork_boundary_error(format!(
                     "prepared source `{}` has no retained run directory",
                     node.name
                 )));
             }
-            if !lifecycle.inner.backend().contains(node) {
+            if !lifecycle.authority.inner.backend().contains(node) {
                 return Err(hot_fork_boundary_error(format!(
                     "prepared source `{}` disappeared from the authoritative backend set",
                     node.name
                 )));
             }
             let expected_resources = lifecycle
+                .caches
                 .launch_configs
                 .get(node)
                 .map(QemuLiveNodeStepGateConfig::resource_requirements)
@@ -404,6 +416,7 @@ impl ProductionVmHotForkSourceWorld {
                 )));
             }
             lifecycle
+                .authority
                 .inner
                 .backend_mut()
                 .validate_retained_hot_fork_template(prepared)
@@ -413,8 +426,12 @@ impl ProductionVmHotForkSourceWorld {
                         node.name
                     ))
                 })?;
+            let disk_bases = self
+                .continuation
+                .hot_attachment()
+                .map(|hot| &hot.disk_bases);
             if let Some(custody) = self.disk_custody.get(node) {
-                if self.continuation.disk_bases.get(node) != Some(custody.basis())
+                if disk_bases.and_then(|bases| bases.get(node)) != Some(custody.basis())
                     || !custody.current()?
                 {
                     return Err(hot_fork_boundary_error(format!(
@@ -429,7 +446,7 @@ impl ProductionVmHotForkSourceWorld {
                     node,
                     prepared.template_generation(),
                 )?;
-            } else if self.continuation.disk_bases.contains_key(node) {
+            } else if disk_bases.is_some_and(|bases| bases.contains_key(node)) {
                 return Err(hot_fork_boundary_error(format!(
                     "prepared source `{}` lost its disk file custody",
                     node.name
@@ -597,149 +614,167 @@ pub use boundary::{
 
 /// Complete process-neutral host continuation captured for one world hot fork.
 ///
-/// The token intentionally retains the same scheduler, network/fault,
-/// selectable, trigger, assertion, terminal, and evidence state used by the
+/// Backed by the unified `FrozenRun` carrier (`FrozenRunTierAttachment::Hot`),
+/// retaining the exact same `FrozenRunArena` and `JournalPosition` used by the
 /// durable exact-checkpoint path. It is process-local and opaque: only the
 /// production lifecycle implementation may consume its private state when all
 /// node children have been authenticated atomically.
 #[must_use = "install the continuation into an atomic child world or discard it before forking"]
 pub struct ProductionVmHotForkWorldContinuation {
-    config: ProductionVmLifecycleConfig,
-    configuration: Configuration,
-    // Child admission restores independent runtime state from these immutable captures.
-    scheduler: Arc<SingleSchedulerCheckpoint>,
-    event_log_objects: Arc<BTreeMap<ContentHash, Vec<u8>>>,
-    signal_artifact_objects: Arc<BTreeMap<ContentHash, Vec<u8>>>,
-    trigger_state: EventGraphState,
-    assertion_state: HostAssertionEvaluatorCheckpoint,
-    terminal_verdict: Option<QuantumTerminalVerdict>,
-    terminal_cause: Option<CheckpointTerminalCause>,
-    initial_lifecycle_observations_pending: bool,
-    branch: Option<ProductionVmBranchConfig>,
-    recorded_controls: Vec<ProductionVmRecordedControl>,
-    selectable_catalog_plans:
-        BTreeMap<NodeId, crucible_qemu_protocol::selectable_catalog_plan::SelectableCatalogPlan>,
-    fault_checkpoint: ProductionFaultRuntimeCheckpoint,
-    node_generations: BTreeMap<NodeId, u64>,
-    node_service_states: BTreeMap<NodeId, ProductionNodeServiceState>,
-    immutable_root_images: BTreeMap<NodeId, ContentHash>,
-    disk_bases: BTreeMap<NodeId, ProductionVmHotForkDiskBasis>,
-    block_bindings: BTreeMap<NodeId, storage_faults::ProductionBlockBinding>,
-    ninep_bindings: BTreeMap<NodeId, storage_faults::ProductionNinepBinding>,
-    active_host_io: BTreeMap<NodeId, QemuHostIoCheckpoint>,
-    failed_host_io: BTreeMap<NodeId, ProductionFailedNodeState>,
-    nodes: Vec<ProductionVmHotForkNodeBoundary>,
-    io_nodes: Vec<ProductionVmHotForkIoNodeBoundary>,
+    frozen: FrozenRun,
 }
 
 impl ProductionVmHotForkWorldContinuation {
-    fn try_clone_for_branch(&self) -> Result<Self, SchedulerError> {
-        let fault_checkpoint = self.fault_checkpoint.try_clone().map_err(|error| {
-            hot_fork_boundary_error(format!("clone production fault continuation: {error}"))
-        })?;
+    pub(super) fn arena(&self) -> &FrozenRunArena {
+        &self.frozen.frozen_arena
+    }
 
+    pub(super) fn hot_attachment(&self) -> Option<&HotTierAttachment> {
+        self.frozen.hot_attachment()
+    }
+
+    pub(super) fn hot_attachment_mut(&mut self) -> Option<&mut HotTierAttachment> {
+        self.frozen.hot_attachment_mut()
+    }
+
+    #[cfg(test)]
+    pub(super) fn arena_mut(&mut self) -> &mut FrozenRunArena {
+        &mut self.frozen.frozen_arena
+    }
+
+    #[cfg(test)]
+    pub(super) fn hot_ref(&self) -> &HotTierAttachment {
+        self.hot_attachment()
+            .unwrap_or_else(|| panic!("hot-fork continuation should hold Hot attachment"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn hot_mut(&mut self) -> &mut HotTierAttachment {
+        self.hot_attachment_mut()
+            .unwrap_or_else(|| panic!("hot-fork continuation should hold Hot attachment"))
+    }
+
+    /// Returns the non-gating StateRoot v0 verification digest for this continuation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError::BoundaryViolation`] if canonical encoding fails.
+    pub fn state_root_v0(&self) -> Result<StateRootV0, SchedulerError> {
+        self.frozen.state_root_v0()
+    }
+
+    /// Returns the Run Journal position captured at this hot-fork boundary.
+    #[must_use]
+    pub const fn journal_position(
+        &self,
+    ) -> &crucible_engine::scheduler::run_journal::JournalPosition {
+        &self.frozen.journal_position
+    }
+
+    fn try_clone_for_branch(&self) -> Result<Self, SchedulerError> {
+        let hot = self.hot_attachment().ok_or_else(|| {
+            hot_fork_boundary_error("hot-fork continuation lost its hot tier attachment")
+        })?;
+        let frozen_arena = self.frozen.frozen_arena.try_clone_for_branch()?;
         Ok(Self {
-            config: self.config.clone(),
-            configuration: self.configuration.clone(),
-            scheduler: Arc::clone(&self.scheduler),
-            event_log_objects: self.event_log_objects.clone(),
-            signal_artifact_objects: self.signal_artifact_objects.clone(),
-            trigger_state: self.trigger_state.clone(),
-            assertion_state: self.assertion_state.clone(),
-            terminal_verdict: self.terminal_verdict.clone(),
-            terminal_cause: self.terminal_cause.clone(),
-            initial_lifecycle_observations_pending: self.initial_lifecycle_observations_pending,
-            branch: self.branch.clone(),
-            recorded_controls: self.recorded_controls.clone(),
-            selectable_catalog_plans: self.selectable_catalog_plans.clone(),
-            fault_checkpoint,
-            node_generations: self.node_generations.clone(),
-            node_service_states: self.node_service_states.clone(),
-            immutable_root_images: self.immutable_root_images.clone(),
-            disk_bases: self.disk_bases.clone(),
-            block_bindings: self.block_bindings.clone(),
-            ninep_bindings: self.ninep_bindings.clone(),
-            active_host_io: self.active_host_io.clone(),
-            failed_host_io: self.failed_host_io.clone(),
-            nodes: self.nodes.clone(),
-            io_nodes: self.io_nodes.clone(),
+            frozen: FrozenRun {
+                frozen_arena,
+                journal_position: self.frozen.journal_position.clone(),
+                tier_attachment: FrozenRunTierAttachment::Hot(Box::new(hot.clone_for_branch())),
+            },
         })
     }
 
     /// Returns the exact modeled configuration inherited by every child.
     #[must_use]
     pub const fn configuration(&self) -> &Configuration {
-        &self.configuration
+        &self.frozen.frozen_arena.configuration
     }
 
     /// Returns the canonical scheduler continuation at the fork boundary.
     #[must_use]
     pub fn scheduler(&self) -> &SingleSchedulerCheckpoint {
-        &self.scheduler
+        &self.frozen.frozen_arena.scheduler
     }
 
     /// Returns the exact unified event-log offset at the fork boundary.
     #[must_use]
     pub fn event_log_offset(&self) -> EventLogOffset {
-        self.scheduler.event_log_offset()
+        self.frozen.frozen_arena.scheduler.event_log_offset()
     }
 
     /// Returns the ordered complete World node boundary set.
     #[must_use]
     pub fn nodes(&self) -> &[ProductionVmHotForkNodeBoundary] {
-        &self.nodes
+        self.hot_attachment()
+            .map_or(&[], |hot| hot.nodes.as_slice())
     }
 
     /// Returns the ordered complete World I/O-node continuation inventory.
     #[must_use]
     pub fn io_nodes(&self) -> &[ProductionVmHotForkIoNodeBoundary] {
-        &self.io_nodes
+        self.hot_attachment()
+            .map_or(&[], |hot| hot.io_nodes.as_slice())
     }
 
     /// Returns the fault/network continuation identity paired with the scheduler.
     #[must_use]
     pub fn fault_checkpoint_identity(&self) -> ContentHash {
-        self.fault_checkpoint.id()
+        self.frozen.frozen_arena.fault_checkpoint.as_ref().map_or(
+            ContentHash::from_bytes(b""),
+            ProductionFaultRuntimeCheckpoint::id,
+        )
     }
 
     /// Returns the number of authenticated event-log dependency objects.
     #[must_use]
     pub fn event_log_object_count(&self) -> usize {
-        self.event_log_objects.len()
+        self.frozen.frozen_arena.event_log_objects.len()
     }
 
     /// Returns the number of retained signal-artifact dependency objects.
     #[must_use]
     pub fn signal_artifact_object_count(&self) -> usize {
-        self.signal_artifact_objects.len()
+        self.frozen.frozen_arena.signal_artifact_objects.len()
     }
 
     /// Returns whether initial lifecycle observations remain to be emitted.
     #[must_use]
     pub const fn initial_lifecycle_observations_pending(&self) -> bool {
-        self.initial_lifecycle_observations_pending
+        self.frozen
+            .frozen_arena
+            .initial_lifecycle_observations_pending
     }
 
     /// Returns the number of node-local selectable continuations.
     #[must_use]
     pub fn selectable_catalog_count(&self) -> usize {
-        self.selectable_catalog_plans.len()
+        self.frozen.frozen_arena.selectable_catalog_plans.len()
     }
 
     /// Returns whether the captured lifecycle already has a terminal verdict.
     #[must_use]
     pub const fn terminal_verdict(&self) -> Option<&QuantumTerminalVerdict> {
-        self.terminal_verdict.as_ref()
+        self.frozen.frozen_arena.terminal_verdict.as_ref()
     }
 
     pub(super) fn validate_complete_internal_state(&self) -> Result<(), SchedulerError> {
-        if self
+        let arena = self.arena();
+        let hot = self.hot_attachment().ok_or_else(|| {
+            hot_fork_boundary_error("hot-fork continuation lost its hot tier attachment")
+        })?;
+        if arena.fault_checkpoint.is_none() {
+            return Err(hot_fork_boundary_error(
+                "hot-fork continuation has no fault runtime checkpoint",
+            ));
+        }
+        if arena
             .scheduler
-            .configuration_for(&self.configuration.def)
+            .configuration_for(&arena.configuration.def)
             .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("validate hot-fork scheduler continuation: {error}"),
             })?
-            != self.configuration
+            != arena.configuration
         {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from(
@@ -747,21 +782,21 @@ impl ProductionVmHotForkWorldContinuation {
                 ),
             });
         }
-        let node_ids = self
+        let node_ids = hot
             .nodes
             .iter()
             .map(|boundary| boundary.node.clone())
             .collect::<BTreeSet<_>>();
-        if node_ids.len() != self.nodes.len()
-            || self.node_generations.keys().ne(node_ids.iter())
-            || self.node_service_states.keys().ne(node_ids.iter())
-            || self.immutable_root_images.keys().ne(node_ids.iter())
-            || self.disk_bases.keys().any(|node| !node_ids.contains(node))
-            || self
+        if node_ids.len() != hot.nodes.len()
+            || arena.node_generations.keys().ne(node_ids.iter())
+            || arena.node_service_states.keys().ne(node_ids.iter())
+            || hot.immutable_root_images.keys().ne(node_ids.iter())
+            || hot.disk_bases.keys().any(|node| !node_ids.contains(node))
+            || hot
                 .block_bindings
                 .keys()
                 .any(|node| !node_ids.contains(node))
-            || self
+            || hot
                 .ninep_bindings
                 .keys()
                 .any(|node| !node_ids.contains(node))
@@ -770,23 +805,23 @@ impl ProductionVmHotForkWorldContinuation {
                 message: String::from("hot-fork node continuation is incomplete"),
             });
         }
-        let active_nodes = self
+        let active_nodes = arena
             .node_service_states
             .iter()
             .filter_map(|(node, state)| {
                 (*state != ProductionNodeServiceState::PermanentlyFailed).then_some(node)
             })
             .collect::<BTreeSet<_>>();
-        let failed_nodes = self
+        let failed_nodes = arena
             .node_service_states
             .iter()
             .filter_map(|(node, state)| {
                 (*state == ProductionNodeServiceState::PermanentlyFailed).then_some(node)
             })
             .collect::<BTreeSet<_>>();
-        if self.active_host_io.keys().collect::<BTreeSet<_>>() != active_nodes
-            || self.failed_host_io.keys().collect::<BTreeSet<_>>() != failed_nodes
-            || self
+        if hot.active_host_io.keys().collect::<BTreeSet<_>>() != active_nodes
+            || arena.failed_host_io.keys().collect::<BTreeSet<_>>() != failed_nodes
+            || arena
                 .failed_host_io
                 .iter()
                 .any(|(node, failed)| failed.fingerprint.node != *node)
@@ -796,17 +831,17 @@ impl ProductionVmHotForkWorldContinuation {
             ));
         }
         let mut io_nodes = BTreeSet::new();
-        for boundary in &self.io_nodes {
-            let service_state = self
+        for boundary in &hot.io_nodes {
+            let service_state = arena
                 .node_service_states
                 .get(&boundary.owner)
                 .copied()
                 .ok_or_else(|| hot_fork_boundary_error("hot-fork I/O owner is unknown"))?;
             let checkpoint = match service_state {
                 ProductionNodeServiceState::Running | ProductionNodeServiceState::PoweredOff => {
-                    self.active_host_io.get(&boundary.owner)
+                    hot.active_host_io.get(&boundary.owner)
                 }
-                ProductionNodeServiceState::PermanentlyFailed => self
+                ProductionNodeServiceState::PermanentlyFailed => arena
                     .failed_host_io
                     .get(&boundary.owner)
                     .map(|failed| &failed.host_io),
@@ -826,13 +861,13 @@ impl ProductionVmHotForkWorldContinuation {
                 ));
             }
         }
-        for boundary in &self.nodes {
-            let generation = self
+        for boundary in &hot.nodes {
+            let generation = arena
                 .node_generations
                 .get(&boundary.node)
                 .copied()
                 .ok_or_else(|| hot_fork_boundary_error("hot-fork node generation disappeared"))?;
-            let service_state = self
+            let service_state = arena
                 .node_service_states
                 .get(&boundary.node)
                 .copied()
@@ -853,34 +888,38 @@ impl ProductionVmHotForkWorldContinuation {
                 });
             }
         }
-        if self
+        if arena
             .scheduler
             .event_log_segment_dependencies()
             .iter()
-            .any(|identity| !self.event_log_objects.contains_key(identity))
+            .any(|identity| !arena.event_log_objects.contains_key(identity))
         {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from("hot-fork event-log dependency closure is incomplete"),
             });
         }
         let _retained_semantic_state = (
-            &self.trigger_state,
-            &self.assertion_state,
-            &self.terminal_cause,
-            &self.branch,
-            &self.recorded_controls,
+            &arena.trigger_state,
+            &arena.assertion_state,
+            &arena.terminal_cause,
+            &arena.branch,
+            &arena.recorded_controls,
         );
         Ok(())
     }
 
     pub(super) fn validate_world_io(&self, world: &World) -> Result<(), SchedulerError> {
+        let arena = self.arena();
+        let hot = self.hot_attachment().ok_or_else(|| {
+            hot_fork_boundary_error("hot-fork continuation lost its hot tier attachment")
+        })?;
         let expected = hot_fork_io_node_boundaries(
             world,
-            &self.node_service_states,
-            &self.active_host_io,
-            &self.failed_host_io,
+            &arena.node_service_states,
+            &hot.active_host_io,
+            &arena.failed_host_io,
         )?;
-        if expected != self.io_nodes {
+        if expected != hot.io_nodes {
             return Err(hot_fork_boundary_error(
                 "hot-fork I/O-node inventory differs from the scenario World",
             ));
@@ -892,38 +931,49 @@ impl ProductionVmHotForkWorldContinuation {
         self,
         node_generations: BTreeMap<NodeId, u64>,
         run_state_root: impl Into<PathBuf>,
-    ) -> ProductionVmHotForkRestoreParts {
-        let config = self.config.with_run_state_root(run_state_root);
+    ) -> Result<ProductionVmHotForkRestoreParts, LifecycleApiError> {
+        let FrozenRun {
+            frozen_arena: arena,
+            tier_attachment,
+            ..
+        } = self.frozen;
+        let FrozenRunTierAttachment::Hot(hot) = tier_attachment else {
+            return Err(loop_factory_error(
+                "hot-fork continuation lost its hot tier attachment",
+            ));
+        };
+        let hot = *hot;
+        let config = hot.config.with_run_state_root(run_state_root);
         let checkpoint = ProductionVmExactCheckpointSet {
-            identity: self.configuration.id(),
-            configuration: self.configuration,
-            scheduler: self.scheduler,
-            event_log_objects: self.event_log_objects,
-            signal_artifact_objects: self.signal_artifact_objects,
-            trigger_state: self.trigger_state,
-            assertion_state: self.assertion_state,
-            terminal_verdict: self.terminal_verdict,
-            terminal_cause: self.terminal_cause,
-            initial_lifecycle_observations_pending: self.initial_lifecycle_observations_pending,
-            branch: self.branch,
-            recorded_controls: self.recorded_controls,
-            selectable_catalog_plans: self.selectable_catalog_plans,
-            fault_checkpoint: Some(self.fault_checkpoint),
+            identity: arena.configuration.id(),
+            configuration: arena.configuration,
+            scheduler: arena.scheduler,
+            event_log_objects: arena.event_log_objects,
+            signal_artifact_objects: arena.signal_artifact_objects,
+            trigger_state: arena.trigger_state,
+            assertion_state: arena.assertion_state,
+            terminal_verdict: arena.terminal_verdict,
+            terminal_cause: arena.terminal_cause,
+            initial_lifecycle_observations_pending: arena.initial_lifecycle_observations_pending,
+            branch: arena.branch,
+            recorded_controls: (*arena.recorded_controls).clone(),
+            selectable_catalog_plans: arena.selectable_catalog_plans,
+            fault_checkpoint: arena.fault_checkpoint,
             targets: BTreeMap::new(),
-            failed_host_io: self.failed_host_io,
+            failed_host_io: arena.failed_host_io,
             node_generations,
-            node_service_states: self.node_service_states,
+            node_service_states: arena.node_service_states,
             repository_restore: None,
         };
-        ProductionVmHotForkRestoreParts {
+        Ok(ProductionVmHotForkRestoreParts {
             config,
             checkpoint,
-            immutable_root_images: self.immutable_root_images,
-            disk_bases: self.disk_bases,
-            block_bindings: self.block_bindings,
-            ninep_bindings: self.ninep_bindings,
-            active_host_io: self.active_host_io,
-        }
+            immutable_root_images: hot.immutable_root_images,
+            disk_bases: hot.disk_bases,
+            block_bindings: hot.block_bindings,
+            ninep_bindings: hot.ninep_bindings,
+            active_host_io: hot.active_host_io,
+        })
     }
 }
 
@@ -1070,12 +1120,13 @@ impl ProductionVmLifecycleLoop {
     /// Returns [`LifecycleApiError`] when shutdown is incomplete or any modeled
     /// child has not reached terminal reap.
     pub fn release_reaped_hot_fork_process_loans(&mut self) -> Result<(), LifecycleApiError> {
-        if !self.run_manifest.clean_shutdown {
+        if !self.authority.run_manifest.clean_shutdown {
             return Err(loop_factory_error(
                 "cannot release hot-fork process loans before lifecycle shutdown",
             ));
         }
-        self.inner
+        self.authority
+            .inner
             .backend_mut()
             .release_reaped_nodes()
             .map_err(|error| {
@@ -1164,6 +1215,7 @@ impl ProductionVmLifecycleLoop {
         }
         for node in &retained_nodes {
             if let Err(error) = self
+                .authority
                 .inner
                 .backend_mut()
                 .adopt_hot_fork_child_as_template_source(node)
@@ -1176,7 +1228,7 @@ impl ProductionVmLifecycleLoop {
             }
         }
         let after = self.hot_fork_node_boundaries();
-        if after.as_ref() != Ok(&continuation.nodes) {
+        if after.as_deref() != Ok(continuation.nodes()) {
             let message = after.map_or_else(
                 |error| format!("revalidate re-adopted child world: {error}"),
                 |_boundaries| String::from("child world changed during re-adoption"),
@@ -1234,10 +1286,10 @@ impl ProductionVmLifecycleLoop {
             ));
         }
         let configuration = continuation.configuration().id();
-        let event_log = self.inner.loop_impl().event_log().clone();
+        let event_log = self.authority.inner.loop_impl().event_log().clone();
         let mut disk_custody = BTreeMap::new();
         for node in &retained_nodes {
-            let launch_resources = match self.launch_configs.get(node) {
+            let launch_resources = match self.caches.launch_configs.get(node) {
                 Some(config) => config.resource_requirements(),
                 None => {
                     let rollback = rollback_hot_fork_sources(
@@ -1301,19 +1353,25 @@ impl ProductionVmLifecycleLoop {
             let bindings = disk
                 .as_ref()
                 .map(|(custody, binding)| (custody.basis().clone(), binding.clone()));
-            if let Some((basis, _binding)) = &bindings {
-                continuation.disk_bases.insert(node.clone(), basis.clone());
+            if let Some((basis, _binding)) = &bindings
+                && let Some(hot) = continuation.hot_attachment_mut()
+            {
+                hot.disk_bases.insert(node.clone(), basis.clone());
             }
             let binding_storage = bindings.map(|(_basis, binding)| binding);
             let binding_slice = binding_storage.as_slice();
-            let preparation = self.inner.backend_mut().prepare_retained_hot_fork_template(
-                node,
-                configuration,
-                event_log.clone(),
-                launch_resources,
-                binding_slice,
-                MAXIMUM_HOT_FORK_RING_IMAGE_BYTES,
-            );
+            let preparation = self
+                .authority
+                .inner
+                .backend_mut()
+                .prepare_retained_hot_fork_template(
+                    node,
+                    configuration,
+                    event_log.clone(),
+                    launch_resources,
+                    binding_slice,
+                    MAXIMUM_HOT_FORK_RING_IMAGE_BYTES,
+                );
             let preparation = preparation.and_then(|token| {
                 if let Some((custody, _)) = &disk {
                     custody
@@ -1327,7 +1385,8 @@ impl ProductionVmLifecycleLoop {
             match preparation {
                 Ok(token) => {
                     if let Some((custody, _binding)) = disk {
-                        self.retained_hot_fork_disk_owners
+                        self.authority
+                            .retained_hot_fork_disk_owners
                             .push(Box::new(Arc::clone(&custody)));
                         disk_custody.insert(node.clone(), custody);
                     }
@@ -1339,7 +1398,9 @@ impl ProductionVmLifecycleLoop {
                         // Keep the original open inodes with the unresolved
                         // lifecycle; rollback of PREPARE cannot discharge a
                         // prior block graph mutation.
-                        self.retained_hot_fork_disk_owners.push(Box::new(custody));
+                        self.authority
+                            .retained_hot_fork_disk_owners
+                            .push(Box::new(custody));
                     }
                     let mut rollback_targets = prepared
                         .iter()
@@ -1374,7 +1435,7 @@ impl ProductionVmLifecycleLoop {
         }
 
         let after = self.hot_fork_node_boundaries();
-        if after.as_ref() != Ok(&continuation.nodes) {
+        if after.as_deref() != Ok(continuation.nodes()) {
             let rollback_targets = prepared
                 .iter()
                 .map(|token| HotForkRollbackTarget {
@@ -1446,63 +1507,15 @@ impl ProductionVmLifecycleLoop {
     pub fn capture_hot_fork_world_continuation(
         &mut self,
     ) -> Result<ProductionVmHotForkWorldContinuation, SchedulerError> {
-        self.require_published_host_continuation()?;
-        if !self.exact_checkpoint_ready()? {
-            return Err(hot_fork_boundary_error(
-                "production world is not at an exact checkpoint boundary",
-            ));
-        }
-        if self.inner.pending_network_output_count() != 0 {
-            return Err(hot_fork_boundary_error(
-                "production world retains uncommitted network output",
-            ));
-        }
-        if !self.continuation_branches.is_empty() {
-            return Err(hot_fork_boundary_error(
-                "production world retains unapplied cold-replay branch generations",
-            ));
-        }
-        // Published closures are immutable evidence. In-flight states still own
-        // mutable snapshots or a publication transaction that cannot be forked.
-        if self.debug_gateway.is_some()
-            || self.debug_attach.is_some()
-            || self.debug_gateway_teardown_required
-            || self.indeterminate_debug_candidate.is_some()
-            || self.checkpoint_targets.values().any(|state| {
-                !matches!(
-                    state,
-                    quantum_loop::ExactCheckpointPublicationState::Published(_)
-                )
-            })
-        {
-            return Err(hot_fork_boundary_error(
-                "production world has mutable debug or checkpoint ownership",
-            ));
-        }
-        // A committed journal retains completed-exit history, not unfinished
-        // ownership. It remains committed until the next lifecycle event.
-        // Completed history does not block capture; live journal entries and
-        // staged replacements still do.
-        if self.node_lease_cleanup_failed
-            || !self.lifecycle_journal.nodes.is_empty()
-            || !self.run_manifest.staged_processes.is_empty()
-            || !matches!(
-                self.lifecycle_journal.phase,
-                ProductionLifecycleJournalPhase::Idle | ProductionLifecycleJournalPhase::Committed
-            )
-        {
-            return Err(hot_fork_boundary_error(
-                "production world has unresolved process-lifecycle ownership",
-            ));
-        }
+        self.settle(SettlePurpose::HotFork)?;
 
         let before = self.hot_fork_node_boundaries()?;
-        let configuration = self.inner.loop_impl().configuration().clone();
-        let checkpoint_virtual_time = self.inner.loop_impl().frontier();
-        let network_committed_frontier = self.inner.committed_frontier();
+        let configuration = self.authority.inner.loop_impl().configuration().clone();
+        let checkpoint_virtual_time = self.authority.inner.loop_impl().frontier();
+        let network_committed_frontier = self.authority.inner.committed_frontier();
         let fault_checkpoint = {
             let (scheduler, backend, interceptor, pending_outputs) =
-                self.inner.network_transaction_parts_mut();
+                self.authority.inner.network_transaction_parts_mut();
             interceptor
                 .checkpoint(
                     scheduler,
@@ -1512,16 +1525,22 @@ impl ProductionVmLifecycleLoop {
                 )
                 .map_err(|error| hot_fork_capture_error("fault/network continuation", error))?
         };
-        let scheduler = self.inner.loop_impl().checkpoint().map_err(|error| {
-            hot_fork_boundary_error(format!("capture scheduler continuation: {error}"))
-        })?;
+        let scheduler = self
+            .authority
+            .inner
+            .loop_impl()
+            .checkpoint()
+            .map_err(|error| {
+                hot_fork_boundary_error(format!("capture scheduler continuation: {error}"))
+            })?;
         let scheduler_identity = scheduler_checkpoint_identity(&scheduler)?;
         let mut active_host_io = BTreeMap::new();
-        for (node, service_state) in &self.node_service_states {
+        for (node, service_state) in &self.arena.node_service_states {
             if *service_state == ProductionNodeServiceState::PermanentlyFailed {
                 continue;
             }
             let checkpoint = self
+                .authority
                 .inner
                 .backend_mut()
                 .checkpoint_host_io_projection(node, scheduler_identity)
@@ -1534,12 +1553,13 @@ impl ProductionVmLifecycleLoop {
             active_host_io.insert(node.clone(), checkpoint);
         }
         let io_nodes = hot_fork_io_node_boundaries(
-            self.source.world(),
-            &self.node_service_states,
+            self.inputs.source.world(),
+            &self.arena.node_service_states,
             &active_host_io,
-            &self.failed_host_io,
+            &self.arena.failed_host_io,
         )?;
         let event_log_objects = self
+            .authority
             .inner
             .loop_impl()
             .event_log_dependency_objects()
@@ -1548,7 +1568,7 @@ impl ProductionVmLifecycleLoop {
             })?
             .into_iter()
             .collect();
-        let selectable_catalog_plans = self.inner.backend().selectable_catalog_plans();
+        let selectable_catalog_plans = self.authority.inner.backend().selectable_catalog_plans();
         let after = self.hot_fork_node_boundaries()?;
         if before != after || scheduler.frontier() != checkpoint_virtual_time {
             return Err(hot_fork_boundary_error(
@@ -1556,31 +1576,46 @@ impl ProductionVmLifecycleLoop {
             ));
         }
 
+        let journal_position = self
+            .authority
+            .inner
+            .loop_impl()
+            .event_log()
+            .journal_position();
         let continuation = ProductionVmHotForkWorldContinuation {
-            config: self.config.clone(),
-            configuration,
-            scheduler: Arc::new(scheduler),
-            event_log_objects: Arc::new(event_log_objects),
-            signal_artifact_objects: Arc::clone(&self.signal_artifact_objects),
-            trigger_state: self.trigger_state.clone(),
-            assertion_state: self.assertion_evaluator.checkpoint(),
-            terminal_verdict: self.terminal_verdict.clone(),
-            terminal_cause: self.checkpoint_terminal_cause.clone(),
-            initial_lifecycle_observations_pending: self.initial_lifecycle_observations_pending,
-            branch: self.branch.clone(),
-            recorded_controls: self.recorded_controls.clone(),
-            selectable_catalog_plans,
-            fault_checkpoint,
-            node_generations: self.node_generations.clone(),
-            node_service_states: self.node_service_states.clone(),
-            immutable_root_images: self.immutable_root_images.clone(),
-            disk_bases: BTreeMap::new(),
-            block_bindings: self.block_bindings.clone(),
-            ninep_bindings: self.ninep_bindings.clone(),
-            active_host_io,
-            failed_host_io: self.failed_host_io.clone(),
-            nodes: before,
-            io_nodes,
+            frozen: FrozenRun {
+                frozen_arena: FrozenRunArena {
+                    configuration,
+                    scheduler: Arc::new(scheduler),
+                    event_log_objects: Arc::new(event_log_objects),
+                    signal_artifact_objects: Arc::clone(&self.inputs.signal_artifact_objects),
+                    trigger_state: self.arena.trigger_state.clone(),
+                    assertion_state: self.arena.assertion_evaluator.checkpoint(),
+                    terminal_verdict: self.arena.terminal_verdict.clone(),
+                    terminal_cause: self.arena.checkpoint_terminal_cause.clone(),
+                    initial_lifecycle_observations_pending: self
+                        .arena
+                        .initial_lifecycle_observations_pending,
+                    branch: self.arena.branch.clone(),
+                    recorded_controls: Arc::clone(&self.arena.recorded_controls),
+                    selectable_catalog_plans,
+                    fault_checkpoint: Some(fault_checkpoint),
+                    failed_host_io: self.arena.failed_host_io.clone(),
+                    node_generations: self.authority.node_generations.clone(),
+                    node_service_states: self.arena.node_service_states.clone(),
+                },
+                journal_position,
+                tier_attachment: FrozenRunTierAttachment::Hot(Box::new(HotTierAttachment {
+                    config: self.inputs.config.clone(),
+                    immutable_root_images: self.inputs.immutable_root_images.clone(),
+                    disk_bases: BTreeMap::new(),
+                    block_bindings: self.inputs.block_bindings.clone(),
+                    ninep_bindings: self.inputs.ninep_bindings.clone(),
+                    active_host_io,
+                    nodes: before,
+                    io_nodes,
+                })),
+            },
         };
         continuation.validate_complete_internal_state()?;
         Ok(continuation)
@@ -1591,15 +1626,20 @@ impl ProductionVmLifecycleLoop {
     ) -> Result<Vec<ProductionVmHotForkNodeBoundary>, SchedulerError> {
         let mut boundaries = Vec::new();
         boundaries
-            .try_reserve_exact(self.source.world().vm_nodes().len())
+            .try_reserve_exact(self.inputs.source.world().vm_nodes().len())
             .map_err(|_error| hot_fork_boundary_error("reserve hot-fork node inventory"))?;
-        for vm in self.source.world().vm_nodes() {
-            let generation = self.node_generations.get(&vm.id).copied().ok_or_else(|| {
-                hot_fork_boundary_error(format!(
-                    "hot-fork world has no process generation for `{}`",
-                    vm.id.name
-                ))
-            })?;
+        for vm in self.inputs.source.world().vm_nodes() {
+            let generation = self
+                .authority
+                .node_generations
+                .get(&vm.id)
+                .copied()
+                .ok_or_else(|| {
+                    hot_fork_boundary_error(format!(
+                        "hot-fork world has no process generation for `{}`",
+                        vm.id.name
+                    ))
+                })?;
             if generation == 0 {
                 return Err(hot_fork_boundary_error(format!(
                     "hot-fork world has a zero process generation for `{}`",
@@ -1607,6 +1647,7 @@ impl ProductionVmLifecycleLoop {
                 )));
             }
             let service_state = self
+                .arena
                 .node_service_states
                 .get(&vm.id)
                 .copied()
@@ -1616,11 +1657,15 @@ impl ProductionVmLifecycleLoop {
                         vm.id.name
                     ))
                 })?;
-            let scheduler_time = self.inner.loop_impl().scheduler_time_for_node(&vm.id)?;
+            let scheduler_time = self
+                .authority
+                .inner
+                .loop_impl()
+                .scheduler_time_for_node(&vm.id)?;
             let (physical_time, process) = match service_state {
                 ProductionNodeServiceState::Running | ProductionNodeServiceState::PoweredOff => (
-                    Some(self.inner.backend().node_now(&vm.id)?),
-                    Some(self.inner.backend().process_identity(&vm.id)?),
+                    Some(self.authority.inner.backend().node_now(&vm.id)?),
+                    Some(self.authority.inner.backend().process_identity(&vm.id)?),
                 ),
                 ProductionNodeServiceState::PermanentlyFailed => (None, None),
             };
@@ -1643,6 +1688,7 @@ fn validate_retained_source_ownership(
 ) -> Result<(), SchedulerError> {
     for node in retained_nodes {
         let generation = lifecycle
+            .authority
             .node_generations
             .get(node)
             .copied()
@@ -1654,7 +1700,7 @@ fn validate_retained_source_ownership(
             })?;
         let expected = ProductionVmNodeGeneration::new(node.clone(), generation)
             .map_err(|error| hot_fork_boundary_error(error.to_string()))?;
-        let lease = lifecycle.node_leases.get(node).ok_or_else(|| {
+        let lease = lifecycle.authority.node_leases.get(node).ok_or_else(|| {
             hot_fork_boundary_error(format!(
                 "retained source `{}` has no generation lease",
                 node.name
@@ -1666,19 +1712,19 @@ fn validate_retained_source_ownership(
                 node.name
             )));
         }
-        if !lifecycle.node_run_directories.contains_key(node) {
+        if !lifecycle.authority.node_run_directories.contains_key(node) {
             return Err(hot_fork_boundary_error(format!(
                 "retained source `{}` has no owned run directory",
                 node.name
             )));
         }
-        if !lifecycle.launch_configs.contains_key(node) {
+        if !lifecycle.caches.launch_configs.contains_key(node) {
             return Err(hot_fork_boundary_error(format!(
                 "retained source `{}` has no exact launch profile",
                 node.name
             )));
         }
-        if !lifecycle.inner.backend().contains(node) {
+        if !lifecycle.authority.inner.backend().contains(node) {
             return Err(hot_fork_boundary_error(format!(
                 "retained source `{}` has no authoritative QEMU node",
                 node.name
@@ -1698,6 +1744,7 @@ fn rollback_hot_fork_sources(
         let mut diagnostic = None;
         for poll in 0..MAXIMUM_HOT_FORK_ROLLBACK_POLLS_PER_NODE {
             match lifecycle
+                .authority
                 .inner
                 .backend_mut()
                 .abort_retained_hot_fork_template(&target.node, target.template_generation)
@@ -1756,6 +1803,7 @@ pub use test_support::{
     prepared_multi_node_hot_fork_source_world_for_test,
     prepared_multi_node_hot_fork_source_world_with_powered_off_for_scenario_for_test,
     prepared_multi_node_hot_fork_source_world_with_time_limit_for_scenario_for_test,
+    production_permanently_failed_loop_for_scenario_for_test,
     production_permanently_failed_loop_for_test, reset_hot_fork_adoption_count_for_test,
 };
 

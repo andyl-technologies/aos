@@ -81,7 +81,9 @@ fn parse_command(arguments: &[String]) -> Result<BootCommand> {
             }
             "--boot-measurements-executable" if executable.is_none() => {
                 executable = Some(PathBuf::from(
-                    remaining.next().context("boot measurements executable is missing")?,
+                    remaining
+                        .next()
+                        .context("boot measurements executable is missing")?,
                 ));
             }
             "--pcr-public-key" if key.is_none() => {

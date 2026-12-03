@@ -540,7 +540,9 @@ impl ProductionVmLifecycleLoop {
     /// released only after those resources have begun teardown.
     #[must_use]
     pub fn with_retained_resource_owner(mut self, owner: impl Send + 'static) -> Self {
-        self.retained_resource_owners.push(Box::new(owner));
+        self.authority
+            .retained_resource_owners
+            .push(Box::new(owner));
         self
     }
 }

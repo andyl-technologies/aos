@@ -92,14 +92,20 @@ pub(super) fn debug_candidate_matches_target_runtime(
     candidate: &ProductionVmLifecycleLoop,
     request: &DebugRuntimeRepositionRequest,
 ) -> Result<bool, SchedulerError> {
-    if candidate.inner.loop_impl().configuration() != &request.target
-        || candidate.inner.loop_impl().event_log_offset() != request.target_runtime.event_log
-        || candidate.inner.loop_impl().materialized_scheduler_state()
+    if candidate.authority.inner.loop_impl().configuration() != &request.target
+        || candidate.authority.inner.loop_impl().event_log_offset()
+            != request.target_runtime.event_log
+        || candidate
+            .authority
+            .inner
+            .loop_impl()
+            .materialized_scheduler_state()
             != request.target_runtime.scheduler
     {
         return Ok(false);
     }
     let world_nodes = candidate
+        .inputs
         .source
         .world()
         .vm_nodes()
@@ -117,7 +123,7 @@ pub(super) fn debug_candidate_matches_target_runtime(
         return Ok(false);
     }
     for (node, expected) in &request.target_runtime.node_icounts {
-        if candidate.inner.backend().node_now(node)?.ticks != expected.retired {
+        if candidate.authority.inner.backend().node_now(node)?.ticks != expected.retired {
             return Ok(false);
         }
     }
@@ -129,7 +135,11 @@ pub(super) fn verify_debug_replay_against_live_evidence(
     evidence: &ProductionVmDebugRuntimeEvidence,
 ) -> Result<(), SchedulerError> {
     for (node, expected) in &evidence.fingerprints {
-        let actual = candidate.inner.backend_mut().fingerprint(node.clone())?;
+        let actual = candidate
+            .authority
+            .inner
+            .backend_mut()
+            .fingerprint(node.clone())?;
         if actual != *expected {
             return Err(SchedulerError::BoundaryViolation {
                 message: format!(

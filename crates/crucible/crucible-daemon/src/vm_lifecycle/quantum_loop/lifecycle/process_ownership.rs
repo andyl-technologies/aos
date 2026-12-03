@@ -9,6 +9,7 @@ impl ProductionVmLifecycleLoop {
         service_state: ProductionNodeServiceState,
     ) -> Result<(), SchedulerError> {
         let journal_node = self
+            .authority
             .lifecycle_journal
             .nodes
             .iter()
@@ -19,7 +20,9 @@ impl ProductionVmLifecycleLoop {
                     node.name
                 ),
             })?;
-        if self.run_manifest.processes.get(&node.name) != Some(&journal_node.current_process) {
+        if self.authority.run_manifest.processes.get(&node.name)
+            != Some(&journal_node.current_process)
+        {
             return Err(SchedulerError::BoundaryViolation {
                 message: format!(
                     "terminal replacement for `{}` changed its current process identity",
@@ -28,7 +31,7 @@ impl ProductionVmLifecycleLoop {
             });
         }
         let journal_identity = journal_node.replacement_process.as_ref();
-        let manifest_identity = self.run_manifest.staged_processes.get(&node.name);
+        let manifest_identity = self.authority.run_manifest.staged_processes.get(&node.name);
         if !terminal_process_ownership_is_exact(
             service_state,
             &journal_node.transition,
@@ -51,11 +54,15 @@ impl ProductionVmLifecycleLoop {
         service_state: ProductionNodeServiceState,
     ) -> Result<(), SchedulerError> {
         if service_state == ProductionNodeServiceState::PermanentlyFailed {
-            self.run_manifest.processes.remove(&node.name);
-            self.run_manifest.staged_processes.remove(&node.name);
+            self.authority.run_manifest.processes.remove(&node.name);
+            self.authority
+                .run_manifest
+                .staged_processes
+                .remove(&node.name);
             return Ok(());
         }
         let expected_identity = self
+            .authority
             .lifecycle_journal
             .nodes
             .iter()
@@ -68,6 +75,7 @@ impl ProductionVmLifecycleLoop {
                 ),
             })?;
         let identity = self
+            .authority
             .run_manifest
             .staged_processes
             .remove(&node.name)
@@ -86,6 +94,7 @@ impl ProductionVmLifecycleLoop {
             });
         }
         let process = self
+            .authority
             .run_manifest
             .processes
             .get_mut(&node.name)

@@ -8,9 +8,9 @@ impl ProductionVmLifecycleLoop {
         mut outcome: QuantumOutcome,
         prefix: PendingLiveNetworkPrefix,
     ) -> Result<QuantumOutcome, SchedulerError> {
-        let held_stop = self.inner.held_host_stop_witness();
+        let held_stop = self.authority.inner.held_host_stop_witness();
         if let Some(witness) = &held_stop {
-            self.inner.validate_held_host_stop(witness)?;
+            self.authority.inner.validate_held_host_stop(witness)?;
         }
         let PendingLiveNetworkPrefix {
             decisions,
@@ -18,14 +18,15 @@ impl ProductionVmLifecycleLoop {
             discoveries,
             signal_fault_frontier_start,
         } = prefix;
-        let observations = Arc::clone(&self.storage_fault_observations);
+        let observations = Arc::clone(&self.transients.storage_fault_observations);
         let mut queued = observations
             .lock()
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault observation journal lock is poisoned"),
             })?;
         let storage_observations = queued.drain_ready(
-            self.inner
+            self.authority
+                .inner
                 .loop_impl()
                 .condition_event_log_prefix()
                 .point()
@@ -34,6 +35,7 @@ impl ProductionVmLifecycleLoop {
         );
         if !storage_observations.is_empty() {
             let append = self
+                .authority
                 .inner
                 .loop_impl_mut()
                 .append_fault_observations(storage_observations)?;
@@ -42,13 +44,15 @@ impl ProductionVmLifecycleLoop {
         drop(queued);
 
         let pending_search_choices = self
+            .arena
             .fault_runtime
             .lock()
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault runtime lock is poisoned"),
             })?
             .drain_search_choices();
-        self.inner
+        self.authority
+            .inner
             .loop_impl_mut()
             .record_pending_signal_fault_search_frontiers(pending_search_choices)?;
         if !decisions.is_empty() {
@@ -70,7 +74,8 @@ impl ProductionVmLifecycleLoop {
             &mut outcome,
         )?;
         if let Some(witness) = held_stop {
-            self.inner
+            self.authority
+                .inner
                 .refresh_held_host_stop_prefix_after_transition(&witness)?;
         }
         self.capture_debug_runtime_evidence()?;

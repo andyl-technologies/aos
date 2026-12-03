@@ -213,6 +213,15 @@ pub(super) struct BoundaryRouteApplication {
 }
 
 impl BoundaryNetworkState {
+    pub(super) fn is_empty(&self) -> bool {
+        self.outages.is_empty()
+            && self.negotiated_modes.is_empty()
+            && self.route_transitions.is_empty()
+            && self.contact_plans.is_empty()
+            && self.associations.is_empty()
+            && self.control_planes.is_empty()
+    }
+
     pub(super) fn active_outages(
         &self,
         now: u64,

@@ -726,6 +726,28 @@ where
             .orderly_shutdown()
             .map_err(Into::into)
     }
+
+    /// Demotes idle retained hot-fork sources at published boundaries during graceful drain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SharedManagedQemuHotForkSourceWorldShutdownError`] when the
+    /// pool lock is poisoned or any eligible source fails retirement.
+    pub fn demote_published_boundaries(
+        &self,
+    ) -> Result<
+        Vec<HotCheckpointDemotion>,
+        SharedManagedQemuHotForkSourceWorldShutdownError<D::Error>,
+    >
+    where
+        D::Error: std::fmt::Debug,
+    {
+        self.pool
+            .lock()
+            .map_err(|_error| SharedManagedQemuHotForkSourceWorldShutdownError::Poisoned)?
+            .demote_published_boundaries()
+            .map_err(Into::into)
+    }
 }
 
 pub(crate) enum SharedManagedQemuHotForkExactAdmissionFailure<E> {

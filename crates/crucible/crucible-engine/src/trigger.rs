@@ -41,6 +41,7 @@ pub type Condition = Predicate;
 
 mod assertions;
 mod conditions;
+pub mod console_automaton;
 mod deadlines;
 mod evaluation;
 mod event_graph;

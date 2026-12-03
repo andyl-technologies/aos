@@ -12,27 +12,23 @@ use std::sync::{Arc, Mutex};
 
 // crucible-lint: allow host-nondeterminism-state -- The lifecycle owns canonical scheduler progress; host observations only govern process cleanup and never select modeled transitions.
 use crate::{
-    ProductionFaultEvidenceSnapshot, ProductionVmHotForkNodeServiceState,
-    ProductionVmHotForkSourceWorld, ProductionVmLifecycleLoop, ProductionVmNodeGeneration,
-    ProductionVmNodeReplayLaunchProfile,
-    build_production_vm_lifecycle_loop_from_hot_fork_with_launcher,
+    ProductionVmHotForkNodeServiceState, ProductionVmHotForkSourceWorld, ProductionVmLifecycleLoop,
+    ProductionVmNodeGeneration, build_production_vm_lifecycle_loop_from_hot_fork_with_launcher,
 };
 use crucible_control_api::LifecycleApiError;
 use crucible_engine::{
-    Configuration, ContentHash, FingerprintSample, NodeId, QuantumLoop, QuantumOutcome,
-    QuantumRequest, QuantumTerminalVerdict, SchedulerError, SchedulerEventLogEntry,
-    SchedulerOperationalFailureClass, SelectionDecision, VirtualTime,
+    Configuration, NodeId, QuantumLoop, QuantumOutcome, QuantumRequest, SchedulerError,
+    SchedulerEventLogEntry, SelectionDecision,
 };
-use crucible_qemu_host::{QemuNodeSelectablePendingRequest, QemuParkedCampaignMarker};
+use crucible_qemu_host::QemuNodeSelectablePendingRequest;
 use crucible_qemu_protocol::SelectionReply;
 
 use super::QemuHotForkCompleteWorldAssembly;
 use crate::qemu_hot_fork_reconciliation::LinuxQemuHotForkWorldReconciliationSet;
 use crate::qemu_hot_fork_world_resource::QemuHotForkWorldAuxiliaryResourceBinding;
 use crate::{
-    AttemptExecutionContext, AttemptExecutionDisposition, AttemptExecutionReconciliationStep,
-    AttemptExecutionRuntimeBasis, CapturedAttemptCheckpoint, ExactCheckpointStore,
-    ExecutionCancellation, LinuxQemuHotForkReconciliationBackend,
+    AttemptExecutionDisposition, AttemptExecutionReconciliationStep, AttemptExecutionRuntimeBasis,
+    ExactCheckpointStore, ExecutionCancellation, LinuxQemuHotForkReconciliationBackend,
     QemuAttemptGenerationResourceOwner, QemuAttemptProcessResourceGuard,
     QemuAttemptProductionVmNodeLauncher, QemuFreshAttemptLifecycleOwner,
     QemuFreshStartMaterialization, QemuHotForkAttemptReconciliation, QemuHotForkSourceWorldLease,
@@ -434,28 +430,7 @@ impl<G> QemuFreshAttemptLifecycleOwner for QemuProductionHotForkWorldLifecycle<G
 where
     G: QemuAttemptProcessResourceGuard,
 {
-    fn enable_signal_fault_campaign_promotion(&mut self) {
-        self.lifecycle.enable_signal_fault_campaign_promotion();
-    }
-
-    fn set_attempt_stop_frontier(
-        &mut self,
-        frontier: Option<VirtualTime>,
-    ) -> Result<(), SchedulerError> {
-        self.lifecycle.set_attempt_stop_frontier(frontier)
-    }
-
-    fn set_live_network_choice_pause(&mut self, enabled: bool) {
-        self.lifecycle.set_live_network_choice_pause(enabled);
-    }
-
-    fn set_choice_free_parallel_boot(&mut self, enabled: bool) {
-        self.lifecycle.set_choice_free_parallel_boot(enabled);
-    }
-
-    fn live_network_preselection(&self) -> Option<crucible_engine::LiveNetworkPreselection> {
-        self.lifecycle.live_network_preselection()
-    }
+    crate::qemu_campaign_lifecycle::forward_qemu_lifecycle_status_methods!(lifecycle);
 
     fn select_live_network_preselection(
         &mut self,
@@ -468,89 +443,8 @@ where
         self.lifecycle.settle_live_network_preselection()
     }
 
-    fn handoff_live_network_preselection(
-        &mut self,
-        expected: &crucible_engine::LiveNetworkPreselection,
-    ) -> Result<(), SchedulerError> {
-        self.lifecycle.handoff_live_network_preselection(expected)
-    }
-
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
         QuantumLoop::drive_quantum(&mut self.lifecycle, request)
-    }
-
-    fn completed_quanta(&self) -> u64 {
-        self.lifecycle.completed_quanta()
-    }
-
-    fn terminal_verdict_for_stop(&mut self) -> Option<QuantumTerminalVerdict> {
-        QuantumLoop::terminal_verdict_for_stop(&mut self.lifecycle)
-    }
-
-    fn prepare_terminal_checkpoint(
-        &mut self,
-        cause: crucible_engine::CheckpointTerminalCause,
-    ) -> Result<(), SchedulerError> {
-        QuantumLoop::prepare_terminal_checkpoint(&mut self.lifecycle, cause)
-    }
-
-    fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
-        self.lifecycle.exact_checkpoint_ready()
-    }
-
-    fn exact_checkpoint_refusal(
-        &mut self,
-    ) -> Result<Option<crate::qemu_campaign_lifecycle::QemuExactCheckpointRefusal>, SchedulerError>
-    {
-        Ok(self
-            .lifecycle
-            .exact_checkpoint_refusal()?
-            .map(crate::qemu_campaign_lifecycle::QemuExactCheckpointRefusal::Named))
-    }
-
-    fn parked_campaign_marker(
-        &mut self,
-        node: &NodeId,
-    ) -> Result<Option<QemuParkedCampaignMarker>, SchedulerError> {
-        self.lifecycle.parked_campaign_marker(node)
-    }
-
-    fn release_parked_campaign_marker(
-        &mut self,
-        node: &NodeId,
-        marker: &str,
-        selected: ContentHash,
-    ) -> Result<(), SchedulerError> {
-        self.lifecycle
-            .release_parked_campaign_marker(node, marker, selected)
-    }
-
-    fn campaign_marker_release_committed(
-        &self,
-        node: &NodeId,
-        marker: &str,
-        selected: ContentHash,
-    ) -> Result<bool, SchedulerError> {
-        Ok(self
-            .lifecycle
-            .campaign_marker_release_committed(node, marker, selected))
-    }
-
-    fn campaign_network_queues_empty(&self) -> Result<bool, SchedulerError> {
-        self.lifecycle.campaign_network_queues_empty()
-    }
-
-    fn drain_pending_selectable_requests(
-        &mut self,
-    ) -> Result<Vec<QemuNodeSelectablePendingRequest>, SchedulerError> {
-        self.lifecycle.drain_pending_selectable_requests()
-    }
-
-    fn pending_selectable_request_time(
-        &self,
-        pending: &QemuNodeSelectablePendingRequest,
-    ) -> Result<VirtualTime, SchedulerError> {
-        self.lifecycle.pending_selectable_request_time(pending)
     }
 
     fn apply_selectable_reply(
@@ -565,53 +459,8 @@ where
             .apply_selectable_reply(parent, decision, selected, pending, reply)
     }
 
-    fn capture_attempt_checkpoint(
-        &mut self,
-        context: &AttemptExecutionContext,
-    ) -> Result<CapturedAttemptCheckpoint, SchedulerError> {
-        self.lifecycle
-            .capture_portable_exact_checkpoint_with_boundary(&mut || {
-                if context.cancellation().is_canceled() {
-                    return Err(SchedulerError::OperationalBoundary {
-                        class: SchedulerOperationalFailureClass::Canceled,
-                        message: String::from("checkpoint capture canceled"),
-                    });
-                }
-                Ok(())
-            })
-            .map(CapturedAttemptCheckpoint::from_production_closure)
-    }
-
-    fn replay_launch_profiles(
-        &self,
-    ) -> Result<Vec<ProductionVmNodeReplayLaunchProfile>, SchedulerError> {
-        self.lifecycle
-            .replay_launch_profiles()
-            .map_err(|error| SchedulerError::BoundaryViolation {
-                message: format!("derive hot-fork production replay launch profiles: {error}"),
-            })
-    }
-
-    fn fault_evidence_snapshot(&self) -> Result<ProductionFaultEvidenceSnapshot, SchedulerError> {
-        self.lifecycle.fault_evidence_snapshot()
-    }
-
-    fn pending_network_output_count(&self) -> usize {
-        self.lifecycle.pending_network_output_count()
-    }
-
-    fn sample_fingerprint(&mut self, node: NodeId) -> Result<FingerprintSample, SchedulerError> {
-        // crucible-lint: allow host-nondeterminism-state -- this forwards canonical QEMU fingerprint evidence; host sampling timing cannot select or mutate modeled execution.
-        QuantumLoop::sample_fingerprint(&mut self.lifecycle, node)
-    }
-
     fn prepare_terminal_fingerprints(&mut self) -> Result<(), SchedulerError> {
         Ok(())
-    }
-
-    fn resolved_effect_trace(&self) -> Result<Option<Vec<u8>>, SchedulerError> {
-        // crucible-lint: allow host-nondeterminism-state -- this copies the scheduler-retained RecomputedCause trace; the observation never feeds back into modeled execution.
-        QuantumLoop::resolved_effect_trace(&self.lifecycle)
     }
 
     fn shutdown(&mut self) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {

@@ -49,7 +49,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
         let mut observation_batches = Vec::new();
         let mut next_wakeup_ticks = None;
         let mut runtime_committed = false;
-        let mut staged_effect_state = self.effect_state.clone();
+        let mut staged_effect_state = Arc::clone(&self.effect_state);
         let mut staged_campaign_records = Vec::new();
         let mut staged_campaign_replay_cursor = self.campaign_effect_replay_cursor;
         let staged = (|| {
@@ -242,13 +242,17 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                             evaluation_observations.extend(transition_observations);
                             observation_batches.push((sequence.journal, evaluation_observations));
                             let mut frame_actions = Vec::new();
-                            staged_effect_state.boundary.apply_frame(
-                                opportunity.target(),
-                                output.fault_continuation.cursor().route_path_version(),
-                                &self.topology,
-                                frontier.ticks,
-                                &mut resolved_effects,
-                            )?;
+                            if !staged_effect_state.boundary.is_empty() {
+                                Arc::make_mut(&mut staged_effect_state)
+                                    .boundary
+                                    .apply_frame(
+                                        opportunity.target(),
+                                        output.fault_continuation.cursor().route_path_version(),
+                                        &self.topology,
+                                        frontier.ticks,
+                                        &mut resolved_effects,
+                                    )?;
+                            }
                             for action in runtime.host_state().matching(opportunity.target(), phase)
                             {
                                 if output.fault_continuation.preserves_availability(
@@ -359,7 +363,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
                                         }
                                         })?,
                                     &self.topology,
-                                    &mut staged_effect_state,
+                                    Arc::make_mut(&mut staged_effect_state),
                                     &mut staged_pending,
                                     base_rate_bps,
                                     repeated_phase_effect,

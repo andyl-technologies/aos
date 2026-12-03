@@ -181,7 +181,7 @@ pub use assignment_ledger::{
     AssignmentRetentionVisitorError, AttemptExecutionKey, AttemptExecutionOrigin,
     AttemptRuntimeState, AttemptStateCas, CheckpointPromotionExecutionBasis,
     CompletedFindingCandidate, DirectoryAssignmentLedger, ExactCheckpointResumeBasis,
-    MemoryAssignmentLedger, visit_directory_attempt_states_bounded,
+    MemoryAssignmentLedger, PausedCheckpointPhase, visit_directory_attempt_states_bounded,
 };
 pub use automatic_finding_runner::{
     AutomaticFindingDeterminismProbe, AutomaticFindingDeterminismProbeDisposition,
@@ -363,16 +363,17 @@ pub use executor_loopback::{
     LoopbackExecutorServerError, LoopbackExecutorService, LoopbackExecutorTimeouts,
     MAX_EXECUTOR_REQUESTS_PER_CONNECTION, serve_loopback_executor_component_connection_with_limits,
 };
-pub(crate) use executor_pool::{
-    LocalCheckpointPromotionWorker, ProductionCheckpointPromotionWorker,
-};
 pub use executor_pool::{
+    DEFAULT_EXECUTOR_DRAIN_CHECKPOINT_TIMEOUT, ExecutorDrainPolicy, LocalExecutorDrainReport,
     LocalExecutorPoolCompletion, LocalExecutorPoolConfigError, LocalExecutorPoolReport,
     LocalExecutorPoolService, LocalExecutorPoolServiceError, LocalExecutorPoolShutdown,
     LocalExecutorPoolShutdownError, LocalExecutorPromotionFailure,
     LocalExecutorPromotionFailureReport, LocalExecutorPromotionPhase, LocalExecutorWorkerPool,
     MAX_LOCAL_CHECKPOINT_PROMOTION_QUEUE, MAX_LOCAL_CHECKPOINT_PROMOTION_WORKERS,
     MAX_LOCAL_EXECUTOR_WORKERS,
+};
+pub(crate) use executor_pool::{
+    LocalCheckpointPromotionWorker, ProductionCheckpointPromotionWorker,
 };
 pub use executor_server::{
     ExecutorLoopbackListenerError, ExecutorLoopbackServer, ExecutorLoopbackServerConfig,
@@ -601,15 +602,17 @@ pub use qemu_hot_fork_source_capture::{
 pub(crate) use qemu_hot_fork_world::QemuHotForkWorldAssembly;
 #[cfg(target_os = "linux")]
 pub use qemu_hot_fork_world::{
+    HotForkAnchorCatalog, HotForkAnchorKey, HotForkAnchorRoot, HotForkAnchorSelection,
     QemuProductionHotForkRetainedLineage, QemuProductionHotForkWorldLifecycle,
 };
 #[cfg(target_os = "linux")]
-pub(crate) use qemu_hot_fork_world_factory::QemuProductionHotForkWorldLifecycleFactory;
+pub use qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary;
 #[cfg(target_os = "linux")]
+pub(crate) use qemu_hot_fork_world_factory::QemuProductionHotForkWorldLifecycleFactory;
 pub(crate) use qemu_hot_fork_world_factory::{
-    QemuHotForkSourceWorldBoundary, QemuHotForkSourceWorldKey, QemuHotForkWorldExecutionAttempt,
-    QemuHotForkWorldExecutionRunner, QemuHotForkWorldExecutionRunnerError,
-    QemuHotForkWorldLifecycleFactory, QemuHotForkWorldLifecycleStart,
+    QemuHotForkSourceWorldKey, QemuHotForkWorldExecutionAttempt, QemuHotForkWorldExecutionRunner,
+    QemuHotForkWorldExecutionRunnerError, QemuHotForkWorldLifecycleFactory,
+    QemuHotForkWorldLifecycleStart,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use qemu_hot_fork_world_resource::{

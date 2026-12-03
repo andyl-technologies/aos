@@ -1431,7 +1431,7 @@ fn network_state_digest_from_parts(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ProductionFaultEvaluationCursor {
     last_coordinate: Option<u64>,
-    per_coordinate_sequence: BTreeMap<u64, u64>,
+    per_coordinate_sequence: Arc<BTreeMap<u64, u64>>,
     journal_sequence: u64,
 }
 
@@ -1464,8 +1464,7 @@ impl ProductionFaultEvaluationCursor {
                 message: String::from("fault observation journal sequence space is exhausted"),
             }
         })?;
-        self.per_coordinate_sequence
-            .insert(coordinate, same_coordinate);
+        Arc::make_mut(&mut self.per_coordinate_sequence).insert(coordinate, same_coordinate);
         self.last_coordinate = Some(coordinate);
         self.journal_sequence = next_journal;
         Ok(ProductionFaultEvaluationSequence {
@@ -1497,7 +1496,7 @@ pub(super) struct ProductionFaultNetworkInterceptor {
     resource_limits: FaultResourceLimits,
     topology: crucible_engine::model::WorldFaultTopology,
     links: Vec<crucible_engine::LinkDef>,
-    effect_state: NetworkEffectRuntimeState,
+    effect_state: Arc<NetworkEffectRuntimeState>,
     campaign_replay: Option<crucible_engine::NetworkFaultCampaignReplayPlan>,
     campaign_records: Vec<ResolvedEffectRecord>,
     campaign_replay_identity: Option<ContentHash>,
@@ -1552,7 +1551,7 @@ impl ProductionFaultNetworkInterceptor {
             resource_limits,
             topology,
             links,
-            effect_state: NetworkEffectRuntimeState::default(),
+            effect_state: Arc::new(NetworkEffectRuntimeState::default()),
             campaign_replay: None,
             campaign_records: Vec::new(),
             campaign_replay_identity: None,
@@ -1633,14 +1632,14 @@ impl ProductionFaultNetworkInterceptor {
             runtime: Arc::new(Mutex::new(runtime)),
             cursor: Arc::new(Mutex::new(ProductionFaultEvaluationCursor {
                 last_coordinate: staged.adapter.coordinate,
-                per_coordinate_sequence: staged.adapter.per_coordinate_sequence,
+                per_coordinate_sequence: Arc::new(staged.adapter.per_coordinate_sequence),
                 journal_sequence: staged.adapter.journal_sequence,
             })),
             observations,
             resource_limits,
             topology,
             links,
-            effect_state: staged.adapter.effect_state,
+            effect_state: Arc::new(staged.adapter.effect_state),
             campaign_replay: None,
             campaign_records: staged.adapter.campaign_records,
             campaign_replay_identity: staged.adapter.campaign_replay_identity,
@@ -1715,7 +1714,7 @@ impl ProductionFaultNetworkInterceptor {
             semantic_version: NETWORK_ADAPTER_CHECKPOINT_VERSION,
             coordinate,
             coordinate_sequence,
-            per_coordinate_sequence: cursor.per_coordinate_sequence,
+            per_coordinate_sequence: (*cursor.per_coordinate_sequence).clone(),
             journal_sequence: cursor.journal_sequence,
             observations: observations.clone(),
             effect_state,
@@ -1781,7 +1780,7 @@ impl ProductionFaultNetworkInterceptor {
         let sequence = cursor.next_sequence(coordinate.virtual_ticks)?;
         let mut staged_scheduler = scheduler.clone();
         let mut staged_pending = pending_outputs.clone();
-        let mut staged_effect_state = self.effect_state.clone();
+        let mut staged_effect_state = Arc::clone(&self.effect_state);
         let shared_runtime = Arc::clone(&self.runtime);
         let mut runtime = shared_runtime
             .lock()
@@ -1864,17 +1863,34 @@ impl ProductionFaultNetworkInterceptor {
                     }
                 }
             }
-            let _custody_release_due = route::apply_network_custody_removals(
-                &mut staged_effect_state,
-                &mut staged_pending,
-                &network_actions,
-                coordinate.virtual_ticks,
-            )?;
-            let mut boundary_application = staged_effect_state.boundary.apply_actions(
-                coordinate,
-                network_boundary_actions,
-                &self.topology,
-            )?;
+            let _custody_release_due =
+                if staged_effect_state.custody_queues.is_empty() && network_actions.is_empty() {
+                    false
+                } else {
+                    route::apply_network_custody_removals(
+                        Arc::make_mut(&mut staged_effect_state),
+                        &mut staged_pending,
+                        &network_actions,
+                        coordinate.virtual_ticks,
+                    )?
+                };
+            let boundary_due = staged_effect_state
+                .boundary
+                .next_wakeup_ticks(coordinate.virtual_ticks)
+                .is_some_and(|wakeup| wakeup <= coordinate.virtual_ticks);
+            let mut boundary_application = if network_boundary_actions.is_empty()
+                && !boundary_due
+                && staged_effect_state.boundary.is_empty()
+            {
+                boundary::BoundaryNetworkApplication {
+                    next_wakeup_ticks: None,
+                    ..Default::default()
+                }
+            } else {
+                Arc::make_mut(&mut staged_effect_state)
+                    .boundary
+                    .apply_actions(coordinate, network_boundary_actions, &self.topology)?
+            };
             let mut ready_control_events =
                 std::mem::take(&mut boundary_application.ready_control_events);
             let mut control_index = 0_usize;
@@ -1946,11 +1962,9 @@ impl ProductionFaultNetworkInterceptor {
                 let Some(transformed) = transformed else {
                     continue;
                 };
-                let mut applied = staged_effect_state.boundary.apply_ready_control_event(
-                    coordinate,
-                    transformed,
-                    &self.topology,
-                )?;
+                let mut applied = Arc::make_mut(&mut staged_effect_state)
+                    .boundary
+                    .apply_ready_control_event(coordinate, transformed, &self.topology)?;
                 boundary_application.next_wakeup_ticks = earliest_wakeup(
                     boundary_application.next_wakeup_ticks,
                     applied.next_wakeup_ticks,
@@ -1994,7 +2008,7 @@ impl ProductionFaultNetworkInterceptor {
                     .max()
                     .unwrap_or(coordinate.virtual_ticks)
                     .max(coordinate.virtual_ticks);
-                staged_effect_state
+                Arc::make_mut(&mut staged_effect_state)
                     .boundary
                     .defer_outage_until_queues_drain(target, unavailable_from, *downtime_nanos)?;
             }
@@ -2002,7 +2016,11 @@ impl ProductionFaultNetworkInterceptor {
                 .boundary
                 .next_wakeup_ticks(coordinate.virtual_ticks);
             for target in boundary_application.clear_queued_targets {
-                if let Some(queue) = staged_effect_state.queues.remove(&target) {
+                if staged_effect_state.queues.contains_key(&target)
+                    && let Some(queue) = Arc::make_mut(&mut staged_effect_state)
+                        .queues
+                        .remove(&target)
+                {
                     let removed = queue
                         .reservations
                         .into_iter()
@@ -2017,13 +2035,16 @@ impl ProductionFaultNetworkInterceptor {
                     });
                 }
             }
-            for target in boundary_application.clear_table_targets {
-                staged_effect_state
-                    .state_machines
-                    .retain(|key, _machine| key.target != target);
-                staged_effect_state
-                    .connection_tables
-                    .retain(|key, _table| key.target != target);
+            if !boundary_application.clear_table_targets.is_empty() {
+                let state = Arc::make_mut(&mut staged_effect_state);
+                for target in boundary_application.clear_table_targets {
+                    state
+                        .state_machines
+                        .retain(|key, _machine| key.target != target);
+                    state
+                        .connection_tables
+                        .retain(|key, _table| key.target != target);
+                }
             }
             let mut removed_attachment_opportunities = BTreeSet::new();
             for target in &boundary_application.address_discontinuities {
@@ -2066,7 +2087,7 @@ impl ProductionFaultNetworkInterceptor {
                 }
             }
             if !removed_attachment_opportunities.is_empty() {
-                for queue in staged_effect_state.queues.values_mut() {
+                for queue in Arc::make_mut(&mut staged_effect_state).queues.values_mut() {
                     queue.reservations.retain(|reservation| {
                         !removed_attachment_opportunities.contains(&reservation.opportunity)
                     });
@@ -2130,7 +2151,7 @@ impl ProductionFaultNetworkInterceptor {
                 }
             }
             if !removed_route_opportunities.is_empty() {
-                for queue in staged_effect_state.queues.values_mut() {
+                for queue in Arc::make_mut(&mut staged_effect_state).queues.values_mut() {
                     queue.reservations.retain(|reservation| {
                         !removed_route_opportunities.contains(&reservation.opportunity)
                     });
@@ -2145,13 +2166,18 @@ impl ProductionFaultNetworkInterceptor {
                 None,
             )?;
             evaluation.observations.extend(observations);
-            let backpressure_wakeup = route::apply_network_backpressure_transitions(
-                &mut staged_effect_state,
-                &mut staged_pending,
-                &network_actions,
-                &self.topology,
-                coordinate.virtual_ticks,
-            )?;
+            let backpressure_wakeup =
+                if staged_effect_state.backpressure.is_empty() && network_actions.is_empty() {
+                    None
+                } else {
+                    route::apply_network_backpressure_transitions(
+                        Arc::make_mut(&mut staged_effect_state),
+                        &mut staged_pending,
+                        &network_actions,
+                        &self.topology,
+                        coordinate.virtual_ticks,
+                    )?
+                };
             staged_scheduler.set_signal_fault_wakeup(earliest_wakeup(
                 evaluation.next_wakeup_ticks,
                 earliest_wakeup(boundary_application.next_wakeup_ticks, backpressure_wakeup),

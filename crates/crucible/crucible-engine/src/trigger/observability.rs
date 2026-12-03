@@ -974,7 +974,7 @@ pub(super) fn resolve_console_marker_ready_point(
     observations: &[ObservableEvent],
 ) -> Result<VirtualTime, ReadyPointResolutionError> {
     let marker = marker.as_bytes();
-    let mut console = Vec::new();
+    let mut automaton = super::console_automaton::ConsoleSubstringAutomaton::new(marker);
     let mut ordered = observations
         .iter()
         .filter_map(|event| {
@@ -1005,8 +1005,7 @@ pub(super) fn resolve_console_marker_ready_point(
         .collect::<Vec<_>>();
     ordered.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
     for (at, bytes) in ordered {
-        console.extend_from_slice(bytes);
-        if contains_subsequence(&console, marker) {
+        if automaton.feed(bytes) {
             return Ok(at);
         }
     }
@@ -1015,14 +1014,6 @@ pub(super) fn resolve_console_marker_ready_point(
         node: node.clone(),
         marker: String::from_utf8_lossy(marker).into_owned(),
     })
-}
-
-pub(super) fn contains_subsequence(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack.len() >= needle.len()
-        && haystack
-            .windows(needle.len())
-            .any(|candidate| candidate == needle)
 }
 
 pub(super) fn incident_link_ids(world: &World, node: &NodeId) -> BTreeSet<LinkId> {

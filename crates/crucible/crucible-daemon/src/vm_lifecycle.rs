@@ -109,6 +109,7 @@ pub use hot_fork::{
     prepared_multi_node_hot_fork_source_world_for_test,
     prepared_multi_node_hot_fork_source_world_with_powered_off_for_scenario_for_test,
     prepared_multi_node_hot_fork_source_world_with_time_limit_for_scenario_for_test,
+    production_permanently_failed_loop_for_scenario_for_test,
     production_permanently_failed_loop_for_test, reset_hot_fork_adoption_count_for_test,
 };
 
@@ -695,6 +696,117 @@ struct ProductionVmExactCheckpointSet {
     repository_restore: Option<RepositoryExactRestoreAuthority>,
 }
 
+impl ProductionVmExactCheckpointSet {
+    /// Converts this exact checkpoint into the unified [`FrozenRun`] carrier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError::BoundaryViolation`] if the scheduler checkpoint
+    /// cannot reconstruct its deterministic [`JournalPosition`].
+    pub(super) fn into_frozen_run(self) -> Result<FrozenRun, SchedulerError> {
+        let journal_position = self.scheduler.journal_position().map_err(|error| {
+            SchedulerError::BoundaryViolation {
+                message: format!("reconstruct journal position for frozen exact run: {error}"),
+            }
+        })?;
+        Ok(FrozenRun {
+            frozen_arena: FrozenRunArena {
+                configuration: self.configuration,
+                scheduler: self.scheduler,
+                event_log_objects: self.event_log_objects,
+                signal_artifact_objects: self.signal_artifact_objects,
+                trigger_state: self.trigger_state,
+                assertion_state: self.assertion_state,
+                terminal_verdict: self.terminal_verdict,
+                terminal_cause: self.terminal_cause,
+                initial_lifecycle_observations_pending: self.initial_lifecycle_observations_pending,
+                branch: self.branch,
+                recorded_controls: Arc::new(self.recorded_controls),
+                selectable_catalog_plans: self.selectable_catalog_plans,
+                fault_checkpoint: self.fault_checkpoint,
+                failed_host_io: self.failed_host_io,
+                node_generations: self.node_generations,
+                node_service_states: self.node_service_states,
+            },
+            journal_position,
+            tier_attachment: FrozenRunTierAttachment::Exact(Box::new(ExactTierAttachment {
+                identity: self.identity,
+                targets: self.targets,
+                repository_restore: self.repository_restore,
+            })),
+        })
+    }
+
+    /// Reconstructs an exact checkpoint set from a unified [`FrozenRun`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError::BoundaryViolation`] if the frozen run does not
+    /// carry an `Exact` tier attachment.
+    pub(super) fn from_frozen_run(frozen: FrozenRun) -> Result<Self, SchedulerError> {
+        let FrozenRunTierAttachment::Exact(exact) = frozen.tier_attachment else {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "expected Exact tier attachment when restoring exact checkpoint from FrozenRun",
+                ),
+            });
+        };
+        let arena = frozen.frozen_arena;
+        Ok(Self {
+            identity: exact.identity,
+            configuration: arena.configuration,
+            scheduler: arena.scheduler,
+            event_log_objects: arena.event_log_objects,
+            signal_artifact_objects: arena.signal_artifact_objects,
+            trigger_state: arena.trigger_state,
+            assertion_state: arena.assertion_state,
+            terminal_verdict: arena.terminal_verdict,
+            terminal_cause: arena.terminal_cause,
+            initial_lifecycle_observations_pending: arena.initial_lifecycle_observations_pending,
+            branch: arena.branch,
+            recorded_controls: (*arena.recorded_controls).clone(),
+            selectable_catalog_plans: arena.selectable_catalog_plans,
+            fault_checkpoint: arena.fault_checkpoint,
+            targets: exact.targets,
+            failed_host_io: arena.failed_host_io,
+            node_generations: arena.node_generations,
+            node_service_states: arena.node_service_states,
+            repository_restore: exact.repository_restore,
+        })
+    }
+
+    /// Computes the non-gating StateRoot v0 verification digest for this exact checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError::BoundaryViolation`] if canonical encoding fails.
+    pub fn state_root_v0(&self) -> Result<StateRootV0, SchedulerError> {
+        let journal_position = self.scheduler.journal_position().map_err(|error| {
+            SchedulerError::BoundaryViolation {
+                message: format!("reconstruct journal position for state-root v0: {error}"),
+            }
+        })?;
+        compute_state_root_v0(&StateRootV0Inputs {
+            configuration: &self.configuration,
+            scheduler: &self.scheduler,
+            journal_position: &journal_position,
+            trigger_state: &self.trigger_state,
+            assertion_state: &self.assertion_state,
+            terminal_verdict: self.terminal_verdict.as_ref(),
+            terminal_cause: self.terminal_cause.as_ref(),
+            initial_lifecycle_observations_pending: self.initial_lifecycle_observations_pending,
+            node_service_states: &self.node_service_states,
+            failed_host_io: &self.failed_host_io,
+            selectable_catalog_plans: &self.selectable_catalog_plans,
+            fault_checkpoint_id: self
+                .fault_checkpoint
+                .as_ref()
+                .map(ProductionFaultRuntimeCheckpoint::id),
+            recorded_controls: &self.recorded_controls,
+        })
+    }
+}
+
 struct RepositoryExactRestoreAuthority {
     targets: crucible_engine::exact_checkpoint::ExactCheckpointTraversedClosureBinding,
     configuration: Arc<Configuration>,
@@ -1065,63 +1177,19 @@ impl ProductionRunDirectory {
 }
 
 /// Lifecycle loop backed by an authoritative scheduler and live QEMU node set.
+///
+/// Every field belongs to one of five disjoint state classes:
+/// - `arena`: modeled host simulation state (`RunArena`)
+/// - `inputs`: immutable scenario, config, and authored artifacts (`RunInputs`)
+/// - `authority`: non-`Clone` live OS handles and containment leases (`RunAuthority`)
+/// - `caches`: reconstructible lookup indexes, graphs, and caches (`RunCaches`)
+/// - `transients`: per-quantum scratch and unsettled continuations (`RunTransients`)
 pub struct ProductionVmLifecycleLoop {
-    runtime_progress: runtime::progress::RuntimeProgress,
-    inner: BackendQuantumLoop<SingleScheduler, QemuNodeSet, ProductionFaultNetworkInterceptor>,
-    trigger_graph: EventGraph,
-    trigger_state: EventGraphState,
-    trigger_world: World,
-    assertion_evaluator: HostAssertionEvaluator,
-    assertion_oracle: BlackBoxHostOracle,
-    terminal_verdict: Option<QuantumTerminalVerdict>,
-    checkpoint_terminal_cause: Option<CheckpointTerminalCause>,
-    initial_lifecycle_observations_pending: bool,
-    branch: Option<ProductionVmBranchConfig>,
-    continuation_branches: VecDeque<ProductionVmBranchConfig>,
-    signal_fault_branches: VecDeque<crucible_engine::SignalFaultCampaignBranch>,
-    promote_signal_fault_campaign_choices: bool,
-    pending_live_network_prefix: Option<quantum_loop::PendingLiveNetworkPrefix>,
-    pending_held_host_outcomes: Option<quantum_loop::PendingHeldHostOutcomes>,
-    launch_configs: BTreeMap<NodeId, QemuLiveNodeStepGateConfig>,
-    block_bindings: BTreeMap<NodeId, storage_faults::ProductionBlockBinding>,
-    ninep_bindings: BTreeMap<NodeId, storage_faults::ProductionNinepBinding>,
-    block_devices: storage_faults::ProductionBlockDevices,
-    failed_host_io: BTreeMap<NodeId, ProductionFailedNodeState>,
-    storage_fault_observations: storage_faults::ProductionStorageObservations,
-    fault_runtime: Arc<std::sync::Mutex<ProductionFaultRuntime>>,
-    fault_replay_installed: bool,
-    fault_search_overrides_installed: bool,
-    node_indexes: BTreeMap<NodeId, usize>,
-    node_run_directories: BTreeMap<NodeId, PathBuf>,
-    immutable_root_images: BTreeMap<NodeId, ContentHash>,
-    node_generations: BTreeMap<NodeId, u64>,
-    node_leases: BTreeMap<NodeId, Box<dyn ProductionVmNodeLease>>,
-    node_lease_cleanup_failed: bool,
-    node_service_states: BTreeMap<NodeId, ProductionNodeServiceState>,
-    lifecycle_journal: ProductionLifecycleJournal,
-    lifecycle_persistence: LifecycleStatePersistence,
-    run_manifest: ProductionRunManifest,
-    scenario: ScenarioDef,
-    source: ScenarioDefForm,
-    config: ProductionVmLifecycleConfig,
-    checkpoint_targets: BTreeMap<ContentHash, quantum_loop::ExactCheckpointPublicationState>,
-    exact_ram_parents: BTreeMap<ContentHash, ProductionExactRamPublishedParent>,
-    repository_exact_ram_rebase: Option<ProductionRepositoryExactRamRebase>,
-    recorded_controls: Vec<ProductionVmRecordedControl>,
-    signal_artifact_objects: Arc<BTreeMap<ContentHash, Vec<u8>>>,
-    debug_backend_paths: BTreeMap<NodeId, PathBuf>,
-    debug_gateway: Option<DebugGatewayProcess>,
-    debug_attach: Option<GdbAttachInfo>,
-    debug_gateway_teardown_required: bool,
-    indeterminate_debug_candidate: Option<Box<ProductionVmLifecycleLoop>>,
-    debug_runtime_evidence: Vec<ProductionVmDebugRuntimeEvidence>,
-    node_launcher: Box<dyn ProductionVmNodeLauncher>,
-    _run_directory: ProductionRunDirectory,
-    // Disk pins close after authenticated reap, before aggregate quota release.
-    retained_hot_fork_disk_owners: Vec<Box<dyn Send>>,
-    retained_resource_owners: Vec<Box<dyn Send>>,
-    hot_fork_backing_files:
-        BTreeMap<NodeId, Vec<hot_fork::disk_basis::ImmutableHotForkBackingFile>>,
+    arena: RunArena,
+    inputs: RunInputs,
+    authority: RunAuthority,
+    caches: RunCaches,
+    transients: RunTransients,
 }
 
 /// Exact scheduler/evidence boundary exposed after production checkpoint restore.
@@ -2143,6 +2211,14 @@ use process_owners::{
     ProductionLifecycleJournalPhase, ProductionRunManifest,
 };
 mod quantum_loop;
+mod run_state;
+#[cfg(target_os = "linux")]
+pub(crate) use run_state::HotTierAttachment;
+use run_state::{
+    ExactTierAttachment, FrozenRun, FrozenRunArena, FrozenRunTierAttachment, RunArena,
+    RunAuthority, RunCaches, RunInputs, RunTransients, StateRootV0Inputs, compute_state_root_v0,
+};
+pub use run_state::{SettlePurpose, StateRootV0, UnsettledBoundary};
 mod runtime;
 pub use runtime::ProductionExactCheckpointNotReady;
 mod search;
@@ -2532,7 +2608,7 @@ where
         block_bindings,
         ninep_bindings,
         active_host_io,
-    } = continuation.into_restore_parts(node_generations, run_state_root);
+    } = continuation.into_restore_parts(node_generations, run_state_root)?;
     build_production_vm_lifecycle_loop_with_restore(
         scenario,
         source,

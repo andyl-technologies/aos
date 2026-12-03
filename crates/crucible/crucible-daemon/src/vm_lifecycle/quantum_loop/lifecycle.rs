@@ -34,7 +34,8 @@ impl ProductionVmLifecycleLoop {
         nodes
             .try_reserve_exact(intents.len())
             .map_err(|_| lifecycle_resource_error("nodes", 0, intents.len(), limits))?;
-        self.run_manifest
+        self.authority
+            .run_manifest
             .staged_processes
             .try_reserve_exact(intents.len())
             .map_err(|()| lifecycle_resource_error("nodes", 0, intents.len(), limits))?;
@@ -66,7 +67,7 @@ impl ProductionVmLifecycleLoop {
         replacement_values
             .try_reserve_exact(intents.len())
             .map_err(|_| lifecycle_resource_error("nodes", 0, intents.len(), limits))?;
-        let completed_exit_count = self.lifecycle_journal.completed_exits.len();
+        let completed_exit_count = self.authority.lifecycle_journal.completed_exits.len();
         let aggregate_event_records = runtime_event_records
             .checked_add(u64::try_from(completed_exit_count).unwrap_or(u64::MAX))
             .ok_or_else(|| {
@@ -88,19 +89,21 @@ impl ProductionVmLifecycleLoop {
                     limits,
                 )
             })?;
-        self.lifecycle_journal
+        self.authority
+            .lifecycle_journal
             .completed_exits
             .try_reserve_exact(intents.len())
             .map_err(|_| {
                 lifecycle_resource_error(
                     "event_records",
-                    self.lifecycle_journal.completed_exits.len(),
+                    self.authority.lifecycle_journal.completed_exits.len(),
                     intents.len(),
                     limits,
                 )
             })?;
         for intent in intents {
             let current_generation = self
+                .authority
                 .node_generations
                 .get(&intent.node)
                 .copied()
@@ -129,7 +132,11 @@ impl ProductionVmLifecycleLoop {
                 next_generation,
                 scheduler_checkpoint,
             )?;
-            let current_process = self.inner.backend().process_identity(&intent.node)?;
+            let current_process = self
+                .authority
+                .inner
+                .backend()
+                .process_identity(&intent.node)?;
             let journal_node = try_lifecycle_string(&intent.node.name, nodes.len(), limits)?;
             let manifest_node = try_lifecycle_string(&intent.node.name, nodes.len(), limits)?;
             let manifest_executable =
@@ -190,15 +197,16 @@ impl ProductionVmLifecycleLoop {
         for intent in intents {
             actions.push(intent.action);
         }
-        self.lifecycle_journal.transaction = self
+        self.authority.lifecycle_journal.transaction = self
+            .authority
             .lifecycle_journal
             .transaction
             .checked_add(1)
             .ok_or_else(|| SchedulerError::BoundaryViolation {
                 message: String::from("lifecycle transaction sequence exhausted"),
             })?;
-        self.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Intent;
-        self.lifecycle_journal.nodes = nodes.into();
+        self.authority.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Intent;
+        self.authority.lifecycle_journal.nodes = nodes.into();
         let reserved_event_log_bytes = self.reserve_lifecycle_state_encoding(
             limits,
             runtime_event_records,
@@ -206,10 +214,11 @@ impl ProductionVmLifecycleLoop {
         )?;
         self.persist_lifecycle_state()?;
         let reserved_event_records = u64::try_from(
-            self.lifecycle_journal
+            self.authority
+                .lifecycle_journal
                 .nodes
                 .len()
-                .checked_add(self.lifecycle_journal.completed_exits.len())
+                .checked_add(self.authority.lifecycle_journal.completed_exits.len())
                 .ok_or_else(|| lifecycle_resource_error("event_records", usize::MAX, 1, limits))?,
         )
         .map_err(|_| lifecycle_resource_error("event_records", usize::MAX, 1, limits))?;
@@ -237,6 +246,7 @@ impl ProductionVmLifecycleLoop {
     ) -> Result<(), SchedulerError> {
         for decision in decisions {
             let journal_node = self
+                .authority
                 .lifecycle_journal
                 .nodes
                 .iter_mut()
@@ -278,6 +288,7 @@ impl ProductionVmLifecycleLoop {
         }
         for node in boot_requests {
             if !self
+                .authority
                 .lifecycle_journal
                 .nodes
                 .iter()
@@ -298,7 +309,7 @@ impl ProductionVmLifecycleLoop {
         &mut self,
         phase: ProductionLifecycleJournalPhase,
     ) -> Result<(), SchedulerError> {
-        self.lifecycle_journal.phase = phase;
+        self.authority.lifecycle_journal.phase = phase;
         self.persist_lifecycle_state()
     }
 
@@ -335,6 +346,7 @@ impl ProductionVmLifecycleLoop {
                 }
             };
             let journal_node = self
+                .authority
                 .lifecycle_journal
                 .nodes
                 .iter_mut()
@@ -356,6 +368,7 @@ impl ProductionVmLifecycleLoop {
                             ),
                         })?;
                 if self
+                    .authority
                     .run_manifest
                     .staged_processes
                     .contains_key(&owner.manifest_node)
@@ -367,7 +380,8 @@ impl ProductionVmLifecycleLoop {
                         ),
                     });
                 }
-                self.run_manifest
+                self.authority
+                    .run_manifest
                     .staged_processes
                     .insert_reserved(owner.manifest_node, owner.manifest_identity)
                     .map_err(|()| SchedulerError::BoundaryViolation {
@@ -381,7 +395,7 @@ impl ProductionVmLifecycleLoop {
                 journal_node.replacement_process = None;
             }
         }
-        self.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Prepared;
+        self.authority.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Prepared;
         self.persist_lifecycle_state()
     }
 
@@ -395,6 +409,7 @@ impl ProductionVmLifecycleLoop {
                 continue;
             };
             let journal_index = self
+                .authority
                 .lifecycle_journal
                 .nodes
                 .iter()
@@ -414,11 +429,14 @@ impl ProductionVmLifecycleLoop {
                         decision.node.name
                     ),
                 })?;
-            let journal_node = self.lifecycle_journal.nodes.swap_remove(journal_index);
-            self.lifecycle_journal
-                .completed_exits
-                .push(ProductionLifecycleCompletedExit {
-                    transaction: self.lifecycle_journal.transaction,
+            let journal_node = self
+                .authority
+                .lifecycle_journal
+                .nodes
+                .swap_remove(journal_index);
+            self.authority.lifecycle_journal.completed_exits.push(
+                ProductionLifecycleCompletedExit {
+                    transaction: self.authority.lifecycle_journal.transaction,
                     node: journal_node.node,
                     process: journal_node.current_process,
                     generation: journal_node.current_generation,
@@ -427,10 +445,11 @@ impl ProductionVmLifecycleLoop {
                     evidence_sha256: journal_node.evidence_sha256,
                     expected_exit_code,
                     observed_exit_code,
-                });
+                },
+            );
         }
-        self.lifecycle_journal.nodes.clear();
-        self.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Committed;
+        self.authority.lifecycle_journal.nodes.clear();
+        self.authority.lifecycle_journal.phase = ProductionLifecycleJournalPhase::Committed;
         self.persist_lifecycle_state()
     }
 
@@ -441,6 +460,7 @@ impl ProductionVmLifecycleLoop {
         primary: impl std::fmt::Display,
     ) -> SchedulerError {
         let quarantine = self
+            .authority
             .inner
             .backend_mut()
             .quarantine_terminal_lifecycle_work(decisions, boot_requests);
@@ -450,7 +470,7 @@ impl ProductionVmLifecycleLoop {
             .map(|decision| &decision.node)
             .chain(boot_requests)
         {
-            if let Some(state) = self.node_service_states.get_mut(node) {
+            if let Some(state) = self.arena.node_service_states.get_mut(node) {
                 *state = ProductionNodeServiceState::PermanentlyFailed;
             }
         }
@@ -489,24 +509,27 @@ impl ProductionVmLifecycleLoop {
         primary: impl std::fmt::Display,
     ) -> SchedulerError {
         let quarantine = self
+            .authority
             .inner
             .backend_mut()
             .quarantine_terminal_lifecycle_intents(intents);
         let scheduler = (|| {
             for intent in intents {
-                self.inner
+                self.authority
+                    .inner
                     .loop_impl()
                     .validate_vm_node_activity_target(&intent.node)?;
             }
             for intent in intents {
-                self.inner
+                self.authority
+                    .inner
                     .loop_impl_mut()
                     .set_vm_node_activity(&intent.node, SchedulerNodeActivity::Done)?;
             }
             Ok::<(), SchedulerError>(())
         })();
         for intent in intents {
-            if let Some(state) = self.node_service_states.get_mut(&intent.node) {
+            if let Some(state) = self.arena.node_service_states.get_mut(&intent.node) {
                 *state = ProductionNodeServiceState::PermanentlyFailed;
             }
         }
@@ -531,7 +554,8 @@ impl ProductionVmLifecycleLoop {
             .map(|decision| &decision.node)
             .chain(boot_requests)
         {
-            self.inner
+            self.authority
+                .inner
                 .loop_impl()
                 .validate_vm_node_activity_target(node)?;
         }
@@ -540,7 +564,8 @@ impl ProductionVmLifecycleLoop {
             .map(|decision| &decision.node)
             .chain(boot_requests)
         {
-            self.inner
+            self.authority
+                .inner
                 .loop_impl_mut()
                 .set_vm_node_activity(node, SchedulerNodeActivity::Done)?;
         }

@@ -524,7 +524,7 @@ pub struct SingleScheduler {
     /// Live World-network frontiers captured in execution order.
     pub(super) search_frontiers: Vec<SearchRuntimeFrontier>,
     pub(super) event_log: EventLog,
-    pub(super) trigger_actions: TriggerActionState,
+    pub(super) trigger_actions: Arc<TriggerActionState>,
     pub(super) trigger_static_topology: Option<WorldStaticTopology>,
     /// Canonical VM, device, and network-link scheduler identities consumed from
     /// the World projection at instantiation.

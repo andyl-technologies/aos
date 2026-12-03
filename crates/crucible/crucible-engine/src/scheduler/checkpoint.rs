@@ -152,7 +152,7 @@ impl SingleScheduler {
                     .map(SearchRuntimeFrontierWire::from)
                     .collect(),
                 event_log: EventLogWire::from(&self.event_log),
-                trigger_actions: self.trigger_actions.clone(),
+                trigger_actions: (*self.trigger_actions).clone(),
                 frontier: self.frontier.ticks,
                 quanta: self.quanta,
                 topology_change_applications: self.topology_change_applications.clone(),
@@ -280,6 +280,37 @@ impl SingleSchedulerCheckpoint {
     #[must_use]
     pub const fn quanta(&self) -> u64 {
         self.wire.quanta
+    }
+
+    /// Reconstructs the deterministic [`JournalPosition`] for this checkpoint boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SingleSchedulerCheckpointError::EventLog`] if the retained
+    /// event-log entries violate dense sequence ordering or journal bounds.
+    pub fn journal_position(
+        &self,
+    ) -> Result<super::run_journal::JournalPosition, SingleSchedulerCheckpointError> {
+        let store: Arc<dyn super::run_journal::RunJournalSegmentStore> =
+            Arc::new(super::run_journal::MemoryRunJournalSegmentStore::new());
+        let mut journal = if self.wire.event_log.condition_base_events == 0 {
+            super::run_journal::RunJournal::with_store(store)
+        } else {
+            super::run_journal::RunJournal::from_offset(
+                EventLogOffset::new(
+                    scheduler_event_log_empty_prefix(),
+                    0,
+                    self.wire.event_log.condition_base_events,
+                ),
+                store,
+            )
+        };
+        if !self.wire.event_log.condition_entries.is_empty() {
+            journal
+                .append_entries(&self.wire.event_log.condition_entries)
+                .map_err(|_| SingleSchedulerCheckpointError::EventLog)?;
+        }
+        Ok(journal.capture_position())
     }
 
     /// Returns a VM's unchanged physical ready-point counter at logical epoch zero.
@@ -509,7 +540,7 @@ impl SingleSchedulerCheckpoint {
         staged.branch_network_choices = self.wire.branch_network_choices.clone();
         staged.app_random_branch_selections.clear();
         staged.search_frontiers = search_frontiers;
-        staged.trigger_actions = self.wire.trigger_actions.clone();
+        staged.trigger_actions = Arc::new(self.wire.trigger_actions.clone());
         staged.frontier = VirtualTime {
             ticks: self.wire.frontier,
         };
@@ -689,6 +720,24 @@ fn restore_event_log(
         .map_err(|_| SingleSchedulerCheckpointError::EventLog)?
         .with_event_log_offset(offset)
     };
+    let store = Arc::clone(log.run_journal.segment_store());
+    let mut restored_journal = if checkpoint.condition_base_events == 0 {
+        RunJournal::with_store(store)
+    } else {
+        RunJournal::from_offset(
+            EventLogOffset::new(
+                scheduler_event_log_empty_prefix(),
+                0,
+                checkpoint.condition_base_events,
+            ),
+            store,
+        )
+    };
+    if !checkpoint.condition_entries.is_empty() {
+        restored_journal
+            .append_entries(&checkpoint.condition_entries)
+            .map_err(|_| SingleSchedulerCheckpointError::EventLog)?;
+    }
     log.prefix = scheduler_event_log_prefix_for_resume(offset);
     log.segment_dependencies = checkpoint.segment_dependencies.clone();
     log.offset = offset;
@@ -696,6 +745,7 @@ fn restore_event_log(
     log.events = offset.events;
     log.condition_base_events = checkpoint.condition_base_events;
     log.condition_prefix = condition_prefix;
+    log.run_journal = restored_journal;
     Ok(())
 }
 

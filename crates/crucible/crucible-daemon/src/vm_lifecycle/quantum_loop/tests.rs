@@ -114,6 +114,7 @@ fn lifecycle_checkpoint_retains_failed_node_counter_origins_without_backends()
     for (index, vm) in source.world().vm_nodes().iter().enumerate() {
         let retired = 100 + u64::try_from(index)?;
         lifecycle
+            .authority
             .inner
             .loop_impl_mut()
             .rebase_restarted_backend_counter(
@@ -121,14 +122,17 @@ fn lifecycle_checkpoint_retains_failed_node_counter_origins_without_backends()
                 crucible_engine::NodeCounter { ticks: retired },
             )?;
         lifecycle
+            .authority
             .inner
             .loop_impl_mut()
             .set_vm_node_activity(&vm.id, SchedulerNodeActivity::Done)?;
         lifecycle
+            .arena
             .node_service_states
             .insert(vm.id.clone(), ProductionNodeServiceState::PermanentlyFailed);
         assert_eq!(
             lifecycle
+                .authority
                 .inner
                 .loop_impl()
                 .scheduler_time_for_node(&vm.id)?
@@ -163,7 +167,10 @@ fn checkpoint_counter_rejects_unknown_service_state_and_missing_live_backends()
         ProductionNodeServiceState::Running,
         ProductionNodeServiceState::PoweredOff,
     ] {
-        lifecycle.node_service_states.insert(node.clone(), state);
+        lifecycle
+            .arena
+            .node_service_states
+            .insert(node.clone(), state);
         assert!(matches!(
             lifecycle.checkpoint_node_icount(node),
             Err(SchedulerError::Backend(_))

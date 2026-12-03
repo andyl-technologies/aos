@@ -97,21 +97,30 @@ fn stopped_lifecycle_with_kind(
         backend.bind_scripted_io_inventory_for_test(source.world(), &vm.id)?;
         nodes.insert(vm.id.clone(), backend);
     }
-    let network = lifecycle.inner.network_output_interceptor().clone();
-    lifecycle.inner =
+    let network = lifecycle
+        .authority
+        .inner
+        .network_output_interceptor()
+        .clone();
+    lifecycle.authority.inner =
         BackendQuantumLoop::with_network_output_interceptor(scheduler, nodes, network);
-    lifecycle.initial_lifecycle_observations_pending = false;
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
     let request = QuantumRequest {
-        configuration: lifecycle.inner.loop_impl().configuration().clone(),
+        configuration: lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .configuration()
+            .clone(),
         control: Vec::new(),
     };
     let outcomes = crucible_session::drive_engine_concurrent_quantum(
-        &mut lifecycle.inner,
+        &mut lifecycle.authority.inner,
         request,
         peers + 1,
     )?;
     assert!(!outcomes.outcomes.is_empty());
-    assert!(lifecycle.inner.held_host_stop_witness().is_some());
+    assert!(lifecycle.authority.inner.held_host_stop_witness().is_some());
     Ok(lifecycle)
 }
 
@@ -127,7 +136,12 @@ fn reply_for(
     ),
     Box<dyn std::error::Error>,
 > {
-    let parent = lifecycle.inner.loop_impl().configuration().clone();
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
     let evidence = BackendRngEvidence {
         node: pending.node().clone(),
         stream: RngStreamId::from_name(format!(
@@ -159,6 +173,7 @@ fn production_reply_releases_zero_peer_hold_before_network_settlement() -> TestR
     let (parent, decision, selected, reply) = reply_for(&lifecycle, &pending)?;
     assert!(
         lifecycle
+            .authority
             .inner
             .settle_pending_network_outputs_at_current_frontier()
             .is_err()
@@ -170,9 +185,10 @@ fn production_reply_releases_zero_peer_hold_before_network_settlement() -> TestR
         lifecycle.apply_selectable_reply(&parent, decision, &selected, &pending, &reply)?;
 
     assert!(!entries.is_empty());
-    assert!(!lifecycle.inner.has_unsettled_host_continuation());
-    assert!(lifecycle.pending_held_host_outcomes.is_none());
+    assert!(!lifecycle.authority.inner.has_unsettled_host_continuation());
+    assert!(lifecycle.transients.pending_held_host_outcomes.is_none());
     lifecycle
+        .authority
         .inner
         .settle_pending_network_outputs_at_current_frontier()?;
     lifecycle.shutdown()?;
@@ -185,7 +201,12 @@ fn production_network_preselection_hides_requests_without_consuming_them() -> Te
     let pending = stopped.drain_pending_selectable_requests()?.remove(0);
     let (parent, decision, selected, reply) = reply_for(&stopped, &pending)?;
     let mut lifecycle = production_queued_broadcast_lifecycle();
-    let configuration = lifecycle.inner.loop_impl().configuration().clone();
+    let configuration = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
     lifecycle.drive_quantum(QuantumRequest {
         configuration,
         control: Vec::new(),
@@ -196,9 +217,12 @@ fn production_network_preselection_hides_requests_without_consuming_them() -> Te
 
     // Move the original paused backend and its retained request together; the
     // reader must leave that physical capability private during this reservation.
-    std::mem::swap(stopped.inner.backend_mut(), lifecycle.inner.backend_mut());
-    let queued = lifecycle.inner.pending_network_output_count();
-    let offset = lifecycle.inner.loop_impl().event_log_offset();
+    std::mem::swap(
+        stopped.authority.inner.backend_mut(),
+        lifecycle.authority.inner.backend_mut(),
+    );
+    let queued = lifecycle.authority.inner.pending_network_output_count();
+    let offset = lifecycle.authority.inner.loop_impl().event_log_offset();
 
     assert!(lifecycle.drain_pending_selectable_requests()?.is_empty());
     assert!(lifecycle.drain_pending_selectable_requests()?.is_empty());
@@ -209,16 +233,26 @@ fn production_network_preselection_hides_requests_without_consuming_them() -> Te
     );
 
     assert_eq!(lifecycle.live_network_preselection(), Some(choice.clone()));
-    assert_eq!(lifecycle.inner.pending_network_output_count(), queued);
-    assert_eq!(lifecycle.inner.loop_impl().event_log_offset(), offset);
+    assert_eq!(
+        lifecycle.authority.inner.pending_network_output_count(),
+        queued
+    );
+    assert_eq!(
+        lifecycle.authority.inner.loop_impl().event_log_offset(),
+        offset
+    );
     assert_eq!(
         lifecycle
+            .authority
             .inner
             .backend_mut()
             .drain_pending_selectable_requests()?,
         vec![pending]
     );
-    std::mem::swap(stopped.inner.backend_mut(), lifecycle.inner.backend_mut());
+    std::mem::swap(
+        stopped.authority.inner.backend_mut(),
+        lifecycle.authority.inner.backend_mut(),
+    );
     lifecycle.handoff_live_network_preselection(&choice)?;
     lifecycle.shutdown()?;
     stopped.shutdown()?;
@@ -230,6 +264,7 @@ fn production_reply_keeps_peer_request_private_until_once_only_publication() -> 
     let mut lifecycle = stopped_lifecycle(1)?;
     assert_eq!(
         lifecycle
+            .authority
             .inner
             .backend_mut()
             .drain_pending_selectable_requests()?
@@ -242,7 +277,7 @@ fn production_reply_keeps_peer_request_private_until_once_only_publication() -> 
     let (parent, decision, selected, reply) = reply_for(&lifecycle, pending)?;
 
     lifecycle.apply_selectable_reply(&parent, decision, &selected, pending, &reply)?;
-    assert!(lifecycle.pending_held_host_outcomes.is_some());
+    assert!(lifecycle.transients.pending_held_host_outcomes.is_some());
     assert!(lifecycle.capture_checkpoint(&selected).is_err());
     assert!(lifecycle.capture_hot_fork_world_continuation().is_err());
     assert!(lifecycle.drain_pending_selectable_requests()?.is_empty());
@@ -252,19 +287,20 @@ fn production_reply_keeps_peer_request_private_until_once_only_publication() -> 
         control: Vec::new(),
     })?;
 
-    assert!(lifecycle.pending_held_host_outcomes.is_none());
+    assert!(lifecycle.transients.pending_held_host_outcomes.is_none());
     assert_eq!(lifecycle.completed_quanta(), quanta);
     assert_eq!(
         outcome.configuration,
-        *lifecycle.inner.loop_impl().configuration()
+        *lifecycle.authority.inner.loop_impl().configuration()
     );
     let peer = lifecycle.drain_pending_selectable_requests()?;
     assert_eq!(peer.len(), 1);
     assert_ne!(peer[0].node(), pending.node());
     let (parent, decision, selected, reply) = reply_for(&lifecycle, &peer[0])?;
     lifecycle.apply_selectable_reply(&parent, decision, &selected, &peer[0], &reply)?;
-    assert!(lifecycle.pending_held_host_outcomes.is_none());
+    assert!(lifecycle.transients.pending_held_host_outcomes.is_none());
     lifecycle
+        .authority
         .inner
         .settle_pending_network_outputs_at_current_frontier()?;
     lifecycle.shutdown()?;
@@ -275,6 +311,7 @@ fn production_reply_keeps_peer_request_private_until_once_only_publication() -> 
 fn production_reply_refusal_retains_original_stop_and_request() -> TestResult {
     let mut lifecycle = stopped_lifecycle(0)?;
     let witness = lifecycle
+        .authority
         .inner
         .held_host_stop_witness()
         .ok_or("held stop absent")?;
@@ -290,10 +327,13 @@ fn production_reply_refusal_retains_original_stop_and_request() -> TestResult {
             .apply_selectable_reply(&parent, decision.clone(), &selected, &stale, &reply)
             .is_err()
     );
-    lifecycle.inner.validate_held_host_stop(&witness)?;
+    lifecycle
+        .authority
+        .inner
+        .validate_held_host_stop(&witness)?;
     assert_eq!(lifecycle.drain_pending_selectable_requests()?.len(), 1);
     lifecycle.apply_selectable_reply(&parent, decision, &selected, &pending, &reply)?;
-    assert!(!lifecycle.inner.has_unsettled_host_continuation());
+    assert!(!lifecycle.authority.inner.has_unsettled_host_continuation());
     lifecycle.shutdown()?;
     Ok(())
 }
@@ -311,6 +351,7 @@ fn production_pending_pause_uses_admitted_clock_mapping() -> TestResult {
         .id
         .clone();
     lifecycle
+        .authority
         .inner
         .loop_impl_mut()
         .rebase_restarted_backend_counter(&node, crucible_engine::NodeCounter { ticks: 1_000 })?;
@@ -390,15 +431,16 @@ fn production_peer_publication_failure_retains_evidence_and_refuses_republicatio
     let (parent, decision, selected, reply) = reply_for(&lifecycle, &pending)?;
     lifecycle.apply_selectable_reply(&parent, decision, &selected, &pending, &reply)?;
     let retained = lifecycle
+        .transients
         .pending_held_host_outcomes
         .as_ref()
         .ok_or("peer outcomes absent")?
         .outcomes
         .clone();
-    lifecycle.trigger_graph = EventGraph::builder()
+    lifecycle.caches.trigger_graph = EventGraph::builder()
         .event("publication-effect")
         .when(crucible_engine::Condition::at(
-            lifecycle.inner.loop_impl().frontier(),
+            lifecycle.authority.inner.loop_impl().frontier(),
         ))
         .action(Action::arm_timer(
             crucible_engine::TimerId {
@@ -406,19 +448,20 @@ fn production_peer_publication_failure_retains_evidence_and_refuses_republicatio
             },
             SimDuration { ticks: 10 },
         ))
-        .build_for_world(&lifecycle.trigger_world)?;
-    lifecycle.node_launcher = Box::new(PublicationBoundaryLauncher { checks: 0 });
+        .build_for_world(&lifecycle.inputs.trigger_world)?;
+    lifecycle.authority.node_launcher = Box::new(PublicationBoundaryLauncher { checks: 0 });
     let request = QuantumRequest {
         configuration: selected,
         control: Vec::new(),
     };
-    let before = lifecycle.inner.loop_impl().event_log_offset();
+    let before = lifecycle.authority.inner.loop_impl().event_log_offset();
 
     assert!(lifecycle.drive_quantum(request.clone()).is_err());
-    let after = lifecycle.inner.loop_impl().event_log_offset();
+    let after = lifecycle.authority.inner.loop_impl().event_log_offset();
     assert!(after.events > before.events);
     assert_eq!(
         lifecycle
+            .transients
             .pending_held_host_outcomes
             .as_ref()
             .ok_or("failed publication lost evidence")?
@@ -430,10 +473,18 @@ fn production_peer_publication_failure_retains_evidence_and_refuses_republicatio
         .err()
         .ok_or("failed publication was retried")?;
     assert!(error.to_string().contains("retirement is required"));
-    assert_eq!(lifecycle.inner.loop_impl().event_log_offset(), after);
+    assert_eq!(
+        lifecycle.authority.inner.loop_impl().event_log_offset(),
+        after
+    );
     assert!(lifecycle.drain_pending_selectable_requests()?.is_empty());
     assert!(!lifecycle.exact_checkpoint_ready()?);
-    let current = lifecycle.inner.loop_impl().configuration().clone();
+    let current = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
     assert!(lifecycle.capture_checkpoint(&current).is_err());
     assert!(lifecycle.capture_hot_fork_world_continuation().is_err());
     lifecycle.shutdown()?;
@@ -444,6 +495,7 @@ fn production_peer_publication_failure_retains_evidence_and_refuses_republicatio
 fn production_marker_release_settles_zero_peer_hold_and_retains_refused_park() -> TestResult {
     let mut lifecycle = stopped_lifecycle_with_kind(0, true)?;
     let witness = lifecycle
+        .authority
         .inner
         .held_host_stop_witness()
         .ok_or("marker hold absent")?;
@@ -452,12 +504,17 @@ fn production_marker_release_settles_zero_peer_hold_and_retains_refused_park() -
         crucible_engine::HeldHostStopKind::CampaignMarker
     );
     let node = witness.node().clone();
-    let parent = lifecycle.inner.loop_impl().configuration().clone();
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
     let selectable = crucible_engine::NetworkFaultSelectable::next(
-        &lifecycle.source,
+        &lifecycle.inputs.source,
         &parent,
         crucible_engine::NetworkFaultPhase::First,
-        lifecycle.inner.loop_impl().frontier(),
+        lifecycle.authority.inner.loop_impl().frontier(),
         &[],
     )?
     .ok_or("network selectable absent")?;
@@ -475,6 +532,7 @@ fn production_marker_release_settles_zero_peer_hold_and_retains_refused_park() -
         vec![branch],
     )?;
     lifecycle
+        .authority
         .inner
         .network_transaction_parts_mut()
         .2
@@ -494,13 +552,16 @@ fn production_marker_release_settles_zero_peer_hold_and_retains_refused_park() -
             )
             .is_err()
     );
-    lifecycle.inner.validate_held_host_stop(&witness)?;
+    lifecycle
+        .authority
+        .inner
+        .validate_held_host_stop(&witness)?;
     assert!(lifecycle.parked_campaign_marker(&node)?.is_some());
     assert!(!lifecycle.campaign_marker_release_committed(&node, "fault.transport.ready", selected));
 
     lifecycle.release_parked_campaign_marker(&node, "fault.transport.ready", selected)?;
 
-    assert!(!lifecycle.inner.has_unsettled_host_continuation());
+    assert!(!lifecycle.authority.inner.has_unsettled_host_continuation());
     assert!(lifecycle.parked_campaign_marker(&node)?.is_none());
     assert!(lifecycle.campaign_marker_release_committed(&node, "fault.transport.ready", selected));
     assert!(
@@ -509,6 +570,7 @@ fn production_marker_release_settles_zero_peer_hold_and_retains_refused_park() -
             .is_err()
     );
     lifecycle
+        .authority
         .inner
         .settle_pending_network_outputs_at_current_frontier()?;
     lifecycle.shutdown()?;
@@ -521,9 +583,9 @@ fn zero_peer_guest_hold_is_not_exact_checkpoint_ready() -> TestResult {
     // an unsettled host continuation is a boundary capture refuses, so callers
     // that poll readiness must keep driving instead of attempting a capture.
     let mut lifecycle = stopped_lifecycle(0)?;
-    let offset = lifecycle.inner.loop_impl().event_log_offset();
+    let offset = lifecycle.authority.inner.loop_impl().event_log_offset();
 
-    assert!(lifecycle.inner.has_unsettled_host_continuation());
+    assert!(lifecycle.authority.inner.has_unsettled_host_continuation());
     assert_eq!(
         lifecycle.exact_checkpoint_refusal()?,
         Some(ProductionExactCheckpointNotReady::UnsettledHostContinuation)
@@ -539,7 +601,10 @@ fn zero_peer_guest_hold_is_not_exact_checkpoint_ready() -> TestResult {
             .contains("physical checkpoint cannot retain held or unpublished host RUN outcomes"),
         "unexpected portable capture refusal: {error}"
     );
-    assert_eq!(lifecycle.inner.loop_impl().event_log_offset(), offset);
+    assert_eq!(
+        lifecycle.authority.inner.loop_impl().event_log_offset(),
+        offset
+    );
     lifecycle.shutdown()?;
     Ok(())
 }

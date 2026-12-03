@@ -451,12 +451,12 @@ fn hot_first_router_falls_back_only_after_decline_and_bypasses_hot_fork_for_resu
     let resume_context = execution_context(&input, 0x82).with_resume_checkpoint(Some(checkpoint));
     let resumed = router
         .execute(&input, &resume_context)
-        .expect("resume uses fallback directly");
+        .expect("declined exact-checkpoint hot fork falls back");
     assert_eq!(
         resumed.materialization(),
         CrucibleMaterializationTier::ThinReplay
     );
-    assert_eq!(checkouts.load(Ordering::SeqCst), 1);
+    assert_eq!(checkouts.load(Ordering::SeqCst), 2);
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         router
@@ -478,7 +478,7 @@ fn hot_first_router_falls_back_only_after_decline_and_bypasses_hot_fork_for_resu
         captured.materialization(),
         CrucibleMaterializationTier::ThinReplay
     );
-    assert_eq!(checkouts.load(Ordering::SeqCst), 1);
+    assert_eq!(checkouts.load(Ordering::SeqCst), 2);
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 3);
     assert_eq!(
         router
