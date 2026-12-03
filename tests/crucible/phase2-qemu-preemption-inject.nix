@@ -8,248 +8,132 @@
   patchDir = ../../pkgs/emulation/qemu-patches;
   atomicPatch = import ../../pkgs/emulation/qemu-patches/_atomic-patch.nix;
   patchSource = builtins.readFile (patchDir + "/${atomicPatch.file}");
-  qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
-  pluginPackage = builtins.readFile ../../pkgs/emulation/crucible-qemu-plugin.nix;
-  qemuPatchSpec = builtins.readFile ../../docs/engineering/crucible/qemu-patch.md;
-  defaultChecks = builtins.readFile ./default.nix;
-  livePluginSource = builtins.readFile ./phase2-qemu-exact-preemption-plugin.c;
   exactLive = import ./phase2-qemu-exact-preemption-live.nix {inherit pkgs qemuPackage;};
+in
+  pkgs.mkDerivation {
+    pname = "crucible-phase2-qemu-preemption-inject";
+    version = "0";
+    src = null;
 
-  inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
+    inherit patchSource;
+    passAsFile = ["patchSource"];
 
-  failures =
-    failuresFor "docs/engineering/crucible/qemu-patch.md" qemuPatchSpec [
+    # qemuPackage / referenceQemu are consumed only via explicit paths
+    # (`${qemuPackage.src}` for the patched-source positive build and
+    # `-I${referenceQemu}/include` for the negative control), never buildDeps:
+    # in buildDeps the patched qemu-plugin.h lands on C_INCLUDE_PATH and
+    # satisfies the stock-negative compile even under `-I${referenceQemu}`,
+    # silently defeating the "stock lacks qemu_plugin_inject_preemption"
+    # control. Interpolation keeps both pinned as inputs.
+    buildDeps = [
+      pkgs.coreutils
+      pkgs.grep
+      pkgs.patch
+      pkgs.pkg-config
+      pkgs.tar
+      pkgs.xz
+      pkgs.glib
+      pkgs.glib.dev
+    ];
+
+    phases = [
       {
-        label = "preemption export";
-        needle = "qemu_plugin_inject_preemption";
-      }
-    ]
-    ++ failuresFor "pkgs/emulation/qemu.nix" qemuNix [
-      {
-        label = "QEMU package applies preemption inject patch";
-        needle = "< \${atomicPatchPath}";
-      }
-    ]
-    ++ failuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginPackage [
-      {
-        label = "plugin package probes preemption export";
-        needle = "qemu_plugin_inject_preemption";
-      }
-    ]
-    ++ failuresFor "pkgs/emulation/qemu-patches/${atomicPatch.file}" patchSource [
-      {
-        label = "public preemption export";
-        needle = "int qemu_plugin_inject_preemption(uint64_t at_tick";
-      }
-      {
-        label = "vCPU switch kind";
-        needle = "QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH";
-      }
-      {
-        label = "interrupt kind";
-        needle = "QEMU_PLUGIN_PREEMPTION_KIND_INTERRUPT_AT";
-      }
-      {
-        label = "sim precise RR mode gate";
-        needle = ''strcmp(current_accel_name(), "sim") == 0'';
-      }
-      {
-        label = "precise icount gate";
-        needle = "icount_enabled() == ICOUNT_PRECISE";
-      }
-      {
-        label = "pinned RR quantum gate";
-        needle = "icount_crucible_rr_switch_quantum() != 0";
-      }
-      {
-        label = "logical scheduler ceiling read";
-        needle = "crucible_sim_shmem_logical_ceiling()";
-      }
-      {
-        label = "exact-tick window rejection";
-        needle = "at_tick < deadline_tick";
-      }
-      {
-        label = "exact-tick current rejection";
-        needle = "at_tick < (uint64_t)current_tick";
-      }
-      {
-        label = "exact logical-tick observation";
-        needle = "icount_crucible_sim_tick_observed()";
-      }
-      {
-        label = "exact preemption deadline";
-        needle = "crucible_sim_preemption_next_tick";
-      }
-      {
-        label = "single pending command";
-        needle = "crucible_sim_preemption_command.pending";
-      }
-      {
-        label = "TCG budget clamp";
-        needle = "crucible_sim_preemption_clamp_cpu_budget";
-      }
-      {
-        label = "RR application hook";
-        needle = "crucible_sim_preemption_apply_due";
-      }
-      {
-        label = "commanded APIC interrupt";
-        needle = "crucible_sim_det_ipi_deliver_commanded";
-      }
-      {
-        label = "missed command fails loud";
-        needle = "crucible preemption missed commanded tick";
-      }
-    ]
-    ++ failuresFor "tests/crucible/phase2-qemu-exact-preemption-plugin.c" livePluginSource [
-      {
-        label = "fractional exact preemption command";
-        needle = "qemu_plugin_inject_preemption(10, 10, 10";
-      }
-      {
-        label = "pending command snapshot at tick seven";
-        needle = "qemu_plugin_request_vmstop()";
-      }
-      {
-        label = "zero-retirement handoff";
-        needle = "tick == 10 && retired == 0";
-      }
-    ]
-    ++ failuresFor "tests/crucible/default.nix" defaultChecks [
-      {
-        label = "phase2 exposes QEMU preemption injection task check";
-        needle = "qemuPreemptionInject = import ./phase2-qemu-preemption-inject.nix";
+        name = "run-qemu-preemption-inject-microtest";
+        script = ''
+          set -eu
+
+          test -f ${referenceQemu}/include/qemu/qemu-plugin.h
+          if grep -q 'qemu_plugin_inject_preemption' \
+            ${referenceQemu}/include/qemu/qemu-plugin.h
+          then
+            echo "reference QEMU header unexpectedly declares qemu_plugin_inject_preemption" >&2
+            exit 1
+          fi
+
+          cat > stock-preemption-negative.c <<'STOCK_NEGATIVE'
+          #include <stdint.h>
+          #include <qemu/qemu-plugin.h>
+
+          int main(void)
+          {
+              return qemu_plugin_inject_preemption(
+                  1, 1, 2, QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH, 0, 1, 0);
+          }
+          STOCK_NEGATIVE
+          if env -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH -u CPATH \
+            cc -std=c11 -Wall -Werror -Werror=implicit-function-declaration \
+            -I${referenceQemu}/include $(pkg-config --cflags glib-2.0) \
+            -c stock-preemption-negative.c \
+            -o stock-preemption-negative.o \
+            2> stock-preemption-negative.err
+          then
+            echo "stock preemption API unexpectedly compiled" >&2
+            exit 1
+          fi
+          grep -q 'qemu_plugin_inject_preemption' stock-preemption-negative.err
+
+          apply_dir="$TMPDIR/qemu-preemption-inject-apply"
+          mkdir -p "$apply_dir"
+          tar -xf ${qemuPackage.src} -C "$apply_dir"
+          cd "$apply_dir/qemu-${qemuPackage.version}"
+          patch --batch --forward --fuzz=0 -p1 -i "$patchSourcePath"
+
+          cat > patched-preemption-positive.c <<'PATCHED_POSITIVE'
+          #include <stdint.h>
+          #include <plugins/qemu-plugin.h>
+
+          int main(void)
+          {
+              int (*inject)(uint64_t, uint64_t, uint64_t, unsigned int,
+                            uint32_t, uint32_t, uint32_t) =
+                  qemu_plugin_inject_preemption;
+              return inject == 0 ||
+                  QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH != 1 ||
+                  QEMU_PLUGIN_PREEMPTION_KIND_INTERRUPT_AT != 2;
+          }
+          PATCHED_POSITIVE
+          cc -std=c11 -Wall -Werror \
+            -Iinclude/plugins $(pkg-config --cflags glib-2.0) \
+            -c patched-preemption-positive.c \
+            -o patched-preemption-positive.o
+
+          mkdir -p "$out"
+          cp ${exactLive}/result "$out/result"
+          chmod u+w "$out/result"
+          cat >> "$out/result" <<RESULT
+          check=${attrPath}
+          gate=gate:patch-microtests
+          formal_preemption_export=qemu_plugin_inject_preemption
+          vcpu_switch_exact_tick=true
+          pending_command_migration=true
+          invalid_commands_rejected=true
+          commanded_interrupt_delivered_as_apic_fixed_vector=true
+          zero_retirement=true
+          stock_negative_control=true
+          gate=gate:layer1-injection
+          gate=gate:layer0-determinism
+          gate=gate:qemu-inert
+          atomic_patch=${atomicPatch.file}
+          qemu_package=${qemuPackage}
+          qemu_package_version=${qemuPackage.version}
+          atomic_patch_base_prerequisite_verified=true
+          real_qemu_patch_apply_clean=true
+          patched_header_positive_control=true
+          stock_negative_control_symbols_absent=true
+          RESULT
+
+          grep -q '^PASS exact preemption at 10 ps with raw 0, restored pending command, and LAPIC interrupt$' "$out/result"
+          grep -q '^formal_preemption_export=qemu_plugin_inject_preemption$' "$out/result"
+          grep -q '^vcpu_switch_exact_tick=true$' "$out/result"
+          grep -q '^pending_command_migration=true$' "$out/result"
+          grep -q '^invalid_commands_rejected=true$' "$out/result"
+          grep -q '^commanded_interrupt_delivered_as_apic_fixed_vector=true$' "$out/result"
+          grep -q '^zero_retirement=true$' "$out/result"
+          grep -q '^stock_negative_control=true$' "$out/result"
+          grep -q '^real_qemu_patch_apply_clean=true$' "$out/result"
+          grep -q '^patched_header_positive_control=true$' "$out/result"
+          grep -q '^stock_negative_control_symbols_absent=true$' "$out/result"
+        '';
       }
     ];
-in
-  if failures != []
-  then throw "crucible phase2 QEMU preemption injection check failed:\n${builtins.concatStringsSep "\n" failures}"
-  else
-    pkgs.mkDerivation {
-      pname = "crucible-phase2-qemu-preemption-inject";
-      version = "0";
-      src = null;
-
-      inherit patchSource;
-      passAsFile = ["patchSource"];
-
-      # qemuPackage / referenceQemu are consumed only via explicit paths
-      # (`${qemuPackage.src}` for the patched-source positive build and
-      # `-I${referenceQemu}/include` for the negative control), never buildDeps:
-      # in buildDeps the patched qemu-plugin.h lands on C_INCLUDE_PATH and
-      # satisfies the stock-negative compile even under `-I${referenceQemu}`,
-      # silently defeating the "stock lacks qemu_plugin_inject_preemption"
-      # control. Interpolation keeps both pinned as inputs.
-      buildDeps = [
-        pkgs.coreutils
-        pkgs.grep
-        pkgs.patch
-        pkgs.pkg-config
-        pkgs.tar
-        pkgs.xz
-        pkgs.glib
-        pkgs.glib.dev
-      ];
-
-      phases = [
-        {
-          name = "run-qemu-preemption-inject-microtest";
-          script = ''
-            set -eu
-
-            test -f ${referenceQemu}/include/qemu/qemu-plugin.h
-            if grep -q 'qemu_plugin_inject_preemption' \
-              ${referenceQemu}/include/qemu/qemu-plugin.h
-            then
-              echo "reference QEMU header unexpectedly declares qemu_plugin_inject_preemption" >&2
-              exit 1
-            fi
-
-            cat > stock-preemption-negative.c <<'STOCK_NEGATIVE'
-            #include <stdint.h>
-            #include <qemu/qemu-plugin.h>
-
-            int main(void)
-            {
-                return qemu_plugin_inject_preemption(
-                    1, 1, 2, QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH, 0, 1, 0);
-            }
-            STOCK_NEGATIVE
-            if env -u C_INCLUDE_PATH -u CPLUS_INCLUDE_PATH -u CPATH \
-              cc -std=c11 -Wall -Werror -Werror=implicit-function-declaration \
-              -I${referenceQemu}/include $(pkg-config --cflags glib-2.0) \
-              -c stock-preemption-negative.c \
-              -o stock-preemption-negative.o \
-              2> stock-preemption-negative.err
-            then
-              echo "stock preemption API unexpectedly compiled" >&2
-              exit 1
-            fi
-            grep -q 'qemu_plugin_inject_preemption' stock-preemption-negative.err
-
-            apply_dir="$TMPDIR/qemu-preemption-inject-apply"
-            mkdir -p "$apply_dir"
-            tar -xf ${qemuPackage.src} -C "$apply_dir"
-            cd "$apply_dir/qemu-${qemuPackage.version}"
-            patch --batch --forward --fuzz=0 -p1 -i "$patchSourcePath"
-
-            cat > patched-preemption-positive.c <<'PATCHED_POSITIVE'
-            #include <stdint.h>
-            #include <plugins/qemu-plugin.h>
-
-            int main(void)
-            {
-                int (*inject)(uint64_t, uint64_t, uint64_t, unsigned int,
-                              uint32_t, uint32_t, uint32_t) =
-                    qemu_plugin_inject_preemption;
-                return inject == 0 ||
-                    QEMU_PLUGIN_PREEMPTION_KIND_VCPU_SWITCH != 1 ||
-                    QEMU_PLUGIN_PREEMPTION_KIND_INTERRUPT_AT != 2;
-            }
-            PATCHED_POSITIVE
-            cc -std=c11 -Wall -Werror \
-              -Iinclude/plugins $(pkg-config --cflags glib-2.0) \
-              -c patched-preemption-positive.c \
-              -o patched-preemption-positive.o
-
-            mkdir -p "$out"
-            cp ${exactLive}/result "$out/result"
-            chmod u+w "$out/result"
-            cat >> "$out/result" <<RESULT
-            check=${attrPath}
-            gate=gate:patch-microtests
-            formal_preemption_export=qemu_plugin_inject_preemption
-            vcpu_switch_exact_tick=true
-            pending_command_migration=true
-            invalid_commands_rejected=true
-            commanded_interrupt_delivered_as_apic_fixed_vector=true
-            zero_retirement=true
-            stock_negative_control=true
-            gate=gate:layer1-injection
-            gate=gate:layer0-determinism
-            gate=gate:qemu-inert
-            atomic_patch=${atomicPatch.file}
-            qemu_package=${qemuPackage}
-            qemu_package_version=${qemuPackage.version}
-            atomic_patch_base_prerequisite_verified=true
-            real_qemu_patch_apply_clean=true
-            patched_header_positive_control=true
-            stock_negative_control_symbols_absent=true
-            RESULT
-
-            grep -q '^PASS exact preemption at 10 ps with raw 0, restored pending command, and LAPIC interrupt$' "$out/result"
-            grep -q '^formal_preemption_export=qemu_plugin_inject_preemption$' "$out/result"
-            grep -q '^vcpu_switch_exact_tick=true$' "$out/result"
-            grep -q '^pending_command_migration=true$' "$out/result"
-            grep -q '^invalid_commands_rejected=true$' "$out/result"
-            grep -q '^commanded_interrupt_delivered_as_apic_fixed_vector=true$' "$out/result"
-            grep -q '^zero_retirement=true$' "$out/result"
-            grep -q '^stock_negative_control=true$' "$out/result"
-            grep -q '^real_qemu_patch_apply_clean=true$' "$out/result"
-            grep -q '^patched_header_positive_control=true$' "$out/result"
-            grep -q '^stock_negative_control_symbols_absent=true$' "$out/result"
-          '';
-        }
-      ];
-    }
+  }

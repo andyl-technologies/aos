@@ -317,8 +317,6 @@ Building and qualifying:
   covers the campaign gate catalog and its performance checks.
 - [Campaign performance baseline](crucible/campaigns/performance-baseline.md)
   covers measuring and pinning the baseline for `gate:campaign-performance`.
-- [Schema registry](crucible/campaigns/schema-registry.md) covers the single
-  registry of independently versioned schemas.
 - [Worked network fixture](crucible/campaigns/worked-network-fixture.md) covers
   the reference campaign that exercises the whole model.
 

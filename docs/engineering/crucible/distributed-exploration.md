@@ -22,22 +22,16 @@ such as checkpoint, frontier, and reproduction artifact are defined in the
 | Concern | Location |
 | --- | --- |
 | Store trait and backends | `crates/crucible/crucible-store/src/lib.rs` (`DagStore`, `MemoryDagStore`, `LocalDagStore`, `SharedDagStore`) |
-| Shared frontier and leases | `crates/crucible/crucible-store/src/lib.rs` (`SharedFrontier`, `FrontierClaimRequest`, `FrontierLease`, `SoftHashAffinity`) |
-| Dedup index | `crates/crucible/crucible-store/src/lib.rs` (`SharedDedupIndex`, `ExpansionDedupDecision`, `CoverageAdmission`, `ReductionAdmission`) |
-| Record codecs | `crates/crucible/crucible-store/src/cas/campaign_codec.rs` |
-| Dependency-gated invalidation | `crates/crucible/crucible-store/src/cas/invalidation.rs` (`InvalidationQuery`) |
 | Fleet search model | `crates/crucible/crucible-engine/src/model/temporal_graph/core.rs` (`TemporalGraph::search_with_work_stealing_fleet`) |
 | Fleet equivalence report | `crates/crucible/crucible-engine/src/model/exploration/guidance.rs` (`FleetEquivalenceReport`) |
 | Claim ordering and divergence | `crates/crucible/crucible-engine/src/model/runtime/search.rs` |
-| Equivalence gate test | `crates/crucible/crucible-engine/tests/gate_fleet_equivalence.rs` |
-| Distribution-metadata lint | `crates/crucible/crucible-test-support/tests/support/harness_lint/` |
-| Packaged probe | `crates/crucible/crucible-store/src/bin/crucible-fleet-store.rs` |
-| Package | `pkgs/tools/crucible-fleet-store.nix` |
+| Equivalence test | `crates/crucible/crucible-engine/tests/gate_fleet_equivalence.rs` |
+| Content store & S3 backend | `crates/crucible/crucible-store/src/content_store.rs`, `crates/crucible/crucible-store-s3/` |
 
-`crucible-store` also contains the `content_store` and `content_envelope`
-modules, and `crucible-store-s3` supplies an S3 transport for them. Those
-modules hold the streaming blob/ref storage used by campaigns, not the fleet
-primitives on this page; see the [campaign guide](../../users/crucible/campaigns.md).
+`crucible-store` owns the streaming, domain-separated `content_store` and
+`content_envelope` modules used by campaigns, and `crucible-store-s3` supplies
+the S3-compatible immutable-blob backend. See the
+[campaign guide](../../users/crucible/campaigns.md).
 
 ## Current scope
 
@@ -421,68 +415,11 @@ argument.
 
 ## Packaging and checks
 
-`pkgs/tools/crucible-fleet-store.nix` builds the `crucible-fleet-store` binary
-from the `crucible-store` crate hermetically from source with
-`mkCargoPackage`. It reuses the Crucible controller's vendored Cargo
-artifacts, links the AOS-built `sqlite`, and runs the crate's tests.
-`postInstall` runs:
-
-```text
-crucible-fleet-store probe <store-root>
-```
-
-and greps its `key=value` report. The probe exercises every primitive:
-
-- location-independent identity across two store roots;
-- `CONCURRENT_WRITERS` (16) threads behind a `Barrier` publishing the same
-  bytes, which must leave `object_file_count=1`;
-- lease expiry and reclaim, stale claim-lock reclaim, affinity ordering
-  without filtering, and byte-identical re-expansion;
-- all four dedup layers, including the interrupted-admission repair;
-- the campaign manifest, seeding, storage-bounding, and continuity proofs
-  described in the [campaign guide](../../users/crucible/campaigns.md).
-
-Representative report lines:
-
-```text
-backend=SharedDagStore
-interface=DagStore::put,DagStore::get,DagStore::has
-location_independent_roots=2
-concurrent_writers=16
-object_file_count=1
-claim_lease=ttl-hint
-claim_key=content-addressed
-expired_lease=reclaimable
-stale_claim_lock=reclaimable
-hash_affinity=priority-only
-affinity_filters_frontier=false
-static_partitioning=false
-dedup_layers=exists,coverage-map,reduction-fingerprint,claim-set
-coverage_map_repair=entry-markers-before-fingerprint
-claim_set_anti_redundancy=unclaimed-first
-```
-
-The installed package also writes
-`nix-support/crucible-fleet-store-build-info`, which records the backend and
-the store interface.
-
-Distributed exploration is wired as an AOS VM/fleet check,
-`checks.fleet.crucible-distributed-continuous-exploration` in the root
-`default.nix`. It runs TCG-only without
-`requiredSystemFeatures = [ "kvm" ]`. It depends on `pkgs.crucible-fleet-store`,
-the `crucible` suite, the native end-to-end determinism slice, the campaign
-manifest, seeding, storage-bounding, and provenance checks, and these:
-
-| Check | Proves |
-| --- | --- |
-| `checks.crucible.phase7.crucibleFleetStore` | The packaged probe |
-| `checks.crucible.phase7.crucibleSharedDagStore` | `SharedDagStore` identity and concurrent publication |
-| `checks.crucible.phase7.crucibleFrontierLeases` | Shared frontier, leases, and affinity |
-| `checks.crucible.phase7.crucibleFourLayerDedup` | The four dedup layers |
-| `checks.crucible.phase7.crucibleDeterminismGuardrail` | The `distribution-metadata-flow` lint rule |
-| `checks.crucible.phase7.crucibleCasFleetRatchetSeam` | The documented seam and absence of a `ratchet` dependency |
-| `checks.crucible.phase7.gates.fleetEquivalence` | `gate:fleet-equivalence` |
-| `checks.crucible.phase7.gates.campaignContinuity` | `gate:campaign-continuity` |
+Campaign storage durability and S3 equivalence are verified by
+`checks.crucible.phase5.campaignStoreComposition` and
+`checks.crucible.phase5.campaignStoreEquivalence` (running against a live
+Garage S3 instance). End-to-end deterministic replay across host profiles is
+verified by `checks.fleet.crucible-e2e-determinism`.
 
 Its result file records `vm_runner=tcg-only`, `kvm_required=false`, and
 `shared_store_backend=SharedDagStore`. Gate wiring in general is described in

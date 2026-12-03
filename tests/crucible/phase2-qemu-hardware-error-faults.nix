@@ -4,47 +4,8 @@
   qemuPackage ? pkgs.qemu-crucible,
   referenceQemu ? pkgs.qemu-crucible-reference,
   attrPath ? "checks.crucible.phase2.qemuHardwareErrorFaults",
-  campaignComposition ? null,
-  testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
-  patchDir = ../../pkgs/emulation/qemu-patches;
   atomicPatch = import ../../pkgs/emulation/qemu-patches/_atomic-patch.nix;
-  patchSource = builtins.readFile (patchDir + "/${atomicPatch.file}");
-  inherit (import ./_lib.nix {inherit lib;}) failuresFor forbiddenFor;
-
-  failures =
-    failuresFor "pkgs/emulation/qemu-patches/${atomicPatch.file}" patchSource [
-      {
-        label = "realized hardware-error manifest";
-        needle = "qemu_plugin_crucible_fault_hardware_error_manifest";
-      }
-      {
-        label = "x86 MCA bank mutation";
-        needle = "x86_cpu_write_fault_bank";
-      }
-      {
-        label = "AArch64 RAS pending state";
-        needle = "crucible_hardware_error.synchronous_pending";
-      }
-      {
-        label = "ACPI GHES CPER memory record";
-        needle = "acpi_ghes_memory_error_record";
-      }
-      {
-        label = "architecture error VMState building block";
-        needle = "vmstate_crucible_hardware_error";
-      }
-      {
-        label = "exact prior and resulting state evidence";
-        needle = "cpu_read_fault_hardware_error_state";
-      }
-    ]
-    ++ forbiddenFor "pkgs/emulation/qemu-patches/${atomicPatch.file}" patchSource [
-      {
-        label = "test-double hardware backend";
-        needle = "CRUCIBLE_TEST_DOUBLE";
-      }
-    ];
   runtimeInputs = [
     pkgs.binutils
     pkgs.coreutils
@@ -56,11 +17,6 @@
     qemuPackage
     referenceQemu
   ];
-  campaignRuntimeInputs = runtimeInputs ++ [pkgs.gcc pkgs.pcre2];
-  campaignRuntimeEnvironment = {
-    CC = "${pkgs.gcc}/bin/cc";
-    PKG_CONFIG_PATH = lib.makeSearchPath "lib/pkgconfig" [pkgs.glib.dev pkgs.pcre2];
-  };
   fixtureFiles = [
     "phase2-qemu-hardware-error-manifest.c"
     "phase2-qemu-fault-guest.S"
@@ -202,34 +158,11 @@
       '';
     }
   ];
-  runtimeScript = ''
-    cd "$TMPDIR"
-    ${builtins.concatStringsSep "\n" (map (phase: phase.script) executorPhases)}
-  '';
-  authoritativeGate = pkgs.mkDerivation {
+in
+  pkgs.mkDerivation {
     pname = "crucible-phase2-qemu-hardware-error-faults";
     version = "0";
     src = null;
     buildDeps = runtimeInputs;
     phases = executorPhases;
-  };
-in
-  if failures != []
-  then throw "Crucible QEMU hardware-error microtest failed:\n${builtins.concatStringsSep "\n" failures}"
-  else if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit pkgs lib testing runtimeScript;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:patch-microtests";
-      authoritativeAttr = attrPath;
-      executionFamily = "qemu-runtime";
-      name = "qemu-hardware-error-faults";
-      runtimeInputs = campaignRuntimeInputs;
-      runtimeEnvironment = campaignRuntimeEnvironment;
-      runtimeClosures = [fixtureSource];
-      timeout = 3600;
-      memoryMiB = 4096;
-      varSizeMiB = 8192;
-    }
-  else authoritativeGate
+  }

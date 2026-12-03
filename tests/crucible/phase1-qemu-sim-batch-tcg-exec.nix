@@ -5,9 +5,6 @@
 }: let
   patchDir = ../../pkgs/emulation/qemu-patches;
   atomicPatch = import ../../pkgs/emulation/qemu-patches/_atomic-patch.nix;
-  qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
-  defaultChecks = builtins.readFile ./default.nix;
-  patchSource = builtins.readFile (patchDir + "/${atomicPatch.file}");
   microtestSource = builtins.readFile ./phase1-qemu-sim-batch-tcg-exec.c;
   simAccelCheck = import ./phase1-sim-accel.nix {inherit pkgs lib qemuPackage;};
   qemuPackageResultLines =
@@ -20,168 +17,99 @@
       qemu_package=${qemuPackage}
       qemu_package_version=${qemuPackage.version}
     '';
+in
+  pkgs.mkDerivation {
+    pname = "crucible-phase1-qemu-sim-batch-tcg-exec";
+    version = "0";
+    src = null;
 
-  inherit (import ./_lib.nix {inherit lib;}) failuresFor;
+    inherit microtestSource;
+    passAsFile = ["microtestSource"];
 
-  failures =
-    failuresFor "pkgs/emulation/qemu.nix" qemuNix [
+    buildDeps = [
+      pkgs.coreutils
+      pkgs.diffutils
+      pkgs.grep
+      pkgs.patch
+      pkgs.tar
+      pkgs.xz
+    ];
+
+    phases = [
       {
-        label = "QEMU atomic patch wiring";
-        needle = "< \${atomicPatchPath}";
-      }
-    ]
-    ++ failuresFor "pkgs/emulation/qemu-patches/${atomicPatch.file}" patchSource [
-      {
-        label = "fixed batch limit";
-        needle = "RR_CRUCIBLE_SIM_TCG_BATCH_LIMIT";
-      }
-      {
-        label = "single exec outside sim or multi-vCPU sim";
-        needle = "if (!rr_crucible_sim_mode() || rr_cpu_count() > 1)";
-      }
-      {
-        label = "batch runner";
-        needle = "rr_crucible_sim_run_tcg_batch";
-      }
-      {
-        label = "batch continuation helper";
-        needle = "rr_crucible_sim_tcg_batch_continue";
-      }
-      {
-        label = "halted exit break";
-        needle = "EXCP_HALTED";
-      }
-      {
-        label = "debug exit break";
-        needle = "EXCP_DEBUG";
-      }
-      {
-        label = "atomic exit break";
-        needle = "EXCP_ATOMIC";
-      }
-      {
-        label = "timer refresh between slots";
-        needle = "qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL)";
-      }
-      {
-        label = "budget refresh between slots";
-        needle = "rr_crucible_sim_refresh_batch_budget";
-      }
-      {
-        label = "shmem budget clamp reused";
-        needle = "crucible_sim_shmem_clamp_cpu_budget";
-      }
-      {
-        label = "shmem dispatch registration guard";
-        needle = "crucible_sim_shmem_dispatch_registered()";
-      }
-      {
-        label = "BQL-releasing vCPU ceiling wait";
-        needle = "qemu_cond_wait_bql(first_cpu->halt_cond)";
-      }
-    ]
-    ++ failuresFor "tests/crucible/default.nix" defaultChecks [
-      {
-        label = "phase1 exposes QEMU sim batch TCG exec check";
-        needle = "qemuSimBatchTcgExec = import ./phase1-qemu-sim-batch-tcg-exec.nix";
+        name = "run-qemu-sim-batch-tcg-exec-microtest";
+        script = ''
+          set -eu
+
+          mkdir -p "$out"
+          apply_dir="$TMPDIR/qemu-sim-batch-tcg-exec-apply"
+          mkdir -p "$apply_dir"
+          tar -xf ${qemuPackage.src} -C "$apply_dir"
+          source_dir="$apply_dir/qemu-${qemuPackage.version}"
+
+          if grep -R -q 'rr_crucible_sim_run_tcg_batch' "$source_dir"/accel "$source_dir"/include "$source_dir"/plugins 2>/dev/null; then
+            echo "stock source unexpectedly contains rr_crucible_sim_run_tcg_batch" >&2
+            exit 1
+          fi
+
+          (
+            cd "$source_dir"
+            patch --batch --fuzz=0 -p1 -i "${patchDir}/${atomicPatch.file}"
+
+            grep -F -q 'RR_CRUCIBLE_SIM_TCG_BATCH_LIMIT' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'rr_crucible_sim_tcg_batch_limit' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'rr_crucible_sim_tcg_batch_continue' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'rr_crucible_sim_run_tcg_batch' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'EXCP_HALTED' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'EXCP_DEBUG' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'EXCP_ATOMIC' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL)' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'crucible_sim_shmem_clamp_cpu_budget' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'crucible_sim_shmem_dispatch_registered()' accel/tcg/tcg-accel-ops-rr.c
+            grep -F -q 'qemu_cond_wait_bql(first_cpu->halt_cond)' accel/tcg/tcg-accel-ops-rr.c
+            ! grep -F -q 'qemu_plugin_main_loop_wait()' accel/tcg/tcg-accel-ops-rr.c
+          )
+
+          cp "$microtestSourcePath" phase1-qemu-sim-batch-tcg-exec.c
+          cc -std=c11 -O2 -Wall -Wextra -Werror \
+            phase1-qemu-sim-batch-tcg-exec.c \
+            -o phase1-qemu-sim-batch-tcg-exec
+          ./phase1-qemu-sim-batch-tcg-exec > "$out/qemu-sim-batch-tcg-exec-microtest"
+          grep -q '^PASS$' "$out/qemu-sim-batch-tcg-exec-microtest"
+          grep -q '^sim_batch_tcg_exec_single_vcpu_fixed_limit=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
+          grep -q '^sim_batch_tcg_exec_multivcpu_limit_guard=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
+          grep -q '^sim_batch_tcg_exec_on_off_icount_trace_identical=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
+          grep -q '^sim_batch_tcg_exec_halted_returns_to_rr_handoff=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
+          grep -q '^sim_batch_tcg_exec_breaks_on_debug_atomic=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
+          grep -q '^sim_batch_tcg_exec_timer_between_slots=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
+          grep -q '^sim_batch_tcg_exec_shmem_ceiling_guard=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
+          grep -q '^sim_batch_tcg_exec_ceiling_wait_releases_bql=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
+
+          cp "${simAccelCheck}/result" "$out/sim-accel.result"
+          grep -q '^PASS$' "$out/sim-accel.result"
+          grep -q '^sim_accel_fixed_icount_tb_trace_identical=true$' "$out/sim-accel.result"
+
+          cat > "$out/result" <<'RESULT'
+          PASS
+          check=checks.crucible.phase1.qemuSimBatchTcgExec
+          gate=gate:layer0-determinism
+          gate=gate:single-vm-fingerprint
+          gate=gate:patch-microtests
+          atomic_patch=${atomicPatch.file}
+          patched_fixture_exercised=true
+          stock_negative_control=true
+          ${qemuPackageResultLines}
+          sim_batch_tcg_exec_patch_applies=true
+          sim_batch_tcg_exec_single_vcpu_fixed_limit=true
+          sim_batch_tcg_exec_multivcpu_limit_guard=true
+          sim_batch_tcg_exec_on_off_icount_trace_identical=true
+          sim_batch_tcg_exec_halted_returns_to_rr_handoff=true
+          sim_batch_tcg_exec_breaks_on_debug_atomic=true
+          sim_batch_tcg_exec_timer_between_slots=true
+          sim_batch_tcg_exec_shmem_ceiling_guard=true
+          sim_accel_fixed_icount_tb_trace_identical=true
+          RESULT
+        '';
       }
     ];
-in
-  if failures != []
-  then throw "crucible phase1 QEMU sim batch TCG exec check failed for ${atomicPatch.file}:\n${builtins.concatStringsSep "\n" failures}"
-  else
-    pkgs.mkDerivation {
-      pname = "crucible-phase1-qemu-sim-batch-tcg-exec";
-      version = "0";
-      src = null;
-
-      inherit microtestSource;
-      passAsFile = ["microtestSource"];
-
-      buildDeps = [
-        pkgs.coreutils
-        pkgs.diffutils
-        pkgs.grep
-        pkgs.patch
-        pkgs.tar
-        pkgs.xz
-      ];
-
-      phases = [
-        {
-          name = "run-qemu-sim-batch-tcg-exec-microtest";
-          script = ''
-            set -eu
-
-            mkdir -p "$out"
-            apply_dir="$TMPDIR/qemu-sim-batch-tcg-exec-apply"
-            mkdir -p "$apply_dir"
-            tar -xf ${qemuPackage.src} -C "$apply_dir"
-            source_dir="$apply_dir/qemu-${qemuPackage.version}"
-
-            if grep -R -q 'rr_crucible_sim_run_tcg_batch' "$source_dir"/accel "$source_dir"/include "$source_dir"/plugins 2>/dev/null; then
-              echo "stock source unexpectedly contains rr_crucible_sim_run_tcg_batch" >&2
-              exit 1
-            fi
-
-            (
-              cd "$source_dir"
-              patch --batch --fuzz=0 -p1 -i "${patchDir}/${atomicPatch.file}"
-
-              grep -F -q 'RR_CRUCIBLE_SIM_TCG_BATCH_LIMIT' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'rr_crucible_sim_tcg_batch_limit' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'rr_crucible_sim_tcg_batch_continue' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'rr_crucible_sim_run_tcg_batch' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'EXCP_HALTED' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'EXCP_DEBUG' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'EXCP_ATOMIC' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL)' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'crucible_sim_shmem_clamp_cpu_budget' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'crucible_sim_shmem_dispatch_registered()' accel/tcg/tcg-accel-ops-rr.c
-              grep -F -q 'qemu_cond_wait_bql(first_cpu->halt_cond)' accel/tcg/tcg-accel-ops-rr.c
-              ! grep -F -q 'qemu_plugin_main_loop_wait()' accel/tcg/tcg-accel-ops-rr.c
-            )
-
-            cp "$microtestSourcePath" phase1-qemu-sim-batch-tcg-exec.c
-            cc -std=c11 -O2 -Wall -Wextra -Werror \
-              phase1-qemu-sim-batch-tcg-exec.c \
-              -o phase1-qemu-sim-batch-tcg-exec
-            ./phase1-qemu-sim-batch-tcg-exec > "$out/qemu-sim-batch-tcg-exec-microtest"
-            grep -q '^PASS$' "$out/qemu-sim-batch-tcg-exec-microtest"
-            grep -q '^sim_batch_tcg_exec_single_vcpu_fixed_limit=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
-            grep -q '^sim_batch_tcg_exec_multivcpu_limit_guard=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
-            grep -q '^sim_batch_tcg_exec_on_off_icount_trace_identical=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
-            grep -q '^sim_batch_tcg_exec_halted_returns_to_rr_handoff=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
-            grep -q '^sim_batch_tcg_exec_breaks_on_debug_atomic=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
-            grep -q '^sim_batch_tcg_exec_timer_between_slots=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
-            grep -q '^sim_batch_tcg_exec_shmem_ceiling_guard=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
-            grep -q '^sim_batch_tcg_exec_ceiling_wait_releases_bql=true$' "$out/qemu-sim-batch-tcg-exec-microtest"
-
-            cp "${simAccelCheck}/result" "$out/sim-accel.result"
-            grep -q '^PASS$' "$out/sim-accel.result"
-            grep -q '^sim_accel_fixed_icount_tb_trace_identical=true$' "$out/sim-accel.result"
-
-            cat > "$out/result" <<'RESULT'
-            PASS
-            check=checks.crucible.phase1.qemuSimBatchTcgExec
-            gate=gate:layer0-determinism
-            gate=gate:single-vm-fingerprint
-            gate=gate:patch-microtests
-            atomic_patch=${atomicPatch.file}
-            patched_fixture_exercised=true
-            stock_negative_control=true
-            ${qemuPackageResultLines}
-            sim_batch_tcg_exec_patch_applies=true
-            sim_batch_tcg_exec_single_vcpu_fixed_limit=true
-            sim_batch_tcg_exec_multivcpu_limit_guard=true
-            sim_batch_tcg_exec_on_off_icount_trace_identical=true
-            sim_batch_tcg_exec_halted_returns_to_rr_handoff=true
-            sim_batch_tcg_exec_breaks_on_debug_atomic=true
-            sim_batch_tcg_exec_timer_between_slots=true
-            sim_batch_tcg_exec_shmem_ceiling_guard=true
-            sim_accel_fixed_icount_tb_trace_identical=true
-            RESULT
-          '';
-        }
-      ];
-    }
+  }

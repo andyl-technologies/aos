@@ -17,7 +17,6 @@ rust_library(
     crate_name = "crucible_test_support",
     srcs = glob(["src/**/*.rs"]),
     compile_data = [
-        "data/schema-registry.tsv",
         "//crates/crucible/crucible-qemu-protocol:control_protocol_version",
         "//crates/crucible/crucible-qemu-shmem:abi_version",
     ],

@@ -87,10 +87,7 @@
     extraClosure ? [],
     gateResults ? [],
     resultLines ? [],
-    campaignComposition ? null,
-    gateName ? null,
-    authoritativeAttr ? checkPath,
-    executionFamily ? "fleet-runtime",
+    ...
   }: let
     extraResultText =
       lib.concatMapStrings (line: "            ${line}\n") resultLines;
@@ -172,46 +169,31 @@
       ${extraResultText}RESULT
     '';
   in
-    if campaignComposition != null
-    then
-      assert testing != null;
-      assert gateName != null;
-        import ./phase9-campaign-mode-system-gate.nix {
-          inherit pkgs lib testing runtimeInputs runtimeClosures runtimeEnvironment;
-          inherit (campaignComposition) mode system;
-          runtimeScript = executionScript;
-          name = "fleet-${name}";
-          inherit gateName authoritativeAttr executionFamily;
-          timeout = 10800;
-          memoryMiB = 8192;
-          varSizeMiB = 16384;
+    pkgs.mkDerivation {
+      pname = name;
+      version = "0";
+      src = null;
+
+      # The whole Crucible closure is a hermetic build input.
+      # `crucible` carries qemu-crucible + crucible-qemu-plugin through its
+      # runtimeDeps, so listing it pulls the patched QEMU + plugin into the
+      # closure; the kernel and fixtures are added explicitly.
+      buildDeps = runtimeInputs ++ runtimeClosures;
+
+      # DELIBERATELY no `requiredSystemFeatures = [ "kvm" ]`: the check must
+      # stay TCG-only so it runs on any CI runner without nested
+      # virtualization.
+
+      phases = [
+        {
+          name = "run-crucible-fleet-scenario";
+          script = ''
+            ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: value: "export ${name}=${lib.escapeShellArg (toString value)}") runtimeEnvironment)}
+            ${executionScript}
+          '';
         }
-    else
-      pkgs.mkDerivation {
-        pname = name;
-        version = "0";
-        src = null;
-
-        # The whole Crucible closure is a hermetic build input.
-        # `crucible` carries qemu-crucible + crucible-qemu-plugin through its
-        # runtimeDeps, so listing it pulls the patched QEMU + plugin into the
-        # closure; the kernel and fixtures are added explicitly.
-        buildDeps = runtimeInputs ++ runtimeClosures;
-
-        # DELIBERATELY no `requiredSystemFeatures = [ "kvm" ]`: the check must
-        # stay TCG-only so it runs on any CI runner without nested
-        # virtualization.
-
-        phases = [
-          {
-            name = "run-crucible-fleet-scenario";
-            script = ''
-              ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: value: "export ${name}=${lib.escapeShellArg (toString value)}") runtimeEnvironment)}
-              ${executionScript}
-            '';
-          }
-        ];
-      };
+      ];
+    };
 in {
   inherit mkCrucibleFleetCheck e2eNativeRunner;
 }

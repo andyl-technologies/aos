@@ -2747,11 +2747,6 @@ mod run_lock_schema_tests {
         assert_eq!(decoded.version, PRODUCTION_RUN_LOCK_VERSION);
         assert_eq!(decoded.owner, owner);
 
-        let registry_entry =
-            crucible_test_support::schema_registry::find_schema("crucible.production-run-lock")?
-                .ok_or_else(|| std::io::Error::other("missing production run lock registry row"))?;
-        assert_eq!(registry_entry.version, PRODUCTION_RUN_LOCK_VERSION);
-
         let unversioned = serde_json::json!({ "owner": owner.clone() });
         fs::write(&path, serde_json::to_vec(&unversioned)?)?;
         assert!(decode_production_run_lock(&path).is_err());

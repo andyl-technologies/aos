@@ -3,34 +3,12 @@
   lib,
   attrPath ? "checks.crucible.phase1.singleVmFingerprint",
   dependencies ? [],
-  campaignComposition ? null,
 }: let
   productionFlight = import ./phase7-production-rust-plugin-flight.nix {
     inherit pkgs lib;
     attrPath = "checks.crucible.phase7.productionRustPluginFlight";
-    inherit campaignComposition;
   };
   projectionManifest = import ./phase2-qemu-fingerprint-projection-manifest.nix {inherit pkgs lib;};
-  campaignMode =
-    if campaignComposition == null
-    then null
-    else campaignComposition.mode;
-  campaignSystem =
-    if campaignComposition == null
-    then null
-    else campaignComposition.system;
-  campaignToplevel =
-    if campaignSystem == null
-    then null
-    else campaignSystem.config.system.build.toplevel;
-  campaignRuntimeIdentity =
-    if campaignSystem == null
-    then null
-    else campaignSystem.config.aos.crucible.campaign._runtimeIdentity;
-  productionFlightEvidenceSource =
-    if campaignComposition == null
-    then "${productionFlight}/serial.log"
-    else "${productionFlight}/raw-result";
 in
   pkgs.mkDerivation {
     pname = "crucible-production-fingerprint-sample";
@@ -43,20 +21,33 @@ in
         name = "verify-production-fingerprint-evidence";
         script = ''
           set -eu
-          flight=${lib.escapeShellArg productionFlightEvidenceSource}
+          flight=${lib.escapeShellArg "${productionFlight}/serial.log"}
           manifest="${projectionManifest}/result"
 
-          ${lib.optionalString (campaignComposition == null) ''
-            # The VM result is only PASS; retain the unique authenticated result frame.
-            tr -d '\r' < "$flight" > "$TMPDIR/flight-serial"
-            . ${./_phase9-campaign-mode-frame.sh}
-            extract_campaign_mode_result_frame \
-              "$TMPDIR/flight-serial" \
-              PRODUCTION_PLUGIN_RESULT_BEGIN \
-              PRODUCTION_PLUGIN_RESULT_END \
-              "$TMPDIR/flight-evidence"
-            flight="$TMPDIR/flight-evidence"
-          ''}
+          # The VM result is only PASS; retain the unique authenticated result frame.
+          tr -d '\r' < "$flight" > "$TMPDIR/flight-serial"
+          test "$(grep -Fxc PRODUCTION_PLUGIN_RESULT_BEGIN "$TMPDIR/flight-serial")" -eq 1
+          test "$(grep -Fxc PRODUCTION_PLUGIN_RESULT_END "$TMPDIR/flight-serial")" -eq 1
+          awk '
+            $0 == "PRODUCTION_PLUGIN_RESULT_BEGIN" {
+              if (state != 0) exit 1
+              state = 1
+              next
+            }
+            $0 == "PRODUCTION_PLUGIN_RESULT_END" {
+              if (state != 1 || payload_lines == 0) exit 1
+              state = 2
+              next
+            }
+            state == 1 {
+              print
+              payload_lines += 1
+            }
+            END {
+              if (state != 2) exit 1
+            }
+          ' "$TMPDIR/flight-serial" > "$TMPDIR/flight-evidence"
+          flight="$TMPDIR/flight-evidence"
 
           for line in \
             PASS \
@@ -118,27 +109,6 @@ in
           instruction_exact_raw_retirement_successor=true
           instruction_exact_state_projection=owning-vcpu-register-digest
           RESULT
-
-          ${lib.optionalString (campaignComposition != null) ''
-            cat >> "$out/result" <<RESULT
-            authoritative_attr=${attrPath}
-            execution_family=qemu-runtime
-            campaign_mode=${campaignMode}
-            campaign_configuration_identity=${campaignRuntimeIdentity}
-            campaign_toplevel=${campaignToplevel}
-            executor_derivation=$out
-            RESULT
-            cp "$out/result" "$out/raw-result"
-            {
-              printf '%s\n' CAMPAIGN_GATE_RESULT_BEGIN
-              cat "$out/raw-result"
-              printf '%s\n' CAMPAIGN_GATE_RESULT_END
-              printf '%s\n' '--- production-flight-transcript ---'
-              cat ${productionFlight}/transcript
-              printf '%s\n' '--- projection-manifest-result ---'
-              cat ${projectionManifest}/result
-            } > "$out/transcript"
-          ''}
         '';
       }
     ];

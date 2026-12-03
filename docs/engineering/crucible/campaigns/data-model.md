@@ -15,8 +15,8 @@ Source: the `crucible-campaign` modules
 [`repository.rs`](../../../../crates/crucible/crucible-campaign/src/repository.rs),
 each with a same-named directory of submodules.
 
-Examples on this page are simplified field sketches. The registered schema
-version of every record is listed in the [schema registry](schema-registry.md).
+Examples on this page are simplified field sketches. Each owning crate defines
+and checks the schema version constant for its own encoded records.
 
 ## Identity
 

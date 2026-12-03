@@ -72,7 +72,7 @@ resolves to `Apache-2.0`).
 | L2 | `crucible-guest` | lib + bin `crucible-guest` | Apache-2.0 | unsafe boundary | Optional in-guest emitter for white-box markers over the doorbell; never required by a core capability. See [guest-host-channel.md](guest-host-channel.md). |
 | L2 | `crucible-qemu-debug-gateway` | lib + bin `crucible-debug-gateway` | GPL-2.0-only | safe | Separate debugger gateway process over the owned-byte debug protocol and QEMU's RSP endpoint. See [time-travel-debugging.md](time-travel-debugging.md). |
 | L3 | `crucible-engine` | lib | Apache-2.0 | safe | Execution-model vocabulary, the single scheduler, temporal graph, faults, assertions, event log, and the backend traits. See [execution-model.md](execution-model.md). |
-| L3 | `crucible-store` | lib + bin `crucible-fleet-store` | Apache-2.0 | safe | BLAKE3 content keys, a `put`/`get`/`has` store with local, in-memory, and fleet-shared implementations, and dependency-gated invalidation. |
+| L3 | `crucible-store` | lib | Apache-2.0 | safe | Streaming, domain-separated immutable-blob and mutable-ref backends (`content_store`) plus canonical object envelopes (`content_envelope`). |
 | L3 | `crucible-campaign` | lib | Apache-2.0 | safe | Immutable, content-addressed campaign identities, facts, planning state, and component contracts. |
 | L4 | `crucible-session` | lib | Apache-2.0 | safe | `SessionDriver`, `Engine`, and `SessionActor`: one live runtime state driven at quantum boundaries. See [session.md](session.md). |
 | L4 | `crucible-control-api` | lib | Apache-2.0 | safe | Transport-independent control contracts, frozen RPC encodings, and compatibility rules; starts no server or actor. See [control-api.md](control-api.md). |
@@ -278,11 +278,6 @@ crate-type = ["cdylib"]
 [[bin]]
 name = "crucible"
 path = "src/main.rs"
-
-# crates/crucible/crucible-store/Cargo.toml
-[[bin]]
-name = "crucible-fleet-store"
-path = "src/bin/crucible-fleet-store.rs"
 
 # crates/crucible/crucible-qemu-debug-gateway/Cargo.toml
 [[bin]]

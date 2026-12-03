@@ -1505,30 +1505,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn checkpoint_and_projection_versions_match_registry() {
-        let schemas = [
-            (
-                "crucible.qemu.checkpoint-qmp",
-                ram_delta::QMP_CHECKPOINT_SCHEMA_VERSION,
-            ),
-            (
-                "crucible.qemu.fingerprint-projection-manifest",
-                fingerprint_projection::QMP_FINGERPRINT_PROJECTION_MANIFEST_SCHEMA_VERSION,
-            ),
-        ];
-
-        for (name, version) in schemas {
-            let entry = crucible_test_support::schema_registry::find_schema(name)
-                .expect("schema registry parses");
-            assert!(
-                entry.is_some_and(|entry| entry.version == version
-                    && entry.owner.starts_with("crucible-qemu-host::qmp::")),
-                "missing current QMP schema {name}"
-            );
-        }
-    }
-
     #[derive(Debug)]
     struct ScriptedStream {
         read: Cursor<Vec<u8>>,

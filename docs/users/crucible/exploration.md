@@ -146,9 +146,4 @@ candidates. `--minimize none` instead records `not-requested`.
 
 ## Distributed campaigns
 
-The repository contains a shared DAG-store implementation and extensive fleet
-campaign invariants, but the installed `crucible-fleet-store` binary currently
-exposes a conformance `probe` rather than a complete campaign administration
-CLI. Operate distributed campaigns through repository checks and internal
-orchestration for now; do not infer a stable public workflow from the lower-level
-libraries or conformance checks.
+Campaign state is stored in content-addressed blob and ref backends (`crucible-store` and `crucible-store-s3`). Multi-host fleet execution is not yet exposed as a standalone CLI daemon; run single-host campaigns through `crucible campaign` and `crucible serve`.
