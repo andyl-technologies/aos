@@ -3,7 +3,6 @@
   pkgs,
   lib,
   attrPath,
-  campaignComposition ? null,
   testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
   repoRoot = ../..;
@@ -498,11 +497,4 @@
         };
     };
 in
-  if campaignComposition == null
-  then exposedGate
-  else
-    import ./phase9-campaign-mode-production-rust-plugin-flight.nix {
-      inherit pkgs lib testing;
-      inherit (campaignComposition) mode system;
-      productionGate = exposedGate;
-    }
+  exposedGate

@@ -37,8 +37,7 @@ The remaining pages are reference material to read when working in that
 area: [hot fork and checkpoints](hot-fork-and-checkpoints.md),
 [storage](storage.md), [observability and findings](observability-and-findings.md),
 [security and operations](security-and-operations.md),
-[performance and validation](performance-and-validation.md), the
-[schema registry](schema-registry.md), and the
+[performance and validation](performance-and-validation.md), and the
 [worked network fixture](worked-network-fixture.md), which is a concrete
 example to keep open beside the first four pages.
 
@@ -77,7 +76,6 @@ never identity.
 | [Security and operations](security-and-operations.md) | Trust domains, resource admission, license boundary, compatibility, authorization, failure handling |
 | [Performance and validation](performance-and-validation.md) | Cost model, gated performance targets, correctness gates, release acceptance, planner cost profile |
 | [Campaign performance baseline](performance-baseline.md) | Measuring and pinning the reference baseline for `gate:campaign-performance` |
-| [Schema registry](schema-registry.md) | The registry of versioned campaign and process-boundary formats |
 | [Worked network fixture](worked-network-fixture.md) | The executable five-VM (three routers, two traffic endpoints) reference campaign |
 
 ## Vocabulary

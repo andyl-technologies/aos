@@ -12,10 +12,6 @@ workspace = true
 destructive-recovery-faults = []
 test-support = []
 
-[[bin]]
-name = "crucible-fleet-store"
-path = "src/bin/crucible-fleet-store.rs"
-
 [dependencies]
 aes-gcm = { workspace = true, features = ["zeroize"] }
 blake3 = { workspace = true }

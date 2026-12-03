@@ -3,7 +3,6 @@
   pkgs,
   lib,
   attrPath ? "checks.crucible.phase7.gates.worldForkAtomicity",
-  campaignComposition ? null,
   prefixOnly ? false,
   testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
@@ -65,22 +64,8 @@
       }
     ];
   };
-  cgroupRoot =
-    if campaignComposition == null
-    then "/sys/fs/cgroup/crucible"
-    else "/sys/fs/cgroup/crucible-phase9-hot-fork-atomic-world";
-  resultPath =
-    if campaignComposition == null
-    then "/tmp/atomic-world-result"
-    else "$out/result";
-  runtimeInputs =
-    [
-      pkgs.coreutils
-      pkgs.e2fsprogs
-      pkgs.grep
-      pkgs.util-linux
-    ]
-    ++ lib.optionals prefixOnly [pkgs.gawk pkgs.findutils];
+  cgroupRoot = "/sys/fs/cgroup/crucible";
+  resultPath = "/tmp/atomic-world-result";
   runtimeScript = ''
     set -eu
     cleanup_attempt_mount() {
@@ -92,7 +77,7 @@
       ${pkgs.grep}/bin/grep -Fxq "CONFIG_$option=y" ${pkgs.linux}/boot/config-*
     done
     mkdir -p /sys/fs/cgroup
-    ${lib.optionalString (campaignComposition == null) "${pkgs.util-linux}/bin/mount -t cgroup2 none /sys/fs/cgroup"}
+    ${pkgs.util-linux}/bin/mount -t cgroup2 none /sys/fs/cgroup
     echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control
     mkdir ${cgroupRoot}
     echo '+cpu +memory +pids' > ${cgroupRoot}/cgroup.subtree_control
@@ -364,7 +349,8 @@
     ${pkgs.util-linux}/bin/umount /tmp/attempts
     trap - EXIT HUP INT TERM
   '';
-  authoritativeGate = testing.mkVMTest {
+in
+  testing.mkVMTest {
     name =
       if prefixOnly
       then "crucible-qemu-idle-prefix-exact"
@@ -386,30 +372,4 @@
       ]
       ++ lib.optionals prefixOnly [pkgs.gawk pkgs.findutils];
     testScript = runtimeScript;
-  };
-in
-  if campaignComposition != null
-  then
-    import ./phase9-campaign-mode-system-gate.nix {
-      inherit pkgs lib testing runtimeInputs runtimeScript;
-      inherit (campaignComposition) mode system;
-      gateName = "gate:world-fork-atomicity";
-      authoritativeAttr = attrPath;
-      executionFamily = "qemu-runtime";
-      name = "hot-fork-atomic-world";
-      runtimeClosures = [
-        flight
-        guest
-        scenario
-        pkgs.crucible
-        pkgs.qemu-crucible
-        pkgs.crucible-qemu-plugin
-        pkgs.linux
-      ];
-      # Five 30-minute cases plus a bounded 30-minute boot, setup, and
-      # evidence-retention margin.
-      timeout = 10800;
-      memoryMiB = 8192;
-      varSizeMiB = 16384;
-    }
-  else authoritativeGate
+  }

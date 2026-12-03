@@ -30,7 +30,6 @@ and sim mode are defined in the [glossary](glossary.md).
 | `pkgs.linux-crucible` | `pkgs/kernel/linux-crucible.nix` | GPL-2.0-only | Stock fixture guest kernel. |
 | `pkgs.crucible-fixtures` | `pkgs/tools/crucible-fixtures.nix` | MIT (images contain GPL userland) | Fixture root images, entropy seed, and QEMU launch fragment. |
 | `pkgs.crucible-guest` | `pkgs/tools/crucible-guest.nix` | Apache-2.0 | Static in-guest marker and typed-selectable client used by fixtures. |
-| `pkgs.crucible-fleet-store` | `pkgs/tools/crucible-fleet-store.nix` | MIT | `crucible-fleet-store` binary from `crucible-store`, the fleet-visible `SharedDagStore` backend. |
 | `pkgs.crucible-qemu-trace-plugin` | `pkgs/emulation/crucible-qemu-trace-plugin.nix` | GPL-2.0-only | C instruction-trace plugin used by trace-fingerprint checks. |
 | `pkgs.aos-ability-crucible` | `pkgs/tools/aos-ability-crucible.nix` | Apache-2.0 | Optional AOS ability adapter for generic Crucible guest markers. |
 
@@ -408,17 +407,6 @@ virtualization. `qemu-crucible` carries package checks
 
 | Check | Verifies |
 | --- | --- |
-| `checks.crucible.phase7.cruciblePackageInventory` | Each Crucible package expression (QEMU, plugin, kernel, suite, fixtures, guest, fleet store) uses the AOS builders, classifies its dependencies, imports no nixpkgs, and shares the vendored Cargo dependencies; the set includes `pkgs.qemu-crucible` and `pkgs.crucible-fixtures`. |
-| `checks.crucible.phase7.crucibleQemuPackage` | Patched QEMU build, patch application, identity marker. |
-| `checks.crucible.phase7.crucibleQemuPluginPackage` | Plugin build against the matching headers and its build info. |
-| `checks.crucible.phase7.crucibleWorkspacePackage` | The controller's workspace-scoped Cargo test suite and build info. |
-| `checks.crucible.phase7.crucibleLinuxKernel` | The fixture kernel contract. |
-| `checks.crucible.phase7.crucibleFixtures` | Image flags, read-only base, seed, MAC derivation, manifest. |
-| `checks.crucible.phase7.crucibleReleaseManifest` | Manifest fields and pinned hashes. |
-| `checks.crucible.phase7.reproductionProvenanceTriple` | Reproduction artifacts carry the Crucible version, QEMU build identity plus atomic-patch hash, and the ABI versions. |
-| `checks.crucible.phase7.cruciblePackagingConformance` | Only the single atomic patch ships; diagnostic-only capabilities are absent. |
-| `checks.crucible.phase7.crucibleGateCiWiring` | Eval-class, package-class, and fleet gate wiring and ordering. |
-| `checks.crucible.phase7.crucibleFleetStore` | The `pkgs.crucible-fleet-store` component and its fleet check, `checks.fleet.crucible-distributed-continuous-exploration`. |
 | `checks.crucible.phase1.aosWorkspaceBuild` | The package set exposes `crucible`, `crucible-controller`, `crucible-qemu-plugin`, `qemu-crucible`, and `qemu-crucible-source`, and their built outputs pass a smoke test of build info, markers, and wrapper defaults. |
 | `checks.crucible.phase5.cliHermeticDiscovery` | The discovery order and fail-closed pair validation. |
 | `checks.crucible.phase2.abiConformance`, `checks.crucible.phase2.gates.abiConformance` | Golden vectors and versioned ABI conformance. |

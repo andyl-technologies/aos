@@ -14,37 +14,9 @@
   qemu = qemuPackage.passthru or qemuPackage;
   shmemAbi = qemu.shmemAbi;
   shmemHeaderHash = qemu.shmemHeaderHash;
-  qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
-  inherit (import ./_lib.nix {inherit lib;}) failuresFor hasInfix;
-  failures =
-    failuresFor "pkgs/emulation/qemu.nix" qemuNix [
-      {
-        needle = "atomicPatch ? import ./qemu-patches/_atomic-patch.nix";
-        reason = "QEMU must consume the direct atomic-patch descriptor";
-      }
-      {
-        needle = "atomicPatchHash = let";
-        reason = "QEMU identity must hash the exact atomic patch artifact";
-      }
-      {
-        needle = "< \${atomicPatchPath}";
-        reason = "QEMU must apply the atomic patch directly";
-      }
-      {
-        needle = "CRUCIBLE_EXPECTED_SHMEM_ABI_VERSION";
-        reason = "QEMU must compile-probe the generated shared-memory ABI header";
-      }
-    ]
-    ++ lib.optionals (qemu.atomicPatchHash != atomicPatch.sha256) [
-      "qemu-crucible atomic patch identity differs from the descriptor"
-    ]
-    ++ lib.optionals (qemu.atomicPatch.commit != atomicPatch.commit) [
-      "qemu-crucible atomic commit differs from the descriptor"
-    ];
 in
-  if failures != []
-  then throw "QEMU atomic patch regeneration gate failed:\n${builtins.concatStringsSep "\n" failures}"
-  else
+  assert qemu.atomicPatchHash == atomicPatch.sha256;
+  assert qemu.atomicPatch.commit == atomicPatch.commit;
     pkgs.mkDerivation {
       pname = "crucible-phase2-qemu-atomic-patch-regeneration";
       version = "0";

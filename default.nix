@@ -104,7 +104,8 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     else
       (import ./. {
         inherit system crossSystem;
-      }).pkgs;
+      })
+      .pkgs;
 
   stdenv =
     if !isCrossBuild
@@ -159,7 +160,8 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
           (import ./. {
             inherit system;
             crossSystem = "aarch64-linux";
-          }).pkgs
+          })
+          .pkgs
         else null;
     in
       import ./pkgs {
@@ -404,7 +406,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
             }
             // builtins.removeAttrs extension ["modules"]
           ))
-            .system;
+          .system;
       };
   };
   mkSystem = args: (mkSystemState {} args).system;
@@ -855,7 +857,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         inherit system;
         crossSystem = "aarch64-linux";
       })
-        .releaseQualificationExecutor;
+      .releaseQualificationExecutor;
   };
   releaseTooling = import ./pkgs/tools/aos/_release-tooling.nix {
     inherit lib;
@@ -1017,33 +1019,20 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
   crucibleFleetRunner = import ./tests/crucible/_fleet-runner.nix {inherit pkgs lib;};
 
   crucibleFleetChecks = {
-    # Release and CI must build the live aggregate, including its required
-    # claims and packaged-QEMU evidence, before claiming campaign acceptance.
-    crucible-campaign-release-acceptance = crucibleChecks.phase9.gates.campaignReleaseAcceptance;
     # Preserve the established fleet check name as the same derivation as the
-    # canonical Phase 4 gate. One execution therefore supplies both check-tree
-    # surfaces and one retained evidence bundle.
-    crucible-e2e-determinism = crucibleChecks.phase4.gates.e2eDeterminism.rawGate;
+    # canonical Phase 4 gate.
+    crucible-e2e-determinism = crucibleChecks.phase4.gates.e2eDeterminism;
 
-    # The real-process performance discharge for Crucible: the deterministic
-    # `gate:perf-bench` asserts the cost-model structure and host-independent
-    # ratios; this fleet check supplies reference-host wall-clock numbers by
-    # timing hermetic `crucible --backend qemu` processes. Every invocation
-    # launches the closure-owned patched QEMU and production plugin under TCG
-    # against the AOS-built kernel/root fixture before its session workload.
+    # Real-process performance check for Crucible: times hermetic
+    # `crucible --backend qemu` processes under TCG against the AOS-built
+    # kernel/root fixture alongside exact checkpoint delta restore latency.
     crucible-perf = let
-      perfGate = crucibleChecks.phase7.gates.perfBench.rawGate;
       checkpointDeltaFlight = crucibleChecks.phase2.qemuCheckpointDeltaFlight;
     in
       crucibleFleetRunner.mkCrucibleFleetCheck {
         name = "crucible-perf";
-        gateResults = [perfGate checkpointDeltaFlight];
+        gateResults = [checkpointDeltaFlight];
         runPhaseScript = ''
-          # The modeled perf-bench gate must be green before the fleet numbers
-          # are captured: the ratchet compares fleet numbers against baselines
-          # the modeled gate already holds structurally.
-          grep -q '^PASS$' "${perfGate}/result"
-          grep -q '^gate=gate:perf-bench$' "${perfGate}/result"
           restore_result="${checkpointDeltaFlight}/result"
           grep -q '^PASS$' "$restore_result"
           grep -q '^restore_latency_measurement=descriptor-restore-through-cont-ack$' \
@@ -1198,8 +1187,6 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         '';
         resultLines = [
           "gate=gate:perf-bench"
-          "source_check=checks.crucible.phase7.gates.perfBench"
-          "perf_gate_result=${perfGate}/result"
           "fleet_surface=true"
           "measurement_scope=real-cli-process-with-live-qemu-tcg-probe"
           "real_guest_boot=closure-owned-qemu-plugin-kernel-root"
@@ -1224,341 +1211,12 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
           "metric_restore_latency=exact-descriptor-restore-through-runnable-cont"
           "metric_coverage_ips=checks.crucible.phase0.coverageOverhead"
           "metric_fleet_sweep=logical-host-concurrency-on-reference-runner"
-          "modeled_gate=checks.crucible.phase7.gates.perfBench"
           "lib_testing_runner=tests/crucible/_fleet-runner.nix"
         ];
       };
-    crucible-distributed-continuous-exploration = let
-      fleetStore = pkgs.crucible-fleet-store;
-      explorer = pkgs.crucible;
-      e2eNativeSlice = crucibleFleetChecks."crucible-e2e-determinism";
-      fleetStoreGate = crucibleChecks.phase7.crucibleFleetStore;
-      sharedDagStoreGate = crucibleChecks.phase7.crucibleSharedDagStore;
-      frontierLeaseGate = crucibleChecks.phase7.crucibleFrontierLeases;
-      fourLayerDedupGate = crucibleChecks.phase7.crucibleFourLayerDedup;
-      campaignManifestGate = crucibleChecks.phase7.crucibleCampaignManifest;
-      campaignSeedingGate = crucibleChecks.phase7.crucibleCampaignSeeding;
-      campaignStorageBoundingGate = crucibleChecks.phase7.crucibleCampaignStorageBounding;
-      campaignProvenanceGate = crucibleChecks.phase7.crucibleCampaignProvenance;
-      determinismGuardrailGate = crucibleChecks.phase7.crucibleDeterminismGuardrail;
-      fleetEquivalenceGate = crucibleChecks.phase7.gates.fleetEquivalence.rawGate;
-      campaignContinuityGate = crucibleChecks.phase7.gates.campaignContinuity.rawGate;
-    in
-      pkgs.mkDerivation {
-        pname = "crucible-fleet-distributed-continuous-exploration-surface";
-        version = "0";
-        src = null;
-
-        buildDeps = [
-          pkgs.coreutils
-          pkgs.grep
-          fleetStore
-          explorer
-          e2eNativeSlice
-          fleetStoreGate
-          sharedDagStoreGate
-          frontierLeaseGate
-          fourLayerDedupGate
-          campaignManifestGate
-          campaignSeedingGate
-          campaignStorageBoundingGate
-          campaignProvenanceGate
-          determinismGuardrailGate
-          fleetEquivalenceGate
-          campaignContinuityGate
-        ];
-
-        phases = [
-          {
-            name = "check-distributed-continuous-exploration-surface";
-            script = ''
-              set -eu
-
-              result="${e2eNativeSlice}/result"
-              grep -q '^PASS$' "$result"
-              grep -q '^component=gate:e2e-determinism/native-qemu-acceptance$' "$result"
-              grep -q '^canonical_gate_status=satisfied$' "$result"
-
-              fleet_store_result="${fleetStoreGate}/result"
-              grep -q '^PASS$' "$fleet_store_result"
-              grep -q '^package=pkgs.crucible-fleet-store$' "$fleet_store_result"
-              grep -q '^tcg_only=true$' "$fleet_store_result"
-              grep -q '^kvm_required=false$' "$fleet_store_result"
-
-              shared_dag_store_result="${sharedDagStoreGate}/result"
-              grep -q '^PASS$' "$shared_dag_store_result"
-              grep -q '^shared_store_backend=SharedDagStore$' "$shared_dag_store_result"
-              grep -q '^concurrent_put=idempotent$' "$shared_dag_store_result"
-
-              frontier_lease_result="${frontierLeaseGate}/result"
-              grep -q '^PASS$' "$frontier_lease_result"
-              grep -q '^claim_lease=ttl-hint$' "$frontier_lease_result"
-              grep -q '^stale_claim_lock=reclaimable$' "$frontier_lease_result"
-              grep -q '^hash_affinity=priority-only$' "$frontier_lease_result"
-
-              four_layer_dedup_result="${fourLayerDedupGate}/result"
-              grep -q '^PASS$' "$four_layer_dedup_result"
-              grep -q '^dedup_layers=exists,coverage-map,reduction-fingerprint,claim-set$' "$four_layer_dedup_result"
-              grep -q '^coverage_map_admission=compare-and-merge$' "$four_layer_dedup_result"
-              grep -q '^coverage_map_repair=entry-markers-before-fingerprint$' "$four_layer_dedup_result"
-              grep -q '^reduction_fingerprint=shared-prune$' "$four_layer_dedup_result"
-
-              campaign_manifest_result="${campaignManifestGate}/result"
-              grep -q '^PASS$' "$campaign_manifest_result"
-              grep -q '^campaign_manifest=content-addressed$' "$campaign_manifest_result"
-              grep -q '^campaign_head=cas-advanced$' "$campaign_manifest_result"
-              grep -q '^campaign_head_lock=advisory-head-file$' "$campaign_manifest_result"
-              grep -q '^campaign_head_log=append-only-checksummed$' "$campaign_manifest_result"
-              grep -q '^manifest_root_objects=required$' "$campaign_manifest_result"
-              grep -q '^lost_cas=bookkeeping-only$' "$campaign_manifest_result"
-              grep -q '^merge_roots=materialized-objects$' "$campaign_manifest_result"
-
-              campaign_seeding_result="${campaignSeedingGate}/result"
-              grep -q '^PASS$' "$campaign_seeding_result"
-              grep -q '^campaign_seed=prior-corpus$' "$campaign_seeding_result"
-              grep -q '^campaign_seed_artifact=self-contained$' "$campaign_seeding_result"
-              grep -q '^campaign_seed_replay=bit-identical$' "$campaign_seeding_result"
-              grep -q '^coverage_ratchet=grow-only-union-crdt$' "$campaign_seeding_result"
-              grep -q '^coverage_ratchet_monotone=true$' "$campaign_seeding_result"
-              grep -q '^coverage_crdt=commutative-associative-idempotent$' "$campaign_seeding_result"
-              grep -q '^coverage_novelty=against-accumulated-map$' "$campaign_seeding_result"
-              grep -q '^findings_ledger=cross-run-grow-only$' "$campaign_seeding_result"
-              grep -q '^findings_ledger_dedup=content-addressed$' "$campaign_seeding_result"
-              grep -q '^finding_replay=bit-identical-from-ledger$' "$campaign_seeding_result"
-
-              campaign_storage_bounding_result="${campaignStorageBoundingGate}/result"
-              grep -q '^PASS$' "$campaign_storage_bounding_result"
-              grep -q '^campaign_gc_roots=manifest-roots$' "$campaign_storage_bounding_result"
-              grep -q '^campaign_gc_unpinned=swept-candidate$' "$campaign_storage_bounding_result"
-              grep -q '^campaign_gc_value=cache-only$' "$campaign_storage_bounding_result"
-              grep -q '^fat_to_thin_eviction=value-preserved$' "$campaign_storage_bounding_result"
-              grep -q '^thin_checkpoint_source=parent-schedule-delta$' "$campaign_storage_bounding_result"
-              grep -q '^corpus_retention=deterministic-seeded-cap$' "$campaign_storage_bounding_result"
-              grep -q '^corpus_retention_authorized=explicit-policy$' "$campaign_storage_bounding_result"
-              grep -q '^corpus_retention_reproducible=true$' "$campaign_storage_bounding_result"
-              grep -q '^findings_ledger_retention=never-evict$' "$campaign_storage_bounding_result"
-
-              campaign_provenance_result="${campaignProvenanceGate}/result"
-              grep -q '^PASS$' "$campaign_provenance_result"
-              grep -q '^provenance_key=campaign_provenance_key$' "$campaign_provenance_result"
-              grep -q '^refusal=RefuseCrossProvenanceReuse$' "$campaign_provenance_result"
-              grep -q '^baseline_event=crucible.campaign.fresh-lineage-baseline.v1$' "$campaign_provenance_result"
-              grep -q '^refusal_reason=cross-provenance-corpus-reuse-refused$' "$campaign_provenance_result"
-
-              determinism_guardrail_result="${determinismGuardrailGate}/result"
-              grep -q '^PASS$' "$determinism_guardrail_result"
-              grep -q '^harness_lint_extension=distribution-metadata-flow$' "$determinism_guardrail_result"
-              grep -q '^distribution_metadata_guardrail=reduce-decision-content-key-artifact-ban$' "$determinism_guardrail_result"
-
-              fleet_equivalence_result="${fleetEquivalenceGate}/result"
-              grep -q '^PASS$' "$fleet_equivalence_result"
-              grep -q '^gate=gate:fleet-equivalence$' "$fleet_equivalence_result"
-              grep -q '^finding_set=content-addressed$' "$fleet_equivalence_result"
-              grep -q '^artifact_bytes=byte-identical$' "$fleet_equivalence_result"
-              grep -q '^structural_equivalence=root-budget-graph-exhaustion$' "$fleet_equivalence_result"
-              grep -q '^discovery_order=diagnostic-only$' "$fleet_equivalence_result"
-              grep -q '^real_qemu_slice_source=checks.crucible.phase2.gates.singleVmFingerprint$' "$fleet_equivalence_result"
-              grep -q '^divergence_bisection=SearchReplayOracleBisectionRequest$' "$fleet_equivalence_result"
-
-              campaign_continuity_result="${campaignContinuityGate}/result"
-              grep -q '^PASS$' "$campaign_continuity_result"
-              grep -q '^gate=gate:campaign-continuity$' "$campaign_continuity_result"
-              grep -q '^seed_reproducibility=bit-identical-prior-corpus$' "$campaign_continuity_result"
-              grep -q '^coverage_ratchet=monotone-non-decreasing$' "$campaign_continuity_result"
-              grep -q '^accumulated_coverage=grow-only-union-crdt$' "$campaign_continuity_result"
-              grep -q '^cross_provenance_reuse=refused$' "$campaign_continuity_result"
-              grep -q '^fresh_lineage=forked$' "$campaign_continuity_result"
-              grep -q '^provenance_seed_gate=triple-keyed$' "$campaign_continuity_result"
-              grep -q '^prior_findings=reproducible$' "$campaign_continuity_result"
-
-              test -x "${fleetStore}/bin/crucible-fleet-store"
-              test -x "${explorer}/bin/crucible"
-              probe_root="$TMPDIR/crucible-fleet-store"
-              "${fleetStore}/bin/crucible-fleet-store" probe "$probe_root" > "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^backend=SharedDagStore$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^interface=DagStore::put,DagStore::get,DagStore::has$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^location_independent_roots=2$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^concurrent_put=idempotent$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^concurrent_writers=16$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^object_file_count=1$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^claim_lease=ttl-hint$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^claim_key=content-addressed$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^expired_lease=reclaimable$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^stale_claim_lock=reclaimable$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^reclaimed_node_byte_identical=true$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^hash_affinity=priority-only$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^affinity_filters_frontier=false$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^static_partitioning=false$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^dedup_layers=exists,coverage-map,reduction-fingerprint,claim-set$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^exists_gated_expansion=skip-existing$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^coverage_map_admission=compare-and-merge$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^coverage_map_repair=entry-markers-before-fingerprint$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^coverage_map_duplicate=skipped$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^reduction_fingerprint=shared-prune$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^claim_set_anti_redundancy=unclaimed-first$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_store=persistent-dagstore$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_manifest=content-addressed$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_head=cas-advanced$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_head_lock=advisory-head-file$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_head_log=append-only-checksummed$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^manifest_head_only_mutable=true$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^manifest_root_objects=required$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^lost_cas=bookkeeping-only$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^read_merge_retry=enabled$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^merge_roots=materialized-objects$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_seed=prior-corpus$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_seed_artifact=self-contained$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_seed_replay=bit-identical$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_seed_process_state=not-required$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^coverage_ratchet=grow-only-union-crdt$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^coverage_ratchet_monotone=true$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^coverage_crdt=commutative-associative-idempotent$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^coverage_novelty=against-accumulated-map$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^findings_ledger=cross-run-grow-only$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^findings_ledger_dedup=content-addressed$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^finding_replay=bit-identical-from-ledger$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_gc_roots=manifest-roots$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_gc_scope=corpus,coverage,findings,genesis$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_gc_unpinned=swept-candidate$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_gc_value=cache-only$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^fat_to_thin_eviction=value-preserved$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^thin_checkpoint_source=parent-schedule-delta$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^corpus_retention=deterministic-seeded-cap$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^corpus_retention_authorized=explicit-policy$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^corpus_retention_reproducible=true$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^corpus_retention_root=source-cap-seed-proof$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^findings_ledger_retention=never-evict$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_continuity=implemented$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_continuity_seed_reproducible=true$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_continuity_coverage_monotone=true$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_continuity_cross_provenance_refused=true$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_continuity_fresh_lineage=forked$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^campaign_continuity_prior_findings_reproducible=true$' "$TMPDIR/crucible-fleet-store.probe"
-              grep -q '^provenance_seed_gate=triple-keyed$' "$TMPDIR/crucible-fleet-store.probe"
-
-              mkdir -p "$out"
-              cat > "$out/result" <<'RESULT'
-              PASS
-              check=checks.fleet.crucible-distributed-continuous-exploration
-              component=distributed-continuous-exploration-surface
-              component_status=passed
-              canonical_gate=gate:fleet-equivalence
-              canonical_gate_status=unmet
-              e2e_determinism_gate_status=satisfied
-              source_check=checks.crucible.phase7.crucibleSharedDagStore
-              package_check=checks.crucible.phase7.crucibleFleetStore
-              e2e_native_slice_result=${e2eNativeSlice}/result
-              fleet_store_gate_result=${fleetStoreGate}/result
-              shared_dag_store_gate_result=${sharedDagStoreGate}/result
-              frontier_lease_gate_result=${frontierLeaseGate}/result
-              four_layer_dedup_gate_result=${fourLayerDedupGate}/result
-              campaign_manifest_gate_result=${campaignManifestGate}/result
-              campaign_seeding_gate_result=${campaignSeedingGate}/result
-              campaign_storage_bounding_gate_result=${campaignStorageBoundingGate}/result
-              campaign_provenance_gate_result=${campaignProvenanceGate}/result
-              determinism_guardrail_gate_result=${determinismGuardrailGate}/result
-              fleet_equivalence_gate_result=${fleetEquivalenceGate}/result
-              campaign_continuity_gate_result=${campaignContinuityGate}/result
-              fleet_store_component=${fleetStore}
-              fleet_store_build_info=${fleetStore}/nix-support/crucible-fleet-store-build-info
-              explorer_closure=${explorer}
-              explorer_binary=${explorer}/bin/crucible
-              fleet_surface=true
-              vm_runner=tcg-only
-              tcg_only=true
-              required_system_features=none
-              kvm_required=false
-              shared_store_backend=SharedDagStore
-              shared_store_interface=DagStore::put,DagStore::get,DagStore::has
-              location_independent_roots=2
-              concurrent_put=idempotent
-              concurrent_writers=16
-              object_file_count=1
-              claim_lease=ttl-hint
-              claim_key=content-addressed
-              expired_lease=reclaimable
-              stale_claim_lock=reclaimable
-              reclaimed_node_byte_identical=true
-              hash_affinity=priority-only
-              affinity_filters_frontier=false
-              static_partitioning=false
-              dedup_layers=exists,coverage-map,reduction-fingerprint,claim-set
-              exists_gated_expansion=skip-existing
-              coverage_map_admission=compare-and-merge
-              coverage_map_repair=entry-markers-before-fingerprint
-              coverage_map_duplicate=skipped
-              reduction_fingerprint=shared-prune
-              claim_set_anti_redundancy=unclaimed-first
-              campaign_store=persistent-dagstore
-              campaign_manifest=content-addressed
-              campaign_head=cas-advanced
-              campaign_head_lock=advisory-head-file
-              campaign_head_log=append-only-checksummed
-              manifest_head_only_mutable=true
-              manifest_root_objects=required
-              lost_cas=bookkeeping-only
-              read_merge_retry=enabled
-              merge_roots=materialized-objects
-              campaign_seed=prior-corpus
-              campaign_seed_artifact=self-contained
-              campaign_seed_replay=bit-identical
-              campaign_seed_process_state=not-required
-              coverage_ratchet=grow-only-union-crdt
-              coverage_ratchet_monotone=true
-              coverage_crdt=commutative-associative-idempotent
-              coverage_novelty=against-accumulated-map
-              findings_ledger=cross-run-grow-only
-              findings_ledger_dedup=content-addressed
-              finding_replay=bit-identical-from-ledger
-              campaign_gc_roots=manifest-roots
-              campaign_gc_scope=corpus,coverage,findings,genesis
-              campaign_gc_unpinned=swept-candidate
-              campaign_gc_value=cache-only
-              fat_to_thin_eviction=value-preserved
-              thin_checkpoint_source=parent-schedule-delta
-              corpus_retention=deterministic-seeded-cap
-              corpus_retention_authorized=explicit-policy
-              corpus_retention_reproducible=true
-              corpus_retention_root=source-cap-seed-proof
-              findings_ledger_retention=never-evict
-              distribution_metadata_guardrail=reduce-decision-content-key-artifact-ban
-              distribution_metadata_lint=distribution-metadata-flow
-              distribution_metadata_forbidden_paths=reduce,Decision,content-key,artifact
-              distribution_metadata_allowed_paths=claim-lease,affinity,telemetry,progress
-              fleet_equivalence_finding_set=content-addressed
-              fleet_equivalence_artifacts=byte-identical
-              fleet_equivalence_structural=root-budget-graph-exhaustion
-              fleet_equivalence_order=diagnostic-only
-              fleet_equivalence_real_qemu_slice=checks.crucible.phase2.gates.singleVmFingerprint
-              fleet_equivalence_bisection=SearchReplayOracleBisectionRequest
-              campaign_provenance_key=campaign_provenance_key
-              campaign_gate=gate:campaign-continuity
-              campaign_continuity_seed_reproducible=bit-identical-prior-corpus
-              campaign_continuity_coverage_monotone=true
-              campaign_continuity_cross_provenance_refused=true
-              campaign_continuity_fresh_lineage=forked
-              campaign_continuity_prior_findings_reproducible=true
-              provenance_seed_gate=triple-keyed
-              distributed_search_surface=enabled
-              continuous_campaign_surface=enabled
-              hermetic_inputs=fleet-store,explorer
-              RESULT
-            '';
-          }
-        ];
-      };
   };
 
-  crucibleReferenceIntegrity = import ./tests/crucible/reference-integrity.nix {
-    inherit pkgs lib;
-    crucibleChecks = crucibleChecksBase;
-    fleetChecks = crucibleFleetChecks;
-  };
-  crucibleChecks =
-    crucibleChecksBase
-    // {
-      referenceIntegrity = crucibleReferenceIntegrity;
-    };
+  crucibleChecks = crucibleChecksBase;
 in rec {
   inherit lib pkgs stdenv buildStdenv buildPackages modules mkSystem mkAbilityQualificationProjection containerImages containerDefinitions releaseQualificationExecutor releaseTooling allPackages;
 

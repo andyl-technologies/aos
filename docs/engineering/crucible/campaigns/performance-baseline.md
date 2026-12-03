@@ -106,9 +106,6 @@ aos-dev --release build check crucible.phase9.gates.campaignPerformance --no-out
 ```
 
 Inspect its `result`
-and retained `evidence/` files. When their other producer gates are green, run
-`crucible.phase9.gates.campaignRequiredGates` and
-`crucible.phase9.gates.campaignReleaseAcceptance` through the same
-`aos-dev --release build check` command. `PASS` from the performance gate is necessary
+and retained output files. `PASS` from the performance gate is necessary
 but does not replace the independent hot-fork, metadata, Envoy, determinism,
 ABI, and license gates.

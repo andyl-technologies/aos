@@ -66,20 +66,14 @@ workspace member that no runtime crate may depend on. Its module map:
 | --- | --- |
 | `lib.rs` | `CANONICAL_GATES`, `canonical_gates()`, `find_gate()`, `HARNESS_COMPONENTS` |
 | `gate_targets` | `GATE_TARGETS`: canonical gate name to isolable Cargo test target |
-| `phase_plan` | `PHASE_GATE_ORDER`, layer precedences, the advanced-feature ladder |
 | `fingerprint` | Execution-fingerprint definition, sampling, and stream comparison |
 | `divergence` | First-divergence location, icount bisection, state dumps |
 | `replay_oracle` | Fat-versus-thin checkpoint comparison and in-search sampling |
 | `abi` | Golden-vector comparison with separate version and byte drift |
 | `adversarial` | Hostile host profiles and run comparison |
-| `e2e` | Mock-backend end-to-end determinism driver |
+| `e2e` | Mock reproduction fixtures used by CLI unit tests |
 | `reproduction` | The versioned reproduction-artifact format |
 | `segment_replay` | Checkpoint-segment parallel replay with ordered joining |
-| `perf` | The cost-model substrate of `gate:perf-bench` |
-| `assertion` | Test-only determinism assertion labels (`crucible-assert.v1`) |
-| `campaign_gates` | Executable contracts of the campaign gates |
-| `schema_registry` | `SCHEMA_REGISTRY`: the canonical versioned-schema registry (`data/schema-registry.tsv`) and its typed row parser |
-| `workspace_crates` | `crucible_crates()`: the Crucible crate list that workspace-wide lints iterate |
 
 ## Test layers
 

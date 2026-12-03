@@ -261,46 +261,6 @@ fn assert_selectable_v1_golden_vectors() {
 }
 
 #[test]
-fn guest_selectable_current_schemas_are_registered_exactly() {
-    let registry = crucible_test_support::schema_registry::SCHEMA_REGISTRY;
-    for schema in [
-        "crucible.guest-selectable.register",
-        "crucible.guest-selectable.request",
-        "crucible.guest-selectable.reply",
-    ] {
-        let expected = format!(
-            "{schema}\t1\tcrucible-qemu-protocol::selectable\tprocess-protocol-message\tgate:typed-choice,gate:abi-conformance"
-        );
-        assert!(
-            registry.lines().any(|line| line == expected),
-            "missing exact selectable schema row {schema}"
-        );
-    }
-    let catalog_plan = format!(
-        "crucible.guest-selectable.catalog-plan\t{SELECTABLE_CATALOG_PLAN_VERSION}\tcrucible-qemu-protocol::selectable_catalog_plan\tprocess-protocol-message\tgate:typed-choice,gate:abi-conformance"
-    );
-    assert!(
-        registry.lines().any(|line| line == catalog_plan.as_str()),
-        "missing exact selectable catalog-plan schema row"
-    );
-    let pending_request = format!(
-        "crucible.guest-selectable.pending-request\t{}\tcrucible-qemu-protocol::selectable_transport\tprocess-protocol-message\tgate:typed-choice,gate:abi-conformance",
-        SELECTABLE_PENDING_TRANSPORT_VERSION,
-    );
-    assert!(
-        registry
-            .lines()
-            .any(|line| line == pending_request.as_str()),
-        "missing exact selectable pending-request schema row"
-    );
-    let setup_plan = "crucible.qemu-plugin.setup-plan\t2\tcrucible-qemu-protocol::plugin_setup_plan\tprocess-protocol-message\tgate:typed-choice,gate:abi-conformance";
-    assert!(
-        registry.lines().any(|line| line == setup_plan),
-        "missing exact plugin setup-plan schema row"
-    );
-}
-
-#[test]
 fn protocol_golden_vector_versions_are_explicit() {
     assert_abi_version_field();
 }

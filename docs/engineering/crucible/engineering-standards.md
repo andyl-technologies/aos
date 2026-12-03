@@ -22,26 +22,20 @@ diagnosis      gate:divergence-bisect        localizes what slips through
 review         determinism review checklist  catches design-level leaks
 ```
 
-Almost every rule here is an integration test in
-`crates/crucible/crucible-test-support/tests/` with a Nix mirror under
-`checks.crucible.phase1`. Where existing code predates a rule, the debt is
-recorded in a capped baseline file under `tests/crucible/`; baseline counts
-may shrink but never grow, and a stale entry is itself a failure. The gate
-catalog and test layering are in [testing-and-gates.md](testing-and-gates.md);
+Code quality and documentation standards are enforced directly by `cargo clippy -D warnings`,
+`cargo doc -D warnings -D missing_docs`, and `cargo test --doc` inside `checks.rust.crucible-*`,
+while license and process-boundary compliance is enforced by `gate_license_boundary.rs`
+(`checks.crucible.phase1.gates.licenseBoundary`) and `checks.crucible.phase6.qemuPatchLicenseLedger`.
+The gate catalog and test layering are in [testing-and-gates.md](testing-and-gates.md);
 crate layering, the unsafe fence, and feature rules are in
 [crate-structure.md](crate-structure.md).
 
-| Standard | Rust test | Nix check | Baseline |
-| --- | --- | --- | --- |
-| Harness lint | `harness_lint.rs`, `harness_lint_annotations.rs` | `checks.crucible.phase1.gates.harnessLint` | `harness-lint-baseline.txt` |
-| Rustdoc bar | `rustdoc_bar.rs` | `checks.crucible.phase1.rustdocBar` | `rustdoc-bar-baseline.txt` |
-| Testing standards | `testing_standards.rs` | `checks.crucible.phase1.testingStandards` | `testing-standards-baseline.txt` |
-| Concurrency, ABI, and oracle tests | `concurrency_abi_oracle_standards.rs` | `checks.crucible.phase1.concurrencyAbiOracleStandards` | |
-| Determinism-core coverage | `determinism_core_coverage.rs` | `checks.crucible.phase1.determinismCoreCoverage` | |
-| Engineering hygiene | `engineering_hygiene.rs` | `checks.crucible.phase1.engineeringHygiene` | `engineering-hygiene-baseline.txt` |
-| Documentation hygiene | `documentation_hygiene.rs`, `gate_catalog.rs` | `checks.crucible.phase1.documentationHygiene`, `checks.crucible.phase1.gateCatalog` | |
-| Determinism review | `determinism_review.rs` | `checks.crucible.phase1.determinismReview` | |
-| License boundary | `gate_license_boundary.rs` | `checks.crucible.phase1.gates.licenseBoundary` | |
+| Standard | Enforcer | Nix check |
+| --- | --- | --- |
+| Rust lints & rustdoc | `cargo clippy -D warnings`, `cargo doc -D warnings -D missing_docs` | `checks.rust.crucible-{controller,qemu-plugin,guest}` |
+| License boundary | `gate_license_boundary.rs` | `checks.crucible.phase1.gates.licenseBoundary` |
+| QEMU patch license ledger | `phase6-qemu-patch-license-ledger.nix` | `checks.crucible.phase6.qemuPatchLicenseLedger` |
+| ABI conformance | `gate_abi_conformance` targets | `checks.crucible.phase2.gates.abiConformance` |
 
 ## Rustdoc bar
 

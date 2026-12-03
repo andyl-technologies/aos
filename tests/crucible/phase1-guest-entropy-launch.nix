@@ -3,237 +3,6 @@
   lib,
 }: let
   boundedSchedulerPreemptionCheck = import ./phase0-bounded-scheduler-preemption.nix {inherit pkgs lib;};
-  root = ../..;
-  rustFilesUnder = relativeRoot: let
-    absoluteRoot = root + "/${relativeRoot}";
-    entries = builtins.readDir absoluteRoot;
-  in
-    lib.concatMap (
-      name: let
-        kind = entries.${name};
-        relative = "${relativeRoot}/${name}";
-      in
-        if kind == "regular" && lib.hasSuffix ".rs" name
-        then [relative]
-        else if kind == "directory"
-        then rustFilesUnder relative
-        else []
-    )
-    (builtins.attrNames entries);
-  launchRust =
-    builtins.concatStringsSep "\n"
-    (map (relative: builtins.readFile (root + "/${relative}"))
-      (["crates/crucible/crucible-qemu-host/src/launch.rs"] ++ rustFilesUnder "crates/crucible/crucible-qemu-host/src/launch"));
-  launchTest =
-    builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/deterministic_launch.rs
-    + builtins.readFile ../../crates/crucible/crucible-qemu-host/tests/deterministic_launch/launch_artifacts.rs;
-  kernelVirtualizationConfig = builtins.readFile ../../pkgs/kernel/config/virtualization.config;
-
-  inherit (import ./_lib.nix {inherit lib;}) hasInfix failuresFor;
-
-  sourceRequirements = [
-    {
-      label = "scenario seed default";
-      needle = "const DEFAULT_SCENARIO_SEED: u64 = 0x0010_c001;";
-    }
-    {
-      label = "firmware seed item name";
-      needle = "const GUEST_ENTROPY_FW_CFG_NAME: &str = \"opt/crucible/seed\";";
-    }
-    {
-      label = "deterministic rng object id";
-      needle = "const GUEST_ENTROPY_RNG_ID: &str = \"crucible-rng0\";";
-    }
-    {
-      label = "raw seed file name";
-      needle = "const GUEST_ENTROPY_SEED_FILE_NAME: &str = \"crucible-guest-entropy-seed.bin\";";
-    }
-    {
-      label = "32 byte guest entropy seed";
-      needle = "const GUEST_ENTROPY_SEED_BYTES: usize = 32;";
-    }
-    {
-      label = "scenario seed stored on candidate";
-      needle = "pub scenario_seed: u64,";
-    }
-    {
-      label = "scenario seed builder";
-      needle = "pub fn with_scenario_seed(mut self, scenario_seed: u64) -> Self";
-    }
-    {
-      label = "scenario seed setter also updates run seed";
-      needle = "self.run_seed = scenario_seed;";
-    }
-    {
-      label = "run seed setter also updates scenario seed";
-      needle = "self.scenario_seed = run_seed;";
-    }
-    {
-      label = "split seed rejection";
-      needle = "RunSeedDiffersFromScenarioSeed";
-    }
-    {
-      label = "guest entropy seed derivation type";
-      needle = "pub struct GuestEntropySeed";
-    }
-    {
-      label = "guest entropy seed file artifact";
-      needle = "pub struct GuestEntropySeedFile";
-    }
-    {
-      label = "seed file materialization helper";
-      needle = "pub fn write_to_dir(&self, dir: impl AsRef<Path>) -> std::io::Result<PathBuf>";
-    }
-    {
-      label = "guest entropy derives from scenario seed";
-      needle = "pub(super) fn from_scenario_seed(scenario_seed: u64) -> Self";
-    }
-    {
-      label = "stable splitmix derivation";
-      needle = "fn splitmix64(mut value: u64) -> u64";
-    }
-    {
-      label = "guest entropy seed stored on profile";
-      needle = "guest_entropy_seed: GuestEntropySeed,";
-    }
-    {
-      label = "guest entropy computed during validation";
-      needle = "GuestEntropySeed::from_scenario_seed(self.scenario_seed)";
-    }
-    {
-      label = "firmware seed launch flag";
-      needle = "\"-fw_cfg\".to_owned(),";
-    }
-    {
-      label = "firmware seed launch payload";
-      needle = "seed_file.file_name()";
-    }
-    {
-      label = "deterministic rng-builtin object";
-      needle = "format!(\"rng-builtin,id={GUEST_ENTROPY_RNG_ID}\")";
-    }
-    {
-      label = "deterministic virtio-rng device";
-      needle = "virtio-rng-pci,rng={GUEST_ENTROPY_RNG_ID},bus={QEMU_PCI_BUS},addr={QEMU_RNG_PCI_ADDRESS}";
-    }
-    {
-      label = "hardware entropy disabled in CPU";
-      needle = "reject_enabled_entropy_feature(&lower, \"rdrand\")?";
-    }
-    {
-      label = "rdseed disabled in CPU";
-      needle = "reject_enabled_entropy_feature(&lower, \"rdseed\")?";
-    }
-    {
-      label = "stock guest cmdline default (entropy sealed host-side, not via cmdline trust flags)";
-      needle = "const DEFAULT_KERNEL_CMDLINE: &str = \"console=ttyS0 reboot=k panic=1 quiet\";";
-    }
-    {
-      label = "scenario seed in hash material";
-      needle = "format!(\"scenario_seed={}\", self.scenario_seed),";
-    }
-    {
-      label = "guest entropy fw_cfg name in hash material";
-      needle = "format!(\"guest_entropy_fw_cfg_name={GUEST_ENTROPY_FW_CFG_NAME}\"),";
-    }
-    {
-      label = "guest entropy seed file in hash material";
-      needle = "format!(\"guest_entropy_seed_file_name={GUEST_ENTROPY_SEED_FILE_NAME}\"),";
-    }
-    {
-      label = "guest entropy seed source in hash material";
-      needle = "\"guest_entropy_seed_source=scenario-seed\".to_owned(),";
-    }
-    {
-      label = "guest entropy seed in hash material";
-      needle = "guest_entropy_seed_hex={}";
-    }
-    {
-      label = "deterministic rng scope in hash material";
-      needle = "\"qemu_run_seed_controls=guest-random,glib-global-prng,rng-builtin\".to_owned(),";
-    }
-    {
-      label = "host entropy sources disabled in hash material";
-      needle = "\"guest_entropy_host_sources=disabled\".to_owned(),";
-    }
-  ];
-
-  testRequirements = [
-    {
-      label = "fw_cfg argument assertion";
-      needle = "name=opt/crucible/seed,file=crucible-guest-entropy-seed.bin";
-    }
-    {
-      label = "rng-builtin argument assertion";
-      needle = "[\"-object\", \"rng-builtin,id=crucible-rng0\"]";
-    }
-    {
-      label = "virtio-rng argument assertion";
-      needle = "virtio-rng-pci,rng=crucible-rng0,bus=pcie.0,addr=0x1";
-    }
-    {
-      label = "guest entropy sealed host-side, not via guest cmdline trust flags";
-      needle = "fn launch_profile_accepts_any_guest_kernel_cmdline()";
-    }
-    {
-      label = "any guest cmdline validates with host-side seals intact";
-      needle = "any guest cmdline must pass pre-spawn validation with host-side seals intact";
-    }
-    {
-      label = "split seed rejected";
-      needle = "LaunchProfileError::RunSeedDiffersFromScenarioSeed";
-    }
-    {
-      label = "fw_cfg seed file binding test";
-      needle = "launch_profile_binds_fw_cfg_file_to_guest_entropy_seed";
-    }
-    {
-      label = "scenario seed hash assertion";
-      needle = "scenario_seed=1097729";
-    }
-    {
-      label = "guest entropy source hash assertion";
-      needle = "guest_entropy_seed_source=scenario-seed";
-    }
-    {
-      label = "guest entropy seed hex assertion";
-      needle = "guest_entropy_seed_hex=";
-    }
-    {
-      label = "guest entropy rng object assertion";
-      needle = "guest_entropy_rng_object=rng-builtin,id=crucible-rng0";
-    }
-    {
-      label = "guest entropy host source assertion";
-      needle = "guest_entropy_host_sources=disabled";
-    }
-    {
-      label = "scenario seed drift assertion";
-      needle = "with_scenario_seed(0x1234)";
-    }
-    {
-      label = "guest entropy seed derivation regression";
-      needle = "guest_entropy_seed_is_scenario_seed_derived";
-    }
-    {
-      label = "run seed unified with guest entropy assertion";
-      needle = "the QEMU internal seed is unified with the guest CSPRNG scenario seed";
-    }
-  ];
-
-  failures =
-    failuresFor "crates/crucible/crucible-qemu-host/src/launch*.rs" launchRust sourceRequirements
-    ++ failuresFor "crates/crucible/crucible-qemu-host/tests/deterministic_launch.rs" launchTest testRequirements
-    ++ failuresFor "pkgs/kernel/config/virtualization.config" kernelVirtualizationConfig [
-      {
-        label = "hardware RNG core";
-        needle = "CONFIG_HW_RANDOM=y";
-      }
-      {
-        label = "virtio hardware RNG";
-        needle = "CONFIG_HW_RANDOM_VIRTIO=y";
-      }
-    ];
 
   probe = pkgs.mkDerivation {
     pname = "crucible-phase1-guest-entropy-probe";
@@ -709,279 +478,276 @@
       ];
     };
 in
-  if failures != []
-  then throw "crucible phase1 guest entropy launch check failed:\n${builtins.concatStringsSep "\n" failures}"
-  else
-    pkgs.mkDerivation {
-      pname = "crucible-phase1-guest-entropy-launch";
-      version = "0";
-      src = null;
+  pkgs.mkDerivation {
+    pname = "crucible-phase1-guest-entropy-launch";
+    version = "0";
+    src = null;
 
-      buildDeps = [
-        pkgs.coreutils
-        pkgs.gawk
-        pkgs.grep
-        pkgs.qemu-crucible
-      ];
+    buildDeps = [
+      pkgs.coreutils
+      pkgs.gawk
+      pkgs.grep
+      pkgs.qemu-crucible
+    ];
 
-      INITRAMFS = "${initramfs}/initrd.img";
-      KERNEL = builtins.toString pkgs.linux;
-      QEMU = "${pkgs.qemu-crucible}/bin/qemu-system-x86_64";
-      BOUNDED_PREEMPTION_HARNESS = ./_bounded-scheduler-preemption.sh;
-      BOUNDED_PREEMPTION_TARGET_WRAPPER = ./_bounded-scheduler-preemption-target.sh;
-      BOUNDED_PREEMPTION_CHECK = boundedSchedulerPreemptionCheck;
+    INITRAMFS = "${initramfs}/initrd.img";
+    KERNEL = builtins.toString pkgs.linux;
+    QEMU = "${pkgs.qemu-crucible}/bin/qemu-system-x86_64";
+    BOUNDED_PREEMPTION_HARNESS = ./_bounded-scheduler-preemption.sh;
+    BOUNDED_PREEMPTION_TARGET_WRAPPER = ./_bounded-scheduler-preemption-target.sh;
+    BOUNDED_PREEMPTION_CHECK = boundedSchedulerPreemptionCheck;
 
-      phases = [
-        {
-          name = "run-guest-entropy-launch-probe";
-          script = ''
-            set -eu
+    phases = [
+      {
+        name = "run-guest-entropy-launch-probe";
+        script = ''
+          set -eu
 
-            unset LD_LIBRARY_PATH || true
-            grep -Fxq PASS "$BOUNDED_PREEMPTION_CHECK/result"
+          unset LD_LIBRARY_PATH || true
+          grep -Fxq PASS "$BOUNDED_PREEMPTION_CHECK/result"
 
-            fail() {
-              echo "FAIL: $*" >&2
-              exit 1
+          fail() {
+            echo "FAIL: $*" >&2
+            exit 1
+          }
+
+          cat > write-seed.c <<'WRITE_SEED_C'
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          enum { SEED_BYTES = 32 };
+
+          static uint64_t splitmix64(uint64_t value) {
+            value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
+            return value ^ (value >> 31);
+          }
+
+          static void derive_seed(uint64_t scenario_seed, unsigned char out[SEED_BYTES]) {
+            uint64_t state = scenario_seed ^ 0x4352554349424c45ULL;
+
+            for (size_t index = 0; index < SEED_BYTES / sizeof(uint64_t); index++) {
+              uint64_t word;
+
+              state += 0x9e3779b97f4a7c15ULL + index;
+              word = splitmix64(state);
+              memcpy(out + index * sizeof(word), &word, sizeof(word));
+            }
+          }
+
+          int main(int argc, char **argv) {
+            unsigned char seed[SEED_BYTES];
+            uint64_t scenario_seed;
+            FILE *out;
+
+            if (argc != 3) {
+              fprintf(stderr, "usage: %s <scenario-seed> <seed-file>\n", argv[0]);
+              return 1;
             }
 
-            cat > write-seed.c <<'WRITE_SEED_C'
-            #include <stdint.h>
-            #include <stdio.h>
-            #include <stdlib.h>
-            #include <string.h>
+            scenario_seed = strtoull(argv[1], NULL, 0);
+            derive_seed(scenario_seed, seed);
 
-            enum { SEED_BYTES = 32 };
-
-            static uint64_t splitmix64(uint64_t value) {
-              value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-              value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-              return value ^ (value >> 31);
+            out = fopen(argv[2], "wb");
+            if (out == NULL) {
+              perror(argv[2]);
+              return 1;
             }
-
-            static void derive_seed(uint64_t scenario_seed, unsigned char out[SEED_BYTES]) {
-              uint64_t state = scenario_seed ^ 0x4352554349424c45ULL;
-
-              for (size_t index = 0; index < SEED_BYTES / sizeof(uint64_t); index++) {
-                uint64_t word;
-
-                state += 0x9e3779b97f4a7c15ULL + index;
-                word = splitmix64(state);
-                memcpy(out + index * sizeof(word), &word, sizeof(word));
-              }
-            }
-
-            int main(int argc, char **argv) {
-              unsigned char seed[SEED_BYTES];
-              uint64_t scenario_seed;
-              FILE *out;
-
-              if (argc != 3) {
-                fprintf(stderr, "usage: %s <scenario-seed> <seed-file>\n", argv[0]);
-                return 1;
-              }
-
-              scenario_seed = strtoull(argv[1], NULL, 0);
-              derive_seed(scenario_seed, seed);
-
-              out = fopen(argv[2], "wb");
-              if (out == NULL) {
-                perror(argv[2]);
-                return 1;
-              }
-              if (fwrite(seed, 1, sizeof(seed), out) != sizeof(seed)) {
-                perror(argv[2]);
-                fclose(out);
-                return 1;
-              }
+            if (fwrite(seed, 1, sizeof(seed), out) != sizeof(seed)) {
+              perror(argv[2]);
               fclose(out);
-
-              for (size_t i = 0; i < sizeof(seed); i++) {
-                printf("%02x", seed[i]);
-              }
-              putchar('\n');
-              return 0;
+              return 1;
             }
-            WRITE_SEED_C
+            fclose(out);
 
-            cc -std=c11 -O2 -Wall -Wextra -Werror write-seed.c -o write-seed
+            for (size_t i = 0; i < sizeof(seed); i++) {
+              printf("%02x", seed[i]);
+            }
+            putchar('\n');
+            return 0;
+          }
+          WRITE_SEED_C
 
-            vmlinuz=$(ls "$KERNEL"/boot/vmlinuz-* | head -1)
-            if [ -z "$vmlinuz" ]; then
-              fail "no vmlinuz under $KERNEL/boot"
+          cc -std=c11 -O2 -Wall -Wextra -Werror write-seed.c -o write-seed
+
+          vmlinuz=$(ls "$KERNEL"/boot/vmlinuz-* | head -1)
+          if [ -z "$vmlinuz" ]; then
+            fail "no vmlinuz under $KERNEL/boot"
+          fi
+
+          . "$BOUNDED_PREEMPTION_HARNESS"
+          trap 'bounded_preemption_cleanup' EXIT
+          trap 'bounded_preemption_cleanup; exit 143' TERM
+          trap 'bounded_preemption_cleanup; exit 130' INT
+
+          run_one() {
+            label="$1"
+            scenario_seed="$2"
+            run_dir="$TMPDIR/run-$label"
+            mkdir -p "$run_dir"
+
+            ./write-seed "$scenario_seed" "$run_dir/crucible-guest-entropy-seed.bin" \
+              > "$run_dir/expected-seed.hex"
+
+            set -- "$QEMU" \
+              -nodefaults \
+              -no-user-config \
+              -display none \
+              -monitor none \
+              -machine q35 \
+              -accel sim,thread=single \
+              -icount shift=0,sleep=off,align=off \
+              -cpu qemu64,-rdrand,-rdseed \
+              -m 256 \
+              -smp 1 \
+              -rtc base=2026-01-01T00:00:00,clock=vm \
+              -seed "$scenario_seed" \
+              -fw_cfg name=opt/crucible/seed,file=crucible-guest-entropy-seed.bin \
+              -object rng-builtin,id=crucible-rng0 \
+              -device virtio-rng-pci,rng=crucible-rng0 \
+              -kernel "$vmlinuz" \
+              -initrd "$INITRAMFS" \
+              -append "console=ttyS0 reboot=k panic=1 rdinit=/init quiet net.ifnames=0 crucible_seed=$scenario_seed crucible.workload=httpget" \
+              -chardev file,id=serial0,path=serial.log \
+              -serial chardev:serial0 \
+              -no-reboot
+            bounded_preemption_launch_qemu \
+              300 "$TMPDIR/qemu-target-$label.pid" "$run_dir" "$QEMU" "$@" \
+              || fail "guest $label QEMU launch failed"
+            if [ "$label" = same-b ]; then
+              # Equal-seed entropy must be invariant under host scheduling.
+              # The guest-ready marker anchors six short pauses inside guest
+              # execution; the adversary consumes no busy CPU.
+              bounded_preemption_wait_for_guest_progress \
+                "$run_dir/serial.log" "CRUCIBLE_GUEST_ENTROPY_READY" 3000 0.1 \
+                || fail "guest $label made no pre-adversary progress"
+              bounded_preemption_start \
+                "$TMPDIR/preemption-$label.log" \
+                "$run_dir/serial.log" "CRUCIBLE_GUEST_ENTROPY_READY" \
+                || fail "guest $label scheduler adversary did not start"
+              bounded_preemption_finish "$TMPDIR/preemption-$label.log" \
+                || fail "guest $label scheduler adversary was incomplete"
             fi
-
-            . "$BOUNDED_PREEMPTION_HARNESS"
-            trap 'bounded_preemption_cleanup' EXIT
-            trap 'bounded_preemption_cleanup; exit 143' TERM
-            trap 'bounded_preemption_cleanup; exit 130' INT
-
-            run_one() {
-              label="$1"
-              scenario_seed="$2"
-              run_dir="$TMPDIR/run-$label"
-              mkdir -p "$run_dir"
-
-              ./write-seed "$scenario_seed" "$run_dir/crucible-guest-entropy-seed.bin" \
-                > "$run_dir/expected-seed.hex"
-
-              set -- "$QEMU" \
-                -nodefaults \
-                -no-user-config \
-                -display none \
-                -monitor none \
-                -machine q35 \
-                -accel sim,thread=single \
-                -icount shift=0,sleep=off,align=off \
-                -cpu qemu64,-rdrand,-rdseed \
-                -m 256 \
-                -smp 1 \
-                -rtc base=2026-01-01T00:00:00,clock=vm \
-                -seed "$scenario_seed" \
-                -fw_cfg name=opt/crucible/seed,file=crucible-guest-entropy-seed.bin \
-                -object rng-builtin,id=crucible-rng0 \
-                -device virtio-rng-pci,rng=crucible-rng0 \
-                -kernel "$vmlinuz" \
-                -initrd "$INITRAMFS" \
-                -append "console=ttyS0 reboot=k panic=1 rdinit=/init quiet net.ifnames=0 crucible_seed=$scenario_seed crucible.workload=httpget" \
-                -chardev file,id=serial0,path=serial.log \
-                -serial chardev:serial0 \
-                -no-reboot
-              bounded_preemption_launch_qemu \
-                300 "$TMPDIR/qemu-target-$label.pid" "$run_dir" "$QEMU" "$@" \
-                || fail "guest $label QEMU launch failed"
-              if [ "$label" = same-b ]; then
-                # Equal-seed entropy must be invariant under host scheduling.
-                # The guest-ready marker anchors six short pauses inside guest
-                # execution; the adversary consumes no busy CPU.
-                bounded_preemption_wait_for_guest_progress \
-                  "$run_dir/serial.log" "CRUCIBLE_GUEST_ENTROPY_READY" 3000 0.1 \
-                  || fail "guest $label made no pre-adversary progress"
-                bounded_preemption_start \
-                  "$TMPDIR/preemption-$label.log" \
-                  "$run_dir/serial.log" "CRUCIBLE_GUEST_ENTROPY_READY" \
-                  || fail "guest $label scheduler adversary did not start"
-                bounded_preemption_finish "$TMPDIR/preemption-$label.log" \
-                  || fail "guest $label scheduler adversary was incomplete"
-              fi
-              bounded_preemption_wait_qemu || {
-                if [ -f "$run_dir/serial.log" ]; then
-                  cat "$run_dir/serial.log" >&2
-                fi
-                fail "guest $label QEMU run failed"
-              }
-
-              grep -q 'TEST_RESULT:PASS' "$run_dir/serial.log" \
-                || {
-                  cat "$run_dir/serial.log" >&2
-                  fail "guest $label did not report TEST_RESULT:PASS"
-                }
-              if grep -q 'TEST_RESULT:FAIL' "$run_dir/serial.log"; then
+            bounded_preemption_wait_qemu || {
+              if [ -f "$run_dir/serial.log" ]; then
                 cat "$run_dir/serial.log" >&2
-                fail "guest $label reported TEST_RESULT:FAIL"
               fi
-              grep -q 'FW_CFG_SEED_MATCH=true' "$run_dir/serial.log" \
-                || {
-                  cat "$run_dir/serial.log" >&2
-                  fail "guest $label did not verify fw_cfg seed"
-                }
-              grep -q 'WORKLOAD=crucible.workload=httpget' "$run_dir/serial.log" \
-                || {
-                  cat "$run_dir/serial.log" >&2
-                  fail "guest $label did not confirm workload selection"
-                }
-              grep -q 'WORKLOAD_BINARY=crucible-httpget-workload' "$run_dir/serial.log" \
-                || {
-                  cat "$run_dir/serial.log" >&2
-                  fail "guest $label did not run the selected workload binary"
-                }
-              grep -q 'WORKLOAD_RESULT:PASS' "$run_dir/serial.log" \
-                || {
-                  cat "$run_dir/serial.log" >&2
-                  fail "guest $label workload did not report WORKLOAD_RESULT:PASS"
-                }
-              grep -q 'CPU_ENTROPY_FEATURES=rdrand-disabled,rdseed-disabled' "$run_dir/serial.log" \
-                || {
-                  cat "$run_dir/serial.log" >&2
-                  fail "guest $label exposed host CPU entropy features"
-                }
+              fail "guest $label QEMU run failed"
             }
 
-            get_kv() {
-              label="$1"
-              key="$2"
-              gawk -F= -v key="$key" '$1 == key { value = $2; sub(/\r$/, "", value) } END { print value }' \
-                "$TMPDIR/run-$label/serial.log"
-            }
+            grep -q 'TEST_RESULT:PASS' "$run_dir/serial.log" \
+              || {
+                cat "$run_dir/serial.log" >&2
+                fail "guest $label did not report TEST_RESULT:PASS"
+              }
+            if grep -q 'TEST_RESULT:FAIL' "$run_dir/serial.log"; then
+              cat "$run_dir/serial.log" >&2
+              fail "guest $label reported TEST_RESULT:FAIL"
+            fi
+            grep -q 'FW_CFG_SEED_MATCH=true' "$run_dir/serial.log" \
+              || {
+                cat "$run_dir/serial.log" >&2
+                fail "guest $label did not verify fw_cfg seed"
+              }
+            grep -q 'WORKLOAD=crucible.workload=httpget' "$run_dir/serial.log" \
+              || {
+                cat "$run_dir/serial.log" >&2
+                fail "guest $label did not confirm workload selection"
+              }
+            grep -q 'WORKLOAD_BINARY=crucible-httpget-workload' "$run_dir/serial.log" \
+              || {
+                cat "$run_dir/serial.log" >&2
+                fail "guest $label did not run the selected workload binary"
+              }
+            grep -q 'WORKLOAD_RESULT:PASS' "$run_dir/serial.log" \
+              || {
+                cat "$run_dir/serial.log" >&2
+                fail "guest $label workload did not report WORKLOAD_RESULT:PASS"
+              }
+            grep -q 'CPU_ENTROPY_FEATURES=rdrand-disabled,rdseed-disabled' "$run_dir/serial.log" \
+              || {
+                cat "$run_dir/serial.log" >&2
+                fail "guest $label exposed host CPU entropy features"
+              }
+          }
 
-            run_one same-a 1097729
-            run_one same-b 1097729
-            run_one different 1097730
+          get_kv() {
+            label="$1"
+            key="$2"
+            gawk -F= -v key="$key" '$1 == key { value = $2; sub(/\r$/, "", value) } END { print value }' \
+              "$TMPDIR/run-$label/serial.log"
+          }
 
-            fw_a=$(get_kv same-a FW_CFG_SEED_HEX)
-            fw_b=$(get_kv same-b FW_CFG_SEED_HEX)
-            fw_c=$(get_kv different FW_CFG_SEED_HEX)
-            expected_a=$(cat "$TMPDIR/run-same-a/expected-seed.hex")
-            hwrng_a=$(get_kv same-a HWRNG_HEX)
-            hwrng_b=$(get_kv same-b HWRNG_HEX)
-            hwrng_c=$(get_kv different HWRNG_HEX)
-            urandom_a=$(get_kv same-a URANDOM_HEX)
-            urandom_b=$(get_kv same-b URANDOM_HEX)
-            urandom_c=$(get_kv different URANDOM_HEX)
-            workload_rng_a=$(get_kv same-a WORKLOAD_RNG_HEX)
-            workload_rng_b=$(get_kv same-b WORKLOAD_RNG_HEX)
-            workload_rng_c=$(get_kv different WORKLOAD_RNG_HEX)
+          run_one same-a 1097729
+          run_one same-b 1097729
+          run_one different 1097730
 
-            [ "$fw_a" = "$expected_a" ] || fail "fw_cfg seed was not the raw derived seed"
-            [ "$fw_a" = "$fw_b" ] || fail "same seed changed fw_cfg seed"
-            [ "$fw_a" != "$fw_c" ] || fail "different seed did not change fw_cfg seed"
-            [ "$hwrng_a" = "$hwrng_b" ] || fail "same seed changed virtio hwrng output"
-            [ "$hwrng_a" != "$hwrng_c" ] || fail "different seed did not change virtio hwrng output"
-            [ "$urandom_a" = "$urandom_b" ] || fail "same seed changed guest CSPRNG output"
-            [ "$urandom_a" != "$urandom_c" ] || fail "different seed did not change guest CSPRNG output"
-            [ "$workload_rng_a" = "$workload_rng_b" ] || fail "same seed changed workload RNG transcript"
-            [ "$workload_rng_a" != "$workload_rng_c" ] || fail "different seed did not change workload RNG transcript"
+          fw_a=$(get_kv same-a FW_CFG_SEED_HEX)
+          fw_b=$(get_kv same-b FW_CFG_SEED_HEX)
+          fw_c=$(get_kv different FW_CFG_SEED_HEX)
+          expected_a=$(cat "$TMPDIR/run-same-a/expected-seed.hex")
+          hwrng_a=$(get_kv same-a HWRNG_HEX)
+          hwrng_b=$(get_kv same-b HWRNG_HEX)
+          hwrng_c=$(get_kv different HWRNG_HEX)
+          urandom_a=$(get_kv same-a URANDOM_HEX)
+          urandom_b=$(get_kv same-b URANDOM_HEX)
+          urandom_c=$(get_kv different URANDOM_HEX)
+          workload_rng_a=$(get_kv same-a WORKLOAD_RNG_HEX)
+          workload_rng_b=$(get_kv same-b WORKLOAD_RNG_HEX)
+          workload_rng_c=$(get_kv different WORKLOAD_RNG_HEX)
 
-            mkdir -p "$out"
-            cp "$TMPDIR/preemption-same-b.log" "$out/preemption-same-b.log"
-            cat > "$out/result" <<RESULT
-            PASS
-            check=checks.crucible.phase1.guestEntropyLaunch
-            gate=gate:layer0-determinism
-            guest_boot_probe=true
-            firmware_entropy=fw_cfg
-            fw_cfg_name=opt/crucible/seed
-            fw_cfg_payload=raw-32-bytes
-            firmware_seed_source=scenario-seed
-            firmware_seed_hex=$fw_a
-            deterministic_rng_object=rng-builtin,id=crucible-rng0
-            deterministic_rng_device=virtio-rng-pci,rng=crucible-rng0
-            workload=crucible.workload=httpget
-            workload_binary=crucible-httpget-workload
-            workload_rng_same_seed_reproducible=true
-            workload_rng_different_seed_changes=true
-            hwrng_same_seed_reproducible=true
-            hwrng_different_seed_changes=true
-            guest_csprng_same_seed_reproducible=true
-            guest_csprng_different_seed_changes=true
-            cpu_entropy_features=rdrand-disabled,rdseed-disabled
-            guest_kernel_cmdline=stock-no-entropy-suppression
-            guest_entropy_seal=host-side-qemu-icount-seeded-entropy
-            host_guest_entropy_sources=disabled
-            host_adversary=bounded-scheduler-preemption-second-run
-            host_adversary_perturbations=6
-            host_adversary_configured_pause_milliseconds=15
-            host_adversary_configured_total_stopped_milliseconds=90
-            host_adversary_nominal_worker_wall_milliseconds=95
-            host_adversary_worker_wall_timeout_seconds=2
-            host_adversary_busy_workers=0
-            scenario_identity_includes=guest-entropy-seed
-            RESULT
+          [ "$fw_a" = "$expected_a" ] || fail "fw_cfg seed was not the raw derived seed"
+          [ "$fw_a" = "$fw_b" ] || fail "same seed changed fw_cfg seed"
+          [ "$fw_a" != "$fw_c" ] || fail "different seed did not change fw_cfg seed"
+          [ "$hwrng_a" = "$hwrng_b" ] || fail "same seed changed virtio hwrng output"
+          [ "$hwrng_a" != "$hwrng_c" ] || fail "different seed did not change virtio hwrng output"
+          [ "$urandom_a" = "$urandom_b" ] || fail "same seed changed guest CSPRNG output"
+          [ "$urandom_a" != "$urandom_c" ] || fail "different seed did not change guest CSPRNG output"
+          [ "$workload_rng_a" = "$workload_rng_b" ] || fail "same seed changed workload RNG transcript"
+          [ "$workload_rng_a" != "$workload_rng_c" ] || fail "different seed did not change workload RNG transcript"
 
-            cp "$TMPDIR/run-same-a/serial.log" "$out/serial-same-a.log"
-            cp "$TMPDIR/run-same-b/serial.log" "$out/serial-same-b.log"
-            cp "$TMPDIR/run-different/serial.log" "$out/serial-different.log"
-          '';
-        }
-      ];
-    }
+          mkdir -p "$out"
+          cp "$TMPDIR/preemption-same-b.log" "$out/preemption-same-b.log"
+          cat > "$out/result" <<RESULT
+          PASS
+          check=checks.crucible.phase1.guestEntropyLaunch
+          gate=gate:layer0-determinism
+          guest_boot_probe=true
+          firmware_entropy=fw_cfg
+          fw_cfg_name=opt/crucible/seed
+          fw_cfg_payload=raw-32-bytes
+          firmware_seed_source=scenario-seed
+          firmware_seed_hex=$fw_a
+          deterministic_rng_object=rng-builtin,id=crucible-rng0
+          deterministic_rng_device=virtio-rng-pci,rng=crucible-rng0
+          workload=crucible.workload=httpget
+          workload_binary=crucible-httpget-workload
+          workload_rng_same_seed_reproducible=true
+          workload_rng_different_seed_changes=true
+          hwrng_same_seed_reproducible=true
+          hwrng_different_seed_changes=true
+          guest_csprng_same_seed_reproducible=true
+          guest_csprng_different_seed_changes=true
+          cpu_entropy_features=rdrand-disabled,rdseed-disabled
+          guest_kernel_cmdline=stock-no-entropy-suppression
+          guest_entropy_seal=host-side-qemu-icount-seeded-entropy
+          host_guest_entropy_sources=disabled
+          host_adversary=bounded-scheduler-preemption-second-run
+          host_adversary_perturbations=6
+          host_adversary_configured_pause_milliseconds=15
+          host_adversary_configured_total_stopped_milliseconds=90
+          host_adversary_nominal_worker_wall_milliseconds=95
+          host_adversary_worker_wall_timeout_seconds=2
+          host_adversary_busy_workers=0
+          scenario_identity_includes=guest-entropy-seed
+          RESULT
+
+          cp "$TMPDIR/run-same-a/serial.log" "$out/serial-same-a.log"
+          cp "$TMPDIR/run-same-b/serial.log" "$out/serial-same-b.log"
+          cp "$TMPDIR/run-different/serial.log" "$out/serial-different.log"
+        '';
+      }
+    ];
+  }

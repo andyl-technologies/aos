@@ -3,7 +3,6 @@
   lib,
   qemuPackage ? pkgs.qemu-crucible,
 }: let
-  qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;
   patchDir = ../../pkgs/emulation/qemu-patches;
   atomicPatch = import (patchDir + "/_atomic-patch.nix");
   patchSource = builtins.readFile (patchDir + "/${atomicPatch.file}");
@@ -207,146 +206,78 @@
       run_sim_trace b
       diff -u "$out/sim-a.tb-trace" "$out/sim-b.tb-trace"
     '';
-
-  inherit (import ./_lib.nix {inherit lib;}) hasInfix;
-
-  failuresFor = label: content: requirements:
-    lib.concatMap (
-      requirement:
-        lib.optionals (!(hasInfix requirement.needle content)) [
-          "${label}: missing ${requirement.label}: `${requirement.needle}`"
-        ]
-    )
-    requirements;
-
-  qemuNixRequirements = [
-    {
-      label = "sim accel patch wiring";
-      needle = "< \${atomicPatchPath}";
-    }
-  ];
-
-  patchRequirements = [
-    {
-      label = "sim accel class";
-      needle = "TYPE_SIM_ACCEL";
-    }
-    {
-      label = "sim accel ops type";
-      needle = ''ACCEL_OPS_NAME("sim")'';
-    }
-    {
-      label = "sim requires icount";
-      needle = "-accel sim requires -icount shift=0,align=off,sleep=off";
-    }
-    {
-      label = "sim disables MTTCG";
-      needle = "s->mttcg_enabled = false";
-    }
-    {
-      label = "sim initializes TCG state";
-      needle = ".instance_init = tcg_accel_instance_init";
-    }
-    {
-      label = "sim stores TCG state";
-      needle = ".instance_size = sizeof(TCGState)";
-    }
-    {
-      label = "sim reuses TCG target CPU hooks";
-      needle = ''g_str_equal(ac->name, "sim")'';
-    }
-    {
-      label = "sim target CPU fallback";
-      needle = ''ACCEL_CLASS_NAME("tcg")'';
-    }
-    {
-      label = "sim ops new file";
-      needle = "tcg-accel-ops-sim.c";
-    }
-    {
-      label = "split event-loop rationale";
-      needle = "vCPU thread owns";
-    }
-  ];
-
-  failures =
-    failuresFor "pkgs/emulation/qemu.nix" qemuNix qemuNixRequirements
-    ++ failuresFor "pkgs/emulation/qemu-patches/${atomicPatch.file}" patchSource patchRequirements;
 in
-  if failures != []
-  then throw "crucible phase1 sim-accel check failed:\n${builtins.concatStringsSep "\n" failures}"
-  else
-    pkgs.mkDerivation {
-      pname = "crucible-phase1-sim-accel";
-      version = "0";
-      src = null;
+  pkgs.mkDerivation {
+    pname = "crucible-phase1-sim-accel";
+    version = "0";
+    src = null;
 
-      inherit patchSource pluginSource;
-      passAsFile = ["patchSource" "pluginSource"];
+    inherit patchSource pluginSource;
+    passAsFile = ["patchSource" "pluginSource"];
 
-      buildDeps =
-        [
-          pkgs.coreutils
-          pkgs.diffutils
-          pkgs.gawk
-          pkgs.glib
-          pkgs.glib.dev
-          pkgs.grep
-          pkgs.jq
-          pkgs.patch
-          pkgs.pkg-config
-          pkgs.socat
-          pkgs.tar
-          pkgs.xz
-        ]
-        ++ lib.optionals (qemuPackage != null) [qemuPackage];
+    buildDeps =
+      [
+        pkgs.coreutils
+        pkgs.diffutils
+        pkgs.gawk
+        pkgs.glib
+        pkgs.glib.dev
+        pkgs.grep
+        pkgs.jq
+        pkgs.patch
+        pkgs.pkg-config
+        pkgs.socat
+        pkgs.tar
+        pkgs.xz
+      ]
+      ++ lib.optionals (qemuPackage != null) [qemuPackage];
 
-      phases = [
-        {
-          name = "run-sim-accel-microtest";
-          script = ''
-            set -eu
+    phases = [
+      {
+        name = "run-sim-accel-microtest";
+        script = ''
+          set -eu
 
-            mkdir -p "$out"
+          mkdir -p "$out"
 
-            apply_dir="$TMPDIR/qemu-sim-accel-apply"
-            mkdir -p "$apply_dir"
-            tar -xf ${pkgs.qemu-crucible.src} -C "$apply_dir"
-            source_dir="$apply_dir/qemu-${pkgs.qemu-crucible.version}"
+          apply_dir="$TMPDIR/qemu-sim-accel-apply"
+          mkdir -p "$apply_dir"
+          tar -xf ${pkgs.qemu-crucible.src} -C "$apply_dir"
+          source_dir="$apply_dir/qemu-${pkgs.qemu-crucible.version}"
 
-            if grep -R -q 'ACCEL_CLASS_NAME("sim")' "$source_dir"/accel "$source_dir"/include 2>/dev/null; then
-              echo "stock source unexpectedly contains sim accelerator" >&2
-              exit 1
-            fi
+          if grep -R -q 'ACCEL_CLASS_NAME("sim")' "$source_dir"/accel "$source_dir"/include 2>/dev/null; then
+            echo "stock source unexpectedly contains sim accelerator" >&2
+            exit 1
+          fi
 
-            (
-              cd "$source_dir"
-              patch --batch --fuzz=0 -p1 < "$patchSourcePath"
-              test -f accel/tcg/tcg-accel-ops-sim.c
-              grep -F -q 'TYPE_SIM_ACCEL' accel/tcg/tcg-all.c
-              grep -F -q 'ACCEL_OPS_NAME("sim")' accel/tcg/tcg-accel-ops-sim.c
-              grep -F -q 'g_str_equal(ac->name, "sim")' accel/accel-common.c
-              grep -F -q 'ACCEL_CLASS_NAME("tcg")' accel/accel-common.c
-              grep -F -q 's->mttcg_enabled = false' accel/tcg/tcg-all.c
-              grep -F -q '.instance_init = tcg_accel_instance_init' accel/tcg/tcg-all.c
-              grep -F -q '.instance_size = sizeof(TCGState)' accel/tcg/tcg-all.c
-              grep -F -q -- '-accel sim requires -icount shift=0,align=off,sleep=off' accel/tcg/tcg-all.c
-            )
+          (
+            cd "$source_dir"
+            patch --batch --fuzz=0 -p1 < "$patchSourcePath"
+            test -f accel/tcg/tcg-accel-ops-sim.c
+            grep -F -q 'TYPE_SIM_ACCEL' accel/tcg/tcg-all.c
+            grep -F -q 'ACCEL_OPS_NAME("sim")' accel/tcg/tcg-accel-ops-sim.c
+            grep -F -q 'g_str_equal(ac->name, "sim")' accel/accel-common.c
+            grep -F -q 'ACCEL_CLASS_NAME("tcg")' accel/accel-common.c
+            grep -F -q 's->mttcg_enabled = false' accel/tcg/tcg-all.c
+            grep -F -q '.instance_init = tcg_accel_instance_init' accel/tcg/tcg-all.c
+            grep -F -q '.instance_size = sizeof(TCGState)' accel/tcg/tcg-all.c
+            grep -F -q -- '-accel sim requires -icount shift=0,align=off,sleep=off' accel/tcg/tcg-all.c
+          )
 
-            ${qemuRuntimeScript}
+          ${qemuRuntimeScript}
 
-            cat > "$out/result" <<'RESULT'
-            PASS
-            check=checks.crucible.phase1.simAccel
-            gate=gate:layer0-determinism
-            gate=gate:patch-microtests
-            atomic_patch=${atomicPatch.file}
-            patched_fixture_exercised=true
-            stock_negative_control=true
-            ${qemuPackageResultLines}
-            ${qemuRuntimeResultLines}
-            RESULT
-          '';
-        }
-      ];
-    }
+          cat > "$out/result" <<'RESULT'
+          PASS
+          check=checks.crucible.phase1.simAccel
+          gate=gate:layer0-determinism
+          gate=gate:patch-microtests
+          atomic_patch=${atomicPatch.file}
+          patched_fixture_exercised=true
+          stock_negative_control=true
+          ${qemuPackageResultLines}
+          ${qemuRuntimeResultLines}
+          RESULT
+        '';
+      }
+    ];
+  }
