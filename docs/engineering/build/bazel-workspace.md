@@ -83,9 +83,11 @@ isolates the network namespace and Bazel reuses it.
 - **Plain `nix build` and `--release`**: run strictly offline in a private
   `$TMPDIR` output base with no shared cache and no remote endpoints.
 - **`aos-dev build`**: mounts `/aos-build-cache/bazel` (and, when a local REAPI
-  v2 daemon is listening, `/aos-build-cache/bazel-remote.sock`) into the Nix
-  sandbox and passes `--cache` / `--remote-socket` (plus optional
-  `--remote-exec`) to `launcher.py`.
+  v2 daemon such as `pkgs.aos-reapi-local` started via
+  `aos-dev cache bazel-remote start` is listening,
+  `/aos-build-cache/bazel-remote.sock`) into the Nix sandbox and passes
+  `--cache` / `--remote-socket` (plus optional `--remote-exec`) to
+  `launcher.py`.
 - **`aos-dev bazel <args>` and `bazel-shell.nix`**: `aos-dev bazel` runs a
   bounded persistent Bazel server on the host inside a shadow workspace so edit
   loops stay warm while sharing the exact same local disk cache or REAPI Unix
@@ -118,6 +120,8 @@ license-boundary checks, and full workspace `BUILD.bazel` completeness
 (`crucible`), `aarch64-linux` cross-compilation, static ELF binaries, and
 eBPF CO-RE object/loader builds (`cross-static-ebpf`), Clippy, rustdoc,
 doctests, `tests/` integration tests, and `rust-project.json` export
-(`dev-parity`), and launcher/package/renderer policy tests (`policy`). When
+(`dev-parity`), local REAPI v2 Unix-socket remote cache and execution via
+`aos-reapi-local` (`local-reapi`), and launcher/package/renderer policy tests
+(`policy`). When
 `sharedBazelCacheDir` is configured, `checks.build.bazel.cache` also proves
 cache reuse across separate Nix derivations.

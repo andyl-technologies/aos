@@ -23,7 +23,11 @@ def collect_spec_paths(events: list[dict]) -> list[Path]:
     """Extracts completed `*.rust_analyzer_crate_spec.json` paths from BEP events."""
     named_sets: dict[str, dict] = {}
     roots: list[str] = []
+    local_exec_root: str | None = None
     for event in events:
+        workspace_info = event.get("workspaceInfo")
+        if isinstance(workspace_info, dict) and workspace_info.get("localExecRoot"):
+            local_exec_root = workspace_info["localExecRoot"]
         event_id = event.get("id", {})
         if "namedSet" in event_id:
             named_sets[event_id["namedSet"]["id"]] = event["namedSetOfFiles"]
@@ -46,10 +50,22 @@ def collect_spec_paths(events: list[dict]) -> list[Path]:
         roots.extend(item["id"] for item in files.get("fileSets", []))
         for item in files.get("files", []):
             if item.get("name", "").endswith(".rust_analyzer_crate_spec.json"):
-                uri = urlparse(item["uri"])
-                if uri.scheme != "file" or uri.netloc:
+                uri = urlparse(item.get("uri", ""))
+                if uri.scheme == "file" and not uri.netloc:
+                    specs.add(Path(unquote(uri.path)))
+                elif uri.scheme == "bytestream" and local_exec_root:
+                    parts = list(item.get("pathPrefix", [])) + [item["name"]]
+                    if any(
+                        not p or p.startswith("/") or "\\" in p or ".." in p.split("/")
+                        for p in parts
+                    ):
+                        raise ValueError(f"invalid remote output path in BEP: {parts!r}")
+                    candidate = Path(local_exec_root).joinpath(*parts)
+                    if not candidate.is_file():
+                        raise ValueError(f"remote-cached spec not materialized locally: {candidate}")
+                    specs.add(candidate)
+                else:
                     raise ValueError(f"rust-project export requires a local output URI: {item['uri']!r}")
-                specs.add(Path(unquote(uri.path)))
     return sorted(specs)
 
 

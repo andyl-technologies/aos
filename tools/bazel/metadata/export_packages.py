@@ -23,11 +23,30 @@ def relative_path(value):
     return path
 
 
+def resolve_output_path(item, local_exec_root):
+    """Resolves a BEP file entry to its materialized local output path."""
+    uri = urlparse(item.get("uri", ""))
+    if uri.scheme == "file" and not uri.netloc:
+        return Path(unquote(uri.path))
+    if uri.scheme == "bytestream" and local_exec_root:
+        prefix = [relative_path(part) for part in item.get("pathPrefix", [])]
+        name = relative_path(item.get("name", ""))
+        candidate = Path(local_exec_root).joinpath(*prefix, name)
+        if not candidate.is_file():
+            raise ValueError(f"remote-cached output is not materialized locally: {candidate}")
+        return candidate
+    raise ValueError("package export requires a local Bazel output URI")
+
+
 def completed_manifests(events):
     """Finds manifests reachable from successful requested target output groups."""
     named_sets = {}
     roots = []
+    local_exec_root = None
     for event in events:
+        workspace_info = event.get("workspaceInfo")
+        if isinstance(workspace_info, dict) and workspace_info.get("localExecRoot"):
+            local_exec_root = workspace_info["localExecRoot"]
         if "namedSet" in event.get("id", {}):
             named_sets[event["id"]["namedSet"]["id"]] = event["namedSetOfFiles"]
         if "targetCompleted" in event.get("id", {}):
@@ -48,10 +67,7 @@ def completed_manifests(events):
         roots.extend(item["id"] for item in files.get("fileSets", []))
         for item in files.get("files", []):
             if item.get("name", "").endswith(".aos-package.json"):
-                uri = urlparse(item["uri"])
-                if uri.scheme != "file" or uri.netloc:
-                    raise ValueError("package export requires a local Bazel output URI")
-                manifests.add(Path(unquote(uri.path)))
+                manifests.add(resolve_output_path(item, local_exec_root))
     return sorted(manifests)
 
 

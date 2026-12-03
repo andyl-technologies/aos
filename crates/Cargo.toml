@@ -83,6 +83,7 @@ members = [
     "packages/aos-deployment-format",
     "packages/aos-nix-cache",
     "packages/aos-package-manager",
+    "packages/aos-reapi-local",
 
     "registry/aos-registry-authoring",
     "registry/aos-registry-client",

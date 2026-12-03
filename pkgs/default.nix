@@ -1762,6 +1762,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     "aos-hub-worker-do-e2e"
     "aos-landlock"
     "aos-recovery"
+    "aos-reapi-local"
     "aos-registry-server"
     "aos-credential-delivery-test"
     "aos-release-signer"
