@@ -1144,6 +1144,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-reapi-local"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "h2",
+ "hex",
+ "http",
+ "prost",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "aos-recovery"
 version = "0.1.0"
 dependencies = [

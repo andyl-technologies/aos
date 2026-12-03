@@ -89,6 +89,26 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsuccessful"):
             exporter.completed_manifests(events)
 
+    def test_export_resolves_local_reapi_bytestream_uri(self):
+        manifest = self.root / "bazel-out/k8-fastbuild/bin/example/package.aos-package.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps(self.metadata))
+        events = [
+            {"id": {"workspace": {}}, "workspaceInfo": {"localExecRoot": str(self.root)}},
+            {"id": {"namedSet": {"id": "current"}}, "namedSetOfFiles": {"files": [{
+                "name": "example/package.aos-package.json",
+                "pathPrefix": ["bazel-out", "k8-fastbuild", "bin"],
+                "uri": "bytestream://///build/reapi.sock/blobs/00/10",
+            }]}},
+            {"id": {"targetCompleted": {"label": "//example:package"}}, "completed": {
+                "success": True, "outputGroup": [{"name": "default", "fileSets": [{"id": "current"}]}],
+            }},
+        ]
+        self.assertEqual(exporter.completed_manifests(events), [manifest])
+        events[1]["namedSetOfFiles"]["files"][0]["uri"] = "https://example.invalid/manifest"
+        with self.assertRaisesRegex(ValueError, "local Bazel output URI"):
+            exporter.completed_manifests(events)
+
 
 if __name__ == "__main__":
     unittest.main()

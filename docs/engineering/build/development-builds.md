@@ -49,6 +49,24 @@ the local daemon via `--remote_cache=unix://...`. Pass `--bazel-remote-exec`
 to also enable `--remote_executor=unix://...` with
 `--spawn_strategy=remote,standalone`, or `--no-bazel-remote` to opt out.
 
+AOS ships a source-built local REAPI v2 daemon (`pkgs.aos-reapi-local`,
+`crates/packages/aos-reapi-local`) managed through `aos-dev`:
+
+```sh
+aos-dev cache bazel-remote start            # CAS + ActionCache over Unix socket
+aos-dev cache bazel-remote start --exec     # also enable isolated local Execution
+aos-dev cache bazel-remote status
+aos-dev cache bazel-remote stop
+```
+
+Starting the daemon binds `$AOS_DEV_CACHE_DIR/bazel-remote.sock` so both
+`aos-dev build` and `aos-dev bazel` automatically connect to it. All blobs are
+SHA-256 verified on write and read, and ActionCache lookups verify that every
+referenced output blob still exists in CAS before returning a hit. When
+`--enable-execution` (`--exec`) is active, each action runs in a fresh
+temporary execution root with `env_clear()` so only the environment variables
+declared in the REAPI `Command` are visible.
+
 Plain `nix build`, `aos-dev run <aos|apm|apr>`, and `--release` / `--no-cache`
 pass none of these arguments and request no sandbox mounts, so release and
 qualification builds stay completely offline with canonical derivation

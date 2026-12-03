@@ -1143,6 +1143,181 @@ in
         mkdir -p "$out"
         cp "$TMPDIR/rust-project.json" "$out/rust-project.json"
       '';
+    reapi-workspace = pkgs.mkAosBazelWorkspace {
+      root = ../..;
+      sourceDirectories = [
+        "tools/bazel/toolchains"
+        "tools/bazel/rules"
+        "crates/packages/aos-reapi-local"
+      ];
+      analysisTargets = [
+        "//crates/packages/aos-reapi-local:aos_reapi_local_clippy"
+        "//crates/packages/aos-reapi-local:aos_reapi_local_doc"
+        "//crates/packages/aos-reapi-local:package"
+      ];
+    };
+    reapi-unit-tests = pkgs.mkAosBazelCheck {
+      pname = "aos-bazel-reapi-unit-tests";
+      workspace = reapi-workspace;
+      targets = [
+        "//crates/packages/aos-reapi-local:aos_reapi_local_test"
+        "//crates/packages/aos-reapi-local:aos_reapi_local_doc_test"
+      ];
+    };
+    reapi-lint-and-doc = pkgs.mkAosBazelBuild {
+      pname = "aos-bazel-reapi-lint-and-doc";
+      workspace = reapi-workspace;
+      targets = [
+        "//crates/packages/aos-reapi-local:aos_reapi_local_clippy"
+        "//crates/packages/aos-reapi-local:aos_reapi_local_doc"
+      ];
+    };
+    local-reapi =
+      pkgs.runCommand "aos-bazel-local-reapi-check" {
+        buildDeps = [
+          pkgs.bazel
+          pkgs.openjdk
+          pkgs.python3
+          pkgs.aos-reapi-local
+          reapi-unit-tests
+          reapi-lint-and-doc
+        ];
+      } ''
+        mkdir -p "$TMPDIR/reapi-cache" "$TMPDIR/producer-ws" "$TMPDIR/consumer-ws" "$TMPDIR/exec-ws"
+        cp -a ${workspace.source}/. "$TMPDIR/producer-ws/"
+        cp -a ${workspace.source}/. "$TMPDIR/consumer-ws/"
+        cp -a ${workspace.source}/. "$TMPDIR/exec-ws/"
+        chmod -R u+w "$TMPDIR/producer-ws" "$TMPDIR/consumer-ws" "$TMPDIR/exec-ws"
+        cp ${workspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/producer-ws/MODULE.bazel.lock"
+        cp ${workspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/consumer-ws/MODULE.bazel.lock"
+        cp ${workspace.preparedLock}/MODULE.bazel.lock "$TMPDIR/exec-ws/MODULE.bazel.lock"
+
+        ${pkgs.python3}/bin/python3 - "$TMPDIR/consumer-ws" <<'PY'
+        from pathlib import Path
+        import sys
+
+        root = Path(sys.argv[1]) / "tools/bazel/tests/fixture"
+        for filename, original, replacement in [
+            ("main.rs", "fixture_library::answer()", "fixture_library::answer() + 1"),
+            ("main.cc", "fixture_answer()", "fixture_answer() + 1"),
+        ]:
+            path = root / filename
+            text = path.read_text()
+            if text.count(original) != 1:
+                raise ValueError(f"fixture edit no longer applies: {filename}")
+            path.write_text(text.replace(original, replacement))
+        PY
+
+        sock="$TMPDIR/reapi.sock"
+        ${pkgs.aos-reapi-local}/bin/aos-reapi-local \
+          --socket "$sock" \
+          --cache-dir "$TMPDIR/reapi-cache" \
+          --enable-execution \
+          --jobs 4 \
+          >"$TMPDIR/reapi.log" 2>&1 &
+        reapi_pid=$!
+        trap 'kill "$reapi_pid" 2>/dev/null || true; wait "$reapi_pid" 2>/dev/null || true' EXIT
+
+        for _ in $(seq 1 100); do
+          test -S "$sock" && break
+          kill -0 "$reapi_pid" 2>/dev/null || { cat "$TMPDIR/reapi.log" >&2; exit 1; }
+          sleep 0.05
+        done
+        test -S "$sock"
+
+        run_build() {
+          name="$1"
+          ws="$2"
+          extra_args="$3"
+          out_dir="$TMPDIR/results/$name"
+          mkdir -p "$out_dir/evidence"
+          ${pkgs.python3}/bin/python3 ${../../tools/bazel/launcher.py} \
+            --config ${workspace.configuration} --workspace "$ws" \
+            --output-base "$TMPDIR/out-$name" --nix-sandbox \
+            $extra_args \
+            -- build //tools/bazel/tests/fixture:package \
+            --execution_log_json_file="$out_dir/evidence/execution.json" \
+            --build_event_json_file="$out_dir/evidence/events.json"
+          ${pkgs.python3}/bin/python3 ${../../tools/bazel/metadata/export_packages.py} \
+            --events "$out_dir/evidence/events.json" --output "$out_dir/packages"
+        }
+
+        # 1. Verify remote cache (--remote_cache=unix://...) hit reuse and exact outputs.
+        run_build producer "$TMPDIR/producer-ws" "--remote-socket $sock"
+        run_build consumer "$TMPDIR/consumer-ws" "--remote-socket $sock"
+        run_build uncached "$TMPDIR/consumer-ws" ""
+
+        ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/verify_cache.py} \
+          --producer "$TMPDIR/results/producer" \
+          --consumer "$TMPDIR/results/consumer" \
+          --uncached "$TMPDIR/results/uncached" \
+          --output "$TMPDIR/cache-verify"
+
+        # 2. Verify remote execution (--remote_executor=unix://...) on a fresh CAS.
+        kill "$reapi_pid" 2>/dev/null || true
+        wait "$reapi_pid" 2>/dev/null || true
+        rm -rf "$TMPDIR/reapi-cache-exec" "$sock"
+        mkdir -p "$TMPDIR/reapi-cache-exec"
+
+        ${pkgs.aos-reapi-local}/bin/aos-reapi-local \
+          --socket "$sock" \
+          --cache-dir "$TMPDIR/reapi-cache-exec" \
+          --enable-execution \
+          --jobs 4 \
+          >"$TMPDIR/reapi-exec.log" 2>&1 &
+        reapi_pid=$!
+
+        for _ in $(seq 1 100); do
+          test -S "$sock" && break
+          kill -0 "$reapi_pid" 2>/dev/null || { cat "$TMPDIR/reapi-exec.log" >&2; exit 1; }
+          sleep 0.05
+        done
+        test -S "$sock"
+
+        run_build remote-exec-1 "$TMPDIR/exec-ws" "--remote-socket $sock --remote-exec"
+        run_build remote-exec-2 "$TMPDIR/exec-ws" "--remote-socket $sock --remote-exec"
+
+        ${pkgs.python3}/bin/python3 - \
+          "$TMPDIR/results/remote-exec-1" \
+          "$TMPDIR/results/remote-exec-2" <<'PY'
+        import json
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        def load_events(path: Path) -> list[dict]:
+            text = path.read_text()
+            decoder = json.JSONDecoder()
+            events = []
+            while text.strip():
+                text = text.lstrip()
+                event, length = decoder.raw_decode(text)
+                events.append(event)
+                text = text[length:]
+            return events
+
+        first_dir = Path(sys.argv[1])
+        second_dir = Path(sys.argv[2])
+        first_events = load_events(first_dir / "evidence/execution.json")
+        second_events = load_events(second_dir / "evidence/execution.json")
+
+        remote_runs = [e for e in first_events if e.get("runner") == "remote"]
+        assert remote_runs, f"expected actions executed with runner=remote, got runners={ {e.get('runner') for e in first_events} }"
+
+        second_hits = [e for e in second_events if e.get("cacheHit") and e.get("mnemonic") in {"Rustc", "CppCompile", "CppLink"}]
+        assert second_hits, "expected remote cache hits on second remote-exec build"
+
+        manifests = list((first_dir / "packages").glob("*/manifest.json"))
+        assert len(manifests) == 1, f"expected one fixture package, got {manifests}"
+        pkg_files = manifests[0].parent / "files"
+        for binary in ["bin/rust-fixture", "bin/cpp-fixture"]:
+            out = subprocess.check_output([str(pkg_files / binary)], text=True).strip()
+            assert out == "answer=42", f"unexpected output from {binary}: {out!r}"
+        PY
+
+        mkdir -p "$out"
+        printf 'PASS\n' > "$out/result"
+      '';
     # Verify real first-party Rust crates compile, pass unit tests, install via
     # mkAosBazelPackage, and reuse third-party @aos_crates actions from disk cache.
     workspace-rust =
@@ -1280,7 +1455,7 @@ in
         mkdir -p "$out"
         printf 'PASS\n' > "$out/result"
       '';
-    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web crucible cross-static-ebpf dev-parity policy];} ''
+    all = pkgs.runCommand "aos-bazel-checks" {buildDeps = [runtime unit disk-cache workspace-rust formats-and-boot cli-and-native activation-and-accache hub-and-web crucible cross-static-ebpf dev-parity local-reapi policy];} ''
       mkdir -p "$out"
       printf 'PASS\n' > "$out/result"
     '';

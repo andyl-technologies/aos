@@ -221,7 +221,10 @@ def main():
     if arguments[0] in {"build", "test", "run", "cquery", "aquery"}:
         if options.remote_socket:
             socket_uri = f"unix://{options.remote_socket.resolve()}"
-            remote_flags = [f"--remote_cache={socket_uri}"]
+            remote_flags = [
+                f"--remote_cache={socket_uri}",
+                "--remote_download_outputs=toplevel",
+            ]
             if options.remote_exec:
                 remote_flags.extend([
                     f"--remote_executor={socket_uri}",

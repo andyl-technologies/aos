@@ -597,3 +597,60 @@ grep -Fq -- '--batch -- build //tools/bazel/tests/fixture:package' "$AOS_DEV_TES
   aos_dev_bazel rust-project --output "$scratch/rust-project.json" //crates/core/aos-core:aos_core
 )
 grep -Fq -- "--rust-project-output $scratch/rust-project.json -- //crates/core/aos-core:aos_core" "$AOS_DEV_TEST_BAZEL_ARGS"
+
+# aos-dev cache bazel-remote manages start, status, and stop lifecycle.
+fake_reapi_pkg=$scratch/fake-reapi-pkg
+mkdir -p "$fake_reapi_pkg/bin"
+cat > "$fake_reapi_pkg/bin/aos-reapi-local" <<SH
+#!$BASH
+printf '%s\n' "\$*" > "\$AOS_DEV_TEST_REAPI_ARGS"
+socket=""
+while (( \$# > 0 )); do
+  case \$1 in
+    --socket) socket=\$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+python3 - "\$socket" <<'PY'
+import os, signal, socket, sys, time
+path = sys.argv[1]
+if os.path.exists(path):
+    os.unlink(path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(path)
+srv.listen(1)
+running = True
+def stop(_sig, _frame):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+while running:
+    time.sleep(0.05)
+srv.close()
+if os.path.exists(path):
+    os.unlink(path)
+PY
+SH
+chmod +x "$fake_reapi_pkg/bin/aos-reapi-local"
+
+export AOS_DEV_TEST_REAPI_ARGS=$scratch/reapi-args.log
+(
+  aos_dev_root=$root
+  aos_dev_mode=development
+  source "$root/tools/dev/lib/common.bash"
+  source "$root/tools/dev/lib/cache.bash"
+  aos_dev_cache_dir=$scratch/reapi-dev-cache
+  aos_dev_nix_build_ordinary() { printf '%s\n' "$fake_reapi_pkg"; }
+  aos_dev_cache_prepare() { mkdir -p "$aos_dev_cache_dir/bazel"; }
+
+  aos_dev_cache_command bazel-remote start --exec --jobs 6 >/dev/null
+  test -S "$aos_dev_cache_dir/bazel-remote.sock"
+  aos_dev_cache_command bazel-remote status | grep -Fq 'running pid='
+  grep -Fq -- '--enable-execution' "$AOS_DEV_TEST_REAPI_ARGS"
+  grep -Fq -- '--jobs 6' "$AOS_DEV_TEST_REAPI_ARGS"
+  aos_dev_cache_command bazel-remote stop >/dev/null
+  if aos_dev_cache_command bazel-remote status >/dev/null 2>&1; then
+    echo 'bazel-remote status unexpectedly reported running after stop' >&2
+    exit 1
+  fi
+)
