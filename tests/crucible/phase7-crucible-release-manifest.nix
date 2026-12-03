@@ -425,7 +425,7 @@
     ++ failuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginPackageNix [
       {
         label = "plugin Bazel builder";
-        needle = "mkAosBazelFirstPartyPackage {";
+        needle = "mkAosBazelPackage {";
       }
       {
         label = "plugin Bazel distribution package";

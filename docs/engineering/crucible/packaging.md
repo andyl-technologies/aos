@@ -52,7 +52,7 @@ The debugger gateway (`crucible-debug-gateway`, GPL-2.0-only) is built inside
 
 Every Crucible Rust package (controller, debugger gateway, plugin, guest, fleet
 store, and the optional ability adapter) builds from the shared `crates/`
-workspace and monorepo `Cargo.lock` through `mkAosBazelFirstPartyPackage`
+workspace and monorepo `Cargo.lock` through `mkAosBazelPackage`
 (using the Nix-rendered `@aos_crates` repository backed by
 `aosWorkspaceVendor`), while Cargo-based policy gates share the same inputs:
 
@@ -144,7 +144,7 @@ The patched output also installs per-component license files and an
 ## The plugin
 
 `crucible-qemu-plugin.nix` builds `//crates/crucible/crucible-qemu-plugin:distribution_package`
-with `mkAosBazelFirstPartyPackage` against the `qemu-crucible` output. It:
+with `mkAosBazelPackage` against the `qemu-crucible` output. It:
 
 - injects `CRUCIBLE_QEMU_BUILD_ID`, `CRUCIBLE_QEMU_ATOMIC_PATCH_HASH`, and
   `CRUCIBLE_SHMEM_HEADER_HASH` from `qemu-crucible.passthru` via
@@ -179,7 +179,7 @@ their MIT option) but no Apache-only host crate.
 ## The controller
 
 `crucible-controller` builds `//crates/crucible/crucible-cli:controller_package`
-via `mkAosBazelFirstPartyPackage`, shipping the production `crucible` binary
+via `mkAosBazelPackage`, shipping the production `crucible` binary
 without test features alongside the `crucible-debugger-live-fixture` and
 `crucible-e2e-determinism-scenario` helper binaries. `postInstall` fails if
 `--help` still offers the `double` backend or `selftest --with-qemu`. Unit

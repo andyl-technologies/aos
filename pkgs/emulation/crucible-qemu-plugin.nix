@@ -2,7 +2,7 @@
 {
   lib,
   stdenv,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   glib,
   pkg-config,
   qemu-crucible,
@@ -20,7 +20,7 @@
   pluginAbiSource = ../../crates/crucible/crucible-qemu-plugin/src/abi.rs;
   shmemLibSource = ../../crates/crucible/crucible-qemu-shmem/src/lib.rs;
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {
@@ -182,7 +182,7 @@ in
       mkdir -p "$out/nix-support"
       cat > "$out/nix-support/crucible-qemu-plugin-build-info" <<INFO
       package=crucible-qemu-plugin
-      build_system=mkAosBazelFirstPartyPackage
+      build_system=mkAosBazelPackage
       bazel_package=//crates/crucible/crucible-qemu-plugin:distribution_package
       cargo_deps=fetchCargoVendor
       qemu_package=qemu-crucible

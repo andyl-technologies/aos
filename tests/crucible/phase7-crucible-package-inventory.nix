@@ -27,7 +27,7 @@
     {
       label = "pkgs/emulation/crucible-qemu-plugin.nix";
       content = pluginNix;
-      builder = "mkAosBazelFirstPartyPackage";
+      builder = "mkAosBazelPackage";
       pname = "pname = \"crucible-qemu-plugin\";";
       needsBuildDeps = true;
       needsRuntimeDeps = true;
@@ -43,7 +43,7 @@
     {
       label = "pkgs/tools/crucible/crucible.nix";
       content = crucibleNix;
-      builder = "mkAosBazelFirstPartyPackage";
+      builder = "mkAosBazelPackage";
       pname = "pname = \"crucible\";";
       needsBuildDeps = true;
       needsRuntimeDeps = true;
@@ -59,7 +59,7 @@
     {
       label = "pkgs/tools/crucible-guest.nix";
       content = guestNix;
-      builder = "mkAosBazelFirstPartyPackage";
+      builder = "mkAosBazelPackage";
       pname = "pname = \"crucible-guest\";";
       needsBuildDeps = true;
       needsRuntimeDeps = true;
@@ -67,7 +67,7 @@
     {
       label = "pkgs/tools/crucible-fleet-store.nix";
       content = fleetStoreNix;
-      builder = "mkAosBazelFirstPartyPackage";
+      builder = "mkAosBazelPackage";
       pname = "pname = \"crucible-fleet-store\";";
       needsBuildDeps = true;
       needsRuntimeDeps = true;

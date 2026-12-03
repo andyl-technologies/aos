@@ -960,7 +960,7 @@
             "pkgs/tools/crucible/crucible.nix: missing controller packaging wiring `${required}`"
           ]
       ) [
-        "mkAosBazelFirstPartyPackage"
+        "mkAosBazelPackage"
         "//crates/crucible/crucible-cli:controller_package"
         "workspaceCargoFlags"
       ];
@@ -1060,7 +1060,7 @@
       requiredRustTierText;
     packageHookFailures =
       lib.optionals (!(
-        hasInfix "mkAosBazelFirstPartyPackage" (normalize cruciblePackageNix)
+        hasInfix "mkAosBazelPackage" (normalize cruciblePackageNix)
         && hasInfix "disallowedReferences=forbiddenControllerRuntimePaths" (normalize cruciblePackageNix)
         && hasInfix "disallowedRequisites=forbiddenControllerRuntimePaths" (normalize cruciblePackageNix)
       )) [

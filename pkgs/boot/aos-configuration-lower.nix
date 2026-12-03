@@ -2,7 +2,7 @@
 {
   lib,
   buildPackages,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   erofs-utils,
   util-linux,
   aos,
@@ -13,7 +13,7 @@
     packageRuntime = aos.packageRuntime;
   };
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {

@@ -1,7 +1,7 @@
 ##! crucible-fleet-store - Crucible fleet-visible DAG store component
 {
   lib,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   stdenv,
   buildPackages,
   crucible-controller,
@@ -14,7 +14,7 @@
     then "${buildPackages.crucible-fleet-store}/bin/crucible-fleet-store"
     else ''"$TMPDIR/crucible-fleet-store-probe-bin"'';
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {
@@ -170,7 +170,7 @@ in
       mkdir -p "$out/nix-support"
       cat > "$out/nix-support/crucible-fleet-store-build-info" <<'INFO'
       package=crucible-fleet-store
-      build_system=mkAosBazelFirstPartyPackage
+      build_system=mkAosBazelPackage
       bazel_package=//crates/crucible/crucible-store:package
       cargo_deps=fetchCargoVendor
       cargo_deps_source_root=source

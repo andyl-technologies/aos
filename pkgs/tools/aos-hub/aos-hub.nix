@@ -13,7 +13,7 @@
 ##! `aos.hub.v1` ConnectRPC stubs.
 {
   lib,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   mkAosCargoPackage,
   mkCargoArtifacts,
   mkCargoDummySource,
@@ -183,7 +183,7 @@
 in
   if stdenv.hostPlatform.isLinux
   then
-    mkAosBazelFirstPartyPackage {
+    mkAosBazelPackage {
       pname = "aos-hub";
       inherit version platformSupport smokeTest meta;
       src = nativeSource;

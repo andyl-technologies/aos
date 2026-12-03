@@ -380,7 +380,6 @@
   mkAosBazelBuild = import ./build.nix {
     inherit pkgs lib sharedBazelCacheDir sharedBazelRemoteSocket sharedBazelRemoteExec;
   };
-  mkAosBazelPackage = import ./package.nix {inherit pkgs lib;};
   mkAosBazelCheck = arguments: mkAosBazelBuild (arguments // {command = "test";});
   aosBazelWorkspace = mkAosBazelWorkspace {
     root = ../../..;
@@ -412,7 +411,7 @@
         ];
       }
     else null;
-  mkAosBazelFirstPartyPackage = import ./first-party.nix {
+  mkAosBazelPackage = import ./package.nix {
     inherit
       pkgs
       lib
@@ -423,7 +422,6 @@
       mkAosBazelRuntimeTools
       mkAosBazelWorkspace
       mkAosBazelBuild
-      mkAosBazelPackage
       ;
   };
   mkAosBazelShell = {workspace ? aosBazelWorkspace}:

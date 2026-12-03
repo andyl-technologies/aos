@@ -1949,7 +1949,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       inherit mkAccacheEnvironment;
       inherit (bazelSupport) mkAosBazelToolchains mkAosBazelCrossToolchains mkAosBazelBpfTools mkAosBazelNativeLibraries mkAosBazelStaticLibraries mkAosBazelCargoDeps mkAosBazelRuntimeTools;
       inherit (bazelSupport) aosBazelModules aosBazelToolchains aosBazelCrates aosBazelNativeLibraries aosBazelRepositories;
-      inherit (bazelSupport) mkAosBazelWorkspace mkAosBazelBuild mkAosBazelPackage mkAosBazelFirstPartyPackage mkAosBazelCheck;
+      inherit (bazelSupport) mkAosBazelWorkspace mkAosBazelBuild mkAosBazelPackage mkAosBazelCheck;
       inherit (bazelSupport) aosBazelWorkspace mkAosBazelShell aosBazelLauncher;
       inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage;
       inherit mkOciTools ociTools mkOciMultiPlatformContainer mkOciPackageEvidence;
