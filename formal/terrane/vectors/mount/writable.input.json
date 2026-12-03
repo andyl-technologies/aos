@@ -1,0 +1,7 @@
+{
+ "writable": {
+  "lower": "/run/terrane/ro/7",
+  "upper": "/var/lib/terrane/w/7/upper",
+  "work": "/var/lib/terrane/w/7/work"
+ }
+}

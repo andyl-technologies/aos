@@ -1,0 +1,41 @@
+{
+  "limit": 10,
+  "grace": 0,
+  "ops": [
+    {
+      "do": "reserve",
+      "id": 1,
+      "amount": 6
+    },
+    {
+      "do": "reserve",
+      "id": 2,
+      "amount": 5
+    },
+    {
+      "do": "admit",
+      "id": 1,
+      "key": "abc",
+      "body": "abc"
+    },
+    {
+      "do": "reserve",
+      "id": 2,
+      "amount": 8
+    },
+    {
+      "do": "reserve",
+      "id": 2,
+      "amount": 7
+    },
+    {
+      "do": "cancel",
+      "id": 2
+    },
+    {
+      "do": "reserve",
+      "id": 1,
+      "amount": 7
+    }
+  ]
+}

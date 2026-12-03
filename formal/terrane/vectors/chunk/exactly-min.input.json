@@ -1,0 +1,16 @@
+{
+ "profile": {
+  "min": 16,
+  "target": 64,
+  "max": 256,
+  "maskSmall": "0000000055550000",
+  "maskLarge": "0000000011110000",
+  "gear": {
+   "splitmix": 1
+  }
+ },
+ "bytes": {
+  "random": 7,
+  "count": 16
+ }
+}

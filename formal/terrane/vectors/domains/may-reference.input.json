@@ -1,0 +1,26 @@
+{
+  "store": [],
+  "readable": [],
+  "references": [
+    {
+      "from": "public",
+      "to": "public"
+    },
+    {
+      "from": "public",
+      "to": "private:lab"
+    },
+    {
+      "from": "private:lab",
+      "to": "public"
+    },
+    {
+      "from": "private:lab",
+      "to": "private:lab"
+    },
+    {
+      "from": "private:lab",
+      "to": "private:other"
+    }
+  ]
+}

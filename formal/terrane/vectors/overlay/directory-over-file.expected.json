@@ -1,0 +1,14 @@
+{"edits":
+ [{"mkdir": "a"},
+  {"put": "a/inner", "node": {"file": {"text": "i", "executable": false}}},
+  {"mkdir": "e"},
+  {"remove": "missing"}],
+ "committed":
+ {"dir":
+  {"e": {"dir": {}},
+   "d":
+   {"dir":
+    {"y": {"file": {"text": "y", "executable": false}},
+     "x": {"file": {"text": "x", "executable": false}}}},
+   "b": {"file": {"text": "beta", "executable": true}},
+   "a": {"dir": {"inner": {"file": {"text": "i", "executable": false}}}}}}}

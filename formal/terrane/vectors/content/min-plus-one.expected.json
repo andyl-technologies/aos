@@ -1,0 +1,8 @@
+{"ref":
+ {"chunked": {"manifest": {"size": 5, "chunks": [["chunk:0001020304", 5]]}}},
+ "read": "0001020304",
+ "objects":
+ [{"length": 30,
+   "kind": "manifest",
+   "id": {"manifest": {"size": 5, "chunks": [["chunk:0001020304", 5]]}}},
+  {"length": 5, "kind": "chunk", "id": "chunk:0001020304"}]}

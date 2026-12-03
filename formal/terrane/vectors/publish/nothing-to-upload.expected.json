@@ -1,0 +1,9 @@
+{"residue": [],
+ "performed": 1,
+ "packs":
+ [["commit-1", "tree-1", "chunk-a", "manifest-b", "chunk-b1", "chunk-b2"]],
+ "indexes":
+ [["commit-1", "tree-1", "chunk-a", "manifest-b", "chunk-b1", "chunk-b2"]],
+ "head": "commit-1",
+ "effects":
+ [{"ref": "heads/fork", "op": "swapRef", "expect": null, "commit": "commit-1"}]}

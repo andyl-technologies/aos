@@ -1,0 +1,24 @@
+{"writable":
+ {"source": "overlay",
+  "options":
+  ["lowerdir=/mnt/a\\,b\\:c\\\\d",
+   "upperdir=/up\\,metacopy=on",
+   "workdir=/w\\:/x",
+   "redirect_dir=off",
+   "metacopy=off",
+   "index=off"],
+  "fstype": "overlay",
+  "flags": ["nosuid", "nodev"],
+  "data":
+  "lowerdir=/mnt/a\\,b\\:c\\\\d,upperdir=/up\\,metacopy=on,workdir=/w\\:/x,redirect_dir=off,metacopy=off,index=off"},
+ "image":
+ {"source": "overlay",
+  "options":
+  ["lowerdir=/img\\:1\\,2::/sealed\\\\",
+   "metacopy=on",
+   "redirect_dir=follow",
+   "verity=require"],
+  "fstype": "overlay",
+  "flags": ["ro", "nosuid", "nodev"],
+  "data":
+  "lowerdir=/img\\:1\\,2::/sealed\\\\,metacopy=on,redirect_dir=follow,verity=require"}}

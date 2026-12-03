@@ -1,0 +1,48 @@
+{
+  "steps": [
+    {
+      "do": "create",
+      "name": 1,
+      "inode": 10
+    },
+    {
+      "do": "write",
+      "name": 1,
+      "bytes": "hello"
+    },
+    {
+      "do": "close",
+      "name": 1
+    },
+    {
+      "do": "verity",
+      "name": 1
+    },
+    {
+      "do": "chmod",
+      "name": 1
+    },
+    {
+      "do": "fsync",
+      "name": 1
+    },
+    {
+      "do": "link",
+      "name": 1,
+      "id": "hello",
+      "length": 5
+    },
+    {
+      "do": "crash",
+      "keep": []
+    },
+    {
+      "do": "seal",
+      "name": 2,
+      "inode": 11,
+      "source": "hello",
+      "id": "hello",
+      "length": 5
+    }
+  ]
+}

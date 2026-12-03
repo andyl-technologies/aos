@@ -1,0 +1,12 @@
+{
+  "steps": [
+    {
+      "do": "seal",
+      "name": 1,
+      "inode": 10,
+      "source": "hello",
+      "id": "hello",
+      "length": 5
+    }
+  ]
+}

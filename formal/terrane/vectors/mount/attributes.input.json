@@ -1,0 +1,44 @@
+{
+ "tree": {
+  "dir": {
+   "bin": {
+    "dir": {
+     "tool": {
+      "file": {
+       "executable": true,
+       "text": "#!/bin/sh\n"
+      }
+     },
+     "sub": {
+      "dir": {}
+     }
+    }
+   },
+   "README": {
+    "file": {
+     "executable": false,
+     "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+   },
+   "link": {
+    "symlink": "bin/tool"
+   },
+   "empty": {
+    "dir": {}
+   }
+  }
+ },
+ "lookups": [
+  "",
+  "README",
+  "bin/tool",
+  "bin",
+  "link",
+  "README",
+  "missing",
+  "empty",
+  "bin/sub",
+  "bin/tool"
+ ],
+ "list": ""
+}

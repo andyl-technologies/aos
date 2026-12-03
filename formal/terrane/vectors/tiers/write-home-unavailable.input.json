@@ -1,0 +1,20 @@
+{
+ "caches": [
+  {
+   "writable": true,
+   "blobs": []
+  },
+  {
+   "writable": false,
+   "blobs": []
+  }
+ ],
+ "home": [],
+ "op": {
+  "write": {
+   "kind": "chunk",
+   "bytes": "68690a",
+   "homeAccepts": false
+  }
+ }
+}
