@@ -1,11 +1,11 @@
 ##! aos-kubernetes-provider - K3s-owned typed object-set handler
 {
   lib,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
 }: let
   version = "0.1.0";
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {

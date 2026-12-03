@@ -1,6 +1,6 @@
 ##! Builds the production package-evaluation fixture driver from source.
 {
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   gcc-libs,
   openssl,
   sqlite,
@@ -8,7 +8,7 @@
   zlib,
   zstd,
 }:
-mkAosBazelFirstPartyPackage {
+mkAosBazelPackage {
   pname = "native-config-evaluation-driver";
   version = "0";
   platformSupport = {

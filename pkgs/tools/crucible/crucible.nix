@@ -3,7 +3,7 @@
   lib,
   stdenv,
   mkDerivation,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   aosWorkspaceVendor,
   openssl,
   qemu-crucible,
@@ -103,7 +103,7 @@
   rpcProtocolMinor = sourceConst "RPC ABI minor version" "pub const RPC_PROTOCOL_MINOR: u16 = " apiRpcAbi;
   rpcProtocolPatch = sourceConst "RPC ABI patch version" "pub const RPC_PROTOCOL_PATCH: u16 = " apiRpcAbi;
   rpcProtocolBuild = sourceStringConst "RPC ABI build tag" "pub const RPC_PROTOCOL_BUILD: &str = \"" apiRpcAbi;
-  controller = mkAosBazelFirstPartyPackage {
+  controller = mkAosBazelPackage {
     inherit platformSupport version;
     pname = "crucible-controller";
     packageLabel = "//crates/crucible/crucible-cli:controller_package";
@@ -199,7 +199,7 @@
       package=crucible-controller
       component=controller
       component_license=Apache-2.0
-      build_system=mkAosBazelFirstPartyPackage
+      build_system=mkAosBazelPackage
       bazel_package=//crates/crucible/crucible-cli:controller_package
       cargo_deps=fetchCargoVendor
       cargo_workspace=crates
@@ -225,7 +225,7 @@
       mainProgram = "crucible";
     };
   };
-  debugGateway = mkAosBazelFirstPartyPackage {
+  debugGateway = mkAosBazelPackage {
     pname = "crucible-debug-gateway";
     inherit version;
     packageLabel = "//crates/crucible/crucible-qemu-debug-gateway:package";

@@ -1,11 +1,11 @@
 ##! aos-filesystem-provider - package-owned mutable filesystem realization
 {
   lib,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
 }: let
   version = "0.1.0";
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {

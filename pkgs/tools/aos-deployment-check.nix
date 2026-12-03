@@ -1,7 +1,7 @@
 ##! Native package deployment validation for source-built artifact producers.
 {
   lib,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   gcc-libs,
   openssl,
   sqlite,
@@ -9,7 +9,7 @@
   zlib,
   zstd,
 }:
-mkAosBazelFirstPartyPackage {
+mkAosBazelPackage {
   pname = "aos-deployment-check";
   version = "0.1.0";
   packageLabel = "//crates/packages/aos-package-manager:deployment_check_package";

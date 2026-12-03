@@ -260,7 +260,7 @@
       }
       {
         label = "AOS Bazel package builder";
-        needle = "mkAosBazelFirstPartyPackage";
+        needle = "mkAosBazelPackage";
       }
       {
         label = "vendored cargo dependencies";

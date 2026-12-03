@@ -2,7 +2,7 @@
 {
   lib,
   buildPackages,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   coreutils,
   grep,
   nix,
@@ -11,7 +11,7 @@
 }: let
   version = "0.1.0";
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {

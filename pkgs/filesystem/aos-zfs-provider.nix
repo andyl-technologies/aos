@@ -2,7 +2,7 @@
 {
   lib,
   buildPackages,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   zfs,
   service-management,
   smartmontools,
@@ -13,7 +13,7 @@
 }: let
   version = "0.1.0";
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {

@@ -4,7 +4,7 @@
   aos-filesystem-provider,
   lib,
   stdenv,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   patchelf,
   buildPackages,
 }: let
@@ -14,7 +14,7 @@
     then buildPackages.patchelf
     else patchelf;
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {

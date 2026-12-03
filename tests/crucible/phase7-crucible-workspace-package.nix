@@ -63,7 +63,7 @@
     ++ failuresFor "pkgs/tools/crucible/crucible.nix" cruciblePackageNix [
       {
         label = "AOS Bazel package builder";
-        needle = "mkAosBazelFirstPartyPackage {";
+        needle = "mkAosBazelPackage {";
       }
       {
         label = "vendored cargo deps";
@@ -207,7 +207,7 @@ in
             check=${attrPath}
             package=crucible
             package_passthru=pkgs.crucible
-            build_system=mkAosBazelFirstPartyPackage
+            build_system=mkAosBazelPackage
             cargo_deps=fetchCargoVendor
             cargo_workspace_flags=workspace-scoped
             nextest_open_file_limit_policy=validated-null-or-positive-integer

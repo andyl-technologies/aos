@@ -1,7 +1,7 @@
 ##! Portable native configuration files with durable ownership receipts.
 {
   stdenv,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   mkAosCargoPackage,
   aosWorkspaceVendor,
   service-management,
@@ -43,7 +43,7 @@ in
         doCheck = true;
       })
   else
-    mkAosBazelFirstPartyPackage (common
+    mkAosBazelPackage (common
       // {
         packageName = "aos-activation-config-files";
         packageVersion = "0.1.0";

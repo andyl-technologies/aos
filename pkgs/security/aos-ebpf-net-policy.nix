@@ -3,7 +3,7 @@
   lib,
   stdenv,
   buildPackages,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   gcc-libs,
   libbpf,
   json-c,
@@ -12,7 +12,7 @@
   bpfSource = ./aos-ebpf-net-policy.bpf.c;
   loaderSource = ./aos-ebpf-net-policy.c;
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {

@@ -2,7 +2,7 @@
 {
   lib,
   stdenv,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   patchelf,
   buildPackages,
 }: let
@@ -12,7 +12,7 @@
     then buildPackages.patchelf
     else patchelf;
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {
@@ -103,7 +103,7 @@ in
       mkdir -p "$out/nix-support"
       cat > "$out/nix-support/crucible-guest-build-info" <<INFO
       package=crucible-guest
-      build_system=mkAosBazelFirstPartyPackage
+      build_system=mkAosBazelPackage
       bazel_package=//crates/crucible/crucible-guest:package
       cargo_deps=fetchCargoVendor
       cargo_package=crucible-guest
