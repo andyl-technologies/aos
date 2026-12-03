@@ -483,6 +483,12 @@ fn validate_inline_context(context: &DirectRequestContext) -> Result<()> {
     Ok(())
 }
 
+fn envelope_commitment(domain: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut commitment = domain.to_vec();
+    commitment.extend_from_slice(&Sha256::digest(body));
+    commitment
+}
+
 fn sign_envelope<T: Serialize>(
     key: &StorageWorkKey,
     domain: &[u8],
@@ -490,7 +496,7 @@ fn sign_envelope<T: Serialize>(
 ) -> Result<SignedDirectControl> {
     let body = encode_direct_inline_control(value)?;
     let signature = key
-        .sign_body(&[domain, &body].concat())
+        .sign_body(&envelope_commitment(domain, &body))
         .map_err(|_| anyhow::anyhow!("inline control signing failed"))?;
     Ok(SignedDirectControl { body, signature })
 }
@@ -505,7 +511,7 @@ fn verify_envelope<T: serde::de::DeserializeOwned + Serialize>(
         body.len() <= MAX_DIRECT_INLINE_CONTROL_BYTES,
         "inline control exceeds limit"
     );
-    key.verify_body(signature, &[domain, body].concat())
+    key.verify_body(signature, &envelope_commitment(domain, body))
         .map_err(|_| anyhow::anyhow!("inline control authentication failed"))?;
     let value: T = decode_direct_inline_control(body)?;
     ensure!(

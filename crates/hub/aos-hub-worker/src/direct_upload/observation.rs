@@ -17,8 +17,8 @@ use aos_hub_db::direct_upload::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// Largest encoded observation, including one bounded control batch.
-pub(crate) const MAX_EVENT_BYTES: usize = 16 * 1024;
+/// Largest encoded observation, including one bounded staged or inline batch.
+pub(crate) const MAX_EVENT_BYTES: usize = 64 * 1024;
 
 /// Names the actual control, queue or consumed-stream boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,7 +408,7 @@ impl Control {
         };
         Self {
             request_digest: digest(&context.request_nonce),
-            public_body_digest: digest(&context.request_body_sha256),
+            public_body_digest: context.request_body_sha256.clone(),
             signed_body_digest: hex::encode(Sha256::digest(body)),
             reply_body_digest: None,
             step,
@@ -443,7 +443,7 @@ impl Control {
         };
         Self {
             request_digest: digest(&context.request_nonce),
-            public_body_digest: digest(&context.request_body_sha256),
+            public_body_digest: context.request_body_sha256.clone(),
             signed_body_digest: hex::encode(Sha256::digest(body)),
             reply_body_digest: None,
             step,

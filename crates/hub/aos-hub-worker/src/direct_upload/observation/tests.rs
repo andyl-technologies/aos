@@ -57,12 +57,21 @@ fn complete_control_batch_is_bounded_and_preserves_all_original_correlations() {
     });
     assert!(event.encoded().unwrap().len() <= MAX_EVENT_BYTES);
     assert_eq!(event.control.as_ref().unwrap().sessions.len(), 64);
+    event.control.as_mut().unwrap().step = Step::InlineCommit;
+    event.control.as_mut().unwrap().sessions = (0..MAX_DIRECT_INLINE_ITEMS)
+        .map(|index| Session::new(&index.to_string(), &format!("inline-{index}")))
+        .collect();
+    assert!(event.encoded().unwrap().len() <= MAX_EVENT_BYTES);
+    assert_eq!(
+        event.control.as_ref().unwrap().sessions.len(),
+        MAX_DIRECT_INLINE_ITEMS
+    );
     event
         .control
         .as_mut()
         .unwrap()
         .sessions
-        .resize(128, Session::new("extra", "original"));
+        .resize(512, Session::new("extra", "original"));
     assert!(event.encoded().is_err());
 }
 

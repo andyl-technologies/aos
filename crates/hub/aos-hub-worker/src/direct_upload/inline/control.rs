@@ -77,6 +77,30 @@ pub(crate) async fn exchange<T: Transport>(
     } else {
         Outcome::Refused
     };
+    if let (Some(control), Ok(envelope)) = (&mut observed.control, &verified) {
+        if control.sessions.is_empty() {
+            let mut sessions = Vec::new();
+            for admission in &envelope.reply.admissions {
+                let session = observation::Session::new(
+                    &admission.session_id,
+                    &admission.logical_fingerprint,
+                );
+                if !sessions.contains(&session) {
+                    sessions.push(session);
+                }
+            }
+            for status in &envelope.reply.sessions {
+                let session = observation::Session::new(
+                    &status.session.session_id,
+                    &status.session.logical_fingerprint,
+                );
+                if !sessions.contains(&session) {
+                    sessions.push(session);
+                }
+            }
+            control.sessions = sessions;
+        }
+    }
     observation::emit(&observed);
     Ok(verified?.reply)
 }
