@@ -1,0 +1,51 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:2222222222222222222222222222222222222222222222222222222222222222"}},
+       "name": "a"},
+      {"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:3333333333333333333333333333333333333333333333333333333333333333"}},
+       "name": "b"},
+      {"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:4444444444444444444444444444444444444444444444444444444444444444"}},
+       "name": "s"}]},
+    "name": "f"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:2222222222222222222222222222222222222222222222222222222222222222"}},
+       "name": "a"},
+      {"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:3333333333333333333333333333333333333333333333333333333333333333"}},
+       "name": "b"}]},
+    "name": "n"}]}}

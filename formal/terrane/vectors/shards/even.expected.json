@@ -1,0 +1,4 @@
+{"shards":
+ [{"last": "b", "first": "a", "count": 2},
+  {"last": "d", "first": "c", "count": 2},
+  {"last": "f", "first": "e", "count": 2}]}

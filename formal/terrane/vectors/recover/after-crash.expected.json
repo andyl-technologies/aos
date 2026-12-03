@@ -1,0 +1,21 @@
+{"staging": [],
+ "sealed": ["good"],
+ "removed":
+ [{"reason": "stagingResidue", "name": 4, "from": "staging"},
+  {"reason": "stagingResidue", "name": 9, "from": "staging"},
+  {"reason": "verityMissing", "name": "noverity", "from": "sealed"},
+  {"reason": "wrongMode", "name": "writable", "from": "sealed"},
+  {"reason": "measurementMismatch", "name": "torn", "from": "sealed"},
+  {"reason": "digestMismatch", "name": "bbb", "from": "cache"},
+  {"reason": "pendingDelete", "name": "ccc", "from": "cache"}],
+ "now": 3,
+ "missing": ["bbb", "zzz"],
+ "ledger": {"resident": 9, "reserved": 0, "pending": 0},
+ "leases":
+ [{"released": false, "keys": ["aaa", "bbb"], "id": 7, "expiry": 10},
+  {"released": true, "keys": ["zzz", "eee"], "id": 8, "expiry": 10},
+  {"released": false, "keys": ["ccc"], "id": 9, "expiry": 2}],
+ "entries":
+ [{"size": 3, "place": "resident", "key": "aaa"},
+  {"size": 3, "place": "quarantined", "key": "ddd"},
+  {"size": 3, "place": "resident", "key": "eee"}]}

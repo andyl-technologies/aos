@@ -1,0 +1,11 @@
+{"readOnly":
+ {"source": "terrane",
+  "options":
+  ["fd=7",
+   "rootmode=40000",
+   "user_id=991",
+   "group_id=990",
+   "default_permissions"],
+  "fstype": "fuse.terrane",
+  "flags": ["ro", "nosuid", "nodev"],
+  "data": "fd=7,rootmode=40000,user_id=991,group_id=990,default_permissions"}}

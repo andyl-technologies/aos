@@ -1,0 +1,47 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "file",
+     "size": 1,
+     "executable": false,
+     "content":
+     {"inline":
+      "blake3:7777777777777777777777777777777777777777777777777777777777777777"}},
+    "name": "a"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:8888888888888888888888888888888888888888888888888888888888888888"}},
+       "name": "x"},
+      {"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}},
+       "name": "y"}]},
+    "name": "c"},
+   {"node":
+    {"type": "file",
+     "size": 1,
+     "executable": false,
+     "content":
+     {"inline":
+      "blake3:9999999999999999999999999999999999999999999999999999999999999999"}},
+    "name": "d"},
+   {"node":
+    {"type": "file",
+     "size": 1,
+     "executable": false,
+     "content":
+     {"inline":
+      "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+    "name": "f"}]}}

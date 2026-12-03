@@ -1,0 +1,21 @@
+{
+ "objects": [
+  {
+   "id": "commit-3",
+   "refs": [
+    "tree-3"
+   ]
+  },
+  {
+   "id": "tree-3",
+   "refs": [
+    "chunk-lost"
+   ]
+  }
+ ],
+ "present": [],
+ "ref": "heads/main",
+ "expect": null,
+ "commit": "commit-3",
+ "crash": null
+}

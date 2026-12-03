@@ -1,0 +1,34 @@
+{
+  "issuers": [
+    "issuer-1",
+    "issuer-2"
+  ],
+  "now": 100,
+  "token": {
+    "subject": "team-build",
+    "expiry": 1000,
+    "holder": "team-key",
+    "grants": [
+      {
+        "domain": "public",
+        "pattern": "heads/**",
+        "verbs": [
+          "commit",
+          "fork"
+        ]
+      }
+    ],
+    "signature": {
+      "key": "issuer-1"
+    },
+    "blocks": []
+  },
+  "request": {
+    "domain": "public",
+    "ref": "heads/main",
+    "verb": "commit"
+  },
+  "possession": {
+    "key": "team-key"
+  }
+}

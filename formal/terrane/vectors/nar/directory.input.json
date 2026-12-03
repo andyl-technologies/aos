@@ -1,0 +1,34 @@
+{
+ "tree": {
+  "dir": {
+   "bin": {
+    "dir": {
+     "tool": {
+      "file": {
+       "executable": true,
+       "text": "#!/bin/sh\n"
+      }
+     }
+    }
+   },
+   "README": {
+    "file": {
+     "executable": false,
+     "text": "hello\n"
+    }
+   },
+   "link": {
+    "symlink": "bin/tool"
+   },
+   "empty": {
+    "dir": {}
+   },
+   "a.b": {
+    "file": {
+     "executable": false,
+     "text": ""
+    }
+   }
+  }
+ }
+}

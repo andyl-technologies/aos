@@ -1,0 +1,7 @@
+{"results":
+ ["accepted", "refused", "accepted", "accepted", "refused", "served"],
+ "reservations": [],
+ "now": 0,
+ "ledger": {"resident": 3, "reserved": 0, "pending": 0},
+ "leases": [{"released": false, "keys": ["aaa"], "id": 7, "expiry": 10}],
+ "entries": [{"size": 3, "place": "resident", "key": "aaa"}]}

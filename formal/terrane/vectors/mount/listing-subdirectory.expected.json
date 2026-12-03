@@ -1,0 +1,5 @@
+{"listing":
+ [[".", "directory"],
+  ["..", "directory"],
+  ["sub", "directory"],
+  ["tool", "regular"]]}

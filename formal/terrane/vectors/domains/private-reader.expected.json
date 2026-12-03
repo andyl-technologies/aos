@@ -1,0 +1,8 @@
+{"answers":
+ [{"present": [true, false]},
+  {"present": [false]},
+  {"commit": "c2"},
+  {"refs": [{"name": "heads/work", "commit": "c2"}]},
+  {"accepted": true},
+  {"accepted": false},
+  {"accepted": false}]}

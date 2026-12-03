@@ -1,0 +1,11 @@
+{"image":
+ {"source": "overlay",
+  "options":
+  ["lowerdir=/run/terrane/images/3f::/var/cache/terrane/sealed",
+   "metacopy=on",
+   "redirect_dir=follow",
+   "verity=require"],
+  "fstype": "overlay",
+  "flags": ["ro", "nosuid", "nodev"],
+  "data":
+  "lowerdir=/run/terrane/images/3f::/var/cache/terrane/sealed,metacopy=on,redirect_dir=follow,verity=require"}}

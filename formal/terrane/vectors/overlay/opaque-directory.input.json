@@ -1,0 +1,61 @@
+{
+ "lower": {
+  "dir": {
+   "a": {
+    "file": {
+     "executable": false,
+     "text": "alpha"
+    }
+   },
+   "b": {
+    "file": {
+     "executable": true,
+     "text": "beta"
+    }
+   },
+   "d": {
+    "dir": {
+     "x": {
+      "file": {
+       "executable": false,
+       "text": "x"
+      }
+     },
+     "y": {
+      "file": {
+       "executable": false,
+       "text": "y"
+      }
+     }
+    }
+   }
+  }
+ },
+ "upper": [
+  [
+   "d",
+   {
+    "dir": {
+     "opaque": true,
+     "entries": [
+      [
+       "n",
+       {
+        "file": {
+         "mode": "0644",
+         "text": "only"
+        }
+       }
+      ],
+      [
+       "gone",
+       {
+        "whiteout": true
+       }
+      ]
+     ]
+    }
+   }
+  ]
+ ]
+}

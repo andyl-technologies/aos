@@ -1,0 +1,14 @@
+{"steps":
+ [{"accepted": true},
+  {"reason": "closureMissing", "accepted": false},
+  {"accepted": true},
+  {"reason": "refMoved", "accepted": false},
+  {"accepted": true}],
+ "resolvable": ["c1", "t1", "c9", "t9"],
+ "refs": [{"name": "heads/main", "head": "c9", "created": 0}],
+ "readable": ["c1", "t1", "c9", "t9"],
+ "packs":
+ [{"tombstone": null, "members": ["c1", "t1"], "id": "p-live", "born": 0},
+  {"tombstone": null, "members": ["c9", "t9"], "id": "p-nine", "born": 150}],
+ "now": 200,
+ "lease": 0}

@@ -1,0 +1,10 @@
+{"changes":
+ [{"path": ["blob"],
+   "op": "changed",
+   "node":
+   {"type": "file",
+    "size": 262145,
+    "executable": false,
+    "content":
+    {"chunked":
+     "blake3:2222222222222222222222222222222222222222222222222222222222222222"}}}]}

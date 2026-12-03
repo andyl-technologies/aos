@@ -1,0 +1,24 @@
+{
+ "caches": [
+  {
+   "writable": true,
+   "blobs": []
+  },
+  {
+   "writable": false,
+   "blobs": [
+    {
+     "id": "0068690a",
+     "bytes": "68690a"
+    }
+   ]
+  }
+ ],
+ "home": [],
+ "op": {
+  "read": {
+   "kind": "chunk",
+   "id": "0068690a"
+  }
+ }
+}

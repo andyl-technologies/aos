@@ -1,0 +1,20 @@
+{
+ "profile": {
+  "min": 4,
+  "target": 8,
+  "max": 16,
+  "maskSmall": "0000000000030000",
+  "maskLarge": "0000000000010000",
+  "gear": {
+   "splitmix": 1
+  }
+ },
+ "bytes": {
+  "random": 9,
+  "count": 40
+ },
+ "range": {
+  "offset": 10,
+  "length": 12
+ }
+}

@@ -1,0 +1,61 @@
+{
+ "tree": {
+  "dir": {
+   "secret": {
+    "file": {
+     "executable": false,
+     "text": "root secret"
+    }
+   },
+   "outside": {
+    "file": {
+     "executable": false,
+     "text": "outside"
+    }
+   },
+   "home": {
+    "dir": {
+     "secret": {
+      "file": {
+       "executable": false,
+       "text": "home secret"
+      }
+     },
+     "docs": {
+      "dir": {
+       "note": {
+        "file": {
+         "executable": false,
+         "text": "note"
+        }
+       },
+       "up": {
+        "symlink": "../.."
+       },
+       "abs": {
+        "symlink": "/secret"
+       },
+       "escape": {
+        "symlink": "../../../outside"
+       },
+       "rel": {
+        "symlink": "note"
+       }
+      }
+     },
+     "loop1": {
+      "symlink": "loop2"
+     },
+     "loop2": {
+      "symlink": "loop1"
+     },
+     "chain": {
+      "symlink": "docs/rel"
+     }
+    }
+   }
+  }
+ },
+ "subdir": "home",
+ "path": "docs/up/secret"
+}

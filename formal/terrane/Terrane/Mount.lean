@@ -1,0 +1,583 @@
+import Terrane.Overlay
+
+/-!
+# Mounts
+
+Three mounts present a tree as a filesystem.
+
+The *read-only mount* is `terrane-fuse`, a FUSE server. What it reports for
+a node is a function of the node alone (`attr`): a tree records no owner,
+time, or mode beyond the executable bit, so the server fills those with
+fixed values. A file is mode 0444, or 0555 when executable; a directory is
+0555; a symbolic link is 0777. Owner and group are 0. Every time is second
+1. A directory lists `.`, `..`, then its entries in stored order, which is
+ascending by name (`listing`). Inode numbers are the one thing that is not a
+function of the tree: the server numbers nodes per connection, in the order
+the kernel first looks them up, starting at 16 and never reusing a number
+(`Conn`). The root is inode 1.
+
+The *image mount* serves a tree whose files are all sealed on the host. It
+is overlayfs with no upper layer: the lower layer is a mounted composefs
+image holding only metadata, and the sealed directory is a data-only layer
+that the image's files redirect into. `verity=require` makes the kernel
+refuse a file whose sealed bytes do not match the digest in the image.
+
+The *writable mount* is overlayfs with the read-only mount below and a
+private upper and work directory, which must be two directories on one
+filesystem that supports `trusted.*` attributes. `Overlay` says how its
+upper directory becomes a commit.
+
+Every mount is made with `mount(2)`; this module fixes the filesystem type,
+flags, and data string of each (`MountCall`). Overlayfs splits its data
+string at commas and a `lowerdir` value at colons, and treats a backslash as
+escaping the next byte. A path therefore goes into the string with every
+backslash, comma, and colon preceded by a backslash (`escape`). A path that
+is not absolute or contains a NUL byte, and a data string longer than one
+page allows, are refused instead (`writableMount`, `imageMount`).
+
+## Theorems
+
+* `stat_attr`: the attributes `stat` reports for a path do not depend on the
+  connection. Two mounts of one tree differ only in inode numbers.
+* `copyUp_stable`: a file overlayfs copies up with its mode unchanged
+  commits to the node it was.
+* `open_valid`, `lookup_valid`, `lookup_assigns`, `lookup_stable`,
+  `ino_distinct`: on one connection a node keeps its number, and two nodes
+  never share one.
+* `unescape_escape`: the kernel recovers each path exactly.
+* `writable_options`, `image_options`, `image_layers`, `writable_layers`:
+  whatever bytes the paths hold, the kernel reads the data string as exactly
+  the intended options and the intended layers.
+-/
+
+namespace Terrane.Mount
+
+open Surface (nodeAt)
+
+/-! ## Attributes -/
+
+/-- The file type a node is reported as. -/
+inductive FileKind where
+  /-- A regular file. -/
+  | regular
+  /-- A symbolic link. -/
+  | symlink
+  /-- A directory. -/
+  | directory
+  deriving DecidableEq, Repr
+
+/-- What `stat` reports for a node, apart from its inode number. -/
+structure Attr where
+  /-- The file type. -/
+  kind : FileKind
+  /-- The permission bits. -/
+  mode : Nat
+  /-- The owner. -/
+  uid : Nat
+  /-- The group. -/
+  gid : Nat
+  /-- The link count. -/
+  nlink : Nat
+  /-- The size in bytes. -/
+  size : Nat
+  /-- The number of 512-byte blocks. -/
+  blocks : Nat
+  /-- The access, modification, and change time, in seconds; the nanosecond
+  part is zero. -/
+  time : Nat
+  deriving DecidableEq, Repr
+
+/-- The number of directories among a directory's entries. -/
+def subdirectories : List (Bytes × Node) → Nat
+  | [] => 0
+  | (_, .dir _) :: rest => subdirectories rest + 1
+  | _ :: rest => subdirectories rest
+
+/-- The attributes of a node. A file's size is its content's size and its
+link count is 1. A link's size is its target's length. A directory's size is
+0 and its link count is 2 plus the number of its subdirectories. -/
+def attr : Node → Attr
+  | .file executable size _ =>
+    { kind := .regular, mode := if executable then 0o555 else 0o444, uid := 0, gid := 0, nlink := 1,
+      size := size, blocks := (size + 511) / 512, time := 1 }
+  | .symlink target =>
+    { kind := .symlink, mode := 0o777, uid := 0, gid := 0, nlink := 1, size := target.length,
+      blocks := 0, time := 1 }
+  | .dir entries =>
+    { kind := .directory, mode := 0o555, uid := 0, gid := 0, nlink := 2 + subdirectories entries,
+      size := 0, blocks := 0, time := 1 }
+
+/-- What reading a directory returns, in order: `.`, `..`, then each entry's
+name and file type in stored order. Anything but a directory has no
+listing. -/
+def listing : Node → List (Bytes × FileKind)
+  | .dir entries =>
+    (Surface.dot, .directory) :: (Surface.dotDot, .directory) ::
+      entries.map fun entry => (entry.1, (attr entry.2).kind)
+  | _ => []
+
+/-- A file that overlayfs copied into the upper directory with the mode the
+read-only mount gave it commits to the node it was: the two fixed file
+modes are told apart by the executable bit. -/
+theorem copyUp_stable (below : Option Node) (executable : Bool) (size : Nat) (content : ContentRef) :
+    Overlay.present below (.file (attr (.file executable size content)).mode size content) =
+      some (.file executable size content) := by
+  cases executable <;> simp [Overlay.present, attr, Overlay.executable]
+
+/-! ## Inode numbers -/
+
+/-- The root's inode number, fixed by FUSE. -/
+def rootIno : Nat := 1
+
+/-- The first inode number given to a node other than the root. -/
+def firstIno : Nat := 16
+
+/-- One connection's inode table. A node is known by its path from the
+mount's root: the tree never changes while mounted and has no hard links. -/
+structure Conn where
+  /-- The next number to give out. -/
+  next : Nat
+  /-- The numbers given out so far, newest first. -/
+  assigned : List (Path × Nat)
+
+/-- A new connection. -/
+def Conn.open : Conn :=
+  { next := firstIno, assigned := [] }
+
+/-- The number recorded for a path. -/
+def assignedTo (path : Path) : List (Path × Nat) → Option Nat
+  | [] => none
+  | (key, ino) :: rest => if path = key then some ino else assignedTo path rest
+
+/-- The inode number of a node the kernel has looked up on this connection. -/
+def Conn.ino (conn : Conn) (path : Path) : Option Nat :=
+  if path = [] then some rootIno else assignedTo path conn.assigned
+
+/-- A lookup of an existing node: its inode number and the connection
+afterwards. The first lookup of a node gives it the next number. The entry
+stays for the life of the connection, also after the kernel forgets the
+inode, so a later lookup answers the same number. -/
+def Conn.lookup (conn : Conn) (path : Path) : Conn × Nat :=
+  match conn.ino path with
+  | some ino => (conn, ino)
+  | none => ({ next := conn.next + 1, assigned := (path, conn.next) :: conn.assigned }, conn.next)
+
+/-- What holds of every connection: numbers given out lie between the first
+number and the next one, and no number was given to two paths. -/
+structure Valid (conn : Conn) : Prop where
+  /-- Numbering starts at `firstIno`. -/
+  floor : firstIno ≤ conn.next
+  /-- Every number given out is at least `firstIno` and below `next`. -/
+  range : ∀ path ino, assignedTo path conn.assigned = some ino → firstIno ≤ ino ∧ ino < conn.next
+  /-- No number was given out twice. -/
+  distinct : ∀ first second ino, assignedTo first conn.assigned = some ino →
+    assignedTo second conn.assigned = some ino → first = second
+
+/-- A new connection is valid. -/
+theorem open_valid : Valid Conn.open :=
+  ⟨Nat.le_refl _, fun _ _ found => by simp [Conn.open, assignedTo] at found,
+    fun _ _ _ found => by simp [Conn.open, assignedTo] at found⟩
+
+/-- A lookup keeps a connection valid. -/
+theorem lookup_valid {conn : Conn} (valid : Valid conn) (path : Path) : Valid (conn.lookup path).1 := by
+  unfold Conn.lookup
+  split
+  · exact valid
+  · show Valid { next := conn.next + 1, assigned := (path, conn.next) :: conn.assigned }
+    refine ⟨Nat.le_succ_of_le valid.floor, ?_, ?_⟩
+    · intro other ino found
+      show firstIno ≤ ino ∧ ino < conn.next + 1
+      simp only [assignedTo] at found
+      split at found
+      · simp only [Option.some.injEq] at found
+        have := valid.floor
+        omega
+      · have := valid.range other ino found
+        omega
+    · intro first second ino one two
+      simp only [assignedTo] at one two
+      split at one <;> split at two
+      · next isFirst isSecond => rw [isFirst, isSecond]
+      · have := valid.range second ino two
+        simp only [Option.some.injEq] at one
+        omega
+      · have := valid.range first ino one
+        simp only [Option.some.injEq] at two
+        omega
+      · exact valid.distinct first second ino one two
+
+/-- After a lookup the node has the number the lookup answered. -/
+theorem lookup_assigns (conn : Conn) (path : Path) :
+    (conn.lookup path).1.ino path = some (conn.lookup path).2 := by
+  unfold Conn.lookup
+  split
+  · next ino known => exact known
+  · next unknown =>
+    have notRoot : path ≠ [] := fun isRoot => by simp [Conn.ino, isRoot] at unknown
+    simp [Conn.ino, notRoot, assignedTo]
+
+/-- A lookup never changes a number already given: a node's inode number is
+stable for the connection. -/
+theorem lookup_stable {conn : Conn} {other : Path} {ino : Nat} (path : Path)
+    (known : conn.ino other = some ino) : (conn.lookup path).1.ino other = some ino := by
+  unfold Conn.lookup
+  split
+  · exact known
+  · next unknown =>
+    have differ : other ≠ path := fun same => by simp [same, unknown] at known
+    simpa [Conn.ino, assignedTo, differ] using known
+
+/-- Two nodes on one connection never have the same inode number, so a
+number, once given, is never given again. -/
+theorem ino_distinct {conn : Conn} (valid : Valid conn) {first second : Path} {ino : Nat}
+    (one : conn.ino first = some ino) (two : conn.ino second = some ino) : first = second := by
+  unfold Conn.ino at one two
+  split at one <;> split at two
+  · next isFirst isSecond => rw [isFirst, isSecond]
+  · have := valid.range second ino two
+    simp only [Option.some.injEq, rootIno, firstIno] at one this
+    omega
+  · have := valid.range first ino one
+    simp only [Option.some.injEq, rootIno, firstIno] at two this
+    omega
+  · exact valid.distinct first second ino one two
+
+/-- What `stat` reports. -/
+structure Stat where
+  /-- The inode number on this connection. -/
+  ino : Nat
+  /-- Everything else. -/
+  attr : Attr
+
+/-- `stat` of a path in a mounted tree, without following a final symbolic
+link: the report and the connection afterwards, or nothing when the path
+names no node. -/
+def stat (conn : Conn) (tree : Node) (path : Path) : Option (Conn × Stat) :=
+  match nodeAt path tree with
+  | some node => some ((conn.lookup path).1, { ino := (conn.lookup path).2, attr := attr node })
+  | none => none
+
+/-- Apart from the inode number, `stat` is a function of the tree and the
+path: no connection state, mount, host, or time enters it. -/
+theorem stat_attr (first second : Conn) (tree : Node) (path : Path) :
+    (stat first tree path).map (·.2.attr) = (stat second tree path).map (·.2.attr) := by
+  unfold stat
+  cases nodeAt path tree <;> rfl
+
+/-! ## Option strings -/
+
+/-- ASCII text as bytes. -/
+def ascii (text : String) : Bytes :=
+  text.toList.map fun char => UInt8.ofNat char.toNat
+
+/-- A number in decimal. -/
+def decimal (value : Nat) : Bytes :=
+  ascii (toString value)
+
+/-- The byte `\`. -/
+def backslash : UInt8 := 0x5C
+
+/-- The byte `,`, which separates options. -/
+def comma : UInt8 := 0x2C
+
+/-- The byte `:`, which separates lower layers. -/
+def colon : UInt8 := 0x3A
+
+/-- Whether a byte is escaped in a path: backslash, comma, or colon. -/
+def needsEscape (byte : UInt8) : Bool :=
+  byte == backslash || byte == comma || byte == colon
+
+/-- A path as it is written into an overlayfs option: a backslash before
+every backslash, comma, and colon. -/
+def escape : Bytes → Bytes
+  | [] => []
+  | byte :: rest => if needsEscape byte then backslash :: byte :: escape rest else byte :: escape rest
+
+/-- How overlayfs reads an option's path: a backslash is dropped and the
+byte after it is kept. `escaped` is whether the byte before was such a
+backslash. -/
+def unescapeFrom (escaped : Bool) : Bytes → Bytes
+  | [] => []
+  | byte :: rest =>
+    if escaped then byte :: unescapeFrom false rest
+    else if byte = backslash then unescapeFrom true rest
+    else byte :: unescapeFrom false rest
+
+/-- How overlayfs reads an option's path. -/
+def unescape (text : Bytes) : Bytes :=
+  unescapeFrom false text
+
+/-- Puts a byte at the front of the first piece. -/
+def consHead (byte : UInt8) : List Bytes → List Bytes
+  | [] => [[byte]]
+  | piece :: pieces => (byte :: piece) :: pieces
+
+/-- How overlayfs splits text at a separator: a separator ends a piece
+unless a backslash precedes it, and backslashes stay in the pieces.
+`escaped` is whether the byte before was an escaping backslash. -/
+def splitFrom (separator : UInt8) (escaped : Bool) : Bytes → List Bytes
+  | [] => [[]]
+  | byte :: rest =>
+    if escaped then consHead byte (splitFrom separator false rest)
+    else if byte = separator then [] :: splitFrom separator false rest
+    else consHead byte (splitFrom separator (decide (byte = backslash)) rest)
+
+/-- How overlayfs splits text at a separator. -/
+def split (separator : UInt8) (text : Bytes) : List Bytes :=
+  splitFrom separator false text
+
+/-- Pieces joined with a separator. -/
+def join (separator : UInt8) : List Bytes → Bytes
+  | [] => []
+  | [piece] => piece
+  | piece :: next :: more => piece ++ separator :: join separator (next :: more)
+
+/-- Whether text is one piece when split: no separator outside an escape,
+and no escaping backslash at the very end. -/
+def sealedFrom (separator : UInt8) (escaped : Bool) : Bytes → Bool
+  | [] => !escaped
+  | byte :: rest =>
+    if escaped then sealedFrom separator false rest
+    else if byte = separator then false
+    else sealedFrom separator (decide (byte = backslash)) rest
+
+/-- Whether text is one piece when split. -/
+def sealed (separator : UInt8) (text : Bytes) : Bool :=
+  sealedFrom separator false text
+
+/-- Whether text has neither the separator nor a backslash. -/
+def plain (separator : UInt8) (text : Bytes) : Bool :=
+  text.all fun byte => byte != separator && byte != backslash
+
+/-- The kernel recovers a path from its escaped form exactly. -/
+theorem unescape_escape (path : Bytes) : unescape (escape path) = path := by
+  unfold unescape
+  induction path with
+  | nil => rfl
+  | cons byte rest ih =>
+    cases special : needsEscape byte
+    · have notBackslash : byte ≠ backslash := by
+        intro same
+        simp [needsEscape, same] at special
+      simp [escape, special, unescapeFrom, notBackslash, ih]
+    · simp [escape, special, unescapeFrom, ih]
+
+/-- A sealed piece followed by a separator splits off whole. -/
+theorem splitFrom_sealed_append (separator : UInt8) (more : Bytes) : ∀ (piece : Bytes) (escaped : Bool),
+    sealedFrom separator escaped piece = true →
+    splitFrom separator escaped (piece ++ separator :: more) = piece :: splitFrom separator false more
+  | [], escaped, whole => by
+    simp only [sealedFrom, Bool.not_eq_true'] at whole
+    simp [whole, splitFrom]
+  | byte :: rest, escaped, whole => by
+    cases escaped
+    · by_cases cut : byte = separator
+      · simp [sealedFrom, cut] at whole
+      · simp only [sealedFrom, cut, ite_false, Bool.false_eq_true] at whole
+        simp [splitFrom, cut, consHead, splitFrom_sealed_append separator more rest _ whole]
+    · simp only [sealedFrom, ite_true] at whole
+      simp [splitFrom, consHead, splitFrom_sealed_append separator more rest _ whole]
+
+/-- A sealed piece splits into itself. -/
+theorem splitFrom_sealed (separator : UInt8) : ∀ (piece : Bytes) (escaped : Bool),
+    sealedFrom separator escaped piece = true → splitFrom separator escaped piece = [piece]
+  | [], _, _ => rfl
+  | byte :: rest, escaped, whole => by
+    cases escaped
+    · by_cases cut : byte = separator
+      · simp [sealedFrom, cut] at whole
+      · simp only [sealedFrom, cut, ite_false, Bool.false_eq_true] at whole
+        simp [splitFrom, cut, consHead, splitFrom_sealed separator rest _ whole]
+    · simp only [sealedFrom, ite_true] at whole
+      simp [splitFrom, consHead, splitFrom_sealed separator rest _ whole]
+
+/-- Joined sealed pieces split back into the same pieces: no piece is cut,
+and none is added. -/
+theorem split_join (separator : UInt8) : ∀ pieces : List Bytes, pieces ≠ [] →
+    (∀ piece ∈ pieces, sealed separator piece = true) → split separator (join separator pieces) = pieces
+  | [], nonempty, _ => absurd rfl nonempty
+  | [piece], _, whole => splitFrom_sealed separator piece false (whole piece (by simp))
+  | piece :: next :: more, _, whole => by
+    have rest := split_join separator (next :: more) (List.cons_ne_nil _ _)
+      (fun other member => whole other (List.mem_cons_of_mem _ member))
+    unfold split at rest ⊢
+    rw [join, splitFrom_sealed_append separator _ piece false (whole piece (by simp)), rest]
+
+/-- Text without separator or backslash does not change whether what
+follows it is sealed. -/
+theorem sealed_plain_append (separator : UInt8) (text tail : Bytes) (clean : plain separator text = true) :
+    sealed separator (text ++ tail) = sealed separator tail := by
+  unfold sealed
+  induction text with
+  | nil => rfl
+  | cons byte rest ih =>
+    simp only [plain, List.all_cons, Bool.and_eq_true, bne_iff_ne, ne_eq] at clean
+    simp [sealedFrom, clean.1.1, clean.1.2, ih clean.2]
+
+/-- An escaped path does not change whether what follows it is sealed,
+whether the separator is the comma or the colon. -/
+theorem sealed_escape_append {separator : UInt8} (special : separator = comma ∨ separator = colon)
+    (path tail : Bytes) : sealed separator (escape path ++ tail) = sealed separator tail := by
+  have notBackslash : backslash ≠ separator := by
+    rcases special with isComma | isColon
+    · rw [isComma]; decide
+    · rw [isColon]; decide
+  unfold sealed
+  induction path with
+  | nil => rfl
+  | cons byte rest ih =>
+    cases escaped : needsEscape byte
+    · simp only [needsEscape, Bool.or_eq_false_iff, beq_eq_false_iff_ne, ne_eq] at escaped
+      have differs : byte ≠ separator := by
+        rcases special with isComma | isColon
+        · exact isComma ▸ escaped.1.2
+        · exact isColon ▸ escaped.2
+      have unescaped : needsEscape byte = false := by simp [needsEscape, escaped]
+      simp [escape, unescaped, sealedFrom, differs, escaped.1.1, ih]
+    · simp [escape, escaped, sealedFrom, notBackslash, ih]
+
+/-- An escaped path is one piece, for commas and for colons. -/
+theorem sealed_escape {separator : UInt8} (special : separator = comma ∨ separator = colon) (path : Bytes) :
+    sealed separator (escape path) = true := by
+  have := sealed_escape_append special path []
+  rwa [List.append_nil] at this
+
+/-! ## Mount calls -/
+
+/-- A `mount(2)` flag. -/
+inductive Flag where
+  /-- `MS_RDONLY`, written `ro`. -/
+  | readOnly
+  /-- `MS_NOSUID`, written `nosuid`. -/
+  | noSuid
+  /-- `MS_NODEV`, written `nodev`. -/
+  | noDev
+  deriving DecidableEq, Repr
+
+/-- A flag's name in a mount option list. -/
+def Flag.text : Flag → Bytes
+  | .readOnly => ascii "ro"
+  | .noSuid => ascii "nosuid"
+  | .noDev => ascii "nodev"
+
+/-- One `mount(2)` call, apart from the target directory. -/
+structure MountCall where
+  /-- The filesystem type. -/
+  fstype : Bytes
+  /-- The source argument. -/
+  source : Bytes
+  /-- The flags. -/
+  flags : List Flag
+  /-- The options of the data argument, in order. -/
+  options : List Bytes
+
+/-- The data argument: the options joined with commas. -/
+def MountCall.data (call : MountCall) : Bytes :=
+  join comma call.options
+
+/-- The longest data argument: one page less the terminating NUL. -/
+def dataLimit : Nat := 4095
+
+/-- The read-only mount: flags `ro,nosuid,nodev`; the kernel checks
+permissions from the reported modes (`default_permissions`). `fd` is the
+FUSE device descriptor, and `uid` and `gid` are the server's own. -/
+def readOnlyMount (fd uid gid : Nat) : MountCall :=
+  { fstype := ascii "fuse.terrane", source := ascii "terrane", flags := [.readOnly, .noSuid, .noDev],
+    options := [ascii "fd=" ++ decimal fd, ascii "rootmode=40000", ascii "user_id=" ++ decimal uid,
+      ascii "group_id=" ++ decimal gid, ascii "default_permissions"] }
+
+/-- The image mount. `image` is where the composefs image is mounted; it is
+the only metadata layer. `sealedDir` is the sealed directory; after `::` it
+is a data-only layer, reachable only through the image's redirects.
+`verity=require` refuses any file whose sealed bytes lack the fs-verity
+digest the image records. -/
+def imageCall (image sealedDir : Bytes) : MountCall :=
+  { fstype := ascii "overlay", source := ascii "overlay", flags := [.readOnly, .noSuid, .noDev],
+    options := [ascii "lowerdir=" ++ (escape image ++ (ascii "::" ++ escape sealedDir)), ascii "metacopy=on",
+      ascii "redirect_dir=follow", ascii "verity=require"] }
+
+/-- The writable mount. `lower` is where the read-only mount is mounted.
+`redirect_dir=off`, `metacopy=off`, and `index=off` keep the upper directory
+to the three forms `Overlay` reads. -/
+def writableCall (lower upper work : Bytes) : MountCall :=
+  { fstype := ascii "overlay", source := ascii "overlay", flags := [.noSuid, .noDev],
+    options := [ascii "lowerdir=" ++ escape lower, ascii "upperdir=" ++ escape upper,
+      ascii "workdir=" ++ escape work, ascii "redirect_dir=off", ascii "metacopy=off", ascii "index=off"] }
+
+/-- Whether a path can be passed to the kernel: absolute, and without a NUL
+byte. -/
+def acceptable (path : Bytes) : Bool :=
+  path.head? = some 0x2F && !path.contains 0x00
+
+/-- The image mount's call, or nothing when a path is unacceptable or the
+data argument is too long. -/
+def imageMount (image sealedDir : Bytes) : Option MountCall :=
+  if acceptable image && acceptable sealedDir && decide ((imageCall image sealedDir).data.length ≤ dataLimit)
+  then some (imageCall image sealedDir) else none
+
+/-- The writable mount's call, or nothing when a path is unacceptable or the
+data argument is too long. -/
+def writableMount (lower upper work : Bytes) : Option MountCall :=
+  if acceptable lower && acceptable upper && acceptable work &&
+      decide ((writableCall lower upper work).data.length ≤ dataLimit)
+  then some (writableCall lower upper work) else none
+
+/-- A fixed key followed by an escaped path is one option. -/
+theorem sealed_option (key path : Bytes) (clean : plain comma key = true) :
+    sealed comma (key ++ escape path) = true := by
+  rw [sealed_plain_append comma key _ clean]
+  exact sealed_escape (.inl rfl) path
+
+/-- Fixed text without comma or backslash is one option. -/
+theorem sealed_fixed (text : Bytes) (clean : plain comma text = true) : sealed comma text = true := by
+  have := sealed_plain_append comma text [] clean
+  rwa [List.append_nil] at this
+
+/-- The kernel reads the writable mount's data argument as exactly its six
+options, whatever bytes the three paths hold. No path can end its option
+early, add an option, or change another. -/
+theorem writable_options (lower upper work : Bytes) :
+    split comma (writableCall lower upper work).data = (writableCall lower upper work).options := by
+  refine split_join comma _ (by simp [writableCall]) ?_
+  intro option member
+  simp only [writableCall, List.mem_cons, List.not_mem_nil, or_false] at member
+  rcases member with h | h | h | h | h | h <;> subst h
+  · exact sealed_option _ _ (by decide)
+  · exact sealed_option _ _ (by decide)
+  · exact sealed_option _ _ (by decide)
+  · exact sealed_fixed _ (by decide)
+  · exact sealed_fixed _ (by decide)
+  · exact sealed_fixed _ (by decide)
+
+/-- The kernel reads the image mount's data argument as exactly its four
+options, whatever bytes the two paths hold. -/
+theorem image_options (image sealedDir : Bytes) :
+    split comma (imageCall image sealedDir).data = (imageCall image sealedDir).options := by
+  refine split_join comma _ (by simp [imageCall]) ?_
+  intro option member
+  simp only [imageCall, List.mem_cons, List.not_mem_nil, or_false] at member
+  rcases member with h | h | h | h <;> subst h
+  · rw [sealed_plain_append comma _ _ (by decide), sealed_escape_append (.inl rfl),
+      sealed_plain_append comma _ _ (by decide)]
+    exact sealed_escape (.inl rfl) sealedDir
+  · exact sealed_fixed _ (by decide)
+  · exact sealed_fixed _ (by decide)
+  · exact sealed_fixed _ (by decide)
+
+/-- The kernel reads the image mount's `lowerdir` value as the image, an
+empty piece, and the sealed directory: one metadata layer, then the mark
+that what follows is data-only, then one data-only layer. -/
+theorem image_layers (image sealedDir : Bytes) :
+    split colon (escape image ++ (ascii "::" ++ escape sealedDir)) = [escape image, [], escape sealedDir] := by
+  have second : ascii "::" ++ escape sealedDir = colon :: ([] ++ colon :: escape sealedDir) := by
+    simp [show ascii "::" = [colon, colon] by decide]
+  unfold split
+  rw [second, splitFrom_sealed_append colon _ _ false (sealed_escape (.inr rfl) image),
+    splitFrom_sealed_append colon _ _ false rfl,
+    splitFrom_sealed colon _ false (sealed_escape (.inr rfl) sealedDir)]
+
+/-- The kernel reads the writable mount's `lowerdir` value as one layer. -/
+theorem writable_layers (lower : Bytes) : split colon (escape lower) = [escape lower] :=
+  splitFrom_sealed colon _ false (sealed_escape (.inr rfl) lower)
+
+end Terrane.Mount

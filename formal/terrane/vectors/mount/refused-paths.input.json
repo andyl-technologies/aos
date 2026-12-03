@@ -1,0 +1,11 @@
+{
+ "writable": {
+  "lower": "relative/lower",
+  "upper": "/u",
+  "work": "/w"
+ },
+ "image": {
+  "image": "/i",
+  "sealed": ""
+ }
+}

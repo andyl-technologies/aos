@@ -1,0 +1,46 @@
+{
+  "limit": 10,
+  "grace": 0,
+  "ops": [
+    {
+      "do": "reserve",
+      "id": 1,
+      "amount": 3
+    },
+    {
+      "do": "admit",
+      "id": 1,
+      "key": "abc",
+      "body": "abd"
+    },
+    {
+      "do": "admit",
+      "id": 1,
+      "key": "abcd",
+      "body": "abcd"
+    },
+    {
+      "do": "admit",
+      "id": 2,
+      "key": "abc",
+      "body": "abc"
+    },
+    {
+      "do": "admit",
+      "id": 1,
+      "key": "abc",
+      "body": "abc"
+    },
+    {
+      "do": "reserve",
+      "id": 2,
+      "amount": 3
+    },
+    {
+      "do": "admit",
+      "id": 2,
+      "key": "abc",
+      "body": "abc"
+    }
+  ]
+}

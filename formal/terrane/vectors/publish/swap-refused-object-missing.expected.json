@@ -1,0 +1,9 @@
+{"residue": [["commit-3", "tree-3"]],
+ "performed": 3,
+ "packs": [["commit-3", "tree-3"]],
+ "indexes": [["commit-3", "tree-3"]],
+ "head": null,
+ "effects":
+ [{"op": "putPack", "members": ["commit-3", "tree-3"]},
+  {"op": "putIndex", "members": ["commit-3", "tree-3"]},
+  {"ref": "heads/main", "op": "swapRef", "expect": null, "commit": "commit-3"}]}

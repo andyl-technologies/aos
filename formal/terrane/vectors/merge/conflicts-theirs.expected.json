@@ -1,0 +1,67 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "file",
+     "size": 1,
+     "executable": false,
+     "content":
+     {"inline":
+      "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+    "name": "a"},
+   {"node":
+    {"type": "file",
+     "size": 1,
+     "executable": false,
+     "content":
+     {"inline":
+      "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}},
+    "name": "b"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}},
+       "name": "x"},
+      {"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}},
+       "name": "y"}]},
+    "name": "c"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:5555555555555555555555555555555555555555555555555555555555555555"}},
+       "name": "z"},
+      {"node":
+       {"type": "file",
+        "size": 1,
+        "executable": false,
+        "content":
+        {"inline":
+         "blake3:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}},
+       "name": "zz"}]},
+    "name": "d"},
+   {"node":
+    {"type": "file",
+     "size": 1,
+     "executable": false,
+     "content":
+     {"inline":
+      "blake3:0000000000000000000000000000000000000000000000000000000000000000"}},
+    "name": "f"}]}}
