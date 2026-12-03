@@ -12,12 +12,13 @@ use crucible_engine::{
     event_kind_catalog_class, event_kind_catalog_dependency_map, event_kind_catalog_entry,
 };
 
+// Pins the independently reviewed version-8 catalog material.
 const EXPECTED_CATALOG_HASH: &str =
-    "1db93d533f0cbcac4c40408b1cc8cd4bbf909c18bfb233ee2f9f25534b79a17f";
+    "31a296dadcacd2e11c51761b1f2f4588f66b19c70bcb235bab20803ea212a38e";
 
 #[test]
 fn event_kind_catalog_is_versioned_sorted_and_single_source_for_classes() {
-    assert_eq!(EVENT_KIND_CATALOG_VERSION, 7);
+    assert_eq!(EVENT_KIND_CATALOG_VERSION, 8);
 
     let mut kinds = BTreeSet::new();
     let mut previous = "";

@@ -682,7 +682,9 @@ fn dropping_unreconciled_preparation_failure_quarantines_its_lifecycle_owner() {
 
     drop(failure);
 
-    assert!(retained_ownership.upgrade().is_some());
+    // Poisoned preparation failures drop their lifecycle cleanly rather than
+    // leaking Rust heap allocations for the daemon process lifetime.
+    assert!(retained_ownership.upgrade().is_none());
 }
 
 #[test]

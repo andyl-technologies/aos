@@ -155,7 +155,7 @@ impl QemuLiveAcceleratorServicer {
                 self.pending.insert(
                     identity,
                     PendingAcceleratorCompletion {
-                        due_icount: guest_icount,
+                        due_icount: request.submit_icount(),
                         completion,
                     },
                 );
@@ -168,13 +168,14 @@ impl QemuLiveAcceleratorServicer {
                     sequence: identity.1,
                 });
             }
-            let (due_icount, completion) = match guest_icount.checked_add(request.service_units()) {
-                Some(due_icount) => (due_icount, execute_request(request)?),
-                None => (
-                    guest_icount,
-                    completion_for(request, STATUS_MALFORMED_JOB, &[])?,
-                ),
-            };
+            let (due_icount, completion) =
+                match request.submit_icount().checked_add(request.service_units()) {
+                    Some(due_icount) => (due_icount, execute_request(request)?),
+                    None => (
+                        request.submit_icount(),
+                        completion_for(request, STATUS_MALFORMED_JOB, &[])?,
+                    ),
+                };
             self.pending.insert(
                 identity,
                 PendingAcceleratorCompletion {
@@ -444,6 +445,7 @@ fn completion_for(
         status,
         true,
         request.service_units(),
+        request.submit_icount(),
         request.output_capacity(),
         output,
     )

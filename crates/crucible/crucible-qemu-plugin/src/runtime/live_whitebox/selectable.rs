@@ -36,11 +36,11 @@ pub(super) fn is_message(payload: &[u8]) -> bool {
         .is_some_and(|version| version == 1_u16.to_le_bytes())
 }
 
-/// Preallocated live and post-VMState catalog incarnations.
+/// Live selectable catalog and immutable post-VMState restore baseline.
 pub(super) struct LiveSelectableState {
     capability: WhiteboxGuestInputCapability,
     catalog: SelectableCatalog,
-    restore_catalog: Option<SelectableCatalog>,
+    restore_plan: SelectableCatalogPlan,
     force_vcpu_tb_exit: super::api::QemuForceVcpuTbExitFn,
     vmstop_handoff: Arc<super::super::live_callbacks::SelectableVmstopHandoff>,
     reply_input: LiveSelectableReplyShmemConsumer,
@@ -159,8 +159,8 @@ impl LiveSelectableReplyShmemConsumer {
 }
 
 impl LiveSelectableState {
-    /// Builds a cold priming catalog and exact continuation without duplicating
-    /// the potentially large immutable declaration basis.
+    /// Builds a cold priming catalog and retains the validated baseline plan
+    /// for repeated post-VMState restorations.
     pub(super) fn new(
         plan: &SelectableCatalogPlan,
         capability: WhiteboxGuestInputCapability,
@@ -168,11 +168,11 @@ impl LiveSelectableState {
         vmstop_handoff: Arc<super::super::live_callbacks::SelectableVmstopHandoff>,
         reply_input: LiveSelectableReplyShmemConsumer,
     ) -> Result<Self, SelectableCatalogError> {
-        let (catalog, restore_catalog) = SelectableCatalog::launch_pair_from_plan(plan)?;
+        let (catalog, _validated_restore_catalog) = SelectableCatalog::launch_pair_from_plan(plan)?;
         Ok(Self {
             capability,
             catalog,
-            restore_catalog: Some(restore_catalog),
+            restore_plan: plan.clone(),
             force_vcpu_tb_exit,
             vmstop_handoff,
             reply_input,
@@ -329,13 +329,10 @@ impl LiveSelectableState {
             .map_err(callback_error)
     }
 
-    /// Swaps the exact preallocated continuation after VMState load.
+    /// Reconstructs a fresh catalog incarnation from the immutable baseline
+    /// continuation after VMState load.
     pub(super) fn restore_continuation(&mut self) -> Result<(), LiveWhiteboxError> {
-        let restored = self
-            .restore_catalog
-            .take()
-            .ok_or(LiveWhiteboxError::SelectableRestoreAlreadyApplied)?;
-        self.catalog = restored;
+        self.catalog = SelectableCatalog::from_plan(&self.restore_plan).map_err(callback_error)?;
         self.catalog_events_enabled = true;
         Ok(())
     }

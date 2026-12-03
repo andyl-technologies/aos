@@ -84,7 +84,7 @@ semantic scenario/genesis IDs and their verifier-derived scenario and
 configuration artifact IDs; use those four values in the lineage manifest.
 
 To import a recorded non-genesis configuration, pair the same canonical
-scenario TOML with a nonempty compact Schedule V4:
+scenario TOML with a nonempty compact Schedule V5:
 
 ```sh
 ./result/bin/crucible campaign schedule compile ./decisions.toml \
@@ -100,7 +100,7 @@ scenario TOML with a nonempty compact Schedule V4:
 ```
 
 Configuration compilation accepts at most 32 MiB for each input, requires the
-schedule to round-trip byte-for-byte through the current canonical Schedule V4
+schedule to round-trip byte-for-byte through the current canonical Schedule V5
 codec, and rejects an empty schedule or an unresolved campaign `Selection`.
 Selections require repository-backed opportunity/domain authentication and are
 therefore imported through the daemon rather than asserted by an offline
@@ -109,12 +109,12 @@ artifact before atomically installing the same three-file, no-replace import
 bundle. Its report includes the scenario and configuration semantic IDs,
 verifier-derived artifact IDs, and decision count.
 
-When a Schedule V4 is not already recorded, `campaign schedule compile` accepts
-a strict version-two TOML decision list. It supports the four current offline-
+When a Schedule V5 is not already recorded, `campaign schedule compile` accepts
+a strict version-three TOML decision list. It supports the four current offline-
 authorable decision shapes and both preemption actions:
 
 ```toml
-schema_version = 2
+schema_version = 3
 
 [[decisions]]
 kind = "delivery-order"
@@ -130,6 +130,7 @@ sequence = 7
 kind = "rng-draw"
 stream_domain = "crucible.network.loss"
 stream_name = "client--server"
+address = { kind = "link-frame", direction = "a-to-b", producer_sequence = 7, role = 2 }
 value = 42
 
 [[decisions]]
@@ -146,6 +147,11 @@ from_vcpu = 0
 to_vcpu = 1
 ```
 
+An `rng-draw` names the exact draw it records. A draw on a stream one entity
+owns uses `address = { kind = "ordinal", ordinal = N }`; a draw of a link frame
+uses `kind = "link-frame"` with the frame's `direction` (`a-to-b` or `b-to-a`),
+its `producer_sequence`, and the draw's `role` index.
+
 An interrupt preemption instead uses `action = "interrupt-at"` with
 `target_vcpu` and `irq`. `at_tick` is the exact logical picosecond tick;
 retired instruction counts are diagnostic witnesses, not scheduling coordinates.
@@ -153,7 +159,7 @@ The manifest and output are each bounded to 32 MiB;
 the manifest contains 1 through 65,536 decisions, each delivery order contains
 1 through 65,536 events, and authored strings are bounded to 4,096 bytes without
 NUL or line breaks. The compiler rejects unknown fields and variants, re-decodes
-and byte-compares the canonical Schedule V4, and never replaces an existing
+and byte-compares the canonical Schedule V5, and never replaces an existing
 output. It does not author raw app-random or campaign `Selection` decisions.
 Selections require authenticated opportunity/domain/origin resolution, and
 runtime replay remains the final authority that an authored scheduling point is

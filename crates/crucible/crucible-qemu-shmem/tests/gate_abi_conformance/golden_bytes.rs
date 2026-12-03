@@ -219,6 +219,31 @@ pub(super) fn live_golden_bytes() -> Vec<u8> {
         GOLDEN_NODE_SLOT_BASE + NODE_SLOT_TIMER_WITNESS_COMPLETED_OFFSET,
         1,
     );
+    write_u64(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_SETTLED_CEILING_TICK_OFFSET,
+        256,
+    );
+    write_u32(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_SETTLED_PUBLICATION_SEQUENCE_OFFSET,
+        5,
+    );
+    write_u32(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_ANSWERED_ADVANCE_SEQUENCE_OFFSET,
+        4,
+    );
+    write_u32(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_HOST_PUBLICATION_SIGNAL_OFFSET,
+        3,
+    );
+    write_u32(
+        &mut bytes,
+        GOLDEN_NODE_SLOT_BASE + NODE_SLOT_HOST_PUBLICATION_WAITERS_OFFSET,
+        1,
+    );
 
     write_u64(
         &mut bytes,
@@ -380,6 +405,11 @@ pub(super) fn live_golden_bytes() -> Vec<u8> {
         &mut bytes,
         GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_SERVICE_UNITS_OFFSET,
         16,
+    );
+    write_u64(
+        &mut bytes,
+        GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_SUBMIT_ICOUNT_OFFSET,
+        512,
     );
     bytes[GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_DATA_OFFSET
         ..GOLDEN_ACCELERATOR_ENTRY_BASE + ACCELERATOR_ENTRY_DATA_OFFSET + 4]

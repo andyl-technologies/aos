@@ -40,7 +40,7 @@ use crate::{
 };
 
 const EVENT_LOG_SEGMENT_BINARY_MAGIC: &[u8; 16] = b"CRUCIBLE-ELOGSEG";
-const EVENT_LOG_SEGMENT_BINARY_VERSION: u32 = 5;
+const EVENT_LOG_SEGMENT_BINARY_VERSION: u32 = 6;
 const EVENT_LOG_SEGMENT_NODE_ABSENT: u8 = 0;
 const EVENT_LOG_SEGMENT_NODE_PRESENT: u8 = 1;
 const EVENT_LOG_LEVEL_TRACE: u8 = 0;
@@ -103,6 +103,7 @@ mod liveness;
 mod run_admission;
 mod runtime_state;
 mod scenario;
+mod settled_attestation;
 mod single_scheduler_drive;
 mod single_scheduler_state;
 mod topology;

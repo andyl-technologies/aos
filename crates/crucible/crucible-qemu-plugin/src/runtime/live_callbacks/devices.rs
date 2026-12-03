@@ -126,6 +126,7 @@ impl LiveDeviceCallbackState {
             0,
             false,
             service_units,
+            current_icount,
             u32::try_from(output_capacity).map_err(|_error| {
                 LiveDeviceCallbackError::AcceleratorOutputTooLarge {
                     sequence,
@@ -254,6 +255,7 @@ impl LiveDeviceCallbackState {
     fn cancel_accelerator(
         &mut self,
         slot: &NodeSlot,
+        current_icount: u64,
         sequence: u64,
     ) -> Result<(), LiveDeviceCallbackError> {
         let pending = self
@@ -274,6 +276,7 @@ impl LiveDeviceCallbackState {
             pending.job_kind,
             pending.queue_id,
             pending.service_units,
+            current_icount,
             u32::try_from(pending.output_capacity).map_err(|_error| {
                 LiveDeviceCallbackError::AcceleratorOutputTooLarge {
                     sequence,
@@ -1284,6 +1287,13 @@ impl LiveVcpuTimeCallbackState {
         self.publish_device_completion_pause_if_quiesced("accelerator-poll")?;
         Ok(result)
     }
+
+    fn accelerator_cancel(&self, sequence: u64) -> Result<(), LiveVcpuTimeCallbackError> {
+        let current_icount = self.device_callback_icount()?;
+        self.lock_devices()?
+            .cancel_accelerator(self.slot.get(), current_icount, sequence)
+            .map_err(LiveVcpuTimeCallbackError::live_device)
+    }
 }
 
 // crucible-lint: allow rust-allow -- the callback mirrors every fixed field in QEMU's accelerator ABI.
@@ -1476,11 +1486,7 @@ pub(super) extern "C" fn crucible_qemu_plugin_live_accelerator_cancel_cb(
     let Some(_in_flight) = state.callback_guard() else {
         return -1;
     };
-    match state.lock_devices().and_then(|mut devices| {
-        devices
-            .cancel_accelerator(state.slot.get(), sequence)
-            .map_err(LiveVcpuTimeCallbackError::live_device)
-    }) {
+    match state.accelerator_cancel(sequence) {
         Ok(()) => 0,
         Err(error) => abort_live_callback(error),
     }

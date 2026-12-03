@@ -40,8 +40,16 @@ impl LiveVcpuTimeCallbackState {
         let applied_generation = self
             .logical_restore_continuation_generation
             .load(Ordering::Acquire);
+        if request.generation == 0 {
+            return Err(
+                LiveVcpuTimeCallbackError::LogicalRestoreContinuationReused {
+                    applied_generation,
+                    requested_generation: request.generation,
+                },
+            );
+        }
         if applied_generation != request.generation {
-            if applied_generation != 0 {
+            if request.generation <= applied_generation {
                 return Err(
                     LiveVcpuTimeCallbackError::LogicalRestoreContinuationReused {
                         applied_generation,

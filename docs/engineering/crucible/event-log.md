@@ -191,7 +191,7 @@ the gate or include a run-variable observation in it.
 and their classes:
 
 ```rust
-pub const EVENT_KIND_CATALOG_VERSION: u32 = 7;
+pub const EVENT_KIND_CATALOG_VERSION: u32 = 8;
 
 pub fn event_kind_catalog() -> &'static [EventKindCatalogEntry];
 pub fn event_kind_catalog_entry(kind: &str) -> Option<&'static EventKindCatalogEntry>;
@@ -206,7 +206,7 @@ changing an attribute set bumps the version and regenerates the golden-vector
 canonical serialization:
 
 ```text
-event_kind_catalog.version=7
+event_kind_catalog.version=8
 event_kind_catalog.entries=56
 entry kind=app_random class=causal sources=guest,node attributes=node,request_id,stream_domain,stream_name,value,width
 ...

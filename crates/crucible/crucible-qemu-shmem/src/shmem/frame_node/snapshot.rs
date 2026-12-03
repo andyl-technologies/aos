@@ -23,6 +23,16 @@ pub struct NodeSlotSnapshot {
     pub advance_stop_condition: u8,
     /// Stable even sequence for the paired scheduler advance publication.
     pub advance_publication_sequence: u64,
+    /// Plugin-settled ceiling tick observed by this snapshot.
+    pub settled_ceiling_tick: u64,
+    /// Plugin-published settled-advance sequence observed by this snapshot.
+    pub settled_publication_sequence: u32,
+    /// Advance-publication sequence answered by the plugin's settled publication.
+    pub answered_advance_sequence: u32,
+    /// Cross-process host-publication futex signal word.
+    pub host_publication_signal: u32,
+    /// Registered host-publication futex waiter count.
+    pub host_publication_waiters: u32,
     /// The even publish generation observed for this snapshot.
     pub publish_gen: u32,
     /// Plugin acknowledgement count for drained QEMU control boundaries.

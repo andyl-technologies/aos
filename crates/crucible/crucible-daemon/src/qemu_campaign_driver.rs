@@ -45,6 +45,7 @@ use crate::guest_selectable::{
 use crate::qemu_campaign_lifecycle::{
     GuardedCampaignFindingOracle, GuardedCampaignFindingOracleError,
     GuardedCampaignFindingOracleEvaluation, QemuCheckpointChoiceProvenance,
+    QemuExactCheckpointRefusal,
 };
 use crate::{
     AttemptExecutionContext, AttemptExecutionProduct, AttemptWorkerFailure, CrucibleArtifactError,
@@ -230,6 +231,12 @@ pub enum QemuFreshModeledDriverError {
     /// An internal savepoint-replay proof was absent, repeated, or poisoned.
     #[error("savepoint replay proof state is inconsistent")]
     SavepointReplayProof,
+    /// A savepoint capture reached its stop at a boundary that cannot enter an exact checkpoint.
+    #[error("savepoint capture stop is not checkpoint ready: {refusal}")]
+    SavepointCaptureNotCheckpointReady {
+        /// Structured readiness reason reported by the lifecycle.
+        refusal: QemuExactCheckpointRefusal,
+    },
     /// A post-quantum observation proof disagreed with its scheduler output.
     #[error("observation stop proof disagrees with the completed quantum")]
     ObservationStopProof,
@@ -1027,6 +1034,20 @@ pub trait QemuModeledAttemptLifecycle {
     /// Returns [`SchedulerError`] when quiescence cannot be authenticated.
     fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError>;
 
+    /// Names why the current boundary is not an exact checkpoint boundary.
+    ///
+    /// Returns `None` exactly when [`Self::exact_checkpoint_ready`] would
+    /// report ready. The default can only report an unnamed refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when quiescence cannot be authenticated.
+    fn exact_checkpoint_refusal(
+        &mut self,
+    ) -> Result<Option<QemuExactCheckpointRefusal>, SchedulerError> {
+        Ok((!self.exact_checkpoint_ready()?).then_some(QemuExactCheckpointRefusal::Unnamed))
+    }
+
     /// Reads one live VM's exact marker park, if present.
     ///
     /// # Errors
@@ -1188,6 +1209,12 @@ impl QemuModeledAttemptLifecycle for QemuFreshAttemptLifecycle<'_> {
 
     fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
         QemuFreshAttemptLifecycle::exact_checkpoint_ready(self)
+    }
+
+    fn exact_checkpoint_refusal(
+        &mut self,
+    ) -> Result<Option<QemuExactCheckpointRefusal>, SchedulerError> {
+        QemuFreshAttemptLifecycle::exact_checkpoint_refusal(self)
     }
 
     fn parked_campaign_marker(
@@ -2081,14 +2108,14 @@ fn modeled_stop_outcome(
             },
         ));
     }
-    if !lifecycle
-        .exact_checkpoint_ready()
+    // A savepoint capture stop that cannot be captured completely fails closed
+    // rather than producing a partial checkpoint or advancing further.
+    if let Some(refusal) = lifecycle
+        .exact_checkpoint_refusal()
         .map_err(classify_scheduler_error)?
     {
-        return Err(classify_scheduler_error(
-            SchedulerError::BoundaryViolation {
-                message: String::from("savepoint capture stop is not checkpoint ready"),
-            },
+        return Err(AttemptWorkerFailure::Terminal(
+            QemuFreshModeledDriverError::SavepointCaptureNotCheckpointReady { refusal },
         ));
     }
     Ok(QemuFreshDriveOutcome::CheckpointRequested(

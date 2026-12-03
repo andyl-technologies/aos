@@ -16,7 +16,7 @@
 #define CRUCIBLE_SHMEM_STATIC_ASSERT(COND, MSG) _Static_assert((COND), MSG)
 
 #define CRUCIBLE_SHMEM_REGION_MAGIC UINT64_C(0x314d485343555243)
-#define CRUCIBLE_SHMEM_ABI_VERSION 30u
+#define CRUCIBLE_SHMEM_ABI_VERSION 31u
 #define CRUCIBLE_SHMEM_TICKS_PER_NS 1000u
 #define CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION 50u
 #define CRUCIBLE_SHMEM_ADVANCE_STOP_CONDITION_CEILING 0u
@@ -117,7 +117,12 @@
 #define CRUCIBLE_SHMEM_NODE_SLOT_TIMER_WITNESS_COMPLETED_OFFSET 200u
 #define CRUCIBLE_SHMEM_NODE_SLOT_TIMER_WITNESS_RESERVED_OFFSET 204u
 #define CRUCIBLE_SHMEM_NODE_SLOT_ADVANCE_PUBLICATION_SEQUENCE_OFFSET 208u
-#define CRUCIBLE_SHMEM_NODE_SLOT_PAD4_OFFSET 216u
+#define CRUCIBLE_SHMEM_NODE_SLOT_SETTLED_CEILING_TICK_OFFSET 216u
+#define CRUCIBLE_SHMEM_NODE_SLOT_SETTLED_PUBLICATION_SEQUENCE_OFFSET 224u
+#define CRUCIBLE_SHMEM_NODE_SLOT_ANSWERED_ADVANCE_SEQUENCE_OFFSET 228u
+#define CRUCIBLE_SHMEM_NODE_SLOT_HOST_PUBLICATION_SIGNAL_OFFSET 232u
+#define CRUCIBLE_SHMEM_NODE_SLOT_HOST_PUBLICATION_WAITERS_OFFSET 236u
+#define CRUCIBLE_SHMEM_NODE_SLOT_PAD4_OFFSET 240u
 
 #define CRUCIBLE_SHMEM_RING_HEADER_SIZE 128u
 #define CRUCIBLE_SHMEM_RING_HEADER_ALIGN 128u
@@ -259,7 +264,12 @@ typedef struct CRUCIBLE_SHMEM_ALIGNED(128) crucible_shmem_node_slot {
     _Atomic uint32_t timer_witness_completed;
     _Atomic uint32_t timer_witness_reserved;
     _Atomic uint64_t advance_publication_sequence;
-    uint8_t pad4[40];
+    _Atomic uint64_t settled_ceiling_tick;
+    _Atomic uint32_t settled_publication_sequence;
+    _Atomic uint32_t answered_advance_sequence;
+    _Atomic uint32_t host_publication_signal;
+    _Atomic uint32_t host_publication_waiters;
+    uint8_t pad4[16];
 } crucible_shmem_node_slot;
 
 CRUCIBLE_SHMEM_STATIC_ASSERT(sizeof(crucible_shmem_node_slot) == CRUCIBLE_SHMEM_NODE_SLOT_SIZE, "crucible_shmem_node_slot size");
@@ -302,6 +312,11 @@ CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, timer_witness_fi
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, timer_witness_completed) == CRUCIBLE_SHMEM_NODE_SLOT_TIMER_WITNESS_COMPLETED_OFFSET, "crucible_shmem_node_slot.timer_witness_completed offset");
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, timer_witness_reserved) == CRUCIBLE_SHMEM_NODE_SLOT_TIMER_WITNESS_RESERVED_OFFSET, "crucible_shmem_node_slot.timer_witness_reserved offset");
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, advance_publication_sequence) == CRUCIBLE_SHMEM_NODE_SLOT_ADVANCE_PUBLICATION_SEQUENCE_OFFSET, "crucible_shmem_node_slot.advance_publication_sequence offset");
+CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, settled_ceiling_tick) == CRUCIBLE_SHMEM_NODE_SLOT_SETTLED_CEILING_TICK_OFFSET, "crucible_shmem_node_slot.settled_ceiling_tick offset");
+CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, settled_publication_sequence) == CRUCIBLE_SHMEM_NODE_SLOT_SETTLED_PUBLICATION_SEQUENCE_OFFSET, "crucible_shmem_node_slot.settled_publication_sequence offset");
+CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, answered_advance_sequence) == CRUCIBLE_SHMEM_NODE_SLOT_ANSWERED_ADVANCE_SEQUENCE_OFFSET, "crucible_shmem_node_slot.answered_advance_sequence offset");
+CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, host_publication_signal) == CRUCIBLE_SHMEM_NODE_SLOT_HOST_PUBLICATION_SIGNAL_OFFSET, "crucible_shmem_node_slot.host_publication_signal offset");
+CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, host_publication_waiters) == CRUCIBLE_SHMEM_NODE_SLOT_HOST_PUBLICATION_WAITERS_OFFSET, "crucible_shmem_node_slot.host_publication_waiters offset");
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_node_slot, pad4) == CRUCIBLE_SHMEM_NODE_SLOT_PAD4_OFFSET, "crucible_shmem_node_slot.pad4 offset");
 
 typedef struct CRUCIBLE_SHMEM_ALIGNED(128) crucible_shmem_ring_header {
@@ -1461,10 +1476,11 @@ CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_guest_introspection_entry, 
 #define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_FLAGS_OFFSET 58u
 #define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_DATA_LEN_OFFSET 60u
 #define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_SERVICE_UNITS_OFFSET 64u
-#define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_OUTPUT_CAPACITY_OFFSET 72u
-#define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_DATA_OFFSET 76u
-#define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_RESERVED_OFFSET 4684u
-#define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_RESERVED_LEN 52u
+#define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_SUBMIT_ICOUNT_OFFSET 72u
+#define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_OUTPUT_CAPACITY_OFFSET 80u
+#define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_DATA_OFFSET 84u
+#define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_RESERVED_OFFSET 4692u
+#define CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_RESERVED_LEN 44u
 typedef struct CRUCIBLE_SHMEM_ALIGNED(64) crucible_shmem_accelerator_entry {
     uint64_t sequence;
     uint64_t generation;
@@ -1477,6 +1493,7 @@ typedef struct CRUCIBLE_SHMEM_ALIGNED(64) crucible_shmem_accelerator_entry {
     uint16_t flags;
     uint32_t data_len;
     uint64_t service_units;
+    uint64_t submit_icount;
     uint32_t output_capacity;
     uint8_t data[CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_DATA_BYTES];
     uint8_t reserved[CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_RESERVED_LEN];
@@ -1495,6 +1512,7 @@ CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_accelerator_entry, protocol
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_accelerator_entry, flags) == CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_FLAGS_OFFSET, "crucible_shmem_accelerator_entry.flags offset");
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_accelerator_entry, data_len) == CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_DATA_LEN_OFFSET, "crucible_shmem_accelerator_entry.data_len offset");
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_accelerator_entry, service_units) == CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_SERVICE_UNITS_OFFSET, "crucible_shmem_accelerator_entry.service_units offset");
+CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_accelerator_entry, submit_icount) == CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_SUBMIT_ICOUNT_OFFSET, "crucible_shmem_accelerator_entry.submit_icount offset");
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_accelerator_entry, output_capacity) == CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_OUTPUT_CAPACITY_OFFSET, "crucible_shmem_accelerator_entry.output_capacity offset");
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_accelerator_entry, data) == CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_DATA_OFFSET, "crucible_shmem_accelerator_entry.data offset");
 CRUCIBLE_SHMEM_STATIC_ASSERT(offsetof(crucible_shmem_accelerator_entry, reserved) == CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_RESERVED_OFFSET, "crucible_shmem_accelerator_entry.reserved offset");

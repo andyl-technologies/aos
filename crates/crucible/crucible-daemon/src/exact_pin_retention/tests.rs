@@ -285,10 +285,12 @@ fn selection_authenticates_pin_and_checkpoint_and_survives_restart() {
             &bytes,
         )
         .to_hex(),
-        // The current closure includes the v6 scheduler continuation and its
-        // World-bound I/O ledger. Authenticate the pin and closure above before
-        // pinning these recanonicalized selection bytes.
-        "547dbea896dc4d2c24b24e3b0b1caf58ef75daa24bf52a423dfb09bdd49c77ea"
+        // The current closure includes the v6 scheduler continuation, the v7
+        // checkpoint and v12 network adapter, keyed-blake3-v2 draws, and the v5
+        // schedule transport whose draws carry their addresses. Authenticate
+        // the pin and closure above before pinning these recanonicalized
+        // selection bytes.
+        "c0e9edba333eb12a055076d5159e6a05b5ac62fc4bbd2cf3b06f2e4e1cf3a9cc"
     );
     drop(store);
 

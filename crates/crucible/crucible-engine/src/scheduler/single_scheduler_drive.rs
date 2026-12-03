@@ -1492,6 +1492,13 @@ impl SingleScheduler {
         mut boundary_events: Vec<ScheduledEvent>,
         control_applications: Vec<SchedulerControlApplication>,
     ) -> Result<QuantumOutcome, SchedulerError> {
+        // A stop strictly inside an earlier attested gap is a retirement the
+        // backend attested could not happen there.
+        self.reject_inside_settled_gap(
+            run.plan.index,
+            super::settled_attestation::SettledGapEvidence::Retirement,
+            NodeCounter { ticks: reached },
+        )?;
         if reached < run.plan.before.ticks || reached > run.plan.ceiling.max_advance_icount {
             return Err(SchedulerError::BoundaryViolation {
                 message: format!(
@@ -2020,6 +2027,12 @@ impl SingleScheduler {
             ticks: plan.target_counter,
         };
         self.nodes[plan.index].counter = after;
+        if self.nodes[plan.index]
+            .attested_settled_gap
+            .is_some_and(|gap| after >= gap.settled)
+        {
+            self.nodes[plan.index].attested_settled_gap = None;
+        }
         let after_time = self.node_time_for_counter(&self.nodes[plan.index], after)?;
         if self.nodes[plan.index]
             .exact_local_event

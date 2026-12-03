@@ -56,7 +56,7 @@ const HARD_PENDING_NETWORK_BYTES: usize =
     FaultResourceLimits::compiled_maximum().network_queue_bytes as usize;
 const HARD_CONTACT_SERVICE_ENTRIES: usize =
     FaultResourceLimits::compiled_maximum().network_contact_entries as usize;
-const NETWORK_ADAPTER_CHECKPOINT_VERSION: u16 = 11;
+const NETWORK_ADAPTER_CHECKPOINT_VERSION: u16 = 12;
 const NETWORK_TICK_RATE_SCALE: u128 =
     1_000_000_000 * crucible_engine::model::SIM_TICKS_PER_NS as u128;
 
@@ -80,11 +80,30 @@ fn validate_network_adapter_checkpoint(
     checkpoint: &NetworkAdapterCheckpoint,
     limits: FaultResourceLimits,
 ) -> Result<(), SchedulerError> {
+    let per_coordinate_total =
+        checkpoint
+            .per_coordinate_sequence
+            .values()
+            .try_fold(0_u64, |total, sequence| {
+                sequence
+                    .checked_add(1)
+                    .and_then(|count| total.checked_add(count))
+            });
+    let per_coordinate_valid = match checkpoint.coordinate {
+        None => {
+            checkpoint.coordinate_sequence == 0
+                && checkpoint.journal_sequence == 0
+                && checkpoint.per_coordinate_sequence.is_empty()
+        }
+        Some(coordinate) => {
+            checkpoint.journal_sequence > checkpoint.coordinate_sequence
+                && checkpoint.per_coordinate_sequence.get(&coordinate)
+                    == Some(&checkpoint.coordinate_sequence)
+                && per_coordinate_total == Some(checkpoint.journal_sequence)
+        }
+    };
     if checkpoint.semantic_version != NETWORK_ADAPTER_CHECKPOINT_VERSION
-        || checkpoint.coordinate.is_none() && checkpoint.coordinate_sequence != 0
-        || checkpoint.coordinate.is_none() && checkpoint.journal_sequence != 0
-        || checkpoint.coordinate.is_some()
-            && checkpoint.journal_sequence <= checkpoint.coordinate_sequence
+        || !per_coordinate_valid
         || !checkpoint
             .observations
             .validate(checkpoint.journal_sequence)
@@ -899,6 +918,8 @@ struct NetworkAdapterCheckpoint {
     semantic_version: u16,
     coordinate: Option<u64>,
     coordinate_sequence: u64,
+    #[serde(with = "ordered_map_entries")]
+    per_coordinate_sequence: BTreeMap<u64, u64>,
     journal_sequence: u64,
     observations: super::storage_faults::ProductionFaultObservationJournal,
     effect_state: NetworkEffectRuntimeState,
@@ -952,6 +973,7 @@ fn stage_network_restore(
         pending_outputs: &pending_outputs,
         coordinate: adapter.coordinate,
         coordinate_sequence: adapter.coordinate_sequence,
+        per_coordinate_sequence: &adapter.per_coordinate_sequence,
         journal_sequence: adapter.journal_sequence,
         observations: &adapter.observations,
         effect_state: &adapter.effect_state,
@@ -1337,6 +1359,7 @@ struct NetworkStateDigestView<'a> {
     pending_outputs: &'a [crucible_engine::BackendNetworkOutput],
     coordinate: Option<u64>,
     coordinate_sequence: u64,
+    per_coordinate_sequence: &'a BTreeMap<u64, u64>,
     journal_sequence: u64,
     observations: &'a super::storage_faults::ProductionFaultObservationJournal,
     effect_state: &'a NetworkEffectRuntimeState,
@@ -1353,6 +1376,19 @@ fn network_state_digest_from_parts(
     material.extend_from_slice(&state.committed_frontier.ticks.to_be_bytes());
     material.extend_from_slice(&state.coordinate.unwrap_or(u64::MAX).to_be_bytes());
     material.extend_from_slice(&state.coordinate_sequence.to_be_bytes());
+    let per_coordinate_count =
+        u64::try_from(state.per_coordinate_sequence.len()).map_err(|_| {
+            SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "per-coordinate fault sequence map exceeds the checkpoint width",
+                ),
+            }
+        })?;
+    material.extend_from_slice(&per_coordinate_count.to_be_bytes());
+    for (coordinate, sequence) in state.per_coordinate_sequence {
+        material.extend_from_slice(&coordinate.to_be_bytes());
+        material.extend_from_slice(&sequence.to_be_bytes());
+    }
     material.extend_from_slice(&state.journal_sequence.to_be_bytes());
     let encoded_observations = serde_json::to_vec(state.observations).map_err(|error| {
         SchedulerError::BoundaryViolation {
@@ -1392,10 +1428,10 @@ fn network_state_digest_from_parts(
 }
 
 /// One globally ordered cursor shared by every production fault opportunity.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ProductionFaultEvaluationCursor {
-    coordinate: Option<u64>,
-    coordinate_sequence: u64,
+    last_coordinate: Option<u64>,
+    per_coordinate_sequence: BTreeMap<u64, u64>,
     journal_sequence: u64,
 }
 
@@ -1410,29 +1446,42 @@ impl ProductionFaultEvaluationCursor {
         &mut self,
         coordinate: u64,
     ) -> Result<ProductionFaultEvaluationSequence, SchedulerError> {
-        if self.coordinate == Some(coordinate) {
-            self.coordinate_sequence =
-                self.coordinate_sequence.checked_add(1).ok_or_else(|| {
-                    SchedulerError::BoundaryViolation {
+        let same_coordinate = match self.per_coordinate_sequence.get(&coordinate).copied() {
+            Some(previous) => {
+                previous
+                    .checked_add(1)
+                    .ok_or_else(|| SchedulerError::BoundaryViolation {
                         message: String::from(
                             "signal fault evaluation sequence space is exhausted",
                         ),
-                    }
-                })?;
-        } else {
-            self.coordinate_sequence = 0;
-        }
-        self.coordinate = Some(coordinate);
+                    })?
+            }
+            None => 0,
+        };
         let journal = self.journal_sequence;
-        self.journal_sequence = self.journal_sequence.checked_add(1).ok_or_else(|| {
+        let next_journal = self.journal_sequence.checked_add(1).ok_or_else(|| {
             SchedulerError::BoundaryViolation {
                 message: String::from("fault observation journal sequence space is exhausted"),
             }
         })?;
+        self.per_coordinate_sequence
+            .insert(coordinate, same_coordinate);
+        self.last_coordinate = Some(coordinate);
+        self.journal_sequence = next_journal;
         Ok(ProductionFaultEvaluationSequence {
-            same_coordinate: self.coordinate_sequence,
+            same_coordinate,
             journal,
         })
+    }
+
+    pub(super) fn last_coordinate(&self) -> Option<u64> {
+        self.last_coordinate
+    }
+
+    pub(super) fn last_coordinate_sequence(&self) -> u64 {
+        self.last_coordinate
+            .and_then(|coordinate| self.per_coordinate_sequence.get(&coordinate).copied())
+            .unwrap_or(0)
     }
 }
 
@@ -1583,8 +1632,8 @@ impl ProductionFaultNetworkInterceptor {
         let restored = Self {
             runtime: Arc::new(Mutex::new(runtime)),
             cursor: Arc::new(Mutex::new(ProductionFaultEvaluationCursor {
-                coordinate: staged.adapter.coordinate,
-                coordinate_sequence: staged.adapter.coordinate_sequence,
+                last_coordinate: staged.adapter.coordinate,
+                per_coordinate_sequence: staged.adapter.per_coordinate_sequence,
                 journal_sequence: staged.adapter.journal_sequence,
             })),
             observations,
@@ -1640,18 +1689,21 @@ impl ProductionFaultNetworkInterceptor {
                 message: String::from("production fault observation journal is inconsistent"),
             });
         }
-        let cursor = *cursor_guard;
+        let cursor = cursor_guard.clone();
+        let coordinate = cursor.last_coordinate();
+        let coordinate_sequence = cursor.last_coordinate_sequence();
         let effect_state = checkpoint_network_effect_state(
             &self.effect_state,
             pending_outputs,
-            cursor.coordinate.unwrap_or(0),
+            coordinate.unwrap_or(0),
         );
         let network_state = network_state_digest_from_parts(NetworkStateDigestView {
             scheduler,
             committed_frontier,
             pending_outputs,
-            coordinate: cursor.coordinate,
-            coordinate_sequence: cursor.coordinate_sequence,
+            coordinate,
+            coordinate_sequence,
+            per_coordinate_sequence: &cursor.per_coordinate_sequence,
             journal_sequence: cursor.journal_sequence,
             observations: &observations,
             effect_state: &effect_state,
@@ -1661,8 +1713,9 @@ impl ProductionFaultNetworkInterceptor {
         })?;
         let adapter_state = serde_json::to_vec(&NetworkAdapterCheckpoint {
             semantic_version: NETWORK_ADAPTER_CHECKPOINT_VERSION,
-            coordinate: cursor.coordinate,
-            coordinate_sequence: cursor.coordinate_sequence,
+            coordinate,
+            coordinate_sequence,
+            per_coordinate_sequence: cursor.per_coordinate_sequence,
             journal_sequence: cursor.journal_sequence,
             observations: observations.clone(),
             effect_state,
@@ -1724,7 +1777,7 @@ impl ProductionFaultNetworkInterceptor {
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault evaluation cursor lock is poisoned"),
             })?;
-        let cursor_before = *cursor;
+        let cursor_before = cursor.clone();
         let sequence = cursor.next_sequence(coordinate.virtual_ticks)?;
         let mut staged_scheduler = scheduler.clone();
         let mut staged_pending = pending_outputs.clone();

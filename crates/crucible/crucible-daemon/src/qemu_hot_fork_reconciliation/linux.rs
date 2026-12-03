@@ -577,6 +577,7 @@ where
     completed: LinuxQemuHotForkWorldReconciliationSet<G>,
     diagnostics_reported: bool,
     live_diagnostics_enabled: bool,
+    poisoned: bool,
 }
 
 impl<G> Drop for LinuxQemuHotForkWorldNodeLease<G>
@@ -584,16 +585,21 @@ where
     G: crate::QemuAttemptResourceGuard,
 {
     fn drop(&mut self) {
+        if self.poisoned {
+            return;
+        }
         let Some(mut reconciliation) = self.reconciliation.take() else {
             return;
         };
+        self.poisoned = true;
 
         // An adoption can be rejected after this lease has entered an opaque
-        // API construction transaction. Keep the exact source-parent record,
-        // child authority, target share, and run directory alive after moving
-        // them to fail-closed quarantine.
+        // API construction transaction. `quarantine()` kills the child,
+        // quarantines the target guard, and marks the reconciliation phase as
+        // `Quarantined` so dropping it skips duplicate teardown while freeing
+        // memory and closing owned handles cleanly.
         reconciliation.quarantine();
-        std::mem::forget(reconciliation);
+        drop(reconciliation);
     }
 }
 
@@ -750,6 +756,7 @@ where
             completed,
             diagnostics_reported: false,
             live_diagnostics_enabled: diagnostics::live_diagnostics_enabled(),
+            poisoned: false,
         };
         ProductionVmHotForkNodeAdoption::new(identity, node, lease, run_directory)
     }
@@ -791,8 +798,11 @@ fn retain_failed_world_adoption<G>(
 where
     G: crate::QemuAttemptResourceGuard,
 {
+    // `quarantine()` marks the reconciliation phase as `Quarantined` so
+    // dropping it skips duplicate teardown while freeing memory and closing
+    // owned handles cleanly.
     reconciliation.quarantine();
-    std::mem::forget(reconciliation);
+    drop(reconciliation);
     Err(hot_fork_adoption_error(message))
 }
 

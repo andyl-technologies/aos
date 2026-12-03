@@ -1,6 +1,9 @@
 //! Causal host RUN publication and held selectable continuations.
 
 use super::cap_boundary::resolve_cap_boundary;
+use super::custody_release::{
+    HeldCustodyRelease, carry_custody_release, next_custody_release, release_held_custody,
+};
 use super::dispatch_boundary::resolve_dispatch_boundary;
 use super::held_boundary::{HeldBoundaryRun, backend_run, hold_run_result};
 use super::held_stop::{CommittedHostStop, HeldHostStopKind};
@@ -221,6 +224,11 @@ where
         let mut held_runs = BTreeMap::new();
         let mut boundary_runs = BTreeMap::new();
         for (run, result) in prepared_runs.into_iter().zip(completed) {
+            if let ConcurrentBackendRunResult::Completed(ref outcome) = result {
+                staged_scheduler
+                    .reject_completed_run_inside_settled_gap(run.plan.index, outcome)
+                    .map_err(|error| self.poison_continuation(error))?;
+            }
             original_runs.insert(run.plan.node.node.clone(), run.clone());
             hold_run_result(run, result, 0, &mut held_runs, &mut boundary_runs)
                 .map_err(|error| self.poison_continuation(error))?;
@@ -332,6 +340,10 @@ where
         let mut staged_preselection = None;
         let mut staged_frontier = self.committed_frontier;
         let mut published = Vec::with_capacity(held_limit);
+        // Custody releases publish ahead of the next RUN outcome, which
+        // carries them so every published outcome still names its RUN.
+        let mut custody_released: Option<QuantumOutcome> = None;
+        let mut custody_released_through: Option<VirtualTime> = None;
         while !held_runs.is_empty() || !boundary_runs.is_empty() {
             if staged_scheduler.effective_topology != initial_topology {
                 return Err(self.poison_continuation(SchedulerError::BoundaryViolation {
@@ -368,9 +380,21 @@ where
                 .map_err(|error| self.poison_continuation(error))?
                 .into_iter()
                 .min();
-            let Some((next_time, next_node)) = next else {
+            let Some((run_time, next_node)) = next else {
                 break;
             };
+
+            // A frame leaving adapter custody publishes as its own cut at
+            // its release time, ahead of any RUN that settles later.
+            let custody_release = next_custody_release(
+                &staged_scheduler,
+                &staged_frozen_network_output_times,
+                &staged_pending_network_outputs,
+                run_time,
+                custody_released_through,
+            )
+            .map_err(|error| self.poison_continuation(error))?;
+            let next_time = custody_release.as_ref().map_or(run_time, |(at, _)| *at);
 
             let mut omitted_run = None;
             let mut omitted_nodes = staged_scheduler
@@ -433,6 +457,11 @@ where
                 }
                 original_runs.insert(node.clone(), run.clone());
                 generations.insert(node.clone(), 0);
+                if let ConcurrentBackendRunResult::Completed(ref outcome) = completed {
+                    staged_scheduler
+                        .reject_completed_run_inside_settled_gap(run.plan.index, outcome)
+                        .map_err(|error| self.poison_continuation(error))?;
+                }
                 hold_run_result(run, completed, 0, &mut held_runs, &mut boundary_runs)
                     .map_err(|error| self.poison_continuation(error))?;
                 if let Some(held) = held_runs.get(&node)
@@ -528,6 +557,11 @@ where
                 }
                 generations.insert(node.clone(), generation);
                 original_runs.insert(node.clone(), run.clone());
+                if let ConcurrentBackendRunResult::Completed(ref outcome) = completed {
+                    staged_scheduler
+                        .reject_completed_run_inside_settled_gap(run.plan.index, outcome)
+                        .map_err(|error| self.poison_continuation(error))?;
+                }
                 hold_run_result(
                     run,
                     completed,
@@ -556,6 +590,71 @@ where
                     )
                     .map_err(|error| self.poison_continuation(error))?;
                 }
+                continue;
+            }
+
+            if let Some((_, source)) = custody_release {
+                let before_release = staged_scheduler.clone();
+                let retain_extension =
+                    !boundary_runs.is_empty() || lineage.context_is_current(&before_release);
+                if retain_extension {
+                    lineage
+                        .ensure_extension_room()
+                        .map_err(|error| self.poison_continuation(error))?;
+                }
+                let released = release_held_custody(
+                    HeldCustodyRelease {
+                        scheduler: &mut staged_scheduler,
+                        backend: &mut self.backend,
+                        network_output_interceptor: &mut staged_interceptor,
+                        pending_network_outputs: &mut staged_pending_network_outputs,
+                        frozen_network_output_times: &mut staged_frozen_network_output_times,
+                        pending_observations: &mut staged_pending_observations,
+                        preselection: &mut staged_preselection,
+                        pause_before_live_network_choice: self.pause_before_live_network_choice,
+                        frontier: staged_frontier,
+                    },
+                    next_time,
+                )
+                .map_err(|error| self.poison_continuation(error))?;
+                custody_released_through = Some(next_time);
+
+                // A release moves no node counter; the extension records only
+                // the new configuration and log offset.
+                if retain_extension {
+                    lineage
+                        .extend_commit(&before_release, &staged_scheduler, &source)
+                        .map_err(|error| self.poison_continuation(error))?;
+                }
+                for held in held_runs.values_mut() {
+                    held.run.canonical_lineage = Some(lineage.clone());
+                }
+                for held in boundary_runs.values_mut() {
+                    held.run.canonical_lineage = Some(lineage.clone());
+                }
+                for run in original_runs.values_mut() {
+                    run.canonical_lineage = Some(lineage.clone());
+                }
+
+                let released = carry_custody_release(custody_released.take(), released);
+                if self.parallel_choice_free_boot
+                    && (staged_preselection.is_some()
+                        || !released.discovered_choices.is_empty()
+                        || released.decisions.iter().any(|decision| {
+                            matches!(decision, Decision::Selection(_) | Decision::Override(_))
+                        }))
+                {
+                    return Err(self.poison_continuation(SchedulerError::BoundaryViolation {
+                        message: String::from(
+                            "choice-free parallel boot reached a selectable before the serial boundary",
+                        ),
+                    }));
+                }
+                if staged_preselection.is_some() {
+                    published.push(released);
+                    break;
+                }
+                custody_released = Some(released);
                 continue;
             }
 
@@ -655,6 +754,14 @@ where
                     run.canonical_lineage = Some(lineage.clone());
                 }
                 original_runs.insert(next_node.clone(), held_boundary.run.clone());
+                if let ConcurrentBackendRunResult::Completed(ref outcome) = result {
+                    staged_scheduler
+                        .reject_completed_run_inside_settled_gap(
+                            held_boundary.run.plan.index,
+                            outcome,
+                        )
+                        .map_err(|error| self.poison_continuation(error))?;
+                }
                 hold_run_result(
                     held_boundary.run,
                     result,
@@ -689,11 +796,21 @@ where
                 }));
             }
             let reached = completed.step.reached.ticks;
+            let physical_stop = match completed.step.outcome {
+                crate::AdvanceOutcome::Paused { at } => NodeCounter { ticks: at.retired },
+                crate::AdvanceOutcome::ReachedHorizon => NodeCounter { ticks: reached },
+            };
+            let idle_parked = completed.step.physical_stop == crate::BackendPhysicalStop::Idle;
             let stop_kind = HeldHostStopKind::from_physical_stop(completed.step.physical_stop);
             let stop_node = run.plan.node.clone();
             let stop_index = run.plan.index;
             let release_at = staged_scheduler
                 .backend_network_output_time(&node, Icount { retired: reached })
+                .map_err(|error| self.poison_continuation(error))?;
+            // Every frame and the RUN's physical stop must lie outside the
+            // gap the node already attested empty.
+            staged_scheduler
+                .reject_completed_run_inside_settled_gap(stop_index, &completed)
                 .map_err(|error| self.poison_continuation(error))?;
             let staged_inputs = run
                 .staged_input_events
@@ -725,6 +842,12 @@ where
                     },
                 )
                 .map_err(|error| self.poison_continuation(error))?;
+            staged_scheduler.update_attested_settled_gap(
+                stop_index,
+                physical_stop,
+                NodeCounter { ticks: reached },
+                idle_parked,
+            );
             staged_frontier = outcome.frontier;
             let boundary = BackendBoundaryEvidence {
                 staged_inputs,
@@ -750,6 +873,7 @@ where
             );
             match completed {
                 Ok(outcome) => {
+                    let outcome = carry_custody_release(custody_released.take(), outcome);
                     if retain_extension {
                         lineage
                             .extend_commit(&before_commit, &staged_scheduler, &node)
@@ -803,6 +927,10 @@ where
                 }
                 Err(error) => return Err(self.poison_continuation(error)),
             }
+        }
+
+        if let Some(released) = custody_released {
+            published.push(released);
         }
 
         let offer_configuration = staged_scheduler.configuration().clone();

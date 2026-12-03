@@ -35,7 +35,7 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
             .map_err(|_| SchedulerError::BoundaryViolation {
                 message: String::from("production fault evaluation cursor lock is poisoned"),
             })?;
-        let cursor_before = *cursor;
+        let cursor_before = cursor.clone();
         let shared_runtime = Arc::clone(&self.runtime);
         let mut runtime = shared_runtime
             .lock()

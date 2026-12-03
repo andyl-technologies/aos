@@ -4,10 +4,10 @@ use super::*;
 
 impl ProductionFaultEvaluationCursor {
     fn preview_next_sequence(
-        self,
+        &self,
         coordinate: u64,
     ) -> Result<ProductionFaultEvaluationSequence, SchedulerError> {
-        let mut preview = self;
+        let mut preview = self.clone();
         preview.next_sequence(coordinate)
     }
 }

@@ -651,6 +651,7 @@ fn restore_nodes(
         node.counter = NodeCounter {
             ticks: restored.counter,
         };
+        node.attested_settled_gap = None;
         node.time_mapping = restored.time_mapping;
         node.last_checkpoint = restored.last_checkpoint.clone();
         node.activity = restored.activity;

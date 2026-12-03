@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Computes one node's deterministic fault-event allowance and canonical
+/// prefix offset from the fixed live node set rather than the dynamic batch
+/// size `runs.len()`.
+fn canonical_node_fault_event_share(
+    canonical_index: usize,
+    total_nodes: usize,
+    remaining: usize,
+) -> Result<(usize, usize), BackendError> {
+    let quotient = remaining / total_nodes;
+    let remainder = remaining % total_nodes;
+    let allowance = quotient + usize::from(canonical_index < remainder);
+    let assigned_before = canonical_index
+        .checked_mul(quotient)
+        .and_then(|base| base.checked_add(canonical_index.min(remainder)))
+        .ok_or_else(|| BackendError::Rejected {
+            message: String::from("QEMU concurrent event allowance overflowed"),
+        })?;
+    Ok((allowance, assigned_before))
+}
+
 impl QemuNodeSet {
     pub(super) fn arm_concurrent_fault_event_staging(
         &mut self,
@@ -33,10 +53,29 @@ impl QemuNodeSet {
             .ok_or_else(|| BackendError::Rejected {
                 message: String::from("QEMU concurrent fault-event offset is not representable"),
             })?;
-        let quotient = remaining / runs.len();
-        let remainder = remaining % runs.len();
-        let mut assigned = 0usize;
-        for (index, run) in runs.iter().enumerate() {
+        let total_nodes = self.nodes.len();
+        if total_nodes == 0 {
+            return Err(BackendError::Rejected {
+                message: String::from("QEMU node set has no live nodes for event staging"),
+            });
+        }
+        // Partition the remaining aggregate ceiling across all live nodes in
+        // canonical order so each node receives the exact same allowance
+        // whether discovery dispatches one run (`maximum_runs = 1`) or replay
+        // dispatches all runs (`usize::MAX`).
+        let canonical_order = self.nodes.keys().cloned().collect::<Vec<_>>();
+        for run in runs {
+            let canonical_index =
+                canonical_order
+                    .binary_search(run.node())
+                    .map_err(|_| BackendError::Rejected {
+                        message: format!(
+                            "QEMU node `{}` has no concurrent event-staging allowance",
+                            run.node().name
+                        ),
+                    })?;
+            let (allowance, assigned_before) =
+                canonical_node_fault_event_share(canonical_index, total_nodes, remaining)?;
             let backend = self
                 .nodes
                 .get_mut(run.node())
@@ -46,21 +85,21 @@ impl QemuNodeSet {
                         run.node().name
                     ),
                 })?;
-            let allowance = quotient + usize::from(index < remainder);
-            let node_limit = backend
-                .staged_fault_event_count()
-                .checked_add(allowance)
-                .ok_or_else(|| BackendError::Rejected {
-                    message: String::from(
-                        "QEMU concurrent per-node event allowance is not representable",
-                    ),
-                })?;
-            let current_offset =
-                canonical_base
-                    .checked_add(assigned)
+            let staged = backend.staged_fault_event_count();
+            let node_limit =
+                staged
+                    .checked_add(allowance)
                     .ok_or_else(|| BackendError::Rejected {
-                        message: String::from("QEMU concurrent event offset is not representable"),
+                        message: String::from(
+                            "QEMU concurrent per-node event allowance is not representable",
+                        ),
                     })?;
+            let current_offset = canonical_base
+                .checked_sub(staged)
+                .and_then(|base| base.checked_add(assigned_before))
+                .ok_or_else(|| BackendError::Rejected {
+                    message: String::from("QEMU concurrent event offset is not representable"),
+                })?;
             backend
                 .set_fault_event_staging_limit(
                     node_limit,
@@ -68,11 +107,6 @@ impl QemuNodeSet {
                     budget.configured_event_records,
                 )
                 .map_err(BackendError::from)?;
-            assigned = assigned
-                .checked_add(allowance)
-                .ok_or_else(|| BackendError::Rejected {
-                    message: String::from("QEMU concurrent event allowance overflowed"),
-                })?;
         }
         Ok(())
     }
@@ -294,5 +328,25 @@ impl QemuNodeSet {
                 })?;
             Ok((node, fingerprint.hash))
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_node_share_is_independent_of_run_batch_size() -> Result<(), BackendError> {
+        for (total_nodes, remaining) in [(1, 10), (2, 10), (2, 7), (3, 1), (3, 10)] {
+            let mut sum = 0usize;
+            for index in 0..total_nodes {
+                let (allowance, assigned_before) =
+                    canonical_node_fault_event_share(index, total_nodes, remaining)?;
+                assert_eq!(assigned_before, sum);
+                sum += allowance;
+            }
+            assert_eq!(sum, remaining);
+        }
+        Ok(())
     }
 }

@@ -249,7 +249,7 @@ fn source_admission_accounts_for_live_child_lease_reservations() {
     let candidate = match candidate.into_source() {
         Ok(candidate) => candidate,
         Err(candidate) => {
-            let _retained_for_process_lifetime = Box::leak(candidate);
+            drop(candidate);
             panic!("rejected candidate did not retain exclusive source ownership");
         }
     };

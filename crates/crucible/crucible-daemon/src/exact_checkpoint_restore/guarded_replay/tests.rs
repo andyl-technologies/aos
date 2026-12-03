@@ -406,10 +406,11 @@ fn guarded_replay_reaches_two_recorded_guest_choices_and_rejects_drift()
     let genesis = Configuration::genesis(source.scenario_def());
     let after_rng = crucible_engine::try_step(
         &genesis,
-        Decision::RngDraw(RngDecision {
-            stream: RngStreamId::from_name("before-guest-choice"),
-            value: 7,
-        }),
+        Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::from_name("before-guest-choice"),
+            0,
+            7,
+        )),
     )?;
     let first_decision = Decision::Selection(SelectionDecision::new(&first_selection));
     let after_first = crucible_engine::try_step(&after_rng, first_decision)?;

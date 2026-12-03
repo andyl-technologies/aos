@@ -66,7 +66,10 @@ pub use decision::{
     SignalFaultSelectable, SignalFaultSelectableError, app_random_stream_belongs_to_node,
     validate_app_random_model_selection,
 };
-pub use device::{LinkEmitDecisionRecord, NetworkLinkDirection, device_overlay, device_stream_id};
+pub use device::{
+    LinkEmitDecisionRecord, LinkFrameDrawSite, NetworkLinkDirection, device_overlay,
+    device_stream_id,
+};
 pub use device_subnode::{
     DEFAULT_WORLD_IO_INBOX_CAPACITY, DEFAULT_WORLD_IO_OUTBOX_CAPACITY, DeviceDelivery,
     DeviceSchedulingSubNode, DeviceSchedulingSubNodeCheckpoint,
@@ -168,10 +171,10 @@ pub use model::{
     PreemptionDecision, PreemptionKind, Properties, Property, PropertyKind,
     ReachabilityExpectation, ReachableDisposition, ReadyPoint, RegexProgram, ReplayOracleCheck,
     ReproductionArtifact, ReproductionEventLogArtifact, ReproductionEventLogReplay,
-    ReproductionReplay, ResolvedFaultTarget, RngDecision, RngStreamId, RngStreamPosition,
-    RuntimeState, SIM_TICKS_PER_INSTRUCTION, SIM_TICKS_PER_NS, ScenarioBuilder, ScenarioDef,
-    ScenarioDefForm, ScenarioFamily, ScenarioSelectableLimits, ScenarioSelectables, Schedule,
-    ScheduleError, SchedulerNodeId, SchedulerState, SchedulingNodeKind, SchedulingPoint,
+    ReproductionReplay, ResolvedFaultTarget, RngDecision, RngDrawAddress, RngStreamId,
+    RngStreamPosition, RuntimeState, SIM_TICKS_PER_INSTRUCTION, SIM_TICKS_PER_NS, ScenarioBuilder,
+    ScenarioDef, ScenarioDefForm, ScenarioFamily, ScenarioSelectableLimits, ScenarioSelectables,
+    Schedule, ScheduleError, SchedulerNodeId, SchedulerState, SchedulingNodeKind, SchedulingPoint,
     SearchAssertionFinding, SearchBudget, SearchDiscoveredFailure, SearchExpansion,
     SearchFailureOracle, SearchFrontierChoice, SearchFrontierChoices,
     SearchReplayOracleBisectionRequest, SearchReplayOracleSamplingConfig,
