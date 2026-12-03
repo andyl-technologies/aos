@@ -19,22 +19,14 @@ exports_files([
 filegroup(name = "python", srcs = ["bin/python3"])
 filegroup(name = "bash", srcs = ["bin/bash"])
 
-# The manifest fingerprints the realized Nix reference closure, including
-# support libraries reached through absolute immutable store references.
+# The manifest fingerprints the realized Nix reference closure (every compiler,
+# binutils, glibc, and runtime store path via narHash). All C/C++ tools and
+# include directories in cc_config are absolute immutable Nix store paths, so
+# staging closure.json alone preserves full cache-key soundness without
+# symlinking thousands of unused headers into every Rust and C/C++ sandbox.
 filegroup(
     name = "cc_inputs",
-    srcs = ["closure.json"] + glob([
-        "bin/*",
-        "gcc/bin/*",
-        "gcc/include/**",
-        "gcc/lib/gcc/**",
-        "gcc/libexec/gcc/**",
-        "binutils/bin/*",
-        "sysroot/lib/**",
-        "sysroot-dev/include/**",
-        "sysroot-dev/lib/**",
-        "gcc-runtime/lib/**",
-    ], allow_empty = True),
+    srcs = ["closure.json"],
 )
 filegroup(name = "rustc", srcs = ["bin/rustc"])
 filegroup(name = "rustdoc", srcs = ["bin/rustdoc"])
