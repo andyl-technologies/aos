@@ -18,14 +18,22 @@ PACKAGE = aos_rust_package(
 LIB_SRCS = glob(
     ["src/**/*.rs"],
     exclude = [
+        "src/authority_bootstrap/**/*.rs",
         "src/bin/**/*.rs",
         "src/main.rs",
     ],
 )
 
+COMPILE_DATA = [
+    "src/main.rs",
+    "//crates/hub/aos-hub-db:direct_upload_observation_sources",
+]
+
 COMMON_DEPS = [
     "//crates/artifacts/aos-nar:aos_nar",
+    "//crates/artifacts/aos-oci-types:aos_oci_types",
     "//crates/core/aos-core:aos_core",
+    "//crates/modules/aos-module-docs:aos_module_docs",
     "//crates/registry/aos-registry-client:aos_registry_client",
     "//crates/registry/aos-registry-format:aos_registry_format",
     "@aos_crates//:aes-gcm",
@@ -41,9 +49,12 @@ COMMON_DEPS = [
     "@aos_crates//:futures-util",
     "@aos_crates//:hex",
     "@aos_crates//:hmac",
+    "@aos_crates//:http-body",
+    "@aos_crates//:md-5",
     "@aos_crates//:p256",
     "@aos_crates//:rand",
     "@aos_crates//:reqwest",
+    "@aos_crates//:rusqlite",
     "@aos_crates//:rustix",
     "@aos_crates//:rustls-pemfile",
     "@aos_crates//:semver",
@@ -58,6 +69,7 @@ COMMON_DEPS = [
     "@aos_crates//:toml",
     "@aos_crates//:tower-http",
     "@aos_crates//:tracing",
+    "@aos_crates//:tracing-subscriber",
     "@aos_crates//:url",
     "@aos_crates//:uuid",
     "@aos_crates//:xz2",
@@ -87,6 +99,7 @@ rust_library(
     name = "aos_hub_native",
     crate_name = "aos_hub_native",
     srcs = LIB_SRCS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
@@ -98,6 +111,7 @@ rust_library(
     crate_name = "aos_hub_native",
     crate_features = ["postgres"],
     srcs = LIB_SRCS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
@@ -114,6 +128,7 @@ rust_library(
         "required-live-dialects",
     ],
     srcs = LIB_SRCS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
@@ -126,15 +141,27 @@ rust_library(
     crate_name = "aos_hub_native",
     crate_features = ["test-support"],
     srcs = LIB_SRCS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + HUB_DEPS,
 )
 
+MAIN_SRCS = [
+    "src/main.rs",
+    "src/database_input.rs",
+    "src/indexing.rs",
+    "src/logging.rs",
+    "src/mirror_live_install.rs",
+    "src/password_input.rs",
+    "src/signing_input.rs",
+    "src/snapshot_input.rs",
+] + glob(["src/mirror_live_install/**/*.rs"])
+
 rust_binary(
     name = "aos-hub",
-    srcs = ["src/main.rs"],
+    srcs = MAIN_SRCS,
     crate_root = "src/main.rs",
     package = PACKAGE,
     deps = [
@@ -160,7 +187,7 @@ rust_binary(
 rust_binary(
     name = "aos-hub-postgres",
     crate_features = ["postgres"],
-    srcs = ["src/main.rs"],
+    srcs = MAIN_SRCS,
     crate_root = "src/main.rs",
     package = PACKAGE,
     deps = [
@@ -184,6 +211,50 @@ rust_binary(
     ],
 )
 
+rust_binary(
+    name = "aos-hub-authority-postgres",
+    crate_features = ["postgres"],
+    srcs = ["src/bin/aos-hub-authority.rs"],
+    crate_root = "src/bin/aos-hub-authority.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_hub_native_postgres",
+    ] + COMMON_DEPS + HUB_POSTGRES_DEPS,
+)
+
+rust_binary(
+    name = "aos-hub-authority-bootstrap-postgres",
+    crate_features = ["postgres"],
+    srcs = ["src/bin/aos-hub-authority-bootstrap.rs"] + glob(["src/authority_bootstrap/**/*.rs"]),
+    crate_root = "src/bin/aos-hub-authority-bootstrap.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_hub_native_postgres",
+    ] + COMMON_DEPS + HUB_POSTGRES_DEPS,
+)
+
+rust_binary(
+    name = "aos-hub-direct-review-postgres",
+    crate_features = ["postgres"],
+    srcs = ["src/bin/aos-hub-direct-review.rs"],
+    crate_root = "src/bin/aos-hub-direct-review.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_hub_native_postgres",
+    ] + COMMON_DEPS + HUB_POSTGRES_DEPS,
+)
+
+rust_binary(
+    name = "aos-hub-provider-conformance-postgres",
+    crate_features = ["postgres"],
+    srcs = ["src/bin/aos-hub-provider-conformance.rs"],
+    crate_root = "src/bin/aos-hub-provider-conformance.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_hub_native_postgres",
+    ] + COMMON_DEPS + HUB_POSTGRES_DEPS,
+)
+
 rust_test(
     name = "aos_hub_dialect_contract",
     srcs = [
@@ -202,9 +273,7 @@ rust_test(
     tags = ["aos-license:apache-host"],
     deps = COMMON_DEPS + HUB_ALL_DIALECTS_DEPS + [
         ":aos_hub_native_all_dialects",
-        "//crates/artifacts/aos-oci-types:aos_oci_types",
         "@aos_crates//:futures",
-        "@aos_crates//:rusqlite",
         "@aos_crates//:sqlx",
     ],
 )
@@ -212,13 +281,13 @@ rust_test(
 rust_test(
     name = "aos_hub_native_test",
     srcs = LIB_SRCS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     edition = "2021",
     env = {"PATH": TEST_TOOLS_PATH},
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [
         "//crates/artifacts/aos-oci:aos_oci",
-        "//crates/artifacts/aos-oci-types:aos_oci_types",
         "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-client:aos_hub_client",
         "//crates/hub/aos-hub-db:aos_hub_db_test_fixtures",
@@ -232,7 +301,6 @@ rust_test(
         "@aos_crates//:jsonwebtoken",
         "@aos_crates//:lzma-rs",
         "@aos_crates//:rcgen",
-        "@aos_crates//:rusqlite",
         "@aos_crates//:sqlx",
         "@aos_crates//:tower",
     ],
@@ -257,10 +325,18 @@ aos_package(
     artifacts = {
         ":aos-hub-postgres": "bin/aos-hub",
         ":aos-hub-egress-postgres": "bin/aos-hub-egress",
+        ":aos-hub-authority-postgres": "bin/aos-hub-authority",
+        ":aos-hub-authority-bootstrap-postgres": "bin/aos-hub-authority-bootstrap",
+        ":aos-hub-direct-review-postgres": "bin/aos-hub-direct-review",
+        ":aos-hub-provider-conformance-postgres": "bin/aos-hub-provider-conformance",
     },
     executables = [
         "bin/aos-hub",
         "bin/aos-hub-egress",
+        "bin/aos-hub-authority",
+        "bin/aos-hub-authority-bootstrap",
+        "bin/aos-hub-direct-review",
+        "bin/aos-hub-provider-conformance",
     ],
 )
 

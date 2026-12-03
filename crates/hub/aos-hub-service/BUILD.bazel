@@ -18,9 +18,24 @@ PACKAGE = aos_rust_package(
 
 STATIC_ASSETS = glob(["src/web/static_assets/**"])
 
+COMPILE_DATA = STATIC_ASSETS + [
+    "//api/proto:hub_protos",
+]
+
 filegroup(
     name = "static_assets",
     srcs = STATIC_ASSETS,
+)
+
+filegroup(
+    name = "observation_sources",
+    srcs = [
+        "src/connect.rs",
+        "src/direct_upload.rs",
+        "src/service.rs",
+        "src/service/operations/registries/configuration_mutations.rs",
+        "src/service/operations/registries/configuration_reads.rs",
+    ],
 )
 
 cargo_build_script(
@@ -63,6 +78,7 @@ COMMON_DEPS = [
     "semver",
     "serde",
     "serde_json",
+    "serde_urlencoded",
     "sha2",
     "thiserror",
     "toml",
@@ -88,7 +104,7 @@ rust_library(
     name = "aos_hub_service",
     crate_name = "aos_hub_service",
     srcs = glob(["src/**/*.rs"]),
-    compile_data = STATIC_ASSETS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = aos_crates_deps(["async-trait"]),
@@ -103,7 +119,7 @@ rust_library(
     crate_name = "aos_hub_service",
     crate_features = ["postgres"],
     srcs = glob(["src/**/*.rs"]),
-    compile_data = STATIC_ASSETS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = aos_crates_deps(["async-trait"]),
@@ -118,7 +134,7 @@ rust_library(
     crate_name = "aos_hub_service",
     crate_features = ["do-e2e-test-support"],
     srcs = glob(["src/**/*.rs"]),
-    compile_data = STATIC_ASSETS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = aos_crates_deps(["async-trait"]),
@@ -133,7 +149,7 @@ rust_library(
     crate_name = "aos_hub_service",
     crate_features = ["query-timing"],
     srcs = glob(["src/**/*.rs"]),
-    compile_data = STATIC_ASSETS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = aos_crates_deps(["async-trait"]),
@@ -153,7 +169,7 @@ rust_library(
         "do-e2e-test-support",
     ],
     srcs = glob(["src/**/*.rs"]),
-    compile_data = STATIC_ASSETS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = aos_crates_deps(["async-trait"]),
@@ -169,7 +185,7 @@ rust_library(
     crate_name = "aos_hub_service",
     crate_features = ["test-fixtures"],
     srcs = glob(["src/**/*.rs"]),
-    compile_data = STATIC_ASSETS,
+    compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = aos_crates_deps(["async-trait"]),

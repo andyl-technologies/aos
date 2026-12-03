@@ -17,6 +17,7 @@
   mkAosCargoPackage,
   mkCargoArtifacts,
   mkCargoDummySource,
+  aosWorkspaceSliceFor,
   aosWorkspaceVendor,
   libssh2,
   openssl,
@@ -174,18 +175,29 @@
     buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf aos-hub-console-dist];
     runtimeDeps = [openssl sqlite libssh2 zlib];
   };
+  nativeSource =
+    (aosWorkspaceSliceFor {
+      cargoFlags = "-p aos-hub-native --features postgres";
+    })
+    .src;
 in
   if stdenv.hostPlatform.isLinux
   then
     mkAosBazelFirstPartyPackage {
       pname = "aos-hub";
       inherit version platformSupport smokeTest meta;
+      src = nativeSource;
       packageLabel = "//crates/hub/aos-hub-native:postgres_package";
       packageName = "aos-hub-native";
       hubConsoleDist = aos-hub-console-dist;
       runtimeDeps = [openssl sqlite libssh2 zlib];
       module = ./_aos-hub;
       moduleDeps = [service-management aos-filesystem-provider];
+      passthru = {
+        cargoArtifactContract = cargoArtifactContract // {inherit cargoEnv;};
+        inherit cargoDeps cargoEnv;
+        evidenceSources = [nativeSource cargoDeps];
+      };
     }
   else
     mkAosCargoPackage {

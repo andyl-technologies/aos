@@ -50,10 +50,14 @@ rust_library(
     deps = [
         ":build_script",
     ] + aos_crates_deps([
+        "base64",
+        "hex",
         "pbjson",
         "prost",
         "serde",
         "serde_json",
+        "sha2",
+        "url",
     ]),
 )
 

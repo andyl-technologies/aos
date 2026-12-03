@@ -5,6 +5,7 @@
 }: {
   pname,
   version,
+  src ? null,
   build,
   packageLabel,
   packageName ? pname,
@@ -51,8 +52,7 @@
     installSpecs;
 in
   pkgs.mkDerivation ({
-      inherit pname version runtimeDeps propagatedDeps meta;
-      src = null;
+      inherit pname version src runtimeDeps propagatedDeps meta;
       sharedBuildCache = false;
       buildDeps = [pkgs.buildPackages.python3] ++ buildDeps;
       # Dynamic Bazel-linked binaries link libgcc_s from the AOS GCC runtime

@@ -219,6 +219,7 @@
       '';
       "configuration_provider.env" = "";
       "crucible_plugin.env" = "";
+      "hub_worker.env" = "";
       "nftables.env" = "";
       "zfs.env" = "";
     };
@@ -431,5 +432,6 @@
     (import ./development.nix {
       inherit pkgs lib;
       workspace = aosBazelWorkspace;
-    }).launcher;
+    })
+    .launcher;
 }

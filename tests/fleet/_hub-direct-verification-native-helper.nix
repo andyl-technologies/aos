@@ -3,7 +3,7 @@
 # its Wasm distribution, the ordinary Native service or any production command.
 {pkgs}: let
   worker = pkgs.aos-hub-direct-guard-e2e.passthru.workerDist;
-  vendor = builtins.elemAt pkgs.aos-hub.passthru.evidenceSources 1;
+  vendor = pkgs.aos-hub.passthru.cargoDeps or (builtins.elemAt pkgs.aos-hub.passthru.evidenceSources 1);
   selector = "external_object::stage::tests::observation::actual_verification_hold_observation";
   # The Native test-support dependency requires the ordinary test profile.
   cargoCommand = "test --frozen --offline --no-run -p aos-hub-worker --lib --features do-e2e -j$NIX_BUILD_CORES";

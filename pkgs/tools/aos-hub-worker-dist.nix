@@ -222,7 +222,7 @@ in
     };
 
     inherit version;
-    src = null;
+    src = workerSource;
     sharedBuildCache = false;
     buildDeps = [buildWasmBindgen buildNodejs];
     passthru = {

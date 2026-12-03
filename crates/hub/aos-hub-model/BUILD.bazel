@@ -16,12 +16,15 @@ PACKAGE = aos_rust_package(
 
 COMMON_DEPS = [
     "//crates/artifacts/aos-oci-types:aos_oci_types",
+    "//crates/hub/aos-hub-api:aos_hub_api",
+    "//crates/modules/aos-module-docs:aos_module_docs",
     "//crates/registry/aos-registry-format:aos_registry_format",
 ] + aos_crates_deps([
     "aes-gcm",
     "anyhow",
     "argon2",
     "base64",
+    "ed25519-dalek",
     "hex",
     "hmac",
     "password-hash",
