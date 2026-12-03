@@ -113,3 +113,23 @@ cold-page eviction and on-demand page-in:
   reserves `MemoryBudget` per faulted 4 KiB page, and resolves missing faults
   from durable backing via `UFFDIO_COPY`. When restricted (`EPERM`/`ENOSYS`),
   `select_paused_restore_mode` falls back to explicit eager page-range restore.
+
+## Page-granular durable RAM store and lazy restore
+
+`crates/crucible/crucible-store/src/ram/` integrates `crucible-ram`'s 4 KiB
+logical page identities (`PageDigest`, `RegionTree`, `RamSnapshot`,
+`RootRecord`) with `crucible-store`'s `ImmutableBlobBackend` and `DecodeBudget`:
+
+- **`PageGranularRamStore`** persists 4 KiB logical guest RAM pages under
+  `ObjectKind::RamExtent`, deduplicating identical pages by BLAKE3-256
+  `PageDigest` and content identity both within a snapshot and across
+  checkpoints (`persist_snapshot` and `persist_incremental_snapshot`).
+- **`RamSnapshotManifest`** stores the `Scope::Exact` `RootRecord` alongside a
+  canonical sorted unique-page palette and run-length encoded region page tables
+  under `ObjectKind::ExactManifest`, failing closed when `DecodeBudget` byte,
+  item, or depth ceilings are exceeded.
+- **`LazyRamRestorer`** opens and verifies only the manifest and its Merkle
+  `RegionTree` commitments without fetching page blobs eagerly, then loads
+  requested 4 KiB page indices strictly on demand under `DecodeBudget` while
+  authenticating every fetched page against its Merkle `PageDigest` and
+  `ContentId`.

@@ -3518,6 +3518,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "blake3",
+ "crucible-ram",
  "crucible-sqlite-heap",
  "rusqlite",
  "rustix",
