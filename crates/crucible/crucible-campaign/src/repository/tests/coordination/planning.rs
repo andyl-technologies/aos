@@ -1303,8 +1303,7 @@ fn canonical_frontier_planner_carries_the_first_ready_offer_across_pages() {
 
 #[test]
 fn canonical_search_driver_carries_a_first_page_winner_through_restart_and_acceptance() {
-    let (repository, lineage, base_policy, _, planner_authority, debugger_authority) =
-        authorized_fixture();
+    let (repository, lineage, base_policy, _) = authorized_fixture();
     let policy = CampaignPolicy::new(
         CampaignPolicy::identity(
             base_policy.scenario(),
@@ -1407,7 +1406,7 @@ fn canonical_search_driver_carries_a_first_page_winner_through_restart_and_accep
     let repository = Arc::new(repository);
     let mut driver = CampaignPlannerDriver::new(
         Arc::clone(&repository),
-        canonical_search_planner_client(&planner_authority, Arc::clone(&calls), strategy),
+        canonical_search_planner_client(Arc::clone(&calls), strategy),
         basis.engine().clone(),
         basis.artifact().clone(),
         basis.initial_state().clone(),
@@ -1432,18 +1431,13 @@ fn canonical_search_driver_carries_a_first_page_winner_through_restart_and_accep
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     drop(driver);
 
-    let restarted = Arc::new(
-        CampaignRepository::with_component_authorities(
-            Arc::clone(&repository.blobs),
-            Arc::clone(&repository.refs),
-            planner_authority.clone(),
-            debugger_authority,
-        )
-        .expect("reopen repository"),
-    );
+    let restarted = Arc::new(CampaignRepository::new(
+        Arc::clone(&repository.blobs),
+        Arc::clone(&repository.refs),
+    ));
     let mut restarted_driver = CampaignPlannerDriver::new(
         Arc::clone(&restarted),
-        canonical_search_planner_client(&planner_authority, Arc::clone(&calls), strategy),
+        canonical_search_planner_client(Arc::clone(&calls), strategy),
         basis.engine().clone(),
         basis.artifact().clone(),
         basis.initial_state().clone(),
@@ -1680,7 +1674,7 @@ fn canonical_search_request_rejects_forged_domain_semantics_and_parent_ancestry(
 
 #[test]
 fn canonical_search_request_rejects_coherent_unrelated_parent_before_acceptance() {
-    let (repository, lineage, base_policy, _, planner_authority, _) = authorized_fixture();
+    let (repository, lineage, base_policy, _) = authorized_fixture();
     let policy = CampaignPolicy::new(
         CampaignPolicy::identity(
             base_policy.scenario(),
@@ -1818,13 +1812,10 @@ fn canonical_search_request_rejects_coherent_unrelated_parent_before_acceptance(
         CampaignPlanningBundle::new(objects).expect("forged search bundle"),
     )
     .expect("structurally coherent forged request");
-    let response = canonical_search_planner_client(
-        &planner_authority,
-        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        strategy,
-    )
-    .plan(&forged_request)
-    .expect("checked planner accepts coherent request shape");
+    let response =
+        canonical_search_planner_client(Arc::new(std::sync::atomic::AtomicUsize::new(0)), strategy)
+            .plan(&forged_request)
+            .expect("checked planner accepts coherent request shape");
     assert!(matches!(
         repository.accept_planner_response(name, &forged_request, &response),
         Err(CampaignRepositoryError::Integrity {
@@ -2146,30 +2137,17 @@ fn canonical_puct_planner_ranks_every_ready_offer_and_replays_owner_guidance() {
 
 #[test]
 fn planner_driver_rejects_invalid_static_configuration_without_repository_writes() {
-    let (repository, _, _, blobs, planner_authority, _) = authorized_fixture();
+    let (repository, _, _, blobs) = authorized_fixture();
     let repository = Arc::new(repository);
     let (engine, artifact, initial_state, budget) = canonical_planner_driver_basis(&repository);
     let before = blobs
         .object_count()
         .expect("object count before validation");
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let wrong_authority = PlannerAuthorityKey::from_bytes([31; 32]).expect("wrong authority");
     assert!(matches!(
         CampaignPlannerDriver::new(
             Arc::clone(&repository),
-            canonical_planner_client(&wrong_authority, Arc::clone(&calls)),
-            engine.clone(),
-            artifact.clone(),
-            initial_state.clone(),
-            1,
-            budget,
-        ),
-        Err(CampaignPlannerDriverConfigError::AuthorityMismatch)
-    ));
-    assert!(matches!(
-        CampaignPlannerDriver::new(
-            Arc::clone(&repository),
-            canonical_planner_client(&planner_authority, Arc::clone(&calls)),
+            canonical_planner_client(Arc::clone(&calls)),
             engine.clone(),
             artifact.clone(),
             initial_state.clone(),
@@ -2190,7 +2168,7 @@ fn planner_driver_rejects_invalid_static_configuration_without_repository_writes
     assert!(matches!(
         CampaignPlannerDriver::new(
             repository,
-            canonical_planner_client(&planner_authority, calls),
+            canonical_planner_client(calls),
             engine,
             artifact,
             other_state,
@@ -2207,7 +2185,7 @@ fn planner_driver_rejects_invalid_static_configuration_without_repository_writes
 
 #[test]
 fn campaign_supervisor_applies_cancel_and_checkpoint_pause_policies_without_planning() {
-    let (repository, lineage, policy, _, planner_authority, _) = authorized_fixture();
+    let (repository, lineage, policy, _) = authorized_fixture();
     let (_, admitted, _) =
         admitted_observation_fixture(&repository, &lineage, &policy, "campaign-supervisor-pause");
     let running = repository
@@ -2225,7 +2203,7 @@ fn campaign_supervisor_applies_cancel_and_checkpoint_pause_policies_without_plan
     let (engine, artifact, initial_state, budget) = canonical_planner_driver_basis(&repository);
     let planner = CampaignPlannerDriver::new(
         Arc::clone(&repository),
-        canonical_planner_client(&planner_authority, Arc::clone(&planner_calls)),
+        canonical_planner_client(Arc::clone(&planner_calls)),
         engine,
         artifact,
         initial_state,
@@ -2381,7 +2359,7 @@ fn campaign_supervisor_applies_cancel_and_checkpoint_pause_policies_without_plan
 
 #[test]
 fn campaign_supervisor_plans_only_after_executor_scan_proves_no_ready_attempt() {
-    let (repository, lineage, policy, _, planner_authority, _) = authorized_fixture();
+    let (repository, lineage, policy, _) = authorized_fixture();
     let (_, private_target, _) =
         admitted_observation_fixture(&repository, &lineage, &policy, "private-target-basis");
     let created = repository
@@ -2407,7 +2385,7 @@ fn campaign_supervisor_plans_only_after_executor_scan_proves_no_ready_attempt() 
     let (engine, artifact, initial_state, budget) = canonical_planner_driver_basis(&repository);
     let planner = CampaignPlannerDriver::new(
         Arc::clone(&repository),
-        canonical_planner_client(&planner_authority, Arc::clone(&planner_calls)),
+        canonical_planner_client(Arc::clone(&planner_calls)),
         engine,
         artifact,
         initial_state,
@@ -2479,7 +2457,7 @@ fn campaign_supervisor_plans_only_after_executor_scan_proves_no_ready_attempt() 
 
 #[test]
 fn planner_driver_does_not_reinvoke_a_terminal_current_view() {
-    let (repository, lineage, policy, _, planner_authority, _) = authorized_fixture();
+    let (repository, lineage, policy, _) = authorized_fixture();
     let repository = Arc::new(repository);
     let created = repository
         .create_funded(
@@ -2493,7 +2471,7 @@ fn planner_driver_does_not_reinvoke_a_terminal_current_view() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut driver = CampaignPlannerDriver::new(
         Arc::clone(&repository),
-        canonical_planner_client(&planner_authority, Arc::clone(&calls)),
+        canonical_planner_client(Arc::clone(&calls)),
         engine,
         artifact,
         initial_state,
@@ -2552,7 +2530,7 @@ fn planner_driver_does_not_reinvoke_a_terminal_current_view() {
 fn planner_driver_waits_for_each_allowance_and_resumes_after_a_grant() {
     use crate::CampaignBudgetError;
 
-    let (repository, lineage, policy, _, authority, _) = authorized_fixture();
+    let (repository, lineage, policy, _) = authorized_fixture();
     let repository = Arc::new(repository);
     let created = repository
         .create("planner-budget", &lineage, &policy, &BTreeMap::new())
@@ -2581,7 +2559,7 @@ fn planner_driver_waits_for_each_allowance_and_resumes_after_a_grant() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut driver = CampaignPlannerDriver::new(
         Arc::clone(&repository),
-        canonical_planner_client(&authority, Arc::clone(&calls)),
+        canonical_planner_client(Arc::clone(&calls)),
         engine,
         artifact,
         state,
@@ -2677,7 +2655,7 @@ impl<S: crate::PlannerService> crate::PlannerService for BlockingPlannerService<
 
 #[test]
 fn planner_driver_releases_repository_mutation_ownership_during_component_work() {
-    let (repository, lineage, policy, _, planner_authority, _) = authorized_fixture();
+    let (repository, lineage, policy, _) = authorized_fixture();
     let repository = Arc::new(repository);
     let genesis = repository
         .create_funded(
@@ -2703,18 +2681,14 @@ fn planner_driver_releases_repository_mutation_ownership_during_component_work()
     let inner = crate::AuthorizedPlannerService::new(
         CanonicalFrontierPlanner,
         ExactCanonicalPlannerSupervisor { calls },
-        planner_authority.clone(),
     );
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let planner = crate::PlannerClient::new(
-        BlockingPlannerService {
-            started: started_tx,
-            release: release_rx,
-            inner,
-        },
-        planner_authority,
-    );
+    let planner = crate::PlannerClient::new(BlockingPlannerService {
+        started: started_tx,
+        release: release_rx,
+        inner,
+    });
     let mut driver = CampaignPlannerDriver::new(
         Arc::clone(&repository),
         planner,

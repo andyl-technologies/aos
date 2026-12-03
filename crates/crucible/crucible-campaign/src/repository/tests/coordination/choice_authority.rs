@@ -76,9 +76,9 @@ fn choice_discovery_is_exact_replayable_and_required_before_branching() {
         object_response.object(),
         crate::CampaignChoiceObject::Domain(domain) if domain.id().expect("domain id") == opportunity.domain()
     ));
-    let (choice_page, index_proof, page_proof) = repository
+    let choice_page = repository
         .scan_choice_page(discovery_snapshot.snapshot.roots().graph, None, 1)
-        .expect("authenticated choice page");
+        .expect("choice page");
     assert_eq!(
         choice_page.entries(),
         &[(
@@ -86,8 +86,6 @@ fn choice_discovery_is_exact_replayable_and_required_before_branching() {
             request.opportunity().content_id(),
         )]
     );
-    assert!(index_proof.node_count() > 0);
-    assert!(page_proof.node_count() > 0);
     let choice_index = repository
         .merkle
         .get(
@@ -243,21 +241,7 @@ fn choice_authority_is_scoped_to_the_exact_parent_branch_point() {
 
 #[test]
 fn authority_adapters_bind_canonical_messages_without_prevalidation_writes() {
-    let shared = [41; 32];
-    assert!(matches!(
-        CampaignRepository::with_component_authorities(
-            Arc::new(MemoryBlobBackend::new("equal-authority", 1024)),
-            Arc::new(MemoryRefBackend::new()),
-            PlannerAuthorityKey::from_bytes(shared).expect("shared planner authority"),
-            DebuggerAuthorityKey::from_bytes(shared).expect("shared debugger authority"),
-        ),
-        Err(CampaignRepositoryError::Integrity {
-            reason: "component-authority-keys-must-be-distinct"
-        })
-    ));
-    let (repository, lineage, policy, blobs, planner_key, debugger_key) = authorized_fixture();
-    assert!(PlannerAuthorityKey::from_bytes([0; 32]).is_err());
-    assert!(DebuggerAuthorityKey::from_bytes([0; 32]).is_err());
+    let (repository, lineage, policy, blobs) = authorized_fixture();
 
     let debugger_genesis = repository
         .create("debugger-authority", &lineage, &policy, &BTreeMap::new())
@@ -305,61 +289,13 @@ fn authority_adapters_bind_canonical_messages_without_prevalidation_writes() {
         )
         .expect("discover debugger choice");
 
-    let wrong_debugger_key =
-        DebuggerAuthorityKey::from_bytes([29; 32]).expect("wrong debugger key");
-    let wrong_debugger = DebuggerSubmission::authorize(
-        &wrong_debugger_key,
-        discovered.new_snapshot,
-        session,
-        debugger_request.clone(),
-    )
-    .expect("wrong debugger submission");
-    let objects_before_debugger_rejection = blobs
-        .object_count()
-        .expect("debugger objects before rejection");
-    assert!(matches!(
-        repository.submit_debugger_branch_request("debugger-authority", &wrong_debugger),
-        Err(CampaignRepositoryError::Integrity {
-            reason: "debugger-submission-authentication-failed"
-        })
-    ));
-    assert_eq!(
-        blobs
-            .object_count()
-            .expect("debugger objects after rejection"),
-        objects_before_debugger_rejection
-    );
-
-    let debugger_submission = DebuggerSubmission::authorize(
-        &debugger_key,
-        discovered.new_snapshot,
-        session,
-        debugger_request,
-    )
-    .expect("authorize debugger submission");
+    let debugger_submission =
+        DebuggerSubmission::new(discovered.new_snapshot, session, debugger_request)
+            .expect("build debugger submission");
     let debugger_bytes = debugger_submission.canonical_bytes();
-    assert_eq!(
-        CampaignHash::derive(
-            "crucible.test.debugger-submission-vector.v1",
-            &debugger_bytes,
-        )
-        .to_hex(),
-        // The v3 active scan-index anchor changes the authenticated snapshot precondition.
-        "2fec8c39c706f7be694e061175b30cb714fd48f72d5926f3e665e808a6c07151",
-    );
     let decoded_debugger =
         DebuggerSubmission::from_canonical_bytes(&debugger_bytes).expect("decode debugger");
     assert_eq!(decoded_debugger, debugger_submission);
-    assert!(decoded_debugger.verify(&debugger_key));
-    assert!(!decoded_debugger.verify(&wrong_debugger_key));
-    let mut tampered_debugger_bytes = debugger_bytes;
-    let last = tampered_debugger_bytes
-        .last_mut()
-        .expect("debugger submission has an authentication tag");
-    *last ^= 1;
-    let tampered_debugger = DebuggerSubmission::from_canonical_bytes(&tampered_debugger_bytes)
-        .expect("tampered tag remains structurally canonical");
-    assert!(!tampered_debugger.verify(&debugger_key));
     let accepted_debugger = repository
         .submit_debugger_branch_request("debugger-authority", &decoded_debugger)
         .expect("accept debugger submission");
@@ -412,62 +348,15 @@ fn authority_adapters_bind_canonical_messages_without_prevalidation_writes() {
         input_bytes: 0,
         fuel: 5,
     };
-    let wrong_planner_key = PlannerAuthorityKey::from_bytes([31; 32]).expect("wrong planner key");
-    let wrong_planner = PlannerSubmission::authorize(
-        &wrong_planner_key,
-        planner_genesis.snapshot_id(),
-        proposal.clone(),
-        measured,
-    )
-    .expect("wrong planner submission");
-    let wrong_response =
-        PlannerResponse::authorize(&wrong_planner_key, &planner_request, wrong_planner)
-            .expect("wrong planner response");
-    let objects_before_planner_rejection = blobs
-        .object_count()
-        .expect("planner objects before rejection");
-    assert!(matches!(
-        repository.accept_planner_response("planner-authority", &planner_request, &wrong_response,),
-        Err(CampaignRepositoryError::Integrity {
-            reason: "planner-response-authentication-failed"
-        })
-    ));
-    assert_eq!(
-        blobs
-            .object_count()
-            .expect("planner objects after rejection"),
-        objects_before_planner_rejection
-    );
-    assert_eq!(
-        repository
-            .head("planner-authority")
-            .expect("unchanged planner head")
-            .snapshot_id(),
-        planner_genesis.snapshot_id()
-    );
-
-    let planner_submission = PlannerSubmission::authorize(
-        &planner_key,
-        planner_genesis.snapshot_id(),
-        proposal.clone(),
-        measured,
-    )
-    .expect("authorize planner submission");
+    let planner_submission =
+        PlannerSubmission::new(planner_genesis.snapshot_id(), proposal.clone(), measured)
+            .expect("build planner submission");
     let planner_bytes = planner_submission.canonical_bytes();
-    assert_eq!(
-        CampaignHash::derive("crucible.test.planner-submission-vector.v1", &planner_bytes,)
-            .to_hex(),
-        // The v3 active scan-index anchor changes the authenticated snapshot precondition.
-        "1d7d211325d9dc315b60e5712bd957727d6cfa4fd89984acfbddb408801caa00",
-    );
     let decoded_planner =
         PlannerSubmission::from_canonical_bytes(&planner_bytes).expect("decode planner");
     assert_eq!(decoded_planner, planner_submission);
-    assert!(decoded_planner.verify(&planner_key));
-    assert!(!decoded_planner.verify(&wrong_planner_key));
     let planner_response =
-        PlannerResponse::authorize(&planner_key, &planner_request, decoded_planner)
-            .expect("planner response");
+        PlannerResponse::new(&planner_request, decoded_planner).expect("planner response");
     let different_request = PlannerRequest::new(
         CampaignSnapshotId::from_content_id(ContentId::for_bytes(
             ObjectKind::CampaignSnapshot,
@@ -543,16 +432,11 @@ fn authority_adapters_bind_canonical_messages_without_prevalidation_writes() {
         planner_request.input_bundle().clone(),
     )
     .expect("byte-distinct valid replay request");
-    let replay_submission = PlannerSubmission::authorize(
-        &planner_key,
-        accepted_planner.new_snapshot,
-        proposal,
-        measured,
-    )
-    .expect("authorize replay submission");
+    let replay_submission =
+        PlannerSubmission::new(accepted_planner.new_snapshot, proposal, measured)
+            .expect("build replay submission");
     let replay_response =
-        PlannerResponse::authorize(&planner_key, &replay_request, replay_submission)
-            .expect("authorize replay response");
+        PlannerResponse::new(&replay_request, replay_submission).expect("build replay response");
     let objects_before_replay_conflict = blobs.object_count().expect("objects before conflict");
     assert!(matches!(
         repository.accept_planner_response("planner-authority", &replay_request, &replay_response,),

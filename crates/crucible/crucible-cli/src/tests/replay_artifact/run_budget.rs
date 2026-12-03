@@ -90,7 +90,7 @@ pub(super) fn cli_run_workflow_executes_local_double_session_and_timeout_budget(
         Some(&pass_run),
         None,
         None,
-        &mut NullBackendCommandRunner,
+        &mut LocalBackendCommandRunner,
     )?;
 
     assert_eq!(pass_outcome.status, BackendCommandStatus::Passed);
@@ -293,7 +293,7 @@ pub(super) fn cli_run_workflow_executes_local_double_session_and_timeout_budget(
         Some(&property_run),
         None,
         None,
-        &mut NullBackendCommandRunner,
+        &mut LocalBackendCommandRunner,
     )?;
 
     assert_eq!(property_outcome.status, BackendCommandStatus::Passed);

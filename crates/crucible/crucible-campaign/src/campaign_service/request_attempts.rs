@@ -191,8 +191,6 @@ pub struct QueryCampaignRequestAttemptsResponse {
     budget_ledger: CampaignBudgetLedger,
     entries: Vec<CampaignRequestAdmissionEntry>,
     next_after: Option<ProposalId>,
-    index_proof: MerkleMapLookupProof,
-    page_proof: MerkleMapPageProof,
 }
 
 impl QueryCampaignRequestAttemptsResponse {
@@ -200,16 +198,14 @@ impl QueryCampaignRequestAttemptsResponse {
     ///
     /// # Errors
     ///
-    /// Returns [`CampaignCodecError`] if the budget ledger, request index,
-    /// page proof, entry identities, cursor, or message bound is invalid.
+    /// Returns [`CampaignCodecError`] if the budget ledger, entry identities,
+    /// cursor, or message bound is invalid.
     pub fn new(
         request: &QueryCampaignRequestAttemptsRequest,
         snapshot_body: CampaignSnapshot,
         budget_ledger: CampaignBudgetLedger,
         entries: Vec<(Proposal, AttemptAdmission)>,
         next_after: Option<ProposalId>,
-        index_proof: MerkleMapLookupProof,
-        page_proof: MerkleMapPageProof,
     ) -> Result<Self, CampaignCodecError> {
         let response = Self {
             schema_version: REQUEST_ATTEMPTS_SCHEMA_VERSION,
@@ -224,8 +220,6 @@ impl QueryCampaignRequestAttemptsResponse {
                 })
                 .collect(),
             next_after,
-            index_proof,
-            page_proof,
         };
         response.validate_body_for(request)?;
         ensure_message_size(&response, "query-campaign-request-attempts-response-bytes")?;
@@ -290,75 +284,43 @@ impl QueryCampaignRequestAttemptsResponse {
                 reason: "request-attempt page snapshot, ledger, or limit mismatch",
             });
         }
-        let index_root = MerkleMap::verify_lookup_proof(
-            self.budget_ledger.request_admissions(),
-            crate::repository::request_admissions_key(request.branch_request()),
-            &self.index_proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "request-attempt index proof is invalid",
-        })?
-        .unwrap_or(MerkleMap::empty_content_id().map_err(|_| {
-            CampaignCodecError::InvalidValue {
-                reason: "request-attempt empty index identity is invalid",
-            }
-        })?);
-        let verified = MerkleMap::verify_scan_proof(
-            index_root,
-            request.after().map(crate::repository::request_proposal_key),
-            limit,
-            &self.page_proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "request-attempt page proof is invalid",
-        })?;
-        if verified.entries().len() != self.entries.len() {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "request-attempt page length differs from its proof",
-            });
-        }
-        let verified_entries = verified
-            .entries()
-            .iter()
-            .zip(&self.entries)
-            .map(|((key, value), entry)| {
-                let proposal_id = entry.proposal.id()?;
-                let admission = entry.admission;
-                let admitted_proposal = match admission.role() {
-                    AttemptAdmissionRole::ExecutionBasis {
-                        proposal: Some(proposal),
-                        ..
-                    }
-                    | AttemptAdmissionRole::AdditionalCause { proposal } => Some(proposal),
-                    AttemptAdmissionRole::ExecutionBasis { proposal: None, .. } => None,
-                };
-                if admitted_proposal != Some(proposal_id)
-                    || entry.proposal.request() != request.branch_request()
-                    || *key != crate::repository::request_proposal_key(proposal_id)
-                    || *value != admission.id()?.content_id()
-                {
-                    return Err(CampaignCodecError::InvalidValue {
-                        reason: "request-attempt entry differs from its authenticated index",
-                    });
+        let mut previous = request.after().map(crate::repository::request_proposal_key);
+        for entry in &self.entries {
+            let proposal_id = entry.proposal.id()?;
+            let admission = entry.admission;
+            let admitted_proposal = match admission.role() {
+                AttemptAdmissionRole::ExecutionBasis {
+                    proposal: Some(proposal),
+                    ..
                 }
-                Ok(entry.clone())
-            })
-            .collect::<Result<Vec<_>, CampaignCodecError>>()?;
-        let verified_next = verified
-            .next_after()
-            .map(|_| {
-                verified_entries
-                    .last()
-                    .ok_or(CampaignCodecError::InvalidValue {
-                        reason: "request-attempt page has cursor without entries",
-                    })
-                    .and_then(|entry| entry.proposal.id())
-            })
-            .transpose()?;
-        if self.entries != verified_entries || self.next_after != verified_next {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "request-attempt page or cursor differs from its proof",
-            });
+                | AttemptAdmissionRole::AdditionalCause { proposal } => Some(proposal),
+                AttemptAdmissionRole::ExecutionBasis { proposal: None, .. } => None,
+            };
+            let key = crate::repository::request_proposal_key(proposal_id);
+            if admitted_proposal != Some(proposal_id)
+                || entry.proposal.request() != request.branch_request()
+                || previous.is_some_and(|prior| key <= prior)
+            {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "request-attempt entry or ordering is invalid",
+                });
+            }
+            previous = Some(key);
+        }
+        if let Some(next_after) = self.next_after {
+            let last_id = self
+                .entries
+                .last()
+                .ok_or(CampaignCodecError::InvalidValue {
+                    reason: "request-attempt page has cursor without entries",
+                })?
+                .proposal
+                .id()?;
+            if self.entries.len() != limit || last_id != next_after {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "request-attempt page cursor is inconsistent",
+                });
+            }
         }
         Ok(())
     }
@@ -372,8 +334,6 @@ impl Canonical for QueryCampaignRequestAttemptsResponse {
         self.budget_ledger.encode(encoder);
         self.entries.encode(encoder);
         self.next_after.encode(encoder);
-        self.index_proof.encode(encoder);
-        self.page_proof.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -389,8 +349,6 @@ impl Canonical for QueryCampaignRequestAttemptsResponse {
                 CampaignRequestAdmissionEntry::decode,
             )?,
             next_after: Option::<ProposalId>::decode(decoder)?,
-            index_proof: MerkleMapLookupProof::decode(decoder)?,
-            page_proof: MerkleMapPageProof::decode(decoder)?,
         })
     }
 }

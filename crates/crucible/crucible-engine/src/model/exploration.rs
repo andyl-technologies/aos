@@ -1,15 +1,12 @@
-//! Search, fuzzing, guidance, fleet work stealing, and unified operations.
+//! Search, fuzzing, guidance, and unified operations.
 
 use super::*;
 
-#[path = "adaptive_campaign.rs"]
-mod adaptive_campaign;
 #[path = "app_random_branching.rs"]
 mod app_random_branching;
 #[path = "guidance_search.rs"]
 mod guidance_search;
 
-pub use adaptive_campaign::*;
 pub use app_random_branching::*;
 pub use guidance_search::*;
 
@@ -183,42 +180,6 @@ pub struct SearchRuntimeFrontier {
     pub at: VirtualTime,
     /// Alternative causal decision sequences accepted at this frontier.
     pub choices: SearchFrontierChoices,
-}
-
-/// Deterministic configuration for the shared-worklist fleet search model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FleetWorkStealingConfig {
-    /// Total frontier-expansion budget shared by every host.
-    pub total_budget: SearchBudget,
-    /// Requested number of logical hosts competing for claims.
-    pub host_count: u64,
-    /// Seed used only to order host claims and work stealing.
-    pub seed: Seed,
-}
-
-impl FleetWorkStealingConfig {
-    /// Builds a deterministic fleet work-stealing configuration.
-    #[must_use]
-    pub const fn new(total_budget: SearchBudget, host_count: u64, seed: Seed) -> Self {
-        Self {
-            total_budget,
-            host_count,
-            seed,
-        }
-    }
-
-    /// Returns the effective host count.
-    ///
-    /// A zero-host configuration is normalized to one host so callers cannot
-    /// accidentally make the check depend on an absent host set.
-    #[must_use]
-    pub const fn host_count(self) -> u64 {
-        if self.host_count == 0 {
-            1
-        } else {
-            self.host_count
-        }
-    }
 }
 
 /// Configuration for a single-host coverage-guided fuzzing pass.

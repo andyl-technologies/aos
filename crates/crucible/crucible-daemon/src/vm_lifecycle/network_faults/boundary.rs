@@ -1466,144 +1466,6 @@ impl BoundaryNetworkState {
         Ok(())
     }
 
-    pub(super) fn append_evidence(&self, material: &mut Vec<u8>) -> Result<(), SchedulerError> {
-        append_evidence_count(material, self.outages.len())?;
-        for (key, outage) in &self.outages {
-            append_network_effect_state_key(material, key)?;
-            material.extend_from_slice(&outage.unavailable_from.to_be_bytes());
-            material.extend_from_slice(&outage.unavailable_until.to_be_bytes());
-            material.extend_from_slice(&outage.transition_sequence.to_be_bytes());
-            material.push(network_state_policy_tag(outage.queue_policy));
-            material.push(network_state_policy_tag(outage.table_policy));
-        }
-        append_evidence_count(material, self.negotiated_modes.len())?;
-        for (key, mode) in &self.negotiated_modes {
-            append_network_effect_state_key(material, key)?;
-            material.extend_from_slice(&mode.usable_after.to_be_bytes());
-            material.extend_from_slice(&mode.rate_bps.to_be_bytes());
-            material.push(match mode.duplex {
-                crucible_engine::model::NetworkDuplex::Half => 1,
-                crucible_engine::model::NetworkDuplex::Full => 2,
-            });
-            material.extend_from_slice(&mode.lanes.to_be_bytes());
-            material.push(match mode.fec {
-                crucible_engine::model::NetworkFecMode::None => 1,
-                crucible_engine::model::NetworkFecMode::ReedSolomon => 2,
-                crucible_engine::model::NetworkFecMode::Ldpc => 3,
-                crucible_engine::model::NetworkFecMode::Convolutional => 4,
-            });
-            material.extend_from_slice(&mode.transition_sequence.to_be_bytes());
-        }
-        append_evidence_count(material, self.route_transitions.len())?;
-        for (key, transition) in &self.route_transitions {
-            append_network_effect_state_key(material, key)?;
-            material.extend_from_slice(&transition.converged_after.to_be_bytes());
-            append_evidence_bytes(material, transition.old_route.as_str().as_bytes())?;
-            append_evidence_bytes(material, transition.new_route.as_str().as_bytes())?;
-            material.push(in_flight_policy_tag(transition.in_flight_policy));
-            material.extend_from_slice(&transition.transition_sequence.to_be_bytes());
-        }
-        append_evidence_count(material, self.contact_plans.len())?;
-        for (key, contact) in &self.contact_plans {
-            append_network_effect_state_key(material, key)?;
-            material.extend_from_slice(&contact.transition_sequence.to_be_bytes());
-            append_evidence_count(material, contact.intervals.len())?;
-            for interval in &contact.intervals {
-                material.extend_from_slice(&interval.start_ticks.to_be_bytes());
-                material.extend_from_slice(&interval.end_ticks.to_be_bytes());
-                append_evidence_bytes(material, interval.source.as_str().as_bytes())?;
-                append_evidence_bytes(material, interval.destination.as_str().as_bytes())?;
-                append_evidence_bytes(material, interval.beam.as_str().as_bytes())?;
-                append_evidence_bytes(material, interval.gateway.as_str().as_bytes())?;
-                material.extend_from_slice(&interval.minimum_range_mm.to_be_bytes());
-                material.extend_from_slice(&interval.maximum_range_mm.to_be_bytes());
-                append_evidence_bytes(material, interval.capacity_profile.as_str().as_bytes())?;
-                material.extend_from_slice(&interval.acquisition_nanos.to_be_bytes());
-                material.extend_from_slice(&interval.teardown_nanos.to_be_bytes());
-                material.extend_from_slice(&interval.confidence.get().to_be_bytes());
-                append_evidence_bytes(material, interval.provenance.as_str().as_bytes())?;
-            }
-        }
-        append_evidence_count(material, self.associations.len())?;
-        for (key, association) in &self.associations {
-            append_network_effect_state_key(material, key)?;
-            append_evidence_bytes(material, association.policy.as_str().as_bytes())?;
-            material.push(match association.phase {
-                AssociationPhase::Searching => 1,
-                AssociationPhase::Candidate => 2,
-                AssociationPhase::Authenticating => 3,
-                AssociationPhase::Associated => 4,
-            });
-            append_optional_fault_object_id(material, association.current.as_ref())?;
-            append_optional_fault_object_id(material, association.pending.as_ref())?;
-            material.extend_from_slice(
-                &association
-                    .pending_since_ticks
-                    .unwrap_or(u64::MAX)
-                    .to_be_bytes(),
-            );
-            material.extend_from_slice(
-                &association
-                    .transfer_complete_ticks
-                    .unwrap_or(u64::MAX)
-                    .to_be_bytes(),
-            );
-            material.extend_from_slice(&association.next_scan_ticks.to_be_bytes());
-            material.push(u8::from(association.preserve_queued));
-            material.push(u8::from(association.preserve_address));
-            material.extend_from_slice(&association.transition_sequence.to_be_bytes());
-            append_evidence_count(material, association.candidates.len())?;
-            for (candidate, score) in &association.candidates {
-                append_evidence_bytes(material, candidate.as_str().as_bytes())?;
-                material.extend_from_slice(&score.to_be_bytes());
-            }
-        }
-        append_evidence_count(material, self.control_planes.len())?;
-        for (target, control) in &self.control_planes {
-            append_resolved_target_evidence(material, target)?;
-            material.extend_from_slice(&control.next_sequence.to_be_bytes());
-            material.extend_from_slice(&control.dropped_events.to_be_bytes());
-            material.extend_from_slice(&control.typed_errors.to_be_bytes());
-            material.extend_from_slice(&control.timed_out_events.to_be_bytes());
-            append_evidence_count(material, control.contributions.len())?;
-            for (binding, contribution) in &control.contributions {
-                append_evidence_bytes(material, binding.as_str().as_bytes())?;
-                append_evidence_bytes(material, contribution.service_curve.as_str().as_bytes())?;
-                append_evidence_bytes(material, contribution.overflow_policy.as_str().as_bytes())?;
-                material.extend_from_slice(&contribution.activation_ticks.to_be_bytes());
-                material.extend_from_slice(&contribution.queue_bound.to_be_bytes());
-                material.push(control_overflow_tag(contribution.overflow));
-                material.extend_from_slice(
-                    &contribution.timeout_nanos.unwrap_or(u64::MAX).to_be_bytes(),
-                );
-                append_optional_fault_object_id(material, contribution.typed_error.as_ref())?;
-                material.extend_from_slice(&contribution.event_work_bits.to_be_bytes());
-                material.extend_from_slice(&contribution.service_cursor_ticks.to_be_bytes());
-                material.extend_from_slice(&contribution.transition_sequence.to_be_bytes());
-                append_evidence_count(material, contribution.segments.len())?;
-                for segment in &contribution.segments {
-                    material.extend_from_slice(&segment.at_nanos.to_be_bytes());
-                    material.extend_from_slice(&segment.rate_bps.get().to_be_bytes());
-                }
-            }
-            append_evidence_count(material, control.events.len())?;
-            for event in &control.events {
-                append_control_event_evidence(material, event)?;
-            }
-            append_evidence_count(material, control.overflow_timeouts.len())?;
-            for timeout in &control.overflow_timeouts {
-                material.extend_from_slice(&timeout.deadline_ticks.to_be_bytes());
-                let encoded = serde_json::to_vec(&timeout.action).map_err(|error| {
-                    SchedulerError::BoundaryViolation {
-                        message: format!("encode control timeout evidence: {error}"),
-                    }
-                })?;
-                append_evidence_bytes(material, &encoded)?;
-            }
-        }
-        Ok(())
-    }
-
     fn expire(&mut self, now: u64, application: &mut BoundaryNetworkApplication) {
         self.outages.retain(|key, outage| {
             let active = outage.unavailable_until > now;
@@ -1652,14 +1514,6 @@ impl BoundaryNetworkState {
             }))
             .filter(|coordinate| *coordinate > now)
             .min()
-    }
-}
-
-const fn network_state_policy_tag(policy: crucible_engine::model::NetworkStatePolicy) -> u8 {
-    match policy {
-        crucible_engine::model::NetworkStatePolicy::Preserve => 1,
-        crucible_engine::model::NetworkStatePolicy::Clear => 2,
-        crucible_engine::model::NetworkStatePolicy::Drain => 3,
     }
 }
 
@@ -1791,45 +1645,6 @@ fn control_event_contract(
             action,
             "non-control effect entered the control queue",
         )),
-    }
-}
-
-fn append_optional_fault_object_id(
-    material: &mut Vec<u8>,
-    value: Option<&FaultObjectId>,
-) -> Result<(), SchedulerError> {
-    if let Some(value) = value {
-        material.push(1);
-        append_evidence_bytes(material, value.as_str().as_bytes())?;
-    } else {
-        material.push(0);
-    }
-    Ok(())
-}
-
-fn append_resolved_target_evidence(
-    material: &mut Vec<u8>,
-    target: &crucible_engine::model::ResolvedFaultTarget,
-) -> Result<(), SchedulerError> {
-    append_evidence_bytes(material, target.canonical_material().as_bytes())
-}
-
-fn append_control_event_evidence(
-    material: &mut Vec<u8>,
-    event: &QueuedNetworkControlEvent,
-) -> Result<(), SchedulerError> {
-    let encoded = serde_json::to_vec(event).map_err(|error| SchedulerError::BoundaryViolation {
-        message: format!("encode network control-event evidence: {error}"),
-    })?;
-    append_evidence_bytes(material, &encoded)
-}
-
-const fn control_overflow_tag(overflow: crucible_engine::model::NetworkPolicyOverflow) -> u8 {
-    match overflow {
-        crucible_engine::model::NetworkPolicyOverflow::DropNewest => 1,
-        crucible_engine::model::NetworkPolicyOverflow::DropOldest => 2,
-        crucible_engine::model::NetworkPolicyOverflow::TypedError => 3,
-        crucible_engine::model::NetworkPolicyOverflow::Timeout => 4,
     }
 }
 

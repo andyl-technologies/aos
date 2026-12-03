@@ -1092,15 +1092,14 @@ mod tests {
             1,
         )
         .expect("finding query");
-        let (page, proof) = map
-            .scan_with_proof(findings_root, None, 1)
-            .expect("finding proof");
+        let page = map
+            .scan_checked(findings_root, None, 1)
+            .expect("finding page");
         let response = QueryCampaignFindingsResponse::new(
             &request,
             snapshot,
             finding.into_iter().collect(),
             page.next_after(),
-            proof,
         )
         .expect("finding response");
         let client = CountingQueryClient {

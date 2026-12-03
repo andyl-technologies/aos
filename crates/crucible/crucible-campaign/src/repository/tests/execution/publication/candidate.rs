@@ -596,7 +596,7 @@ fn executor_candidate_publishes_fresh_choices_with_shared_contract_records() {
         .head("fresh-candidate-choice")
         .expect("choice-index head");
     assert_eq!(head.snapshot_id(), published.new_snapshot);
-    let (page, _, _) = repository
+    let page = repository
         .scan_choice_page(head.snapshot().roots().graph, None, 16)
         .expect("choice index page");
     for opportunity in [fresh_id, second_id] {

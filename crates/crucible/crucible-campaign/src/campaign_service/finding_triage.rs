@@ -11,7 +11,7 @@ use crate::{
     CampaignCodecError, CampaignHash, CampaignName, CampaignPrincipal, CampaignSnapshot,
     CampaignSnapshotId, Finding, FindingCandidateBundle, FindingCandidateBundleId, FindingId,
     FindingTriageReplayEvidenceId, FindingTriageReplayStorageDescription,
-    MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES, MerkleMap, MerkleMapLookupProof,
+    MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES,
 };
 
 use super::{
@@ -127,24 +127,6 @@ impl CampaignFindingTriageReplaySegment {
             object_ordinal,
             object,
             segment_index,
-        }
-    }
-}
-
-/// Merkle proofs that bind one replay response to its finding occurrence.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CampaignFindingTriageReplayProofs {
-    finding: MerkleMapLookupProof,
-    occurrence: MerkleMapLookupProof,
-}
-
-impl CampaignFindingTriageReplayProofs {
-    /// Groups the finding and occurrence lookup proofs for one response.
-    #[must_use]
-    pub fn new(finding: MerkleMapLookupProof, occurrence: MerkleMapLookupProof) -> Self {
-        Self {
-            finding,
-            occurrence,
         }
     }
 }
@@ -362,17 +344,15 @@ pub struct GetCampaignFindingTriageReplaySegmentResponse {
     range_offset: u64,
     range_length: u64,
     range_bytes: Vec<u8>,
-    finding_proof: MerkleMapLookupProof,
-    occurrence_proof: MerkleMapLookupProof,
 }
 
 impl GetCampaignFindingTriageReplaySegmentResponse {
-    /// Builds one authenticated canonical storage-segment response.
+    /// Builds one canonical storage-segment response.
     ///
     /// # Errors
     ///
     /// Returns [`CampaignCodecError`] when the request basis, role binding,
-    /// storage description, segment boundary, proof, or message size is invalid.
+    /// storage description, segment boundary, or message size is invalid.
     pub fn new(
         request: &GetCampaignFindingTriageReplaySegmentRequest,
         snapshot_body: CampaignSnapshot,
@@ -380,7 +360,6 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
         bundle: FindingCandidateBundle,
         description: FindingTriageReplayStorageDescription,
         range_bytes: Vec<u8>,
-        proofs: CampaignFindingTriageReplayProofs,
     ) -> Result<Self, CampaignCodecError> {
         let (range_offset, range_length) = canonical_segment(&description, request)?;
         let response = Self {
@@ -396,8 +375,6 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
             range_offset,
             range_length,
             range_bytes,
-            finding_proof: proofs.finding,
-            occurrence_proof: proofs.occurrence,
         };
         response.validate_body_for(request)?;
         ensure_message_size(
@@ -518,31 +495,6 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
             });
         }
 
-        let indexed_finding = MerkleMap::verify_lookup_proof(
-            self.snapshot_body.roots().findings,
-            crate::repository::finding_signature_key(self.finding.signature().cluster_key()),
-            &self.finding_proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign finding triage replay finding proof is invalid",
-        })?;
-        let occurrence_root = self.finding.candidate_occurrences();
-        let indexed_bundle = MerkleMap::verify_lookup_proof(
-            occurrence_root,
-            crate::repository::finding_candidate_occurrence_key(request.bundle()),
-            &self.occurrence_proof,
-        )
-        .map_err(|_| CampaignCodecError::InvalidValue {
-            reason: "campaign finding triage replay occurrence proof is invalid",
-        })?;
-        if indexed_finding != Some(request.finding().content_id())
-            || indexed_bundle != Some(request.bundle().content_id())
-        {
-            return Err(CampaignCodecError::InvalidValue {
-                reason: "campaign finding triage replay ownership is not authenticated",
-            });
-        }
-
         let (expected_offset, expected_length) = canonical_segment(&self.description, request)?;
         let actual_length = u64::try_from(self.range_bytes.len()).map_err(|_| {
             CampaignCodecError::LimitExceeded {
@@ -575,8 +527,6 @@ impl Canonical for GetCampaignFindingTriageReplaySegmentResponse {
         self.range_offset.encode(encoder);
         self.range_length.encode(encoder);
         encoder.bytes(&self.range_bytes);
-        self.finding_proof.encode(encoder);
-        self.occurrence_proof.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -615,8 +565,6 @@ impl Canonical for GetCampaignFindingTriageReplaySegmentResponse {
                 MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES as usize,
                 "campaign-finding-triage-replay-segment-bytes",
             )?,
-            finding_proof: MerkleMapLookupProof::decode(decoder)?,
-            occurrence_proof: MerkleMapLookupProof::decode(decoder)?,
         };
         ensure_message_size(
             &response,

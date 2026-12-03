@@ -56,11 +56,11 @@ pub(super) fn load_policy(
     UnixPeerCampaignPolicy::from_toml_bytes(&bytes).map_err(Into::into)
 }
 
-pub(super) fn load_component_authorities(
+pub(super) fn validate_component_authority_file(
     path: &Path,
     user_id: u32,
     group_id: u32,
-) -> Result<(PlannerAuthorityKey, DebuggerAuthorityKey), CampaignLocalServiceError> {
+) -> Result<(), CampaignLocalServiceError> {
     let path_metadata = fs::symlink_metadata(path)
         .map_err(|source| io_error("stat-component-authority-file", path, source))?;
     if !path_metadata.is_file()
@@ -111,14 +111,13 @@ pub(super) fn load_component_authorities(
     let debugger_bytes: [u8; 32] = bytes[40..72]
         .try_into()
         .map_err(|_| CampaignLocalServiceError::InvalidComponentAuthorityFile)?;
-    let planner = PlannerAuthorityKey::from_bytes(planner_bytes)
-        .map_err(|_| CampaignLocalServiceError::InvalidComponentAuthorityFile)?;
-    let debugger = DebuggerAuthorityKey::from_bytes(debugger_bytes)
-        .map_err(|_| CampaignLocalServiceError::InvalidComponentAuthorityFile)?;
-    if planner_bytes == debugger_bytes {
+    if planner_bytes.iter().all(|&b| b == 0)
+        || debugger_bytes.iter().all(|&b| b == 0)
+        || planner_bytes == debugger_bytes
+    {
         return Err(CampaignLocalServiceError::InvalidComponentAuthorityFile);
     }
-    Ok((planner, debugger))
+    Ok(())
 }
 
 pub(super) fn prepare_subdirectory(

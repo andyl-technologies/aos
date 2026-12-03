@@ -7,20 +7,12 @@ pub(in crate::model) enum SearchCampaignMode<'a> {
         config: &'a GuidanceSearchConfig,
         state: &'a mut GuidanceSearchState,
     },
-    Adaptive {
-        config: &'a AdaptiveCampaignConfig,
-        guidance: &'a mut GuidanceSearchState,
-        state: &'a mut AdaptiveCampaignState,
-    },
 }
 
 impl SearchCampaignMode<'_> {
     fn admit_candidate(&mut self, graph: &TemporalGraph, configuration: &Configuration) {
-        let guidance = match self {
-            Self::Guided { state, .. } => state,
-            Self::Adaptive { guidance, .. } => guidance,
-        };
-        guidance.admit_candidate(graph, configuration);
+        let Self::Guided { state, .. } = self;
+        state.admit_candidate(graph, configuration);
     }
 
     fn guidance(
@@ -30,52 +22,8 @@ impl SearchCampaignMode<'_> {
         if strategy != SearchStrategy::CoverageGuided {
             return None;
         }
-        match self {
-            Self::Guided { config, state } => Some((config, state)),
-            Self::Adaptive {
-                config, guidance, ..
-            } => Some((&config.guidance, guidance)),
-        }
-    }
-
-    fn select_arm(
-        &mut self,
-        graph: &BTreeSet<ContentHash>,
-        sequence: u64,
-    ) -> Option<(AdaptiveStrategyArm, u64, Seed)> {
-        match self {
-            Self::Guided { .. } => None,
-            Self::Adaptive { config, state, .. } => {
-                let (arm, score) = state.select(&config.strategy, graph, sequence);
-                Some((arm, score, config.strategy.seed))
-            }
-        }
-    }
-
-    fn record_selection(
-        &mut self,
-        sequence: u64,
-        arm: AdaptiveStrategyArm,
-        frontier: ContentHash,
-        score_micros: u64,
-    ) {
-        if let Self::Adaptive { state, .. } = self {
-            state.record_selection(sequence, arm, frontier, score_micros);
-        }
-    }
-
-    fn credit_realized(
-        &mut self,
-        graph: &TemporalGraph,
-        arm: AdaptiveStrategyArm,
-        realized: &BTreeMap<ContentHash, bool>,
-    ) {
-        if let Self::Adaptive {
-            guidance, state, ..
-        } = self
-        {
-            state.credit_realized(graph, guidance, arm, realized);
-        }
+        let Self::Guided { config, state } = self;
+        Some((config, state))
     }
 }
 
@@ -118,32 +66,17 @@ impl TemporalGraph {
 
         while (expansions.len() as u64) < budget.max_expansions {
             let sequence = expansions.len() as u64;
-            let adaptive_selection = campaign
-                .as_mut()
-                .and_then(|campaign| campaign.select_arm(&explored_graph, sequence));
-            let active_strategy = adaptive_selection
-                .map(|(arm, _, seed)| adaptive_arm_search_strategy(arm, seed))
-                .unwrap_or(strategy);
             let guidance = campaign
                 .as_ref()
-                .and_then(|campaign| campaign.guidance(active_strategy));
-            let Some(index) = select_search_frontier_candidate(
-                self,
-                &worklist,
-                active_strategy,
-                max_depth,
-                guidance,
-            ) else {
+                .and_then(|campaign| campaign.guidance(strategy));
+            let Some(index) =
+                select_search_frontier_candidate(self, &worklist, strategy, max_depth, guidance)
+            else {
                 break;
             };
             let candidate = worklist.remove(index);
             if !expanded.insert(candidate.id()) {
                 continue;
-            }
-            if let (Some(campaign), Some((arm, score_micros, _))) =
-                (campaign.as_mut(), adaptive_selection)
-            {
-                campaign.record_selection(sequence, arm, candidate.id(), score_micros);
             }
 
             let search = match sampling_config {
@@ -172,12 +105,9 @@ impl TemporalGraph {
                 sampling_sequence_offset =
                     sampling_sequence_offset.saturating_add(search.materialized.len() as u64);
             }
-            let mut realized = BTreeMap::new();
             for child in &search.frontier_report.explored {
                 let child_id = child.configuration.id();
-                if explored_graph.insert(child_id) {
-                    realized.insert(child_id, failure_oracle.failure_for(child_id).is_some());
-                }
+                explored_graph.insert(child_id);
                 record_search_discovered_failure(
                     &child.configuration,
                     scenario,
@@ -199,12 +129,7 @@ impl TemporalGraph {
                     .cloned()
                 {
                     let representative_id = representative.id();
-                    if explored_graph.insert(representative_id) {
-                        realized.insert(
-                            representative_id,
-                            failure_oracle.failure_for(representative_id).is_some(),
-                        );
-                    }
+                    explored_graph.insert(representative_id);
                     record_search_discovered_failure(
                         &representative,
                         scenario,
@@ -219,9 +144,6 @@ impl TemporalGraph {
                         worklist.push(SearchFrontierCandidate::new(representative));
                     }
                 }
-            }
-            if let (Some(campaign), Some((arm, _, _))) = (campaign.as_mut(), adaptive_selection) {
-                campaign.credit_realized(self, arm, &realized);
             }
 
             expansions.push(SearchExpansion {
@@ -279,62 +201,5 @@ impl TemporalGraph {
             None,
             None,
         )
-    }
-
-    /// Runs deterministic UCB arm selection inside the shared search campaign loop.
-    ///
-    /// Rewards are derived only from content-addressed realized nodes and are
-    /// credited in content-address order. The selected arm changes frontier
-    /// ordering only; every child still uses the same reduction, materialization,
-    /// failure capture, and replayable configuration path as non-adaptive search.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EngineError::ReproductionScenarioMismatch`] when `scenario`
-    /// does not describe `root`. Returns other [`EngineError`] values when
-    /// expansion, reduction, materialization, or reproduction capture fails.
-    // crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-    #[allow(clippy::too_many_arguments)]
-    pub fn search_adaptive_campaign(
-        &mut self,
-        scenario: &ScenarioDefForm,
-        root: &Configuration,
-        budget: SearchBudget,
-        reduction_policy: FrontierReductionPolicy,
-        materialization_policy: MaterializationPolicy,
-        trigger: MaterializationTrigger,
-        failure_oracle: &SearchFailureOracle,
-        config: &AdaptiveCampaignConfig,
-        guidance: &mut GuidanceSearchState,
-    ) -> Result<AdaptiveCampaignRun, EngineError> {
-        let scenario_def = scenario.scenario_def();
-        if scenario_def.id != root.def.id {
-            return Err(EngineError::ReproductionScenarioMismatch {
-                expected: root.def.id,
-                actual: scenario_def.id,
-            });
-        }
-        let mut state = AdaptiveCampaignState::default();
-        guidance.admit_candidate(self, root);
-        state.observe_root(self, root, guidance);
-        let search = self.search_with_strategy_inner(
-            root,
-            SearchStrategy::BreadthFirst,
-            budget,
-            reduction_policy,
-            materialization_policy,
-            trigger,
-            Some(scenario),
-            failure_oracle,
-            None,
-            Some(SearchCampaignMode::Adaptive {
-                config,
-                guidance,
-                state: &mut state,
-            }),
-            None,
-            None,
-        )?;
-        Ok(state.finish(config, search))
     }
 }

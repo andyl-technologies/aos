@@ -663,7 +663,11 @@ fn fixture_with_quota(
     CampaignPolicy,
     Arc<MemoryBlobBackend>,
 ) {
-    fixture_with_quota_and_authorities(max_logical_bytes, None)
+    let blobs = Arc::new(MemoryBlobBackend::new("campaign", max_logical_bytes));
+    let refs = Arc::new(MemoryRefBackend::new());
+    let repository = CampaignRepository::new(blobs.clone(), refs);
+    let (repository, lineage, policy) = initialize_fixture(repository);
+    (repository, lineage, policy, blobs)
 }
 
 fn authorized_fixture() -> (
@@ -671,38 +675,8 @@ fn authorized_fixture() -> (
     CampaignLineage,
     CampaignPolicy,
     Arc<MemoryBlobBackend>,
-    PlannerAuthorityKey,
-    DebuggerAuthorityKey,
 ) {
-    let planner = PlannerAuthorityKey::from_bytes([17; 32]).expect("planner authority");
-    let debugger = DebuggerAuthorityKey::from_bytes([23; 32]).expect("debugger authority");
-    let (repository, lineage, policy, blobs) = fixture_with_quota_and_authorities(
-        64 * 1024 * 1024,
-        Some((planner.clone(), debugger.clone())),
-    );
-    (repository, lineage, policy, blobs, planner, debugger)
-}
-
-fn fixture_with_quota_and_authorities(
-    max_logical_bytes: u64,
-    authorities: Option<(PlannerAuthorityKey, DebuggerAuthorityKey)>,
-) -> (
-    CampaignRepository,
-    CampaignLineage,
-    CampaignPolicy,
-    Arc<MemoryBlobBackend>,
-) {
-    let blobs = Arc::new(MemoryBlobBackend::new("campaign", max_logical_bytes));
-    let refs = Arc::new(MemoryRefBackend::new());
-    let repository = if let Some((planner, debugger)) = authorities {
-        CampaignRepository::with_component_authorities(blobs.clone(), refs, planner, debugger)
-            .expect("distinct component authorities")
-    } else {
-        CampaignRepository::new(blobs.clone(), refs)
-    };
-
-    let (repository, lineage, policy) = initialize_fixture(repository);
-    (repository, lineage, policy, blobs)
+    fixture_with_quota(64 * 1024 * 1024)
 }
 
 fn initialize_fixture(

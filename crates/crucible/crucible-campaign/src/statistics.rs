@@ -16,19 +16,7 @@ use super::{
     ObservationId, ProposalId,
 };
 
-mod evidence;
 mod smc;
-
-pub(crate) use evidence::verify_initial_smc_statistical_evidence;
-#[cfg(test)]
-pub(crate) use evidence::verify_smc_source_selector;
-pub use evidence::{
-    FiniteStatisticalEvidence, MAX_STATISTICAL_EVIDENCE_BYTES, MAX_STATISTICAL_EVIDENCE_ITEMS,
-    SequentialMonteCarloEvidence, SmcTransitionEvidence, StatisticalChoiceEvidence,
-    StatisticalDrawEvidence, StatisticalExecutionBasisEvidence, StatisticalExecutionEvidence,
-    StatisticalOpportunityEvidence, StatisticalRoot, StatisticalRootLookup,
-    verify_finite_statistical_evidence, verify_sequential_monte_carlo_evidence,
-};
 
 pub use smc::{
     SequentialMonteCarloEstimateReport, SmcEstimateLabel, SmcSupportValidation,
@@ -258,6 +246,25 @@ impl StatisticalWeightDiagnostics {
             concentration,
             effective_sample_size,
         }
+    }
+
+    pub(crate) fn from_weights(
+        weights: impl IntoIterator<Item = StatisticalRational>,
+    ) -> Result<Self, CampaignCodecError> {
+        let mut sum = StatisticalRational::new(0, 1)?;
+        let mut sum_squares = StatisticalRational::new(0, 1)?;
+        let mut maximum = StatisticalRational::new(0, 1)?;
+        for weight in weights {
+            sum = sum.checked_add(weight)?;
+            sum_squares = sum_squares.checked_add(weight.checked_multiply(weight)?)?;
+            if weight.checked_cmp(maximum)?.is_gt() {
+                maximum = weight;
+            }
+        }
+        Ok(Self::new(
+            maximum.checked_divide(sum)?,
+            sum.checked_multiply(sum)?.checked_divide(sum_squares)?,
+        ))
     }
 
     /// Returns `max(weight) / sum(weight)` as a descriptive concentration.

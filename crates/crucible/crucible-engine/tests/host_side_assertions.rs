@@ -500,6 +500,9 @@ fn host_named_predicates_receive_read_only_observed_state() {
 fn host_assertion_evaluator_avoids_host_time_rng_and_unordered_maps() {
     let trigger = concat!(
         include_str!("../src/trigger/assertions.rs"),
+        include_str!("../src/trigger/assertions/offline.rs"),
+        include_str!("../src/trigger/assertions/evaluator.rs"),
+        include_str!("../src/trigger/assertions/state_machine.rs"),
         include_str!("../src/trigger/evaluation.rs"),
     );
     let evaluator_block = trigger

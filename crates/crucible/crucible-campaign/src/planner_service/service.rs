@@ -82,22 +82,17 @@ pub trait PlannerService {
     fn plan(&mut self, request: &PlannerRequest) -> Result<PlannerResponse, Self::Error>;
 }
 
-/// Supervised authority adapter over one pure planner engine.
+/// Supervised adapter over one pure planner engine.
 pub struct AuthorizedPlannerService<E, M> {
     engine: E,
     supervisor: M,
-    authority: PlannerAuthorityKey,
 }
 
 impl<E, M> AuthorizedPlannerService<E, M> {
-    /// Binds a pure engine and supervised meter to planner authority.
+    /// Binds a pure engine to its supervised execution meter.
     #[must_use]
-    pub const fn new(engine: E, supervisor: M, authority: PlannerAuthorityKey) -> Self {
-        Self {
-            engine,
-            supervisor,
-            authority,
-        }
+    pub const fn new(engine: E, supervisor: M) -> Self {
+        Self { engine, supervisor }
     }
 
     /// Returns the engine and meter after component shutdown.
@@ -123,19 +118,15 @@ impl<E: PurePlannerEngine, M: PlannerExecutionSupervisor<E>> PlannerService
             .map_err(AuthorizedPlannerServiceError::InvalidOutput)?;
         validate_planner_output(request, output.proposal(), measured)
             .map_err(AuthorizedPlannerServiceError::InvalidOutput)?;
-        let submission = PlannerSubmission::authorize(
-            &self.authority,
-            request.expected_snapshot(),
-            output.proposal,
-            measured,
-        )
-        .map_err(AuthorizedPlannerServiceError::InvalidOutput)?;
-        PlannerResponse::authorize(&self.authority, request, submission)
+        let submission =
+            PlannerSubmission::new(request.expected_snapshot(), output.proposal, measured)
+                .map_err(AuthorizedPlannerServiceError::InvalidOutput)?;
+        PlannerResponse::new(request, submission)
             .map_err(AuthorizedPlannerServiceError::InvalidOutput)
     }
 }
 
-/// Failure from a supervised planner authority adapter.
+/// Failure from a supervised planner adapter.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AuthorizedPlannerServiceError<E, M> {
     /// The pure engine failed before producing output.
@@ -152,14 +143,13 @@ pub enum AuthorizedPlannerServiceError<E, M> {
 /// Coordinator-facing checked client over one direct or RPC planner service.
 pub struct PlannerClient<S> {
     service: S,
-    authority: PlannerAuthorityKey,
 }
 
 impl<S> PlannerClient<S> {
-    /// Wraps one component service with its exact verification authority.
+    /// Wraps one component service with exact request-response validation.
     #[must_use]
-    pub const fn new(service: S, authority: PlannerAuthorityKey) -> Self {
-        Self { service, authority }
+    pub const fn new(service: S) -> Self {
+        Self { service }
     }
 
     /// Returns the wrapped service after coordinator ownership ends.
@@ -167,20 +157,16 @@ impl<S> PlannerClient<S> {
     pub fn into_inner(self) -> S {
         self.service
     }
-
-    pub(crate) const fn authority(&self) -> &PlannerAuthorityKey {
-        &self.authority
-    }
 }
 
 impl<S: PlannerService> PlannerClient<S> {
-    /// Evaluates a request and validates response authority and exact basis.
+    /// Evaluates a request and validates exact response binding.
     ///
     /// # Errors
     ///
     /// Returns [`PlannerClientError::Service`] when the component cannot
     /// produce a submission, or [`PlannerClientError::InvalidResponse`] when
-    /// the response is unauthenticated or does not match the exact request.
+    /// the response does not match the exact request.
     pub fn plan(
         &mut self,
         request: &PlannerRequest,
@@ -189,13 +175,6 @@ impl<S: PlannerService> PlannerClient<S> {
             .service
             .plan(request)
             .map_err(PlannerClientError::Service)?;
-        if !response.verify(&self.authority) || !response.submission().verify(&self.authority) {
-            return Err(PlannerClientError::InvalidResponse(
-                CampaignCodecError::InvalidValue {
-                    reason: "planner response authentication failed",
-                },
-            ));
-        }
         response
             .validate_for(request)
             .map_err(PlannerClientError::InvalidResponse)?;
@@ -337,15 +316,4 @@ pub(super) fn ensure_retained_planner_request_shape(
         });
     }
     Ok(())
-}
-
-pub(super) fn planner_response_basis(
-    request_digest: CampaignHash,
-    submission: &PlannerSubmission,
-) -> Vec<u8> {
-    let mut encoder = Encoder::new();
-    PLANNER_RESPONSE_SCHEMA_VERSION.encode(&mut encoder);
-    request_digest.encode(&mut encoder);
-    submission.encode(&mut encoder);
-    encoder.finish()
 }

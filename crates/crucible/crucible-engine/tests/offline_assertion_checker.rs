@@ -845,7 +845,12 @@ fn offline_atomic_batch_matches_online_and_preserves_earlier_always_failure() {
 
 #[test]
 fn offline_assertion_checker_implementation_reads_log_without_guest_reexecution() {
-    let trigger = include_str!("../src/trigger/assertions.rs");
+    let trigger = concat!(
+        include_str!("../src/trigger/assertions.rs"),
+        include_str!("../src/trigger/assertions/offline.rs"),
+        include_str!("../src/trigger/assertions/evaluator.rs"),
+        include_str!("../src/trigger/assertions/state_machine.rs"),
+    );
     let checker_block = trigger
         .split("pub struct OfflineAssertionChecker")
         .nth(1)

@@ -21,13 +21,12 @@ use crucible_campaign::{
     CampaignPrincipalAuthorizer, CampaignRepository, CampaignRepositoryError, CampaignSeed,
     CampaignServiceOperation, CanonicalFrontierPlanner, ChoiceClassContext, ChoiceCoordinate,
     ChoiceDomain, ChoiceOpportunity, ChoiceSource, ChoiceValue, ControlRequest, CoverageProjection,
-    DebuggerAuthorityKey, ExplorerPolicy, FairnessPolicy, MeasurementSet, Observation,
-    PlannerAuthorityKey, PlannerDisposition, PlannerExecutionSupervisor,
-    PlannerProposalDisposition, PlannerRequest, PlanningBudget, PropertyVerdictSet, Proposal,
-    PurePlannerEngine, QueryCampaignReportRequest, RepositoryCampaignService, RetentionPolicy,
-    ScenarioDefId, SelectableDeclaration, Selection, SelectionOrigin, StatisticalDistribution,
-    StatisticalDrawPlan, StatisticalSamplingDesign, StopCondition, StopOutcome,
-    SupervisedPlannerExecution,
+    ExplorerPolicy, FairnessPolicy, MeasurementSet, Observation, PlannerDisposition,
+    PlannerExecutionSupervisor, PlannerProposalDisposition, PlannerRequest, PlanningBudget,
+    PropertyVerdictSet, Proposal, PurePlannerEngine, QueryCampaignReportRequest,
+    RepositoryCampaignService, RetentionPolicy, ScenarioDefId, SelectableDeclaration, Selection,
+    SelectionOrigin, StatisticalDistribution, StatisticalDrawPlan, StatisticalSamplingDesign,
+    StopCondition, StopOutcome, SupervisedPlannerExecution,
 };
 use crucible_store::content_store::{
     ImmutableBlobBackend, MemoryBlobBackend, MemoryRefBackend, MutableRefBackend,
@@ -98,14 +97,7 @@ fn finite_static_statistical_report_preserves_exact_p_q_after_restart() -> Resul
         64 * 1024 * 1024,
     ));
     let refs: Arc<dyn MutableRefBackend> = Arc::new(MemoryRefBackend::new());
-    let planner_authority = PlannerAuthorityKey::from_bytes([0x31; 32])?;
-    let debugger_authority = DebuggerAuthorityKey::from_bytes([0x32; 32])?;
-    let repository = CampaignRepository::with_component_authorities(
-        Arc::clone(&blobs),
-        Arc::clone(&refs),
-        planner_authority.clone(),
-        debugger_authority.clone(),
-    )?;
+    let repository = CampaignRepository::new(Arc::clone(&blobs), Arc::clone(&refs));
 
     let scenario = ScenarioDefId::from_hash(CampaignHash::derive(
         "gate.campaign-statistics",
@@ -263,17 +255,14 @@ fn finite_static_statistical_report_preserves_exact_p_q_after_restart() -> Resul
     let (engine, artifact, initial_state) = basis.into_parts();
     let recorded_requests = Arc::new(Mutex::new(Vec::new()));
     let recorded_proposals = Arc::new(Mutex::new(Vec::new()));
-    let planner = crucible_campaign::PlannerClient::new(
-        crucible_campaign::AuthorizedPlannerService::new(
+    let planner =
+        crucible_campaign::PlannerClient::new(crucible_campaign::AuthorizedPlannerService::new(
             CanonicalFrontierPlanner,
             GatePlannerSupervisor {
                 issued_requests: Arc::clone(&recorded_requests),
                 issued_proposals: Arc::clone(&recorded_proposals),
             },
-            planner_authority.clone(),
-        ),
-        planner_authority.clone(),
-    );
+        ));
     let mut driver = CampaignPlannerDriver::new(
         Arc::clone(&repository),
         planner,
@@ -468,12 +457,7 @@ fn finite_static_statistical_report_preserves_exact_p_q_after_restart() -> Resul
         (1, 1)
     );
 
-    let restarted = CampaignRepository::with_component_authorities(
-        blobs,
-        refs,
-        planner_authority,
-        debugger_authority,
-    )?;
+    let restarted = CampaignRepository::new(blobs, refs);
     let rebuilt = restarted.project_statistical_estimate(campaign, observed.new_snapshot)?;
     assert_eq!(rebuilt, report);
 

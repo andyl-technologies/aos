@@ -127,7 +127,7 @@ fn request_attempt_page_authenticates_cursor_and_empty_tail() {
         1,
     )
     .expect("query");
-    let (entries, next, index_proof, page_proof) = repository
+    let (entries, next) = repository
         .scan_request_attempt_page(ledger, request_id, None, 1)
         .expect("indexed page");
     assert_eq!(entries.len(), 1);
@@ -139,15 +139,13 @@ fn request_attempt_page_authenticates_cursor_and_empty_tail() {
         ledger,
         entries,
         next,
-        index_proof,
-        page_proof,
     )
-    .expect("proved page");
+    .expect("page");
     let decoded = crate::QueryCampaignRequestAttemptsResponse::from_canonical_bytes(
         &response.canonical_bytes(),
     )
     .expect("canonical response");
-    decoded.validate_for(&query).expect("authenticated page");
+    decoded.validate_for(&query).expect("validated page");
 
     let second_query = crate::QueryCampaignRequestAttemptsRequest::new(
         principal.clone(),
@@ -159,7 +157,7 @@ fn request_attempt_page_authenticates_cursor_and_empty_tail() {
     )
     .expect("second page query");
     assert!(decoded.validate_for(&second_query).is_err());
-    let (entries, next, index_proof, page_proof) = repository
+    let (entries, next) = repository
         .scan_request_attempt_page(ledger, request_id, Some(first_proposal), 1)
         .expect("second page");
     assert_eq!(entries.len(), 1);
@@ -175,10 +173,8 @@ fn request_attempt_page_authenticates_cursor_and_empty_tail() {
         ledger,
         entries,
         next,
-        index_proof,
-        page_proof,
     )
-    .expect("proved second page");
+    .expect("second page");
 
     let tail = crate::QueryCampaignRequestAttemptsRequest::new(
         principal,
@@ -189,7 +185,7 @@ fn request_attempt_page_authenticates_cursor_and_empty_tail() {
         1,
     )
     .expect("tail query");
-    let (entries, next, index_proof, page_proof) = repository
+    let (entries, next) = repository
         .scan_request_attempt_page(ledger, request_id, Some(last_proposal), 1)
         .expect("empty tail");
     assert!(entries.is_empty());
@@ -200,14 +196,12 @@ fn request_attempt_page_authenticates_cursor_and_empty_tail() {
         ledger,
         entries,
         next,
-        index_proof,
-        page_proof,
     )
-    .expect("proved empty tail");
+    .expect("empty tail");
 }
 
 #[test]
-fn request_admission_pages_include_convergent_causes_and_reject_wrong_proofs() {
+fn request_admission_pages_include_convergent_causes() {
     let (repository, lineage, policy) = fixture();
     let campaign = "request-causes";
     let genesis = repository
@@ -251,13 +245,6 @@ fn request_admission_pages_include_convergent_causes_and_reject_wrong_proofs() {
         basis_admissions.push(admitted);
     }
     let basis_id = basis_request.id().expect("basis request ID");
-    let prior_head = repository.head(campaign).expect("basis head");
-    let prior_ledger = repository
-        .read_budget_ledger(prior_head.snapshot().budget_ledger())
-        .expect("basis ledger");
-    let (_, _, stale_index_proof, _) = repository
-        .scan_request_attempt_page(prior_ledger, basis_id, None, 1)
-        .expect("basis proof before convergence");
 
     let convergent_request = BranchRequest::new(
         BranchRequest::identity(
@@ -333,7 +320,7 @@ fn request_admission_pages_include_convergent_causes_and_reject_wrong_proofs() {
         1,
     )
     .expect("first page request");
-    let (first_entries, first_next, first_index, first_proof) = repository
+    let (first_entries, first_next) = repository
         .scan_request_attempt_page(ledger, basis_request_id, None, 1)
         .expect("first page");
     assert_eq!(first_entries.len(), 1);
@@ -344,13 +331,11 @@ fn request_admission_pages_include_convergent_causes_and_reject_wrong_proofs() {
         ledger,
         first_entries,
         first_next,
-        first_index,
-        first_proof.clone(),
     )
-    .expect("authenticated first page");
+    .expect("first page");
     first_response
         .validate_for(&query)
-        .expect("first page proof");
+        .expect("first page validation");
 
     let cursor = first_response.next_after().expect("next proposal cursor");
     let second_query = crate::QueryCampaignRequestAttemptsRequest::new(
@@ -362,7 +347,7 @@ fn request_admission_pages_include_convergent_causes_and_reject_wrong_proofs() {
         1,
     )
     .expect("second page request");
-    let (second_entries, second_next, second_index, second_proof) = repository
+    let (second_entries, second_next) = repository
         .scan_request_attempt_page(ledger, basis_request_id, Some(cursor), 1)
         .expect("second page");
     assert_eq!(second_entries.len(), 1);
@@ -373,10 +358,8 @@ fn request_admission_pages_include_convergent_causes_and_reject_wrong_proofs() {
         ledger,
         second_entries,
         second_next,
-        second_index,
-        second_proof,
     )
-    .expect("authenticated second page");
+    .expect("second page");
 
     let convergent_id = convergent_request.id().expect("convergent request ID");
     assert_eq!(ledger.spent_attempts(), 2);
@@ -395,7 +378,7 @@ fn request_admission_pages_include_convergent_causes_and_reject_wrong_proofs() {
         1,
     )
     .expect("convergent page request");
-    let (entries, next, index_proof, page_proof) = repository
+    let (entries, next) = repository
         .scan_request_attempt_page(ledger, convergent_id, None, 1)
         .expect("convergent page");
     assert_eq!(entries.len(), 1);
@@ -409,39 +392,13 @@ fn request_admission_pages_include_convergent_causes_and_reject_wrong_proofs() {
         &convergent_query,
         head.snapshot().clone(),
         ledger,
-        entries.clone(),
+        entries,
         next,
-        index_proof.clone(),
-        page_proof.clone(),
     )
-    .expect("authenticated additional cause");
+    .expect("additional cause");
     response
         .validate_for(&convergent_query)
-        .expect("additional cause proof");
-    assert!(
-        crate::QueryCampaignRequestAttemptsResponse::new(
-            &convergent_query,
-            head.snapshot().clone(),
-            ledger,
-            entries.clone(),
-            next,
-            stale_index_proof,
-            page_proof.clone(),
-        )
-        .is_err()
-    );
-    assert!(
-        crate::QueryCampaignRequestAttemptsResponse::new(
-            &convergent_query,
-            head.snapshot().clone(),
-            ledger,
-            entries,
-            next,
-            index_proof,
-            first_proof,
-        )
-        .is_err()
-    );
+        .expect("additional cause validation");
     assert!(
         crate::QueryCampaignRequestAttemptsResponse::from_canonical_bytes(
             &response.canonical_bytes()[..response.canonical_bytes().len() - 1],

@@ -52,12 +52,7 @@ fn spent_requests_leave_active_scan_without_losing_cold_history() -> Result<(), 
         assert_eq!(issued_proposals.len(), 1);
     }
 
-    let cold = CampaignRepository::with_component_authorities(
-        fixture.blobs.clone(),
-        fixture.refs.clone(),
-        fixture.planner_authority.clone(),
-        fixture.debugger_authority.clone(),
-    )?;
+    let cold = CampaignRepository::new(fixture.blobs.clone(), fixture.refs.clone());
     let head = cold.head(campaign)?;
     let grant = cold.apply_control(
         campaign,
@@ -156,12 +151,7 @@ fn proposal_head_tracks_pending_and_out_of_order_admission() -> Result<(), Box<d
         &path,
         &attempt,
     )?;
-    let reopened = CampaignRepository::with_component_authorities(
-        fixture.blobs.clone(),
-        fixture.refs.clone(),
-        fixture.planner_authority.clone(),
-        fixture.debugger_authority.clone(),
-    )?;
+    let reopened = CampaignRepository::new(fixture.blobs.clone(), fixture.refs.clone());
     let state = reopened.project_finite_expansion(
         admitted.new_snapshot,
         request.branch_point(),
@@ -199,12 +189,7 @@ fn proposal_head_tracks_pending_and_out_of_order_admission() -> Result<(), Box<d
             .get(&request_id),
         Some(&ContinuationState::Ready)
     );
-    let cold = CampaignRepository::with_component_authorities(
-        fixture.blobs.clone(),
-        fixture.refs.clone(),
-        fixture.planner_authority.clone(),
-        fixture.debugger_authority.clone(),
-    )?;
+    let cold = CampaignRepository::new(fixture.blobs.clone(), fixture.refs.clone());
     let cold_ready = cold.project_finite_expansion(
         fully_admitted.new_snapshot,
         request.branch_point(),
@@ -224,12 +209,7 @@ fn proposal_head_tracks_pending_and_out_of_order_admission() -> Result<(), Box<d
         .blobs
         .acquire_inventory_fence()?
         .delete_candidate(first.id()?.content_id())?;
-    let damaged = CampaignRepository::with_component_authorities(
-        fixture.blobs.clone(),
-        fixture.refs.clone(),
-        fixture.planner_authority.clone(),
-        fixture.debugger_authority.clone(),
-    )?;
+    let damaged = CampaignRepository::new(fixture.blobs.clone(), fixture.refs.clone());
     assert!(damaged.head(campaign).is_err());
     Ok(())
 }
@@ -303,12 +283,7 @@ fn admitted_attempt_planner_queue_profile() -> Result<(), Box<dyn Error>> {
             prior_stored_objects = stored_objects;
             checkpoint_samples.push((metrics.ancestry_depth, metrics.closure_objects));
             if matches!(checkpoint_samples.len(), 16 | 32) {
-                let reopened = CampaignRepository::with_component_authorities(
-                    fixture.blobs.clone(),
-                    fixture.refs.clone(),
-                    fixture.planner_authority.clone(),
-                    fixture.debugger_authority.clone(),
-                )?;
+                let reopened = CampaignRepository::new(fixture.blobs.clone(), fixture.refs.clone());
                 assert_eq!(reopened.head(campaign)?.snapshot_id(), _result.new_snapshot);
                 let cold = reopened
                     .validation_checkpoint_metrics(campaign)?
@@ -356,12 +331,7 @@ fn admitted_attempt_planner_queue_profile() -> Result<(), Box<dyn Error>> {
     assert!(pages > 1, "queue projection must cross a page boundary");
     assert_eq!(queue.reservation_count(), 0);
 
-    let reopened = CampaignRepository::with_component_authorities(
-        fixture.blobs.clone(),
-        fixture.refs.clone(),
-        fixture.planner_authority.clone(),
-        fixture.debugger_authority.clone(),
-    )?;
+    let reopened = CampaignRepository::new(fixture.blobs.clone(), fixture.refs.clone());
     let mut cold_cursor = None;
     let mut cold_attempts = BTreeSet::new();
     let mut cold_pages = 0;
@@ -727,12 +697,7 @@ fn progressive_source_waits_widens_exhausts_and_recovers_after_restart()
             0, 1
         )?))
     );
-    let waiting_restart = CampaignRepository::with_component_authorities(
-        fixture.blobs.clone(),
-        fixture.refs.clone(),
-        fixture.planner_authority.clone(),
-        fixture.debugger_authority.clone(),
-    )?;
+    let waiting_restart = CampaignRepository::new(fixture.blobs.clone(), fixture.refs.clone());
     let rebuilt_wait =
         waiting_restart.project_finite_expansion(current, request.branch_point(), None, 16)?;
     assert_eq!(
@@ -774,15 +739,7 @@ fn progressive_source_waits_widens_exhausts_and_recovers_after_restart()
         );
 
         let restarted_ready = (index == 3)
-            .then(|| {
-                CampaignRepository::with_component_authorities(
-                    fixture.blobs.clone(),
-                    fixture.refs.clone(),
-                    fixture.planner_authority.clone(),
-                    fixture.debugger_authority.clone(),
-                )
-            })
-            .transpose()?;
+            .then(|| CampaignRepository::new(fixture.blobs.clone(), fixture.refs.clone()));
         let generation_owner = restarted_ready.as_ref().unwrap_or(&fixture.repository);
         if index == 3 {
             let cold_ready = generation_owner.project_finite_expansion(
@@ -838,12 +795,7 @@ fn progressive_source_waits_widens_exhausts_and_recovers_after_restart()
         }
     }
 
-    let restarted = CampaignRepository::with_component_authorities(
-        fixture.blobs.clone(),
-        fixture.refs.clone(),
-        fixture.planner_authority.clone(),
-        fixture.debugger_authority.clone(),
-    )?;
+    let restarted = CampaignRepository::new(fixture.blobs.clone(), fixture.refs.clone());
     let rebuilt = restarted.project_finite_expansion(current, request.branch_point(), None, 16)?;
     assert_eq!(
         restarted

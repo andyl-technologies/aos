@@ -1,111 +1,10 @@
 //! Statistical campaign policy and estimator regressions.
 
 use super::*;
-use crate::StatisticalProposalEvidence;
 use crate::repository::projection::{smc_weighted_categorical_draw, weighted_categorical_draw};
 use std::sync::Arc;
 
 mod smc;
-
-fn statistical_execution_with_proposal(
-    execution: &crate::StatisticalExecutionEvidence,
-    proposal: Proposal,
-) -> crate::StatisticalExecutionEvidence {
-    crate::StatisticalExecutionEvidence::new(
-        execution.request().clone(),
-        execution.parent().clone(),
-        execution.request_opportunity().clone(),
-        proposal,
-        *execution.proposal_admission(),
-        execution.execution_basis().clone(),
-        execution.attempt().clone(),
-        execution.choice().clone(),
-        execution.path().clone(),
-        execution.observation().clone(),
-        execution.child().clone(),
-        execution.discovered_opportunities().to_vec(),
-    )
-}
-
-fn statistical_execution_with_observation(
-    execution: &crate::StatisticalExecutionEvidence,
-    observation: Observation,
-) -> crate::StatisticalExecutionEvidence {
-    crate::StatisticalExecutionEvidence::new(
-        execution.request().clone(),
-        execution.parent().clone(),
-        execution.request_opportunity().clone(),
-        execution.proposal().clone(),
-        *execution.proposal_admission(),
-        execution.execution_basis().clone(),
-        execution.attempt().clone(),
-        execution.choice().clone(),
-        execution.path().clone(),
-        observation,
-        execution.child().clone(),
-        execution.discovered_opportunities().to_vec(),
-    )
-}
-
-fn statistical_execution_with_request_opportunity(
-    execution: &crate::StatisticalExecutionEvidence,
-    request_opportunity: crate::StatisticalOpportunityEvidence,
-) -> crate::StatisticalExecutionEvidence {
-    crate::StatisticalExecutionEvidence::new(
-        execution.request().clone(),
-        execution.parent().clone(),
-        request_opportunity,
-        execution.proposal().clone(),
-        *execution.proposal_admission(),
-        execution.execution_basis().clone(),
-        execution.attempt().clone(),
-        execution.choice().clone(),
-        execution.path().clone(),
-        execution.observation().clone(),
-        execution.child().clone(),
-        execution.discovered_opportunities().to_vec(),
-    )
-}
-
-fn finite_evidence_with_draws(
-    evidence: &crate::FiniteStatisticalEvidence,
-    draws: Vec<crate::StatisticalDrawEvidence>,
-) -> crate::FiniteStatisticalEvidence {
-    crate::FiniteStatisticalEvidence::new(
-        evidence.snapshot().clone(),
-        *evidence.planning_view(),
-        evidence.policy().clone(),
-        evidence.lineage().clone(),
-        draws,
-    )
-}
-
-fn assert_statistical_evidence_root_lookups(
-    repository: &CampaignRepository,
-    snapshot: CampaignSnapshotId,
-    lookups: &[crate::StatisticalRootLookup],
-) {
-    let snapshot = repository
-        .read_snapshot(snapshot.content_id())
-        .expect("load statistical evidence snapshot");
-    let roots = snapshot.snapshot.roots();
-
-    for lookup in lookups {
-        let root = match lookup.root() {
-            crate::StatisticalRoot::Graph => roots.graph,
-            crate::StatisticalRoot::Exploration => roots.exploration,
-            crate::StatisticalRoot::Observations => roots.observations,
-            crate::StatisticalRoot::Accounting => roots.accounting,
-        };
-        assert_eq!(
-            repository
-                .merkle
-                .get(root, lookup.key())
-                .expect("read statistical evidence root lookup"),
-            Some(lookup.object())
-        );
-    }
-}
 
 #[derive(Clone, Copy)]
 struct StatisticalPlannerSupervisor;
@@ -131,30 +30,24 @@ type StatisticalPlannerService =
 
 fn statistical_planner_driver(
     repository: Arc<CampaignRepository>,
-    authority: PlannerAuthorityKey,
 ) -> crate::CampaignPlannerDriver<StatisticalPlannerService> {
     let basis = repository
         .publish_canonical_frontier_planner_basis()
         .expect("publish statistical planner basis");
     let (engine, artifact, initial_state) = basis.into_parts();
-    statistical_planner_driver_with_basis(repository, authority, engine, artifact, initial_state)
+    statistical_planner_driver_with_basis(repository, engine, artifact, initial_state)
 }
 
 fn statistical_planner_driver_with_basis(
     repository: Arc<CampaignRepository>,
-    authority: PlannerAuthorityKey,
     engine: PlannerEngine,
     artifact: PolicyArtifact,
     initial_state: PlannerState,
 ) -> crate::CampaignPlannerDriver<StatisticalPlannerService> {
-    let planner = crate::PlannerClient::new(
-        crate::AuthorizedPlannerService::new(
-            CanonicalFrontierPlanner,
-            StatisticalPlannerSupervisor,
-            authority.clone(),
-        ),
-        authority,
-    );
+    let planner = crate::PlannerClient::new(crate::AuthorizedPlannerService::new(
+        CanonicalFrontierPlanner,
+        StatisticalPlannerSupervisor,
+    ));
     crate::CampaignPlannerDriver::new(
         repository,
         planner,
@@ -629,7 +522,7 @@ fn statistical_design_requires_static_exhaustive_policy_and_unconfigured_reports
 
 #[test]
 fn two_edge_statistical_flight_reports_the_full_unequal_probability_product() {
-    let (repository, lineage, base, _, planner_authority, _) = authorized_fixture();
+    let (repository, lineage, base, _) = authorized_fixture();
     let root_model = model("two-edge-root");
     let leaf_model = model("two-edge-leaf");
     let root_distribution = distribution(1, 3, 3, 1);
@@ -713,7 +606,7 @@ fn two_edge_statistical_flight_reports_the_full_unequal_probability_product() {
         .expect("resume statistical campaign");
 
     let repository = Arc::new(repository);
-    let mut driver = statistical_planner_driver(Arc::clone(&repository), planner_authority);
+    let mut driver = statistical_planner_driver(Arc::clone(&repository));
 
     let root_request_outcome = driver
         .step(campaign)
@@ -846,104 +739,6 @@ fn two_edge_statistical_flight_reports_the_full_unequal_probability_product() {
     let report = repository
         .project_statistical_estimate(campaign, leaf_observed.new_snapshot)
         .expect("project statistical report");
-    let evidence = repository
-        .collect_finite_statistical_evidence(campaign, leaf_observed.new_snapshot)
-        .expect("collect finite statistical evidence");
-    assert_eq!(
-        crate::verify_finite_statistical_evidence(&evidence)
-            .expect("verify finite statistical evidence"),
-        report
-    );
-    assert_eq!(
-        crate::FiniteStatisticalEvidence::from_canonical_bytes(&evidence.canonical_bytes())
-            .expect("round-trip finite statistical evidence"),
-        evidence
-    );
-    let root_lookups = evidence
-        .required_root_lookups()
-        .expect("derive finite evidence root lookups");
-    assert!(!root_lookups.is_empty());
-    assert_statistical_evidence_root_lookups(
-        repository.as_ref(),
-        leaf_observed.new_snapshot,
-        &root_lookups,
-    );
-
-    let first_execution = evidence.draws()[0].execution();
-    let proposal = first_execution.proposal();
-    let probability = proposal
-        .statistical_evidence()
-        .expect("statistical proposal evidence");
-    let corrupted_probability = StatisticalProposalEvidence::new(
-        probability.target_mass(),
-        probability
-            .target_total()
-            .checked_add(1)
-            .expect("corrupted target total"),
-        probability.proposal_mass(),
-        probability.proposal_total(),
-    )
-    .expect("structurally valid corrupted probability");
-    let corrupted_proposal = Proposal::new_with_statistical_evidence(
-        proposal.branch_point(),
-        proposal.request(),
-        proposal.domain(),
-        proposal.value().clone(),
-        proposal.policy(),
-        proposal.planner_invocation(),
-        proposal.ordinal(),
-        proposal.guidance_basis(),
-        corrupted_probability,
-    )
-    .expect("structurally valid corrupted proposal");
-    let mut corrupted_draws = evidence.draws().to_vec();
-    corrupted_draws[0] = crate::StatisticalDrawEvidence::new(
-        corrupted_draws[0].coordinate(),
-        statistical_execution_with_proposal(first_execution, corrupted_proposal),
-    );
-    assert!(matches!(
-        crate::verify_finite_statistical_evidence(&finite_evidence_with_draws(
-            &evidence,
-            corrupted_draws,
-        )),
-        Err(CampaignCodecError::InvalidValue {
-            reason: "proposal disagrees with its request, source, domain, or budget"
-        })
-    ));
-
-    let observation = first_execution.observation();
-    assert!(observation.produced_selections().is_empty());
-    let corrupted_observation = Observation::new(
-        observation.attempt(),
-        Observation::outcome(
-            ConfigurationId::from_hash(CampaignHash::derive(
-                "test.corrupted-statistical-observation-child",
-                b"child",
-            )),
-            observation.child_content(),
-            observation.path(),
-            observation.stop().clone(),
-            observation.measurements(),
-            observation.properties(),
-            observation.coverage(),
-        ),
-        observation.discovered_choices().clone(),
-    )
-    .expect("structurally valid corrupted observation");
-    let mut corrupted_draws = evidence.draws().to_vec();
-    corrupted_draws[0] = crate::StatisticalDrawEvidence::new(
-        corrupted_draws[0].coordinate(),
-        statistical_execution_with_observation(first_execution, corrupted_observation),
-    );
-    assert!(matches!(
-        crate::verify_finite_statistical_evidence(&finite_evidence_with_draws(
-            &evidence,
-            corrupted_draws,
-        )),
-        Err(CampaignCodecError::InvalidValue {
-            reason: "statistical observation is inconsistent"
-        })
-    ));
 
     assert_eq!(report.endpoints().len(), 1);
     let endpoint = &report.endpoints()[0];
@@ -995,7 +790,7 @@ fn two_edge_statistical_flight_reports_the_full_unequal_probability_product() {
 
 #[test]
 fn statistical_driver_issues_coordinates_before_branch_point_order() {
-    let (repository, lineage, base, _, planner_authority, _) = authorized_fixture();
+    let (repository, lineage, base, _) = authorized_fixture();
     let first_model = model("coordinate-order-first");
     let second_model = model("coordinate-order-second");
     let first_distribution = distribution(1, 1, 1, 1);
@@ -1095,7 +890,7 @@ fn statistical_driver_issues_coordinates_before_branch_point_order() {
         .expect("resume coordinate-order campaign");
 
     let repository = Arc::new(repository);
-    let mut driver = statistical_planner_driver(Arc::clone(&repository), planner_authority);
+    let mut driver = statistical_planner_driver(Arc::clone(&repository));
     let (_, first_request) = drive_statistical_request(&mut driver, repository.as_ref(), campaign);
     let CandidateSource::StatisticalFinite(first_source) = first_request.source() else {
         panic!("coordinate-zero statistical source")
@@ -1114,7 +909,7 @@ fn statistical_driver_issues_coordinates_before_branch_point_order() {
 
 #[test]
 fn duplicate_draws_reuse_one_observation_without_losing_sampling_multiplicity() {
-    let (repository, lineage, base, _, planner_authority, _) = authorized_fixture();
+    let (repository, lineage, base, _) = authorized_fixture();
     let draw_model = model("duplicate-draw");
     let draw_distribution = distribution(1, 3, 1, 1);
     let template = modeled_branch_request(
@@ -1199,7 +994,7 @@ fn duplicate_draws_reuse_one_observation_without_losing_sampling_multiplicity() 
         .expect("resume duplicate-draw campaign");
 
     let repository = Arc::new(repository);
-    let mut driver = statistical_planner_driver(Arc::clone(&repository), planner_authority);
+    let mut driver = statistical_planner_driver(Arc::clone(&repository));
     let ready = repository
         .head(campaign)
         .expect("ready duplicate-draw head");

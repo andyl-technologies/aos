@@ -195,20 +195,18 @@ pub struct GetCampaignTraceChunkResponse {
     total_bytes: u64,
     offset: u64,
     chunk: Vec<u8>,
-    attempt_proof: MerkleMapLookupProof,
-    observation_proof: MerkleMapLookupProof,
 }
 
 impl GetCampaignTraceChunkResponse {
-    /// Builds a proof-bearing trace-range response.
+    /// Builds a trace-range response.
     ///
     /// # Errors
     ///
     /// Returns [`CampaignCodecError`] when ownership, range, or encoding is invalid.
-    // crucible-lint: allow rust-allow -- The response binds independently authenticated ownership proofs and trace bytes.
+    // crucible-lint: allow rust-allow -- The response binds distinct ownership and trace inputs.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the response binds distinct authenticated ownership and trace inputs"
+        reason = "the response binds distinct ownership and trace inputs"
     )]
     pub fn new(
         request: &GetCampaignTraceChunkRequest,
@@ -218,8 +216,6 @@ impl GetCampaignTraceChunkResponse {
         trace: ContentId,
         total_bytes: u64,
         chunk: Vec<u8>,
-        attempt_proof: MerkleMapLookupProof,
-        observation_proof: MerkleMapLookupProof,
     ) -> Result<Self, CampaignCodecError> {
         let response = Self {
             schema_version: CAMPAIGN_SERVICE_SCHEMA_VERSION,
@@ -231,8 +227,6 @@ impl GetCampaignTraceChunkResponse {
             total_bytes,
             offset: request.offset(),
             chunk,
-            attempt_proof,
-            observation_proof,
         };
         response.validate_for(request)?;
         ensure_message_size(&response, "get-campaign-trace-chunk-response-encoded-bytes")?;
@@ -297,23 +291,6 @@ impl GetCampaignTraceChunkResponse {
         {
             return Err(invalid());
         }
-        let attempt = MerkleMap::verify_lookup_proof(
-            self.snapshot_body.roots().accounting,
-            crate::repository::attempt_index_key(request.attempt()),
-            &self.attempt_proof,
-        )
-        .map_err(|_| invalid())?;
-        let observation = MerkleMap::verify_lookup_proof(
-            self.snapshot_body.roots().observations,
-            crate::repository::attempt_observation_key(request.attempt()),
-            &self.observation_proof,
-        )
-        .map_err(|_| invalid())?;
-        if attempt != Some(request.attempt().content_id())
-            || observation != Some(self.observation.id()?.content_id())
-        {
-            return Err(invalid());
-        }
         match request.kind() {
             CampaignTraceKind::ResolvedEffect => {
                 if self.measurement_set.is_some()
@@ -367,8 +344,6 @@ impl Canonical for GetCampaignTraceChunkResponse {
         self.total_bytes.encode(encoder);
         self.offset.encode(encoder);
         encoder.bytes(&self.chunk);
-        self.attempt_proof.encode(encoder);
-        self.observation_proof.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -390,8 +365,6 @@ impl Canonical for GetCampaignTraceChunkResponse {
                 MAX_CAMPAIGN_TRACE_CHUNK_BYTES as usize,
                 "campaign-trace-chunk-bytes",
             )?,
-            attempt_proof: MerkleMapLookupProof::decode(decoder)?,
-            observation_proof: MerkleMapLookupProof::decode(decoder)?,
         };
         ensure_message_size(&response, "get-campaign-trace-chunk-response-encoded-bytes")?;
         Ok(response)

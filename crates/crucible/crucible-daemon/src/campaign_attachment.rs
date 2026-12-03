@@ -19,8 +19,8 @@ use crucible_campaign::{
     CampaignSupervisorError, CanonicalBeamPlanner, CanonicalFrontierPlanner, CanonicalPuctPlanner,
     ExecutionRetentionIntent, ExecutorClient, ExecutorClientError, ExplorerPolicy,
     MAX_ATTEMPT_QUEUE_SCAN_PAGE_ITEMS, MAX_CAMPAIGN_SUPERVISOR_WORKER_SLOTS,
-    MAX_PLANNER_SCAN_PAGE_ITEMS, PlannerAuthorityKey, PlannerClient, PlannerClientError,
-    PlannerRequest, PlannerResponse, PlannerService, PlanningBudget, ScenarioArtifactId,
+    MAX_PLANNER_SCAN_PAGE_ITEMS, PlannerClient, PlannerClientError, PlannerRequest,
+    PlannerResponse, PlannerService, PlanningBudget, ScenarioArtifactId,
 };
 
 use crate::{
@@ -440,14 +440,13 @@ impl Drop for AttachedCanonicalCampaignRuntime {
 /// compatibility, resource, driver, or supervisor composition failure.
 pub fn prepare_canonical_campaign_runtime(
     repository: Arc<CampaignRepository>,
-    planner_authority: PlannerAuthorityKey,
     executor_stream: UnixStream,
     config: &CanonicalCampaignRuntimeConfig,
 ) -> Result<PreparedCanonicalCampaignRuntime, CanonicalCampaignRuntimeError> {
     let service =
         LoopbackExecutorService::with_timeouts(executor_stream, config.executor_timeouts())
             .map_err(CanonicalCampaignRuntimeError::ExecutorProtocol)?;
-    prepare_canonical_campaign_runtime_with_service(repository, planner_authority, service, config)
+    prepare_canonical_campaign_runtime_with_service(repository, service, config)
 }
 
 /// Prepares one canonical runtime with a reconnectable executor endpoint.
@@ -462,19 +461,17 @@ pub fn prepare_canonical_campaign_runtime(
 /// repository, compatibility, resource, driver, or supervisor failure.
 pub fn prepare_canonical_campaign_runtime_endpoint(
     repository: Arc<CampaignRepository>,
-    planner_authority: PlannerAuthorityKey,
     endpoint: ExecutorLoopbackEndpointConfig,
     config: &CanonicalCampaignRuntimeConfig,
 ) -> Result<PreparedCanonicalCampaignRuntime, CanonicalCampaignRuntimeError> {
     let service =
         LoopbackExecutorService::connect_with_timeouts(endpoint, config.executor_timeouts())
             .map_err(CanonicalCampaignRuntimeError::ExecutorProtocol)?;
-    prepare_canonical_campaign_runtime_with_service(repository, planner_authority, service, config)
+    prepare_canonical_campaign_runtime_with_service(repository, service, config)
 }
 
 fn prepare_canonical_campaign_runtime_with_service(
     repository: Arc<CampaignRepository>,
-    planner_authority: PlannerAuthorityKey,
     service: LoopbackExecutorService,
     config: &CanonicalCampaignRuntimeConfig,
 ) -> Result<PreparedCanonicalCampaignRuntime, CanonicalCampaignRuntimeError> {
@@ -519,11 +516,7 @@ fn prepare_canonical_campaign_runtime_with_service(
                 let (engine, artifact, initial_state) = basis.into_parts();
                 let (supervisor, cancellation) =
                     CanonicalPlannerProcessSupervisor::new(config.planner_process().clone());
-                let service = AuthorizedPlannerService::new(
-                    CanonicalPuctPlanner,
-                    supervisor,
-                    planner_authority.clone(),
-                );
+                let service = AuthorizedPlannerService::new(CanonicalPuctPlanner, supervisor);
 
                 (
                     engine,
@@ -540,11 +533,7 @@ fn prepare_canonical_campaign_runtime_with_service(
                 let (engine, artifact, initial_state) = basis.into_parts();
                 let (supervisor, cancellation) =
                     CanonicalPlannerProcessSupervisor::new(config.planner_process().clone());
-                let service = AuthorizedPlannerService::new(
-                    CanonicalFrontierPlanner,
-                    supervisor,
-                    planner_authority.clone(),
-                );
+                let service = AuthorizedPlannerService::new(CanonicalFrontierPlanner, supervisor);
 
                 (
                     engine,
@@ -561,11 +550,7 @@ fn prepare_canonical_campaign_runtime_with_service(
                 let (engine, artifact, initial_state) = basis.into_parts();
                 let (supervisor, cancellation) =
                     CanonicalPlannerProcessSupervisor::new(config.planner_process().clone());
-                let service = AuthorizedPlannerService::new(
-                    CanonicalBeamPlanner,
-                    supervisor,
-                    planner_authority.clone(),
-                );
+                let service = AuthorizedPlannerService::new(CanonicalBeamPlanner, supervisor);
 
                 (
                     engine,
@@ -578,7 +563,7 @@ fn prepare_canonical_campaign_runtime_with_service(
         };
     let planner = CampaignPlannerDriver::new(
         Arc::clone(&repository),
-        PlannerClient::new(planner_service, planner_authority),
+        PlannerClient::new(planner_service),
         engine,
         artifact,
         initial_state,

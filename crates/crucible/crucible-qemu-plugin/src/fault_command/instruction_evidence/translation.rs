@@ -198,6 +198,7 @@ pub(in crate::fault_command) fn translate_terminal_instruction_evidence(
     Ok(raw.to_vec())
 }
 
+#[cfg(test)]
 pub(in crate::fault_command) fn translate_instruction_evidence(
     raw: &[u8],
     identity: &InstructionEvidenceIdentity,
@@ -206,6 +207,25 @@ pub(in crate::fault_command) fn translate_instruction_evidence(
     event: &QemuFaultEvent,
     expectation: &InstructionCommandExpectation,
 ) -> Result<Vec<u8>, FaultCommandBridgeError> {
+    translate_instruction_evidence_with_progress(
+        raw,
+        identity,
+        register_identity,
+        logical_icount_offset,
+        event,
+        expectation,
+    )
+    .map(|(encoded, _progress)| encoded)
+}
+
+pub(in crate::fault_command) fn translate_instruction_evidence_with_progress(
+    raw: &[u8],
+    identity: &InstructionEvidenceIdentity,
+    register_identity: &RegisterEvidenceIdentity,
+    logical_icount_offset: u64,
+    event: &QemuFaultEvent,
+    expectation: &InstructionCommandExpectation,
+) -> Result<(Vec<u8>, InstructionEventProgress), FaultCommandBridgeError> {
     const HEADER: usize = 608;
     let invalid = |_| FaultCommandBridgeError::InstructionEvidence;
     if raw.len() < HEADER
@@ -440,9 +460,16 @@ pub(in crate::fault_command) fn translate_instruction_evidence(
         instruction_bytes: raw[HEADER..HEADER + instruction_len].to_vec(),
         detail,
     };
-    evidence
+    let progress = InstructionEventProgress {
+        replay_ordinal: evidence.replay_ordinal,
+        replay_total: evidence.replay_total,
+        outcome: evidence.outcome,
+        mutation_kind: evidence.mutation_kind,
+    };
+    let encoded = evidence
         .encode()
-        .map_err(|_source| FaultCommandBridgeError::InstructionEvidence)
+        .map_err(|_source| FaultCommandBridgeError::InstructionEvidence)?;
+    Ok((encoded, progress))
 }
 
 pub(in crate::fault_command) fn translate_exception_evidence(

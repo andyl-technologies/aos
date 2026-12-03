@@ -38,81 +38,36 @@ pub(super) struct LoadedTriageFindings {
     pub(super) artifact_bytes: Vec<u8>,
 }
 
-/// Authenticated campaign records retained beside one report projection.
+/// Captured campaign finding summary retained beside one triage report projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CampaignTriageFindingEvidence {
     pub(super) campaign: crucible_campaign::CampaignName,
     pub(super) snapshot: crucible_campaign::CampaignSnapshotId,
-    pub(super) membership: CampaignFindingsMembershipProof,
-    pub(super) observation_proof: CampaignFindingObjectProof,
-    pub(super) reproduction_proof: CampaignFindingObjectProof,
-    pub(super) minimized_reproduction_proof: Option<CampaignFindingObjectProof>,
-    pub(super) occurrence_proofs: Vec<CampaignFindingOccurrenceProof>,
     pub(super) finding: crucible_campaign::Finding,
     pub(super) observation: crucible_campaign::Observation,
     pub(super) reproduction: crucible_campaign::ReproductionArtifact,
     pub(super) minimized_reproduction: Option<crucible_campaign::ReproductionArtifact>,
+    pub(super) occurrences: Vec<CampaignFindingOccurrenceSummary>,
     pub(super) report: TriageFindingEvidence,
 }
 
-/// Exact checked service exchange proving final-snapshot Finding membership.
+/// Structured occurrence summary for one retained finding candidate bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CampaignFindingsMembershipProof {
-    pub(super) request: crucible_campaign::QueryCampaignFindingsRequest,
-    pub(super) response: crucible_campaign::QueryCampaignFindingsResponse,
+pub(super) struct CampaignFindingOccurrenceSummary {
+    pub(super) bundle: crucible_campaign::FindingCandidateBundle,
+    pub(super) observation: crucible_campaign::Observation,
+    pub(super) reproduction: crucible_campaign::ReproductionArtifact,
+    pub(super) minimized_reproduction: crucible_campaign::ReproductionArtifact,
+    pub(super) triage_replays: Option<CampaignFindingOccurrenceTriageReplays>,
 }
 
-/// Exact checked service exchange resolving one Finding-owned dependency.
+/// Four replayed native triage evidence records retained by a candidate bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CampaignFindingObjectProof {
-    pub(super) request: crucible_campaign::GetCampaignFindingObjectRequest,
-    pub(super) response: crucible_campaign::GetCampaignFindingObjectResponse,
-}
-
-/// Exact checked service exchange for one page of retained candidate occurrences.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CampaignFindingOccurrencesProof {
-    pub(super) request: crucible_campaign::QueryCampaignFindingOccurrencesRequest,
-    pub(super) response: crucible_campaign::QueryCampaignFindingOccurrencesResponse,
-}
-
-/// Exact checked exchanges resolving one retained candidate occurrence.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CampaignFindingOccurrenceProof {
-    pub(super) page: CampaignFindingOccurrencesProof,
-    pub(super) observation: CampaignFindingOccurrenceObjectProof,
-    pub(super) reproduction: CampaignFindingOccurrenceObjectProof,
-    pub(super) minimized_reproduction: CampaignFindingOccurrenceObjectProof,
-    pub(super) triage_evidence: Option<CampaignFindingOccurrenceTriageProof>,
-}
-
-/// Four independently replayed native signatures retained by a rich candidate.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CampaignFindingOccurrenceTriageProof {
-    pub(super) minimization_original: CampaignFindingTriageReplayProof,
-    pub(super) minimization_selected: CampaignFindingTriageReplayProof,
-    pub(super) verification_original: CampaignFindingTriageReplayProof,
-    pub(super) verification_selected: CampaignFindingTriageReplayProof,
-}
-
-/// Complete ordered segment transcript for one candidate triage replay.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CampaignFindingTriageReplayProof {
-    pub(super) segments: Vec<CampaignFindingTriageReplaySegmentProof>,
-}
-
-/// One exact checked exchange resolving a stored replay-envelope segment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CampaignFindingTriageReplaySegmentProof {
-    pub(super) request: crucible_campaign::GetCampaignFindingTriageReplaySegmentRequest,
-    pub(super) response: crucible_campaign::GetCampaignFindingTriageReplaySegmentResponse,
-}
-
-/// Exact checked service exchange resolving one candidate-owned dependency.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct CampaignFindingOccurrenceObjectProof {
-    pub(super) request: crucible_campaign::GetCampaignFindingOccurrenceObjectRequest,
-    pub(super) response: crucible_campaign::GetCampaignFindingOccurrenceObjectResponse,
+pub(super) struct CampaignFindingOccurrenceTriageReplays {
+    pub(super) minimization_original: crucible_campaign::FindingTriageReplayEvidence,
+    pub(super) minimization_selected: crucible_campaign::FindingTriageReplayEvidence,
+    pub(super) verification_original: crucible_campaign::FindingTriageReplayEvidence,
+    pub(super) verification_selected: crucible_campaign::FindingTriageReplayEvidence,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,81 +136,6 @@ pub(super) struct DebugInvocationPlan {
     pub(super) owns_debug_state: bool,
     pub(super) raw_gdb_single_step_allowed: bool,
     pub(super) non_canonical_branch_label: Option<String>,
-}
-
-impl DebugInvocationPlan {
-    fn proves_thin_wrapper(&self) -> bool {
-        !self.owns_debug_state
-            && self.surface_contract.delegates_to_session_commands
-            && self.surface_contract.delegates_to_debug_gateway
-            && self
-                .engine_operations
-                .contains(&DebugEngineOperation::ResolveTarget)
-            && self
-                .engine_operations
-                .contains(&DebugEngineOperation::AttachGdbProxy)
-            && self
-                .engine_operations
-                .contains(&DebugEngineOperation::OpenGdbstub)
-            && self.engine_operations.contains(&DebugEngineOperation::Goto)
-            && self
-                .engine_operations
-                .contains(&DebugEngineOperation::RestoreNearestCheckpointReplay)
-            && self.session_commands.iter().all(|command| {
-                matches!(
-                    command,
-                    SessionCommand::Query { .. } | SessionCommand::Fork { .. }
-                )
-            })
-    }
-
-    fn proves_read_mutate_boundary(&self) -> bool {
-        if matches!(self.verb, DebugInteractiveVerbPlan::ForkDebug) {
-            self.allow_mutate
-                && !self.read_only
-                && self.non_canonical_branch_label.as_deref() == Some("NON-CANONICAL debug branch")
-                && self
-                    .session_commands
-                    .contains(&SessionCommand::fork_current())
-                && self
-                    .engine_operations
-                    .contains(&DebugEngineOperation::NonCanonicalBranchFork)
-        } else if matches!(
-            self.verb,
-            DebugInteractiveVerbPlan::Exec { .. }
-                | DebugInteractiveVerbPlan::Pty { .. }
-                | DebugInteractiveVerbPlan::Ssh
-        ) {
-            self.allow_mutate
-                && !self.read_only
-                && self.non_canonical_branch_label.as_deref() == Some("NON-CANONICAL debug branch")
-                && !self
-                    .session_commands
-                    .contains(&SessionCommand::fork_current())
-                && self
-                    .engine_operations
-                    .contains(&DebugEngineOperation::GuestIntrospection)
-        } else {
-            self.read_only
-                && self.non_canonical_branch_label.is_none()
-                && !self
-                    .session_commands
-                    .contains(&SessionCommand::fork_current())
-                && !self
-                    .engine_operations
-                    .contains(&DebugEngineOperation::NonCanonicalBranchFork)
-        }
-    }
-
-    pub(super) fn satisfies_debug_surface_contract(&self) -> bool {
-        self.surface_contract.satisfies_debug_surface_contract()
-            && self.proves_thin_wrapper()
-            && self.proves_read_mutate_boundary()
-            && !self.raw_gdb_single_step_allowed
-            && self
-                .engine_operations
-                .contains(&DebugEngineOperation::DisableRawGdbSingleStep)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
