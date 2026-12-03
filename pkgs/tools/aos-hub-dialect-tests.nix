@@ -1,7 +1,7 @@
 ##! aos-hub-dialect-tests — Required live SQL dialect parity gate
 {
   lib,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   libssh2,
   openssl,
   sqlite,
@@ -9,7 +9,7 @@
 }: let
   version = "0.1.0";
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {

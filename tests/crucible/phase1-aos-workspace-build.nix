@@ -95,7 +95,7 @@ in
             test -f ${packages.crucible}/share/licenses/crucible/GPL-2.0-or-later.txt
             test -f ${packages.crucible}/share/licenses/crucible/GPL-3.0.txt
             test -f ${packages.crucible-controller}/nix-support/crucible-build-info
-            grep -q '^build_system=mkAosBazelFirstPartyPackage$' \
+            grep -q '^build_system=mkAosBazelPackage$' \
               ${packages.crucible-controller}/nix-support/crucible-build-info
             grep -q '^bazel_package=//crates/crucible/crucible-cli:controller_package$' \
               ${packages.crucible-controller}/nix-support/crucible-build-info
@@ -168,7 +168,7 @@ in
             test -f ${packages.crucible-qemu-plugin}/lib/libcrucible_qemu_plugin.so
             test -e ${packages.crucible-qemu-plugin}/lib/qemu/plugins/crucible-qemu-plugin.so
             test -f ${packages.crucible-qemu-plugin}/nix-support/crucible-qemu-plugin-build-info
-            grep -q '^build_system=mkAosBazelFirstPartyPackage$' \
+            grep -q '^build_system=mkAosBazelPackage$' \
               ${packages.crucible-qemu-plugin}/nix-support/crucible-qemu-plugin-build-info
             grep -q '^bazel_package=//crates/crucible/crucible-qemu-plugin:distribution_package$' \
               ${packages.crucible-qemu-plugin}/nix-support/crucible-qemu-plugin-build-info

@@ -151,7 +151,7 @@
       }
       {
         label = "Bazel package builder";
-        needle = "mkAosBazelFirstPartyPackage";
+        needle = "mkAosBazelPackage";
       }
       {
         label = "guest binary Bazel target";

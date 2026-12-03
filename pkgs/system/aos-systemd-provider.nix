@@ -1,7 +1,7 @@
 ##! Native AOS handler for package-owned systemd abilities.
 {
   lib,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   gcc-libs,
   libssh2,
   openssl,
@@ -12,7 +12,7 @@
 }: let
   version = "0.1.0";
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {

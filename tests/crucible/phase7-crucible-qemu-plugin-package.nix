@@ -45,7 +45,7 @@
     failuresFor "pkgs/emulation/crucible-qemu-plugin.nix" pluginPackageNix [
       {
         label = "AOS Bazel package builder";
-        needle = "mkAosBazelFirstPartyPackage {";
+        needle = "mkAosBazelPackage {";
       }
       {
         label = "plugin package name";
@@ -241,7 +241,7 @@ in
             package_passthru=pkgs.crucible-qemu-plugin
             qemu_package_passthru=pkgs.qemu-crucible
             gate_kind=source-and-output-smoke-wiring
-            build_system=mkAosBazelFirstPartyPackage
+            build_system=mkAosBazelPackage
             qemu_package=qemu-crucible
             matched_pair_hints=pkgs.crucible
             qemu_plugin_api_version=$QEMU_PLUGIN_API_VERSION

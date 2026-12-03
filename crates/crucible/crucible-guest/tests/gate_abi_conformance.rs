@@ -260,7 +260,7 @@ fn guest_static_build_contract_is_declared_for_aos_package() {
     assert!(!cargo_toml.contains("clap"));
 
     let package = repo_file("pkgs/tools/crucible-guest.nix");
-    assert!(package.contains("mkAosBazelFirstPartyPackage"));
+    assert!(package.contains("mkAosBazelPackage"));
     assert!(package.contains("target-feature=+crt-static"));
     assert!(package.contains("packageLabel = \"//crates/crucible/crucible-guest:package\";"));
     assert!(package.contains("patchelf --print-interpreter"));

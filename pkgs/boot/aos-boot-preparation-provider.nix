@@ -2,11 +2,11 @@
 {
   lib,
   buildPackages,
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
 }: let
   version = "0.1.0";
 in
-  mkAosBazelFirstPartyPackage {
+  mkAosBazelPackage {
     platformSupport = {
       build = [
         {
