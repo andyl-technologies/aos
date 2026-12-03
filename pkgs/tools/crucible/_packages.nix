@@ -9,6 +9,8 @@
   "crucible-qemu-protocol"
   "crucible-ram"
   "crucible-device"
+  "crucible-node-format"
+  "crucible-node-transport"
   "crucible-qemu-debug-gateway"
   "crucible-qemu-host"
   "crucible-qemu-plugin"

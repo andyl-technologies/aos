@@ -73,6 +73,7 @@ mod mapped_quantum;
 mod node;
 #[cfg(target_os = "linux")]
 mod node_factory;
+pub mod node_provider;
 mod node_set;
 mod plugin_control;
 mod production_fault_runtime;
@@ -233,6 +234,7 @@ pub(crate) use node_factory::{
 };
 #[cfg(target_os = "linux")]
 pub(crate) use node_factory::{QemuNodeFactoryRuntime, QemuQmpExactSnapshotControlChannel};
+pub use node_provider::{QemuNodeSetProvider, QemuNodeTarget, QemuSimulationNode};
 #[cfg(target_os = "linux")]
 pub use node_set::QemuNodeSetPreparedHotForkSource;
 pub use node_set::{

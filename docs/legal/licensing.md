@@ -8,7 +8,7 @@ over the defaults below. Third-party files retain their existing licenses.
 
 | Scope | License |
 | --- | --- |
-| Original AOS code without a more specific notice (including Apache host crates such as `crucible-sqlite-heap`) | Apache-2.0 |
+| Original AOS code without a more specific notice (including Apache host crates such as `crucible-sqlite-heap`, `crucible-node-format`, and `crucible-node-transport`) | Apache-2.0 |
 | `crucible-qemu-protocol` and `crucible-qemu-shmem` | MIT OR Apache-2.0 |
 | `crucible-ram` logical RAM codecs, digests, and observation epochs | MIT OR Apache-2.0 |
 | `crucible-qemu-plugin` | GPL-2.0-only |
