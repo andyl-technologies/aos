@@ -122,20 +122,16 @@
         needle = ''pname = "crucible-fleet-store";'';
       }
       {
-        label = "Cargo package builder";
-        needle = "mkCargoPackage";
+        label = "Bazel package builder";
+        needle = "mkAosBazelFirstPartyPackage";
       }
       {
         label = "vendored Cargo dependencies";
         needle = "fetchCargoVendor";
       }
       {
-        label = "crucible-cas binary build";
-        needle = ''cargoFlags = "-p crucible-store --bin crucible-fleet-store";'';
-      }
-      {
-        label = "crucible-cas package tests";
-        needle = ''cargoTestFlags = "-p crucible-store";'';
+        label = "crucible-cas Bazel package";
+        needle = ''packageLabel = "//crates/crucible/crucible-store:package";'';
       }
       {
         label = "source build marker";

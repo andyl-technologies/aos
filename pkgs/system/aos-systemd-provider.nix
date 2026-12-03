@@ -1,23 +1,18 @@
 ##! Native AOS handler for package-owned systemd abilities.
 {
   lib,
-  mkAosCargoPackage,
-  nix,
-  aosWorkspaceVendor,
-  cmake,
+  mkAosBazelFirstPartyPackage,
+  gcc-libs,
   libssh2,
   openssl,
-  perl,
-  pkg-config,
-  protobuf,
   sqlite,
   tpm2-tools,
   zlib,
+  zstd,
 }: let
   version = "0.1.0";
-  cargoDeps = aosWorkspaceVendor;
 in
-  mkAosCargoPackage {
+  mkAosBazelFirstPartyPackage {
     platformSupport = {
       build = [
         {
@@ -36,48 +31,14 @@ in
       role = "public-package";
     };
     pname = "aos-systemd-provider";
+    inherit version;
+    packageLabel = "//crates/activation/aos-activation-systemd:systemd_provider_package";
     smokeTest = lib.qualification.providerExecutableProbe {
       name = "aos-systemd-provider";
       entryPoint = "bin/aos-systemd-native-resource-provider";
     };
 
-    inherit version cargoDeps;
-    cargoEnv = {
-      AOS_LIBSSH2_PREFIX = "${libssh2}";
-      OPENSSL_DIR = "${openssl}";
-      OPENSSL_LIB_DIR = "${openssl}/lib";
-      OPENSSL_INCLUDE_DIR = "${openssl}/include";
-      OPENSSL_NO_VENDOR = "1";
-      OPENSSL_STATIC = "0";
-      LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
-      PROTOC = "${protobuf}/bin/protoc";
-      AOS_NIX_STORE = "${nix}/bin/nix-store";
-      AOS_TPM2_CREATEEK = "${tpm2-tools}/bin/tpm2_createek";
-      AOS_TPM2_CREATEAK = "${tpm2-tools}/bin/tpm2_createak";
-      AOS_TPM2_READPUBLIC = "${tpm2-tools}/bin/tpm2_readpublic";
-      AOS_TPM2_QUOTE = "${tpm2-tools}/bin/tpm2_quote";
-      AOS_TPM2_PCRREAD = "${tpm2-tools}/bin/tpm2_pcrread";
-      AOS_TPM2_CHECKQUOTE = "${tpm2-tools}/bin/tpm2_checkquote";
-      AOS_TPM2_FLUSHCONTEXT = "${tpm2-tools}/bin/tpm2_flushcontext";
-    };
-    cargoRoot = "crates";
-    # Keep the installed systemd package's command set while separating boot
-    # implementation from service and credential activation handlers.
-    cargoFlags = lib.concatStringsSep " " [
-      "-p aos-activation-systemd"
-      "-p aos-boot-runtime"
-      "--bin aos-systemd-native-resource-provider"
-      "--bin aos-systemd-credential-encrypt"
-      "--bin aos-systemd-boot-platform"
-      "--bin aos-systemd-image-stage"
-      "--bin aos-systemd-boot-measurements"
-      "--bin aos-systemd-initrd-store"
-    ];
-    cargoTestFlags = "-p aos-activation-systemd -p aos-boot-runtime";
-    doCheck = true;
-
-    buildDeps = [cmake perl pkg-config protobuf];
-    runtimeDeps = [libssh2 openssl sqlite tpm2-tools zlib];
+    runtimeDeps = [gcc-libs libssh2 openssl sqlite tpm2-tools zlib zstd];
 
     meta = {
       description = "Native systemd resource handlers and retained platform tools";

@@ -26,9 +26,29 @@ aos_dev_cache_dir=${AOS_DEV_CACHE_DIR:-$(aos_dev_default_cache_dir)}
 aos_dev_image_cache_path=${AOS_DEV_IMAGE_CACHE_DIR:-/aos-build-cache/images}
 aos_dev_go_cache_path=${AOS_DEV_GO_CACHE_DIR:-/aos-build-cache/go}
 aos_dev_bazel_cache_path=${AOS_DEV_BAZEL_CACHE_DIR:-/aos-build-cache/bazel}
+aos_dev_bazel_remote_socket_path=${AOS_DEV_BAZEL_REMOTE_SOCKET:-/aos-build-cache/bazel-remote.sock}
 aos_dev_rust_cache_path=${AOS_DEV_RUST_TARGET_DIR:-/aos-build-cache/rust}
 aos_dev_accache_path=${AOS_DEV_ACCACHE_DIR:-/aos-build-cache/accache}
 aos_dev_accache_state_path=${AOS_DEV_ACCACHE_STATE_DIR:-/aos-build-cache/accache-state}
+
+aos_dev_bazel_remote_host_socket_effective() {
+  printf '%s\n' "${aos_dev_bazel_remote_host_socket:-$aos_dev_cache_dir/bazel-remote.sock}"
+}
+
+aos_dev_bazel_remote_active() {
+  local mode=${aos_dev_bazel_remote:-auto}
+  [[ ${aos_dev_mode:-development} != release && $mode != false ]] || return 1
+  local host_socket
+  host_socket=$(aos_dev_bazel_remote_host_socket_effective)
+  if [[ $mode == true ]]; then
+    [[ $host_socket == /* && $host_socket != *' '* ]] || \
+      aos_dev_error "Bazel remote socket path must be an absolute path without spaces: $host_socket"
+    [[ -S $host_socket ]] || \
+      aos_dev_error "Bazel remote backend socket not found at '$host_socket'"
+    return 0
+  fi
+  [[ $host_socket == /* && $host_socket != *' '* && -S $host_socket ]]
+}
 
 aos_dev_cache_validate_sandbox_paths() {
   # Each backend is mounted separately. A developer may choose the exact path
@@ -39,6 +59,9 @@ aos_dev_cache_validate_sandbox_paths() {
     cache_paths+=("$aos_dev_accache_path" "$aos_dev_accache_state_path")
   fi
   [[ ${aos_dev_image_cache:-false} != true ]] || cache_paths+=("$aos_dev_image_cache_path")
+  if aos_dev_bazel_remote_active; then
+    cache_paths+=("$aos_dev_bazel_remote_socket_path")
+  fi
   local index other_index
   for ((index = 0; index < ${#cache_paths[@]}; index++)); do
     for ((other_index = index + 1; other_index < ${#cache_paths[@]}; other_index++)); do
@@ -83,6 +106,9 @@ aos_dev_cache_check_nix() {
     esac
     mappings+=("$sandbox_path=$aos_dev_cache_dir/$backend")
   done
+  if aos_dev_bazel_remote_active; then
+    mappings+=("$aos_dev_bazel_remote_socket_path=$(aos_dev_bazel_remote_host_socket_effective)")
+  fi
   configuration=$(nix config show 2>/dev/null) || \
     configuration=$(nix show-config 2>/dev/null) || \
     aos_dev_error 'cannot read Nix daemon configuration'
@@ -114,6 +140,8 @@ aos_dev_cache_check_nix() {
      ( ${aos_dev_image_cache:-false} == false || $aos_dev_image_cache_path == /aos-build-cache/images ) && \
      ( ${aos_dev_accache:-false} == false || ( $aos_dev_accache_path == /aos-build-cache/accache && \
      $aos_dev_accache_state_path == /aos-build-cache/accache-state ) ) && \
+     ( ! $(aos_dev_bazel_remote_active && printf true || printf false) || ( $aos_dev_bazel_remote_socket_path == /aos-build-cache/bazel-remote.sock && \
+     $(aos_dev_bazel_remote_host_socket_effective) == "$aos_dev_cache_dir/bazel-remote.sock" ) ) && \
      " $paths " == *" /aos-build-cache=$aos_dev_cache_dir "* ]]; then
     return
   fi
@@ -276,6 +304,121 @@ aos_dev_cache_command() {
       esac
       ;;
     go|bazel|rust|accache) aos_dev_cache_backend_command "$action" "${@:2}" ;;
+    bazel-remote) shift; aos_dev_cache_bazel_remote_command "$@" ;;
     *) aos_dev_error "unknown cache command '$action'" ;;
+  esac
+}
+
+aos_dev_cache_bazel_remote_pid_file() {
+  printf '%s/bazel-remote.pid\n' "$aos_dev_cache_dir"
+}
+
+aos_dev_cache_bazel_remote_log_file() {
+  printf '%s/bazel-remote.log\n' "$aos_dev_cache_dir"
+}
+
+aos_dev_cache_bazel_remote_running_pid() {
+  local pid_file pid
+  pid_file=$(aos_dev_cache_bazel_remote_pid_file)
+  [[ -f $pid_file ]] || return 1
+  pid=$(cat "$pid_file" 2>/dev/null || true)
+  [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  printf '%s\n' "$pid"
+}
+
+aos_dev_cache_bazel_remote_command() {
+  local subcommand=${1:-status}
+  shift || true
+  local socket pid_file log_file pid
+  socket=$(aos_dev_bazel_remote_host_socket_effective)
+  pid_file=$(aos_dev_cache_bazel_remote_pid_file)
+  log_file=$(aos_dev_cache_bazel_remote_log_file)
+
+  case $subcommand in
+    start)
+      local enable_exec=false
+      local jobs=""
+      local max_size_gib=""
+      while (( $# > 0 )); do
+        case $1 in
+          --exec) enable_exec=true; shift ;;
+          --socket)
+            (( $# >= 2 )) || aos_dev_error 'cache bazel-remote start --socket requires a path'
+            socket=$2; shift 2 ;;
+          --socket=*) socket=${1#*=}; shift ;;
+          --jobs)
+            (( $# >= 2 )) || aos_dev_error 'cache bazel-remote start --jobs requires a count'
+            jobs=$2; shift 2 ;;
+          --jobs=*) jobs=${1#*=}; shift ;;
+          --max-size-gib)
+            (( $# >= 2 )) || aos_dev_error 'cache bazel-remote start --max-size-gib requires a number'
+            max_size_gib=$2; shift 2 ;;
+          --max-size-gib=*) max_size_gib=${1#*=}; shift ;;
+          *) aos_dev_error "unknown option '$1' for cache bazel-remote start" ;;
+        esac
+      done
+      if pid=$(aos_dev_cache_bazel_remote_running_pid); then
+        printf 'Local REAPI daemon already running (pid %s) at %s\n' "$pid" "$socket"
+        return 0
+      fi
+      aos_dev_cache_prepare
+      local daemon_pkg
+      daemon_pkg=$(aos_dev_nix_build_ordinary -A pkgs.aos-reapi-local --no-out-link)
+      local -a daemon_args=(
+        --socket "$socket"
+        --cache-dir "$aos_dev_cache_dir/bazel-reapi"
+      )
+      [[ -z $jobs ]] || daemon_args+=(--jobs "$jobs")
+      [[ $enable_exec != true ]] || daemon_args+=(--enable-execution)
+      [[ -z $max_size_gib ]] || daemon_args+=(--max-size-gib "$max_size_gib")
+
+      rm -f "$socket" "$pid_file"
+      nohup "$daemon_pkg/bin/aos-reapi-local" "${daemon_args[@]}" >"$log_file" 2>&1 </dev/null &
+      pid=$!
+      printf '%s\n' "$pid" > "$pid_file"
+
+      local attempt
+      for ((attempt = 0; attempt < 100; attempt++)); do
+        if [[ -S $socket ]]; then
+          printf 'Local REAPI daemon listening (pid %s) at %s\n' "$pid" "$socket"
+          return 0
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.05
+      done
+      rm -f "$pid_file"
+      aos_dev_error "local REAPI daemon failed to bind '$socket'; inspect '$log_file'"
+      ;;
+    stop)
+      (( $# == 0 )) || aos_dev_error 'cache bazel-remote stop accepts no arguments'
+      if pid=$(aos_dev_cache_bazel_remote_running_pid); then
+        kill "$pid" 2>/dev/null || true
+        local attempt
+        for ((attempt = 0; attempt < 50; attempt++)); do
+          kill -0 "$pid" 2>/dev/null || break
+          sleep 0.05
+        done
+        rm -f "$pid_file" "$socket"
+        printf 'Stopped local REAPI daemon (pid %s)\n' "$pid"
+      else
+        rm -f "$pid_file" "$socket"
+        printf 'Local REAPI daemon is not running\n'
+      fi
+      ;;
+    status)
+      (( $# == 0 )) || aos_dev_error 'cache bazel-remote status accepts no arguments'
+      if pid=$(aos_dev_cache_bazel_remote_running_pid) && [[ -S $socket ]]; then
+        printf 'running pid=%s socket=%s log=%s\n' "$pid" "$socket" "$log_file"
+      else
+        printf 'stopped socket=%s\n' "$socket"
+        return 1
+      fi
+      ;;
+    help|--help|-h)
+      printf 'Usage: aos-dev cache bazel-remote <start|stop|status> [--exec] [--socket PATH] [--jobs N] [--max-size-gib N]\n'
+      ;;
+    *)
+      aos_dev_error "unknown cache bazel-remote command '$subcommand' (expected start, stop, or status)"
+      ;;
   esac
 }

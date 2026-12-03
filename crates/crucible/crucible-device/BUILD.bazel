@@ -1,0 +1,34 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "crucible-device",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Deterministic virtual block and network device models for Crucible",
+)
+
+rust_library(
+    name = "crucible_device",
+    crate_name = "crucible_device",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/crucible/crucible-determinism:crucible_determinism",
+        "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
+        "@aos_crates//:blake3",
+        "@aos_crates//:ciborium",
+        "@aos_crates//:serde",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "crucible_device_test",
+    crate = ":crucible_device",
+)

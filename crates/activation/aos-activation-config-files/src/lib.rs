@@ -408,9 +408,22 @@ fn account(database: &str, name: &str) -> Result<u32> {
         "invalid account name"
     );
     // The source-built helper calls name-based NSS APIs even for numeric names.
-    let executable = option_env!("AOS_ACCOUNT_LOOKUP")
-        .context("NSS account lookup executable was not pinned at build time")?;
-    let mut child = Command::new(executable)
+    let executable = if let Some(pinned) = option_env!("AOS_ACCOUNT_LOOKUP") {
+        std::path::PathBuf::from(pinned)
+    } else {
+        let sibling = std::env::current_exe()
+            .context("locating aos-configuration-provider executable")?
+            .parent()
+            .map(|dir| dir.join("aos-account-lookup"))
+            .context("NSS account lookup executable was not pinned at build time")?;
+        ensure!(
+            sibling.is_file(),
+            "NSS account lookup executable missing alongside provider: {}",
+            sibling.display()
+        );
+        sibling
+    };
+    let mut child = Command::new(&executable)
         .args([database, name])
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

@@ -259,8 +259,8 @@
         needle = ''pname = "crucible-fleet-store";'';
       }
       {
-        label = "AOS cargo package builder";
-        needle = "mkCargoPackage";
+        label = "AOS Bazel package builder";
+        needle = "mkAosBazelFirstPartyPackage";
       }
       {
         label = "vendored cargo dependencies";

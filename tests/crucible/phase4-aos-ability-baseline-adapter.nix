@@ -65,7 +65,11 @@
       }
       {
         label = "static guest artifact";
-        needle = "target-feature=+crt-static";
+        needle = "patchelf --print-interpreter";
+      }
+      {
+        label = "Bazel static target";
+        needle = ''packageLabel = "//crates/activation/aos-activation-crucible:package";'';
       }
     ]
     ++ forbiddenFor "crates/activation/aos-activation-crucible/src/lib.rs" adapter [

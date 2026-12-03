@@ -1,0 +1,85 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-reapi-local",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Local REAPI v2 Unix-domain-socket cache and isolated execution daemon",
+)
+
+REAPI_DEPS = [
+    "@aos_crates//:bytes",
+    "@aos_crates//:h2",
+    "@aos_crates//:hex",
+    "@aos_crates//:http",
+    "@aos_crates//:prost",
+    "@aos_crates//:sha2",
+    "@aos_crates//:tempfile",
+    "@aos_crates//:thiserror",
+    "@aos_crates//:tokio",
+]
+
+rust_library(
+    name = "aos_reapi_local",
+    crate_name = "aos_reapi_local",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = REAPI_DEPS,
+)
+
+rust_binary(
+    name = "aos-reapi-local",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        ":aos_reapi_local",
+        "@aos_crates//:clap",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "aos_reapi_local_test",
+    crate = ":aos_reapi_local",
+)
+
+aos_rust_clippy(
+    name = "aos_reapi_local_clippy",
+    deps = [
+        ":aos-reapi-local",
+        ":aos_reapi_local",
+    ],
+)
+
+aos_rust_doc(
+    name = "aos_reapi_local_doc",
+    crate = ":aos_reapi_local",
+)
+
+aos_rust_doc_test(
+    name = "aos_reapi_local_doc_test",
+    crate = ":aos_reapi_local",
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-reapi-local": "bin/aos-reapi-local",
+    },
+    executables = ["bin/aos-reapi-local"],
+)

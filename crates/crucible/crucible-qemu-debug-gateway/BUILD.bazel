@@ -1,0 +1,59 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "crucible-qemu-debug-gateway",
+    version = "0.1.0",
+    license_expression = "GPL-2.0-only",
+    license_domain = "gpl-qemu",
+    description = "Standalone GPL-2.0-only QEMU RSP debugger gateway process",
+)
+
+rust_library(
+    name = "crucible_qemu_debug_gateway",
+    crate_name = "crucible_qemu_debug_gateway",
+    srcs = ["src/lib.rs"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_binary(
+    name = "crucible-debug-gateway",
+    srcs = ["src/main.rs"] + glob(["src/main/**/*.rs"]),
+    crate_root = "src/main.rs",
+    package = PACKAGE,
+    deps = [
+        ":crucible_qemu_debug_gateway",
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "crucible_qemu_debug_gateway_test",
+    crate = ":crucible_qemu_debug_gateway",
+    deps = ["@aos_crates//:tempfile"],
+)
+
+rust_test(
+    name = "crucible_debug_gateway_bin_test",
+    crate = ":crucible-debug-gateway",
+    deps = ["@aos_crates//:tempfile"],
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":crucible-debug-gateway": "bin/crucible-debug-gateway",
+    },
+    executables = ["bin/crucible-debug-gateway"],
+)

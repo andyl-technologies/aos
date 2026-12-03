@@ -1,19 +1,15 @@
 ##! aos-hub-dialect-tests — Required live SQL dialect parity gate
 {
   lib,
-  mkAosCargoPackage,
-  aosWorkspaceVendor,
+  mkAosBazelFirstPartyPackage,
   libssh2,
   openssl,
-  perl,
-  pkg-config,
-  protobuf,
   sqlite,
   zlib,
 }: let
   version = "0.1.0";
 in
-  mkAosCargoPackage {
+  mkAosBazelFirstPartyPackage {
     platformSupport = {
       build = [
         {
@@ -32,6 +28,9 @@ in
       role = "build-input";
     };
     pname = "aos-hub-dialect-tests";
+    inherit version;
+    packageLabel = "//crates/hub/aos-hub-native:dialect_tests_package";
+    packageName = "aos-hub-native";
     smokeTest = lib.qualification.commandProbe {
       "primary" = {
         "artifacts" = [];
@@ -82,54 +81,12 @@ in
       };
     };
 
-    inherit version;
-
-    cargoFlags = "-p aos-hub-native --features postgres,mysql,required-live-dialects --test dialect";
-    cargoRoot = "crates";
-    cargoDeps = aosWorkspaceVendor;
-
-    buildDeps = [
-      perl
-      pkg-config
-      openssl
-      sqlite
-      protobuf
-    ];
     runtimeDeps = [
       openssl
       sqlite
       libssh2
       zlib
     ];
-    installBins = false;
-    doCheck = false;
-
-    preBuild = ''
-      export OPENSSL_DIR="${openssl}"
-      export OPENSSL_LIB_DIR="${openssl}/lib"
-      export OPENSSL_INCLUDE_DIR="${openssl}/include"
-      export OPENSSL_NO_VENDOR=1
-      export OPENSSL_STATIC=0
-      export AOS_LIBSSH2_PREFIX="${libssh2}"
-      export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
-      export PROTOC="${protobuf}/bin/protoc"
-    '';
-
-    postInstall = ''
-      mkdir -p "$out/bin"
-      found=0
-      for candidate in "''${CARGO_TARGET_DIR:-target}"/release/deps/dialect-*; do
-        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-          install -m 755 "$candidate" "$out/bin/aos-hub-dialect-contract"
-          found=1
-          break
-        fi
-      done
-      if [ "$found" -ne 1 ]; then
-        echo "aos-hub dialect test executable was not produced" >&2
-        exit 1
-      fi
-    '';
 
     meta = {
       description = "Required live PostgreSQL and MariaDB parity contract for AOS Hub";

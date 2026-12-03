@@ -1,0 +1,91 @@
+
+# Cross-compilation toolchains targeting @TARGET_TRIPLE@ from @HOST_TRIPLE@.
+# Execution-platform tools (proc-macros, build scripts, generators) continue to
+# resolve against the native @HOST_TRIPLE@ toolchains declared above.
+# cross/closure.json fingerprints the realized Nix cross-compiler closure via
+# narHash while cc_config_cross_@TARGET_CPU@ uses absolute Nix store paths.
+filegroup(
+    name = "cc_inputs_cross_@TARGET_CPU@",
+    srcs = ["cross/closure.json"],
+)
+
+rust_stdlib_filegroup(
+    name = "rust_std_cross_@TARGET_CPU@",
+    srcs = glob([
+        "lib/rustlib/@TARGET_TRIPLE@/lib/*.rlib",
+        "lib/rustlib/@TARGET_TRIPLE@/lib/*.rmeta",
+        "lib/rustlib/@TARGET_TRIPLE@/lib/*.so*",
+        "lib/rustlib/@TARGET_TRIPLE@/lib/*.a",
+        "lib/rustlib/@TARGET_TRIPLE@/lib/self-contained/**",
+    ], allow_empty = True),
+)
+
+rust_toolchain(
+    name = "rust_cross_@TARGET_CPU@",
+    rustc = ":rustc",
+    rust_doc = ":rustdoc",
+    cargo = ":cargo",
+    clippy_driver = ":clippy",
+    rustc_lib = ":rustc_lib",
+    rust_std = ":rust_std_cross_@TARGET_CPU@",
+    allocator_library = "@rules_rust//ffi/rs:empty",
+    binary_ext = "",
+    staticlib_ext = ".a",
+    dylib_ext = ".so",
+    stdlib_linkflags = ["-ldl", "-lpthread"],
+    default_edition = "2024",
+    exec_triple = "@HOST_TRIPLE@",
+    target_triple = "@TARGET_TRIPLE@",
+    version = "@RUST_VERSION@",
+    channel = "stable",
+)
+
+toolchain(
+    name = "rust_cross_@TARGET_CPU@_registered",
+    toolchain = ":rust_cross_@TARGET_CPU@",
+    toolchain_type = "@rules_rust//rust:toolchain_type",
+    exec_compatible_with = ["@platforms//cpu:@HOST_CPU@", "@platforms//os:linux"],
+    target_compatible_with = ["@platforms//cpu:@TARGET_CPU@", "@platforms//os:linux"],
+)
+
+cc_toolchain(
+    name = "cc_cross_@TARGET_CPU@",
+    toolchain_identifier = "aos-cross-@TARGET_TRIPLE@",
+    toolchain_config = ":cc_config_cross_@TARGET_CPU@",
+    all_files = ":cc_inputs_cross_@TARGET_CPU@",
+    ar_files = ":cc_inputs_cross_@TARGET_CPU@",
+    as_files = ":cc_inputs_cross_@TARGET_CPU@",
+    compiler_files = ":cc_inputs_cross_@TARGET_CPU@",
+    dwp_files = ":cc_inputs_cross_@TARGET_CPU@",
+    linker_files = ":cc_inputs_cross_@TARGET_CPU@",
+    objcopy_files = ":cc_inputs_cross_@TARGET_CPU@",
+    strip_files = ":cc_inputs_cross_@TARGET_CPU@",
+    supports_param_files = 1,
+)
+
+cc_toolchain_config(
+    name = "cc_config_cross_@TARGET_CPU@",
+    cpu = "@TARGET_CPU@",
+    compiler = "gcc",
+    toolchain_identifier = "aos-cross-@TARGET_TRIPLE@",
+    host_system_name = "@HOST_TRIPLE@",
+    target_system_name = "@TARGET_TRIPLE@",
+    target_libc = "glibc",
+    abi_version = "gnu",
+    abi_libc_version = "glibc",
+    cxx_builtin_include_directories = @CROSS_INCLUDE_DIRECTORIES@,
+    tool_paths = @CROSS_TOOL_PATHS@,
+    link_libs = ["-lstdc++", "-lm"],
+    link_flags = ["-L@CROSS_GCC_RUNTIME@/lib", "-Wl,-rpath,@CROSS_GCC_RUNTIME@/lib"],
+    opt_compile_flags = ["-O2", "-DNDEBUG"],
+    dbg_compile_flags = ["-g"],
+    supports_start_end_lib = False,
+)
+
+toolchain(
+    name = "cc_cross_@TARGET_CPU@_registered",
+    toolchain = ":cc_cross_@TARGET_CPU@",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+    exec_compatible_with = ["@platforms//cpu:@HOST_CPU@", "@platforms//os:linux"],
+    target_compatible_with = ["@platforms//cpu:@TARGET_CPU@", "@platforms//os:linux"],
+)
