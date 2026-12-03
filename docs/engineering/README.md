@@ -358,6 +358,9 @@ Building and qualifying:
   covers the boundary between campaign policy and host execution.
 - [Hot fork and exact checkpoints](crucible/campaigns/hot-fork-and-checkpoints.md)
   covers how branch attempts reuse paused worlds.
+- [Run Arena, Run Authority Journal, and Run Journal](crucible/campaigns/run-arena-and-journal.md)
+  covers run state separation, `Raw | Promoted` pause admission, durable
+  authority reclamation, and the unified segmented event journal.
 - [Campaign storage](crucible/campaigns/storage.md) covers the content-addressed
   object model and its storage component graph.
 - [Measurements, observability, and findings](crucible/campaigns/observability-and-findings.md)
