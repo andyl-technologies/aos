@@ -51,7 +51,12 @@ impl NodeSlot {
             timer_witness_completed: AtomicU32::new(0),
             timer_witness_reserved: AtomicU32::new(0),
             advance_publication_sequence: AtomicU64::new(0),
-            _pad4: [0; 40],
+            settled_ceiling_tick: AtomicU64::new(0),
+            settled_publication_sequence: AtomicU32::new(0),
+            answered_advance_sequence: AtomicU32::new(0),
+            host_publication_signal: AtomicU32::new(0),
+            host_publication_waiters: AtomicU32::new(0),
+            _pad4: [0; 16],
         }
     }
 
@@ -459,6 +464,13 @@ impl NodeSlot {
                 device_io_active: self.device_io_active.load(Ordering::Acquire),
                 advance_stop_condition,
                 advance_publication_sequence,
+                settled_ceiling_tick: self.settled_ceiling_tick.load(Ordering::Acquire),
+                settled_publication_sequence: self
+                    .settled_publication_sequence
+                    .load(Ordering::Acquire),
+                answered_advance_sequence: self.answered_advance_sequence.load(Ordering::Acquire),
+                host_publication_signal: self.host_publication_signal.load(Ordering::Acquire),
+                host_publication_waiters: self.host_publication_waiters.load(Ordering::Acquire),
                 publish_gen: before,
                 control_boundary_ack,
                 control_boundary_fault_command_frontier: self
@@ -644,6 +656,86 @@ impl NodeSlot {
     #[must_use]
     pub fn device_completion_deadline_tick(&self) -> u64 {
         self.device_completion_deadline_tick.load(Ordering::Acquire)
+    }
+
+    /// Returns the plugin-settled ceiling tick.
+    #[must_use]
+    pub fn settled_ceiling_tick(&self) -> u64 {
+        self.settled_ceiling_tick.load(Ordering::Acquire)
+    }
+
+    /// Returns the plugin-published settled-advance sequence.
+    #[must_use]
+    pub fn settled_publication_sequence(&self) -> u32 {
+        self.settled_publication_sequence.load(Ordering::Acquire)
+    }
+
+    /// Returns the advance-publication sequence answered by the plugin.
+    #[must_use]
+    pub fn answered_advance_sequence(&self) -> u32 {
+        self.answered_advance_sequence.load(Ordering::Acquire)
+    }
+
+    /// Returns the cross-process host-publication futex signal word.
+    #[must_use]
+    pub fn host_publication_signal(&self) -> u32 {
+        self.host_publication_signal.load(Ordering::Acquire)
+    }
+
+    /// Returns the count of host waiters registered on `host_publication_signal`.
+    #[must_use]
+    pub fn host_publication_waiters(&self) -> u32 {
+        self.host_publication_waiters.load(Ordering::Acquire)
+    }
+
+    /// Publishes a settled advance boundary and signals waiting hosts if armed.
+    ///
+    /// Updates `settled_ceiling_tick`, `answered_advance_sequence`, and
+    /// increments `settled_publication_sequence` within the `publish_gen`
+    /// seqlock, then increments `host_publication_signal` and wakes registered
+    /// host waiters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FutexError`] when waking registered host waiters fails.
+    pub fn publish_settled_advance(
+        &self,
+        settled_ceiling_tick: u64,
+        answered_advance_sequence: u32,
+    ) -> Result<u32, FutexError> {
+        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.settled_ceiling_tick
+            .store(settled_ceiling_tick, Ordering::Release);
+        self.answered_advance_sequence
+            .store(answered_advance_sequence, Ordering::Release);
+        let next_sequence = self
+            .settled_publication_sequence
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.signal_host_publication()?;
+        Ok(next_sequence)
+    }
+
+    /// Increments `host_publication_signal` and wakes waiters when armed.
+    ///
+    /// Uses `SeqCst` ordering against waiter registration so a concurrent host
+    /// waiter cannot miss a wake signal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FutexError`] when the Linux non-private futex wake fails.
+    pub fn signal_host_publication(&self) -> Result<Option<WakeAction>, FutexError> {
+        let previous = self.host_publication_signal.fetch_add(1, Ordering::SeqCst);
+        if self.host_publication_waiters.load(Ordering::SeqCst) == 0 {
+            return Ok(None);
+        }
+        let futex = self.futex_wake_host_publication_nonprivate(u32::MAX)?;
+        Ok(Some(WakeAction::Wake {
+            previous,
+            new: previous.wrapping_add(1),
+            futex,
+        }))
     }
 
     fn publish_state(

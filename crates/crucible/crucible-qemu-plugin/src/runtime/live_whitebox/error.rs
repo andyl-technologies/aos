@@ -30,12 +30,6 @@ pub enum LiveWhiteboxError {
     /// A guest requested app-random without a seeded launch configuration.
     #[error("live app-random doorbell request arrived without seeded configuration")]
     AppRandomNotConfigured,
-    /// A second logical restore attempted to reuse the consumed continuation.
-    #[error("live app-random restore continuation was already applied")]
-    AppRandomRestoreAlreadyApplied,
-    /// A second logical restore attempted to reuse the consumed catalog.
-    #[error("live selectable restore continuation was already applied")]
-    SelectableRestoreAlreadyApplied,
     /// A selectable message arrived without a negotiated v4 catalog plan.
     #[error("live selectable doorbell message arrived without a catalog plan")]
     SelectableNotConfigured,

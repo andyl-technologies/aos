@@ -18,7 +18,10 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/lib.rs",
     package = PACKAGE,
-    deps = ["@aos_crates//:thiserror"],
+    deps = [
+        "@aos_crates//:blake3",
+        "@aos_crates//:thiserror",
+    ],
 )
 
 rust_test(

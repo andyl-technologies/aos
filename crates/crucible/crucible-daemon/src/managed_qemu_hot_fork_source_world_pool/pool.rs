@@ -633,7 +633,10 @@ where
         match source.into_exclusive_source() {
             Ok(source) => self.restore_for(DIRECT_SOURCE_WORLD_PROVIDER_ID, source),
             Err(source) => {
-                let _retained_for_process_lifetime = Box::leak(source);
+                if let Ok(mut guard) = source.source.try_lock() {
+                    guard.poison();
+                }
+                drop(source);
                 self.abandon_for(DIRECT_SOURCE_WORLD_PROVIDER_ID);
             }
         }
@@ -821,7 +824,10 @@ where
 
     pub(super) fn restore_lease_for(&mut self, provider: u64, lease: QemuHotForkSourceWorldLease) {
         let Some(record) = self.leased_out.get(&provider) else {
-            let _retained_for_process_lifetime = Box::leak(Box::new(lease.source));
+            if let Ok(mut guard) = lease.source.try_lock() {
+                guard.poison();
+            }
+            drop(lease);
             return;
         };
         let record_lease = record.lease;
@@ -836,7 +842,10 @@ where
             .upgrade()
             .is_some_and(|source| Arc::ptr_eq(&source, &lease.source));
         if !matching_receipt || !matching_source {
-            let _retained_for_process_lifetime = Box::leak(Box::new(lease.source));
+            if let Ok(mut guard) = lease.source.try_lock() {
+                guard.poison();
+            }
+            drop(lease);
             self.abandon_lease_for(provider);
             return;
         }
@@ -852,7 +861,10 @@ where
             .remove(&provider)
             .is_none_or(|record| record.lease != record_lease)
         {
-            let _retained_for_process_lifetime = Box::leak(Box::new(lease.source));
+            if let Ok(mut guard) = lease.source.try_lock() {
+                guard.poison();
+            }
+            drop(lease);
             if let Some(world) = self.worlds.get_mut(&template) {
                 world.invalidate();
             }
@@ -864,7 +876,10 @@ where
                 if let Some(world) = self.worlds.get_mut(&template) {
                     world.invalidate();
                 }
-                let _retained_for_process_lifetime = Box::leak(Box::new(lease.source));
+                if let Ok(mut guard) = lease.source.try_lock() {
+                    guard.poison();
+                }
+                drop(lease);
                 return;
             }
         };

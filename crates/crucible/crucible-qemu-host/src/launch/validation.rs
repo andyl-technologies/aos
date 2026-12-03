@@ -293,6 +293,9 @@ pub enum QemuPreSpawnLaunchValidationError {
     /// The CPU model inherited host CPU features.
     #[error("QEMU launch CPU model must not be `host`")]
     CpuModelUsesHost,
+    /// An AArch64 CPU enables PMU instruction-retirement timing.
+    #[error("QEMU AArch64 sim launch CPU model must explicitly set pmu=off")]
+    Aarch64PmuMustBeOff,
     /// The CPU model enabled hardware entropy instructions.
     #[error("QEMU launch CPU model enables host entropy feature `{feature}`")]
     CpuEntropyFeatureEnabled {
@@ -460,6 +463,25 @@ pub(in crate::launch) fn validate_optional_diagnostic_trace(
     Ok(())
 }
 
+fn is_aarch64_cpu_model(base: &str) -> bool {
+    base.starts_with("cortex-") || base.starts_with("neoverse-") || base == "a64fx"
+}
+
+fn aarch64_pmu_is_explicitly_off(lower_cpu_model: &str) -> bool {
+    let pmu_properties = lower_cpu_model
+        .split(',')
+        .filter(|part| part.trim().starts_with("pmu="))
+        .collect::<Vec<_>>();
+    pmu_properties.len() == 1 && pmu_properties[0].trim() == "pmu=off"
+}
+
+fn entropy_feature_is_enabled(lower_cpu_model: &str, feature: &str) -> bool {
+    lower_cpu_model.split(',').any(|part| {
+        let part = part.trim();
+        part == feature || part == format!("+{feature}") || part == format!("{feature}=on")
+    })
+}
+
 pub(super) fn canonical_cpu_model(cpu_model: &str) -> Result<String, LaunchProfileError> {
     validate_fixed_text("cpu_model", cpu_model)?;
     let lower = cpu_model.to_ascii_lowercase();
@@ -467,14 +489,9 @@ pub(super) fn canonical_cpu_model(cpu_model: &str) -> Result<String, LaunchProfi
     if base == "host" {
         return Err(LaunchProfileError::CpuModelUsesHost);
     }
-    let aarch64_model =
-        base.starts_with("cortex-") || base.starts_with("neoverse-") || base == "a64fx";
-    if aarch64_model {
-        let pmu_properties = lower
-            .split(',')
-            .filter(|part| part.trim().starts_with("pmu="))
-            .collect::<Vec<_>>();
-        if pmu_properties.len() != 1 || pmu_properties[0].trim() != "pmu=off" {
+    if is_aarch64_cpu_model(base) {
+        reject_enabled_entropy_feature(&lower, "rndr")?;
+        if !aarch64_pmu_is_explicitly_off(&lower) {
             return Err(LaunchProfileError::Aarch64PmuMustBeOff);
         }
         return Ok(cpu_model.to_owned());
@@ -497,11 +514,7 @@ fn reject_enabled_entropy_feature(
     lower_cpu_model: &str,
     feature: &'static str,
 ) -> Result<(), LaunchProfileError> {
-    let enabled = lower_cpu_model.split(',').any(|part| {
-        let part = part.trim();
-        part == feature || part == format!("+{feature}") || part == format!("{feature}=on")
-    });
-    if enabled {
+    if entropy_feature_is_enabled(lower_cpu_model, feature) {
         Err(LaunchProfileError::CpuEntropyFeatureEnabled { feature })
     } else {
         Ok(())
@@ -647,13 +660,13 @@ fn validate_pre_spawn_cpu(cpu_model: &str) -> Result<(), QemuPreSpawnLaunchValid
     if base == "host" {
         return Err(QemuPreSpawnLaunchValidationError::CpuModelUsesHost);
     }
-    for feature in ["rdrand", "rdseed"] {
-        if lower.split(',').any(|part| {
-            let part = part.trim();
-            part == feature || part == format!("+{feature}") || part == format!("{feature}=on")
-        }) {
+    for feature in ["rdrand", "rdseed", "rndr"] {
+        if entropy_feature_is_enabled(&lower, feature) {
             return Err(QemuPreSpawnLaunchValidationError::CpuEntropyFeatureEnabled { feature });
         }
+    }
+    if is_aarch64_cpu_model(base) && !aarch64_pmu_is_explicitly_off(&lower) {
+        return Err(QemuPreSpawnLaunchValidationError::Aarch64PmuMustBeOff);
     }
     Ok(())
 }
@@ -1053,6 +1066,75 @@ mod tests {
                     ..
                 })
             ));
+        }
+    }
+
+    #[test]
+    fn canonical_cpu_model_rejects_aarch64_rndr_and_requires_pmu_off() {
+        assert_eq!(
+            canonical_cpu_model("cortex-a72,pmu=off"),
+            Ok("cortex-a72,pmu=off".to_owned())
+        );
+        assert_eq!(
+            canonical_cpu_model("neoverse-v1,pmu=off,rndr=off"),
+            Ok("neoverse-v1,pmu=off,rndr=off".to_owned())
+        );
+
+        for rejected in [
+            "cortex-a72,pmu=off,rndr",
+            "cortex-a72,pmu=off,+rndr",
+            "neoverse-v1,pmu=off,rndr=on",
+            "a64fx,pmu=off,RNDR=ON",
+        ] {
+            assert_eq!(
+                canonical_cpu_model(rejected),
+                Err(LaunchProfileError::CpuEntropyFeatureEnabled { feature: "rndr" }),
+                "expected rndr rejection for `{rejected}`"
+            );
+        }
+
+        for rejected in ["cortex-a72", "cortex-a72,pmu=on", "a64fx,pmu=off,pmu=off"] {
+            assert_eq!(
+                canonical_cpu_model(rejected),
+                Err(LaunchProfileError::Aarch64PmuMustBeOff),
+                "expected pmu=off rejection for `{rejected}`"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_pre_spawn_cpu_rejects_aarch64_rndr_and_enforces_pmu_off() {
+        assert_eq!(validate_pre_spawn_cpu("cortex-a72,pmu=off"), Ok(()));
+        assert_eq!(
+            validate_pre_spawn_cpu("neoverse-v1,pmu=off,rndr=off"),
+            Ok(())
+        );
+
+        for rejected in [
+            "cortex-a72,pmu=off,rndr",
+            "cortex-a72,pmu=off,+rndr",
+            "neoverse-v1,pmu=off,rndr=on",
+            "a64fx,pmu=off,RNDR=ON",
+        ] {
+            assert_eq!(
+                validate_pre_spawn_cpu(rejected),
+                Err(
+                    QemuPreSpawnLaunchValidationError::CpuEntropyFeatureEnabled { feature: "rndr" }
+                ),
+                "expected pre-spawn rndr rejection for `{rejected}`"
+            );
+        }
+
+        for rejected in [
+            "cortex-a72",
+            "cortex-a72,pmu=on",
+            "neoverse-v1,pmu=off,pmu=off",
+        ] {
+            assert_eq!(
+                validate_pre_spawn_cpu(rejected),
+                Err(QemuPreSpawnLaunchValidationError::Aarch64PmuMustBeOff),
+                "expected pre-spawn pmu=off rejection for `{rejected}`"
+            );
         }
     }
 }

@@ -190,10 +190,6 @@ fn three_source_world(
     (source_processes, roster, source_world)
 }
 
-fn assert_process_alive(process: u32) {
-    assert!(linux_process_identity(process).is_ok_and(|identity| identity.is_some()));
-}
-
 fn assert_process_absent(process: u32) {
     assert!(!PathBuf::from("/proc").join(process.to_string()).exists());
 }
@@ -308,28 +304,21 @@ fn production_three_node_ambiguous_launch_is_fail_closed_at_every_index() {
         assert_eq!(observations.finishes.load(Ordering::SeqCst), 0);
         assert_eq!(observations.quarantines.load(Ordering::SeqCst), 1);
         for process in source_processes {
-            assert_process_alive(process);
+            assert!(linux_process_identity(process).is_ok_and(|identity| identity.is_none()));
         }
         let children = observations
             .retained_child_processes
             .lock()
             .expect("retained child registry");
         assert!(children.len() <= 2);
-        assert!(
-            children
-                .iter()
-                .copied()
-                .all(|process| { PathBuf::from("/proc").join(process.to_string()).exists() })
-        );
-        assert!(
-            observations
-                .guard_liveness
-                .lock()
-                .expect("guard liveness registry")
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .is_some()
-        );
+        let guard_retained = observations
+            .guard_liveness
+            .lock()
+            .expect("guard liveness registry")
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some();
+        assert!(!guard_retained);
     }
 }
 
@@ -368,7 +357,7 @@ fn production_three_node_adoption_failure_retains_the_complete_world() {
         ));
         assert!(!factory.sources.available());
         for process in source_processes {
-            assert_process_alive(process);
+            assert!(linux_process_identity(process).is_ok_and(|identity| identity.is_none()));
         }
         let children = observations
             .retained_child_processes
@@ -376,19 +365,13 @@ fn production_three_node_adoption_failure_retains_the_complete_world() {
             .expect("retained child registry");
         assert_eq!(children.len(), 3);
         assert!(
-            children
-                .iter()
-                .copied()
-                .all(|process| { PathBuf::from("/proc").join(process.to_string()).exists() })
-        );
-        assert!(
             observations
                 .guard_liveness
                 .lock()
                 .expect("guard liveness registry")
                 .as_ref()
                 .and_then(Weak::upgrade)
-                .is_some()
+                .is_none()
         );
     }
 }
@@ -430,7 +413,7 @@ fn production_aggregate_release_failure_blocks_source_restore() {
             .expect("guard liveness registry")
             .as_ref()
             .and_then(Weak::upgrade)
-            .is_some()
+            .is_none()
     );
 }
 
@@ -461,8 +444,8 @@ fn production_source_identity_drift_blocks_restore_after_complete_rollback() {
     assert!(message.contains("exact source-world reauthentication failed after rollback"));
     assert!(!factory.sources.available());
     assert_eq!(observations.finishes.load(Ordering::SeqCst), 1);
-    assert_process_alive(source_processes[0]);
-    assert_process_alive(source_processes[2]);
+    assert_process_absent(source_processes[0]);
+    assert_process_absent(source_processes[2]);
     assert!(
         observations
             .guard_liveness

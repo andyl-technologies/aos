@@ -344,8 +344,8 @@ Offline authoring, validation, and archival:
 | `validate-import` | `<MANIFEST>...` | Validate strict campaign import manifests without opening repository state. Repeated manifests share one bound. |
 | `validate` | `NAME` or `--policy <FILE>`, never both | Authenticate a named campaign through the connected service, or validate one canonical binary policy record offline. |
 | `scenario compile` | `<INPUT> --output <DIR>` | Compile canonical scenario TOML and an empty genesis schedule into a new directory holding `scenario.bin`, `schedule.bin`, and `import.toml`. |
-| `configuration compile` | `<SCENARIO> <SCHEDULE> --output <DIR>` | Compile a nonempty canonical Schedule V4 against one scenario into an importable configuration bundle. |
-| `schedule compile` | `<INPUT> --output <OUTPUT>` | Compile a strict TOML decision list into canonical Schedule V4 bytes. |
+| `configuration compile` | `<SCENARIO> <SCHEDULE> --output <DIR>` | Compile a nonempty canonical Schedule V5 against one scenario into an importable configuration bundle. |
+| `schedule compile` | `<INPUT> --output <OUTPUT>` | Compile a strict TOML decision list into canonical Schedule V5 bytes. |
 | `policy compile` | `<INPUT> [--scenario <SCENARIO>] --output <OUTPUT>` | Compile a strict TOML policy into its canonical binary record. `--scenario` resolves selectable IDs and tag predicates. |
 | `lineage compile` | `<INPUT> --output <OUTPUT>` | Compile a strict TOML lineage into its canonical binary record. |
 | `archive transfer` | `--source-state <path> --source-policy <path> --source-store <path> --source-campaign <name> --snapshot <snapshot-id> --mode <metadata\|findings\|debug\|executable\|mirror> --destination-state <path> --destination-policy <path> --destination-store <path> --archive <name>`; `[--retain <content-id>]...` (mirror archives only), `[--campaign <name>]` (executable archives), `[--minimum-durable-placements <n>]` (default `1`), `[--allow-deferred-write]`, `[--maximum-checkpoint-bytes <bytes>]` (default `1073741824`) | Transfer one exact snapshot between stopped deployment owners. |

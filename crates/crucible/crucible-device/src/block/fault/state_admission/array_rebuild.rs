@@ -210,10 +210,12 @@ impl BlockFaultState {
         let ready_ticks = match (self.array_rebuild.next_ready_ticks, scheduled_matches) {
             (Some(ready), true) => ready,
             (None, _) | (Some(_), false) => {
+                // Anchor the first rebuild window to the dirty range's deterministic
+                // admission coordinate rather than host-polled `now_ticks`.
                 let service_start = self
                     .array_rebuild
                     .available_ticks
-                    .unwrap_or(now_ticks)
+                    .unwrap_or(range.dirty_ticks)
                     .max(range.dirty_ticks);
                 let ready = service_start.checked_add(service_ticks).ok_or(
                     DeviceError::InvalidBlockFaultDirective {
@@ -387,5 +389,72 @@ impl BlockFaultState {
         observed_member_set!(self, self.array_rebuild.scheduled_start_byte, None);
         observed_member_set!(self, self.array_rebuild.scheduled_generation, None);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_ready_ticks_is_independent_of_first_poll_time() {
+        let dirty_ticks = 1_000;
+        let chunk_bytes = 4;
+        let bytes_per_second = 1_000_000_000;
+
+        let mut early = BlockFaultState::write_through(4096);
+        early
+            .record_array_dirty_range_untracked(0, 0, vec![0xab; 4], dirty_ticks)
+            .unwrap_or_else(|error| panic!("record dirty range: {error}"));
+        let early_first = early
+            .next_array_rebuild_opportunity_untracked(
+                dirty_ticks + 1,
+                chunk_bytes,
+                bytes_per_second,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("schedule early poll: {error}"));
+        assert!(early_first.is_none());
+        let early_ready = early
+            .next_array_rebuild_deadline_ticks()
+            .unwrap_or_else(|| panic!("early poll should schedule a deadline"));
+
+        let mut late = BlockFaultState::write_through(4096);
+        late.record_array_dirty_range_untracked(0, 0, vec![0xab; 4], dirty_ticks)
+            .unwrap_or_else(|error| panic!("record dirty range: {error}"));
+        let late_first = late
+            .next_array_rebuild_opportunity_untracked(
+                dirty_ticks + 500,
+                chunk_bytes,
+                bytes_per_second,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("schedule late poll: {error}"));
+        assert!(late_first.is_none());
+        let late_ready = late
+            .next_array_rebuild_deadline_ticks()
+            .unwrap_or_else(|| panic!("late poll should schedule a deadline"));
+
+        assert_eq!(early_ready, late_ready);
+
+        let early_opportunity = early
+            .next_array_rebuild_opportunity_untracked(
+                early_ready,
+                chunk_bytes,
+                bytes_per_second,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("offer early opportunity: {error}"))
+            .unwrap_or_else(|| panic!("early opportunity should be ready"));
+        let late_opportunity = late
+            .next_array_rebuild_opportunity_untracked(
+                late_ready,
+                chunk_bytes,
+                bytes_per_second,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("offer late opportunity: {error}"))
+            .unwrap_or_else(|| panic!("late opportunity should be ready"));
+        assert_eq!(early_opportunity, late_opportunity);
     }
 }

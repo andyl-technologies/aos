@@ -1967,7 +1967,7 @@ impl SimulationBackend for QemuNodeSet {
         // This adapter implements the selected installed protocol, not the
         // unimplemented native Source admission contract.
         const _: () = assert!(crucible_qemu_protocol::CONTROL_PROTOCOL_VERSION == 3);
-        const _: () = assert!(crucible_qemu_shmem::ABI_VERSION == 30);
+        const _: () = assert!(crucible_qemu_shmem::ABI_VERSION == 31);
         crucible_engine::BackendDispatchContract::ControlV3
     }
 
@@ -2112,9 +2112,17 @@ impl SimulationBackend for QemuNodeSet {
             {
                 return Ok(observation);
             }
+            // The hot path caps a quantum at the delivery tick of the earliest
+            // staged inbound frame, a fact of the host's own delivery ledger.
+            // A park reported under that cap attests nothing beyond it, even
+            // when the plugin published it before observing the frame, so it
+            // never settles the node through the scheduler ceiling.
+            let quantum_covers_ceiling =
+                effective_ceiling.is_none_or(|effective| effective.retired >= ceiling.ticks);
             if let crucible_engine::AdvanceOutcome::Paused { .. } = observation.outcome
                 && let Some(deadline) = final_state.and_then(|state| state.next_deadline)
                 && deadline.retired > ceiling.ticks
+                && quantum_covers_ceiling
             {
                 observation.reached = ceiling;
                 observation.physical_stop = BackendPhysicalStop::Idle;

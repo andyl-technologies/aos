@@ -58,19 +58,23 @@ pub(crate) enum LinuxQemuAttemptProcessOwnerError {
     },
 }
 
+/// Bounded wait for joining a watcher during failed-start cleanup.
+const START_ERROR_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Failed owner startup with every created cgroup authority retained.
 #[derive(Debug, Error)]
 #[error("failed to start QEMU attempt process owner: {source}")]
-#[must_use = "recover the cgroup authority or leak it fail-closed"]
+#[must_use = "recover the cgroup authority or drop it for fail-closed cleanup"]
 pub(crate) struct LinuxQemuAttemptProcessOwnerStartError {
     source: LinuxQemuAttemptProcessOwnerError,
     authority: Option<Box<LinuxQemuAttemptProcessOwnerStartAuthority>>,
+    poisoned: bool,
 }
 
 #[derive(Debug)]
 struct LinuxQemuAttemptProcessOwnerStartAuthority {
-    _group: LinuxQemuCgroup,
-    _watcher: Option<LinuxQemuCgroupWatcher>,
+    group: LinuxQemuCgroup,
+    watcher: Option<LinuxQemuCgroupWatcher>,
 }
 
 impl LinuxQemuAttemptProcessOwnerStartError {
@@ -83,12 +87,23 @@ impl LinuxQemuAttemptProcessOwnerStartError {
 
 impl Drop for LinuxQemuAttemptProcessOwnerStartError {
     fn drop(&mut self) {
-        if let Some(authority) = self.authority.take() {
-            // An ignored startup error must not release a configured cgroup or
-            // detach a live watcher. The future daemon owner recovers this
-            // authority; leaking is the fail-closed fallback.
-            let _leaked = Box::leak(authority);
+        if self.poisoned {
+            return;
         }
+        let Some(authority) = self.authority.take() else {
+            return;
+        };
+        self.poisoned = true;
+        let LinuxQemuAttemptProcessOwnerStartAuthority { mut group, watcher } = *authority;
+        // No child contract was ever issued before startup failed, so signal
+        // cancellation, join any started watcher, kill stray members, and
+        // remove the empty cgroup directory cleanly without leaking memory.
+        let _ = group.control.signal_cancellation();
+        if let Some(watcher) = watcher {
+            let _ = watcher.finish_and_wait(START_ERROR_CLEANUP_TIMEOUT);
+        }
+        let _ = group.control.kill_members();
+        let _ = group.remove_if_empty();
     }
 }
 
@@ -101,6 +116,7 @@ pub(crate) struct LinuxQemuAttemptProcessOwner {
     process_contract: Option<QemuChildProcessContract>,
     failed_children: VecDeque<QemuNodeChild>,
     quarantine: Option<LinuxQemuAttemptProcessQuarantine>,
+    poisoned: bool,
 }
 
 impl LinuxQemuAttemptProcessOwner {
@@ -124,9 +140,10 @@ impl LinuxQemuAttemptProcessOwner {
                 return Err(LinuxQemuAttemptProcessOwnerStartError {
                     source: source.into(),
                     authority: Some(Box::new(LinuxQemuAttemptProcessOwnerStartAuthority {
-                        _group: group,
-                        _watcher: None,
+                        group,
+                        watcher: None,
                     })),
+                    poisoned: false,
                 });
             }
         };
@@ -141,9 +158,10 @@ impl LinuxQemuAttemptProcessOwner {
                 return Err(LinuxQemuAttemptProcessOwnerStartError {
                     source: source.into(),
                     authority: Some(Box::new(LinuxQemuAttemptProcessOwnerStartAuthority {
-                        _group: group,
-                        _watcher: Some(watcher),
+                        group,
+                        watcher: Some(watcher),
                     })),
+                    poisoned: false,
                 });
             }
         };
@@ -153,6 +171,7 @@ impl LinuxQemuAttemptProcessOwner {
             process_contract: Some(process_contract),
             failed_children: VecDeque::new(),
             quarantine: None,
+            poisoned: false,
         })
     }
 
@@ -247,8 +266,9 @@ impl LinuxQemuAttemptProcessOwner {
     /// Retains a direct child that synchronous realization cleanup could not reap.
     ///
     /// The retained handles are bounded by the cgroup's exact task ceiling.
-    /// Exceeding that trusted invariant leaks the excess handle deliberately so
-    /// a bounded destructor cannot abandon an unreaped process generation.
+    /// Exceeding that trusted invariant poisons this owner, signals cgroup
+    /// cancellation and kill, and drops the excess child so `QemuNodeChild`'s
+    /// destructor force-kills and boundedly reaps it without leaking memory.
     pub(crate) fn retain_failed_child(&mut self, child: QemuNodeChild) {
         let maximum_children = self
             .group
@@ -257,7 +277,13 @@ impl LinuxQemuAttemptProcessOwner {
         if self.failed_children.len() >= maximum_children
             || self.failed_children.try_reserve(1).is_err()
         {
-            let _leaked = Box::leak(Box::new(child));
+            self.poisoned = true;
+            self.process_contract = None;
+            if let Some(group) = self.group.as_mut() {
+                let _ = group.control.signal_cancellation();
+                let _ = group.control.kill_members();
+            }
+            drop(child);
             return;
         }
         self.failed_children.push_back(child);
@@ -318,7 +344,7 @@ impl LinuxQemuAttemptProcessOwner {
         &mut self,
         timeout: Duration,
     ) -> Result<LinuxQemuAttemptProcessOwnerStatus, LinuxQemuAttemptProcessOwnerError> {
-        if self.quarantine.is_some() || !self.failed_children.is_empty() {
+        if self.poisoned || self.quarantine.is_some() || !self.failed_children.is_empty() {
             return self.quarantine();
         }
         if self.group.is_none() {
@@ -427,6 +453,7 @@ mod tests {
             name: String::from(name),
             directory,
             cancellation_event,
+            cancellation_fanout: Arc::default(),
             cgroup_kill,
             cgroup_events,
             path: path.clone(),
@@ -470,6 +497,7 @@ mod tests {
                 process_contract: Some(test_process_contract()),
                 failed_children: VecDeque::new(),
                 quarantine: None,
+                poisoned: false,
             },
         ))
     }
@@ -513,8 +541,8 @@ mod tests {
             .take()
             .ok_or_else(|| std::io::Error::other("owner startup lost cgroup authority"))?;
         let LinuxQemuAttemptProcessOwnerStartAuthority {
-            _group,
-            _watcher: watcher,
+            group: _group,
+            watcher,
         } = *authority;
         let watcher = watcher
             .ok_or_else(|| std::io::Error::other("owner startup lost its started watcher"))?;

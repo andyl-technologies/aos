@@ -4,7 +4,9 @@
 //! control socket pair, shared-memory memfd, and wake eventfd before `exec`,
 //! maps the child descriptors to the fixed
 //! plugin fd numbers, clears the inherited host environment, and sets
-//! `PR_SET_PDEATHSIG=SIGKILL` in the child.
+//! `PR_SET_PDEATHSIG=SIGKILL` in the child. Children are spawned from one
+//! process-lifetime launcher thread, because Linux ties that signal to the
+//! creating thread rather than the supervisor process.
 
 use std::ffi::CString;
 use std::fs;
@@ -77,6 +79,9 @@ pub struct QemuChildProcessContract {
     cgroup_directory: Option<OwnedFd>,
     cgroup_procs: OwnedFd,
     cancellation_event: OwnedFd,
+    /// Attempt-wide sticky cancellation that mints per-node eventfds; absent
+    /// only for unvalidated test contracts.
+    cancellation_fanout: Option<Arc<crate::cancellation_fanout::QemuCancellationFanout>>,
     maximum_vcpus: u32,
     maximum_resident_bytes: u64,
     maximum_writable_bytes: u64,
@@ -274,6 +279,7 @@ impl QemuChildProcessContract {
             cgroup_directory,
             cgroup_procs,
             cancellation_event,
+            cancellation_fanout: self.cancellation_fanout.clone(),
             maximum_vcpus: self.maximum_vcpus,
             maximum_resident_bytes: self.maximum_resident_bytes,
             maximum_writable_bytes: self.maximum_writable_bytes,
@@ -281,6 +287,31 @@ impl QemuChildProcessContract {
             attempt_binding: Arc::clone(&self.attempt_binding),
             exact_checkpoint_root: self.exact_checkpoint_root,
         })
+    }
+
+    /// Duplicates this contract for one concurrently launched node.
+    ///
+    /// The duplicate matches [`Self::try_clone_for_attempt_generation`] except
+    /// that it carries its own cancellation eventfd, which the attempt's sticky
+    /// cancellation also signals. QEMU clears `O_NONBLOCK` on every descriptor
+    /// it receives over `SCM_RIGHTS`, and that flag belongs to the open file
+    /// description, so concurrent nodes must not hand one description to
+    /// several QEMU processes that each validate it. Unvalidated test
+    /// contracts have no attempt cancellation and keep a shared duplicate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuSpawnError::Io`] when a descriptor cannot be duplicated
+    /// or the attempt cannot mint another node eventfd.
+    pub fn try_clone_for_concurrent_node(&self) -> Result<Self, QemuSpawnError> {
+        let mut contract = self.try_clone_for_attempt_generation()?;
+        if let Some(fanout) = &self.cancellation_fanout {
+            contract.cancellation_event = fanout.mint().map_err(|source| QemuSpawnError::Io {
+                operation: "mint concurrent node cancellation eventfd",
+                source,
+            })?;
+        }
+        Ok(contract)
     }
 
     /// Derives a contract for a newly authenticated repository checkpoint.
@@ -332,6 +363,7 @@ impl QemuChildProcessContract {
             cgroup_directory: Some(cgroup_directory),
             cgroup_procs,
             cancellation_event,
+            cancellation_fanout: None,
             maximum_vcpus: cgroup_limits.maximum_vcpus(),
             maximum_resident_bytes: cgroup_limits.maximum_resident_bytes(),
             maximum_writable_bytes,
@@ -339,6 +371,19 @@ impl QemuChildProcessContract {
             attempt_binding: Arc::new(AttemptResourceBinding),
             exact_checkpoint_root,
         })
+    }
+
+    /// Binds the attempt cancellation that mints per-node eventfds.
+    ///
+    /// `cancellation_fanout` must belong to the same attempt cgroup as this
+    /// contract's cancellation eventfd.
+    #[must_use]
+    pub(crate) fn with_cancellation_fanout(
+        mut self,
+        cancellation_fanout: Arc<crate::cancellation_fanout::QemuCancellationFanout>,
+    ) -> Self {
+        self.cancellation_fanout = Some(cancellation_fanout);
+        self
     }
 
     pub(crate) fn require_exact_checkpoint_root(
@@ -424,6 +469,7 @@ impl QemuChildProcessContract {
             cgroup_directory: None,
             cgroup_procs,
             cancellation_event,
+            cancellation_fanout: None,
             maximum_vcpus,
             maximum_resident_bytes,
             maximum_writable_bytes,
@@ -453,6 +499,7 @@ impl QemuChildProcessContract {
             cgroup_directory: Some(cgroup_directory),
             cgroup_procs,
             cancellation_event,
+            cancellation_fanout: None,
             maximum_vcpus,
             maximum_resident_bytes,
             maximum_writable_bytes,
@@ -1094,7 +1141,7 @@ fn spawn_process_with_resources(
         });
     }
 
-    command.spawn().map_err(|source| QemuSpawnError::Io {
+    process_parent::spawn_from_process_parent(command).map_err(|source| QemuSpawnError::Io {
         operation: "spawn guarded QEMU child",
         source,
     })
@@ -1216,15 +1263,15 @@ fn run_guarded_qemu_setup_probe_inner(
         setup.root_overlay.map(AsRawFd::as_raw_fd),
     );
 
-    let mut child = command
-        .spawn()
-        .map_err(|source| QemuGuardedImagePreparationError {
+    let mut child = process_parent::spawn_from_process_parent(command).map_err(|source| {
+        QemuGuardedImagePreparationError {
             source: QemuSpawnError::Io {
                 operation: "spawn guarded QEMU setup probe",
                 source,
             },
             child: None,
-        })?;
+        }
+    })?;
     let child_stdin = match child.stdin.take() {
         Some(stdin) => stdin,
         None => {
@@ -1545,12 +1592,12 @@ fn run_guarded_image_tool_for_purpose(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     install_guarded_helper_authority(&mut command, run_directory, process_contract);
-    let child = command
-        .spawn()
-        .map_err(|source| QemuGuardedImagePreparationError {
+    let child = process_parent::spawn_from_process_parent(command).map_err(|source| {
+        QemuGuardedImagePreparationError {
             source: QemuSpawnError::Io { operation, source },
             child: None,
-        })?;
+        }
+    })?;
     let mut child = QemuNodeChild::new(child);
     let deadline = HostSupervisionDeadline::start(GUARDED_IMAGE_TOOL_TIMEOUT);
     loop {
@@ -2037,6 +2084,140 @@ fn last_io_error(operation: &'static str) -> QemuSpawnError {
     QemuSpawnError::Io {
         operation,
         source: io::Error::last_os_error(),
+    }
+}
+
+/// Process-lifetime launcher thread for children bound by a parent-death signal.
+///
+/// Every guarded QEMU child installs `PR_SET_PDEATHSIG=SIGKILL` so that it
+/// cannot outlive the supervisor. Linux delivers that signal when the *thread*
+/// that created the child exits, not when the whole process does. Spawning on
+/// one thread that lives for the whole process restores the intended contract.
+mod process_parent {
+    use std::io;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::process::{Child, Command};
+    use std::sync::mpsc::{self, SendError};
+    use std::sync::{Mutex, PoisonError};
+    use std::thread;
+
+    struct LaunchRequest {
+        command: Command,
+        reply: mpsc::SyncSender<io::Result<Child>>,
+    }
+
+    static LAUNCHER: Mutex<Option<mpsc::Sender<LaunchRequest>>> = Mutex::new(None);
+
+    pub(super) fn spawn_from_process_parent(command: Command) -> io::Result<Child> {
+        let (reply, response) = mpsc::sync_channel(1);
+        let request = LaunchRequest { command, reply };
+
+        {
+            let mut launcher = LAUNCHER.lock().unwrap_or_else(PoisonError::into_inner);
+            let sender = match launcher.as_ref() {
+                Some(sender) => sender.clone(),
+                None => {
+                    let sender = start_launcher()?;
+                    *launcher = Some(sender.clone());
+                    sender
+                }
+            };
+            if sender.send(request).is_err() {
+                // The loop catches spawn panics, so this only follows a failure
+                // outside the spawn itself. Clear the sender so the next launch
+                // starts a fresh thread instead of failing forever.
+                *launcher = None;
+                return Err(io::Error::other(
+                    "QEMU launcher thread is no longer running",
+                ));
+            }
+        }
+
+        response
+            .recv()
+            .map_err(|_disconnected| io::Error::other("QEMU launcher thread dropped a launch"))?
+    }
+
+    fn start_launcher() -> io::Result<mpsc::Sender<LaunchRequest>> {
+        let (sender, requests) = mpsc::channel::<LaunchRequest>();
+        thread::Builder::new()
+            .name(String::from("crucible-qemu-launcher"))
+            .spawn(move || {
+                while let Ok(LaunchRequest { mut command, reply }) = requests.recv() {
+                    let result = catch_unwind(AssertUnwindSafe(|| command.spawn())).unwrap_or_else(
+                        |_panic| Err(io::Error::other("QEMU launcher panicked while spawning")),
+                    );
+                    // A requester that vanished can no longer own its child, so
+                    // the launcher reaps it rather than leave an orphan running.
+                    if let Err(SendError(Ok(mut child))) = reply.send(result) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            })?;
+        Ok(sender)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::process::CommandExt as _;
+        use std::time::{Duration, Instant};
+
+        const THREAD_EXIT_CHILD_ENV: &str = "CRUCIBLE_QEMU_PROCESS_PARENT_THREAD_EXIT_PROBE";
+
+        #[test]
+        #[allow(clippy::disallowed_methods)]
+        fn child_survives_the_exit_of_its_requesting_thread() {
+            if std::env::var_os(THREAD_EXIT_CHILD_ENV).is_some() {
+                std::thread::sleep(Duration::from_secs(60));
+                return;
+            }
+
+            let launcher = std::thread::spawn(|| -> io::Result<Child> {
+                let current_exe = std::env::current_exe()?;
+                let expected_parent_pid = std::process::id();
+                let mut command = Command::new(current_exe);
+                command
+                    .args([
+                        "--exact",
+                        "spawn::process_parent::tests::child_survives_the_exit_of_its_requesting_thread",
+                    ])
+                    .env(THREAD_EXIT_CHILD_ENV, "1");
+                // SAFETY: installs PR_SET_PDEATHSIG in the child before exec,
+                // mirroring guarded QEMU spawns.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if libc::getppid() != expected_parent_pid as libc::pid_t {
+                            return Err(io::Error::other("parent exited before exec"));
+                        }
+                        Ok(())
+                    });
+                }
+                spawn_from_process_parent(command)
+            });
+
+            let child = launcher
+                .join()
+                .unwrap_or_else(|_panic| panic!("launcher thread panicked"))
+                .unwrap_or_else(|error| panic!("process-parent spawn failed: {error}"));
+            let mut child = crate::QemuNodeChild::new(child);
+
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline {
+                let status = child
+                    .try_wait_natural_exit()
+                    .unwrap_or_else(|error| panic!("try_wait failed: {error}"));
+                assert!(
+                    status.is_none(),
+                    "child exited after its launching thread ended: {status:?}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
 

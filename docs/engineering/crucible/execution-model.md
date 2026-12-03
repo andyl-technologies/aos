@@ -96,7 +96,7 @@ ordering key described in [scheduling.md](scheduling.md#event-ordering).
 | `prefix(len)`, `suffix_from(len)` | Split at a decision index; `ScheduleError::PrefixTooLong` past the end |
 | `appended(decision)` | Return a new schedule; never mutates |
 | `content_hash()` | Domain `crucible.schedule.v2` |
-| `to_compact_binary()` / `from_compact_binary()` | Magic `crucible.schedule.v4\0` |
+| `to_compact_binary()` / `from_compact_binary()` | Magic `crucible.schedule.v5\0` |
 
 ### What is recorded and what is recomputed
 
@@ -107,7 +107,10 @@ source:
 - **Seeded draws.** `DecisionRecorder::draw_u64` (in
   `crates/crucible/crucible-engine/src/decision.rs`) forks a stream from the
   scenario `Seed`, draws, and appends `Decision::RngDraw`. A
-  `Decision::RngDraw` records its `RngStreamId` (a domain plus a name). Streams are forked by name hash, so
+  `Decision::RngDraw` records its `RngStreamId` (a domain plus a name), its
+  typed `RngDrawAddress` (an ordinal on a single-owner stream, or a link
+  frame's direction, producer sequence, and role index), and the drawn value.
+  Streams are forked by name hash, so
   unrelated entities never perturb each other; the forking rule is in
   [determinism.md](determinism.md#intended-randomness-the-seeded-decision-source).
   A new recorder hydrates stream positions from the existing schedule, so a

@@ -139,6 +139,9 @@ pub enum QemuAttemptProductionVmLifecycleError {
     InvalidContinuationInput,
 }
 
+mod checkpoint_refusal;
+pub use checkpoint_refusal::QemuExactCheckpointRefusal;
+
 mod resource_admission;
 pub use resource_admission::{
     QemuFreshScenarioResourceError, validate_fresh_qemu_scenario_resources,
@@ -287,6 +290,21 @@ pub trait QemuFreshAttemptLifecycleOwner {
     /// Returns [`SchedulerError`] when live-node or host-I/O state cannot be
     /// inspected consistently.
     fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError>;
+
+    /// Names why the current boundary cannot enter an exact checkpoint.
+    ///
+    /// Returns `None` exactly when [`Self::exact_checkpoint_ready`] would
+    /// report ready. The default can only report an unnamed refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when live-node or host-I/O state cannot be
+    /// inspected consistently.
+    fn exact_checkpoint_refusal(
+        &mut self,
+    ) -> Result<Option<QemuExactCheckpointRefusal>, SchedulerError> {
+        Ok((!self.exact_checkpoint_ready()?).then_some(QemuExactCheckpointRefusal::Unnamed))
+    }
 
     /// Reads an exact physical park for a declared campaign phase marker.
     ///
@@ -527,6 +545,13 @@ impl QemuFreshAttemptLifecycleOwner for ProductionVmLifecycleLoop {
 
     fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
         ProductionVmLifecycleLoop::exact_checkpoint_ready(self)
+    }
+
+    fn exact_checkpoint_refusal(
+        &mut self,
+    ) -> Result<Option<QemuExactCheckpointRefusal>, SchedulerError> {
+        Ok(ProductionVmLifecycleLoop::exact_checkpoint_refusal(self)?
+            .map(QemuExactCheckpointRefusal::Named))
     }
 
     fn parked_campaign_marker(
@@ -796,6 +821,18 @@ impl QemuFreshAttemptLifecycle<'_> {
     /// inspected consistently.
     pub fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
         self.owner.exact_checkpoint_ready()
+    }
+
+    /// Names why the current boundary cannot enter an exact checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when the live checkpoint boundary cannot be
+    /// inspected consistently.
+    pub fn exact_checkpoint_refusal(
+        &mut self,
+    ) -> Result<Option<QemuExactCheckpointRefusal>, SchedulerError> {
+        self.owner.exact_checkpoint_refusal()
     }
 
     /// Reads the parked physical marker proof for one VM.
@@ -1842,6 +1879,24 @@ pub enum QemuFreshStartReplayError {
     },
 }
 
+/// Classifies the first differing replay decision.
+///
+/// Two draws from one stream that name different addresses took different
+/// draws, even when their values agree, so they get their own reason.
+fn replay_decision_divergence_reason(
+    expected: Option<&Decision>,
+    observed: Option<&Decision>,
+) -> &'static str {
+    match (expected, observed) {
+        (Some(Decision::RngDraw(expected)), Some(Decision::RngDraw(observed)))
+            if expected.stream == observed.stream && expected.address != observed.address =>
+        {
+            "rng draw address"
+        }
+        _ => "decision prefix",
+    }
+}
+
 fn replay_decision_detail(decision: Option<&Decision>) -> String {
     const MAX_CHARS: usize = 512;
 
@@ -2489,12 +2544,14 @@ pub(crate) fn materialize_start_from<F, D>(
             .position(|(observed, expected)| observed != expected)
         {
             let index = prior_len + offset;
+            let expected = target.schedule.decisions().get(index);
+            let observed = next.schedule.decisions().get(index);
             return Err(AttemptWorkerFailure::Terminal(
                 QemuFreshExecutionRunnerError::StartReplay(QemuFreshStartReplayError::DivergedAt {
-                    reason: "decision prefix",
+                    reason: replay_decision_divergence_reason(expected, observed),
                     index,
-                    expected: replay_decision_detail(target.schedule.decisions().get(index)),
-                    observed: replay_decision_detail(next.schedule.decisions().get(index)),
+                    expected: replay_decision_detail(expected),
+                    observed: replay_decision_detail(observed),
                 }),
             ));
         }

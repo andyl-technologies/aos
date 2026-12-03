@@ -491,6 +491,7 @@ impl ProductionBlockFaultCoordinator {
         &self,
         policy: &crucible_qemu_host::ResolvedStorageArrayPolicy,
         request: &BlockRequest,
+        dirty_ticks: u64,
     ) -> Result<StorageArrayWriteDestinations, StorageArrayError> {
         if policy.online_paths == 0 {
             return Err(StorageArrayError::QuorumUnavailable);
@@ -536,7 +537,7 @@ impl ProductionBlockFaultCoordinator {
                 start_byte: write.offset,
                 bytes: write.bytes,
                 generation: 0,
-                dirty_ticks: 0,
+                dirty_ticks,
             })
             .collect();
         let destinations =
@@ -601,6 +602,7 @@ impl ProductionBlockFaultCoordinator {
         policy: &crucible_qemu_host::ResolvedStorageArrayPolicy,
         request: &BlockRequest,
         logical: &QemuSharedBlockDevice,
+        dirty_ticks: u64,
     ) -> Result<StorageArrayWriteDestinations, StorageArrayError> {
         let bytes = logical
             .storage_array_discard_replacement(request)
@@ -612,7 +614,7 @@ impl ProductionBlockFaultCoordinator {
         let mut write = request.clone();
         write.op = BlockOp::Write;
         write.data = bytes;
-        self.array_write_destinations(policy, &write)
+        self.array_write_destinations(policy, &write, dirty_ticks)
     }
 
     fn request_targets(&self, request: &BlockRequest) -> Vec<ResolvedFaultTarget> {
@@ -704,7 +706,7 @@ impl ProductionBlockFaultCoordinator {
                 "production fault evaluation cursor lock is poisoned",
             )
         })?;
-        let cursor_before = *cursor;
+        let cursor_before = cursor.clone();
         let sequence = cursor
             .next_sequence(opportunity.coordinate().virtual_ticks)
             .map_err(|error| storage_error("sequence block fault opportunity", error))?;
@@ -984,7 +986,7 @@ impl ProductionBlockFaultCoordinator {
             )
         })?;
         queued.ensure_capacity(observations.len())?;
-        let cursor_before = *cursor;
+        let cursor_before = cursor.clone();
         let mut batches = Vec::with_capacity(observations.len());
         for (ticks, observation) in observations {
             let sequence = match cursor.next_sequence(ticks) {
@@ -1265,13 +1267,16 @@ impl ProductionBlockFaultCoordinator {
                 ) && let Some(policy) = array_policy
                 {
                     let planned = match resolved.opportunity.request.op {
-                        BlockOp::Write => {
-                            self.array_write_destinations(&policy, &resolved.opportunity.request)
-                        }
+                        BlockOp::Write => self.array_write_destinations(
+                            &policy,
+                            &resolved.opportunity.request,
+                            resolved.directive.execution_ticks,
+                        ),
                         BlockOp::Discard => self.array_discard_destinations(
                             &policy,
                             &resolved.opportunity.request,
                             &source,
+                            resolved.directive.execution_ticks,
                         ),
                         BlockOp::Flush => self
                             .array_flush_destinations(
@@ -1734,7 +1739,7 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
                     "storage observation queue lock is poisoned",
                 )
             })?;
-            let mut staged_cursor = *cursor;
+            let mut staged_cursor = cursor.clone();
             let mut staged_journal = journal.clone();
             let mut batches = Vec::with_capacity(releases.len());
             for ((identity, (release, release_ticks, _release_sequence, cause)), outcome) in
@@ -1893,7 +1898,7 @@ impl ProductionNinepFaultCoordinator {
                 "production fault evaluation cursor lock is poisoned",
             )
         })?;
-        let cursor_before = *cursor;
+        let cursor_before = cursor.clone();
         let sequence = cursor
             .next_sequence(opportunity.coordinate().virtual_ticks)
             .map_err(|error| storage_error("sequence 9p fault opportunity", error))?;
@@ -2222,7 +2227,7 @@ impl ProductionNinepFaultCoordinator {
                 "production fault evaluation cursor lock is poisoned",
             )
         })?;
-        let cursor_before = *cursor;
+        let cursor_before = cursor.clone();
         let sequence = cursor
             .next_sequence(now_ticks)
             .map_err(|error| storage_error("sequence 9p visibility advancement", error))?;
@@ -2293,16 +2298,16 @@ impl ProductionNinepFaultCoordinator {
             largest_request,
             self.resource_limits,
         )?;
-        let now_ticks = guest_icount;
-        let events = self.observed_visibility_events(now_ticks)?;
-        self.advance_visibility(servicer, now_ticks, &events)?;
-
         let mut result = QemuLive9pIoServiceStep {
             next_completion_icount: servicer.next_completion_icount(),
             ..QemuLive9pIoServiceStep::default()
         };
         let due = servicer.due_fault_opportunities(guest_icount);
         for (completion_icount, request) in &due {
+            // Advance visibility only to each due completion's exact deterministic
+            // coordinate rather than wall-clock-polled `guest_icount`.
+            let events = self.observed_visibility_events(*completion_icount)?;
+            self.advance_visibility(servicer, *completion_icount, &events)?;
             let visibility = self.evaluate_phase(&self.opportunity(
                 request,
                 FaultPhase::Visibility,
@@ -2351,6 +2356,11 @@ impl ProductionNinepFaultCoordinator {
             .pin_next_request()
             .map_err(|error| storage_error("pin 9p request", error))?
         {
+            // Advance visibility only to this request's deterministic submission
+            // coordinate so releases between submission and host poll cannot race.
+            let request_ticks = pin.opportunity.request_icount;
+            let events = self.observed_visibility_events(request_ticks)?;
+            self.advance_visibility(servicer, request_ticks, &events)?;
             let request_bytes = u64::try_from(pin.opportunity.frame.len()).map_err(|_| {
                 storage_resource_error(
                     FaultResourceLimitError::Representation {
@@ -2488,10 +2498,11 @@ impl QemuNinepFaultCoordinator for ProductionNinepFaultCoordinator {
             .map_err(|_| storage_error("begin coordinated 9p transaction", "runtime is poisoned"))?
             .try_clone()
             .map_err(|error| storage_error("clone coordinated 9p runtime", error))?;
-        let cursor_before = *self
+        let cursor_before = self
             .cursor
             .lock()
-            .map_err(|_| storage_error("begin coordinated 9p transaction", "cursor is poisoned"))?;
+            .map_err(|_| storage_error("begin coordinated 9p transaction", "cursor is poisoned"))?
+            .clone();
         let observations_before = self
             .observations
             .lock()

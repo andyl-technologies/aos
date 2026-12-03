@@ -330,6 +330,7 @@ impl QemuHotForkSchedulerNodeContinuation {
             setup_fault_command_sequence_floor: state.setup_fault_command_sequence_floor,
             next_fault_event_sequence: state.next_fault_event_sequence,
             fault_event_terminal_failure: None,
+            fault_coordinator_installed: false,
         })
     }
 }

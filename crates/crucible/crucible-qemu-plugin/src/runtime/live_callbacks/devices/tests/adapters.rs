@@ -70,6 +70,7 @@ fn accelerator_adapter_round_trips_a_real_shared_memory_request() {
         .unwrap_or_else(|error| panic!("host should dequeue request: {error}"))
         .unwrap_or_else(|| panic!("request should be present"));
     assert_eq!(request.sequence(), 41);
+    assert_eq!(request.submit_icount(), 11);
     assert_eq!(request.data(), Ok(&[1, 2, 3][..]));
     let completion = AcceleratorEntry::new(
         41,
@@ -81,6 +82,7 @@ fn accelerator_adapter_round_trips_a_real_shared_memory_request() {
         0,
         true,
         8,
+        11,
         4,
         &[5, 6, 7, 8],
     )
@@ -118,7 +120,7 @@ fn accelerator_cancellation_is_published_and_acknowledged() {
         .dequeue_accelerator(&storage.accelerator_request_entries)
         .unwrap_or_else(|error| panic!("host dequeue should work: {error}"));
     devices
-        .cancel_accelerator(&slot, 41)
+        .cancel_accelerator(&slot, 15, 41)
         .unwrap_or_else(|error| panic!("request should cancel: {error}"));
     let cancellation = storage
         .accelerator_request_header
@@ -126,6 +128,7 @@ fn accelerator_cancellation_is_published_and_acknowledged() {
         .unwrap_or_else(|error| panic!("host dequeue should work: {error}"))
         .unwrap_or_else(|| panic!("cancellation should be published"));
     assert!(cancellation.is_cancellation());
+    assert_eq!(cancellation.submit_icount(), 15);
     assert_eq!(slot.snapshot().device_io_active, 0);
     let acknowledgement = AcceleratorEntry::new(
         41,
@@ -137,6 +140,7 @@ fn accelerator_cancellation_is_published_and_acknowledged() {
         crucible_qemu_shmem::ACCELERATOR_STATUS_CANCELLED,
         true,
         8,
+        15,
         4,
         &[],
     )

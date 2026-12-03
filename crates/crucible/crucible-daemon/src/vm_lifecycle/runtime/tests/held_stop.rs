@@ -514,3 +514,32 @@ fn production_marker_release_settles_zero_peer_hold_and_retains_refused_park() -
     lifecycle.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn zero_peer_guest_hold_is_not_exact_checkpoint_ready() -> TestResult {
+    // Readiness must agree with capture: a committed guest stop still held as
+    // an unsettled host continuation is a boundary capture refuses, so callers
+    // that poll readiness must keep driving instead of attempting a capture.
+    let mut lifecycle = stopped_lifecycle(0)?;
+    let offset = lifecycle.inner.loop_impl().event_log_offset();
+
+    assert!(lifecycle.inner.has_unsettled_host_continuation());
+    assert_eq!(
+        lifecycle.exact_checkpoint_refusal()?,
+        Some(ProductionExactCheckpointNotReady::UnsettledHostContinuation)
+    );
+    assert!(!lifecycle.exact_checkpoint_ready()?);
+    let Err(error) = lifecycle.capture_portable_exact_checkpoint_with_boundary(&mut || Ok(()))
+    else {
+        return Err("held stop must refuse portable exact capture".into());
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("physical checkpoint cannot retain held or unpublished host RUN outcomes"),
+        "unexpected portable capture refusal: {error}"
+    );
+    assert_eq!(lifecycle.inner.loop_impl().event_log_offset(), offset);
+    lifecycle.shutdown()?;
+    Ok(())
+}

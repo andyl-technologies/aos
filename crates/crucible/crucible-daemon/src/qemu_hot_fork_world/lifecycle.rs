@@ -83,15 +83,6 @@ impl<'a> QemuHotForkProductionLifecycleContext<'a> {
     }
 }
 
-struct QuarantinedProductionHotForkLifecycleInstall<G>
-where
-    G: QemuAttemptProcessResourceGuard,
-{
-    _source_world: Arc<Mutex<ProductionVmHotForkSourceWorld>>,
-    _reconciliations: LinuxQemuHotForkWorldReconciliationSet<QemuHotForkWorldNodeTarget<G>>,
-    _resources: QemuHotForkWorldResourceOwner<G>,
-}
-
 /// Complete production lifecycle plus every authority retained past shutdown.
 #[must_use = "reconcile the hot-fork world through durable publication or quarantine it"]
 pub struct QemuProductionHotForkWorldLifecycle<G>
@@ -109,6 +100,7 @@ where
     shutdown_complete: bool,
     aggregate_released: bool,
     source_recovery_failed: bool,
+    poisoned: bool,
 }
 
 /// Authorities retained while one adopted child serves as a descendant template.
@@ -128,6 +120,7 @@ where
     auxiliary_resources: Option<QemuHotForkWorldAuxiliaryResourceBroker<G>>,
     auxiliary_binding: Option<QemuHotForkWorldAuxiliaryResourceBinding<G>>,
     ancestor: Option<Box<Self>>,
+    poisoned: bool,
 }
 
 impl<G> QemuProductionHotForkWorldLifecycle<G>
@@ -159,40 +152,49 @@ where
             lifecycle,
             source_lease,
             source_world,
-            reconciliations,
+            mut reconciliations,
             mut resources,
             auxiliary_resources,
             auxiliary_binding,
             shutdown_complete,
             aggregate_released,
             source_recovery_failed,
+            poisoned,
         } = self;
-        if shutdown_complete || aggregate_released || source_recovery_failed {
+        if shutdown_complete || aggregate_released || source_recovery_failed || poisoned {
+            reconciliations.quarantine();
             resources.quarantine();
-            let _retained = Box::leak(Box::new((source_lease, source_world, reconciliations)));
+            poison_source_world(&source_world);
+            drop((source_lease, source_world, reconciliations, resources));
             return Err(lifecycle_error(
                 "hot-fork child promotion requires a live unreconciled lifecycle",
             ));
         }
         let Some(source_lease) = source_lease else {
+            reconciliations.quarantine();
             resources.quarantine();
-            let _retained = Box::leak(Box::new((source_world, reconciliations)));
+            poison_source_world(&source_world);
+            drop((source_world, reconciliations, resources));
             return Err(lifecycle_error(
                 "hot-fork child promotion lost its parent source lease",
             ));
         };
         let world = match lifecycle.promote_hot_fork_child_source_world() {
             Ok(world) => world,
-            Err(failure) => {
+            Err(mut failure) => {
+                failure.poison();
+                reconciliations.quarantine();
                 resources.quarantine();
-                let _retained = Box::leak(Box::new((
+                poison_source_world(&source_world);
+                drop((
                     failure,
                     source_lease,
                     source_world,
                     reconciliations,
+                    resources,
                     auxiliary_binding,
                     ancestor,
-                )));
+                ));
                 return Err(lifecycle_error(
                     "re-adopt and prepare hot-fork child as descendant template",
                 ));
@@ -206,6 +208,7 @@ where
             auxiliary_resources,
             auxiliary_binding,
             ancestor,
+            poisoned: false,
         };
         Ok((world, lineage))
     }
@@ -296,6 +299,10 @@ where
 
     /// Transfers child and aggregate ownership to fail-closed quarantine.
     pub fn quarantine(&mut self) {
+        if self.poisoned {
+            return;
+        }
+        self.poisoned = true;
         self.auxiliary_binding = None;
         self.reconciliations.quarantine();
         self.resources.quarantine();
@@ -387,7 +394,8 @@ where
         }
         if !reconciliation_complete {
             self.quarantine();
-            let _retained = Box::leak(Box::new((self, lifecycle)));
+            poison_source_world(&self.source_world);
+            drop((self, lifecycle));
             return Err(lifecycle_error(
                 "promoted hot-fork child did not reconcile within the bounded retirement",
             ));
@@ -401,7 +409,8 @@ where
 
         drop(self.source_world);
         let parent = self.source_lease.into_exclusive_source().map_err(|lease| {
-            let _retained = Box::leak(lease);
+            poison_source_world(&lease.source_owner());
+            drop(lease);
             lifecycle_error("recover exclusive parent template after descendant retirement")
         })?;
         match self.ancestor {
@@ -411,6 +420,10 @@ where
     }
 
     fn quarantine(&mut self) {
+        if self.poisoned {
+            return;
+        }
+        self.poisoned = true;
         self.auxiliary_binding = None;
         self.reconciliations.quarantine();
         self.resources.quarantine();
@@ -483,6 +496,16 @@ where
 
     fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
         self.lifecycle.exact_checkpoint_ready()
+    }
+
+    fn exact_checkpoint_refusal(
+        &mut self,
+    ) -> Result<Option<crate::qemu_campaign_lifecycle::QemuExactCheckpointRefusal>, SchedulerError>
+    {
+        Ok(self
+            .lifecycle
+            .exact_checkpoint_refusal()?
+            .map(crate::qemu_campaign_lifecycle::QemuExactCheckpointRefusal::Named))
     }
 
     fn parked_campaign_marker(
@@ -796,6 +819,7 @@ where
             shutdown_complete: false,
             aggregate_released: false,
             source_recovery_failed: false,
+            poisoned: false,
         })
     }
 }
@@ -809,8 +833,16 @@ where
     G: QemuAttemptProcessResourceGuard,
 {
     fn quarantine_and_retain(mut self) {
+        // `quarantine()` marks the reconciliation phase as `Quarantined` so
+        // `Drop` skips duplicate teardown while still releasing memory and
+        // closing owned handles cleanly.
         self.quarantine();
-        std::mem::forget(self);
+    }
+}
+
+fn poison_source_world(source_world: &Arc<Mutex<ProductionVmHotForkSourceWorld>>) {
+    if let Ok(mut world) = source_world.lock() {
+        world.poison();
     }
 }
 
@@ -825,13 +857,8 @@ where
 {
     complete.quarantine();
     resources.quarantine();
-    let reconciliations = LinuxQemuHotForkWorldReconciliationSet::new(BTreeSet::new());
-    let quarantine = QuarantinedProductionHotForkLifecycleInstall {
-        _source_world: source_world,
-        _reconciliations: reconciliations,
-        _resources: resources,
-    };
-    let _retained_for_process_lifetime = Box::leak(Box::new(quarantine));
+    poison_source_world(&source_world);
+    drop((source_world, resources));
     Err(error)
 }
 
@@ -848,12 +875,8 @@ fn retain_remaining_install_failure<G>(
     }
     reconciliations.quarantine();
     resources.quarantine();
-    let quarantine = QuarantinedProductionHotForkLifecycleInstall {
-        _source_world: source_world,
-        _reconciliations: reconciliations,
-        _resources: resources,
-    };
-    let _retained_for_process_lifetime = Box::leak(Box::new(quarantine));
+    poison_source_world(&source_world);
+    drop((source_world, reconciliations, resources));
 }
 
 fn lifecycle_error(message: impl Into<String>) -> LifecycleApiError {

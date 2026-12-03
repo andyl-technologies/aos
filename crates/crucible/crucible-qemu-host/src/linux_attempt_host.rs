@@ -258,6 +258,7 @@ impl LinuxQemuAttemptHostFactory {
             maximum_writable_bytes,
             quarantine: None,
             terminal: false,
+            poisoned: false,
         })
     }
 
@@ -279,6 +280,7 @@ pub struct LinuxQemuAttemptHostOwner {
     maximum_writable_bytes: u64,
     quarantine: Option<LinuxQemuAttemptHostQuarantine>,
     terminal: bool,
+    poisoned: bool,
 }
 
 trait AttemptProcessCleanup {
@@ -446,7 +448,9 @@ impl LinuxQemuAttemptHostOwner {
         if let Some(process) = self.process.as_mut() {
             process.retain_failed_child(child);
         } else {
-            let _leaked = Box::leak(Box::new(child));
+            // `QemuNodeChild::drop` force-kills (`SIGKILL`) and reaps within a
+            // bounded deadline, then frees memory cleanly.
+            drop(child);
         }
     }
 
@@ -478,9 +482,10 @@ impl LinuxQemuAttemptHostOwner {
         Ok(())
     }
 
-    /// Transfers both enforcement authorities to nondroppable quarantine.
+    /// Transfers both enforcement authorities to background quarantine or
+    /// performs best-effort synchronous teardown when the worker cannot start.
     pub fn quarantine(&mut self) {
-        if self.terminal {
+        if self.terminal || self.poisoned {
             return;
         }
         let state = LinuxQemuAttemptHostQuarantineState {
@@ -489,10 +494,14 @@ impl LinuxQemuAttemptHostOwner {
         };
         match start_quarantine_worker(state) {
             Ok(quarantine) => self.quarantine = Some(quarantine),
-            Err((_source, Some(state))) => {
-                let _leaked = Box::leak(Box::new(state));
+            Err((_source, Some(mut state))) => {
+                self.poisoned = true;
+                let _ = state.reap_and_release();
+                drop(state);
             }
-            Err((_source, None)) => {}
+            Err((_source, None)) => {
+                self.poisoned = true;
+            }
         }
         self.terminal = true;
     }
@@ -581,8 +590,9 @@ fn transfer_setup_cleanup(
             drop(quarantine);
             Ok(())
         }
-        Err((source, Some(state))) => {
-            let _leaked = Box::leak(Box::new(state));
+        Err((source, Some(mut state))) => {
+            let _ = state.reap_and_release();
+            drop(state);
             Err(QemuVmRealizationError::ReapQuarantined {
                 operation: "transfer partial QEMU host setup to quarantine",
                 message: source.to_string(),
@@ -647,7 +657,7 @@ where
                 Err(poisoned) => poisoned.into_inner(),
             },
             Err(authority) => {
-                let _leaked = Arc::into_raw(authority);
+                drop(authority);
                 None
             }
         };

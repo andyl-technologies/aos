@@ -211,7 +211,7 @@ where
             .map_err(|source| {
                 let class = source.failure_class(context.cancellation().is_canceled());
                 let diagnostic = source.to_string();
-                let _retained_for_process_lifetime = Box::leak(Box::new(source));
+                drop(source);
                 Self::Error::Capture { class, diagnostic }
             })?
         else {
@@ -312,7 +312,7 @@ where
                 .pool
                 .retain_cold_fallback(key.template_key(), HotCheckpointFallback::Exact(checkpoint))
             {
-                let _retained_for_process_lifetime = Box::leak(Box::new(candidate));
+                quarantine_managed_source_candidate(candidate);
                 return Err(PackagedDemandedQemuHotForkSourceProviderError::Retention(
                     Box::new(source),
                 ));
@@ -321,7 +321,7 @@ where
             return Ok(None);
         }
 
-        let _retained_for_process_lifetime = Box::leak(Box::new(candidate));
+        quarantine_managed_source_candidate(candidate);
         let error = ManagedQemuHotForkAuthenticatedAdmissionError::Admission {
             cleanup_slot,
             source: error,
@@ -332,11 +332,23 @@ where
     }
 }
 
+fn quarantine_managed_source_candidate(candidate: crate::ManagedQemuHotForkSourceWorld) {
+    match candidate.into_source() {
+        Ok(mut source) => {
+            source.poison();
+            drop(source);
+        }
+        Err(candidate) => {
+            drop(candidate);
+        }
+    }
+}
+
 fn retire_managed_demanded_source(
     candidate: crate::ManagedQemuHotForkSourceWorld,
 ) -> Result<(), PackagedDemandedQemuHotForkSourceProviderError> {
     let source = candidate.into_source().map_err(|candidate| {
-        let _retained_for_process_lifetime = Box::leak(candidate);
+        drop(candidate);
         PackagedDemandedQemuHotForkSourceProviderError::AdmissionPoisoned
     })?;
     source
@@ -771,7 +783,7 @@ where
         &error,
         ManagedQemuHotForkSourceWorldAdmissionError::Rejected(_)
     ) {
-        let _retained_for_process_lifetime = Box::leak(Box::new(candidate));
+        quarantine_managed_source_candidate(candidate);
         let source = PackagedQemuExecutorError::HotForkSourceAdmission {
             lineage,
             source: Box::new(ManagedQemuHotForkAuthenticatedAdmissionError::Admission {
@@ -815,7 +827,7 @@ where
     let source_world = match candidate.into_source() {
         Ok(source_world) => source_world,
         Err(candidate) => {
-            let _retained_for_process_lifetime = Box::leak(candidate);
+            drop(candidate);
             let source = PackagedQemuExecutorError::HotForkSourceAdmission {
                 lineage,
                 source: Box::new(ManagedQemuHotForkAuthenticatedAdmissionError::Admission {
@@ -839,7 +851,7 @@ fn cleanup_policy_declined_candidate(
     match candidate.into_source() {
         Ok(source_world) => (source_world.retire().err().map(Box::new), false),
         Err(candidate) => {
-            let _retained_for_process_lifetime = Box::leak(candidate);
+            drop(candidate);
             (None, true)
         }
     }

@@ -169,6 +169,7 @@ where
     resources: AttemptResourceLimits,
     contract: QemuChildProcessContract,
     terminal: bool,
+    poisoned: bool,
 }
 
 impl<H> QemuAttemptHostResourceFactory for RetainedQemuAttemptHostResourceFactory<H>
@@ -223,6 +224,7 @@ where
             resources,
             contract,
             terminal: false,
+            poisoned: false,
         })
     }
 }
@@ -291,21 +293,29 @@ where
     }
 
     fn retain_failed_launch_child(&mut self, child: QemuNodeChild) {
-        match self.shared.lock() {
-            Ok(mut state) => {
-                if let Some(owner) = state.owner.as_mut() {
-                    owner.retain_failed_launch_child(child);
-                } else {
-                    let _leaked = Box::leak(Box::new(child));
-                }
-            }
-            Err(_) => {
-                let _leaked = Box::leak(Box::new(child));
-            }
+        let mut state = self
+            .shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(owner) = state.owner.as_mut() {
+            owner.retain_failed_launch_child(child);
+            return;
         }
+        // The underlying workspace owner is already gone, so no quarantine
+        // worker can accept this child. Mark this lease poisoned and drop the
+        // handle so `QemuNodeChild::drop` force-kills and boundedly reaps it.
+        self.poisoned = true;
+        state.lease_active = false;
+        drop(child);
     }
 
     fn finish(&mut self) -> Result<(), QemuVmRealizationError> {
+        if self.poisoned {
+            return Err(QemuVmRealizationError::ReapQuarantined {
+                operation: "finish retained observation execution lease",
+                message: String::from("retained observation workspace owner was already lost"),
+            });
+        }
         if self.terminal {
             return Ok(());
         }
@@ -327,6 +337,7 @@ where
             owner.quarantine();
         }
         state.lease_active = false;
+        self.poisoned = true;
         self.terminal = true;
     }
 }

@@ -1,7 +1,7 @@
 schema = "crucible.scenario.v9"
 
 [scenario]
-id = "blake3:3bbf19d1234f676747150122f2a2ea169c9ee84bb1f189416353acb06ecbb1ba"
+id = "blake3:a545f937652caf913b5432fa78d03e2536c1abc1958395f79992f62f07fe18f3"
 seed = "0x2e0e000000000000000000000000000000000000000000000000000000000000"
 app_random_draw_cap = 0
 selectable_declarations_per_node = 4096

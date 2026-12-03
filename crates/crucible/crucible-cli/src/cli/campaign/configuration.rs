@@ -69,7 +69,7 @@ pub(super) fn compile_campaign_configuration(
     let schedule_body = schedule.to_compact_binary();
     if schedule_body != supplied_schedule {
         return Err(usage_error(
-            "campaign configuration schedule is not canonical current-schema Schedule V4",
+            "campaign configuration schedule is not canonical current-schema Schedule V5",
         ));
     }
 
@@ -204,10 +204,11 @@ mod tests {
     }
 
     fn nonempty_schedule() -> Schedule {
-        Schedule::from_decisions([Decision::RngDraw(RngDecision {
-            stream: RngStreamId::from_name("campaign-authoring"),
-            value: 7,
-        })])
+        Schedule::from_decisions([Decision::RngDraw(RngDecision::ordinal(
+            RngStreamId::from_name("campaign-authoring"),
+            0,
+            7,
+        ))])
     }
 
     #[test]

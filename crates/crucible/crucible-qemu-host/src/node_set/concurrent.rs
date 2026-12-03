@@ -215,12 +215,28 @@ impl ConcurrentSimulationBackend for QemuNodeSet {
                 });
             }
         }
+        // Fail closed when multiple runs own installed block or 9p fault
+        // coordinators, which may share mutex-guarded runtime, cursor, journal,
+        // or cross-node block-device state across nodes.
+        let coordinated_runs = runs
+            .iter()
+            .filter(|run| {
+                self.nodes
+                    .get(run.node())
+                    .is_some_and(crate::QemuNode::has_fault_coordinator)
+            })
+            .count();
+        let effective_workers = if runs.len() > 1 && max_host_workers > 1 && coordinated_runs > 1 {
+            1
+        } else {
+            max_host_workers
+        };
         self.arm_concurrent_fault_event_staging(&runs)?;
 
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let mut outcomes = Vec::with_capacity(runs.len());
-        for batch in runs.chunks(max_host_workers) {
+        for batch in runs.chunks(effective_workers) {
             let mut owned = Vec::with_capacity(batch.len());
             for run in batch {
                 let backend =
@@ -232,7 +248,8 @@ impl ConcurrentSimulationBackend for QemuNodeSet {
                                 run.node().name
                             ),
                         })?;
-                owned.push((run.clone(), backend));
+                let parked_marker = self.parked_campaign_markers.remove(run.node());
+                owned.push((run.clone(), backend, parked_marker));
             }
 
             let active = Arc::clone(&active);
@@ -240,12 +257,16 @@ impl ConcurrentSimulationBackend for QemuNodeSet {
             let completed = thread::scope(|scope| {
                 owned
                     .into_iter()
-                    .map(|(run, backend)| {
+                    .map(|(run, backend, parked_marker)| {
                         let active = Arc::clone(&active);
                         let peak = Arc::clone(&peak);
                         scope.spawn(move || {
                             let mut one = QemuNodeSet::new();
                             one.nodes.insert(run.node().clone(), backend);
+                            if let Some(parked_marker) = parked_marker {
+                                one.parked_campaign_markers
+                                    .insert(run.node().clone(), parked_marker);
+                            }
                             let operation = catch_unwind(AssertUnwindSafe(|| {
                                 let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
                                 peak.fetch_max(concurrent, Ordering::SeqCst);
@@ -337,7 +358,7 @@ impl ConcurrentSimulationBackend for QemuNodeSet {
         }
         self.last_host_parallelism = Some(QemuHostParallelismEvidence {
             requested_runs: outcomes.len(),
-            maximum_workers: max_host_workers,
+            maximum_workers: effective_workers,
             realized_parallelism: peak.load(Ordering::SeqCst),
             commit_order: runs.into_iter().map(|run| run.node().clone()).collect(),
         });
