@@ -1,0 +1,33 @@
+{
+ "old": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "a",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+     }
+    }
+   },
+   {
+    "name": "a",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 1,
+     "content": {
+      "inline": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+     }
+    }
+   }
+  ]
+ },
+ "new": {
+  "type": "dir",
+  "entries": []
+ }
+}

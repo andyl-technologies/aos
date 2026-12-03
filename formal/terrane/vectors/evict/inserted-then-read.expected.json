@@ -1,0 +1,6 @@
+{"victims": [{"size": 20, "key": "y"}],
+ "satisfied": true,
+ "probation": [],
+ "main": [{"size": 20, "key": "x", "accessed": false}],
+ "freed": 20,
+ "examined": 2}

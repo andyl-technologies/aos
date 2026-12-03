@@ -1,0 +1,10 @@
+{"staging": [],
+ "sealed": [],
+ "removed":
+ [{"reason": "pendingDelete", "name": "aaaa", "from": "cache"},
+  {"reason": "pendingDelete", "name": "cccc", "from": "cache"}],
+ "now": 0,
+ "missing": [],
+ "ledger": {"resident": 2, "reserved": 0, "pending": 0},
+ "leases": [],
+ "entries": [{"size": 2, "place": "resident", "key": "bb"}]}

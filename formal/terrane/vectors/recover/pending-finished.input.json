@@ -1,0 +1,25 @@
+{
+  "limit": 10,
+  "grace": 0,
+  "now": 0,
+  "staging": [],
+  "sealed": [],
+  "entries": [
+    {
+      "key": "aaaa",
+      "body": "aaaa",
+      "place": "pending"
+    },
+    {
+      "key": "bb",
+      "body": "bb",
+      "place": "resident"
+    },
+    {
+      "key": "cccc",
+      "body": "cccc",
+      "place": "pending"
+    }
+  ],
+  "leases": []
+}

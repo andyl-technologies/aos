@@ -1,0 +1,8 @@
+{"tree":
+ {"dir":
+  {"link": {"symlink": "bin/tool"},
+   "empty": {"dir": {}},
+   "bin":
+   {"dir": {"tool": {"file": {"text": "#!/bin/sh\n", "executable": true}}}},
+   "a.b": {"file": {"text": "", "executable": false}},
+   "README": {"file": {"text": "hello\n", "executable": false}}}}}

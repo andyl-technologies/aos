@@ -1,0 +1,20 @@
+{"residue": [],
+ "performed": 5,
+ "packs":
+ [["commit-1", "tree-1", "chunk-a", "manifest-b", "chunk-b1", "chunk-b2"],
+  ["chunk-c"],
+  ["commit-2", "tree-2"]],
+ "indexes":
+ [["commit-1", "tree-1", "chunk-a", "manifest-b", "chunk-b1", "chunk-b2"],
+  ["chunk-c"],
+  ["commit-2", "tree-2"]],
+ "head": "commit-2",
+ "effects":
+ [{"op": "putPack", "members": ["chunk-c"]},
+  {"op": "putIndex", "members": ["chunk-c"]},
+  {"op": "putPack", "members": ["commit-2", "tree-2"]},
+  {"op": "putIndex", "members": ["commit-2", "tree-2"]},
+  {"ref": "heads/main",
+   "op": "swapRef",
+   "expect": "commit-1",
+   "commit": "commit-2"}]}

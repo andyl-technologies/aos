@@ -1,0 +1,11 @@
+{
+ "writable": {
+  "lower": "/mnt/a,b:c\\d",
+  "upper": "/up,metacopy=on",
+  "work": "/w:/x"
+ },
+ "image": {
+  "image": "/img:1,2",
+  "sealed": "/sealed\\"
+ }
+}
