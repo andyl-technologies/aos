@@ -1,6 +1,6 @@
 ##! Builds the source-built native boot adoption acceptance harness.
 {
-  mkAosBazelFirstPartyPackage,
+  mkAosBazelPackage,
   gcc-libs,
   openssl,
   sqlite,
@@ -8,7 +8,7 @@
   zlib,
   zstd,
 }:
-mkAosBazelFirstPartyPackage {
+mkAosBazelPackage {
   pname = "aos-boot-configuration-test-driver";
   version = "0";
   platformSupport = {
