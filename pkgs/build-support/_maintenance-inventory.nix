@@ -44,7 +44,6 @@
     "crucible"
     "crucible-controller"
     "crucible-fixtures"
-    "crucible-fleet-store"
     "crucible-guest"
     "crucible-qemu-plugin"
     "crucible-qemu-trace-plugin"
