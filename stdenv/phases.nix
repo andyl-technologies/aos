@@ -1251,6 +1251,11 @@ in rec {
           fi
         fi
 
+        bazel_jobs="''${NIX_BUILD_CORES:-0}"
+        if [ "$bazel_jobs" -le 0 ] 2>/dev/null; then
+          bazel_jobs="$(nproc 2>/dev/null || echo 1)"
+        fi
+
         BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 \
         USER=nix \
         bazel \
@@ -1263,7 +1268,7 @@ in rec {
           build ${bazelTarget} \
           --curses=no \
           --verbose_failures \
-          --jobs $NIX_BUILD_CORES \
+          --jobs "$bazel_jobs" \
           ${flagsStr} \
           ${buildFlagsStr} \
           --incompatible_strict_action_env \
