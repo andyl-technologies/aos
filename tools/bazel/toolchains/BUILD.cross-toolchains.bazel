@@ -2,21 +2,11 @@
 # Cross-compilation toolchains targeting @TARGET_TRIPLE@ from @HOST_TRIPLE@.
 # Execution-platform tools (proc-macros, build scripts, generators) continue to
 # resolve against the native @HOST_TRIPLE@ toolchains declared above.
+# cross/closure.json fingerprints the realized Nix cross-compiler closure via
+# narHash while cc_config_cross_@TARGET_CPU@ uses absolute Nix store paths.
 filegroup(
     name = "cc_inputs_cross_@TARGET_CPU@",
-    srcs = ["cross/closure.json"] + glob([
-        "cross/cc/bin/*",
-        "cross/gcc/bin/*",
-        "cross/gcc/include/**",
-        "cross/gcc/lib/gcc/**",
-        "cross/gcc/libexec/gcc/**",
-        "cross/gcc/@TARGET_TRIPLE@/include/**",
-        "cross/binutils/bin/*",
-        "cross/sysroot/lib/**",
-        "cross/sysroot-dev/include/**",
-        "cross/sysroot-dev/lib/**",
-        "cross/gcc-runtime/lib/**",
-    ], allow_empty = True),
+    srcs = ["cross/closure.json"],
 )
 
 rust_stdlib_filegroup(

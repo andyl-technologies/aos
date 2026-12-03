@@ -18,73 +18,107 @@
   };
   aosBazelModules = import ./modules.nix {inherit pkgs lib;};
   aosBazelToolchains = mkAosBazelToolchains {};
-  aosBazelCrates = mkAosBazelCargoDeps {
-    licenseDomain = "spdx";
-    annotations = {
-      "openssl-sys *" = {
-        link_deps = [
-          "@aos_native//:openssl"
-          "@aos_native//:openssl_crypto"
-        ];
-        build_script_data = [
-          "@aos_native//:openssl_files"
-          "@aos_native//:openssl_crypto_files"
-        ];
-        build_script_tools = [
-          "@aos_native//:openssl/pkg-config"
-          "@aos_native//:openssl_pkg_config_tools"
-        ];
-        build_script_env = {
-          OPENSSL_NO_VENDOR = "1";
-          OPENSSL_STATIC = "0";
-          PKG_CONFIG = "$(execpath @aos_native//:openssl/pkg-config)";
+  aosBazelCrates = let
+    # Constant parallelism settings keep cargo_build_script action cache keys
+    # deterministic across hosts while avoiding rules_rust's NUM_JOBS=1 default
+    # for C/assembly *-sys crates.
+    parallelBuildScriptEnv = {
+      NUM_JOBS = "16";
+      CMAKE_BUILD_PARALLEL_LEVEL = "16";
+    };
+  in
+    mkAosBazelCargoDeps {
+      licenseDomain = "spdx";
+      annotations = {
+        "aws-lc-rs *" = {
+          build_script_env = parallelBuildScriptEnv;
         };
-      };
-      "libsqlite3-sys *" = {
-        link_deps = ["@aos_native//:sqlite"];
-        build_script_data = ["@aos_native//:sqlite_files"];
-        build_script_tools = [
-          "@aos_native//:sqlite/pkg-config"
-          "@aos_native//:sqlite_pkg_config_tools"
-        ];
-        build_script_env = {
-          LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
-          PKG_CONFIG = "$(execpath @aos_native//:sqlite/pkg-config)";
+        "aws-lc-sys *" = {
+          build_script_env = parallelBuildScriptEnv;
         };
-      };
-      "libz-sys *" = {
-        link_deps = ["@aos_native//:zlib"];
-        build_script_data = ["@aos_native//:zlib_files"];
-        build_script_tools = [
-          "@aos_native//:zlib/pkg-config"
-          "@aos_native//:zlib_pkg_config_tools"
-        ];
-        build_script_env = {
-          LIBZ_SYS_STATIC = "0";
-          PKG_CONFIG = "$(execpath @aos_native//:zlib/pkg-config)";
+        "blake3 *" = {
+          build_script_env = parallelBuildScriptEnv;
         };
-      };
-      "zstd-sys *" = {
-        link_deps = ["@aos_native//:zstd"];
-        build_script_data = ["@aos_native//:zstd_files"];
-        build_script_tools = [
-          "@aos_native//:zstd/pkg-config"
-          "@aos_native//:zstd_pkg_config_tools"
-        ];
-        build_script_env = {
-          ZSTD_SYS_USE_PKG_CONFIG = "1";
-          PKG_CONFIG = "$(execpath @aos_native//:zstd/pkg-config)";
+        "libmimalloc-sys *" = {
+          build_script_env = parallelBuildScriptEnv;
         };
-      };
-      "ssh2 *" = {
-        deps = ["@@//crates/bindings/libssh2-sys:libssh2_sys"];
-      };
-      "libgit2-sys *" = {
-        deps = ["@@//crates/bindings/libssh2-sys:libssh2_sys"];
-        build_script_link_deps = ["@@//crates/bindings/libssh2-sys:libssh2_sys"];
+        "lzma-sys *" = {
+          build_script_env = parallelBuildScriptEnv;
+        };
+        "ring *" = {
+          build_script_env = parallelBuildScriptEnv;
+        };
+        "openssl-sys *" = {
+          link_deps = [
+            "@aos_native//:openssl"
+            "@aos_native//:openssl_crypto"
+          ];
+          build_script_data = [
+            "@aos_native//:openssl_files"
+            "@aos_native//:openssl_crypto_files"
+          ];
+          build_script_tools = [
+            "@aos_native//:openssl/pkg-config"
+            "@aos_native//:openssl_pkg_config_tools"
+          ];
+          build_script_env = {
+            OPENSSL_NO_VENDOR = "1";
+            OPENSSL_STATIC = "0";
+            PKG_CONFIG = "$(execpath @aos_native//:openssl/pkg-config)";
+          };
+        };
+        "libsqlite3-sys *" = {
+          link_deps = ["@aos_native//:sqlite"];
+          build_script_data = ["@aos_native//:sqlite_files"];
+          build_script_tools = [
+            "@aos_native//:sqlite/pkg-config"
+            "@aos_native//:sqlite_pkg_config_tools"
+          ];
+          build_script_env =
+            parallelBuildScriptEnv
+            // {
+              LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";
+              PKG_CONFIG = "$(execpath @aos_native//:sqlite/pkg-config)";
+            };
+        };
+        "libz-sys *" = {
+          link_deps = ["@aos_native//:zlib"];
+          build_script_data = ["@aos_native//:zlib_files"];
+          build_script_tools = [
+            "@aos_native//:zlib/pkg-config"
+            "@aos_native//:zlib_pkg_config_tools"
+          ];
+          build_script_env =
+            parallelBuildScriptEnv
+            // {
+              LIBZ_SYS_STATIC = "0";
+              PKG_CONFIG = "$(execpath @aos_native//:zlib/pkg-config)";
+            };
+        };
+        "zstd-sys *" = {
+          link_deps = ["@aos_native//:zstd"];
+          build_script_data = ["@aos_native//:zstd_files"];
+          build_script_tools = [
+            "@aos_native//:zstd/pkg-config"
+            "@aos_native//:zstd_pkg_config_tools"
+          ];
+          build_script_env =
+            parallelBuildScriptEnv
+            // {
+              ZSTD_SYS_USE_PKG_CONFIG = "1";
+              PKG_CONFIG = "$(execpath @aos_native//:zstd/pkg-config)";
+            };
+        };
+        "ssh2 *" = {
+          deps = ["@@//crates/bindings/libssh2-sys:libssh2_sys"];
+        };
+        "libgit2-sys *" = {
+          deps = ["@@//crates/bindings/libssh2-sys:libssh2_sys"];
+          build_script_link_deps = ["@@//crates/bindings/libssh2-sys:libssh2_sys"];
+          build_script_env = parallelBuildScriptEnv;
+        };
       };
     };
-  };
   mkAosBazelNativeLibrariesFor = targetPkgs: let
     builder =
       if targetPkgs.stdenv.isCross

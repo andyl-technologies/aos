@@ -93,6 +93,22 @@ explicit local module/repository overrides, an empty local registry,
 `--sandbox_default_allow_network=false`; under `--nix-sandbox`, Nix already
 isolates the network namespace and Bazel reuses it.
 
+Job concurrency (`--jobs` and `--local_resources=cpu`) defaults dynamically from
+an explicit workspace `jobs` setting, `NIX_BUILD_CORES` (when positive), or all
+available host CPUs (when unset or `0`), while keeping `NIX_BUILD_CORES` out of
+Bazel's sanitized action environment so action cache keys stay identical across
+hosts and sandboxes. Local memory resources scale with host RAM
+(`--local_resources=memory=HOST_RAM*.75`), the JVM heap scales with host RAM,
+sandbox cleanup scales with `--experimental_sandbox_async_tree_delete_idle_threads=auto`,
+and Rust builds enable `rules_rust` pipelined compilation
+(`--@rules_rust//rust/settings:pipelined_compilation=true`). Native and cross
+C/C++ toolchains stage only their `closure.json` reference manifests into
+`cc_inputs` (since tool and header paths point to immutable Nix store entries),
+avoiding thousands of redundant symlinks per action sandbox, and heavy
+C/assembly `*-sys` `cargo_build_script` targets receive constant `NUM_JOBS` and
+`CMAKE_BUILD_PARALLEL_LEVEL` annotations so they compile in parallel without
+making action cache keys host-dependent.
+
 - **Plain `nix build` and `--release`**: run strictly offline in a private
   `$TMPDIR` output base with no shared cache and no remote endpoints.
 - **`aos-dev build`**: mounts `/aos-build-cache/bazel` (and, when a local REAPI

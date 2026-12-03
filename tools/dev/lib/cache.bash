@@ -337,7 +337,7 @@ aos_dev_cache_bazel_remote_command() {
   case $subcommand in
     start)
       local enable_exec=false
-      local jobs=4
+      local jobs=""
       local max_size_gib=""
       while (( $# > 0 )); do
         case $1 in
@@ -367,8 +367,8 @@ aos_dev_cache_bazel_remote_command() {
       local -a daemon_args=(
         --socket "$socket"
         --cache-dir "$aos_dev_cache_dir/bazel-reapi"
-        --jobs "$jobs"
       )
+      [[ -z $jobs ]] || daemon_args+=(--jobs "$jobs")
       [[ $enable_exec != true ]] || daemon_args+=(--enable-execution)
       [[ -z $max_size_gib ]] || daemon_args+=(--max-size-gib "$max_size_gib")
 
