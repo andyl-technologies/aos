@@ -34,6 +34,7 @@ pub mod exact_checkpoint;
 pub mod example_corpus;
 mod local_backend;
 pub mod model;
+pub mod node_contract;
 pub mod node_time;
 pub mod scheduler;
 #[cfg(feature = "test-double")]
@@ -198,6 +199,11 @@ pub use model::{
     app_random_branch_decisions, bake, instantiate, lint_guidance_determinism_source,
     materialize_search_plans, preemption_branch_choices, reduce, try_step,
     validate_preemption_branch_schedule,
+};
+pub use node_contract::{
+    BarrierState, NodeCapabilities, NodeCheckpoint, NodeContractError, NodeStepOutcome,
+    SimulationNode, WorldActivationBarrier, WorldActivationFailure, WorldActivationReceipt,
+    WorldTimingSummary,
 };
 pub use node_time::NodeTimeMapping;
 #[cfg(feature = "test-double")]
