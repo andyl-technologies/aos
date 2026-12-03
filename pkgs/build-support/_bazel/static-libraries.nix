@@ -2,17 +2,26 @@
 {
   pkgs,
   lib,
-}: {libraries}: let
-  platform = pkgs.stdenv.hostPlatform;
-  imports = pkgs.mkAosBazelNativeLibraries {inherit libraries;};
-  glibc = pkgs.stdenv.glibc;
-  gcc = pkgs.stdenv.gcc;
-  cc = pkgs.stdenv.cc;
+}: {
+  libraries,
+  targetPkgs ? pkgs,
+}: let
+  platform = targetPkgs.stdenv.hostPlatform;
+  imports = pkgs.mkAosBazelNativeLibraries {
+    inherit libraries platform;
+  };
+  glibc = targetPkgs.stdenv.glibc;
+  gcc = targetPkgs.stdenv.gcc;
+  cc = targetPkgs.stdenv.cc;
+  staticSuffix =
+    if targetPkgs.stdenv.isCross
+    then "-${platform.system}"
+    else "";
 in
   assert !pkgs.stdenv.isCross && platform.isLinux;
   assert builtins.all (variant: variant.linkage or "shared" == "static") (builtins.attrValues libraries);
     pkgs.mkDerivation {
-      pname = "aos-bazel-static-libraries";
+      pname = "aos-bazel-static-libraries${staticSuffix}";
       version = "1";
       src = null;
       sharedBuildCache = false;
@@ -40,9 +49,15 @@ in
               ln -s "$archive" "$out/static/lib/''${archive##*/}"
             done
 
-            # GCC's shared-runtime build installs the unwinder as libgcc_s.a.
-            # Rust's crt-static link requests that same archive as libgcc_eh.a.
-            unwinder="$(dirname "$(${cc}/bin/cc -print-libgcc-file-name)")/libgcc_s.a"
+            # GCC's native shared-runtime build installs the unwinder as
+            # libgcc_s.a, while cross GCC installs libgcc_eh.a directly.
+            # Rust's crt-static link always requests libgcc_eh.a.
+            libgcc_dir="$(dirname "$(${cc}/bin/cc -print-libgcc-file-name)")"
+            if [ -f "$libgcc_dir/libgcc_eh.a" ]; then
+              unwinder="$libgcc_dir/libgcc_eh.a"
+            else
+              unwinder="$libgcc_dir/libgcc_s.a"
+            fi
             test -f "$unwinder"
             ln -s "$unwinder" "$out/static/lib/libgcc_eh.a"
 

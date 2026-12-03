@@ -144,37 +144,47 @@
       };
     };
   aosBazelNativeLibraries = mkAosBazelNativeLibrariesFor pkgs;
-  aosBazelStaticLibraries = mkAosBazelStaticLibraries {
-    libraries = {
-      sqlite = {
-        package = pkgs.sqliteStatic;
-        linkage = "static";
-        libraryFile = "lib/libsqlite3.a";
-        pkgConfigFiles = ["lib/pkgconfig/sqlite3.pc"];
-      };
-      zstd = {
-        package = pkgs.zstd;
-        linkage = "static";
-        libraryFile = "lib/libzstd.a";
-        pkgConfigFiles = ["lib/pkgconfig/libzstd.pc"];
+  mkAosBazelStaticLibrariesFor = targetPkgs: let
+    builder =
+      if targetPkgs.stdenv.isCross
+      then pkgs.buildPackages.mkAosBazelStaticLibraries
+      else mkAosBazelStaticLibraries;
+  in
+    builder {
+      inherit targetPkgs;
+      libraries = {
+        sqlite = {
+          package = targetPkgs.sqliteStatic;
+          linkage = "static";
+          libraryFile = "lib/libsqlite3.a";
+          pkgConfigFiles = ["lib/pkgconfig/sqlite3.pc"];
+        };
+        zstd = {
+          package = targetPkgs.zstd;
+          linkage = "static";
+          libraryFile = "lib/libzstd.a";
+          pkgConfigFiles = ["lib/pkgconfig/libzstd.pc"];
+        };
       };
     };
-  };
+  aosBazelStaticLibraries = mkAosBazelStaticLibrariesFor pkgs;
   aosBazelBpfTools = mkAosBazelBpfTools {};
   mkAosBazelRuntimeTools = {
     runtimePkgs ? pkgs,
     extraEnvFiles ? {},
+    hubConsoleDist ? null,
   }: let
     buildHostPkgs = pkgs.buildPackages;
     defaultEnvFiles = {
       "configuration_image.env" = ''
-        AOS_MKFS_EROFS=${runtimePkgs.erofs-utils}/bin/mkfs.erofs
-        AOS_FSCK_EROFS=${runtimePkgs.erofs-utils}/bin/fsck.erofs
-        AOS_MOUNT=${runtimePkgs.util-linux}/bin/mount
-        AOS_UMOUNT=${runtimePkgs.util-linux}/bin/umount
+        AOS_MKFS_EROFS=${buildHostPkgs.erofs-utils}/bin/mkfs.erofs
+        AOS_FSCK_EROFS=${buildHostPkgs.erofs-utils}/bin/fsck.erofs
+        AOS_MOUNT=${buildHostPkgs.util-linux}/bin/mount
+        AOS_UMOUNT=${buildHostPkgs.util-linux}/bin/umount
         AOS_PACKAGE_RUNTIME=/run/aos/aos-package-runtime
       '';
       "configuration_provider.env" = "";
+      "crucible_plugin.env" = "";
       "nftables.env" = "";
       "zfs.env" = "";
     };
@@ -191,15 +201,53 @@
       )
       envFiles);
     exportedEnvFiles = builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") (builtins.attrNames envFiles));
+    hubConsoleAssets = [
+      "hub-console/hub-console.js"
+      "hub-console/hub-console_bg.wasm"
+      "hub-console/hub-console.css"
+    ];
+    stageHubConsole = lib.optionalString (hubConsoleDist != null) ''
+      mkdir -p "$out/hub-console"
+      ln -s ${hubConsoleDist}/hub-console.js "$out/hub-console/hub-console.js"
+      ln -s ${hubConsoleDist}/hub-console_bg.wasm "$out/hub-console/hub-console_bg.wasm"
+      ln -s ${hubConsoleDist}/hub-console.css "$out/hub-console/hub-console.css"
+    '';
+    hubConsoleEnvBzl =
+      if hubConsoleDist != null
+      then ''
+        HUB_CONSOLE_BUILD_SCRIPT_DATA = [
+            "@aos_runtime_tools//:hub-console/hub-console.js",
+            "@aos_runtime_tools//:hub-console/hub-console_bg.wasm",
+            "@aos_runtime_tools//:hub-console/hub-console.css",
+        ]
+        HUB_CONSOLE_BUILD_SCRIPT_ENV = {
+            "AOS_HUB_CONSOLE_JS": "$(execpath @aos_runtime_tools//:hub-console/hub-console.js)",
+            "AOS_HUB_CONSOLE_WASM": "$(execpath @aos_runtime_tools//:hub-console/hub-console_bg.wasm)",
+            "AOS_HUB_CONSOLE_CSS": "$(execpath @aos_runtime_tools//:hub-console/hub-console.css)",
+        }
+      ''
+      else ''
+        HUB_CONSOLE_BUILD_SCRIPT_DATA = []
+        HUB_CONSOLE_BUILD_SCRIPT_ENV = {}
+      '';
+    exportedHubConsoleFiles = lib.optionalString (hubConsoleDist != null) (
+      builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") hubConsoleAssets)
+    );
+    hubConsoleFilegroupSrcs =
+      if hubConsoleDist != null
+      then builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") hubConsoleAssets)
+      else "";
   in
     buildHostPkgs.runCommand "aos-bazel-runtime-tools" {} ''
       mkdir -p "$out/bin"
       ln -s ${buildHostPkgs.protobuf}/bin/protoc "$out/bin/protoc"
       ${writeEnvFiles}
+      ${stageHubConsole}
       cat > "$out/tools.bzl" <<'BZL'
       NIX_STORE = "${buildHostPkgs.nix}/bin/nix-store"
       SSL_CERT_FILE = "${buildHostPkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt"
       TEST_TOOLS_PATH = "${buildHostPkgs.nix}/bin:${buildHostPkgs.git-minimal}/bin:${buildHostPkgs.openssh}/bin:${buildHostPkgs.zstd}/bin:${buildHostPkgs.bash}/bin:${buildHostPkgs.coreutils}/bin:${buildHostPkgs.findutils}/bin:${buildHostPkgs.grep}/bin:${buildHostPkgs.sed}/bin:${buildHostPkgs.procps-ng}/bin"
+      ${hubConsoleEnvBzl}
       BZL
       cat > "$out/BUILD.bazel" <<'BUILD'
       exports_files(
@@ -207,6 +255,15 @@
               "bin/protoc",
               "tools.bzl",
       ${exportedEnvFiles}
+      ${exportedHubConsoleFiles}
+          ],
+          visibility = ["//visibility:public"],
+      )
+
+      filegroup(
+          name = "hub_console_assets",
+          srcs = [
+      ${hubConsoleFilegroupSrcs}
           ],
           visibility = ["//visibility:public"],
       )
@@ -276,6 +333,7 @@
         };
         aos_native = mkAosBazelNativeLibrariesFor pkgs;
         aos_runtime_tools = mkAosBazelRuntimeTools {runtimePkgs = pkgs;};
+        aos_static = mkAosBazelStaticLibrariesFor pkgs;
       }
     else null;
   mkAosBazelWorkspace = import ./workspace.nix {

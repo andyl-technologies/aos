@@ -60,6 +60,67 @@ rust_library(
 )
 
 rust_library(
+    name = "aos_hub_db_postgres",
+    crate_name = "aos_hub_db",
+    crate_features = ["postgres"],
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model",
+    ],
+)
+
+rust_library(
+    name = "aos_hub_db_do_e2e",
+    crate_name = "aos_hub_db",
+    crate_features = ["do-e2e-test-support"],
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model",
+    ],
+)
+
+rust_library(
+    name = "aos_hub_db_query_timing",
+    crate_name = "aos_hub_db",
+    crate_features = ["query-timing"],
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model",
+    ],
+)
+
+rust_library(
+    name = "aos_hub_db_all_dialects",
+    testonly = True,
+    crate_name = "aos_hub_db",
+    crate_features = [
+        "postgres",
+        "mysql",
+        "do-e2e-test-support",
+    ],
+    srcs = glob(["src/**/*.rs"]),
+    compile_data = SQL_FILES,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = COMMON_DEPS + [
+        "//crates/hub/aos-hub-model:aos_hub_model",
+    ],
+)
+
+rust_library(
     name = "aos_hub_db_test_fixtures",
     testonly = True,
     crate_name = "aos_hub_db",
