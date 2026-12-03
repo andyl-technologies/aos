@@ -343,6 +343,101 @@ fn logical_envelope_preserves_context_phase_and_closed_projection() {
 }
 
 #[test]
+fn inline_logical_and_public_batch_envelopes_preserve_closed_bounds() {
+    use aos_hub_api::direct_upload::*;
+    let body = b"ref: refs/heads/main\n";
+    let intent = DirectUploadIntent {
+        version: 1,
+        client_operation_id: "d".repeat(64),
+        target: DirectUploadTarget::PublicationObject {
+            publication_id: "1".repeat(32),
+            surface_object_id: WireInteger::new(1),
+            path: "HEAD".into(),
+        },
+        expected_sha256: files::digest(body),
+        byte_size: WireInteger::new(body.len() as u64),
+        part_size: WireInteger::new(8 * 1024 * 1024),
+        dependency_phase: DirectDependencyPhase::Visibility,
+        transfer_mode: DirectTransferMode::DirectRequired,
+    };
+    let batch = DirectInlineBatch {
+        operation_id: "a".repeat(64),
+        items: vec![DirectInlineObject::new(intent.clone(), body).unwrap()],
+    };
+    let public_request = encode_direct_inline_control(&batch).unwrap();
+    let public_reply = encode_direct_inline_control(&DirectUploadResponse {
+        operation_id: batch.operation_id.clone(),
+        sessions: Vec::new(),
+        grants: Vec::new(),
+        errors: vec![DirectItemError {
+            item_id: intent.client_operation_id.clone(),
+            code: DirectItemErrorCode::StagedRequired,
+        }],
+    })
+    .unwrap();
+    let public_capture = capture(
+        DIRECT_INLINE_PUBLIC_PATH,
+        &public_request,
+        &public_reply,
+        "inline-public",
+    );
+    assert_eq!(
+        public_rpc::classify(&public_capture, &public_request, &public_reply).unwrap(),
+        "public_protojson_control_metadata"
+    );
+
+    let context = DirectRequestContext {
+        deployment_id: "deployment".into(),
+        executor_public_origin: "https://executor.example.test".into(),
+        public_authority: "hub.example.test".into(),
+        foreground: DirectForegroundBudget {
+            invocation_id: "a".repeat(64),
+            issued_at: WireInteger::new(100),
+            expires_at: WireInteger::new(130),
+        },
+        request_nonce: "b".repeat(64),
+        request_body_sha256: files::digest(&public_request),
+        public_method: "POST".into(),
+        public_path: DIRECT_INLINE_PUBLIC_PATH.into(),
+        issued_at: WireInteger::new(100),
+        expires_at: WireInteger::new(130),
+    };
+    let auth_request = encode_direct_inline_control(&DirectInlineRequestEnvelope {
+        context: context.clone(),
+        request: DirectInlineLogicalRequest::Authorize {
+            intents: vec![intent.clone()],
+        },
+    })
+    .unwrap();
+    let auth_reply = encode_direct_inline_control(&DirectInlineReplyEnvelope {
+        context: context.clone(),
+        reply: DirectInlineLogicalReply {
+            admissions: Vec::new(),
+            permissions: Vec::new(),
+            sessions: Vec::new(),
+            errors: vec![DirectItemError {
+                item_id: intent.client_operation_id.clone(),
+                code: DirectItemErrorCode::Unavailable,
+            }],
+        },
+    })
+    .unwrap();
+    let mut selected = capture(
+        DIRECT_INLINE_PUBLIC_PATH,
+        &auth_request,
+        &auth_reply,
+        "inline-logical",
+    );
+    selected.phase = Some("inline-authorize".into());
+    assert_eq!(
+        logical::classify(&selected, &auth_request, &auth_reply).unwrap(),
+        context.request_body_sha256
+    );
+    selected.phase = Some("inline-commit".into());
+    assert!(logical::classify(&selected, &auth_request, &auth_reply).is_err());
+}
+
+#[test]
 fn exact_shell_matches_current_assets_and_rejects_escape_or_trailing_substitution() {
     let mut shell = browser::TEMPLATE.to_owned();
     for (name, value) in [

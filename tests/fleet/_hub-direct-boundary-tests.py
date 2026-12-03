@@ -21,7 +21,10 @@ boundary = load("boundary_observer", "_hub-direct-boundary.py")
 for name in ("_direct_runtime_closed_json", "_direct_runtime_integer", "_direct_runtime_original"):
     setattr(boundary, name, getattr(runtime, name))
 boundary.DIRECT_CONTROL_BODY_LIMIT = 256 * 1024
-boundary.DIRECT_NATIVE_PHASES = {"admission", "authorize", "commit", "abort-report"}
+boundary.DIRECT_NATIVE_PHASES = {
+    "admission", "authorize", "commit", "abort-report",
+    "inline-authorize", "inline-commit",
+}
 boundary.retain_direct_flow = lambda *_: None
 
 
@@ -136,6 +139,73 @@ class BoundaryEvidenceRefusals(unittest.TestCase):
         ambiguous = boundary.join_direct_native_control_bodies({"bodies": [capture]}, events + [changed])
         self.assertEqual(ambiguous["joined"], [])
         self.assertEqual(ambiguous["unresolvedDirectRequestIds"], [capture["requestId"]])
+
+    def test_inline_visibility_uses_worker_final_put_and_inline_control_joins(self):
+        corpus = {"large_objects": [{"path": f"web/direct-content/object-{number}.bin",
+            "byte_size": size, "sha256": str(number + 1) * 64}
+            for number, size in enumerate((20, 30, 40))], "metadata_objects": 2}
+        originals, rows = [], []
+        for number, item in enumerate(corpus["large_objects"]):
+            stage = f"/synthetic/stage/{number}"
+            originals.append({"objectPathSha256": hashlib.sha256(item["path"].encode()).hexdigest(),
+                "byteSize": str(item["byte_size"]), "expectedSha256": item["sha256"],
+                "dependencyPhase": "content", "deliveryPath": "staged",
+                "sessionDigest": f"{number + 1:064x}", "originalDigest": f"{number + 7:064x}",
+                "placementDigest": "b" * 64, "publicationId": ("c" if number != 2 else "d") * 32,
+                "stagePathSha256": hashlib.sha256(stage.encode()).hexdigest(),
+                "finalPathSha256": f"{number + 13:064x}"})
+            for caller, method in (("10.0.0.1", "PUT"), ("10.0.0.2", "GET")):
+                rows.append({"method": method, "operation": "object", "caller": caller,
+                    "path": stage, "status": "200", "request_http_bytes": "200",
+                    "request_body_bytes": str(item["byte_size"] if method == "PUT" else 0),
+                    "transfer_encoding": "", "response_http_bytes": "200",
+                    "response_body_bytes": str(item["byte_size"] if method == "GET" else 0),
+                    "etag": "", "content_md5": "", "elapsed_seconds": "10.000"})
+        for index, (path, size) in enumerate((
+                ("web/packages/direct-qualification-00000.json", 5),
+                ("web/packages/direct-qualification-00001.json", 6),
+                ("HEAD", 4)), 10):
+            final = f"/synthetic/final/{index}"
+            originals.append({"objectPathSha256": hashlib.sha256(path.encode()).hexdigest(),
+                "byteSize": str(size), "expectedSha256": "9" * 64,
+                "dependencyPhase": "visibility", "deliveryPath": "inline",
+                "sessionDigest": f"{index:064x}", "originalDigest": f"{index + 100:064x}",
+                "placementDigest": "b" * 64, "publicationId": "c" * 32,
+                "stagePathSha256": None,
+                "finalPathSha256": hashlib.sha256(final.encode()).hexdigest()})
+            rows.append({"method": "PUT", "operation": "object", "caller": "10.0.0.2",
+                "path": final, "status": "200", "request_http_bytes": "200",
+                "request_body_bytes": str(size), "transfer_encoding": "",
+                "response_http_bytes": "100", "response_body_bytes": "0",
+                "etag": "", "content_md5": "", "elapsed_seconds": "0.010"})
+        callers = {"client": "10.0.0.1", "worker": "10.0.0.2", "native": "10.0.0.3", "provider": "127.0.0.1"}
+        receipts = boundary.provider_boundary_observations("\n".join(json.dumps(row) for row in rows), callers)
+        mapping = {"originals": originals}
+        classified = boundary.classify_direct_provider_object_receipts(receipts, mapping)
+        interval = {"clock": "controller_monotonic", "startedNanoseconds": "1000000000",
+            "finishedNanoseconds": "3000000000", "elapsedNanoseconds": "2000000000"}
+        result = boundary.summarize_direct_provider_throughput(receipts, classified, mapping, corpus, interval)
+        self.assertEqual(result["classes"]["metadata"]["positiveClientUploadBytes"], 0)
+        self.assertEqual(result["classes"]["metadata"]["positiveWorkerInlineUploadBytes"], 11)
+        self.assertEqual(result["classes"]["metadata"]["workerInlineUploadBytesPerSecond"], 5.5)
+
+        inline_session = {"sessionDigest": f"{10:064x}", "originalDigest": f"{110:064x}"}
+        offer, finish = models.event("control_request"), models.event("control_reply")
+        control = {"requestDigest": "a" * 64, "publicBodyDigest": "b" * 64,
+            "signedBodyDigest": "c" * 64, "replyBodyDigest": None, "step": "inline_commit",
+            "sessions": [inline_session]}
+        for value in (offer, finish):
+            value.update(scope="native_control", object=None, control=copy.deepcopy(control))
+        offer["bytes"] = "71"
+        finish.update(bytes="83", outcome="positive")
+        finish["control"]["replyBodyDigest"] = "d" * 64
+        capture = {"requestId": "e" * 32, "phase": "inline-commit", "status": 200,
+            "responseContentEncoding": "", "bodies": {
+                "request": {"sha256": "c" * 64, "byteSize": 71},
+                "response": {"sha256": "d" * 64, "byteSize": 83}}}
+        joined = boundary.join_direct_native_control_bodies({"bodies": [capture]}, [offer, finish])
+        self.assertEqual(len(joined["joined"]), 1)
+        self.assertEqual(joined["unresolvedDirectRequestIds"], [])
 
     def test_multipart_listing_is_control_and_an_unknown_caller_cannot_supply_zero(self):
         raw = {"method": "GET", "operation": "multipart_session", "caller": "10.0.0.2",

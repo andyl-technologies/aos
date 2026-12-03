@@ -218,6 +218,15 @@ def join_direct_native_control_bodies(body_receipts, events):
     requests, replies = collections.defaultdict(list), collections.defaultdict(list)
     production = {_direct_runtime_original(event["object"])[:2] for event in events
         if event["scope"] == "production_queue"}
+    inline_committed = {
+        (session["sessionDigest"], session["originalDigest"])
+        for event in events
+        if event["scope"] == "native_control"
+        and event["kind"] == "control_reply"
+        and event["outcome"] == "positive"
+        and event["control"]["step"] == "inline_commit"
+        for session in event["control"]["sessions"]
+    }
     for event in events:
         if event["kind"] == "control_request":
             requests[event["control"]["signedBodyDigest"]].append(event)
@@ -250,12 +259,14 @@ def join_direct_native_control_bodies(body_receipts, events):
             unresolved.append(capture["requestId"])
             continue
         offer, finish = pairs[0]
+        step = offer["control"]["step"]
         sessions = finish["control"]["sessions"] or offer["control"]["sessions"]
         originals = {(session["sessionDigest"], session["originalDigest"]) for session in sessions}
-        if not originals or not originals <= production:
+        allowed_originals = inline_committed if step in {"inline_authorize", "inline_commit"} else production
+        if not originals or not originals <= allowed_originals:
             unresolved.append(capture["requestId"])
             continue
-        joined.append({"requestId": capture["requestId"], "step": offer["control"]["step"],
+        joined.append({"requestId": capture["requestId"], "step": step,
             "publicRequestSha256": offer["control"]["publicBodyDigest"],
             "requestSha256": request["sha256"], "replySha256": reply["sha256"],
             "requestBytes": request["byteSize"], "replyBytes": reply["byteSize"],
@@ -283,11 +294,24 @@ def capture_direct_native_originals(native, tools, publications):
         root = Path('/var/lib/hybrid-native-observations/originals')
         root.mkdir(mode=0o700, exist_ok=False)
         path = root / 'admissions.jsonl'
-        query = "BEGIN TRANSACTION READ ONLY; SELECT json_build_object('sessionId', session_id, "
-        query += "'publicationId', publication_id, 'state', state, 'admission', admission_json::json)::text "
-        query += "FROM direct_upload_sessions WHERE deployment_id = '" + selected['deploymentId'] + "' "
-        query += "AND publication_id IN (" + ','.join("'" + value + "'" for value in selected['publicationIds'])
-        query += ") ORDER BY session_id; COMMIT;"
+        publications_sql = ','.join("'" + value + "'" for value in selected['publicationIds'])
+        deployment_sql = "'" + selected['deploymentId'] + "'"
+        query = (
+            "BEGIN TRANSACTION READ ONLY; "
+            "SELECT row_json FROM ("
+            "SELECT session_id, json_build_object('sessionId', session_id, "
+            "'publicationId', publication_id, 'state', state, 'deliveryPath', 'staged', "
+            "'admission', admission_json::json)::text AS row_json "
+            "FROM direct_upload_sessions WHERE deployment_id = " + deployment_sql + " "
+            "AND publication_id IN (" + publications_sql + ") "
+            "UNION ALL "
+            "SELECT session_id, json_build_object('sessionId', session_id, "
+            "'publicationId', publication_id, 'state', state, 'deliveryPath', 'inline', "
+            "'admission', admission_json::json)::text AS row_json "
+            "FROM direct_inline_objects WHERE deployment_id = " + deployment_sql + " "
+            "AND publication_id IN (" + publications_sql + ")"
+            ") AS combined ORDER BY session_id; COMMIT;"
+        )
         environment = dict(os.environ)
         descriptor = os.open(selected['databaseUrlFile'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, 'rb') as database_file:
@@ -350,20 +374,37 @@ def direct_provider_original_mapping(path, publications, bucket, events):
     production = {_direct_runtime_original(event["object"]) for event in events
         if event["scope"] == "production_queue"}
     production_coordinates = {event[:4] + event[5:] for event in production}
+    inline_committed = {
+        (session["sessionDigest"], session["originalDigest"])
+        for event in events
+        if event["scope"] == "native_control"
+        and event["kind"] == "control_reply"
+        and event["outcome"] == "positive"
+        and event["control"]["step"] == "inline_commit"
+        for session in event["control"]["sessions"]
+    }
     mappings, found = [], set()
     with path.open() as source:
         for line in source:
             if len(line.encode()) > DIRECT_CONTROL_BODY_LIMIT:
                 raise ValueError("retained admission exceeded its production codec bound")
             row = _direct_runtime_closed_json(line)
-            if set(row) != {"sessionId", "publicationId", "state", "admission"} or row["state"] != "committed":
+            if (set(row) not in (
+                    {"sessionId", "publicationId", "state", "admission"},
+                    {"sessionId", "publicationId", "state", "deliveryPath", "admission"},
+                ) or row["state"] != "committed"):
                 raise ValueError("retained actual SQL original is incomplete or changed")
+            delivery_path = row.get("deliveryPath", "staged")
+            if delivery_path not in {"staged", "inline"}:
+                raise ValueError("retained actual SQL original has an unsupported delivery path")
             admission = row["admission"]
             target, intent = admission["intent"]["target"], admission["intent"]
             if (target["kind"] != "publication_object" or target["publicationId"] != row["publicationId"]
                     or admission["sessionId"] != row["sessionId"]):
                 raise ValueError("retained admission differs from the actual publication owner")
             key = (row["publicationId"], target["path"])
+            if key in found:
+                raise ValueError("duplicate retained original for one publication object")
             actual = expected.get(key)
             if (actual is None or intent["expectedSha256"] != actual["sha256"]
                     or int(intent["byteSize"]) != int(actual["byte_size"])):
@@ -375,21 +416,31 @@ def direct_provider_original_mapping(path, publications, bucket, events):
                 placement_id = int(placement["placementId"])
                 if placement_id < 1:
                     raise ValueError("retained placement identity is invalid")
-                stage = placement["stagingPrefix"] + "/" + session + "/" + str(placement_id) + "/payload"
                 final = placement["finalKey"]
                 placement_digest = hashlib.sha256(str(placement_id).encode()).hexdigest()
-                if (session, original, client_operation, placement_digest,
-                        intent["dependencyPhase"], intent["byteSize"]) not in production_coordinates:
-                    raise ValueError("retained provider original lacks genuine production queue evidence")
+                if delivery_path == "inline":
+                    if (intent["dependencyPhase"] != "visibility"
+                            or (session, original) not in inline_committed):
+                        raise ValueError("retained inline original lacks genuine committed inline control evidence")
+                    stage_path_sha = None
+                    derivation = "retained placement.final_key for committed inline Visibility pointer"
+                else:
+                    stage = placement["stagingPrefix"] + "/" + session + "/" + str(placement_id) + "/payload"
+                    if (session, original, client_operation, placement_digest,
+                            intent["dependencyPhase"], intent["byteSize"]) not in production_coordinates:
+                        raise ValueError("retained provider original lacks genuine production queue evidence")
+                    stage_path_sha = hashlib.sha256(("/" + bucket + "/" + stage).encode()).hexdigest()
+                    derivation = "actual core direct_staging_key and retained placement.final_key"
                 mappings.append({"sessionDigest": session, "originalDigest": original,
                     "clientOperationDigest": client_operation,
                     "publicationId": row["publicationId"], "objectPathSha256": hashlib.sha256(target["path"].encode()).hexdigest(),
                     "placementId": str(placement_id), "dependencyPhase": intent["dependencyPhase"],
+                    "deliveryPath": delivery_path,
                     "placementDigest": placement_digest,
                     "expectedSha256": intent["expectedSha256"], "byteSize": intent["byteSize"],
-                    "stagePathSha256": hashlib.sha256(("/" + bucket + "/" + stage).encode()).hexdigest(),
+                    "stagePathSha256": stage_path_sha,
                     "finalPathSha256": hashlib.sha256(("/" + bucket + "/" + final).encode()).hexdigest(),
-                    "physicalKeyDerivation": "actual core direct_staging_key and retained placement.final_key"})
+                    "physicalKeyDerivation": derivation})
             found.add(key)
     if found != set(expected):
         raise ValueError("actual retained originals do not cover both complete publications")
@@ -404,7 +455,9 @@ def classify_direct_provider_object_receipts(boundary, mapping):
     paths = {}
     for original in mapping["originals"]:
         for name in ("stage", "final"):
-            path_digest = original[name + "PathSha256"]
+            path_digest = original.get(name + "PathSha256")
+            if path_digest is None:
+                continue
             item = {**original, "location": name}
             if path_digest in paths and paths[path_digest] != item:
                 raise ValueError("provider path has ambiguous actual original ownership")
@@ -491,8 +544,13 @@ def summarize_direct_provider_throughput(boundary, classification, mapping, corp
         coordinate = (original["sessionDigest"], original["originalDigest"], original["placementDigest"])
         if coordinate in originals:
             raise ValueError("publication throughput original ownership is duplicated")
+        delivery_path = original.get("deliveryPath", "staged")
+        if delivery_path not in {"staged", "inline"}:
+            raise ValueError("publication throughput original has an unsupported delivery path")
+        if delivery_path == "inline" and original["dependencyPhase"] != "visibility":
+            raise ValueError("inline throughput original changed its Visibility dependency")
         originals[coordinate] = {"category": category, "byteSize": size,
-            "uploadedBytes": 0, "readBytes": 0}
+            "deliveryPath": delivery_path, "uploadedBytes": 0, "readBytes": 0}
         if category in selected:
             if path in selected[category]:
                 raise ValueError("one source corpus path belongs to multiple throughput originals")
@@ -501,7 +559,8 @@ def summarize_direct_provider_throughput(boundary, classification, mapping, corp
         raise ValueError("publication throughput does not cover the complete source corpus")
 
     classes = {name: {"positiveClientUploadBytes": 0, "positiveWorkerReadBytes": 0,
-        "positiveClientUploadRequests": 0, "positiveWorkerReadRequests": 0}
+        "positiveClientUploadRequests": 0, "positiveWorkerReadRequests": 0,
+        "positiveWorkerInlineUploadBytes": 0, "positiveWorkerInlineUploadRequests": 0}
         for name in ("bulk", "metadata", "signed_surface_other")}
     seen = set()
     for item in classification["classified"]:
@@ -526,6 +585,13 @@ def summarize_direct_provider_throughput(boundary, classification, mapping, corp
             observed["positiveClientUploadBytes"] += transferred
             observed["positiveClientUploadRequests"] += 1
             original["uploadedBytes"] += transferred
+        elif (item["caller"] == "worker" and item["method"] == "PUT"
+                and item["location"] == "final" and original["deliveryPath"] == "inline"):
+            if item["objectTransferBytes"] != receipt["request_body_bytes"]:
+                raise ValueError("publication throughput inline upload differs from actual provider bytes")
+            observed["positiveWorkerInlineUploadBytes"] += transferred
+            observed["positiveWorkerInlineUploadRequests"] += 1
+            original["uploadedBytes"] += transferred
         elif item["caller"] == "worker" and item["method"] == "GET" and item["operation"] == "object":
             if item["objectTransferBytes"] != receipt["response_body_bytes"]:
                 raise ValueError("publication throughput read differs from actual provider bytes")
@@ -534,16 +600,28 @@ def summarize_direct_provider_throughput(boundary, classification, mapping, corp
             original["readBytes"] += transferred
     if seen != set(range(len(boundary["receipts"]))):
         raise ValueError("publication throughput provider receipts are incomplete")
+    has_staged = collections.defaultdict(bool)
+    has_inline = collections.defaultdict(bool)
     for original in originals.values():
-        if (original["uploadedBytes"] < original["byteSize"]
-                or original["readBytes"] < original["byteSize"]):
-            raise ValueError("publication throughput has incomplete positive original byte coverage")
+        if original["deliveryPath"] == "inline":
+            has_inline[original["category"]] = True
+            if original["uploadedBytes"] < original["byteSize"]:
+                raise ValueError("publication throughput has incomplete positive inline original byte coverage")
+        else:
+            has_staged[original["category"]] = True
+            if (original["uploadedBytes"] < original["byteSize"]
+                    or original["readBytes"] < original["byteSize"]):
+                raise ValueError("publication throughput has incomplete positive original byte coverage")
     for category, observed in classes.items():
-        if category != "signed_surface_other" and (
-                observed["positiveClientUploadBytes"] == 0 or observed["positiveWorkerReadBytes"] == 0):
-            raise ValueError("publication throughput has no positive class transfer observations")
+        if category != "signed_surface_other":
+            if has_staged[category] and (
+                    observed["positiveClientUploadBytes"] == 0 or observed["positiveWorkerReadBytes"] == 0):
+                raise ValueError("publication throughput has no positive class transfer observations")
+            if has_inline[category] and observed["positiveWorkerInlineUploadBytes"] == 0:
+                raise ValueError("publication throughput has no positive inline class transfer observations")
         observed["clientUploadBytesPerSecond"] = observed["positiveClientUploadBytes"] * 1_000_000_000 / elapsed
         observed["workerReadBytesPerSecond"] = observed["positiveWorkerReadBytes"] * 1_000_000_000 / elapsed
+        observed["workerInlineUploadBytesPerSecond"] = observed["positiveWorkerInlineUploadBytes"] * 1_000_000_000 / elapsed
     return {"version": 1, "interval": interval, "classes": classes,
         "sourceObjects": {name: len(paths) for name, paths in selected.items()},
         "scope": "actual successful provider transfer bytes divided by one shared loaded interval spanning the retained log window; retries, source preparation, sparse recovery, other signed objects and observer capture overhead included; not unique goodput or per-request service rate"}

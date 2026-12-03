@@ -152,6 +152,39 @@ class RecoveryEvidenceCoverage(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evidence.assert_direct_recovered_activity(*values)
 
+    def test_inline_visibility_recovery_checks_worker_final_put_and_inline_controls(self):
+        known, corpus, recovery, mapping, provider, requests = self.inputs()
+        known.update(acknowledged_bytes=evidence.DIRECT_LARGE_OBJECT_BYTES, provider_successes=1)
+        inline_original = {"sessionDigest": "1" * 64, "originalDigest": "2" * 64,
+            "placementDigest": "3" * 64, "byteSize": "37", "dependencyPhase": "visibility",
+            "deliveryPath": "inline"}
+        mapping["originals"].append(inline_original)
+        provider["classified"].append({**inline_original, "caller": "worker", "method": "PUT",
+            "location": "final", "status": 200, "objectTransferBytes": 37})
+        requests.extend([
+            {"procedure": "/aos.hub.v1.DirectUploadService/PublishInlineBatch",
+             "phase": "inline-authorize", "method": "POST", "status": 200},
+            {"procedure": "/aos.hub.v1.DirectUploadService/PublishInlineBatch",
+             "phase": "inline-commit", "method": "POST", "status": 200},
+        ])
+        result = evidence.assert_direct_recovered_activity(
+            known, corpus, recovery, mapping, provider, requests,
+        )
+        self.assertEqual(result["positiveClientProviderBodyBytes"], 64)
+        self.assertEqual(result["positiveWorkerInlineProviderBodyBytes"], 37)
+
+        missing_inline_put = copy.deepcopy(provider)
+        missing_inline_put["classified"][-1]["objectTransferBytes"] = 36
+        with self.assertRaises(ValueError):
+            evidence.assert_direct_recovered_activity(
+                known, corpus, recovery, mapping, missing_inline_put, requests,
+            )
+        missing_inline_commit = requests[:-1]
+        with self.assertRaises(ValueError):
+            evidence.assert_direct_recovered_activity(
+                known, corpus, recovery, mapping, provider, missing_inline_commit,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -323,6 +323,11 @@ def direct_visibility_rendezvous(worker, tools, cursor, expected_source, timings
             return {"version": 1, "event": event,
                 "capturedChunkSha256": hashlib.sha256(body).hexdigest(), "cursor": dict(cursor),
                 "scope": "actual A Visibility enqueue before B exists; no phase or permission hold"}
+        if (event["scope"] == "native_control" and event["kind"] == "control_request"
+                and event["control"]["step"] in {"inline_authorize", "inline_commit"}):
+            return {"version": 1, "event": event,
+                "capturedChunkSha256": hashlib.sha256(body).hexdigest(), "cursor": dict(cursor),
+                "scope": "actual A inline Visibility control before B exists; no phase or permission hold"}
     return None
 
 

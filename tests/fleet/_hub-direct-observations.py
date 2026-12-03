@@ -12,9 +12,13 @@ import math
 import re
 
 
-DIRECT_NATIVE_PHASES = frozenset(("admission", "authorize", "commit", "abort-report"))
+DIRECT_NATIVE_PHASES = frozenset((
+    "admission", "authorize", "commit", "abort-report",
+    "inline-authorize", "inline-commit",
+))
 LEGACY_UPLOAD_PHASES = frozenset(("preflight", "admit", "complete"))
 DIRECT_CONTROL_BODY_LIMIT = 256 * 1024
+DIRECT_INLINE_CONTROL_BODY_LIMIT = 4 * 1024 * 1024
 LEGACY_ORIGIN_REQUEST_LIMIT = 64 * 1024
 WORKER_CONTROL_REPLY_LIMIT = 8 * 1024 * 1024
 CLIENT_INVENTORY_REPLY_LIMIT = 64 * 1024 * 1024
@@ -128,6 +132,14 @@ def native_control_class(actual):
     return "legacy_control"
 
 
+def direct_control_body_limit(actual):
+    """Return the closed byte limit for one Direct logical control."""
+    if (actual["phase"] in {"inline-authorize", "inline-commit"}
+            or actual["procedure"] == "/aos.hub.v1.DirectUploadService/PublishInlineBatch"):
+        return DIRECT_INLINE_CONTROL_BODY_LIMIT
+    return DIRECT_CONTROL_BODY_LIMIT
+
+
 def summarize_native_control_bytes(observations, object_count):
     """Retain per-procedure/phase totals and both unchanged gate outcomes."""
     if not isinstance(object_count, int) or isinstance(object_count, bool) or object_count <= 0:
@@ -161,12 +173,14 @@ def summarize_native_control_bytes(observations, object_count):
     inventory = [actual for actual in observations if native_control_class(actual) == "publication_inventory_control"]
     documentation = [actual for actual in observations if native_control_class(actual) == "documentation_semantic_control"]
     legacy = [actual for actual in observations if native_control_class(actual) == "legacy_control"]
-    known_direct = [actual["request_body_bytes"] for actual in direct if actual["request_body_bytes"] is not None]
     unknown_direct = sum(actual["request_body_bytes"] is None for actual in direct)
     direct_bounded = (
         bool(direct) and not unknown_direct
-        and max(known_direct) <= DIRECT_CONTROL_BODY_LIMIT
-        and max(actual["response_body_bytes"] for actual in direct) <= DIRECT_CONTROL_BODY_LIMIT
+        and all(
+            actual["request_body_bytes"] <= direct_control_body_limit(actual)
+            and actual["response_body_bytes"] <= direct_control_body_limit(actual)
+            for actual in direct
+        )
     )
     legacy_known = [actual["request_body_bytes"] for actual in legacy if actual["request_body_bytes"] is not None]
     legacy_bounded = (
@@ -188,6 +202,7 @@ def summarize_native_control_bytes(observations, object_count):
         "response_http_bytes": response_http,
         "control_http_bytes_per_original_object": (request_http + response_http) / object_count,
         "direct_body_limit_bytes": DIRECT_CONTROL_BODY_LIMIT,
+        "direct_inline_body_limit_bytes": DIRECT_INLINE_CONTROL_BODY_LIMIT,
         "direct_body_limit_passed": direct_bounded,
         "direct_unknown_request_body_lengths": unknown_direct,
         "publication_inventory_request_body_limit_bytes": DIRECT_CONTROL_BODY_LIMIT,

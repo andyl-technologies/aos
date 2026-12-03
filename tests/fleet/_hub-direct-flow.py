@@ -1003,6 +1003,7 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
         "boundaryProxyLifetimes": proxy_lifetimes,
         "clientAggregate": aggregate, "clientMetricsCoverage": concurrent["metricsCoverage"],
         "metadataFanoutInvocation": metadata_fanout,
+        "inlineBatchFanout": runtime["inline_batch_fanout"],
         "sparseRecovery": concurrent["sparseRecovery"],
         "runtime": runtime, "nativeBoundary": native_summary,
         "baselinePageP95Seconds": baseline_first[94], "loadedPageP95Seconds": loaded_p95,
@@ -1022,7 +1023,13 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
         "scope": "actual External emulator publication; independent hosted qualification remains separate",
     }
     retain_direct_flow("actual-publication-measurements.json", summary)
-    assert metadata_fanout is not None, "full metadata corpus has no successful parallel invocation"
+    has_inline_visibility = any(
+        original.get("deliveryPath") == "inline" for original in original_mapping["originals"]
+    )
+    if has_inline_visibility:
+        assert runtime["inline_batch_fanout"]["peak_concurrent_batches"] >= 2, runtime
+    else:
+        assert metadata_fanout is not None, "full metadata corpus has no successful parallel invocation"
     if concurrent["sparseRecovery"]["terminalCountersUnavailable"]:
         summary["recoveredActivityEvidence"] = assert_direct_recovered_activity(
             aggregate, corpus, concurrent["sparseRecovery"], original_mapping,
@@ -1037,10 +1044,26 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
     assert native_summary["legacy_request_body_limit_passed"], native_summary
     assert native_summary["direct_body_limit_passed"], native_summary
     assert native_summary["publication_inventory_transport_limit_passed"], native_summary
-    assert runtime["production_phase_originals"].get("visibility", 0) >= DIRECT_METADATA_OBJECT_COUNT, runtime
-    assert positive_integrity >= 3 * DIRECT_LARGE_OBJECT_BYTES + corpus["metadata_source_bytes"], runtime
+    assert (
+        runtime["production_phase_originals"].get("visibility", 0)
+        + runtime["inline_committed_originals"]
+        >= DIRECT_METADATA_OBJECT_COUNT
+    ), runtime
+    staged_metadata_bytes = sum(
+        int(original["byteSize"])
+        for original in original_mapping["originals"]
+        if original["dependencyPhase"] == "visibility"
+        and original.get("deliveryPath", "staged") == "staged"
+    )
+    minimum_integrity = 3 * DIRECT_LARGE_OBJECT_BYTES + (
+        staged_metadata_bytes if has_inline_visibility else corpus["metadata_source_bytes"]
+    )
+    assert positive_integrity >= minimum_integrity, runtime
     assert same_registry["samePublicationOverlaps"], same_registry
-    assert runtime["queue_overlap"]["positive_metadata_completions_during_bulk"], runtime
+    assert (
+        runtime["queue_overlap"]["positive_metadata_completions_during_bulk"]
+        or runtime["inline_overlap"]["positive_inline_completions_during_bulk"]
+    ), runtime
     for kind in ("queue_attempts", "production_read_attempts", "control_attempts"):
         assert not runtime[kind]["missing_finish_attempts"] and not runtime[kind]["unmatched_finish_attempts"], runtime
         assert not runtime[kind]["duplicate_boundary_attempts"], runtime
