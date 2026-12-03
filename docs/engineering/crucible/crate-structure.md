@@ -72,6 +72,7 @@ resolves to `Apache-2.0`).
 | L2 | `crucible-guest` | lib + bin `crucible-guest` | Apache-2.0 | unsafe boundary | Optional in-guest emitter for white-box markers over the doorbell; never required by a core capability. See [guest-host-channel.md](guest-host-channel.md). |
 | L2 | `crucible-qemu-debug-gateway` | lib + bin `crucible-debug-gateway` | GPL-2.0-only | safe | Separate debugger gateway process over the owned-byte debug protocol and QEMU's RSP endpoint. See [time-travel-debugging.md](time-travel-debugging.md). |
 | L3 | `crucible-engine` | lib | Apache-2.0 | safe | Execution-model vocabulary, the single scheduler, temporal graph, faults, assertions, event log, and the backend traits. See [execution-model.md](execution-model.md). |
+| L3 | `crucible-sqlite-heap` | lib | Apache-2.0 | unsafe boundary | Safe integer-only soft/hard heap ceilings, usage counters, and cache release controls for the linked native SQLite allocator. |
 | L3 | `crucible-store` | lib | Apache-2.0 | safe | Streaming, domain-separated immutable-blob and mutable-ref backends (`content_store`) plus canonical object envelopes (`content_envelope`). |
 | L3 | `crucible-campaign` | lib | Apache-2.0 | safe | Immutable, content-addressed campaign identities, facts, planning state, and component contracts. |
 | L4 | `crucible-session` | lib | Apache-2.0 | safe | `SessionDriver`, `Engine`, and `SessionActor`: one live runtime state driven at quantum boundaries. See [session.md](session.md). |
@@ -189,7 +190,7 @@ hopefully clean subtree of a crate that also maps shared memory.
 | Fence | Crate-root attribute | Crates |
 | --- | --- | --- |
 | Safe | `#![forbid(unsafe_code)]` | `crucible-determinism`, `crucible-device`, `crucible-qemu-debug-gateway`, `crucible-engine`, `crucible-store`, `crucible-campaign`, `crucible-store-s3`, `crucible-session`, `crucible-control-client`, `crucible-control-server`, `crucible-control-api`, `crucible-daemon`, `crucible-cli` (`src/main.rs`), `crucible-test-support` |
-| Unsafe boundary | `#![deny(unsafe_op_in_unsafe_fn)]` | `crucible-qemu-shmem`, `crucible-qemu-protocol`, `crucible-qemu-host`, `crucible-qemu-plugin`, `crucible-guest` |
+| Unsafe boundary | `#![deny(unsafe_op_in_unsafe_fn)]` | `crucible-qemu-shmem`, `crucible-qemu-protocol`, `crucible-qemu-host`, `crucible-qemu-plugin`, `crucible-guest`, `crucible-sqlite-heap` |
 
 Each unsafe-boundary crate needs `unsafe` for a specific reason:
 

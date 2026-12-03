@@ -22,6 +22,13 @@ use crate::rpc_abi::RpcAbiError;
 
 mod hex;
 use hex::{hex_string, optional_hex_string};
+mod payload_transfer;
+pub use payload_transfer::{
+    RESUME_INLINE_MODEL_ENVELOPE_MAX_BYTES, RESUME_PAYLOAD_CHUNK_MAX_BYTES,
+    RESUME_SESSION_RPC_INLINE_MAX_BYTES, RESUME_STAGED_PAYLOAD_MAX_BYTES, ResumeDurableArtifactRef,
+    ResumePayloadAssembler, ResumePayloadChunk, ResumePayloadKind, split_resume_payload_chunks,
+    validate_inline_resume_payload_bytes,
+};
 mod resource_limit;
 pub use resource_limit::LifecycleResourceLimit;
 mod session_contract;
@@ -33,11 +40,11 @@ pub const LIFECYCLE_SESSION_MAILBOX_CAPACITY: usize = 16;
 /// Default actor-yield budget for lifecycle startup commands.
 pub const LIFECYCLE_SESSION_STARTUP_MAX_ACTOR_YIELDS: u64 = 128;
 
-/// Maximum canonical campaign replay-closure bytes accepted by one resume request.
-pub const RESUME_REPLAY_CLOSURE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum inline canonical campaign replay-closure bytes accepted by one resume request (4 MiB).
+pub const RESUME_REPLAY_CLOSURE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum combined canonical observation proof and raw evidence bytes accepted by resume.
-pub const RESUME_OBSERVATION_SOURCE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum inline combined canonical observation proof and raw evidence bytes accepted by resume (4 MiB).
+pub const RESUME_OBSERVATION_SOURCE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default wall-clock deadline for campaign-owned observation source preparation.
 pub const RESUME_OBSERVATION_PREPARATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -232,6 +239,18 @@ pub enum LifecycleApiError {
     /// A production resource reservation exceeded its authored or compiled bound.
     #[error(transparent)]
     ResourceLimit(#[from] LifecycleResourceLimit),
+    /// An inline control-plane RPC payload exceeded the bounded wire envelope.
+    #[error(
+        "inline {kind} payload has {actual_bytes} bytes, maximum inline limit is {max_inline_bytes} bytes (use chunked transfer or durable artifact reference)"
+    )]
+    PayloadTooLarge {
+        /// Stable payload category label.
+        kind: &'static str,
+        /// Actual payload size in bytes.
+        actual_bytes: usize,
+        /// Maximum permitted inline byte limit.
+        max_inline_bytes: usize,
+    },
     /// The delegated execution backend could not be constructed.
     #[error("session execution backend construction failed: {message}")]
     LoopFactory {

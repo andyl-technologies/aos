@@ -330,6 +330,25 @@ async fn resume_body_rejects_oversize_chunked_stream_during_collection() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn resume_inline_caps_stay_bounded_and_map_payload_too_large() {
+    const {
+        assert!(RESUME_SESSION_RPC_BODY_MAX_BYTES <= 32 * 1024 * 1024);
+        assert!(RPC_BODY_IN_FLIGHT_MAX_BYTES <= 64 * 1024 * 1024);
+    }
+
+    let response = lifecycle_error_response(LifecycleApiError::PayloadTooLarge {
+        kind: "resume-model-envelope",
+        actual_bytes: RESUME_SESSION_RPC_BODY_MAX_BYTES + 1,
+        max_inline_bytes: RESUME_SESSION_RPC_BODY_MAX_BYTES,
+    });
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = response_text(response)
+        .await
+        .expect("payload too large response body");
+    assert!(body.contains("resume-inline-payload-too-large"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn bounded_body_accepts_exact_wire_envelope() {
     let request = Request::builder()
         .version(Version::HTTP_2)

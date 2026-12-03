@@ -30,6 +30,7 @@ use rustix::fs::{
 use thiserror::Error;
 
 use crate::cancellation_fanout::{QemuCancellationFanout, write_eventfd};
+use crate::ram_policy::RamPolicy;
 use crate::spawn::{QemuChildCredentials, QemuChildProcessContract};
 use crate::{QemuNodeChild, QemuProcessIdentity, linux_process_identity};
 
@@ -67,10 +68,13 @@ pub struct LinuxQemuCgroupLimits {
     maximum_vcpus: u32,
     maximum_resident_bytes: u64,
     maximum_tasks: u32,
+    soft_resident_bytes: Option<u64>,
+    swap_max_bytes: u64,
 }
 
 impl LinuxQemuCgroupLimits {
-    /// Builds nonzero CPU-rate, resident-memory, and task ceilings.
+    /// Builds nonzero CPU-rate, resident-memory, and task ceilings with swap
+    /// disabled (`memory.swap.max = 0`).
     ///
     /// # Errors
     ///
@@ -95,7 +99,72 @@ impl LinuxQemuCgroupLimits {
             maximum_vcpus,
             maximum_resident_bytes,
             maximum_tasks,
+            soft_resident_bytes: None,
+            swap_max_bytes: 0,
         })
+    }
+
+    /// Derives cgroup-v2 CPU, resident-memory, soft-reclaim, swap, and task
+    /// ceilings from an explicit [`RamPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxQemuCgroupError::InvalidLimit`] when `maximum_vcpus` or
+    /// `maximum_tasks` is outside the supported checked range.
+    pub fn from_ram_policy(
+        maximum_vcpus: u32,
+        maximum_tasks: u32,
+        policy: &RamPolicy,
+    ) -> Result<Self, LinuxQemuCgroupError> {
+        Self::new(
+            maximum_vcpus,
+            policy.per_vm_hard_limit_bytes(),
+            maximum_tasks,
+        )?
+        .with_soft_resident_bytes(policy.per_vm_soft_limit_bytes())
+        .map(|limits| limits.with_swap_max_bytes(policy.swap_mode().swap_max_bytes()))
+    }
+
+    /// Configures an explicit cgroup-v2 `memory.swap.max` ceiling in bytes.
+    #[must_use]
+    pub const fn with_swap_max_bytes(mut self, swap_max_bytes: u64) -> Self {
+        self.swap_max_bytes = swap_max_bytes;
+        self
+    }
+
+    /// Configures an optional cgroup-v2 `memory.high` soft reclaim ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinuxQemuCgroupError::InvalidLimit`] when `soft_resident_bytes`
+    /// is zero or exceeds `maximum_resident_bytes`.
+    pub const fn with_soft_resident_bytes(
+        mut self,
+        soft_resident_bytes: u64,
+    ) -> Result<Self, LinuxQemuCgroupError> {
+        if soft_resident_bytes == 0 || soft_resident_bytes > self.maximum_resident_bytes {
+            return Err(LinuxQemuCgroupError::InvalidLimit);
+        }
+        self.soft_resident_bytes = Some(soft_resident_bytes);
+        Ok(self)
+    }
+
+    /// Formats the exact `memory.max` control string written to cgroup v2.
+    #[must_use]
+    pub fn memory_max_control(self) -> String {
+        format!("{}\n", self.maximum_resident_bytes)
+    }
+
+    /// Formats the optional `memory.high` control string written to cgroup v2.
+    #[must_use]
+    pub fn memory_high_control(self) -> Option<String> {
+        self.soft_resident_bytes.map(|bytes| format!("{bytes}\n"))
+    }
+
+    /// Formats the exact `memory.swap.max` control string written to cgroup v2.
+    #[must_use]
+    pub fn memory_swap_max_control(self) -> String {
+        format!("{}\n", self.swap_max_bytes)
     }
 
     fn cpu_max(self) -> Result<String, LinuxQemuCgroupError> {
@@ -399,9 +468,17 @@ impl LinuxQemuCgroup {
                 directory,
                 &path,
                 "memory.max",
-                format!("{}\n", limits.maximum_resident_bytes).as_bytes(),
+                limits.memory_max_control().as_bytes(),
             )?;
-            write_control(directory, &path, "memory.swap.max", b"0\n")?;
+            if let Some(memory_high) = limits.memory_high_control() {
+                write_control(directory, &path, "memory.high", memory_high.as_bytes())?;
+            }
+            write_control(
+                directory,
+                &path,
+                "memory.swap.max",
+                limits.memory_swap_max_control().as_bytes(),
+            )?;
             write_control(
                 directory,
                 &path,

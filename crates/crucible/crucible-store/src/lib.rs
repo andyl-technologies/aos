@@ -17,3 +17,6 @@
 
 pub mod content_envelope;
 pub mod content_store;
+pub mod decode_budget;
+
+pub use decode_budget::{BudgetedReader, DecodeBudget, DecodeBudgetError};

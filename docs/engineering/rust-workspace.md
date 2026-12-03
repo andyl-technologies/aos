@@ -201,6 +201,7 @@ The workspace has 122 member packages. Packages inherit the workspace
 | `crucible-qemu-protocol` | [crucible/crucible-qemu-protocol](../../crates/crucible/crucible-qemu-protocol/Cargo.toml) | Versioned control messages across the QEMU process boundary (`MIT OR Apache-2.0`) |
 | `crucible-qemu-shmem` | [crucible/crucible-qemu-shmem](../../crates/crucible/crucible-qemu-shmem/Cargo.toml) | Shared-memory layouts, checked offsets, and observation transport (`MIT OR Apache-2.0`) |
 | `crucible-session` | [crucible/crucible-session](../../crates/crucible/crucible-session/Cargo.toml) | Live session actor and deterministic execution dispatch |
+| `crucible-sqlite-heap` | [crucible/crucible-sqlite-heap](../../crates/crucible/crucible-sqlite-heap/Cargo.toml) | Safe integer-only controls for the linked native SQLite allocator |
 | `crucible-store` | [crucible/crucible-store](../../crates/crucible/crucible-store/Cargo.toml) | Content-addressed storage primitives |
 | `crucible-store-s3` | [crucible/crucible-store-s3](../../crates/crucible/crucible-store-s3/Cargo.toml) | AWS SDK transport for the S3-compatible immutable-store leaf |
 | `crucible-test-support` | [crucible/crucible-test-support](../../crates/crucible/crucible-test-support/Cargo.toml) | Cross-crate test infrastructure, gate vocabulary, and architecture checks |

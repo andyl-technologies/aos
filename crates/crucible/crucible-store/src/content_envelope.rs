@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use thiserror::Error;
 
 use crate::content_store::{ContentId, ObjectKind};
+use crate::decode_budget::DecodeBudget;
 
 const MAGIC: &[u8; 8] = b"CRUCOBJE";
 const ENVELOPE_VERSION: u32 = 1;
@@ -190,11 +191,42 @@ impl ContentEnvelope {
     /// Returns an error for malformed framing, invalid identifiers/child IDs,
     /// excessive sizes, duplicate or unsorted children, or alternate encoding.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ContentEnvelopeError> {
+        let mut budget = DecodeBudget::for_content_envelope();
+        Self::from_canonical_bytes_with_budget(bytes, &mut budget)
+    }
+
+    /// Decodes one strict canonical envelope charged against an explicit
+    /// [`DecodeBudget`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContentEnvelopeError::LimitExceeded`] if `budget` does not
+    /// have room for the envelope's bytes, child count, or nesting depth, or
+    /// any canonical framing/validation error.
+    pub fn from_canonical_bytes_with_budget(
+        bytes: &[u8],
+        budget: &mut DecodeBudget,
+    ) -> Result<Self, ContentEnvelopeError> {
         if bytes.len() > MAX_ENVELOPE_BYTES {
             return Err(ContentEnvelopeError::LimitExceeded {
                 limit: "encoded-byte-count",
             });
         }
+        budget
+            .enter_depth()
+            .map_err(|_| limit("decode-depth-budget"))?;
+        let decoded = Self::decode_canonical_inner(bytes, budget);
+        budget.leave_depth();
+        decoded
+    }
+
+    fn decode_canonical_inner(
+        bytes: &[u8],
+        budget: &mut DecodeBudget,
+    ) -> Result<Self, ContentEnvelopeError> {
+        budget
+            .charge_bytes(bytes.len() as u64)
+            .map_err(|_| limit("decode-byte-budget"))?;
         let mut decoder = Decoder::new(bytes);
         if decoder.take(MAGIC.len())? != MAGIC || decoder.u32()? != ENVELOPE_VERSION {
             return Err(ContentEnvelopeError::Incompatible);
@@ -207,6 +239,9 @@ impl ContentEnvelope {
                 limit: "child-count",
             });
         }
+        budget
+            .charge_items(child_count as u64)
+            .map_err(|_| limit("decode-item-budget"))?;
         let mut children = BTreeSet::new();
         let mut previous: Option<ContentChild> = None;
         for _ in 0..child_count {
@@ -441,6 +476,43 @@ mod tests {
         assert_eq!(
             ContentEnvelope::from_canonical_bytes(&raw(&[left, left])),
             Err(ContentEnvelopeError::NonCanonicalChildren)
+        );
+    }
+
+    #[test]
+    fn envelope_decode_with_budget_fails_closed_on_oversized_bytes_and_items() {
+        let envelope = ContentEnvelope::new(
+            "crucible.test-record",
+            1,
+            BTreeSet::from([
+                ContentChild::new("a", content("a")).expect("child a"),
+                ContentChild::new("b", content("b")).expect("child b"),
+            ]),
+            vec![0x55; 256],
+        )
+        .expect("envelope");
+        let bytes = envelope.canonical_bytes();
+
+        let mut tight_bytes = DecodeBudget::new((bytes.len() - 1) as u64, 10, 4);
+        assert_eq!(
+            ContentEnvelope::from_canonical_bytes_with_budget(&bytes, &mut tight_bytes),
+            Err(ContentEnvelopeError::LimitExceeded {
+                limit: "decode-byte-budget",
+            })
+        );
+
+        let mut tight_items = DecodeBudget::new(bytes.len() as u64, 1, 4);
+        assert_eq!(
+            ContentEnvelope::from_canonical_bytes_with_budget(&bytes, &mut tight_items),
+            Err(ContentEnvelopeError::LimitExceeded {
+                limit: "decode-item-budget",
+            })
+        );
+
+        let mut exact = DecodeBudget::new(bytes.len() as u64, 2, 1);
+        assert_eq!(
+            ContentEnvelope::from_canonical_bytes_with_budget(&bytes, &mut exact),
+            Ok(envelope)
         );
     }
 }
