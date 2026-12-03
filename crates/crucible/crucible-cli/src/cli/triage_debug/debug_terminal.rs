@@ -39,7 +39,7 @@ pub(crate) fn parse_debug_reverse_condition(
     ))
 }
 
-pub(super) async fn run_remote_guest_fork(
+pub(crate) async fn run_remote_guest_fork(
     daemon: &str,
     backend_plan: &BackendSelectionPlan,
     session: SessionRef,
@@ -82,7 +82,7 @@ pub(super) async fn run_remote_guest_fork(
     Ok(())
 }
 
-pub(super) async fn run_remote_debug_relay_async(
+pub(crate) async fn run_remote_debug_relay_async(
     daemon: &str,
     backend_plan: &BackendSelectionPlan,
     session: SessionRef,
@@ -376,18 +376,18 @@ async fn exchange_guest_record(
     Ok(response)
 }
 
-pub(super) struct RemoteGuestChannelRequest<'a> {
-    pub(super) daemon: &'a str,
-    pub(super) backend_plan: &'a BackendSelectionPlan,
-    pub(super) session: SessionRef,
-    pub(super) node: crucible_engine::NodeId,
-    pub(super) open: crucible_control_api::GuestIntrospectionMessage,
-    pub(super) interactive: bool,
-    pub(super) transcript_path: Option<&'a Path>,
-    pub(super) guest_idle_timeout: Duration,
+pub(crate) struct RemoteGuestChannelRequest<'a> {
+    pub(crate) daemon: &'a str,
+    pub(crate) backend_plan: &'a BackendSelectionPlan,
+    pub(crate) session: SessionRef,
+    pub(crate) node: crucible_engine::NodeId,
+    pub(crate) open: crucible_control_api::GuestIntrospectionMessage,
+    pub(crate) interactive: bool,
+    pub(crate) transcript_path: Option<&'a Path>,
+    pub(crate) guest_idle_timeout: Duration,
 }
 
-pub(super) async fn run_remote_guest_channel(
+pub(crate) async fn run_remote_guest_channel(
     request: RemoteGuestChannelRequest<'_>,
 ) -> Result<(), CliError> {
     let RemoteGuestChannelRequest {

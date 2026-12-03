@@ -36,9 +36,11 @@ use crucible_control_api::{
     RPC_PROTOCOL_PATCH, ResumeSessionRequest, SendRequest, SessionRef,
 };
 use crucible_control_client::{ControlClient, RpcControlClient, RpcEndpoint, RpcMutualTlsConfig};
+#[cfg(any(test, feature = "test-double"))]
+use crucible_control_server::QuiescentLifecycleLoop;
 use crucible_control_server::{
     DebugAuthorizationPolicy, InProcessLifecycleClient, LifecycleControlPlane, LifecycleServerMode,
-    QuiescentLifecycleLoop, mutual_tls_acceptor_from_pem,
+    SessionLifetimeRetention, mutual_tls_acceptor_from_pem,
     serve_shared_lifecycle_http2_mtls_with_mode_until_shutdown,
     serve_shared_lifecycle_http2_with_debug_policy_until_shutdown,
 };
@@ -70,8 +72,6 @@ mod test_double_imports;
 use serde::Deserialize;
 #[cfg(any(test, feature = "test-double"))]
 use test_double_imports::*;
-#[cfg(any(test, feature = "test-double"))]
-use tokio::sync::{mpsc, oneshot};
 
 const REPRODUCTION_ARTIFACT_SCHEMA: &str = "crucible.reproduction-artifact.v4";
 const REPRODUCTION_ARTIFACT_MEDIA_TYPE: &str = "application/vnd.crucible.reproduction+text";

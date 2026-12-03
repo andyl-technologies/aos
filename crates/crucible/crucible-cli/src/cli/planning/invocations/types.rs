@@ -119,6 +119,7 @@ pub(crate) struct SaveInvocationPlan {
     pub(crate) label: String,
     pub(crate) output: SaveOutputTarget,
     pub(crate) store_root: PathBuf,
+    pub(crate) checkpoint_store: Option<PathBuf>,
     pub(crate) selector: Option<SaveAtSelector>,
     pub(crate) run_plan: RunInvocationPlan,
 }
@@ -169,6 +170,7 @@ pub(crate) struct ResumeInvocationPlan {
     pub(crate) campaign_deployment: Option<PathBuf>,
     pub(crate) savepoint: ResumeSavepointRef,
     pub(crate) store_root: PathBuf,
+    pub(crate) checkpoint_store: Option<PathBuf>,
     pub(crate) terminal_condition: RunTerminalCondition,
     pub(crate) max_virtual_time: Option<String>,
     pub(crate) max_virtual_time_ticks: Option<u64>,
@@ -420,6 +422,7 @@ impl ResumeSavepointRef {
 pub(crate) struct SavepointHandle {
     pub(crate) label: String,
     pub(crate) checkpoint: crucible_engine::ContentHash,
+    pub(crate) exact_checkpoint: Option<crucible_campaign::ExactCheckpointId>,
     pub(crate) scenario_id_hex: String,
     pub(crate) scenario_label: String,
     pub(crate) scenario_payload: Vec<u8>,

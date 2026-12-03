@@ -426,6 +426,63 @@ impl TemporalGraph {
         attach: &DebugAttachReport,
         request: &DebugReverseStepRequest,
     ) -> Result<DebugReverseStepReport, EngineError> {
+        if request.grain == DebugReverseStepGrain::Instruction {
+            let attached_node = &attach.gdbstub.node;
+            let current_icount = request.current_node_icount.or_else(|| {
+                attach
+                    .runtime
+                    .runtime
+                    .node_icounts
+                    .get(attached_node)
+                    .copied()
+            });
+            let Some(current_icount) = current_icount else {
+                return Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+                    grain: DebugReverseStepGrain::Instruction,
+                    current: request.current.id(),
+                });
+            };
+            if current_icount.retired == 0 {
+                return Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+                    grain: DebugReverseStepGrain::Instruction,
+                    current: request.current.id(),
+                });
+            }
+            let genesis_icount = self
+                .genesis_snapshot(&request.current.def)
+                .and_then(|genesis| genesis.checkpoint.node_icounts.get(attached_node))
+                .copied();
+            if request.current.is_genesis()
+                && genesis_icount.is_some_and(|genesis| current_icount <= genesis)
+            {
+                return Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+                    grain: DebugReverseStepGrain::Instruction,
+                    current: request.current.id(),
+                });
+            }
+            let target_icount = Icount {
+                retired: current_icount.retired - 1,
+            };
+            if genesis_icount.is_some_and(|genesis| target_icount < genesis) {
+                return Err(EngineError::DebugTimeTravelNoEarlierCoordinate {
+                    grain: DebugReverseStepGrain::Instruction,
+                    current: request.current.id(),
+                });
+            }
+            let goto_request = DebugGotoRequest::new(
+                request.current.clone(),
+                DebugCoordinate::node_icount(attached_node.clone(), target_icount),
+            );
+            let goto = self.debug_goto(attach, &goto_request)?;
+            return Ok(DebugReverseStepReport {
+                grain: DebugReverseStepGrain::Instruction,
+                target_event_sequence: None,
+                target_node_icount: Some(target_icount),
+                target_configuration: goto.target_configuration,
+                goto,
+            });
+        }
+
         let target = debug_reverse_step_target(request)?;
         let goto_request = match target.event_sequence {
             Some(sequence) => DebugGotoRequest::new(
@@ -442,6 +499,7 @@ impl TemporalGraph {
         Ok(DebugReverseStepReport {
             grain: request.grain,
             target_event_sequence: target.event_sequence,
+            target_node_icount: None,
             target_configuration: target.configuration.id(),
             goto,
         })

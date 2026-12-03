@@ -99,7 +99,7 @@ pub(super) fn replay_uses_live_qemu(cli: &Cli) -> Result<bool, CliError> {
     ))
 }
 
-pub(super) fn replay_live_qemu_evidence(
+pub(crate) fn replay_live_qemu_evidence(
     cli: &Cli,
     artifact: &CliReproductionArtifact,
     bounded_scheduler_preemption: bool,
@@ -501,4 +501,141 @@ fn validate_live_qemu_terminal(
         )));
     }
     Ok(())
+}
+
+/// Authenticated live-QEMU replay summary attached to `crucible campaign replay`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct CampaignLiveQemuReplayProof {
+    pub(crate) execution_owner: String,
+    pub(crate) terminal_configuration: String,
+    pub(crate) frontier_ticks: u64,
+    pub(crate) completed_quanta: u64,
+    pub(crate) bounded_scheduler_preemption_applied: bool,
+}
+
+/// Executes a campaign finding reproduction in local production QEMU.
+///
+/// When `cli_artifact` is present, delegates directly to [`replay_live_qemu_evidence`]
+/// so the full live-QEMU event stream, fingerprint stream, and terminal contract
+/// are re-verified. Otherwise replays the finding's authenticated scenario and
+/// schedule through the guarded production QEMU campaign owner.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when no local production QEMU backend is resolved,
+/// when guarded campaign replay fails, or when the replayed terminal
+/// configuration diverges from the finding's authenticated configuration.
+pub(crate) fn replay_campaign_finding_in_live_qemu(
+    cli: &Cli,
+    model: &crucible_engine::ReproductionArtifact,
+    expected_configuration: &str,
+    observation: Option<&crucible_campaign::Observation>,
+    cli_artifact: Option<&CliReproductionArtifact>,
+    bounded_scheduler_preemption: bool,
+) -> Result<CampaignLiveQemuReplayProof, CliError> {
+    if let Some(artifact) = cli_artifact {
+        let proof = replay_live_qemu_evidence(cli, artifact, bounded_scheduler_preemption)?;
+        let execution_owner = match proof.execution_owner {
+            RunExecutionOwner::Session => String::from("session"),
+            RunExecutionOwner::Campaign => String::from("campaign"),
+        };
+        return Ok(CampaignLiveQemuReplayProof {
+            execution_owner,
+            terminal_configuration: proof.terminal_configuration,
+            frontier_ticks: model
+                .schedule()
+                .recorded_virtual_time()
+                .unwrap_or_default()
+                .ticks,
+            completed_quanta: 0,
+            bounded_scheduler_preemption_applied: proof
+                .host_scheduler_preemption
+                .is_some_and(|snapshot| snapshot.applied),
+        });
+    }
+
+    let backend_plan = plan_backend_selection(cli)?.ok_or_else(|| {
+        backend_error("campaign live-QEMU replay requires a resolved local backend")
+    })?;
+    if backend_plan.target != BackendExecutionTarget::Local {
+        return Err(backend_error(
+            "campaign live-QEMU replay does not support a remote daemon",
+        ));
+    }
+    let backend = backend_plan.resolved_backend.as_ref().ok_or_else(|| {
+        backend_error("campaign live-QEMU replay requires a resolved local QEMU backend")
+    })?;
+    let qemu_build_id = match backend {
+        ResolvedLocalBackend::Qemu { qemu_build_id, .. } => qemu_build_id.clone(),
+        #[cfg(any(test, feature = "test-double"))]
+        ResolvedLocalBackend::Double => {
+            return Err(backend_error(
+                "campaign live-QEMU replay requires the local QEMU backend; pass --hash-only for model-only verification",
+            ));
+        }
+    };
+
+    let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
+        cli.campaign_deployment.as_deref(),
+    )?;
+    let resources =
+        crate::cli_verify_serve::campaign_run::guarded_run_resources(deployment.resources, None)?;
+    let mut lifecycle = production_qemu_lifecycle_config(backend)?;
+    let preemption_evidence = bounded_scheduler_preemption
+        .then(crucible_daemon::BoundedSchedulerPreemptionEvidence::default);
+    if let Some(evidence) = preemption_evidence.clone() {
+        lifecycle = lifecycle.with_bounded_scheduler_preemption(evidence);
+    }
+
+    let stop = match observation.map(crucible_campaign::Observation::stop) {
+        Some(crucible_campaign::StopOutcome::Reached(stop)) => stop.clone(),
+        Some(crucible_campaign::StopOutcome::BoundedPrimaryReached { stop, .. }) => {
+            stop.primary().clone()
+        }
+        Some(crucible_campaign::StopOutcome::ObservationReached(proof)) => {
+            crucible_campaign::StopCondition::Observation(proof.condition().clone())
+        }
+        _ => crucible_campaign::StopCondition::Terminal,
+    };
+    let mut request =
+        crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest::new(
+            model.scenario_form().clone(),
+            model.seed(),
+            env!("CARGO_PKG_VERSION"),
+            qemu_build_id,
+            lifecycle,
+            deployment.host,
+            resources,
+        )
+        .with_initial_replay(model.schedule().clone(), None)
+        .with_discovery_stop(stop);
+    if deployment.verify_determinism_findings {
+        request = request.with_determinism_finding_verification();
+    }
+
+    let campaign = crucible_daemon::qemu_campaign_lifecycle::run_guarded_default_campaign(request)
+        .map_err(|error| {
+            backend_error(format!("campaign finding live-QEMU replay failed: {error}"))
+        })?;
+    let host_scheduler_preemption = preemption_evidence
+        .as_ref()
+        .map(|evidence| {
+            required_scheduler_preemption_snapshot(evidence, "campaign live QEMU replay", 1)
+        })
+        .transpose()?;
+    let replayed_configuration = campaign.terminal_configuration().id().to_hex();
+    if replayed_configuration != expected_configuration {
+        return Err(CliError::ReplayCheck(format!(
+            "campaign finding live-QEMU replay diverged: expected configuration {expected_configuration}, got {replayed_configuration}",
+        )));
+    }
+
+    Ok(CampaignLiveQemuReplayProof {
+        execution_owner: String::from("campaign"),
+        terminal_configuration: replayed_configuration,
+        frontier_ticks: campaign.evidence().frontier().ticks,
+        completed_quanta: campaign.evidence().quanta(),
+        bounded_scheduler_preemption_applied: host_scheduler_preemption
+            .is_some_and(|snapshot| snapshot.applied),
+    })
 }

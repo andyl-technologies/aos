@@ -196,6 +196,62 @@ struct ScriptedPluginControl {
 }
 
 #[derive(Clone)]
+struct ScriptedPreemptionMailbox {
+    state: Arc<Mutex<ScriptedPreemptionMailboxState>>,
+}
+
+struct ScriptedPreemptionMailboxState {
+    published_sequence: u32,
+    consumed_sequence: u32,
+    pending: Option<(u32, SchedulerPreemptionCommand)>,
+    acknowledge_on_quantum: bool,
+}
+
+impl ScriptedPreemptionMailbox {
+    fn new(acknowledge_on_quantum: bool) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ScriptedPreemptionMailboxState {
+                published_sequence: 0,
+                consumed_sequence: 0,
+                pending: None,
+                acknowledge_on_quantum,
+            })),
+        }
+    }
+
+    fn publish(&self, command: SchedulerPreemptionCommand) -> Result<u32, QemuNodeChannelError> {
+        let mut state = self.state.lock().unwrap();
+        if state.published_sequence != state.consumed_sequence {
+            return Err(QemuNodeChannelError::new(
+                "publish_preemption_command",
+                "a prior scheduler preemption command remains unconsumed",
+            ));
+        }
+        let sequence = state.published_sequence.wrapping_add(1);
+        state.published_sequence = sequence;
+        state.pending = Some((sequence, command));
+        Ok(sequence)
+    }
+
+    fn on_quantum_complete(&self, effective_ceiling: u64) {
+        let mut state = self.state.lock().unwrap();
+        if !state.acknowledge_on_quantum {
+            return;
+        }
+        if let Some((sequence, command)) = state.pending
+            && command.ceiling_tick <= effective_ceiling
+        {
+            state.consumed_sequence = sequence;
+            state.pending = None;
+        }
+    }
+
+    fn consumed_sequence(&self) -> u32 {
+        self.state.lock().unwrap().consumed_sequence
+    }
+}
+
+#[derive(Clone)]
 struct ScriptedShmemHotPath {
     log: SharedLog,
     fail_advance: bool,
@@ -205,6 +261,7 @@ struct ScriptedShmemHotPath {
     // shared-memory hot path does, and its consumption is reported once the
     // guest reaches it.
     staged_inbound_delivery: Option<Arc<Mutex<Option<u64>>>>,
+    preemption_mailbox: ScriptedPreemptionMailbox,
     coverage_enabled: bool,
     quantum_coverage: Arc<Mutex<VecDeque<Vec<ObservableEvent>>>>,
     teardown_coverage: Arc<Mutex<Vec<ObservableEvent>>>,
@@ -760,6 +817,7 @@ impl QemuShmemHotPathChannel for ScriptedShmemHotPath {
                 _ => 0,
             }
         });
+        self.preemption_mailbox.on_quantum_complete(horizon);
         Ok(QemuAsyncQuantumCompletion {
             ceiling: Icount { retired: horizon },
             outcome,
@@ -777,12 +835,17 @@ impl QemuShmemHotPathChannel for ScriptedShmemHotPath {
     fn publish_preemption_command(
         &mut self,
         command: SchedulerPreemptionCommand,
-    ) -> Result<(), QemuNodeChannelError> {
+    ) -> Result<u32, QemuNodeChannelError> {
+        let sequence = self.preemption_mailbox.publish(command)?;
         self.log
             .lock()
             .unwrap()
             .push(ChannelCall::ShmemPreemption(command));
-        Ok(())
+        Ok(sequence)
+    }
+
+    fn consumed_preemption_sequence(&mut self) -> Result<u32, QemuNodeChannelError> {
+        Ok(self.preemption_mailbox.consumed_sequence())
     }
 
     fn enqueue_selectable_reply(
@@ -2027,6 +2090,7 @@ fn scripted_hot_fork_capture_node(
             fail_advance: false,
             network_outputs: None,
             staged_inbound_delivery: None,
+            preemption_mailbox: ScriptedPreemptionMailbox::new(true),
             coverage_enabled: false,
             quantum_coverage: Arc::new(Mutex::new(VecDeque::new())),
             teardown_coverage: Arc::new(Mutex::new(Vec::new())),
@@ -2165,6 +2229,7 @@ fn scripted_node_with_runtime(
             network_output: None,
             later_network_outputs: Vec::new(),
             cap_quanta_at_staged_inbound: false,
+            leave_preemptions_unconsumed: false,
         },
         runtime_outcomes,
     )
@@ -2183,6 +2248,7 @@ struct ScriptedNodeOptions {
     network_output: Option<ScriptedNetworkOutput>,
     later_network_outputs: Vec<ScriptedNetworkOutput>,
     cap_quanta_at_staged_inbound: bool,
+    leave_preemptions_unconsumed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2225,6 +2291,7 @@ fn scripted_node_with_fault_events(
             fail_advance: false,
             network_outputs: None,
             staged_inbound_delivery: None,
+            preemption_mailbox: ScriptedPreemptionMailbox::new(true),
             coverage_enabled: false,
             quantum_coverage: Arc::new(Mutex::new(VecDeque::new())),
             teardown_coverage: Arc::new(Mutex::new(Vec::new())),
@@ -2338,6 +2405,9 @@ fn scripted_node_with_coverage(
             staged_inbound_delivery: options
                 .cap_quanta_at_staged_inbound
                 .then(|| Arc::new(Mutex::new(None))),
+            preemption_mailbox: ScriptedPreemptionMailbox::new(
+                !options.leave_preemptions_unconsumed,
+            ),
             coverage_enabled,
             quantum_coverage: Arc::new(Mutex::new(quantum_coverage)),
             teardown_coverage: Arc::new(Mutex::new(teardown_coverage)),

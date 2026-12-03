@@ -748,11 +748,29 @@ where
         Ok(create) => create,
         Err(error) => return http2_response(StatusCode::BAD_REQUEST, error),
     };
+    let pending = match state
+        .control_plane
+        .lock()
+        .await
+        .prepare_create_session(create)
+    {
+        Ok(pending) => pending,
+        Err(error) => return lifecycle_error_response(error),
+    };
+    let prepared = match tokio::task::spawn_blocking(move || pending.build()).await {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(error)) => return lifecycle_error_response(error),
+        Err(error) => {
+            return lifecycle_error_response(LifecycleApiError::LoopFactory {
+                message: format!("session construction task failed: {error}"),
+            });
+        }
+    };
     let response = match state
         .control_plane
         .lock()
         .await
-        .create_session(create)
+        .commit_create_session(prepared)
         .await
     {
         Ok(response) => response,

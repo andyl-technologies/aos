@@ -5,7 +5,6 @@ use crucible_session::engine::{
 };
 
 pub(super) use crucible_session::{
-    LiveSnapshot, LiveSnapshotView,
     engine::{SchedulerError as QErr, SearchFailureOracle},
     validation::resume_session_from_validation_dag,
 };

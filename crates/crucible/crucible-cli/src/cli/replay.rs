@@ -74,7 +74,9 @@ mod live;
 #[path = "replay/proof.rs"]
 mod proof;
 
-pub(crate) use live::replay_reproduction_artifact;
+pub(crate) use live::{
+    CampaignLiveQemuReplayProof, replay_campaign_finding_in_live_qemu, replay_reproduction_artifact,
+};
 pub(crate) use proof::{
     replay_bisect_error, replay_check_mismatch_error, replay_to_savepoint_status_line,
 };

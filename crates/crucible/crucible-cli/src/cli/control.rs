@@ -114,6 +114,21 @@ where
             &mut acknowledged_commands,
         )
         .await?;
+        // StepQuantum only transitions the actor to Running before replying;
+        // wait for the stepped quantum to reach Paused or Stopped so per-node
+        // fingerprint queries cannot race with quantum execution under load.
+        wait_for_save_workflow_summary(
+            client,
+            created.session,
+            |summary| {
+                matches!(summary.state, LiveStateKind::Stopped)
+                    || (matches!(summary.state, LiveStateKind::Paused)
+                        && summary.quanta_stepped >= 1)
+            },
+            "completed execution-fingerprint probe quantum",
+            Duration::from_millis(RUN_INTERACTIVE_ACK_QUANTA_BOUND),
+        )
+        .await?;
         query_execution_fingerprint(
             &control,
             &mut command_id,
@@ -1226,6 +1241,7 @@ pub(super) fn backend_command_outcome(
         savepoint_oracle: None,
         save_boundary_evidence: None,
         savepoint_replay_closure: None,
+        savepoint_exact_checkpoint: None,
         reproduction_artifact: None,
         side_reproduction_artifacts: Vec::new(),
         host_scheduler_preemption: Vec::new(),

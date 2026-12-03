@@ -210,6 +210,7 @@ pub(crate) fn plan_save_invocation(
         label,
         output,
         store_root: store_root.to_path_buf(),
+        checkpoint_store: args.checkpoint_store.clone(),
         selector,
         run_plan,
     })
@@ -342,6 +343,7 @@ pub(crate) fn plan_resume_invocation(
         campaign_deployment: None,
         savepoint,
         store_root: store_root.to_path_buf(),
+        checkpoint_store: args.checkpoint_store.clone(),
         terminal_condition,
         max_virtual_time: args.max_virtual_time.clone(),
         max_virtual_time_ticks: args

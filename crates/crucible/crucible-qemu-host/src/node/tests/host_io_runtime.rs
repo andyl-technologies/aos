@@ -17,6 +17,7 @@ pub(crate) fn scripted_node_with_live_host_runtime(
             fail_advance: false,
             network_outputs: None,
             staged_inbound_delivery: None,
+            preemption_mailbox: ScriptedPreemptionMailbox::new(true),
             coverage_enabled: false,
             quantum_coverage: Arc::new(Mutex::new(VecDeque::new())),
             teardown_coverage: Arc::new(Mutex::new(Vec::new())),

@@ -202,7 +202,10 @@ impl QemuNode {
         self.last_step_final_state = None;
         self.last_step_inbound_frames_consumed = 0;
         self.console_observation_boundary = checkpoint.console_observation_boundary;
-        self.pending_preemption = checkpoint.pending_preemption.clone();
+        self.pending_preemption = checkpoint
+            .pending_preemption
+            .clone()
+            .map(stepping::QemuScheduledPreemption::Staged);
         self.channels
             .shmem_hot_path
             .restore_network_transport(&checkpoint.network_transport)

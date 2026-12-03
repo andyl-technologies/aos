@@ -555,7 +555,10 @@ impl QemuNode {
                 last_observed_time: self.last_observed_time,
                 logical_time_calibration,
                 console_observation_boundary: self.console_observation_boundary,
-                pending_preemption: self.pending_preemption.clone(),
+                pending_preemption: self
+                    .pending_preemption
+                    .as_ref()
+                    .map(|pending| pending.decision().clone()),
                 pending_network_outputs: self.pending_network_outputs.clone(),
                 network_transport,
                 next_fault_command_sequence: self.next_fault_command_sequence,

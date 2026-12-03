@@ -66,6 +66,7 @@ use app_random_branch_replay::app_random_branch_replay;
 mod interactive_session;
 pub use interactive_session::{
     InteractiveQemuSessionError, build_guarded_interactive_qemu_session,
+    build_guarded_resumed_qemu_session,
 };
 
 mod failure_classification;

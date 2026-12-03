@@ -23,7 +23,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
-crucible-control-server = { path = "../crucible-control-server" }
+crucible-control-server = { path = "../crucible-control-server", features = ["test-double"] }
 crucible-engine = { path = "../crucible-engine", features = ["test-double", "test-support"] }
 crucible-session = { path = "../crucible-session", features = ["test-support"] }
 crucible-qemu-shmem = { path = "../crucible-qemu-shmem" }

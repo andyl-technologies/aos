@@ -29,12 +29,14 @@ pub use debug_gateway::{
 };
 pub use event_log_stream::{ControlPlaneEventLog, SessionEventLogHub, SessionEventLogStream};
 pub use in_process::InProcessControlClient;
+#[cfg(any(test, feature = "test-double"))]
+pub use lifecycle::QuiescentLifecycleLoop;
 pub use lifecycle::{
     DebugRepositionDispatch, GuestIntrospectionDispatch, InProcessLifecycleClient,
-    LifecycleControlPlane, LifecycleLoopFactory, QuiescentLifecycleLoop,
-    ResumeObservationCancellation, ResumeObservationCancellationRegistration,
-    ResumeObservationLoopFactory, ResumeObservationPreparationContext,
-    ResumeReplayClosureValidationError, ResumeReplayClosureValidator, SessionLifetimeRetention,
+    LifecycleControlPlane, LifecycleLoopFactory, ResumeObservationCancellation,
+    ResumeObservationCancellationRegistration, ResumeObservationLoopFactory,
+    ResumeObservationPreparationContext, ResumeReplayClosureValidationError,
+    ResumeReplayClosureValidator, RetainedLifecycleLoopFactory, SessionLifetimeRetention,
 };
 pub use server::{
     LifecycleServerMode, serve_lifecycle_http2,
