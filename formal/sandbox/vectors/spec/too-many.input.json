@@ -1,0 +1,104 @@
+{
+  "spec": {
+    "version": 1,
+    "name": "dev",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 2147483648,
+      "cpu": 200,
+      "tasks": 4096,
+      "disk": 10737418240
+    },
+    "secrets": [
+      {
+        "name": "s0"
+      },
+      {
+        "name": "s1"
+      },
+      {
+        "name": "s2"
+      },
+      {
+        "name": "s3"
+      },
+      {
+        "name": "s4"
+      },
+      {
+        "name": "s5"
+      },
+      {
+        "name": "s6"
+      },
+      {
+        "name": "s7"
+      },
+      {
+        "name": "s8"
+      },
+      {
+        "name": "s9"
+      },
+      {
+        "name": "s10"
+      },
+      {
+        "name": "s11"
+      },
+      {
+        "name": "s12"
+      },
+      {
+        "name": "s13"
+      },
+      {
+        "name": "s14"
+      },
+      {
+        "name": "s15"
+      },
+      {
+        "name": "s16"
+      }
+    ],
+    "sockets": [
+      {
+        "name": "k0",
+        "path": "/run/x"
+      },
+      {
+        "name": "k1",
+        "path": "/run/x"
+      },
+      {
+        "name": "k2",
+        "path": "/run/x"
+      },
+      {
+        "name": "k3",
+        "path": "/run/x"
+      },
+      {
+        "name": "k4",
+        "path": "/run/x"
+      },
+      {
+        "name": "k5",
+        "path": "/run/x"
+      },
+      {
+        "name": "k6",
+        "path": "/run/x"
+      },
+      {
+        "name": "k7",
+        "path": "/run/x"
+      },
+      {
+        "name": "k8",
+        "path": "/run/x"
+      }
+    ]
+  }
+}

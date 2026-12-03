@@ -18,7 +18,8 @@ rejected. The theorems state the rules the table must keep:
 * only a stopped sandbox is removed, and removal is final
   (`remove_stopped`, `removed_final`); and
 * the spec's limits and base image change only while stopped
-  (`configure_stopped`); and
+  (`configure_stopped`), while its network rules, attachments, snapshots, and
+  exports change in any phase;
 * after a host reboot, or after the payload exits on its own, no sandbox is
   active (`boot_inactive`, `exit_inactive`).
 -/
@@ -63,6 +64,10 @@ inductive Op where
   | dial
   /-- Queries, signals, or reads the output of a detached command. -/
   | job
+  /-- Deletes a snapshot or an export. -/
+  | prune
+  /-- Changes the network rules of the spec and of the running filter. -/
+  | rules
   | remove
   deriving Repr, DecidableEq
 
@@ -100,6 +105,12 @@ def next : Phase → Op → Option Phase
   | .frozen, .export => some .frozen
   | .stopped, .configure => some .stopped
   | .stopped, .cacheClear => some .stopped
+  | .stopped, .prune => some .stopped
+  | .running, .prune => some .running
+  | .frozen, .prune => some .frozen
+  | .stopped, .rules => some .stopped
+  | .running, .rules => some .running
+  | .frozen, .rules => some .frozen
   | .running, .dial => some .running
   | .running, .job => some .running
   | .stopped, .remove => some .removed

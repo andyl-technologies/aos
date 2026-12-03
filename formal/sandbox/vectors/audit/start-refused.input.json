@@ -1,0 +1,7 @@
+{
+  "verb": "start",
+  "sandbox": 42,
+  "peerUid": 1000,
+  "peerPid": 1,
+  "result": "refused"
+}

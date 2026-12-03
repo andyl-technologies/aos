@@ -1,9 +1,22 @@
 # Formal model
 
 The Lean project in `formal/sandbox/` is the specification of the local
-sandbox. It states each component's state and operations as definitions,
-states the properties those components must keep as theorems, and proves
-them. The proofs are checked whenever the project builds.
+sandbox, and the only one: an implementation is built from it. It has two
+layers.
+
+- The **abstract** modules state each component's state and operations and
+  prove the properties the design depends on: what a sandbox can see, reach,
+  and keep, and what survives a crash.
+- The **concrete** modules fix everything an implementation would otherwise
+  have to choose: the spec and policy schemas, every path and unit name, the
+  unit's properties and `systemd-nspawn` arguments, the firewall text, the
+  wire protocol, the command line, each helper's command line and contract,
+  PID 1's protocol, the Nix proxy's operation table, and the daemon's ordered
+  procedure for each request. Their theorems tie these to the abstract layer.
+
+The proofs are checked whenever the project builds.
+[`Sandbox.lean`](../../../formal/sandbox/Sandbox.lean) maps each program to
+the modules that specify it and gives a reading order.
 
 The model uses only Lean's core library. It is built by the AOS
 [`lean4`](../../../pkgs/toolchain/lean4.nix) package and has no Lake
@@ -22,7 +35,7 @@ dependencies, so building it never reaches the network.
 | `Sandbox.Authz` | Request dispatch in `aos-sandboxd`: roles, grants, and the ownership of forks. |
 | `Sandbox.System` | The daemon's whole step: request dispatch joined with slot allocation. |
 | `Sandbox.Policy` | Host-wide ceilings checked at each start, and per-user counts. |
-| `Sandbox.Confine` | The confinement profile's arguments and PID 1's hardening order. |
+| `Sandbox.Confine` | The confinement profile: capabilities kept and dropped, denied system calls, address families, PID 1's own filter rules, devices, kernel settings, and PID 1's hardening order. |
 | `Sandbox.Activation` | The order host resources are created and destroyed in, and crash recovery. |
 | `Sandbox.Exec` | Commands, detached jobs and their capture, and the file descriptors that cross the boundary. |
 | `Sandbox.Layers` | The writable layer, workspace, and roots a snapshot captures, restores, and forks. |
@@ -34,7 +47,24 @@ dependencies, so building it never reaches the network.
 | `Sandbox.Limits` | Disk quota admission against the shared pool. |
 | `Sandbox.Net` | The packet filter, rendering a spec to a chain, install order, and published ports. |
 | `Sandbox.Observe` | The journal, the audit trail, and their independence from every decision. |
+| `Sandbox.Text` | Text as character lists, decimal numbers, names, and paths, with their parsers. |
+| `Sandbox.Addr` | IPv4 addresses and ranges, the reserved ranges, and their text forms. |
+| `Sandbox.Spec` | The sandbox spec: every field, its bounds, and the validation that names each problem. |
+| `Sandbox.HostPolicy` | The administrator's policy file and the refusals it produces for a spec. |
+| `Sandbox.Layout` | Every persistent and runtime path, unit name, and interface name. |
+| `Sandbox.Unit` | The sandbox unit's properties and the exact `systemd-nspawn` argument list. |
+| `Sandbox.Firewall` | The nftables rules for a sandbox, their evaluation, and the script text. |
+| `Sandbox.Wire` | Framing, the requests, their verbs, results, and exit statuses. |
+| `Sandbox.Cli` | The command table, abbreviation, flag scanning, and value parsers. |
+| `Sandbox.Daemon` | The ordered effects of each request, start and stop, recovery, and admission. |
+| `Sandbox.Ids` | Sandbox identifiers and the counter they come from. |
+| `Sandbox.Helpers` | Each helper call: its command line and its contract. |
+| `Sandbox.Tree` | What a seed accepts and what an export keeps. |
+| `Sandbox.Init` | PID 1's replies, control messages, exit statuses, and a command's environment. |
+| `Sandbox.NixProxy` | The Nix worker-protocol operations and how each is handled. |
+| `Sandbox.Report` | Phase observation, status fields, journals, and the audit record's fields. |
 | `SandboxAudit` | Fails the build when a model declaration depends on a nonstandard axiom. |
+| `Reference` | The JSON schemas of the spec and policy, and the reference commands. Translation only; not audited. |
 | `Main` | `sandbox-model`, the executable reference model. |
 
 ## What is proved
@@ -79,7 +109,9 @@ lists the rest.
 
 | Theorem | Statement |
 | --- | --- |
-| `render_baseline`, `render_closed` | No grant removes a baseline argument of the profile, and every argument is a baseline argument or comes from a named grant. |
+| `argv_hardened`, `fuse_iff` | Every sandbox's arguments contain the whole hardening list whatever its spec says, and the only thing a spec adds to the device list is `/dev/fuse`. |
+| `argv_options`, `argv_users` | Every argument but the program is an option, so no spec value is read as one, and the user ID range is the slot's. |
+| `kept_safe`, `dropped_default` | No capability the profile keeps is one the design forbids, and every dropped one is one nspawn would have kept. |
 | `spawn_hardened` | PID 1 starts no process before it has installed its filter. |
 | `cmds_active`, `stop_clears`, `exit_clears` | A command or job record exists only in a sandbox with a unit; a stop, reboot, or payload exit leaves none. |
 | `capture_bounded` | A detached command's captured output never exceeds its limit, and kept plus dropped bytes account for everything written. |
@@ -127,6 +159,58 @@ lists the rest.
 | `decision_ignores_journal`, `unavailable_inert` | No decision depends on the journal's contents, and with the audit journal unavailable nothing changes. |
 | `audit_unforgeable` | An entry from anyone but the daemon is not an audit record, whatever it says. |
 
+**Spec and policy**
+
+| Theorem | Statement |
+| --- | --- |
+| `valid_identity`, `valid_attachments`, `valid_secrets`, `valid_caches`, `valid_ports`, `valid_bounds` | A valid spec's names are names, its paths are paths without `..`, its exports are read-only, its mount points avoid the design's own, its ports are ports, and every list is within its bound. |
+| `validName_no_slash`, `validName_not_option` | A name contains no `/` and does not begin with `-`: it is one path component and never an option. |
+| `permits_limits`, `permits_paths`, `permits_destinations`, `permits_publish` | A permitted spec is within the policy's ceilings, names host paths only beneath an allowed root, reaches only listed ranges, and publishes only where its owner may. |
+| `sandbox_not_internet` | In a valid policy no sandbox address and not the gateway is on the internet, so an `internet` rule never matches them. |
+| `sandboxDir_injective`, `unit_injective`, `interface_injective`, `interface_length` | Two sandboxes never share a directory, unit, or interface name, and an interface name fits the kernel's limit. |
+
+**Firewall**
+
+| Theorem | Statement |
+| --- | --- |
+| `default_deny` | With no rules and no DNS, every new packet is dropped. |
+| `pass_source` | A passed packet has the sandbox's own source address. |
+| `pass_host` | The host receives only a DNS query to the stub, and only with `dns` set. |
+| `pass_sandbox` | A sandbox reaches another only through a rule naming it, at the address of a live sandbox of the same owner. |
+| `pass_external` | A sandbox reaches an outside address only through a range or `internet` rule containing it. |
+
+**Protocol and command line**
+
+| Theorem | Statement |
+| --- | --- |
+| `Wire.decode_encode`, `decode_bounded` | Decoding an encoded frame returns it, and no accepted frame exceeds the limit. |
+| `verbs_distinct`, `verb_known`, `exitCode_injective` | Requests have distinct verbs, every one in the table, and results have distinct exit statuses. |
+| `resolve_exact`, `resolve_prefix`, `resolve_unique` | An exact command word always resolves to itself, a unique prefix to its command, and nothing ambiguous resolves. |
+| `parse_declared`, `commands_send_known` | A parsed command line has only flags its command declares, each with an acceptable value, and every command sends a verb the daemon knows. |
+| `canonical_valid` | A path the CLI sends is absolute and has no `.`, `..`, or empty component. |
+| `Init.decode_encode`, `decode_valid`, `exitStatus_byte` | PID 1's replies round-trip, a malformed reply is rejected, and the CLI's exit status is always a byte. |
+
+**The daemon's procedures**
+
+| Theorem | Statement |
+| --- | --- |
+| `procedure_locks_first` | A procedure that changes anything starts by taking its locks. |
+| `audit_before_change` | Every procedure writes its audit record, and nothing before it changes anything. |
+| `procedure_replies` | Every procedure replies exactly once, last. |
+| `start_order`, `stop_order` | Start's and stop's changes are the activation steps in the order the recovery theorems are about. |
+| `admit_bounds`, `admit_other` | An admitted sandbox keeps the disk pool, the per-user ceiling, and the slot count within bounds, and changes no other user's count. |
+| `take_fresh`, `create_no_conflict`, `fork_no_conflict` | A new identifier was never used before. |
+| `Helpers.argv_options` | A helper's command line is a program, a verb, and options; nothing from a user is read as anything but a value. |
+
+**Trees, the Nix proxy, and reporting**
+
+| Theorem | Statement |
+| --- | --- |
+| `export_kinds`, `export_mode`, `export_executable` | An export holds only directories, files, and symlinks; nothing in it is writable or set-ID; a file stays executable exactly when its owner could execute it. |
+| `classify_closed`, `administrative_refused`, `toRequest_forwards` | An operation outside the table is refused, as is every administrative one, and a forwarded operation is one the abstract proxy forwards. |
+| `phase_active` | The observed phase is active exactly when the sandbox has a directory and a live unit. |
+| `fields_untrusted_names` | No field the daemon sends is one of the journal's trusted fields. |
+
 ## Assumptions
 
 The model takes these platform facts as given. Each is encoded in a
@@ -151,7 +235,9 @@ runtime implementation must check each with a VM test.
 | An XFS project quota keeps everything under a sandbox's project within its quota, and a process in a user namespace cannot change a project ID. | The bound on each sandbox's use in `used_within`. |
 | An ID-mapped mount presents stored user IDs shifted into the sandbox's range, and overlayfs supports it for its layers. | `Alloc.hostUid`; snapshots and forks copy no ownership. |
 | A child of the sandbox's PID 1 has the same namespaces, cgroup, capability bounding set, no-new-privileges flag, and seccomp filters as PID 1, and can loosen none of them. | `Confine.step`; every `Exec` command is such a child. |
-| nspawn applies each argument of the profile as documented, and ignores settings files and inherited environment switches. | `Confine.Arg`. |
+| nspawn applies each argument of the profile as documented, and ignores settings files and inherited environment switches. | `Unit.argv`. |
+| nftables evaluates a chain's rules in order and a verdict map by the packet's input interface. | `Firewall.eval`. |
+| The Nix worker protocol's operation numbers are those of the packaged release. | `NixProxy.table`. |
 | No process in a sandbox can connect to its exec socket, and a file descriptor the helper identifies as a pseudo-terminal master is one. | `Exec.forward`. |
 | The kernel reports the interface a packet arrived on; sandbox root cannot change its address, routes, or the host end of its interface; a packet to a host address is never forwarded. | `Packet.sender`; `Dest.resolver`. |
 | An nftables transaction applies entirely or not at all, and a drop in the sandbox table is final. | One `Net.Step` is one change. |
@@ -164,6 +250,12 @@ runtime implementation must check each with a VM test.
 
 - The theorems are about the model's definitions. The vectors, not a proof,
   connect them to the implementation, and only on the inputs they list.
+- The JSON encodings of the spec, policy, requests, and replies are fixed by
+  the `Reference` library's readers, which are tested by the vectors and not
+  proved.
+- What a helper does on the host is stated as a contract in prose on each
+  `Helpers.Call`; the model fixes its command line and when it is called, not
+  its system calls.
 - Kernel, systemd, and Nix behavior is outside the model; it enters only
   through the assumptions above. The kernel's enforcement of the confinement
   profile is one of them: the model fixes which arguments the daemon passes,
@@ -185,21 +277,40 @@ that command: `NAME.input.json` and `NAME.expected.json`.
 
 | Command | Runtime part that must reproduce it | What a vector fixes |
 | --- | --- | --- |
-| `update` | `aos-sbx-store` | The target closure and the ordered root and mount actions of a store update. |
+| `cli` | `aos-sandbox` | The command, arguments, and flags a command line parses to, or its error. |
+| `values` | `aos-sandbox` | What each kind of argument accepts and what it means. |
+| `frame` | `aos-sandbox`, `aos-sandboxd` | Frame encoding, and which byte sequences are a frame, incomplete, or too large. |
+| `request` | `aos-sandbox`, `aos-sandboxd` | Which JSON objects are requests, and the decision that authorizes each. |
+| `spec` | `aos-sandboxd` | The problems of a spec and the policy's refusals for it. |
 | `requests` | `aos-sandboxd` | The response to each of a sequence of requests, and the resulting owners, phases, grants, slots, and audit record count. |
-| `profile` | `aos-sandboxd` | The confinement arguments and the user ID range, project ID, and address of a slot. |
-| `network` | `aos-sbx-net` | The chain a spec renders to and the verdict on each packet. |
-| `netsteps` | `aos-sbx-net` | Which orders of chain, interface, flow, and spec changes are accepted. |
-| `ports` | `aos-sandboxd` | Which publish requests are allowed, denied, or in conflict. |
+| `admit` | `aos-sandboxd` | Which new sandboxes are admitted, and each slot's user ID range, project ID, and address. |
+| `procedure` | `aos-sandboxd` | The ordered effects of a request, including each helper's command line. |
+| `unit` | `aos-sandboxd` | The unit's name, properties, and `systemd-nspawn` arguments for a spec. |
+| `layout` | every part | Every path, unit, interface, and chain name of a sandbox. |
+| `audit` | `aos-sandboxd` | An audit record's journal fields and the result's exit status. |
 | `activation` | `aos-sandboxd` | Which orders of resource creation and teardown are accepted, and what recovery makes of a leftover state. |
-| `attach` | `aos-sbx-bind` | The mount steps that bring one attachment to its wanted state from any state. |
-| `commands` | `aos-sbx-init` | Command numbering, capture accounting, and which records survive each event. |
+| `ports` | `aos-sandboxd` | Which publish requests are allowed, denied, or in conflict. |
 | `quota` | `aos-sandboxd` | Which sandboxes are admitted against the disk pool. |
+| `firewall` | `aos-sbx-net` | The nftables script that installs and removes a sandbox's rules, and the verdict on each packet. |
+| `network` | `aos-sbx-net` | The abstract chain a spec renders to and the verdict on each packet. |
+| `netsteps` | `aos-sbx-net` | Which orders of chain, interface, flow, and spec changes are accepted. |
+| `update` | `aos-sbx-store` | The target closure and the ordered root and mount actions of a store update. |
+| `proxy` | `aos-sbx-nixproxy` | How each worker-protocol operation number is handled. |
+| `attach` | `aos-sbx-bind` | The mount steps that bring one attachment to its wanted state from any state. |
+| `tree` | `aos-sbx-tree` | What an export keeps of each kind of node and mode, and which entry names a seed accepts. |
+| `environment` | `aos-sbx-exec` | A command's environment, user, group, and working directory. |
+| `reply` | `aos-sbx-exec`, `aos-sandbox` | Which eight bytes are a reply from PID 1, and the exit status each gives. |
+| `commands` | `aos-sbx-init` | Command numbering, capture accounting, and which records survive each event. |
 
-The comment above each command in
-[`Main.lean`](../../../formal/sandbox/Main.lean) gives its input and output
-format. `Main.lean` only translates JSON; every answer comes from a model
-definition.
+Each command's input and output format is documented above its namespace in
+[`Reference/Abstract.lean`](../../../formal/sandbox/Reference/Abstract.lean)
+and
+[`Reference/Concrete.lean`](../../../formal/sandbox/Reference/Concrete.lean);
+[`Reference/Schema.lean`](../../../formal/sandbox/Reference/Schema.lean)
+gives the spec and policy schemas, and
+[`Reference/WireJson.lean`](../../../formal/sandbox/Reference/WireJson.lean)
+the request and reply schemas. The `Reference` library only translates
+JSON; every answer comes from a model definition.
 
 An implementation replays every vector for its part and must produce the
 same output; where the output is a list of actions or steps, in the same
@@ -211,9 +322,9 @@ To add a vector, write the input, generate the expected file with
 the cases the design depends on; they are examples, and the theorems, not
 the vectors, cover all inputs.
 
-Secrets, exports, and caches have no vectors: their definitions take the
-host's files and trees as parameters, so a vector would only restate its
-input.
+Secret delivery, snapshot contents, and cache layers have no vectors: their
+definitions take the host's files and trees as parameters, so a vector would
+only restate its input.
 
 ## Building and checking
 

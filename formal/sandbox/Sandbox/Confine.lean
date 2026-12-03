@@ -1,28 +1,37 @@
-import Sandbox.Alloc
+import Sandbox.Text
 
 /-!
 # Confinement
 
-Every sandbox runs under one fixed profile. Its root user is root of a private
-user namespace: it can mount, change root, trace its own processes, and
-create further namespaces, so build sandboxes and unprivileged containers
-work inside. It cannot load modules, use `bpf`, performance events, io_uring
-or kernel keyrings, open raw sockets, reach netfilter, see a real device, or
-change its own network address. The profile is `systemd-nspawn`'s own
-options, properties of the unit, and a small seccomp filter that
-`aos-sbx-init` installs before it reads anything the payload controls.
+Every sandbox runs under one fixed profile; a spec cannot loosen it and has
+one optional grant, `/dev/fuse`. Root inside is root of a private user
+namespace of 65536 IDs: it can mount, change root, trace its own processes,
+and create further namespaces, so build sandboxes and unprivileged containers
+work inside. It cannot load modules, use `bpf`, performance events, io_uring,
+`userfaultfd`, or kernel keyrings, open raw or packet sockets, reach
+netfilter, see a real device, or change its network address.
 
-What the model fixes about the profile is its shape, not the kernel's
-enforcement of each option, which is an assumption:
+The profile has four parts. This module holds the data of each; `Unit`
+renders the first two for one sandbox.
 
-* The daemon renders the unit's arguments from a closed vocabulary. A spec
-  contributes only through named grants, never through an argument string,
-  and no grant removes a baseline argument (`render_baseline`,
-  `render_closed`).
-* The user namespace is the one the sandbox's slot determines
-  (`render_users`).
-* PID 1 starts no process before it has installed its filter, and every
-  later process is its descendant (`spawn_hardened`, `step_hardened`).
+1. **Unit properties**: a closed device policy, resource limits, and the
+   host-owned network namespace (`Unit.properties`).
+2. **nspawn arguments**: a private user namespace, no new privileges, the
+   capability bounding set (`keptCaps`), the system calls removed from
+   nspawn's allow list (`deniedSyscalls`), and the socket families allowed
+   (`families`).
+3. **PID 1's filter** (`initRules`): three seccomp rules `aos-sbx-init`
+   installs as its first act, before it reads any byte the payload controls.
+4. **Host settings** (`hostSysctls`), set by the AOS module that installs the
+   daemon.
+
+There is no sandbox-specific SELinux or Landlock policy. The boundary is the
+user namespace, the bounding set, and the two seccomp filters.
+
+The kernel's enforcement of each part is an assumption checked by VM tests,
+not a theorem. What is proved here is that the profile is internally
+consistent (`dropped_default`, `kept_safe`) and that PID 1 starts nothing
+before its filter is in place (`spawn_hardened`).
 
 The kernel is shared with the host. A kernel bug reachable through the
 system calls the profile leaves open compromises the host; only a separate
@@ -31,81 +40,101 @@ kernel would remove that risk.
 
 namespace Sandbox.Confine
 
-/-- An optional part of the profile a spec may ask for. -/
-inductive Grant where
-  /-- Access to `/dev/fuse`. -/
-  | fuse
+/-! ## Capabilities -/
+
+/-- The bounding set `systemd-nspawn` 261 gives a container that does not use
+nspawn's own private networking. Read from `nspawn.c`; a VM test compares the
+resulting `CapBnd` of PID 1 with `keptCaps`. -/
+def nspawnCaps : List Text :=
+  [t!"CAP_AUDIT_CONTROL", t!"CAP_AUDIT_WRITE", t!"CAP_CHOWN", t!"CAP_DAC_OVERRIDE",
+   t!"CAP_DAC_READ_SEARCH", t!"CAP_FOWNER", t!"CAP_FSETID", t!"CAP_IPC_OWNER", t!"CAP_KILL",
+   t!"CAP_LEASE", t!"CAP_LINUX_IMMUTABLE", t!"CAP_MKNOD", t!"CAP_NET_BIND_SERVICE",
+   t!"CAP_NET_BROADCAST", t!"CAP_NET_RAW", t!"CAP_SETFCAP", t!"CAP_SETGID", t!"CAP_SETPCAP",
+   t!"CAP_SETUID", t!"CAP_SYS_ADMIN", t!"CAP_SYS_BOOT", t!"CAP_SYS_CHROOT", t!"CAP_SYS_NICE",
+   t!"CAP_SYS_PTRACE", t!"CAP_SYS_RESOURCE", t!"CAP_SYS_TTY_CONFIG"]
+
+/-- The capabilities the profile removes from that set
+(`--drop-capability=`). -/
+def droppedCaps : List Text :=
+  [t!"CAP_AUDIT_CONTROL", t!"CAP_AUDIT_WRITE", t!"CAP_SYS_BOOT", t!"CAP_MKNOD", t!"CAP_NET_RAW",
+   t!"CAP_NET_BROADCAST", t!"CAP_LINUX_IMMUTABLE", t!"CAP_SYS_TTY_CONFIG"]
+
+/-- The bounding set of every process in a sandbox. Each is scoped to the
+sandbox's user namespace. -/
+def keptCaps : List Text :=
+  nspawnCaps.filter fun cap => !droppedCaps.contains cap
+
+/-- Capabilities no sandbox process may ever hold in its bounding set. -/
+def forbiddenCaps : List Text :=
+  [t!"CAP_SYS_MODULE", t!"CAP_SYS_RAWIO", t!"CAP_SYS_TIME", t!"CAP_SYS_BOOT", t!"CAP_BPF",
+   t!"CAP_PERFMON", t!"CAP_NET_ADMIN", t!"CAP_NET_RAW", t!"CAP_MKNOD", t!"CAP_AUDIT_CONTROL",
+   t!"CAP_AUDIT_READ", t!"CAP_MAC_ADMIN", t!"CAP_MAC_OVERRIDE", t!"CAP_SYSLOG",
+   t!"CAP_WAKE_ALARM", t!"CAP_BLOCK_SUSPEND", t!"CAP_CHECKPOINT_RESTORE", t!"CAP_SYS_PACCT"]
+
+/-- Every dropped capability is one nspawn would have kept: the drop list has
+no dead entry. -/
+theorem dropped_default : ∀ cap ∈ droppedCaps, cap ∈ nspawnCaps := by decide
+
+/-- The bounding set holds no forbidden capability. -/
+theorem kept_safe : ∀ cap ∈ forbiddenCaps, cap ∉ keptCaps := by decide
+
+example : keptCaps.length = 18 := by decide
+
+/-! ## System calls and sockets -/
+
+/-- System calls removed from nspawn's allow list
+(`--system-call-filter=~...`). nspawn's own list already excludes `bpf`,
+`perf_event_open`, `open_by_handle_at`, the module, raw I/O, clock, swap, and
+reboot groups, because the bounding set lacks the capability that would
+enable each. Mounting, `unshare`, `setns`, and `clone3` stay allowed: nested
+containers need them. -/
+def deniedSyscalls : List Text :=
+  [t!"io_uring_setup", t!"io_uring_enter", t!"io_uring_register", t!"userfaultfd", t!"add_key",
+   t!"keyctl", t!"request_key"]
+
+/-- The socket families a sandbox may create
+(`--restrict-address-families=`). -/
+def families : List Text :=
+  [t!"AF_UNIX", t!"AF_INET", t!"AF_INET6", t!"AF_NETLINK"]
+
+/-- A rule of the filter `aos-sbx-init` installs. Each fails the call with
+`EPERM`; everything else is allowed, because nspawn's filter already
+applies. -/
+inductive InitRule where
+  /-- Any system call made through an ABI other than x86-64: i386 and x32.
+  The i386 `socketcall` multiplexer would make the next rule unsound. -/
+  | foreignAbi
+  /-- `socket(AF_NETLINK, _, NETLINK_NETFILTER)`. A nested network namespace
+  gives the payload `CAP_NET_ADMIN` there, and nf_tables is the largest
+  kernel attack surface reachable from a user namespace. -/
+  | netfilterSocket
+  /-- `ioctl(_, TIOCSTI, _)`: injecting input into a terminal. -/
+  | terminalInject
   deriving Repr, DecidableEq
 
-/-- One element of the unit's properties and `systemd-nspawn` arguments. The
-vocabulary is closed: nothing here carries text from a spec. -/
-inductive Arg where
-  /-- Ignore `.nspawn` settings files and inherited environment switches. -/
-  | settingsOff
-  /-- Do not register with a machine manager; stay in the unit's cgroup. -/
-  | keepUnit
-  /-- A private user namespace of 65536 IDs starting at a host user ID. -/
-  | privateUsers (base : Nat)
-  /-- No process gains privileges through a set-user-ID file. -/
-  | noNewPrivileges
-  /-- Drop the capabilities the profile removes from nspawn's default set. -/
-  | dropCapabilities
-  /-- Deny the system calls the profile removes from nspawn's allow list. -/
-  | denySyscalls
-  /-- Allow only Unix, IPv4, IPv6, and netlink sockets. -/
-  | restrictFamilies
-  /-- Closed device policy with pseudo-terminals allowed. -/
-  | devicesClosed
-  /-- Join the network namespace `aos-sbx-net` made, owned by the host. -/
-  | hostNetns (id : Nat)
-  /-- Run `aos-sbx-init` from a read-only store path. -/
-  | initFromStore
-  /-- Allow `/dev/fuse`. -/
-  | allowFuse
-  deriving Repr, DecidableEq
+/-- The filter PID 1 installs, in order. -/
+def initRules : List InitRule :=
+  [.foreignAbi, .netfilterSocket, .terminalInject]
 
-/-- The arguments every sandbox gets. -/
-def baseline (uidBase slot id : Nat) : List Arg :=
-  [.settingsOff, .keepUnit, .privateUsers (Alloc.hostUid uidBase slot 0), .noNewPrivileges,
-   .dropCapabilities, .denySyscalls, .restrictFamilies, .devicesClosed, .hostNetns id,
-   .initFromStore]
+/-- The device nodes in a sandbox's `/dev`, made by nspawn. No other device
+node can be created (`CAP_MKNOD` is dropped) or opened (the unit's device
+policy is closed). -/
+def devices : List Text :=
+  [t!"null", t!"zero", t!"full", t!"random", t!"urandom", t!"tty", t!"ptmx"]
 
-/-- The arguments a grant adds. -/
-def grantArgs : Grant → List Arg
-  | .fuse => [.allowFuse]
+/-- Host kernel settings the profile depends on, as `sysctl` name and value. -/
+def hostSysctls : List (Text × Text) :=
+  [(t!"dev.tty.legacy_tiocsti", t!"0"), (t!"kernel.unprivileged_bpf_disabled", t!"1"),
+   (t!"kernel.dmesg_restrict", t!"1"), (t!"kernel.kptr_restrict", t!"1"),
+   (t!"kernel.yama.ptrace_scope", t!"1"), (t!"net.ipv4.ip_forward", t!"1")]
 
-/-- The arguments for one sandbox: a function of its slot, identifier, and
-grants, recomputed at each start. -/
-def render (uidBase slot id : Nat) (grants : List Grant) : List Arg :=
-  baseline uidBase slot id ++ grants.flatMap grantArgs
-
-variable {uidBase slot id : Nat} {grants : List Grant}
-
-/-- No grant removes a baseline argument. -/
-theorem render_baseline : ∀ arg ∈ baseline uidBase slot id, arg ∈ render uidBase slot id grants :=
-  fun _ mem => List.mem_append_left _ mem
-
-/-- Every argument is a baseline argument or comes from a grant in the spec. -/
-theorem render_closed {arg : Arg} (mem : arg ∈ render uidBase slot id grants) :
-    arg ∈ baseline uidBase slot id ∨ ∃ grant ∈ grants, arg ∈ grantArgs grant := by
-  rcases List.mem_append.mp mem with mem | mem
-  · exact .inl mem
-  · obtain ⟨grant, granted, adds⟩ := List.mem_flatMap.mp mem
-    exact .inr ⟨grant, granted, adds⟩
-
-/-- The user namespace starts at the host user ID the slot determines. -/
-theorem render_users :
-    .privateUsers (Alloc.hostUid uidBase slot 0) ∈ render uidBase slot id grants :=
-  render_baseline _ (by simp [baseline])
-
-/-- Without the grant, a sandbox has no `/dev/fuse`. -/
-theorem render_no_fuse (ungranted : Grant.fuse ∉ grants) :
-    Arg.allowFuse ∉ render uidBase slot id grants := by
-  intro mem
-  rcases render_closed mem with base | ⟨grant, granted, _⟩
-  · simp [baseline] at base
-  · cases grant
-    exact ungranted granted
+/-- Settings `aos-sbx-net` writes inside each sandbox's network namespace, so
+that binding a low port and unprivileged ping work without any network
+capability. -/
+def guestSysctls : List (Text × Text) :=
+  [(t!"net.ipv4.ip_unprivileged_port_start", t!"0"),
+   (t!"net.ipv4.ping_group_range", t!"0 65535"),
+   (t!"net.ipv6.conf.all.disable_ipv6", t!"1")]
 
 /-! ## PID 1 -/
 

@@ -1,0 +1,715 @@
+import Sandbox.Wire
+
+/-!
+# The command line
+
+`aos-sandbox` is unprivileged. It parses its arguments, turns them into one
+or two requests (`Wire`), and prints the reply. It holds no authority: every
+check it makes, the daemon makes again.
+
+`commands` is the whole command line: each command's words, its positional
+arguments and their kinds, its flags, and the request it sends. `parse` is
+the parser. Everything the CLI accepts is in the table; there is no
+pass-through of an unknown flag.
+
+## Rules
+
+* **Commands may be abbreviated** to any prefix that names exactly one
+  command at its level (`resolve`). An exact name always wins
+  (`resolve_exact`), an abbreviation resolves only to a command it is a
+  prefix of (`resolve_prefix`), and an ambiguous one is an error that lists
+  the candidates, never a guess (`resolve_unique`). Flags are never
+  abbreviated.
+* **Flags are `--name` or `--name=value` or `--name value`.** There are no
+  single-letter flags. A flag a command does not declare is an error, as is a
+  second use of a flag not marked as repeatable (`scan_flags`).
+* **`--` ends flags.** For a command that runs something (`exec`, `shell`),
+  everything after its positional arguments is the command to run, verbatim,
+  with or without `--`; it is never read as a flag of `aos-sandbox`.
+* **Every value is checked by its kind** (`accepts`) before any request is
+  sent, so a malformed name, path, rule, or size never reaches the daemon.
+* A flag's name is the JSON field its value is sent in.
+
+A sandbox is named by its name or its identifier. The CLI sends `list`,
+finds the sandboxes the caller can see with that name, and uses the
+identifier if there is exactly one (`pick`); with several, it asks for the
+identifier.
+
+A host path may be relative; the CLI makes it absolute against its working
+directory without following links (`canonical`), and refuses `..`.
+
+## Exit status
+
+0 on success; 2 for a command line `parse` rejects; otherwise
+`Wire.Result.exitCode`. `exec` and `shell` exit with the command's status.
+-/
+
+namespace Sandbox.Cli
+
+open Text Addr Spec
+
+/-! ## Values -/
+
+/-- Splits text at the first occurrence of a separator. -/
+def splitFirst (sep : Char) : Text → Option (Text × Text)
+  | [] => none
+  | c :: cs =>
+    if c = sep then some ([], cs)
+    else (splitFirst sep cs).map fun (before, after) => (c :: before, after)
+
+/-- Reads a size in bytes: a number with an optional binary suffix `K`, `M`,
+`G`, or `T`. -/
+def size? (raw : Text) : Option Nat :=
+  match raw.reverse with
+  | 'K' :: digits => (number? digits.reverse).map (· * 1024)
+  | 'M' :: digits => (number? digits.reverse).map (· * 1048576)
+  | 'G' :: digits => (number? digits.reverse).map (· * 1073741824)
+  | 'T' :: digits => (number? digits.reverse).map (· * 1099511627776)
+  | _ => number? raw
+
+/-- What a network rule names, as typed: a sandbox is still a name. -/
+inductive RuleTarget where
+  | cidr (range : Cidr)
+  | internet
+  | sandbox (name : Text)
+  deriving Repr, DecidableEq
+
+/-- A network rule as typed: `DEST[:PORT][/tcp|/udp]`, where `DEST` is a
+range, `internet`, or `sandbox:NAME`. -/
+structure RuleArg where
+  target : RuleTarget
+  port : Option Nat
+  proto : Option Proto
+  deriving Repr, DecidableEq
+
+/-- Splits a trailing `/tcp` or `/udp` from a rule. -/
+def splitProto (raw : Text) : Text × Option Proto :=
+  match raw.reverse with
+  | 'p' :: 'c' :: 't' :: '/' :: rest => (rest.reverse, some .tcp)
+  | 'p' :: 'd' :: 'u' :: '/' :: rest => (rest.reverse, some .udp)
+  | _ => (raw, none)
+
+/-- Reads an optional `:PORT`. -/
+def port? (raw : Option Text) : Option (Option Nat) :=
+  match raw with
+  | none => some none
+  | some digits => (number? digits).filter validPort |>.map some
+
+/-- Splits `HEAD[:TAIL]`. -/
+def headTail (raw : Text) : Text × Option Text :=
+  match splitFirst ':' raw with
+  | some (head, tail) => (head, some tail)
+  | none => (raw, none)
+
+/-- Reads a network rule. -/
+def rule? (raw : Text) : Option RuleArg :=
+  let (body, proto) := splitProto raw
+  let (target, tail) : Option RuleTarget × Option Text :=
+    match splitFirst ':' body with
+    | some (head, rest) =>
+      if head = t!"sandbox" then
+        let (name, tail) := headTail rest
+        (if validName name then some (.sandbox name) else none, tail)
+      else if head = t!"internet" then (some .internet, some rest)
+      else ((Cidr.parse? head).map .cidr, some rest)
+    | none =>
+      if body = t!"internet" then (some .internet, none)
+      else ((Cidr.parse? body).map .cidr, none)
+  match target, port? tail with
+  | some target, some port => some ⟨target, port, proto⟩
+  | _, _ => none
+
+/-- Reads a published port: `[HOSTADDR:]HOSTPORT:SANDBOXPORT`. The host
+address defaults to 127.0.0.1. -/
+def publish? (raw : Text) : Option Publish :=
+  let ports (address : Nat) (host sandbox : Text) : Option Publish :=
+    match (number? host).filter validPort, (number? sandbox).filter validPort with
+    | some hostPort, some sandboxPort => some ⟨address, hostPort, sandboxPort⟩
+    | _, _ => none
+  match splitOn ':' raw with
+  | [host, sandbox] => ports 2130706433 host sandbox
+  | [address, host, sandbox] => (dotted? address).bind fun address => ports address host sandbox
+  | _ => none
+
+/-- A grant as typed: `user:NAME=ROLE` or `group:NAME=ROLE`. The CLI looks
+the name up in the user database and sends its number. -/
+structure GrantArg where
+  group : Bool
+  name : Text
+  share : Authz.Share
+  deriving Repr, DecidableEq
+
+def grant? (raw : Text) : Option GrantArg :=
+  match splitFirst '=' raw with
+  | some (subject, role) =>
+    let share : Option Authz.Share :=
+      if role = t!"viewer" then some .viewer
+      else if role = t!"operator" then some .operator
+      else none
+    match splitFirst ':' subject, share with
+    | some (kind, name), some share =>
+      if !validName name then none
+      else if kind = t!"user" then some ⟨false, name, share⟩
+      else if kind = t!"group" then some ⟨true, name, share⟩
+      else none
+    | _, _ => none
+  | none => none
+
+/-- Where the CLI takes a supplied secret's value from. -/
+inductive SecretFrom where
+  /-- The CLI's standard input. -/
+  | stdin
+  /-- A variable of the CLI's environment. -/
+  | env (name : Text)
+  /-- A file the CLI reads itself. -/
+  | file (path : Text)
+  deriving Repr, DecidableEq
+
+/-- Reads `NAME=-`, `NAME=env:VAR`, or `NAME=file:PATH`. -/
+def secret? (raw : Text) : Option (Text × SecretFrom) :=
+  match splitFirst '=' raw with
+  | some (name, source) =>
+    if !validName name then none
+    else if source = t!"-" then some (name, .stdin)
+    else
+      match splitFirst ':' source with
+      | some (kind, value) =>
+        if kind = t!"env" && validEnvName value then some (name, .env value)
+        else if kind = t!"file" && !value.isEmpty then some (name, .file value)
+        else none
+      | none => none
+  | none => none
+
+/-- A path joined to a working directory, with empty and `.` components
+dropped. -/
+def absolute (cwd path : Text) : Text :=
+  let joined := if path.head? = some '/' then path else cwd ++ t!"/" ++ path
+  t!"/" ++ join t!"/" ((splitOn '/' joined).filter fun part => !part.isEmpty && part != t!".")
+
+/-- Makes a path absolute against a working directory, without following
+links: `.` components are dropped and `..` is refused. -/
+def canonical (cwd path : Text) : Option Text :=
+  if validPath (absolute cwd path) then some (absolute cwd path) else none
+
+/-- A canonical path is a valid path. -/
+theorem canonical_valid {cwd path result : Text} (h : canonical cwd path = some result) :
+    validPath result = true := by
+  unfold canonical at h
+  split at h
+  · next valid =>
+    rw [Option.some.injEq] at h
+    exact h ▸ valid
+  · simp at h
+
+/-- The kind of a positional argument or a flag's value. -/
+inductive Kind where
+  /-- A sandbox: a name or an identifier. -/
+  | sandbox
+  | name
+  /-- A host path, absolute or relative. -/
+  | path
+  | storePath
+  | number
+  | size
+  | rule
+  | publish
+  | grant
+  | secret
+  /-- `VAR=VALUE`. -/
+  | assign
+  /-- `SANDBOX/EXPORT`. -/
+  | exportRef
+  /-- `stopped`, `running`, `frozen`, or `removed`. -/
+  | phase
+  /-- `on` or `off`. -/
+  | switch
+  /-- `closure` or `open`. -/
+  | storeMode
+  /-- Anything. -/
+  | free
+  deriving Repr, DecidableEq
+
+/-- Whether typed text is acceptable for a kind. -/
+def accepts : Kind → Text → Bool
+  | .sandbox, raw => validName raw || (number? raw).isSome
+  | .name, raw => validName raw
+  | .path, raw => !raw.isEmpty && !raw.contains '\x00'
+  | .storePath, raw => validStorePath raw
+  | .number, raw => (number? raw).isSome
+  | .size, raw => (size? raw).isSome
+  | .rule, raw => (rule? raw).isSome
+  | .publish, raw => (publish? raw).isSome
+  | .grant, raw => (grant? raw).isSome
+  | .secret, raw => (secret? raw).isSome
+  | .assign, raw =>
+    match splitFirst '=' raw with
+    | some (name, value) => validEnvName name && validEnvValue value
+    | none => false
+  | .exportRef, raw =>
+    match splitFirst '/' raw with
+    | some (sandbox, name) => (validName sandbox || (number? sandbox).isSome) && validName name
+    | none => false
+  | .phase, raw => [t!"stopped", t!"running", t!"frozen", t!"removed"].contains raw
+  | .switch, raw => raw = t!"on" || raw = t!"off"
+  | .storeMode, raw => raw = t!"closure" || raw = t!"open"
+  | .free, _ => true
+
+/-! ## Commands -/
+
+/-- A flag of a command. -/
+structure Flag where
+  /-- The name after `--`; also the JSON field its value is sent in. -/
+  long : Text
+  /-- The kind of its value; none for a flag that takes no value. -/
+  value : Option Kind
+  /-- Whether it may be given more than once. -/
+  many : Bool
+
+/-- One command. -/
+structure Command where
+  /-- The words that select it. -/
+  words : List Text
+  /-- Its positional arguments: the JSON field each is sent in, and its
+  kind. -/
+  args : List (Text × Kind)
+  /-- Whether everything after the positional arguments is a command to run
+  in the sandbox. -/
+  rest : Bool
+  flags : List Flag
+  /-- The verb of the request it sends (`Wire.Request.verb`). -/
+  sends : Text
+
+/-- A flag with a value, given once. -/
+def one (long : Text) (kind : Kind) : Flag := ⟨long, some kind, false⟩
+
+/-- A flag with a value, repeatable. -/
+def many (long : Text) (kind : Kind) : Flag := ⟨long, some kind, true⟩
+
+/-- A flag without a value. -/
+def switch (long : Text) : Flag := ⟨long, none, false⟩
+
+/-- The flags that set a spec, shared by `create` and `configure`. -/
+def specFlags : List Flag :=
+  [one t!"image" .storePath, one t!"store" .storeMode, many t!"root" .storePath,
+   one t!"memory" .size, one t!"cpu" .number, one t!"tasks" .number, one t!"disk" .size,
+   one t!"fuse" .switch, one t!"dns" .switch, many t!"allow" .rule, many t!"publish" .publish,
+   many t!"cache" .free, many t!"secret-file" .assign, many t!"secret-supplied" .name,
+   many t!"socket" .assign, one t!"user" .number, one t!"group" .number, one t!"workdir" .free,
+   many t!"env" .assign]
+
+/-- The flags that say how to run a command. -/
+def runFlags : List Flag :=
+  [switch t!"tty", switch t!"no-tty", switch t!"no-stdin", switch t!"detach",
+   one t!"output-limit" .size, one t!"user" .number, one t!"group" .number,
+   one t!"workdir" .free, many t!"env" .assign]
+
+/-- The sandbox argument every per-sandbox command starts with. -/
+def box : Text × Kind := (t!"sandbox", .sandbox)
+
+/-- Every command. -/
+def commands : List Command :=
+  [⟨[t!"create"], [(t!"name", .name)], false,
+      specFlags ++ [one t!"seed" .path, one t!"seed-export" .exportRef, many t!"share" .grant],
+      t!"create"⟩,
+   ⟨[t!"configure"], [box], false, specFlags, t!"configure"⟩,
+   ⟨[t!"fork"], [box, (t!"name", .name)], false, [], t!"fork"⟩,
+   ⟨[t!"start"], [box], false, [many t!"secret" .secret], t!"start"⟩,
+   ⟨[t!"stop"], [box], false, [], t!"stop"⟩,
+   ⟨[t!"freeze"], [box], false, [], t!"freeze"⟩,
+   ⟨[t!"thaw"], [box], false, [], t!"thaw"⟩,
+   ⟨[t!"remove"], [box], false, [], t!"remove"⟩,
+   ⟨[t!"repair"], [box], false, [switch t!"dry-run"], t!"repair"⟩,
+   ⟨[t!"list"], [], false, [switch t!"all", switch t!"json"], t!"list"⟩,
+   ⟨[t!"limits"], [], false, [switch t!"json"], t!"limits"⟩,
+   ⟨[t!"status"], [box], false, [switch t!"json"], t!"status"⟩,
+   ⟨[t!"logs"], [box], false,
+      [switch t!"follow", one t!"lines" .number, one t!"since" .free, switch t!"json"], t!"logs"⟩,
+   ⟨[t!"events"], [box], false,
+      [switch t!"follow", one t!"since" .free, switch t!"json"], t!"events"⟩,
+   ⟨[t!"stats"], [box], false, [switch t!"json"], t!"stats"⟩,
+   ⟨[t!"wait"], [box], false, [one t!"for" .phase, one t!"timeout" .number], t!"wait"⟩,
+   ⟨[t!"exec"], [box], true, runFlags, t!"exec"⟩,
+   ⟨[t!"shell"], [box], false, [one t!"user" .number, one t!"workdir" .free], t!"exec"⟩,
+   ⟨[t!"forward"], [box, (t!"ports", .free)], false, [], t!"dial"⟩,
+   ⟨[t!"job", t!"list"], [box], false, [switch t!"json"], t!"job"⟩,
+   ⟨[t!"job", t!"logs"], [box, (t!"job", .number)], false, [switch t!"follow"], t!"job"⟩,
+   ⟨[t!"job", t!"wait"], [box, (t!"job", .number)], false, [], t!"job"⟩,
+   ⟨[t!"job", t!"kill"], [box, (t!"job", .number)], false, [one t!"signal" .number], t!"job"⟩,
+   ⟨[t!"snapshot", t!"create"], [box, (t!"name", .name)], false, [], t!"snapshot"⟩,
+   ⟨[t!"snapshot", t!"list"], [box], false, [switch t!"json"], t!"snapshots"⟩,
+   ⟨[t!"snapshot", t!"delete"], [box, (t!"name", .name)], false, [], t!"snapshot-delete"⟩,
+   ⟨[t!"restore"], [box, (t!"name", .name)], false, [], t!"restore"⟩,
+   ⟨[t!"store", t!"add"], [box, (t!"add", .storePath)], false, [], t!"roots"⟩,
+   ⟨[t!"store", t!"remove"], [box, (t!"remove", .storePath)], false, [], t!"roots"⟩,
+   ⟨[t!"store", t!"list"], [box], false, [switch t!"json"], t!"status"⟩,
+   ⟨[t!"attach"], [box, (t!"name", .name), (t!"source", .free)], false,
+      [switch t!"write", switch t!"replace", switch t!"export"], t!"attach"⟩,
+   ⟨[t!"detach"], [box, (t!"name", .name)], false, [], t!"detach"⟩,
+   ⟨[t!"export", t!"create"], [box, (t!"name", .name)], false,
+      [one t!"subpath" .free, switch t!"freeze"], t!"export"⟩,
+   ⟨[t!"export", t!"list"], [box], false, [switch t!"json"], t!"exports"⟩,
+   ⟨[t!"export", t!"delete"], [box, (t!"name", .name)], false, [], t!"export-delete"⟩,
+   ⟨[t!"export", t!"path"], [box, (t!"name", .name)], false, [], t!"export-view"⟩,
+   ⟨[t!"net", t!"allow"], [box, (t!"rule", .rule)], false, [], t!"allow"⟩,
+   ⟨[t!"net", t!"deny"], [box, (t!"rule", .rule)], false, [], t!"deny"⟩,
+   ⟨[t!"net", t!"show"], [box], false, [switch t!"json"], t!"status"⟩,
+   ⟨[t!"share"], [box, (t!"grant", .grant)], false, [], t!"share"⟩,
+   ⟨[t!"unshare"], [box, (t!"subject", .free)], false, [], t!"share"⟩,
+   ⟨[t!"access"], [box], false, [switch t!"json"], t!"access"⟩,
+   ⟨[t!"cache", t!"clear"], [box], false, [], t!"cache-clear"⟩]
+
+/-- Every command sends a request the daemon knows. -/
+theorem commands_send_known : ∀ command ∈ commands, command.sends ∈ Wire.verbs := by decide
+
+/-- No two commands have the same words. -/
+theorem commands_distinct : (commands.map (·.words)).Nodup := by decide
+
+/-! ## Choosing a command -/
+
+/-- A reason a command line is rejected. The CLI prints it and exits 2. -/
+inductive Error where
+  | noCommand
+  | unknownCommand (word : Text)
+  | ambiguous (word : Text) (candidates : List Text)
+  | unknownFlag (token : Text)
+  | missingValue (flag : Text)
+  | unexpectedValue (flag : Text)
+  | repeated (flag : Text)
+  | badValue (field : Text) (raw : Text)
+  | missingArgument (field : Text)
+  | extraArgument (raw : Text)
+  deriving Repr, DecidableEq
+
+/-- An error's name and the text it is about, for the CLI's message. -/
+def Error.code : Error → Text × List Text
+  | .noCommand => (t!"noCommand", [])
+  | .unknownCommand word => (t!"unknownCommand", [word])
+  | .ambiguous word candidates => (t!"ambiguous", word :: candidates)
+  | .unknownFlag token => (t!"unknownFlag", [token])
+  | .missingValue flag => (t!"missingValue", [flag])
+  | .unexpectedValue flag => (t!"unexpectedValue", [flag])
+  | .repeated flag => (t!"repeated", [flag])
+  | .badValue field raw => (t!"badValue", [field, raw])
+  | .missingArgument field => (t!"missingArgument", [field])
+  | .extraArgument raw => (t!"extraArgument", [raw])
+
+/-- The word a typed word stands for among `words`: itself if it is one of
+them, else the only one it is a prefix of. -/
+def resolve (words : List Text) (word : Text) : Except Error Text :=
+  if words.contains word then .ok word
+  else
+    match (words.filter fun candidate => word.isPrefixOf candidate).eraseDups with
+    | [] => .error (.unknownCommand word)
+    | [only] => .ok only
+    | several => .error (.ambiguous word several)
+
+theorem isPrefixOf_self (word : Text) : word.isPrefixOf word = true := by
+  induction word with
+  | nil => rfl
+  | cons c cs ih => simp [List.isPrefixOf, ih]
+
+/-- An exact word always resolves to itself. -/
+theorem resolve_exact {words : List Text} {word : Text} (mem : word ∈ words) :
+    resolve words word = .ok word := by
+  simp [resolve, mem]
+
+/-- A word resolves only to a command it is a prefix of. -/
+theorem resolve_prefix {words : List Text} {word found : Text}
+    (h : resolve words word = .ok found) : found ∈ words ∧ word.isPrefixOf found = true := by
+  unfold resolve at h
+  split at h
+  · next exact =>
+    simp only [Except.ok.injEq] at h
+    subst h
+    exact ⟨by simpa using exact, isPrefixOf_self _⟩
+  · split at h
+    · simp at h
+    · next only eq =>
+      simp only [Except.ok.injEq] at h
+      subst h
+      have mem : only ∈ (words.filter fun candidate => word.isPrefixOf candidate).eraseDups := by
+        rw [eq]
+        exact List.mem_singleton_self _
+      have := List.mem_filter.mp (List.mem_eraseDups.mp mem)
+      exact ⟨this.1, this.2⟩
+    · simp at h
+
+/-- An abbreviation resolves only when it is unambiguous: every command it is
+a prefix of is the one found. -/
+theorem resolve_unique {words : List Text} {word found : Text}
+    (h : resolve words word = .ok found) (abbreviated : word ∉ words) :
+    ∀ other ∈ words, word.isPrefixOf other = true → other = found := by
+  unfold resolve at h
+  split at h
+  · next exact => exact absurd (by simpa using exact) abbreviated
+  · split at h
+    · simp at h
+    · next only eq =>
+      simp only [Except.ok.injEq] at h
+      subst h
+      intro other mem isPrefix
+      have inList : other ∈ (words.filter fun candidate => word.isPrefixOf candidate).eraseDups :=
+        List.mem_eraseDups.mpr (List.mem_filter.mpr ⟨mem, isPrefix⟩)
+      rw [eq] at inList
+      exact List.mem_singleton.mp inList
+    · simp at h
+
+/-- Chooses the command the leading words name, and returns the remaining
+tokens. A command has one word or two. -/
+def choose (tokens : List Text) : Except Error (Command × List Text) :=
+  match tokens with
+  | [] => .error .noCommand
+  | first :: rest => do
+    let word ← resolve (commands.filterMap (·.words.head?)) first
+    let group := commands.filter fun command => command.words.head? = some word
+    match group.find? fun command => command.words.length = 1 with
+    | some command => pure (command, rest)
+    | none =>
+      match rest with
+      | [] => .error .noCommand
+      | second :: rest => do
+        let sub ← resolve (group.filterMap fun command => command.words[1]?) second
+        match group.find? fun command => command.words = [word, sub] with
+        | some command => pure (command, rest)
+        | none => .error (.unknownCommand second)
+
+/-! ## Flags and arguments -/
+
+/-- Splits a `--name` or `--name=value` token. -/
+def flagToken (token : Text) : Option (Text × Option Text) :=
+  match token with
+  | '-' :: '-' :: body =>
+    if body.isEmpty then none
+    else
+      match splitFirst '=' body with
+      | some (name, value) => some (name, some value)
+      | none => some (body, none)
+  | _ => none
+
+/-- What scanning has collected. -/
+structure Scan where
+  /-- Positional arguments, in order. -/
+  args : List Text
+  /-- Flags, in order, each with its value if it takes one. -/
+  flags : List (Text × Option Text)
+  /-- The command to run in the sandbox. -/
+  rest : List Text
+  deriving Repr, DecidableEq
+
+/-- Records one use of a flag, after checking its value. -/
+def addFlag (flag : Flag) (value : Option Text) (acc : Scan) : Except Error Scan :=
+  if !flag.many && acc.flags.any (fun used => used.1 = flag.long) then
+    .error (.repeated flag.long)
+  else
+    match flag.value, value with
+    | none, none => .ok { acc with flags := acc.flags ++ [(flag.long, none)] }
+    | none, some _ => .error (.unexpectedValue flag.long)
+    | some _, none => .error (.missingValue flag.long)
+    | some kind, some raw =>
+      if accepts kind raw then .ok { acc with flags := acc.flags ++ [(flag.long, some raw)] }
+      else .error (.badValue flag.long raw)
+
+/-- Scans the tokens after the command's words. `pending` is a flag whose
+value is the next token. -/
+def scan (command : Command) : List Text → Option Flag → Scan → Except Error Scan
+  | [], none, acc => .ok acc
+  | [], some flag, _ => .error (.missingValue flag.long)
+  | token :: rest, some flag, acc =>
+    match addFlag flag (some token) acc with
+    | .error error => .error error
+    | .ok acc => scan command rest none acc
+  | token :: rest, none, acc =>
+    if command.rest && acc.args.length = command.args.length then
+      -- Everything from here is the command to run, verbatim.
+      .ok { acc with rest := if token = t!"--" then rest else token :: rest }
+    else if token = t!"--" then
+      -- No flags after this: the rest are arguments, then the command to run.
+      let missing := command.args.length - acc.args.length
+      if command.rest then
+        .ok { acc with args := acc.args ++ rest.take missing, rest := rest.drop missing }
+      else .ok { acc with args := acc.args ++ rest }
+    else
+      match flagToken token with
+      | some (name, inline) =>
+        match command.flags.find? fun flag => flag.long = name with
+        | none => .error (.unknownFlag token)
+        | some flag =>
+          if flag.value.isSome && inline.isNone then scan command rest (some flag) acc
+          else
+            match addFlag flag inline acc with
+            | .error error => .error error
+            | .ok acc => scan command rest none acc
+      | none =>
+        if token.head? = some '-' && token != t!"-" then .error (.unknownFlag token)
+        else scan command rest none { acc with args := acc.args ++ [token] }
+
+/-- Checks positional arguments against the command's, in order. -/
+def checkArgs : List (Text × Kind) → List Text → Except Error Unit
+  | [], [] => .ok ()
+  | [], extra :: _ => .error (.extraArgument extra)
+  | (field, _) :: _, [] => .error (.missingArgument field)
+  | (field, kind) :: fields, raw :: texts =>
+    if accepts kind raw then checkArgs fields texts else .error (.badValue field raw)
+
+/-- A parsed command line. -/
+structure Invocation where
+  command : Command
+  args : List Text
+  flags : List (Text × Option Text)
+  rest : List Text
+
+/-- Parses a command line, without the program name. -/
+def parse (tokens : List Text) : Except Error Invocation :=
+  match choose tokens with
+  | .error error => .error error
+  | .ok (command, rest) =>
+    match scan command rest none ⟨[], [], []⟩ with
+    | .error error => .error error
+    | .ok scanned =>
+      match checkArgs command.args scanned.args with
+      | .error error => .error error
+      | .ok _ => .ok ⟨command, scanned.args, scanned.flags, scanned.rest⟩
+
+/-- Every flag in `flags` is one the command declares, with a value exactly
+when it takes one, and that value is acceptable for its kind. -/
+def Declared (command : Command) (flags : List (Text × Option Text)) : Prop :=
+  ∀ used ∈ flags, ∃ flag ∈ command.flags, flag.long = used.1 ∧
+    match flag.value, used.2 with
+    | none, none => True
+    | some kind, some raw => accepts kind raw = true
+    | _, _ => False
+
+theorem addFlag_declared {command : Command} {flag : Flag} {value : Option Text} {acc out : Scan}
+    (mem : flag ∈ command.flags) (declared : Declared command acc.flags)
+    (h : addFlag flag value acc = .ok out) : Declared command out.flags := by
+  unfold addFlag at h
+  split at h
+  · simp at h
+  · cases takes : flag.value with
+    | none =>
+      cases value with
+      | some _ => simp [takes] at h
+      | none =>
+        simp only [takes, Except.ok.injEq] at h
+        subst h
+        intro used inFlags
+        rcases List.mem_append.mp inFlags with old | new
+        · exact declared used old
+        · rw [List.mem_singleton] at new
+          subst new
+          exact ⟨flag, mem, rfl, by simp [takes]⟩
+    | some kind =>
+      cases value with
+      | none => simp [takes] at h
+      | some raw =>
+        simp only [takes] at h
+        split at h
+        · next accepted =>
+          simp only [Except.ok.injEq] at h
+          subst h
+          intro used inFlags
+          rcases List.mem_append.mp inFlags with old | new
+          · exact declared used old
+          · rw [List.mem_singleton] at new
+            subst new
+            exact ⟨flag, mem, rfl, by simpa [takes] using accepted⟩
+        · simp at h
+
+/-- Scanning records only declared flags with acceptable values: an unknown
+flag is an error, never passed through. -/
+theorem scan_flags {command : Command} :
+    ∀ (tokens : List Text) (pending : Option Flag) (acc out : Scan),
+      (∀ flag, pending = some flag → flag ∈ command.flags) → Declared command acc.flags →
+      scan command tokens pending acc = .ok out → Declared command out.flags := by
+  intro tokens
+  induction tokens with
+  | nil =>
+    intro pending acc out _ declared h
+    cases pending with
+    | none =>
+      simp only [scan, Except.ok.injEq] at h
+      exact h ▸ declared
+    | some flag => simp [scan] at h
+  | cons token rest ih =>
+    intro pending acc out known declared h
+    cases pending with
+    | some flag =>
+      simp only [scan] at h
+      cases added : addFlag flag (some token) acc with
+      | error error => simp [added] at h
+      | ok acc' =>
+        simp only [added] at h
+        exact ih none acc' out (by simp) (addFlag_declared (known flag rfl) declared added) h
+    | none =>
+      simp only [scan] at h
+      split at h
+      · simp only [Except.ok.injEq] at h
+        exact h ▸ declared
+      · split at h
+        · split at h <;> simp only [Except.ok.injEq] at h <;> exact h ▸ declared
+        · split at h
+          · split at h
+            · simp at h
+            · next flag found =>
+              have mem := List.mem_of_find?_eq_some found
+              split at h
+              · exact ih (some flag) acc out (fun other eq => by cases eq; exact mem) declared h
+              · next inline _ _ _ =>
+                cases added : addFlag flag inline acc with
+                | error error => simp [added] at h
+                | ok acc' =>
+                  simp only [added] at h
+                  exact ih none acc' out (by simp) (addFlag_declared mem declared added) h
+          · split at h
+            · simp at h
+            · exact ih none { acc with args := acc.args ++ [token] } out (by simp) declared h
+
+/-- A parsed command line uses only flags its command declares, each with an
+acceptable value. -/
+theorem parse_declared {tokens : List Text} {invocation : Invocation}
+    (h : parse tokens = .ok invocation) : Declared invocation.command invocation.flags := by
+  unfold parse at h
+  split at h
+  · simp at h
+  · next command rest _ =>
+    split at h
+    · simp at h
+    · next scanned ran =>
+      split at h
+      · simp at h
+      · simp only [Except.ok.injEq] at h
+        subst h
+        exact scan_flags rest none _ scanned (by simp) (by simp [Declared]) ran
+
+/-! ## Naming a sandbox -/
+
+/-- Picks the sandbox a typed name or identifier means, from the sandboxes
+`list` returned (identifier and name of each one the caller can see).
+Several sandboxes of different owners may share a name; then only an
+identifier will do. -/
+def pick (visible : List (Nat × Text)) (typed : Text) : Except Error Nat :=
+  match (visible.filter fun entry => entry.2 = typed).map (·.1) with
+  | [id] => .ok id
+  | [] =>
+    match number? typed with
+    | some id => .ok id
+    | none => .error (.unknownCommand typed)
+  | several => .error (.ambiguous typed (several.map decimal))
+
+example : size? t!"512M" = some 536870912 := by decide
+example : rule? t!"internet:443/tcp" = some ⟨.internet, some 443, some .tcp⟩ := by decide
+example : rule? t!"198.51.100.0/24:5432/tcp" =
+    some ⟨.cidr ⟨3325256704, 24⟩, some 5432, some .tcp⟩ := by decide
+example : rule? t!"sandbox:db:5432" = some ⟨.sandbox t!"db", some 5432, none⟩ := by decide
+example : rule? t!"sandbox:db" = some ⟨.sandbox t!"db", none, none⟩ := by decide
+example : rule? t!"10.0.0.0/8" = some ⟨.cidr ⟨167772160, 8⟩, none, none⟩ := by decide
+example : rule? t!"example.com:443" = none := by decide
+example : rule? t!"internet:0" = none := by decide
+example : publish? t!"8080:80" = some ⟨2130706433, 8080, 80⟩ := by decide
+example : publish? t!"0.0.0.0:443:8443" = some ⟨0, 443, 8443⟩ := by decide
+example : grant? t!"group:dev=operator" = some ⟨true, t!"dev", .operator⟩ := by decide
+example : secret? t!"token=env:API_TOKEN" = some (t!"token", .env t!"API_TOKEN") := by decide
+example : canonical t!"/home/u" t!"src/./proj" = some t!"/home/u/src/proj" := by decide
+example : canonical t!"/home/u" t!"../etc" = none := by decide
+
+end Sandbox.Cli

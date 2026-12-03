@@ -1,0 +1,5 @@
+{"words": ["exec"],
+ "sends": "exec",
+ "rest": ["sh", "-c", "echo --tty"],
+ "flags": [{"value": null, "name": "tty"}],
+ "args": ["dev"]}

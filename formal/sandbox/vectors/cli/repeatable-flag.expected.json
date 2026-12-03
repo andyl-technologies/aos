@@ -1,0 +1,7 @@
+{"words": ["start"],
+ "sends": "start",
+ "rest": [],
+ "flags":
+ [{"value": "token=-", "name": "secret"},
+  {"value": "key=env:KEY", "name": "secret"}],
+ "args": ["dev"]}

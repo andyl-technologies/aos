@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "do": "stop",
+  "sandbox": 42,
+  "force": true
+}

@@ -1,0 +1,63 @@
+{
+  "id": 42,
+  "address": "10.207.0.5",
+  "gateway": "10.207.0.1",
+  "subnet": "10.207.0.0/24",
+  "peers": [],
+  "network": {
+    "allow": [
+      {
+        "to": "cidr",
+        "range": "198.51.100.0/24",
+        "port": 5432,
+        "proto": "tcp"
+      },
+      {
+        "to": "cidr",
+        "range": "10.50.0.0/16"
+      }
+    ]
+  },
+  "packets": [
+    {
+      "source": "10.207.0.5",
+      "dest": "198.51.100.7",
+      "transport": "tcp",
+      "port": 5432,
+      "route": "external",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "198.51.100.7",
+      "transport": "tcp",
+      "port": 5433,
+      "route": "external",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "198.51.101.7",
+      "transport": "tcp",
+      "port": 5432,
+      "route": "external",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.50.9.9",
+      "transport": "other",
+      "port": 1,
+      "route": "external",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.51.0.1",
+      "transport": "tcp",
+      "port": 22,
+      "route": "external",
+      "established": false
+    }
+  ]
+}

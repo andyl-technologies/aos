@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "do": "snapshot-delete",
+  "sandbox": 42,
+  "name": "before"
+}

@@ -17,6 +17,11 @@ name = "Sandbox"
 [[lean_lib]]
 name = "SandboxAudit"
 
+# JSON translation for the reference executable. Not part of the model: it
+# proves nothing and is not covered by the axiom audit.
+[[lean_lib]]
+name = "Reference"
+
 # Executable reference model. Implementations replay the vectors in
 # `vectors/` against it; see the engineering documentation.
 [[lean_exe]]

@@ -140,7 +140,8 @@ def required : Op → Role
   | .view => .viewer
   | .start | .stop | .freeze | .thaw | .exec | .update | .snapshot | .fork _ | .dial | .job =>
     .operator
-  | .restore | .remove | .export | .attach | .detach | .configure | .cacheClear => .owner
+  | .restore | .remove | .export | .attach | .detach | .configure | .cacheClear | .prune
+  | .rules => .owner
 
 /-- Whether the client is a host user rather than a process in a sandbox. -/
 def isHost (pol : Policy) (peer : Peer) : Bool :=

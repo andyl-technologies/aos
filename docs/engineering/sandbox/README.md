@@ -6,10 +6,14 @@ namespace, and a `/nix/store` that shows only the store paths it asked for.
 Sandboxes serve development shells, builds, CI jobs, and automation through
 one CLI.
 
-The design is specified first as a Lean model, which
-[Formal model](formal-model.md) describes. The runtime binaries below are not
-implemented yet; their behavior must match the model's definitions, and each
-must reproduce the model's conformance vectors for its part.
+The design is specified as a Lean model, which
+[Formal model](formal-model.md) describes. The model is the reference an
+implementation is built from: it fixes every schema, path, unit property,
+`systemd-nspawn` argument, firewall rule, wire message, command-line form,
+helper invocation, and daemon procedure, and proves the properties below.
+This page explains the design and its reasons; where it and the model
+differ, the model is right. The runtime binaries are not implemented yet;
+each must reproduce the model's conformance vectors for its part.
 
 ## Scope
 
@@ -197,6 +201,21 @@ its owner attached the same writable directory to both.
 Most build caches cannot detect a poisoned entry, so a writable cache must
 not be shared with a less trusted sandbox. Pinned inputs belong in the store.
 
+## Identifiers, files, and formats
+
+A sandbox is known to the daemon by a number taken from a counter that only
+grows; its directories, unit, interface, and filter chains are named by that
+number. Its name is a label unique among its owner's sandboxes, which the CLI
+resolves to the number before it sends a request, so no path or unit name is
+ever built from text a user chose.
+
+The spec and the administrator's policy are JSON files. The spec is
+validated completely before anything is created, and each start checks it
+again against the policy in force, so tightening the policy takes effect at
+the next start. Requests and replies are length-prefixed JSON frames on the
+daemon's socket. The CLI accepts any unambiguous prefix of a command word and
+never abbreviates an option.
+
 ## Host identities
 
 The daemon gives each sandbox one slot from a bounded table when it is
@@ -230,7 +249,9 @@ a rule in the spec allows it. A rule names an address range, the internet, or
 another sandbox of the same owner; hostnames are not rules. With no rules a
 sandbox reaches nothing, including the host and other sandboxes. With `dns`
 set it may query the host's stub resolver, the only host service a sandbox
-can reach.
+can reach. Sandboxes have IPv4 only: the filter drops IPv6 from a sandbox
+interface, so there is no second address family to keep in step with the
+rules.
 
 Rules are installed before the interface exists and removed after it is
 gone, and a change to a running sandbox's rules is ordered so that the filter
