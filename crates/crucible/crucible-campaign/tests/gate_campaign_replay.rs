@@ -16,14 +16,13 @@ use crucible_campaign::{
     Attempt, AttemptId, AttemptStart, BooleanDomain, BranchBudget, BranchPath, BranchPathSegment,
     BranchRequest, BranchRequestCause, BudgetGrant, CampaignCodecError, CampaignCommandId,
     CampaignControlAction, CampaignHash, CampaignLineage, CampaignMode, CampaignPlannerDriver,
-    CampaignPlannerDriverConfigError, CampaignPlannerStepOutcome, CampaignPolicy,
-    CampaignRepository, CampaignRepositoryError, CampaignSeed, CampaignSnapshotId, CandidateSource,
-    CanonicalFrontierPlanner, ChoiceClassContext, ChoiceCoordinate, ChoiceDomain,
-    ChoiceOpportunity, ChoiceSource, ChoiceValue, ControlRequest, CoverageProjection,
-    DebuggerAuthorityKey, ExactRational, ExplorerPolicy, FairnessPolicy, MeasurementSet,
-    Observation, PlannerAuthorityKey, PlannerDisposition, PlannerExecutionSupervisor,
-    PlannerRequest, PlannerStepId, PlanningBudget, ProgressiveWideningPolicy, PropertyVerdictSet,
-    Proposal, PuctPolicy, PurePlannerEngine, RetentionPolicy, SelectableDeclaration, Selection,
+    CampaignPlannerStepOutcome, CampaignPolicy, CampaignRepository, CampaignRepositoryError,
+    CampaignSeed, CampaignSnapshotId, CandidateSource, CanonicalFrontierPlanner,
+    ChoiceClassContext, ChoiceCoordinate, ChoiceDomain, ChoiceOpportunity, ChoiceSource,
+    ChoiceValue, ControlRequest, CoverageProjection, ExactRational, ExplorerPolicy, FairnessPolicy,
+    MeasurementSet, Observation, PlannerDisposition, PlannerExecutionSupervisor, PlannerRequest,
+    PlannerStepId, PlanningBudget, ProgressiveWideningPolicy, PropertyVerdictSet, Proposal,
+    PuctPolicy, PurePlannerEngine, RetentionPolicy, SelectableDeclaration, Selection,
     SelectionOrigin, StopCondition, StopOutcome, SupervisedPlannerExecution,
 };
 use crucible_store::content_store::{MemoryBlobBackend, MemoryRefBackend};
@@ -36,8 +35,6 @@ struct ReplayFixture {
     refs: Arc<MemoryRefBackend>,
     lineage: CampaignLineage,
     policy: CampaignPolicy,
-    planner_authority: PlannerAuthorityKey,
-    debugger_authority: DebuggerAuthorityKey,
 }
 
 impl ReplayFixture {
@@ -47,14 +44,7 @@ impl ReplayFixture {
             64 * 1024 * 1024,
         ));
         let refs = Arc::new(MemoryRefBackend::new());
-        let planner_authority = PlannerAuthorityKey::from_bytes([0x91; 32])?;
-        let debugger_authority = DebuggerAuthorityKey::from_bytes([0x92; 32])?;
-        let repository = CampaignRepository::with_component_authorities(
-            blobs.clone(),
-            refs.clone(),
-            planner_authority.clone(),
-            debugger_authority.clone(),
-        )?;
+        let repository = CampaignRepository::new(blobs.clone(), refs.clone());
 
         let scenario = crucible_campaign::ScenarioDefId::from_hash(hash("scenario"));
         let genesis = crucible_campaign::ConfigurationId::from_hash(hash("genesis"));
@@ -114,8 +104,6 @@ impl ReplayFixture {
             refs,
             lineage,
             policy,
-            planner_authority,
-            debugger_authority,
         })
     }
 
@@ -143,12 +131,10 @@ impl ReplayFixture {
     }
 
     fn restarted_repository(&self) -> Result<CampaignRepository, CampaignRepositoryError> {
-        CampaignRepository::with_component_authorities(
+        Ok(CampaignRepository::new(
             self.blobs.clone(),
             self.refs.clone(),
-            self.planner_authority.clone(),
-            self.debugger_authority.clone(),
-        )
+        ))
     }
 }
 
@@ -211,7 +197,6 @@ fn run_strict_replay(
     change_authenticated_request: bool,
 ) -> Result<StrictReplayRun, Box<dyn Error>> {
     let fixture = ReplayFixture::new()?;
-    assert_wrong_planner_authority_is_rejected(&fixture)?;
     let running = fixture.create_funded_running()?;
     let request = publish_branch_request(&fixture, running, change_authenticated_request)?;
 
@@ -337,14 +322,11 @@ fn advance_restarted_planner(
     let repository = Arc::new(fixture.restarted_repository()?);
     let basis = repository.publish_canonical_frontier_planner_basis()?;
     let (engine, artifact, initial_state) = basis.into_parts();
-    let client = crucible_campaign::PlannerClient::new(
-        crucible_campaign::AuthorizedPlannerService::new(
+    let client =
+        crucible_campaign::PlannerClient::new(crucible_campaign::AuthorizedPlannerService::new(
             CanonicalFrontierPlanner,
             DirectPlannerSupervisor,
-            fixture.planner_authority.clone(),
-        ),
-        fixture.planner_authority.clone(),
-    );
+        ));
     let mut driver = CampaignPlannerDriver::new(
         repository.clone(),
         client,
@@ -501,37 +483,6 @@ fn publish_completions(
         .repository
         .publish_observation(CAMPAIGN, first_result.new_snapshot, second)?;
     Ok(rejected_gap)
-}
-
-fn assert_wrong_planner_authority_is_rejected(
-    fixture: &ReplayFixture,
-) -> Result<(), Box<dyn Error>> {
-    let repository = Arc::new(fixture.restarted_repository()?);
-    let basis = repository.publish_canonical_frontier_planner_basis()?;
-    let (engine, artifact, initial_state) = basis.into_parts();
-    let wrong_authority = PlannerAuthorityKey::from_bytes([0xa1; 32])?;
-    let client = crucible_campaign::PlannerClient::new(
-        crucible_campaign::AuthorizedPlannerService::new(
-            CanonicalFrontierPlanner,
-            DirectPlannerSupervisor,
-            wrong_authority.clone(),
-        ),
-        wrong_authority,
-    );
-    let result = CampaignPlannerDriver::new(
-        repository,
-        client,
-        engine,
-        artifact,
-        initial_state,
-        16,
-        PlanningBudget::new(1, 1, 64, 64 * 1024, 10_000)?,
-    );
-    assert!(matches!(
-        result,
-        Err(CampaignPlannerDriverConfigError::AuthorityMismatch)
-    ));
-    Ok(())
 }
 
 fn command_id(action: &str) -> CampaignCommandId {

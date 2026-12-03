@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(test)]
 pub(crate) trait BackendRouteRecorder {
     fn record_remote_daemon(&mut self, daemon: &str);
 
@@ -96,6 +97,7 @@ impl BackendCommandStatus {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn non_passing_variants() -> [Self; 3] {
         [Self::Failed, Self::Crashed, Self::Timeout]
     }

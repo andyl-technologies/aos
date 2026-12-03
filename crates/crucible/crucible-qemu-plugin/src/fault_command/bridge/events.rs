@@ -39,6 +39,16 @@ impl FaultCommandBridge {
                 evidence_length
                     .checked_add(128)
                     .ok_or(FaultCommandBridgeError::PayloadCapacity)?
+            } else if matches!(
+                peeked.command_kind,
+                value if value == FaultCommandKind::ClockTransform as u16
+                    || value == FaultCommandKind::ClockSourceState as u16
+                    || value == FaultCommandKind::AcceleratorLifecycle as u16
+                    || value == FaultCommandKind::AcceleratorResultTransform as u16
+                    || value == FaultCommandKind::AcceleratorMemoryEvent as u16
+                    || value == FaultCommandKind::AcceleratorService as u16
+            ) {
+                0
             } else {
                 evidence_length
             };
@@ -191,6 +201,7 @@ impl FaultCommandBridge {
             let instruction_terminal = event.command_kind
                 == FaultCommandKind::CpuInstructionTransform as u16
                 && FaultTerminalEvidenceV1::has_magic(payload);
+            let mut instruction_progress = None;
             let published_payload = if matches!(
                 event_command_kind,
                 FaultCommandKind::NodeLifecycle | FaultCommandKind::NodeHang
@@ -224,7 +235,7 @@ impl FaultCommandBridge {
                 if instruction_terminal {
                     translate_terminal_instruction_evidence(payload, &event, command)?
                 } else {
-                    translate_instruction_evidence(
+                    let (encoded, progress) = translate_instruction_evidence_with_progress(
                         payload,
                         self.instruction_evidence_identity
                             .as_ref()
@@ -235,7 +246,9 @@ impl FaultCommandBridge {
                         logical_icount_offset,
                         &event,
                         command,
-                    )?
+                    )?;
+                    instruction_progress = Some(progress);
+                    encoded
                 }
             } else if event.command_kind == FaultCommandKind::CpuException as u16 {
                 let command = exception_command
@@ -314,10 +327,12 @@ impl FaultCommandBridge {
                         event.rule_command_sequence,
                     )?;
                 } else {
+                    let progress =
+                        instruction_progress.ok_or(FaultCommandBridgeError::InstructionEvidence)?;
                     track_instruction_event(
                         &mut self.instruction_commands,
                         event.rule_command_sequence,
-                        &published_payload,
+                        progress,
                     )?;
                 }
             }

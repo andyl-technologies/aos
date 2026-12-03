@@ -602,10 +602,10 @@ impl CampaignService for GraphPageService {
         &self,
         request: &QueryCampaignGraphRequest,
     ) -> Result<QueryCampaignGraphResponse, Self::Error> {
-        let (page, proof) = self
+        let page = self
             .map
-            .scan_with_proof(self.root, request.after(), request.limit() as usize)
-            .expect("proof-bearing graph page");
+            .scan_checked(self.root, request.after(), request.limit() as usize)
+            .expect("graph page");
         let entries = page
             .entries()
             .iter()
@@ -616,7 +616,6 @@ impl CampaignService for GraphPageService {
             self.snapshot.clone(),
             entries,
             page.next_after(),
-            proof,
         )
         .expect("bound graph response"))
     }
@@ -625,16 +624,15 @@ impl CampaignService for GraphPageService {
         &self,
         request: &QueryCampaignFindingsRequest,
     ) -> Result<QueryCampaignFindingsResponse, Self::Error> {
-        let (page, proof) = self
+        let page = self
             .map
-            .scan_with_proof(self.finding_root, request.after(), request.limit() as usize)
-            .expect("proof-bearing finding page");
+            .scan_checked(self.finding_root, request.after(), request.limit() as usize)
+            .expect("finding page");
         Ok(QueryCampaignFindingsResponse::new(
             request,
             self.snapshot.clone(),
             vec![self.finding.clone()],
             page.next_after(),
-            proof,
         )
         .expect("bound finding response"))
     }
@@ -647,13 +645,6 @@ impl CampaignService for GraphPageService {
             request.finding(),
             self.finding.id().expect("explanation finding ID")
         );
-        let (_, proof) = self
-            .map
-            .get_with_proof(
-                self.finding_root,
-                finding_index_key(self.finding.signature().cluster_key()),
-            )
-            .expect("finding explanation membership proof");
         let object = match request.kind() {
             CampaignFindingObjectKind::Observation => {
                 CampaignFindingObject::Observation(self.finding_observation.clone())
@@ -673,7 +664,6 @@ impl CampaignService for GraphPageService {
             self.snapshot.clone(),
             self.finding.clone(),
             object,
-            proof,
         )
         .expect("bound finding explanation response"))
     }
@@ -687,45 +677,14 @@ impl CampaignService for GraphPageService {
             self.attempt.id().expect("explanation attempt ID")
         );
         let roots = self.snapshot.roots();
-        let (_, attempt_proof) = self
-            .map
-            .get_with_proof(
-                roots.accounting,
-                content_index_key("accounting.attempt", request.attempt().content_id()),
-            )
-            .expect("attempt explanation proof");
-        let (_, admission_proof) = self
-            .map
-            .get_with_proof(
-                roots.accounting,
-                content_index_key(
-                    "accounting.attempt-execution-basis",
-                    request.attempt().content_id(),
-                ),
-            )
-            .expect("attempt admission explanation proof");
         let branch_provenance = matches!(self.attempt.start(), AttemptStart::Branch { .. });
-        let proposal_proof = branch_provenance.then(|| {
-            let proposal_id = self
-                .attempt_proposal
-                .id()
-                .expect("attempt explanation proposal ID");
-            let (_, proof) = self
-                .map
-                .get_with_proof(
-                    roots.exploration,
-                    content_index_key("exploration.proposal", proposal_id.content_id()),
-                )
-                .expect("attempt proposal explanation proof");
-            proof
-        });
-        let (observation_id, observation_proof) = self
+        let observation_id = self
             .map
-            .get_with_proof(
+            .get(
                 roots.observations,
                 content_index_key("observations.attempt", request.attempt().content_id()),
             )
-            .expect("attempt observation explanation proof");
+            .expect("attempt observation explanation lookup");
         let observation = observation_id.map(|_| self.finding_observation.clone());
         Ok(ExplainCampaignAttemptResponse::new(
             request,
@@ -737,11 +696,6 @@ impl CampaignService for GraphPageService {
             branch_provenance.then(|| self.attempt_proposal.clone()),
             None,
             observation,
-            attempt_proof,
-            admission_proof,
-            proposal_proof,
-            None,
-            observation_proof,
         )
         .expect("bound attempt explanation response"))
     }
@@ -772,17 +726,14 @@ impl CampaignService for GraphPageService {
         request: &GetCampaignGraphObjectRequest,
     ) -> Result<GetCampaignGraphObjectResponse, Self::Error> {
         assert_eq!(request.key(), self.object_key);
-        let (_, proof) = self
-            .map
-            .get_with_proof(self.root, request.key())
-            .expect("proof-bearing graph object");
-        Ok(GetCampaignGraphObjectResponse::new(
-            request,
-            self.snapshot.clone(),
-            self.object.clone(),
-            proof,
+        Ok(
+            GetCampaignGraphObjectResponse::new(
+                request,
+                self.snapshot.clone(),
+                self.object.clone(),
+            )
+            .expect("bound graph object response"),
         )
-        .expect("bound graph object response"))
     }
 
     fn query_campaign_choices(
@@ -790,25 +741,21 @@ impl CampaignService for GraphPageService {
         request: &QueryCampaignChoicesRequest,
     ) -> Result<QueryCampaignChoicesResponse, Self::Error> {
         let graph = self.snapshot.roots().graph;
-        let (_, index_proof) = self
-            .map
-            .get_with_proof(graph, CampaignChoiceEntry::index_anchor_key())
-            .expect("selector choice index proof");
         let index = self
             .map
             .get(graph, CampaignChoiceEntry::index_anchor_key())
             .expect("selector choice index lookup")
             .expect("selector choice index root");
-        let (page, page_proof) = self
+        let page = self
             .map
-            .scan_with_proof(
+            .scan_checked(
                 index,
                 request
                     .after()
                     .map(|value| CampaignChoiceEntry::new(value).index_key()),
                 usize::try_from(request.limit()).expect("selector page limit"),
             )
-            .expect("selector choice page proof");
+            .expect("selector choice page");
         let entries = page
             .entries()
             .iter()
@@ -844,8 +791,6 @@ impl CampaignService for GraphPageService {
                     })
                     .expect("selector page cursor opportunity")
             }),
-            index_proof,
-            page_proof,
         )
         .expect("bound selector choice page"))
     }
@@ -856,25 +801,21 @@ impl CampaignService for GraphPageService {
     ) -> Result<QueryCampaignFrontierResponse, Self::Error> {
         let exploration = self.snapshot.roots().exploration;
         let anchor = CampaignHash::derive("crucible.campaign-exploration-frontier-index.v1", b"");
-        let (_, index_proof) = self
-            .map
-            .get_with_proof(exploration, anchor)
-            .expect("frontier query index proof");
         let frontier_index = self
             .map
             .get(exploration, anchor)
             .expect("frontier query index lookup")
             .expect("frontier query index root");
-        let (page, page_proof) = self
+        let page = self
             .map
-            .scan_with_proof(
+            .scan_checked(
                 frontier_index,
                 request
                     .after()
                     .map(|after| CampaignHash::from_bytes(after.content_id().digest())),
                 request.limit() as usize,
             )
-            .expect("frontier query page proof");
+            .expect("frontier query page");
         let entries = page
             .entries()
             .iter()
@@ -892,15 +833,10 @@ impl CampaignService for GraphPageService {
         let next_after = page
             .next_after()
             .and_then(|_| entries.last().map(|entry| entry.request()));
-        Ok(QueryCampaignFrontierResponse::new(
-            request,
-            self.snapshot.clone(),
-            entries,
-            next_after,
-            index_proof,
-            page_proof,
+        Ok(
+            QueryCampaignFrontierResponse::new(request, self.snapshot.clone(), entries, next_after)
+                .expect("bound frontier query response"),
         )
-        .expect("bound frontier query response"))
     }
 
     fn get_campaign_frontier_object(
@@ -908,31 +844,11 @@ impl CampaignService for GraphPageService {
         request: &GetCampaignFrontierObjectRequest,
     ) -> Result<GetCampaignFrontierObjectResponse, Self::Error> {
         assert_eq!(request.request(), self.frontier_projection.request());
-        let exploration = self.snapshot.roots().exploration;
-        let anchor = CampaignHash::derive("crucible.campaign-exploration-frontier-index.v1", b"");
-        let (_, index_proof) = self
-            .map
-            .get_with_proof(exploration, anchor)
-            .expect("frontier explanation index proof");
-        let frontier_index = self
-            .map
-            .get(exploration, anchor)
-            .expect("frontier explanation index lookup")
-            .expect("frontier explanation index root");
-        let (_, object_proof) = self
-            .map
-            .get_with_proof(
-                frontier_index,
-                CampaignHash::from_bytes(request.request().content_id().digest()),
-            )
-            .expect("frontier explanation membership proof");
         Ok(GetCampaignFrontierObjectResponse::new(
             request,
             self.snapshot.clone(),
             self.frontier_projection,
             self.branch_request.clone(),
-            index_proof,
-            object_proof,
         )
         .expect("bound frontier explanation response"))
     }
@@ -955,13 +871,6 @@ impl CampaignService for GraphPageService {
                 .expect("requested choice fixture");
             (opportunity, declaration, domain)
         };
-        let (_, proof) = self
-            .map
-            .get_with_proof(
-                self.snapshot.roots().graph,
-                CampaignChoiceEntry::new(request.opportunity()).graph_key(),
-            )
-            .expect("choice explanation membership proof");
         let object = match request.kind() {
             CampaignChoiceObjectKind::Declaration => {
                 CampaignChoiceObject::Declaration(declaration.clone())
@@ -973,7 +882,6 @@ impl CampaignService for GraphPageService {
             self.snapshot.clone(),
             opportunity.clone(),
             object,
-            proof,
         )
         .expect("bound choice explanation response"))
     }

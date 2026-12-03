@@ -390,19 +390,14 @@ pub(super) fn canonical_planner_driver_basis(
 }
 
 pub(super) fn canonical_planner_client(
-    authority: &PlannerAuthorityKey,
     calls: Arc<std::sync::atomic::AtomicUsize>,
 ) -> crate::PlannerClient<
     crate::AuthorizedPlannerService<CanonicalFrontierPlanner, ExactCanonicalPlannerSupervisor>,
 > {
-    crate::PlannerClient::new(
-        crate::AuthorizedPlannerService::new(
-            CanonicalFrontierPlanner,
-            ExactCanonicalPlannerSupervisor { calls },
-            authority.clone(),
-        ),
-        authority.clone(),
-    )
+    crate::PlannerClient::new(crate::AuthorizedPlannerService::new(
+        CanonicalFrontierPlanner,
+        ExactCanonicalPlannerSupervisor { calls },
+    ))
 }
 
 #[derive(Clone)]
@@ -432,20 +427,15 @@ impl crate::PlannerExecutionSupervisor<crate::CanonicalSearchPlanner>
 }
 
 pub(super) fn canonical_search_planner_client(
-    authority: &PlannerAuthorityKey,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     strategy: crate::CanonicalSearchStrategy,
 ) -> crate::PlannerClient<
     crate::AuthorizedPlannerService<crate::CanonicalSearchPlanner, ExactSearchPlannerSupervisor>,
 > {
-    crate::PlannerClient::new(
-        crate::AuthorizedPlannerService::new(
-            crate::CanonicalSearchPlanner::new(strategy),
-            ExactSearchPlannerSupervisor { calls },
-            authority.clone(),
-        ),
-        authority.clone(),
-    )
+    crate::PlannerClient::new(crate::AuthorizedPlannerService::new(
+        crate::CanonicalSearchPlanner::new(strategy),
+        ExactSearchPlannerSupervisor { calls },
+    ))
 }
 
 pub(super) struct SupervisorExecutor {

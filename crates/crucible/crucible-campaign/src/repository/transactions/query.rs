@@ -107,9 +107,9 @@ impl CampaignRepository {
         root: ContentId,
         after: Option<CampaignHash>,
         limit: usize,
-    ) -> Result<(MerkleMapPage, MerkleMapPageProof), CampaignRepositoryError> {
+    ) -> Result<MerkleMapPage, CampaignRepositoryError> {
         self.merkle
-            .scan_with_proof(root, after, limit)
+            .scan_checked(root, after, limit)
             .map_err(|error| match error {
                 CampaignStoreError::InvalidMerkle {
                     reason: "page-cursor-not-in-root",
@@ -125,9 +125,9 @@ impl CampaignRepository {
         root: ContentId,
         after: Option<CampaignHash>,
         limit: usize,
-    ) -> Result<(MerkleMapPage, MerkleMapPageProof), CampaignRepositoryError> {
+    ) -> Result<MerkleMapPage, CampaignRepositoryError> {
         self.merkle
-            .scan_with_proof(root, after, limit)
+            .scan_checked(root, after, limit)
             .map_err(|error| match error {
                 CampaignStoreError::InvalidMerkle {
                     reason: "page-cursor-not-in-root",
@@ -138,20 +138,20 @@ impl CampaignRepository {
             })
     }
 
-    pub(crate) fn finding_with_proof(
+    pub(crate) fn lookup_finding(
         &self,
         root: ContentId,
         finding: FindingId,
-    ) -> Result<(Finding, MerkleMapLookupProof), CampaignRepositoryError> {
+    ) -> Result<Finding, CampaignRepositoryError> {
         let value = self.read_finding(finding.content_id())?;
         let key = finding_signature_key(value.signature().cluster_key());
-        let (indexed, proof) = self.merkle.get_with_proof(root, key)?;
+        let indexed = self.merkle.get(root, key)?;
         if indexed != Some(finding.content_id()) {
             return Err(CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-finding-is-not-in-snapshot",
             });
         }
-        Ok((value, proof))
+        Ok(value)
     }
 
     pub(crate) fn scan_finding_candidate_occurrences_page(
@@ -159,9 +159,9 @@ impl CampaignRepository {
         root: ContentId,
         after: Option<CampaignHash>,
         limit: usize,
-    ) -> Result<(MerkleMapPage, MerkleMapPageProof), CampaignRepositoryError> {
+    ) -> Result<MerkleMapPage, CampaignRepositoryError> {
         self.merkle
-            .scan_with_proof(root, after, limit)
+            .scan_checked(root, after, limit)
             .map_err(|error| match error {
                 CampaignStoreError::InvalidMerkle {
                     reason: "page-cursor-not-in-root",
@@ -172,78 +172,74 @@ impl CampaignRepository {
             })
     }
 
-    pub(crate) fn finding_candidate_bundle_with_proof(
+    pub(crate) fn lookup_finding_candidate_bundle(
         &self,
         root: ContentId,
         bundle: FindingCandidateBundleId,
-    ) -> Result<(FindingCandidateBundle, MerkleMapLookupProof), CampaignRepositoryError> {
+    ) -> Result<FindingCandidateBundle, CampaignRepositoryError> {
         let value = self.load_finding_candidate_bundle(bundle)?;
         let key = finding_candidate_occurrence_key(bundle);
-        let (indexed, proof) = self.merkle.get_with_proof(root, key)?;
+        let indexed = self.merkle.get(root, key)?;
         if indexed != Some(bundle.content_id()) {
             return Err(CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-finding-candidate-is-not-in-occurrence-index",
             });
         }
-        Ok((value, proof))
+        Ok(value)
     }
 
-    pub(crate) fn attempt_with_proof(
+    pub(crate) fn lookup_attempt(
         &self,
         root: ContentId,
         attempt: AttemptId,
-    ) -> Result<(Attempt, MerkleMapLookupProof), CampaignRepositoryError> {
-        let (indexed, proof) = self
-            .merkle
-            .get_with_proof(root, attempt_index_key(attempt))?;
+    ) -> Result<Attempt, CampaignRepositoryError> {
+        let indexed = self.merkle.get(root, attempt_index_key(attempt))?;
         if indexed != Some(attempt.content_id()) {
             return Err(CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-attempt-is-not-in-snapshot",
             });
         }
-        Ok((self.load_attempt(attempt)?, proof))
+        self.load_attempt(attempt)
     }
 
-    pub(crate) fn attempt_execution_basis_with_proof(
+    pub(crate) fn lookup_attempt_execution_basis(
         &self,
         root: ContentId,
         attempt: AttemptId,
-    ) -> Result<(AttemptAdmission, MerkleMapLookupProof), CampaignRepositoryError> {
-        let (indexed, proof) = self
+    ) -> Result<AttemptAdmission, CampaignRepositoryError> {
+        let indexed = self
             .merkle
-            .get_with_proof(root, attempt_execution_basis_key(attempt))?;
+            .get(root, attempt_execution_basis_key(attempt))?;
         let admission = AttemptAdmissionId::from_content_id(indexed.ok_or(
             CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-attempt-execution-basis-is-not-in-snapshot",
             },
         )?)?;
-        Ok((self.load_attempt_admission(admission)?, proof))
+        self.load_attempt_admission(admission)
     }
 
-    pub(crate) fn proposal_with_proof(
+    pub(crate) fn lookup_proposal(
         &self,
         root: ContentId,
         proposal: ProposalId,
-    ) -> Result<(Proposal, MerkleMapLookupProof), CampaignRepositoryError> {
-        let (indexed, proof) = self
-            .merkle
-            .get_with_proof(root, proposal_index_key(proposal))?;
+    ) -> Result<Proposal, CampaignRepositoryError> {
+        let indexed = self.merkle.get(root, proposal_index_key(proposal))?;
         if indexed != Some(proposal.content_id()) {
             return Err(CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-proposal-is-not-in-snapshot",
             });
         }
-        Ok((self.load_proposal(proposal)?, proof))
+        self.load_proposal(proposal)
     }
 
-    pub(crate) fn planner_step_for_invocation_with_proof(
+    pub(crate) fn lookup_planner_step_for_invocation(
         &self,
         root: ContentId,
         invocation: PlannerInvocationId,
-    ) -> Result<(PlannerStep, MerkleMapLookupProof), CampaignRepositoryError> {
-        let (indexed, proof) = self
+    ) -> Result<PlannerStep, CampaignRepositoryError> {
+        let indexed = self
             .merkle
-            .get_with_proof(root, planner_invocation_result_key(invocation))?;
+            .get(root, planner_invocation_result_key(invocation))?;
         let step = PlannerStepId::from_content_id(indexed.ok_or(
             CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-planner-invocation-is-not-in-snapshot",
@@ -255,49 +251,46 @@ impl CampaignRepository {
                 "campaign-planner-invocation-result-step-mismatch",
             ));
         }
-        Ok((step, proof))
+        Ok(step)
     }
 
-    pub(crate) fn planner_step_with_proof(
+    pub(crate) fn lookup_planner_step(
         &self,
         root: ContentId,
         step: PlannerStepId,
-    ) -> Result<(PlannerStep, MerkleMapLookupProof), CampaignRepositoryError> {
-        let (indexed, proof) = self.merkle.get_with_proof(root, planner_step_key(step))?;
+    ) -> Result<PlannerStep, CampaignRepositoryError> {
+        let indexed = self.merkle.get(root, planner_step_key(step))?;
         if indexed != Some(step.content_id()) {
             return Err(CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-planner-step-is-not-in-snapshot",
             });
         }
-        Ok((self.read_planner_step(step.content_id())?, proof))
+        self.read_planner_step(step.content_id())
     }
 
-    pub(crate) fn attempt_observation_with_proof(
+    pub(crate) fn lookup_attempt_observation(
         &self,
         root: ContentId,
         attempt: AttemptId,
-    ) -> Result<(Option<Observation>, MerkleMapLookupProof), CampaignRepositoryError> {
-        let (indexed, proof) = self
-            .merkle
-            .get_with_proof(root, attempt_observation_key(attempt))?;
-        let observation = indexed
+    ) -> Result<Option<Observation>, CampaignRepositoryError> {
+        let indexed = self.merkle.get(root, attempt_observation_key(attempt))?;
+        indexed
             .map(ObservationId::from_content_id)
             .transpose()?
             .map(|id| self.load_observation(id))
-            .transpose()?;
-        Ok((observation, proof))
+            .transpose()
     }
 
-    pub(crate) fn graph_object_with_proof(
+    pub(crate) fn lookup_graph_object(
         &self,
         root: ContentId,
         key: CampaignHash,
-    ) -> Result<(ObjectEnvelope, MerkleMapLookupProof), CampaignRepositoryError> {
-        let (object, proof) = self.merkle.get_with_proof(root, key)?;
+    ) -> Result<ObjectEnvelope, CampaignRepositoryError> {
+        let object = self.merkle.get(root, key)?;
         let object = object.ok_or(CampaignRepositoryError::InvalidRequest {
             reason: "campaign-graph-object-key-is-not-present",
         })?;
-        Ok((self.read_envelope(object)?, proof))
+        self.read_envelope(object)
     }
 
     pub(crate) fn scan_choice_page(
@@ -305,17 +298,13 @@ impl CampaignRepository {
         graph_root: ContentId,
         after: Option<ChoiceOpportunityId>,
         limit: usize,
-    ) -> Result<(MerkleMapPage, MerkleMapLookupProof, MerkleMapPageProof), CampaignRepositoryError>
-    {
-        let (choice_index, index_proof) = self
-            .merkle
-            .get_with_proof(graph_root, choice_index_anchor_key())?;
+    ) -> Result<MerkleMapPage, CampaignRepositoryError> {
+        let choice_index = self.merkle.get(graph_root, choice_index_anchor_key())?;
         let choice_index = choice_index.ok_or(CampaignRepositoryError::InvalidRequest {
             reason: "campaign-snapshot-has-no-choice-index",
         })?;
-        let (page, page_proof) = self
-            .merkle
-            .scan_with_proof(choice_index, after.map(choice_index_order_key), limit)
+        self.merkle
+            .scan_checked(choice_index, after.map(choice_index_order_key), limit)
             .map_err(|error| match error {
                 CampaignStoreError::InvalidMerkle {
                     reason: "page-cursor-not-in-root",
@@ -323,8 +312,7 @@ impl CampaignRepository {
                     reason: "campaign-choice-query-cursor-is-not-in-index",
                 },
                 error => error.into(),
-            })?;
-        Ok((page, index_proof, page_proof))
+            })
     }
 
     pub(crate) fn scan_frontier_page(
@@ -332,17 +320,15 @@ impl CampaignRepository {
         exploration_root: ContentId,
         after: Option<BranchRequestId>,
         limit: usize,
-    ) -> Result<(MerkleMapPage, MerkleMapLookupProof, MerkleMapPageProof), CampaignRepositoryError>
-    {
-        let (frontier_index, index_proof) = self
+    ) -> Result<MerkleMapPage, CampaignRepositoryError> {
+        let frontier_index = self
             .merkle
-            .get_with_proof(exploration_root, frontier_index_anchor_key())?;
+            .get(exploration_root, frontier_index_anchor_key())?;
         let frontier_index = frontier_index.ok_or(CampaignRepositoryError::InvalidRequest {
             reason: "campaign-snapshot-has-no-frontier-index",
         })?;
-        let (page, page_proof) = self
-            .merkle
-            .scan_with_proof(frontier_index, after.map(frontier_index_order_key), limit)
+        self.merkle
+            .scan_checked(frontier_index, after.map(frontier_index_order_key), limit)
             .map_err(|error| match error {
                 CampaignStoreError::InvalidMerkle {
                     reason: "page-cursor-not-in-root",
@@ -350,29 +336,26 @@ impl CampaignRepository {
                     reason: "campaign-frontier-query-cursor-is-not-in-index",
                 },
                 error => error.into(),
-            })?;
-        Ok((page, index_proof, page_proof))
+            })
     }
 
     pub(crate) fn lookup_frontier_projection(
         &self,
         exploration_root: ContentId,
         request: BranchRequestId,
-    ) -> Result<(ContentId, MerkleMapLookupProof, MerkleMapLookupProof), CampaignRepositoryError>
-    {
-        let (frontier_index, index_proof) = self
+    ) -> Result<ContentId, CampaignRepositoryError> {
+        let frontier_index = self
             .merkle
-            .get_with_proof(exploration_root, frontier_index_anchor_key())?;
+            .get(exploration_root, frontier_index_anchor_key())?;
         let frontier_index = frontier_index.ok_or(CampaignRepositoryError::InvalidRequest {
             reason: "campaign-snapshot-has-no-frontier-index",
         })?;
-        let (projection, object_proof) = self
+        let projection = self
             .merkle
-            .get_with_proof(frontier_index, frontier_index_order_key(request))?;
-        let projection = projection.ok_or(CampaignRepositoryError::InvalidRequest {
+            .get(frontier_index, frontier_index_order_key(request))?;
+        projection.ok_or(CampaignRepositoryError::InvalidRequest {
             reason: "campaign-branch-request-is-not-in-frontier-index",
-        })?;
-        Ok((projection, index_proof, object_proof))
+        })
     }
 
     /// Projects durable lifecycle intent from authenticated snapshot ancestry.

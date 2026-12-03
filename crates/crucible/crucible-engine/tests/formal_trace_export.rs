@@ -203,6 +203,9 @@ fn formal_trace_export_includes_typed_diagnostic_details() {
 fn formal_trace_export_does_not_add_runtime_formal_evaluator() {
     let trigger = concat!(
         include_str!("../src/trigger/assertions.rs"),
+        include_str!("../src/trigger/assertions/offline.rs"),
+        include_str!("../src/trigger/assertions/evaluator.rs"),
+        include_str!("../src/trigger/assertions/state_machine.rs"),
         include_str!("../src/trigger/evidence.rs"),
     );
     let exporter_block = trigger
@@ -280,6 +283,18 @@ fn formal_trace_export_does_not_add_runtime_formal_evaluator() {
             include_str!("../src/model/configuration.rs"),
         ),
         ("src/model/debug.rs", include_str!("../src/model/debug.rs")),
+        (
+            "src/model/debug/non_canonical.rs",
+            include_str!("../src/model/debug/non_canonical.rs"),
+        ),
+        (
+            "src/model/debug/policies.rs",
+            include_str!("../src/model/debug/policies.rs"),
+        ),
+        (
+            "src/model/debug/time_travel.rs",
+            include_str!("../src/model/debug/time_travel.rs"),
+        ),
         (
             "src/model/engine.rs",
             include_str!("../src/model/engine.rs"),
@@ -377,8 +392,36 @@ fn formal_trace_export_does_not_add_runtime_formal_evaluator() {
             include_str!("../src/scheduler/event_codec.rs"),
         ),
         (
+            "src/scheduler/event_codec/metadata.rs",
+            include_str!("../src/scheduler/event_codec/metadata.rs"),
+        ),
+        (
+            "src/scheduler/event_codec/payloads.rs",
+            include_str!("../src/scheduler/event_codec/payloads.rs"),
+        ),
+        (
+            "src/scheduler/event_codec/segment.rs",
+            include_str!("../src/scheduler/event_codec/segment.rs"),
+        ),
+        (
+            "src/scheduler/event_codec/triggers.rs",
+            include_str!("../src/scheduler/event_codec/triggers.rs"),
+        ),
+        (
             "src/scheduler/event_log.rs",
             include_str!("../src/scheduler/event_log.rs"),
+        ),
+        (
+            "src/scheduler/event_log/projections.rs",
+            include_str!("../src/scheduler/event_log/projections.rs"),
+        ),
+        (
+            "src/scheduler/event_log/quantum_loop.rs",
+            include_str!("../src/scheduler/event_log/quantum_loop.rs"),
+        ),
+        (
+            "src/scheduler/event_log/store.rs",
+            include_str!("../src/scheduler/event_log/store.rs"),
         ),
         (
             "src/scheduler/liveness.rs",
@@ -409,6 +452,18 @@ fn formal_trace_export_does_not_add_runtime_formal_evaluator() {
         (
             "src/trigger/assertions.rs",
             include_str!("../src/trigger/assertions.rs"),
+        ),
+        (
+            "src/trigger/assertions/evaluator.rs",
+            include_str!("../src/trigger/assertions/evaluator.rs"),
+        ),
+        (
+            "src/trigger/assertions/offline.rs",
+            include_str!("../src/trigger/assertions/offline.rs"),
+        ),
+        (
+            "src/trigger/assertions/state_machine.rs",
+            include_str!("../src/trigger/assertions/state_machine.rs"),
         ),
         (
             "src/trigger/conditions.rs",

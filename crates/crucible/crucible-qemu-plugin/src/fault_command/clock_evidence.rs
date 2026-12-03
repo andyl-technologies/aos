@@ -6,6 +6,53 @@ use super::*;
 mod translation;
 pub(super) use translation::{translate_clock_evidence, translate_clock_impulse_evidence};
 
+/// Parsed raw QEMU clock record fields validated before emitting an empty event payload.
+pub(super) enum ClockObservation {
+    Read {
+        raw_value: u64,
+        transformed_value: u64,
+        raw_architectural_value: u64,
+        transformed_architectural_value: u64,
+        source_width_bits: u16,
+        wrap_action: u16,
+        read_error: bool,
+        transform_kind: u32,
+        contribution: i64,
+        monotonicity: u32,
+        overdue_policy: u32,
+        source_state: u32,
+        freeze_release: u32,
+    },
+    Wander {
+        offsets: [i64; 2],
+        rates_ppb: [i64; 2],
+        next_ps: [u64; 2],
+        sequences: [u64; 2],
+    },
+    SourceTransition {
+        states: [u32; 2],
+        new_fallback: [u8; 32],
+        synchronization_ratio: [u64; 2],
+        synchronization_threshold_ps: u64,
+    },
+    TimerTransition {
+        role: u16,
+        index: u32,
+        opportunity_phase: u16,
+        jitter_contribution: i64,
+        timer_opportunity: u64,
+        arm_sequence: u64,
+    },
+    Impulse {
+        transform_kind: u32,
+        signed_value: i64,
+        ratio: [u64; 2],
+        unsigned_value: u64,
+        new_monotonicity: u32,
+        new_overdue_policy: u32,
+    },
+}
+
 pub(super) fn clock_json_u64(value: &serde_json::Value, name: &str) -> Option<u64> {
     value.as_object()?.get(name)?.as_u64()
 }
@@ -71,18 +118,17 @@ pub(super) fn clock_timer_table_index(
 }
 
 pub(super) fn validate_clock_timer_observation(
-    observation: &FaultClockObservationV2,
+    observation: &ClockObservation,
     source_id: [u8; 32],
     transform_generation: u64,
 ) -> Option<(u16, i64)> {
-    let FaultClockObservationV2::TimerTransition {
+    let ClockObservation::TimerTransition {
         role,
         index,
         opportunity_phase,
         jitter_contribution,
         timer_opportunity,
         arm_sequence,
-        ..
     } = observation
     else {
         return None;
@@ -104,7 +150,7 @@ pub(super) fn validate_clock_timer_observation(
 }
 
 pub(super) fn validate_clock_observation_parameters(
-    observation: &FaultClockObservationV2,
+    observation: &ClockObservation,
     expectation: &ClockCommandExpectation,
     source_id: [u8; 32],
     transform_generation: u64,
@@ -122,14 +168,13 @@ pub(super) fn validate_clock_observation_parameters(
                 monotonicity,
                 overdue_policy,
             },
-            FaultClockObservationV2::Impulse {
+            ClockObservation::Impulse {
                 transform_kind,
                 signed_value: observed_signed,
                 ratio: observed_ratio,
                 unsigned_value: observed_unsigned,
                 new_monotonicity,
                 new_overdue_policy,
-                ..
             },
         ) => {
             let minimum = minimum_transform_policies.unwrap_or([*monotonicity, *overdue_policy]);
@@ -148,7 +193,7 @@ pub(super) fn validate_clock_observation_parameters(
                 overdue_policy,
                 ..
             },
-            FaultClockObservationV2::Read {
+            ClockObservation::Read {
                 transform_kind,
                 contribution,
                 monotonicity: observed_monotonicity,
@@ -201,12 +246,11 @@ pub(super) fn validate_clock_observation_parameters(
             ClockCommandParameters::Transform {
                 kind: 6, process, ..
             },
-            FaultClockObservationV2::Wander {
+            ClockObservation::Wander {
                 offsets,
                 rates_ppb,
                 next_ps,
                 sequences,
-                ..
             },
         ) => process.as_ref().is_some_and(|value| {
             let Some(step) = clock_json_u64(value, "step_nanos") else {
@@ -245,7 +289,7 @@ pub(super) fn validate_clock_observation_parameters(
                 process,
                 ..
             },
-            FaultClockObservationV2::TimerTransition {
+            ClockObservation::TimerTransition {
                 timer_opportunity, ..
             },
         ) => validate_clock_timer_observation(observation, source_id, transform_generation)
@@ -279,12 +323,11 @@ pub(super) fn validate_clock_observation_parameters(
                 transition,
                 synchronization,
             },
-            FaultClockObservationV2::SourceTransition {
+            ClockObservation::SourceTransition {
                 states,
                 new_fallback,
                 synchronization_ratio,
                 synchronization_threshold_ps,
-                ..
             },
         ) => {
             let Some(kind) = transition.get("kind").and_then(serde_json::Value::as_str) else {
@@ -342,7 +385,7 @@ pub(super) fn validate_clock_observation_parameters(
         }
         (
             ClockCommandParameters::SourceState { transition, .. },
-            FaultClockObservationV2::Read {
+            ClockObservation::Read {
                 transform_kind,
                 source_state,
                 contribution,
@@ -366,11 +409,10 @@ pub(super) fn validate_clock_observation_parameters(
             };
             *transform_kind == 0 && *contribution == 0 && *source_state == expected_state
         }
-        (
-            ClockCommandParameters::SourceState { .. },
-            FaultClockObservationV2::TimerTransition { .. },
-        ) => validate_clock_timer_observation(observation, source_id, transform_generation)
-            .is_some_and(|(_, contribution)| contribution == 0),
+        (ClockCommandParameters::SourceState { .. }, ClockObservation::TimerTransition { .. }) => {
+            validate_clock_timer_observation(observation, source_id, transform_generation)
+                .is_some_and(|(_, contribution)| contribution == 0)
+        }
         _ => false,
     }
 }
@@ -405,10 +447,10 @@ fn clock_transform_policies_match(
 }
 
 pub(super) fn validate_clock_read_architecture(
-    observation: &FaultClockObservationV2,
+    observation: &ClockObservation,
     row: &FaultClockCapabilityRowV2,
 ) -> bool {
-    let FaultClockObservationV2::Read {
+    let ClockObservation::Read {
         raw_value,
         transformed_value,
         raw_architectural_value,

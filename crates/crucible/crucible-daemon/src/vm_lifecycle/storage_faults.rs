@@ -2548,9 +2548,9 @@ impl QemuNinepFaultCoordinator for ProductionNinepFaultCoordinator {
 }
 
 mod ambiguous_commit;
-mod evidence;
+mod coordination;
 use ambiguous_commit::*;
-use evidence::*;
+use coordination::*;
 #[cfg(test)]
 #[path = "storage_faults/tests.rs"]
 mod tests;

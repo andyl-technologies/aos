@@ -173,7 +173,7 @@ pub(super) fn translate_accelerator_evidence(
         }
         _ => return Err(FaultCommandBridgeError::AcceleratorEvidence),
     }
-    Ok(raw.to_vec())
+    Ok(Vec::new())
 }
 
 pub(super) fn common_hashes(

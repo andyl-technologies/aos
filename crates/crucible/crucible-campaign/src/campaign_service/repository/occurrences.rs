@@ -24,16 +24,16 @@ where
             }
             .into());
         }
-        let (finding, finding_proof) = self
+        let finding = self
             .repository
-            .finding_with_proof(head.snapshot().roots().findings, request.finding())?;
+            .lookup_finding(head.snapshot().roots().findings, request.finding())?;
         let occurrence_root = finding.candidate_occurrences();
         let limit = usize::try_from(request.limit()).map_err(|_| {
             CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-finding-occurrence-query-page-size-is-invalid",
             }
         })?;
-        let (page, occurrence_proof) = self.repository.scan_finding_candidate_occurrences_page(
+        let page = self.repository.scan_finding_candidate_occurrences_page(
             occurrence_root,
             request.after(),
             limit,
@@ -54,8 +54,6 @@ where
             finding,
             entries,
             page.next_after(),
-            finding_proof,
-            occurrence_proof,
         )?)
     }
 
@@ -77,13 +75,13 @@ where
             }
             .into());
         }
-        let (finding, finding_proof) = self
+        let finding = self
             .repository
-            .finding_with_proof(head.snapshot().roots().findings, request.finding())?;
+            .lookup_finding(head.snapshot().roots().findings, request.finding())?;
         let occurrence_root = finding.candidate_occurrences();
-        let (bundle, occurrence_proof) = self
+        let bundle = self
             .repository
-            .finding_candidate_bundle_with_proof(occurrence_root, request.bundle())?;
+            .lookup_finding_candidate_bundle(occurrence_root, request.bundle())?;
         let object = match request.kind() {
             CampaignFindingOccurrenceObjectKind::Observation => {
                 CampaignFindingOccurrenceObject::Observation(
@@ -157,8 +155,6 @@ where
             finding,
             bundle,
             object,
-            finding_proof,
-            occurrence_proof,
         )?)
     }
 
@@ -181,13 +177,13 @@ where
             .into());
         }
 
-        let (finding, finding_proof) = self
+        let finding = self
             .repository
-            .finding_with_proof(head.snapshot().roots().findings, request.finding())?;
+            .lookup_finding(head.snapshot().roots().findings, request.finding())?;
         let occurrence_root = finding.candidate_occurrences();
-        let (bundle, occurrence_proof) = self
+        let bundle = self
             .repository
-            .finding_candidate_bundle_with_proof(occurrence_root, request.bundle())?;
+            .lookup_finding_candidate_bundle(occurrence_root, request.bundle())?;
         if request.role().evidence(&bundle) != Some(request.evidence()) {
             return Err(CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-finding-triage-replay-role-evidence-mismatch",
@@ -215,7 +211,6 @@ where
             bundle,
             description,
             range_bytes,
-            crate::CampaignFindingTriageReplayProofs::new(finding_proof, occurrence_proof),
         )?)
     }
 }

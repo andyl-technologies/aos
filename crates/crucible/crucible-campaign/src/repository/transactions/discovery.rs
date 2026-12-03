@@ -391,13 +391,6 @@ impl CampaignRepository {
         name: &str,
         submission: &DebuggerSubmission,
     ) -> Result<BranchRequestResult, CampaignRepositoryError> {
-        let authority = self
-            .debugger_authority
-            .as_ref()
-            .ok_or_else(|| integrity("debugger-authority-is-not-configured"))?;
-        if !submission.verify(authority) {
-            return Err(integrity("debugger-submission-authentication-failed"));
-        }
         self.submit_branch_request(name, submission.expected_snapshot(), submission.request())
     }
 }

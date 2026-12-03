@@ -360,11 +360,10 @@ mod tests {
             .expect("attach frontier index to exploration root");
         let repository = CampaignRepository::new(blobs.clone(), Arc::new(MemoryRefBackend::new()));
 
-        let (first, _, first_proof) = repository
+        let first = repository
             .scan_frontier_page(exploration.content_id(), None, PAGE_SIZE)
             .expect("scan first bounded frontier page");
         assert_eq!(first.entries().len(), PAGE_SIZE);
-        assert!(first_proof.node_count() <= (PAGE_SIZE + 2) * usize::from(DIGEST_NIBBLES) + 1);
         let first_cursor = first.next_after().expect("first page cursor");
         assert_eq!(first_cursor, first.entries()[PAGE_SIZE - 1].0);
         for (key, content) in first.entries() {
@@ -374,18 +373,17 @@ mod tests {
         }
 
         let after = synthetic_request(CONTINUATIONS - PAGE_SIZE - 1);
-        let (last, _, last_proof) = repository
+        let last = repository
             .scan_frontier_page(exploration.content_id(), Some(after), PAGE_SIZE)
             .expect("scan final bounded frontier page");
         assert_eq!(last.entries().len(), PAGE_SIZE);
         assert_eq!(last.next_after(), None);
-        assert!(last_proof.node_count() <= (PAGE_SIZE + 2) * usize::from(DIGEST_NIBBLES) + 1);
 
         // A new repository has no process-local projection or validation cache.
         // It must reproduce the same page and typed projection bodies solely
         // from the immutable exploration/frontier roots.
         let restarted = CampaignRepository::new(blobs.clone(), Arc::new(MemoryRefBackend::new()));
-        let (reopened, _, _) = restarted
+        let reopened = restarted
             .scan_frontier_page(exploration.content_id(), Some(after), PAGE_SIZE)
             .expect("cold-reopen final frontier page");
         assert_eq!(reopened, last);

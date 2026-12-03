@@ -603,48 +603,6 @@ impl TemporalGraph {
         })
     }
 
-    /// Moves the whole debugged world to a prefix coordinate.
-    ///
-    /// Whole-world time travel is the same operation as a fork before it
-    /// diverges: resolve a prefix configuration, instantiate it through
-    /// [`Self::debug_goto`], and stop without appending any decisions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EngineError`] when the target coordinate cannot be resolved to
-    /// an ancestor/prefix of `request.current`, when the delegated `goto` fails,
-    /// or when the landed runtime lacks node material.
-    pub fn debug_whole_world_time_travel(
-        &mut self,
-        attach: &DebugAttachReport,
-        request: &DebugWholeWorldTimeTravelRequest,
-    ) -> Result<DebugWholeWorldTimeTravelReport, EngineError> {
-        let goto_request = request.goto_request(self)?;
-        let target_configuration = match &goto_request.target {
-            DebugCoordinate::Configuration(configuration) => configuration.clone(),
-            coordinate => self.debug_resolve_coordinate(
-                &goto_request.current,
-                coordinate,
-                &goto_request.event_coordinates,
-            )?,
-        };
-        if !debug_configuration_is_ancestor_or_self(&target_configuration, &request.current) {
-            return Err(EngineError::DebugTimeTravelCoordinateNotFound {
-                coordinate: DebugCoordinate::configuration(target_configuration),
-            });
-        }
-        let goto = self.debug_goto(attach, &goto_request)?;
-
-        Ok(DebugWholeWorldTimeTravelReport {
-            current_configuration: request.current.id(),
-            target: request.target.clone(),
-            target_configuration: goto.target_configuration,
-            landed_node_icounts: goto.runtime.runtime.node_icounts.clone(),
-            landed_node_blobs: goto.runtime.runtime.node_blobs.clone(),
-            goto,
-        })
-    }
-
     /// Applies an opportunistic debug checkpoint cadence along a schedule prefix.
     ///
     /// Cadence materialization uses the ordinary advisory cache policy. The

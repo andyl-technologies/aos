@@ -591,8 +591,8 @@ pub(super) fn campaign_findings_round_trip_authenticates_occurrence_objects_and_
         native_replay.signature().clone()
     );
     assert!(
-        loaded.campaign_evidence[0].occurrence_proofs[0]
-            .triage_evidence
+        loaded.campaign_evidence[0].occurrences[0]
+            .triage_replays
             .is_some()
     );
     let policy = crucible_engine::SignaturePolicy::exact();
@@ -630,42 +630,27 @@ pub(super) fn campaign_findings_round_trip_authenticates_occurrence_objects_and_
         minimized_native_replay.signature().clone()
     );
 
-    let other_evidence =
-        crate::cli_triage_debug::campaign_evidence::capture_campaign_triage_finding(
-            &client,
-            CampaignPrincipal::new("operator:other-cli-campaign-findings")?,
-            CampaignName::new(CAMPAIGN)?,
-            published.new_snapshot,
-            published.finding,
-            evidence.report.clone(),
-        )?;
     let text = String::from_utf8(bytes)?;
-    let response = ledger_hex(
-        &evidence.occurrence_proofs[0]
-            .triage_evidence
+    let selected_hex = ledger_hex(
+        &evidence.occurrences[0]
+            .triage_replays
             .as_ref()
-            .ok_or_else(|| std::io::Error::other("missing native triage evidence"))?
+            .ok_or_else(|| std::io::Error::other("missing native triage replays"))?
             .verification_selected
-            .segments
-            .first()
-            .ok_or_else(|| std::io::Error::other("missing selected replay segment"))?
-            .response
             .canonical_bytes(),
     );
-    let wrong_response = ledger_hex(
-        &other_evidence.occurrence_proofs[0]
-            .triage_evidence
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("missing native triage evidence"))?
-            .verification_selected
-            .segments
-            .first()
-            .ok_or_else(|| std::io::Error::other("missing alternate selected replay segment"))?
-            .response
-            .canonical_bytes(),
-    );
-    assert_ne!(response, wrong_response);
-    let tampered = text.replacen(&response, &wrong_response, 1);
+    let mut wrong_bytes = evidence.occurrences[0]
+        .triage_replays
+        .as_ref()
+        .ok_or_else(|| std::io::Error::other("missing native triage replays"))?
+        .verification_selected
+        .canonical_bytes();
+    if let Some(last) = wrong_bytes.last_mut() {
+        *last ^= 0xff;
+    }
+    let wrong_hex = ledger_hex(&wrong_bytes);
+    assert_ne!(selected_hex, wrong_hex);
+    let tampered = text.replacen(&selected_hex, &wrong_hex, 1);
     assert!(
         crate::cli_triage_debug::campaign_evidence::parse_campaign_findings_ledger_bytes(
             &store,
@@ -727,7 +712,7 @@ pub(super) fn campaign_findings_round_trip_authenticates_occurrence_objects_and_
             duplicate_published.finding,
             evidence.report.clone(),
         )?;
-    assert_eq!(duplicate_evidence.occurrence_proofs.len(), 2);
+    assert_eq!(duplicate_evidence.occurrences.len(), 2);
     let duplicate_bytes =
         crate::cli_triage_debug::campaign_evidence::campaign_findings_ledger_bytes(
             std::slice::from_ref(&duplicate_evidence),
@@ -739,12 +724,7 @@ pub(super) fn campaign_findings_round_trip_authenticates_occurrence_objects_and_
             std::str::from_utf8(&duplicate_bytes)?,
         )?;
     assert_eq!(duplicate_loaded.ledger.signed_findings().len(), 1);
-    assert_eq!(
-        duplicate_loaded.campaign_evidence[0]
-            .occurrence_proofs
-            .len(),
-        2
-    );
+    assert_eq!(duplicate_loaded.campaign_evidence[0].occurrences.len(), 2);
 
     let frame_distinct_replay = crucible_engine::FailureTriageReplayEvidence::new(
         evidence.report.finding.clone(),

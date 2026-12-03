@@ -11,10 +11,10 @@ use crucible_engine::{
     Checkpoint, CheckpointKind, ChoiceTag, Configuration, ContentHash, DebugAttachRequest,
     DebugCheckpointCadenceRequest, DebugCheckpointStride, DebugCoordinate, DebugGotoRequest,
     DebugPerNodeTimeTravelRequest, DebugReverseContinueRequest, DebugReverseStepGrain,
-    DebugReverseStepRequest, DebugWholeWorldTarget, DebugWholeWorldTimeTravelRequest, Decision,
-    EngineError, Icount, MaterializationPolicy, NodeBlobRef, NodeId, NodeLifecycle, NodeTemplate,
-    ObservableEvent, OverrideDecision, Predicate, ReadyPoint, SchedulingPoint, TemporalGraph,
-    VirtualTime, VmArchitecture, WhiteBoxPolicy, World, WorldNode, bake, instantiate, try_step,
+    DebugReverseStepRequest, Decision, EngineError, Icount, MaterializationPolicy, NodeBlobRef,
+    NodeId, NodeLifecycle, NodeTemplate, ObservableEvent, OverrideDecision, Predicate, ReadyPoint,
+    SchedulingPoint, TemporalGraph, VirtualTime, VmArchitecture, WhiteBoxPolicy, World, WorldNode,
+    bake, instantiate, try_step,
 };
 
 #[test]
@@ -356,37 +356,6 @@ fn debug_per_node_and_whole_world_time_travel_land_coherently() -> Result<(), Bo
         unknown_node,
         EngineError::DebugTimeTravelUnknownNode { .. }
     ));
-
-    let whole_prefix = graph.debug_whole_world_time_travel(
-        &attach,
-        &DebugWholeWorldTimeTravelRequest::new(third.clone(), DebugWholeWorldTarget::prefix_len(2)),
-    )?;
-
-    assert_eq!(whole_prefix.target_configuration, second.id());
-    assert_eq!(
-        whole_prefix.landed_node_icounts.get(&node_id("guest-a")),
-        Some(&Icount { retired: 102 })
-    );
-    assert_eq!(
-        whole_prefix.landed_node_icounts.get(&node_id("guest-b")),
-        Some(&Icount { retired: 202 })
-    );
-    assert!(whole_prefix.realized_by_goto());
-    assert!(whole_prefix.is_fork_without_divergence());
-    assert!(whole_prefix.lands_all_nodes_coherently());
-
-    let whole_event = graph.debug_whole_world_time_travel(
-        &attach,
-        &DebugWholeWorldTimeTravelRequest::new(
-            third.clone(),
-            DebugWholeWorldTarget::event_sequence(7),
-        )
-        .with_event_coordinate(7, first.clone()),
-    )?;
-
-    assert_eq!(whole_event.target_configuration, first.id());
-    assert!(whole_event.realized_by_goto());
-    assert!(whole_event.lands_all_nodes_coherently());
 
     Ok(())
 }

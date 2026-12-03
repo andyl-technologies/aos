@@ -27,10 +27,10 @@ use crucible_campaign::{
     CandidateGeneratorAlgorithm, CandidateGeneratorSpec, CandidateGeneratorSpecId, CandidateSource,
     CanonicalFrontierPlanner, ChoiceClassContext, ChoiceCoordinate, ChoiceDomain,
     ChoiceOpportunity, ChoiceOpportunityId, ChoicePolicy, ChoiceSource, ChoiceValue,
-    ContinuationState, ControlRequest, CoverageProjection, DaemonEpoch, DebuggerAuthorityKey,
-    DiscreteAlternative, DiscreteDomain, ExactRational, ExplorerPolicy, FairnessPolicy,
-    FeedbackWait, IntegerDomain, IntegerRepresentation, IntegerValue, MeasurementSet, Observation,
-    PROGRESSIVE_INTEGER_GENERATOR_IMPLEMENTATION_VERSION, PlannerAuthorityKey, PlannerDisposition,
+    ContinuationState, ControlRequest, CoverageProjection, DaemonEpoch, DiscreteAlternative,
+    DiscreteDomain, ExactRational, ExplorerPolicy, FairnessPolicy, FeedbackWait, IntegerDomain,
+    IntegerRepresentation, IntegerValue, MeasurementSet, Observation,
+    PROGRESSIVE_INTEGER_GENERATOR_IMPLEMENTATION_VERSION, PlannerDisposition,
     PlannerExecutionSupervisor, PlannerProposalDisposition, PlannerRequest, PlannerStepId,
     PlanningBudget, ProgressiveWideningPolicy, PropertyVerdictSet, Proposal, PuctPolicy,
     PurePlannerEngine, RepositoryCampaignService, RepositoryCampaignServiceError, RetentionPolicy,
@@ -135,8 +135,6 @@ struct GateFixture {
     refs: Arc<MemoryRefBackend>,
     lineage: CampaignLineage,
     policy: CampaignPolicy,
-    planner_authority: PlannerAuthorityKey,
-    debugger_authority: DebuggerAuthorityKey,
 }
 
 impl GateFixture {
@@ -148,14 +146,7 @@ impl GateFixture {
     ) -> Result<Self, Box<dyn Error>> {
         let blobs = Arc::new(MemoryBlobBackend::new(label, 512 * 1024 * 1024));
         let refs = Arc::new(MemoryRefBackend::new());
-        let planner_authority = PlannerAuthorityKey::from_bytes([0x71; 32])?;
-        let debugger_authority = DebuggerAuthorityKey::from_bytes([0x72; 32])?;
-        let repository = CampaignRepository::with_component_authorities(
-            blobs.clone(),
-            refs.clone(),
-            planner_authority.clone(),
-            debugger_authority.clone(),
-        )?;
+        let repository = CampaignRepository::new(blobs.clone(), refs.clone());
         let scenario = ScenarioDefId::from_hash(CampaignHash::derive(
             "gate.lazy-frontier.scenario",
             label.as_bytes(),
@@ -219,8 +210,6 @@ impl GateFixture {
             refs,
             lineage,
             policy,
-            planner_authority,
-            debugger_authority,
         })
     }
 
@@ -589,21 +578,16 @@ fn planner_driver_with_proposal_limit(
         .repository
         .publish_canonical_frontier_planner_basis()?;
     let (engine, artifact, initial_state) = basis.into_parts();
-    let client = crucible_campaign::PlannerClient::new(
-        crucible_campaign::AuthorizedPlannerService::new(
+    let client =
+        crucible_campaign::PlannerClient::new(crucible_campaign::AuthorizedPlannerService::new(
             CanonicalFrontierPlanner,
             DirectPlannerSupervisor,
-            fixture.planner_authority.clone(),
-        ),
-        fixture.planner_authority.clone(),
-    );
+        ));
     Ok(CampaignPlannerDriver::new(
-        Arc::new(CampaignRepository::with_component_authorities(
+        Arc::new(CampaignRepository::new(
             fixture.blobs.clone(),
             fixture.refs.clone(),
-            fixture.planner_authority.clone(),
-            fixture.debugger_authority.clone(),
-        )?),
+        )),
         client,
         engine,
         artifact,

@@ -846,38 +846,44 @@ fn instruction_replay_events_require_exact_sequence_and_terminalize_once() {
 
     let mut commands = BTreeMap::from([(event.rule_command_sequence, expectation.clone())]);
     for ordinal in 0..=2 {
-        evidence.replay_ordinal = ordinal;
-        let payload = evidence
-            .encode()
-            .unwrap_or_else(|error| panic!("encode replay ordinal {ordinal}: {error}"));
-        track_instruction_event(&mut commands, event.rule_command_sequence, &payload)
+        let progress = InstructionEventProgress {
+            replay_ordinal: ordinal,
+            replay_total: evidence.replay_total,
+            outcome: evidence.outcome,
+            mutation_kind: evidence.mutation_kind,
+        };
+        track_instruction_event(&mut commands, event.rule_command_sequence, progress)
             .unwrap_or_else(|error| panic!("track replay ordinal {ordinal}: {error}"));
         assert_eq!(commands.is_empty(), ordinal == 2);
     }
 
     let mut commands = BTreeMap::from([(event.rule_command_sequence, expectation.clone())]);
-    evidence.replay_ordinal = 1;
-    let out_of_order = evidence
-        .encode()
-        .unwrap_or_else(|error| panic!("encode out-of-order replay: {error}"));
+    let out_of_order = InstructionEventProgress {
+        replay_ordinal: 1,
+        replay_total: evidence.replay_total,
+        outcome: evidence.outcome,
+        mutation_kind: evidence.mutation_kind,
+    };
     assert!(matches!(
-        track_instruction_event(&mut commands, event.rule_command_sequence, &out_of_order,),
+        track_instruction_event(&mut commands, event.rule_command_sequence, out_of_order),
         Err(FaultCommandBridgeError::InstructionEvidence)
     ));
 
-    evidence.replay_ordinal = 0;
-    evidence.outcome = FaultInstructionEvidenceOutcomeV1::Applied;
-    let first = evidence
-        .encode()
-        .unwrap_or_else(|error| panic!("encode first replay event: {error}"));
-    track_instruction_event(&mut commands, event.rule_command_sequence, &first)
+    let first = InstructionEventProgress {
+        replay_ordinal: 0,
+        replay_total: evidence.replay_total,
+        outcome: FaultInstructionEvidenceOutcomeV1::Applied,
+        mutation_kind: evidence.mutation_kind,
+    };
+    track_instruction_event(&mut commands, event.rule_command_sequence, first)
         .unwrap_or_else(|error| panic!("track first replay event: {error}"));
-    evidence.replay_ordinal = 1;
-    evidence.outcome = FaultInstructionEvidenceOutcomeV1::Error;
-    let error = evidence
-        .encode()
-        .unwrap_or_else(|error| panic!("encode fail-closed replay event: {error}"));
-    track_instruction_event(&mut commands, event.rule_command_sequence, &error)
+    let error = InstructionEventProgress {
+        replay_ordinal: 1,
+        replay_total: evidence.replay_total,
+        outcome: FaultInstructionEvidenceOutcomeV1::Error,
+        mutation_kind: evidence.mutation_kind,
+    };
+    track_instruction_event(&mut commands, event.rule_command_sequence, error)
         .unwrap_or_else(|error| panic!("track fail-closed replay event: {error}"));
     assert!(commands.is_empty());
 }

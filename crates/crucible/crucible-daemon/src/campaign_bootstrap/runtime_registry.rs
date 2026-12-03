@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 
 use crucible_campaign::{
     CampaignHash, CampaignName, CampaignRepository, CampaignServiceFailure,
-    CampaignServiceFailureSource, PlannerAuthorityKey, ScenarioArtifactId,
+    CampaignServiceFailureSource, ScenarioArtifactId,
 };
 
 use crate::{
@@ -68,14 +68,11 @@ impl CampaignRuntimeAttachmentHandle {
             .ok_or(CampaignLocalServiceError::RuntimeAttachmentClosed)?;
         let reservation = shared.reserve(config.campaign().clone(), true, None)?;
         shared.validate_packaged_scenario(config.campaign(), None)?;
-        let planner_authority = shared
-            .planner_authority
-            .as_ref()
-            .ok_or(CampaignLocalServiceError::RuntimeAuthorityUnavailable)?
-            .clone();
+        if !shared.runtime_authorized {
+            return Err(CampaignLocalServiceError::RuntimeAuthorityUnavailable);
+        }
         let prepared = prepare_canonical_campaign_runtime(
             Arc::clone(&shared.repository),
-            planner_authority,
             executor_stream,
             config,
         )?;
@@ -153,11 +150,9 @@ impl CampaignRuntimeControlService for CanonicalCampaignRuntimeController {
             }
             RuntimeControlReservation::Reserved(reservation) => reservation,
         };
-        let planner_authority = shared
-            .planner_authority
-            .as_ref()
-            .ok_or(CampaignServiceFailure::Unauthorized)?
-            .clone();
+        if !shared.runtime_authorized {
+            return Err(CampaignServiceFailure::Unauthorized);
+        }
         shared
             .validate_packaged_scenario(request.campaign(), Some(request.executor_endpoint()))
             .map_err(|error| runtime_control_failure(&error))?;
@@ -175,7 +170,6 @@ impl CampaignRuntimeControlService for CanonicalCampaignRuntimeController {
         .map_err(|_| CampaignServiceFailure::IntegrityFailure)?;
         let prepared = prepare_canonical_campaign_runtime_endpoint(
             Arc::clone(&shared.repository),
-            planner_authority,
             endpoint,
             &config,
         )
@@ -199,7 +193,7 @@ pub(super) struct CampaignRuntimeRegistryOwner {
 impl CampaignRuntimeRegistryOwner {
     pub(super) fn new(
         repository: Arc<CampaignRepository>,
-        planner_authority: Option<PlannerAuthorityKey>,
+        runtime_authorized: bool,
         mode: CampaignLocalServiceMode,
         shutdown: CampaignLoopbackServerShutdown,
         repository_owner: CampaignStateOwner,
@@ -208,7 +202,7 @@ impl CampaignRuntimeRegistryOwner {
         Self {
             shared: Arc::new(CampaignRuntimeRegistry {
                 repository,
-                planner_authority,
+                runtime_authorized,
                 mode,
                 shutdown,
                 packaged_scope,
@@ -245,7 +239,7 @@ impl Drop for CampaignRuntimeRegistryOwner {
 
 struct CampaignRuntimeRegistry {
     repository: Arc<CampaignRepository>,
-    planner_authority: Option<PlannerAuthorityKey>,
+    runtime_authorized: bool,
     mode: CampaignLocalServiceMode,
     shutdown: CampaignLoopbackServerShutdown,
     packaged_scope: Option<(PathBuf, BTreeSet<ScenarioArtifactId>)>,
@@ -305,7 +299,7 @@ impl CampaignRuntimeRegistry {
             if self.mode == CampaignLocalServiceMode::ReadOnly {
                 return Err(CampaignLocalServiceError::RuntimeReadOnly);
             }
-            if self.planner_authority.is_none() {
+            if !self.runtime_authorized {
                 return Err(CampaignLocalServiceError::RuntimeAuthorityUnavailable);
             }
         }
@@ -347,7 +341,7 @@ impl CampaignRuntimeRegistry {
         if self.mode == CampaignLocalServiceMode::ReadOnly {
             return Err(CampaignLocalServiceError::RuntimeReadOnly);
         }
-        if self.planner_authority.is_none() {
+        if !self.runtime_authorized {
             return Err(CampaignLocalServiceError::RuntimeAuthorityUnavailable);
         }
         if let Some(entry) = state.runtimes.get(&campaign) {

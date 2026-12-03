@@ -677,6 +677,9 @@ fn guest_marker_assertion_implementation_is_observational_and_deterministic() {
     let trigger = concat!(
         include_str!("../src/trigger/conditions.rs"),
         include_str!("../src/trigger/assertions.rs"),
+        include_str!("../src/trigger/assertions/offline.rs"),
+        include_str!("../src/trigger/assertions/evaluator.rs"),
+        include_str!("../src/trigger/assertions/state_machine.rs"),
         include_str!("../src/trigger/evaluation.rs"),
     );
     let (_, marker_and_leaves) = include_str!("../src/trigger/conditions.rs")

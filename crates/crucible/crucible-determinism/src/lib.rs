@@ -6,16 +6,13 @@
 //! It intentionally has no QEMU, transport, scheduler-policy, or wall-clock
 //! surface.
 //!
-//! Module map: [`contract_a`] owns the isolated single-VM Contract A driver; the
-//! crate root owns [`StableHasher`], [`StableDigest`], [`DecisionRng`],
-//! [`DecisionStream`], and the content-addressing primitives;
+//! Module map: the crate root owns [`StableHasher`], [`StableDigest`],
+//! [`DecisionRng`], [`DecisionStream`], and the content-addressing primitives;
 //! future modules will split ordered selection and virtual-time arithmetic.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
-
-pub mod contract_a;
 
 /// The keyed PRNG derivation used by [`DecisionStream`].
 ///

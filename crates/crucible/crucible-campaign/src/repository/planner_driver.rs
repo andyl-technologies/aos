@@ -65,13 +65,6 @@ impl<S> CampaignPlannerDriver<S> {
         scan_limit: u32,
         budget: PlanningBudget,
     ) -> Result<Self, CampaignPlannerDriverConfigError> {
-        if !repository
-            .planner_authority
-            .as_ref()
-            .is_some_and(|authority| authority.has_same_planner_material(planner.authority()))
-        {
-            return Err(CampaignPlannerDriverConfigError::AuthorityMismatch);
-        }
         let engine_id = engine.id()?;
         artifact.id()?;
         initial_state.id()?;
@@ -480,9 +473,6 @@ pub enum CampaignPlannerDriverConfigError {
     /// A configured descriptor or record identity could not be derived.
     #[error(transparent)]
     Codec(#[from] CampaignCodecError),
-    /// The checked client does not use the repository's planner authority.
-    #[error("campaign planner client and repository authority differ")]
-    AuthorityMismatch,
     /// The engine descriptor, artifact, and initial state name different engines.
     #[error("campaign planner driver basis names different engines")]
     BasisMismatch,

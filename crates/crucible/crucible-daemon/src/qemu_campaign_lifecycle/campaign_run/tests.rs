@@ -1261,14 +1261,13 @@ where
 {
     validate_initial_replay(&request)?;
     validate_resume_source(&request)?;
-    let (repository, planner_authority) = default_run_repository(
+    let repository = Arc::new(CampaignRepository::new(
         Arc::new(crucible_store::content_store::MemoryBlobBackend::new(
             "guarded-campaign-run-retention-test",
             DEFAULT_RUN_REPOSITORY_BYTES,
         )),
         Arc::new(crucible_store::content_store::MemoryRefBackend::new()),
-    )?;
-    let repository = Arc::new(repository);
+    ));
     let checkpoints = campaign_run_exact_checkpoint_store(&request)?;
     let exact_retention = Arc::new(CampaignRunFindingExactRetentionSource::new(
         CampaignExecutorStore::new(Arc::clone(&repository)),
@@ -1279,7 +1278,6 @@ where
         runner,
         execution_evidence,
         repository,
-        planner_authority,
         Arc::clone(&exact_retention),
     )?;
 
@@ -1921,8 +1919,7 @@ fn terminal_discovery_selection_survives_gc_restart_and_replay() {
         .expect("publish GC control object");
     drop(completed);
 
-    let (repository, _) = default_run_repository::<io::Error>(graph.clone(), refs.clone())
-        .expect("reopen campaign repository for GC planning");
+    let repository = CampaignRepository::new(graph.clone(), refs.clone());
     let mut ledger = DirectoryAssignmentLedger::open(&ledger_root).expect("open assignment ledger");
     let prepared =
         plan_single_host_campaign_gc(&repository, refs.as_ref(), &mut ledger, None, None, &admin)
@@ -1954,8 +1951,7 @@ fn terminal_discovery_selection_survives_gc_restart_and_replay() {
         StoreGraph::build_with_admin(graph_config()).expect("reopen campaign graph");
     let graph = Arc::new(graph);
     let refs = Arc::new(DirectoryRefBackend::new(&ref_root));
-    let (repository, _) = default_run_repository::<io::Error>(graph.clone(), refs.clone())
-        .expect("reopen campaign repository for GC apply");
+    let repository = CampaignRepository::new(graph.clone(), refs.clone());
     let mut ledger =
         DirectoryAssignmentLedger::open(&ledger_root).expect("reopen assignment ledger");
     let mut journal =
@@ -1988,8 +1984,7 @@ fn terminal_discovery_selection_survives_gc_restart_and_replay() {
         StoreGraph::build_with_admin(graph_config()).expect("reopen collected campaign graph");
     let graph = Arc::new(graph);
     let refs = Arc::new(DirectoryRefBackend::new(&ref_root));
-    let (repository, _) = default_run_repository::<io::Error>(graph.clone(), refs.clone())
-        .expect("reopen collected campaign repository");
+    let repository = CampaignRepository::new(graph.clone(), refs.clone());
     let observation = repository
         .load_observation(observation_id)
         .expect("load terminal observation after GC");
