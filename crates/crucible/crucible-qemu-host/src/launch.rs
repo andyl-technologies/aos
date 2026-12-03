@@ -925,7 +925,7 @@ impl QemuLaunchCommandBuilder {
             args.extend([
                 "-chardev".to_owned(),
                 format!(
-                    "socket,id={QEMU_CONSOLE_CHARDEV_ID},path={QEMU_CONSOLE_SOCKET_FILE_NAME},server=on,wait=off"
+                    "socket,id={QEMU_CONSOLE_CHARDEV_ID},path={QEMU_CONSOLE_SOCKET_FILE_NAME},server=on,wait=off,sim-decoupled-tx=on"
                 ),
             ]);
         }

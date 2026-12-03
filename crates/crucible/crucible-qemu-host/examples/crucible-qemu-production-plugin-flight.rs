@@ -308,9 +308,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!("instruction_exact_window_width_picoseconds={FLIGHT_TICKS_PER_INSTRUCTION}");
     println!("fractional_phase_window_lower_picoseconds={FRACTIONAL_PHASE_LOWER_TARGET}");
     println!("fractional_phase_window_upper_picoseconds={INSTRUCTION_EXACT_LOWER_TARGET}");
-    println!("fractional_phase_no_retirement=true");
-    println!("fractional_phase_timer_projection_changed=true");
-    println!("fractional_phase_fingerprint_changed=true");
+    println!("fractional_phase_clock_not_credited=true");
+    println!(
+        "fractional_phase_retirements={}",
+        instruction_exact.fractional_phase_retirements
+    );
     println!("instruction_exact_raw_retirement_successor=true");
     println!(
         "instruction_exact_lower_rr_vcpu={}",
@@ -411,7 +413,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     print_block_recovery_evidence(block_recovery_hot_fork);
     println!("component_failures=0");
     println!("per_vcpu_register_files_present=true");
-    println!("sample_logical_picoseconds_equal_target=true");
+    println!("sample_logical_picoseconds_settle_target=true");
     Ok(())
 }
 
@@ -492,6 +494,7 @@ struct BoundaryEvidence {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InstructionExactEvidence {
+    fractional_phase_retirements: u64,
     lower_target: u64,
     upper_target: u64,
     lower_rr_vcpu: u32,
@@ -609,34 +612,21 @@ fn instruction_exact_evidence(
         .find(|boundary| boundary.target == FRACTIONAL_PHASE_LOWER_TARGET)
         .ok_or_else(|| String::from("fractional-phase lower boundary is absent"))?;
 
+    let stops_at_its_sample = |boundary: &BoundaryEvidence| {
+        boundary.sample.sample_icount == boundary.calibration.logical_icount
+            && settles_target(boundary.calibration.logical_icount, boundary.target)
+    };
     if upper.target != lower.target + FLIGHT_TICKS_PER_INSTRUCTION
-        || lower.sample.sample_icount != lower.target
-        || fractional_lower.sample.sample_icount != fractional_lower.target
-        || upper.sample.sample_icount != upper.target
-        || lower.calibration.logical_icount != lower.target
-        || upper.calibration.logical_icount != upper.target
-        || fractional_lower.calibration.logical_icount != fractional_lower.target
+        || lower.target != fractional_lower.target + 1
+        || !stops_at_its_sample(lower)
+        || !stops_at_its_sample(upper)
+        || !stops_at_its_sample(fractional_lower)
     {
         return Err(format!(
-            "instruction-exact samples do not bind adjacent requested coordinates: lower={lower:?}, upper={upper:?}"
+            "instruction-exact samples do not settle adjacent requested coordinates: lower={lower:?}, upper={upper:?}"
         ));
     }
-    let fractional_differences = sample_differences(&fractional_lower.sample, &lower.sample);
-    let mut expected_fractional_sample = fractional_lower.sample;
-    expected_fractional_sample.sample_icount = lower.target;
-    expected_fractional_sample.device_state_digest = lower.sample.device_state_digest;
-    if lower.target != fractional_lower.target + 1
-        || fractional_differences.len() != 2
-        || fractional_differences[0] != "sample_icount"
-        || fractional_differences[1] != "device_state_digest"
-        || lower.sample != expected_fractional_sample
-        || lower.calibration.raw_icount != fractional_lower.calibration.raw_icount
-        || lower.fingerprint == fractional_lower.fingerprint
-    {
-        return Err(format!(
-            "fractional-phase sample changed retired state or omitted timer projection: lower={fractional_lower:?}, upper={lower:?}, changed_components={fractional_differences:?}"
-        ));
-    }
+    let fractional_phase_retirements = fractional_phase_retirements(fractional_lower, lower)?;
     if Some(upper.calibration.raw_icount) != lower.calibration.raw_icount.checked_add(1) {
         return Err(format!(
             "instruction-exact samples do not advance raw retirement by one: lower={lower:?}, upper={upper:?}"
@@ -691,6 +681,7 @@ fn instruction_exact_evidence(
     let owning_vcpu_state_projection = expected_register_projection;
 
     Ok(InstructionExactEvidence {
+        fractional_phase_retirements,
         lower_target: lower.target,
         upper_target: upper.target,
         lower_rr_vcpu: lower.sample.rr_current_vcpu,
@@ -701,6 +692,35 @@ fn instruction_exact_evidence(
         owning_vcpu_state_projection,
         changed_components,
     })
+}
+
+/// Classifies the one-picosecond step between two busy targets.
+///
+/// A ceiling is never credited to the guest, so the later target either admits
+/// no retirement, leaving the stop bit-identical, or admits exactly the one
+/// retirement that ends on it.
+fn fractional_phase_retirements(
+    fractional_lower: &BoundaryEvidence,
+    lower: &BoundaryEvidence,
+) -> Result<u64, String> {
+    let fractional_raw = fractional_lower.calibration.raw_icount;
+    let lower_raw = lower.calibration.raw_icount;
+    if lower_raw == fractional_raw
+        && lower.calibration == fractional_lower.calibration
+        && lower.sample == fractional_lower.sample
+        && lower.fingerprint == fractional_lower.fingerprint
+    {
+        return Ok(0);
+    }
+    if Some(lower_raw) == fractional_raw.checked_add(1)
+        && lower.calibration.logical_icount == lower.target
+        && lower.fingerprint != fractional_lower.fingerprint
+    {
+        return Ok(1);
+    }
+    Err(format!(
+        "fractional-phase step credited the clock or retired more than one instruction: lower={fractional_lower:?}, upper={lower:?}"
+    ))
 }
 
 fn validate_instruction_exact_shape_stability(
@@ -861,9 +881,9 @@ fn final_busy_raw_boundary(baseline: &RuntimeDeterminismBaseline) -> Result<u64,
         .calibration
         .as_ref()
         .map_err(|error| format!("boundary_calibration_error={error}"))?;
-    if calibration.logical_icount != TARGETS[TARGETS.len() - 1] {
+    if !settles_target(calibration.logical_icount, TARGETS[TARGETS.len() - 1]) {
         return Err(format!(
-            "boundary_logical_picoseconds={} expected={}",
+            "boundary_logical_picoseconds={} settles={}",
             calibration.logical_icount,
             TARGETS[TARGETS.len() - 1]
         ));
@@ -956,9 +976,11 @@ fn run_once(
         let sample = node.fingerprint_sample()?;
         validate_sample(sample, target)?;
         let calibration = node.logical_time_calibration()?;
-        if calibration.logical_icount != target {
+        if calibration.logical_icount != node.now().ticks
+            || !settles_target(calibration.logical_icount, target)
+        {
             return Err(format!(
-                "logical/raw calibration did not bind busy target {target}: {calibration:?}"
+                "logical/raw calibration did not bind the stop below busy target {target}: {calibration:?}"
             )
             .into());
         }
@@ -1418,8 +1440,14 @@ fn align_preemption_tick(
     Ok(at)
 }
 
+/// Reports whether `logical` settles `target`: at or below it, and the next
+/// retirement would end past it.
+const fn settles_target(logical: u64, target: u64) -> bool {
+    logical <= target && target - logical < FLIGHT_TICKS_PER_INSTRUCTION
+}
+
 fn validate_sample(sample: FingerprintSample, target: u64) -> Result<(), Box<dyn Error>> {
-    if sample.sample_icount != target
+    if !settles_target(sample.sample_icount, target)
         || sample.vcpu_count != 4
         || sample.rr_current_vcpu >= sample.vcpu_count
         || sample.rr_switch_quantum != RR_SWITCH_QUANTUM

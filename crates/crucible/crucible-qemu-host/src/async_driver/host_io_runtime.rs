@@ -538,4 +538,16 @@ pub trait QemuHostIoRuntime: Send {
     fn staged_fault_event_count(&self) -> usize {
         0
     }
+
+    /// Takes the pre-clamp discovery snapshot recorded when an advance completed.
+    ///
+    /// Post-quantum clamping republishes the ceiling at the reached coordinate
+    /// under a new advance sequence, and QEMU can settle that clamp as well,
+    /// replacing the slot's settlement fields. Returning the discovery snapshot
+    /// preserves the pending ceiling's settlement record across that clamp.
+    fn take_completed_settlement_snapshot(
+        &mut self,
+    ) -> Option<crucible_qemu_shmem::NodeSlotSnapshot> {
+        None
+    }
 }

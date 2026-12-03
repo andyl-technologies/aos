@@ -126,6 +126,10 @@ where
                 .map_err(QemuAsyncDriverError::Runtime)?;
             continue;
         }
+        target.observe_completed_settlement(
+            &mut pending,
+            runtime.take_completed_settlement_snapshot(),
+        );
         match target.finish_quantum(&mut pending) {
             Ok(completion) => {
                 break Some(completion);

@@ -159,6 +159,7 @@ in
                 zlib = null;
                 libslirp = null;
                 dtc = null;
+                blake3-c = null;
                 libcap-ng = null;
                 libusb1 = null;
                 libgcrypt = null;

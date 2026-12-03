@@ -217,6 +217,7 @@ impl QemuLiveHostIoRuntime {
             )?;
             last_fault_event_indices = self.fault_event_ring_indices()?;
             self.service_console_output()?;
+            let publication_signal = self.sample_host_publication_signal()?;
             let observed = self
                 .region
                 .node_slot(self.vm_slot)
@@ -276,7 +277,7 @@ impl QemuLiveHostIoRuntime {
                 }),
                 remaining,
             );
-            self.wait_for_poll_interval(remaining);
+            self.wait_for_node_publication(publication_signal, remaining);
         }
 
         let fault_command_indices = match self.region.fault_command_transport_mut(self.vm_slot) {

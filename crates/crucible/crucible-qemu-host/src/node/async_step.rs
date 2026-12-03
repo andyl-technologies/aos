@@ -49,6 +49,16 @@ impl QemuAsyncNodeStepTarget for QemuNodeAsyncStepTarget<'_> {
         pending.completion_fence()
     }
 
+    fn observe_completed_settlement(
+        &mut self,
+        pending: &mut Self::PendingQuantum,
+        snapshot: Option<crucible_qemu_shmem::NodeSlotSnapshot>,
+    ) {
+        self.channels
+            .shmem_hot_path
+            .observe_completed_settlement(pending, snapshot);
+    }
+
     fn finish_quantum(
         &mut self,
         pending: &mut Self::PendingQuantum,

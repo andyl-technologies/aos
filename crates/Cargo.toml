@@ -56,6 +56,7 @@ members = [
     "crucible/crucible-qemu-plugin",
     "crucible/crucible-qemu-protocol",
     "crucible/crucible-qemu-shmem",
+    "crucible/crucible-ram",
     "crucible/crucible-session",
     "crucible/crucible-store",
     "crucible/crucible-store-s3",
@@ -371,6 +372,7 @@ aos-hub-db = { path = "hub/aos-hub-db" }
 aos-hub-client = { path = "hub/aos-hub-client" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
+crucible-ram = { path = "crucible/crucible-ram" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
 aos-sandbox = { path = "sandbox/aos-sandbox" }
 terrane-authz = { path = "terrane/terrane-authz" }

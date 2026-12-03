@@ -228,6 +228,14 @@ pub trait QemuShmemHotPathChannel: Send {
         pending: &mut QemuNodePendingQuantum,
     ) -> Result<QemuAsyncQuantumCompletion, QemuNodeChannelError>;
 
+    /// Attaches a pre-clamp discovery snapshot to a pending split quantum.
+    fn observe_completed_settlement(
+        &mut self,
+        _pending: &mut QemuNodePendingQuantum,
+        _snapshot: Option<crucible_qemu_shmem::NodeSlotSnapshot>,
+    ) {
+    }
+
     /// Finishes a split quantum after the bounded host-I/O runtime completes.
     ///
     /// # Errors

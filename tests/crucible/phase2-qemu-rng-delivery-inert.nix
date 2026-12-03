@@ -199,11 +199,71 @@ in
 
           # (A) In-place behavioral guards: eliding the sim guard from the
           #     patched function reproduces the reference function exactly.
-          prove_guarded_inert \
-            rng-backend-request-entropy \
-            "$ref_src/backends/rng.c" \
-            "$patched_src/backends/rng.c" \
-            "void rng_backend_request_entropy(RngBackend *s, size_t size,"
+          #     `rng_backend_request_entropy` forwards directly to
+          #     `rng_backend_request_entropy_counter(..., NULL)`, which adds the
+          #     sim-only `sim_counter` pointer and the sim-mode guard block.
+          extract_fn "$patched_src/backends/rng.c" \
+            "void rng_backend_request_entropy(RngBackend *s, size_t size," \
+            | strip_c > "$TMPDIR/rng-backend-request-entropy-wrapper.patched.norm"
+          cat > "$TMPDIR/rng-backend-request-entropy-wrapper.expected.norm" <<'WRAPPER'
+          void rng_backend_request_entropy(RngBackend *s, size_t size,
+                                           EntropyReceiveFunc *receive_entropy,
+                                           void *opaque)
+          {
+              rng_backend_request_entropy_counter(s, size, receive_entropy, opaque, NULL);
+          }
+          WRAPPER
+          if ! diff -u \
+            "$TMPDIR/rng-backend-request-entropy-wrapper.expected.norm" \
+            "$TMPDIR/rng-backend-request-entropy-wrapper.patched.norm" \
+            > "$out/rng-backend-request-entropy-wrapper.diff"; then
+            echo "FAIL: rng_backend_request_entropy wrapper diverged" >&2
+            cat "$out/rng-backend-request-entropy-wrapper.diff" >&2
+            exit 1
+          fi
+
+          ref_fn="$TMPDIR/rng-backend-request-entropy.reference.c"
+          patched_fn="$TMPDIR/rng-backend-request-entropy.patched.c"
+          extract_fn "$ref_src/backends/rng.c" \
+            "void rng_backend_request_entropy(RngBackend *s, size_t size," > "$ref_fn"
+          extract_fn "$patched_src/backends/rng.c" \
+            "void rng_backend_request_entropy_counter(RngBackend *s, size_t size," > "$patched_fn"
+          test -s "$ref_fn" || { echo "FAIL: rng-backend-request-entropy reference function not found" >&2; exit 1; }
+          test -s "$patched_fn" || { echo "FAIL: rng-backend-request-entropy-counter patched function not found" >&2; exit 1; }
+          grep -F -q 'strcmp(current_accel_name(), "sim") == 0' "$patched_fn" \
+            || { echo "FAIL: rng-backend-request-entropy-counter patched function lacks the sim-mode guard" >&2; exit 1; }
+          grep -F -q 'strcmp(current_accel_name(), "sim") == 0' "$ref_fn" \
+            && { echo "FAIL: rng-backend-request-entropy reference function unexpectedly contains a sim guard" >&2; exit 1; }
+          strip_c < "$ref_fn" > "$TMPDIR/rng-backend-request-entropy.reference.norm"
+          strip_c < "$patched_fn" \
+            | elide_sim_guard \
+            | gawk '
+              /^void rng_backend_request_entropy_counter\(/ {
+                sub(/rng_backend_request_entropy_counter/, "rng_backend_request_entropy")
+              }
+              /^[ \t]+EntropyReceiveFunc \*receive_entropy,$/ {
+                sub(/^[ \t]+/, "                                 ")
+              }
+              /^[ \t]+void \*opaque,$/ {
+                sub(/^[ \t]+/, "                                 ")
+                sub(/,$/, ")")
+              }
+              /^[ \t]+uint64_t \*sim_counter\)$/ { next }
+              /^[ \t]+req->sim_counter = sim_counter;$/ { next }
+              { print }
+            ' > "$TMPDIR/rng-backend-request-entropy.patched.norm"
+          if ! diff -u \
+            "$TMPDIR/rng-backend-request-entropy.reference.norm" \
+            "$TMPDIR/rng-backend-request-entropy.patched.norm" \
+            > "$TMPDIR/rng-backend-request-entropy.diff"; then
+            echo "FAIL: rng-backend-request-entropy sim-off path diverges from the unpatched reference" >&2
+            cat "$TMPDIR/rng-backend-request-entropy.diff" >&2
+            exit 1
+          fi
+          cp "$TMPDIR/rng-backend-request-entropy.diff" "$out/rng-backend-request-entropy.sim-off-vs-reference.diff"
+          cp "$TMPDIR/rng-backend-request-entropy.patched.norm" "$out/rng-backend-request-entropy.patched-sim-off.norm"
+          cp "$TMPDIR/rng-backend-request-entropy.reference.norm" "$out/rng-backend-request-entropy.reference.norm"
+
           prove_guarded_inert \
             virtio-pci-ioeventfd-enabled \
             "$ref_src/hw/virtio/virtio-pci.c" \
@@ -270,15 +330,15 @@ in
             cat "$out/patched.drain_requests.sites.diff" >&2
             exit 1
           fi
-          # The ONLY read (call) of drain_requests is inside rng_backend_request_entropy,
+          # The ONLY read (call) of drain_requests is inside rng_backend_request_entropy_counter,
           # inside the sim guard proven elided above.
           call_sites=$( ( cd "$patched_src" && grep -R -n 'k->drain_requests(s)' backends/rng.c ) | wc -l | tr -d ' ')
           test "$call_sites" -eq 1 \
             || { echo "FAIL: expected exactly one guarded drain_requests call site, found $call_sites" >&2; exit 1; }
           extract_fn "$patched_src/backends/rng.c" \
-            "void rng_backend_request_entropy(RngBackend *s, size_t size," \
+            "void rng_backend_request_entropy_counter(RngBackend *s, size_t size," \
             | grep -F -q 'k->drain_requests(s);' \
-            || { echo "FAIL: the drain_requests call is not inside rng_backend_request_entropy" >&2; exit 1; }
+            || { echo "FAIL: the drain_requests call is not inside rng_backend_request_entropy_counter" >&2; exit 1; }
 
           cat > "$out/result" <<'RESULT'
           PASS

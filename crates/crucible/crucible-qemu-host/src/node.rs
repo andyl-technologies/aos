@@ -1964,7 +1964,8 @@ impl QemuNode {
             }),
         }?;
         let advance = output_boundary.map_or(advance, |at| AdvanceOutcome::Paused { at });
-        self.last_observed_time = virtual_time_from_advance_outcome(ceiling, advance);
+        self.last_observed_time =
+            virtual_time_from_advance_outcome(ceiling, advance, self.last_step_final_state);
         Ok(advance)
     }
 
@@ -2753,13 +2754,21 @@ fn scheduler_preemption_command(
     })
 }
 
-const fn virtual_time_from_advance_outcome(
+/// Returns the node clock after one completed advance.
+///
+/// A reached horizon may have settled below its ceiling, so the clock is the
+/// final published icount whenever the completed report carries one. Only a
+/// report without a final state falls back to the ceiling.
+fn virtual_time_from_advance_outcome(
     ceiling: Icount,
     outcome: AdvanceOutcome,
+    final_state: Option<QemuNodeIdleState>,
 ) -> VirtualTime {
     match outcome {
         AdvanceOutcome::ReachedHorizon => VirtualTime {
-            ticks: ceiling.retired,
+            ticks: final_state.map_or(ceiling.retired, |state| {
+                state.current_icount.retired.min(ceiling.retired)
+            }),
         },
         AdvanceOutcome::Paused { at } => VirtualTime { ticks: at.retired },
     }
