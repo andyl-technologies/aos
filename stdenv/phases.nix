@@ -1072,13 +1072,19 @@ in rec {
     bazel,
     # Java runtime
     jdk,
-    # Packages for PATH (same list used in fetchBazelDeps)
+    # Packages for Bazel action/repo PATH (strictly Nix-provided)
     tools,
+    # Packages for the outer build phase PATH (defaults to tools + jdk + bazel + patchelf)
+    buildPathTools ? tools ++ [jdk bazel patchelf],
+    # Store-backed bash wrapper derivation (provides /bin/bash-with-path)
+    bashWrapper,
+    # Store-backed glibc compatibility symlink directory for Rust link actions
+    rustLinkLibs,
     # ccWrapper (provides nix-support/dynamic-linker)
     bootstrapTools,
     # For patchelfing downloaded ELF binaries
     patchelf,
-    # Bash package (for wrapper script)
+    # Bash package
     bash,
     # CA cert bundle (optional)
     caCertificates ? null,
@@ -1097,6 +1103,9 @@ in rec {
   }: let
     toolsPath = builtins.concatStringsSep ":" (
       builtins.map (d: "${builtins.toString d}/bin") tools
+    );
+    buildPath = builtins.concatStringsSep ":" (
+      builtins.map (d: "${builtins.toString d}/bin") buildPathTools
     );
     flagsStr = builtins.concatStringsSep " " bazelFlags;
     buildFlagsStr = builtins.concatStringsSep " " bazelBuildFlags;
@@ -1199,69 +1208,81 @@ in rec {
     {
       name = "build";
       script = ''
-                  # Set up environment
-                  INTERP=$(cat "${bootstrapTools}/nix-support/dynamic-linker")
-                  BT_LIB=$(dirname "$INTERP")
-                  mkdir -p "$TMPDIR/rust-link-libs"
-                  for compat_lib in util:1 rt:1 dl:2 pthread:0; do
-                    compat_name="''${compat_lib%%:*}"
-                    compat_soname="''${compat_lib##*:}"
-                    if [ -e "$BT_LIB/lib$compat_name.so.$compat_soname" ]; then
-                      ln -sf "$BT_LIB/lib$compat_name.so.$compat_soname" "$TMPDIR/rust-link-libs/lib$compat_name.so"
-                    fi
-                  done
-                  export CARGO_BUILD_RUSTFLAGS="-Lnative=$TMPDIR/rust-link-libs -Lnative=$BT_LIB -C link-arg=-Wl,-dynamic-linker,$INTERP -C link-arg=-Wl,-rpath,$BT_LIB"
-                  echo "build --linkopt=-L$TMPDIR/rust-link-libs" >> .bazelrc
-                  echo "build --host_linkopt=-L$TMPDIR/rust-link-libs" >> .bazelrc
+        # Set up environment
+        INTERP=$(cat "${bootstrapTools}/nix-support/dynamic-linker")
+        BT_LIB=$(dirname "$INTERP")
+        export AOS_BAZEL_RUST_LINK_LIBS="${rustLinkLibs}"
+        export CARGO_BUILD_RUSTFLAGS="-Lnative=${rustLinkLibs} -Lnative=$BT_LIB -C link-arg=-Wl,-dynamic-linker,$INTERP -C link-arg=-Wl,-rpath,$BT_LIB"
+        echo "build --linkopt=-L${rustLinkLibs}" >> .bazelrc
+        echo "build --host_linkopt=-L${rustLinkLibs}" >> .bazelrc
 
-                  # Create bash wrapper with PATH for genrules
-                  mkdir -p $TMPDIR/bazel-tools
-                  cat > $TMPDIR/bazel-tools/bash-with-path << BASHWRAP
-        #!${bash}/bin/bash
-        export PATH="${toolsPath}:\$PATH"
-        export LD_LIBRARY_PATH="$BT_LIB''${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-        exec ${bash}/bin/bash "\$@"
-        BASHWRAP
-                  chmod +x $TMPDIR/bazel-tools/bash-with-path
-
-                  export HOME="$TMPDIR/bazel-home"
-                  mkdir -p "$HOME"
-                  export JAVA_HOME="${jdk}"
-                  ${
+        export HOME="$TMPDIR/bazel-home"
+        mkdir -p "$HOME"
+        export JAVA_HOME="${jdk}"
+        ${
           if caCertificates != null
           then ''export SSL_CERT_FILE="${caCertificates}/etc/ssl/certs/ca-certificates.crt"''
           else ""
         }
-                  export PATH="${toolsPath}:${jdk}/bin:${bazel}/bin:$PATH"
-                  export CMAKE_POLICY_VERSION_MINIMUM=3.5
-                  if [ -n "''${AOS_BAZEL_DISK_CACHE:-}" ]; then
-                    echo "build --disk_cache=$AOS_BAZEL_DISK_CACHE" >> .bazelrc
-                    echo "build --experimental_disk_cache_gc_max_size=50G" >> .bazelrc
-                    echo "build --experimental_disk_cache_gc_max_age=14d" >> .bazelrc
-                  fi
+        # Lock PATH strictly to Nix-provided store tool directories with no
+        # ambient fallback.
+        export PATH="${buildPath}"
+        export CMAKE_POLICY_VERSION_MINIMUM=3.5
+        if [ -n "''${AOS_BAZEL_DISK_CACHE:-}" ]; then
+          echo "build --disk_cache=$AOS_BAZEL_DISK_CACHE" >> .bazelrc
+          echo "build --experimental_disk_cache_gc_max_size=50G" >> .bazelrc
+          echo "build --experimental_disk_cache_gc_max_age=14d" >> .bazelrc
+        fi
 
-                  # Unset C_INCLUDE_PATH to prevent #include_next breakage
-                  unset C_INCLUDE_PATH CPATH CPLUS_INCLUDE_PATH
+        # Unset C_INCLUDE_PATH to prevent #include_next breakage
+        unset C_INCLUDE_PATH CPATH CPLUS_INCLUDE_PATH
 
-                  ${preBuild}
+        ${preBuild}
 
-                  BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 \
-                  USER=nix \
-                  bazel --batch \
-                    --output_base="$TMPDIR/output" \
-                    --output_user_root="$TMPDIR/tmp" \
-                    --server_javabase="${jdk}" \
-                    build ${bazelTarget} \
-                    --curses=no \
-                    --verbose_failures \
-                    --jobs $NIX_BUILD_CORES \
-                    ${flagsStr} \
-                    ${buildFlagsStr} \
-                    --action_env=PATH=${toolsPath} \
-                    --host_action_env=PATH=${toolsPath} \
-                    --action_env=LD_LIBRARY_PATH=$BT_LIB \
-                    --host_action_env=LD_LIBRARY_PATH=$BT_LIB \
-                    --shell_executable=$TMPDIR/bazel-tools/bash-with-path
+        if [ -n "''${AOS_BAZEL_REMOTE_SOCKET:-}" ]; then
+          if [ ! -S "$AOS_BAZEL_REMOTE_SOCKET" ]; then
+            echo "AOS_BAZEL_REMOTE_SOCKET is not an accessible Unix socket: $AOS_BAZEL_REMOTE_SOCKET" >&2
+            exit 1
+          fi
+          echo "build --remote_cache=unix://$AOS_BAZEL_REMOTE_SOCKET" >> .bazelrc
+          if [ "''${AOS_BAZEL_REMOTE_EXEC:-}" = "1" ]; then
+            echo "build --remote_executor=unix://$AOS_BAZEL_REMOTE_SOCKET" >> .bazelrc
+            echo "build --spawn_strategy=remote,standalone" >> .bazelrc
+          fi
+        fi
+
+        BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 \
+        USER=nix \
+        bazel \
+          --nosystem_rc \
+          --nohome_rc \
+          --batch \
+          --output_base="$TMPDIR/output" \
+          --output_user_root="$TMPDIR/tmp" \
+          --server_javabase="${jdk}" \
+          build ${bazelTarget} \
+          --curses=no \
+          --verbose_failures \
+          --jobs $NIX_BUILD_CORES \
+          ${flagsStr} \
+          ${buildFlagsStr} \
+          --incompatible_strict_action_env \
+          --sandbox_block_path=/bin/sh \
+          --repo_env=BAZEL_SH=${bash}/bin/bash \
+          --repo_env=PATH=${toolsPath} \
+          --action_env=LANG=C \
+          --action_env=LC_ALL=C \
+          --action_env=TZ=UTC \
+          --action_env=SOURCE_DATE_EPOCH=1 \
+          --host_action_env=LANG=C \
+          --host_action_env=LC_ALL=C \
+          --host_action_env=TZ=UTC \
+          --host_action_env=SOURCE_DATE_EPOCH=1 \
+          --action_env=PATH=${toolsPath} \
+          --host_action_env=PATH=${toolsPath} \
+          --action_env=LD_LIBRARY_PATH=$BT_LIB \
+          --host_action_env=LD_LIBRARY_PATH=$BT_LIB \
+          --shell_executable=${bashWrapper}/bin/bash-with-path
       '';
     }
     {

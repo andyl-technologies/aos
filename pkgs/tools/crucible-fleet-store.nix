@@ -1,25 +1,20 @@
 ##! crucible-fleet-store - Crucible fleet-visible DAG store component
 {
   lib,
-  mkCargoPackage,
+  mkAosBazelFirstPartyPackage,
   stdenv,
   buildPackages,
-  grep,
   crucible-controller,
   sqlite,
 }: let
   version = "0.1.0";
-  src = import ./crucible/_source.nix {inherit lib;};
-  cargoWorkspaceMembers = import ./crucible/_workspace.nix {inherit lib;};
-  cargoArtifacts = crucible-controller.passthru.cargoArtifacts;
   cargoDepsHash = import ./crucible/_cargo-deps-hash.nix {cargoDeps = crucible-controller.passthru.cargoDeps;};
-  isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   probeProgram =
-    if isDarwinCross
+    if stdenv.isCross
     then "${buildPackages.crucible-fleet-store}/bin/crucible-fleet-store"
     else ''"$TMPDIR/crucible-fleet-store-probe-bin"'';
 in
-  mkCargoPackage {
+  mkAosBazelFirstPartyPackage {
     platformSupport = {
       build = [
         {
@@ -44,6 +39,9 @@ in
       role = "public-package";
     };
     pname = "crucible-fleet-store";
+    inherit version;
+    packageLabel = "//crates/crucible/crucible-store:package";
+    packageName = "crucible-store";
     smokeTest = lib.qualification.commandProbe {
       "primary" = {
         "artifacts" = [];
@@ -94,26 +92,14 @@ in
       };
     };
 
-    inherit version src;
-
-    cargoDeps = crucible-controller.passthru.cargoDeps;
-    inherit cargoArtifacts cargoWorkspaceMembers;
-    cargoArtifactContract = cargoArtifacts.passthru.cargoArtifactContract;
-    cargoEnv = cargoArtifacts.passthru.cargoArtifactContract.cargoEnv;
-    cargoRoot = "crates";
-    cargoNextest = true;
-
-    cargoFlags = "-p crucible-store --bin crucible-fleet-store";
-    cargoTestFlags = "-p crucible-store";
-    doCheck = true;
     buildDeps =
-      [buildPackages.grep buildPackages.pkg-config sqlite]
-      ++ lib.optionals isDarwinCross [buildPackages.crucible-fleet-store];
+      [buildPackages.grep]
+      ++ lib.optionals stdenv.isCross [buildPackages.crucible-fleet-store];
     runtimeDeps = [sqlite];
 
     postInstall = ''
       test -x "$out/bin/crucible-fleet-store"
-      ${lib.optionalString (!isDarwinCross) ''
+      ${lib.optionalString (!stdenv.isCross) ''
         # Keep the inode rewritten by fixup separate from the executable used
         # by the multi-threaded probe. The installed bytes are still tested.
         cp "$out/bin/crucible-fleet-store" "$TMPDIR/crucible-fleet-store-probe-bin"
@@ -184,7 +170,8 @@ in
       mkdir -p "$out/nix-support"
       cat > "$out/nix-support/crucible-fleet-store-build-info" <<'INFO'
       package=crucible-fleet-store
-      build_system=mkCargoPackage
+      build_system=mkAosBazelFirstPartyPackage
+      bazel_package=//crates/crucible/crucible-store:package
       cargo_deps=fetchCargoVendor
       cargo_deps_source_root=source
       cargo_deps_hash=${cargoDepsHash}

@@ -260,14 +260,18 @@ fn guest_static_build_contract_is_declared_for_aos_package() {
     assert!(!cargo_toml.contains("clap"));
 
     let package = repo_file("pkgs/tools/crucible-guest.nix");
-    assert!(package.contains("CARGO_TARGET_"));
+    assert!(package.contains("mkAosBazelFirstPartyPackage"));
     assert!(package.contains("target-feature=+crt-static"));
-    assert!(package.contains("-p crucible-guest --bin crucible-guest"));
+    assert!(package.contains("packageLabel = \"//crates/crucible/crucible-guest:package\";"));
     assert!(package.contains("patchelf --print-interpreter"));
     assert!(package.contains("packaged_guest_system=${stdenv.hostPlatform.system}"));
     assert!(package.contains("instruction_abi_architectures=x86_64,aarch64"));
-    assert!(package.contains("licenseScope = \"Apache-2.0\""));
-    assert!(package.contains("license = \"Apache-2.0\""));
+    assert!(package.contains("license = \"Apache-2.0\";"));
+
+    let bazel = manifest_file("BUILD.bazel");
+    assert!(bazel.contains("rust_static_binary("));
+    assert!(bazel.contains("license_expression = \"Apache-2.0\""));
+    assert!(bazel.contains("license_domain = \"apache-host\""));
 }
 
 fn payload_from_args(args: &[&str]) -> WhiteboxMarkerPayload {

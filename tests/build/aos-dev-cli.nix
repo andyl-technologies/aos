@@ -34,6 +34,7 @@ in
       # The source-tracking check asks Git which files its ignore rules hide.
       pkgs.git-minimal
       pkgs.grep
+      pkgs.python3
       pkgs.sed
       pkgs.util-linux
     ];

@@ -189,9 +189,36 @@ in
     mkBazelPackage {
       pname = "workerd-modern-source";
       platformSupport = {
-        build = [{abi = ["gnu"]; os = ["linux"];}];
-        host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-        target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
+        build = [
+          {
+            abi = ["gnu"];
+            os = ["linux"];
+          }
+        ];
+        host = [
+          {
+            abi = ["gnu"];
+            cpu = ["x86_64" "aarch64"];
+            os = ["linux"];
+          }
+          {
+            abi = ["darwin"];
+            cpu = ["x86_64" "aarch64"];
+            os = ["darwin"];
+          }
+        ];
+        target = [
+          {
+            abi = ["gnu"];
+            cpu = ["x86_64" "aarch64"];
+            os = ["linux"];
+          }
+          {
+            abi = ["darwin"];
+            cpu = ["x86_64" "aarch64"];
+            os = ["darwin"];
+          }
+        ];
         role = "public-package";
       };
       smokeTest = lib.qualification.commandProbe {
@@ -342,8 +369,8 @@ in
         + lib.optionalString isSupportedCross ''
           # Shared Bazel setup supplies native compatibility libraries for Rust
           # generators. Target links must resolve their own platform libraries.
-          sed -i "\\|^build --linkopt=-L$TMPDIR/rust-link-libs$|d" .bazelrc
-          if grep -Fqx "build --linkopt=-L$TMPDIR/rust-link-libs" .bazelrc; then
+          sed -i "\\|^build --linkopt=-L$AOS_BAZEL_RUST_LINK_LIBS$|d" .bazelrc
+          if grep -Fqx "build --linkopt=-L$AOS_BAZEL_RUST_LINK_LIBS" .bazelrc; then
             echo "Native compatibility libraries leaked into the target link" >&2
             exit 1
           fi

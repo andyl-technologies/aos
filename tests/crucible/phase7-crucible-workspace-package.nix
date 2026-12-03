@@ -62,8 +62,8 @@
     ]
     ++ failuresFor "pkgs/tools/crucible/crucible.nix" cruciblePackageNix [
       {
-        label = "AOS cargo package builder";
-        needle = "mkCargoPackage {";
+        label = "AOS Bazel package builder";
+        needle = "mkAosBazelFirstPartyPackage {";
       }
       {
         label = "vendored cargo deps";
@@ -74,60 +74,24 @@
         needle = "cargoDepsHash = import ./_cargo-deps-hash.nix {cargoDeps = aosWorkspaceVendor;};";
       }
       {
-        label = "vendored dependency hash consumed by cargo deps";
-        needle = "cargoDeps = aosWorkspaceVendor;";
-      }
-      {
         label = "non-Crucible workspace excludes";
         needle = "controllerPackages = builtins.filter";
       }
       {
-        label = "workspace membership comes from Cargo metadata";
-        needle = "cargoWorkspaceMembers = import ./_workspace.nix {inherit lib;};";
+        label = "controller Bazel package";
+        needle = ''packageLabel = "//crates/crucible/crucible-cli:controller_package";'';
+      }
+      {
+        label = "debug gateway Bazel package";
+        needle = ''packageLabel = "//crates/crucible/crucible-qemu-debug-gateway:package";'';
       }
       {
         label = "workspace cargo flags";
         needle = "workspaceCargoFlags = builtins.concatStringsSep \" \"";
       }
       {
-        label = "workspace cargo build";
-        needle = "cargoFlags = packageFlags;";
-      }
-      {
-        label = "workspace cargo test";
-        needle = "cargoTestFlags = \"" + "$" + "{packageFlags} --features crucible-cli/test-double\";";
-      }
-      {
-        label = "package checks enabled";
-        needle = "doCheck = true;";
-      }
-      {
-        label = "bounded controller Nextest open-file ceiling";
-        needle = "cargoNextestOpenFilesLimit = 4096;";
-      }
-      {
-        label = "bounded controller Nextest failure diagnostics";
-        needle = ''nextestFlags = "--color=never --status-level=fail --final-status-level=fail --failure-output=final";'';
-      }
-      {
-        label = "bounded Nextest ceiling recorded in build metadata";
-        needle = "cargo_nextest_open_files_limit=4096";
-      }
-      {
-        label = "clippy checks in package build";
-        needle = "cargo clippy";
-      }
-      {
-        label = "docs warning gate";
-        needle = "RUSTDOCFLAGS=\"-D warnings -D missing_docs\"";
-      }
-      {
-        label = "doctests run hermetically";
-        needle = "cargo test \\\n            --doc";
-      }
-      {
         label = "suite runtime closure co-retains controller/QEMU/plugin/source/kernel/fixtures";
-        needle = "[controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux]";
+        needle = "[controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux bash]";
       }
       {
         label = "suite is the aggregate release root";
@@ -243,7 +207,7 @@ in
             check=${attrPath}
             package=crucible
             package_passthru=pkgs.crucible
-            build_system=mkCargoPackage
+            build_system=mkAosBazelFirstPartyPackage
             cargo_deps=fetchCargoVendor
             cargo_workspace_flags=workspace-scoped
             nextest_open_file_limit_policy=validated-null-or-positive-integer

@@ -47,7 +47,7 @@
       }
       {
         label = "suite runtime closure keeps controller and QEMU-side outputs separate";
-        needle = "[controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux]";
+        needle = "[controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux bash]";
       }
       {
         label = "suite records the external AArch64 matrix path";

@@ -1,43 +1,26 @@
 ##! crucible-qemu-plugin — Crucible QEMU plugin cdylib
 {
   lib,
-  mkCargoPackage,
-  mkCargoArtifacts,
-  mkCargoDummySource,
-  aosWorkspaceVendor,
+  stdenv,
+  mkAosBazelFirstPartyPackage,
   glib,
   pkg-config,
   qemu-crucible,
-  sqlite,
+  buildPackages,
 }: let
   version = "0.1.0";
-  src = import ../tools/crucible/_source.nix {inherit lib;};
-  cargoDeps = aosWorkspaceVendor;
-  cargoWorkspaceMembers = import ../tools/crucible/_workspace.nix {inherit lib;};
-  cargoArtifactContract = {
-    family = "crucible-gpl-qemu-plugin-release-and-test";
-    nativeInputs = map toString [glib glib.dev glib.tools pkg-config qemu-crucible sqlite];
-    licenseScope = "GPL-2.0-only";
-  };
-  cargoEnv = {LIBSQLITE3_SYS_USE_PKG_CONFIG = "1";};
-  cargoArtifacts = mkCargoArtifacts {
-    pname = "crucible-qemu-plugin-artifacts";
-    inherit version cargoDeps cargoWorkspaceMembers cargoArtifactContract cargoEnv;
-    src = mkCargoDummySource {
-      srcRoot = ../../crates;
-      name = "crucible-qemu-plugin-dummy-source";
-      cargoRoot = "crates";
-    };
-    cargoRoot = "crates";
-    cargoBuildCommands = [
-      "build --release --frozen --offline -j$NIX_BUILD_CORES -p crucible-qemu-plugin"
-      "test --release --no-run --frozen --offline -j$NIX_BUILD_CORES -p crucible-qemu-plugin"
-    ];
-    buildDeps = [glib.dev glib.tools pkg-config qemu-crucible sqlite];
-    runtimeDeps = [glib qemu-crucible sqlite];
-  };
+  buildPkgConfig =
+    if stdenv.isCross
+    then buildPackages.pkg-config
+    else pkg-config;
+  buildGlibTools =
+    if stdenv.isCross
+    then buildPackages.glib.tools
+    else glib.tools;
+  pluginAbiSource = ../../crates/crucible/crucible-qemu-plugin/src/abi.rs;
+  shmemLibSource = ../../crates/crucible/crucible-qemu-shmem/src/lib.rs;
 in
-  mkCargoPackage {
+  mkAosBazelFirstPartyPackage {
     platformSupport = {
       build = [
         {
@@ -56,6 +39,14 @@ in
       role = "build-input";
     };
     pname = "crucible-qemu-plugin";
+    inherit version;
+    packageLabel = "//crates/crucible/crucible-qemu-plugin:distribution_package";
+    packageName = "crucible-qemu-plugin";
+    extraRuntimeEnv."crucible_plugin.env" = ''
+      CRUCIBLE_QEMU_BUILD_ID=${qemu-crucible.passthru.qemuBuildIdentity}
+      CRUCIBLE_QEMU_ATOMIC_PATCH_HASH=${qemu-crucible.passthru.atomicPatchHash}
+      CRUCIBLE_SHMEM_HEADER_HASH=${qemu-crucible.passthru.shmemHeaderHash}
+    '';
     smokeTest = lib.qualification.commandProbe {
       "primary" = {
         "artifacts" = [];
@@ -106,27 +97,12 @@ in
       };
     };
 
-    inherit version src;
+    buildDeps = [buildGlibTools buildPkgConfig] ++ lib.optionals (!stdenv.isCross) [glib.dev qemu-crucible];
+    runtimeDeps = [glib qemu-crucible] ++ lib.optionals stdenv.isCross [glib.dev];
 
-    inherit cargoDeps cargoWorkspaceMembers cargoArtifacts cargoArtifactContract cargoEnv;
-    cargoRoot = "crates";
-    cargoNextest = true;
-
-    cargoFlags = "-p crucible-qemu-plugin";
-    cargoTestFlags = "-p crucible-qemu-plugin";
-    installBins = false;
-    installLibs = false;
-    doCheck = true;
-
-    buildDeps = [glib.dev glib.tools pkg-config qemu-crucible sqlite];
-    runtimeDeps = [glib qemu-crucible sqlite];
-
-    preBuild = ''
+    preInstall = ''
       export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
-      export CRUCIBLE_QEMU_BUILD_ID=${qemu-crucible.passthru.qemuBuildIdentity}
-      export CRUCIBLE_QEMU_ATOMIC_PATCH_HASH=${qemu-crucible.passthru.atomicPatchHash}
-      export CRUCIBLE_SHMEM_HEADER_HASH=${qemu-crucible.passthru.shmemHeaderHash}
       header="${qemu-crucible}/include/qemu/qemu-plugin.h"
       test -f "$header"
       grep -q 'qemu_plugin_read_vcpu_regs' "$header"
@@ -141,7 +117,7 @@ in
             qemu_plugin_api_version=''${qemu_plugin_api_version%;}
             ;;
         esac
-      done < crucible/crucible-qemu-plugin/src/abi.rs
+      done < ${pluginAbiSource}
       test -n "$qemu_plugin_api_version"
 
       shmem_abi_version=
@@ -152,7 +128,7 @@ in
             shmem_abi_version=''${shmem_abi_version%;}
             ;;
         esac
-      done < crucible/crucible-qemu-shmem/src/lib.rs
+      done < ${shmemLibSource}
       test -n "$shmem_abi_version"
 
       shmem_header="${qemu-crucible}/include/aos/crucible/crucible_shmem_abi.h"
@@ -194,55 +170,20 @@ in
         $(pkg-config --cflags glib-2.0) \
         -c "$TMPDIR/crucible-qemu-plugin-header-probe.c" \
         -o "$TMPDIR/crucible-qemu-plugin-header-probe.o"
-
     '';
 
     postInstall = ''
-      # Dependency artifacts include native procedural macros in cross builds.
-      # Install only the target plugin named by Cargo's artifact record.
-      pluginLibrary=$(jq -er '
-        select(.reason == "compiler-artifact")
-        | select(.target.name == "crucible_qemu_plugin")
-        | select(.target.crate_types | index("cdylib"))
-        | .filenames[]
-        | select(endswith("/libcrucible_qemu_plugin.so"))
-      ' "$NIX_BUILD_TOP/cargo-build-messages.jsonl" | sort -u)
-      test -n "$pluginLibrary"
-      test -f "$pluginLibrary"
-      mkdir -p "$out/lib"
-      install -m 644 "$pluginLibrary" "$out/lib/libcrucible_qemu_plugin.so"
-
       test -f "$out/lib/libcrucible_qemu_plugin.so"
+      chmod 644 "$out/lib/libcrucible_qemu_plugin.so"
       mkdir -p "$out/lib/qemu/plugins"
       ln -s ../../libcrucible_qemu_plugin.so \
         "$out/lib/qemu/plugins/crucible-qemu-plugin.so"
 
-      qemu_plugin_api_version=
-      while IFS= read -r line; do
-        case "$line" in
-          "pub const QEMU_PLUGIN_API_VERSION: c_int = "*";")
-            qemu_plugin_api_version=''${line#pub const QEMU_PLUGIN_API_VERSION: c_int = }
-            qemu_plugin_api_version=''${qemu_plugin_api_version%;}
-            ;;
-        esac
-      done < crucible/crucible-qemu-plugin/src/abi.rs
-      test -n "$qemu_plugin_api_version"
-
-      shmem_abi_version=
-      while IFS= read -r line; do
-        case "$line" in
-          "pub const ABI_VERSION: u32 = "*";")
-            shmem_abi_version=''${line#pub const ABI_VERSION: u32 = }
-            shmem_abi_version=''${shmem_abi_version%;}
-            ;;
-        esac
-      done < crucible/crucible-qemu-shmem/src/lib.rs
-      test -n "$shmem_abi_version"
-
       mkdir -p "$out/nix-support"
       cat > "$out/nix-support/crucible-qemu-plugin-build-info" <<INFO
       package=crucible-qemu-plugin
-      build_system=mkCargoPackage
+      build_system=mkAosBazelFirstPartyPackage
+      bazel_package=//crates/crucible/crucible-qemu-plugin:distribution_package
       cargo_deps=fetchCargoVendor
       qemu_package=qemu-crucible
       qemu_build_id=${qemu-crucible.passthru.qemuBuildIdentity}

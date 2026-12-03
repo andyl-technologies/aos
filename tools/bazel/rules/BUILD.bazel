@@ -1,0 +1,28 @@
+load("@rules_rust//rust:defs.bzl", "rust_lint_config")
+
+exports_files([
+    "bpf.bzl",
+    "clippy.toml",
+    "compile.bzl",
+    "crates.bzl",
+    "license.bzl",
+    "package.bzl",
+    "rust_package.bzl",
+    "rustfmt.toml",
+    "test.bzl",
+])
+
+# Mirrors [workspace.lints.clippy] in crates/Cargo.toml for crates that opt into
+# workspace lint enforcement.
+rust_lint_config(
+    name = "workspace_lints",
+    clippy = {
+        "all": "deny",
+        "disallowed_methods": "deny",
+        "disallowed_types": "deny",
+        "expect_used": "deny",
+        "float_arithmetic": "deny",
+        "unwrap_used": "deny",
+    },
+    visibility = ["//visibility:public"],
+)
