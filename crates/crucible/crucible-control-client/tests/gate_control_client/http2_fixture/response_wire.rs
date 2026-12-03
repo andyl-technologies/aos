@@ -152,6 +152,12 @@ pub(crate) fn lifecycle_error_response(error: LifecycleApiError) -> axum::respon
             "session-command-rejected",
             &error.to_string(),
         ),
+        LifecycleApiError::PayloadTooLarge { .. } => typed_rpc_status_response(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            crucible_control_api::RpcStatusCode::InvalidArgument,
+            "resume-inline-payload-too-large",
+            &error.to_string(),
+        ),
         LifecycleApiError::RpcAbi { .. }
         | LifecycleApiError::GenesisGraph { .. }
         | LifecycleApiError::ResourceLimit(..)

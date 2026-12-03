@@ -71,21 +71,18 @@ use crucible_control_client::ControlClientError;
 mod resource_limit;
 type SharedLifecycleControlPlane<L, F> = Arc<Mutex<LifecycleControlPlane<L, F>>>;
 
-// Resume carries hex-encoded model and checkpoint material. This retains a
-// fixed aggregate allowance for those existing fields and charges the replay
-// closure at its exact two-character-per-byte wire amplification.
-const RESUME_SESSION_RPC_MODEL_ENVELOPE_MAX_BYTES: usize = 512 * 1024 * 1024;
-const RESUME_SESSION_RPC_BODY_MAX_BYTES: usize = RESUME_SESSION_RPC_MODEL_ENVELOPE_MAX_BYTES
-    + RESUME_REPLAY_CLOSURE_MAX_BYTES * 2
-    + RESUME_OBSERVATION_SOURCE_MAX_BYTES * 2;
-const RPC_BODY_IN_FLIGHT_MAX_BYTES: usize = 1024 * 1024 * 1024;
+// Resume inline HTTP/2 payloads are strictly bounded so a single frame cannot
+// allocate multi-hundred-MiB hex bodies in host RAM. Larger payloads must use
+// bounded chunked transfer or durable content-addressed artifact references.
+const RESUME_SESSION_RPC_BODY_MAX_BYTES: usize = RESUME_SESSION_RPC_INLINE_MAX_BYTES;
+const RPC_BODY_IN_FLIGHT_MAX_BYTES: usize = 64 * 1024 * 1024;
 const RPC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Control-plane frames remain small, while session creation and streaming send
-// accept larger inline inputs. Each category has a fixed wire envelope so one
+// accept bounded inline inputs. Each category has a fixed wire envelope so one
 // request cannot grow with the available process memory.
 const SMALL_RPC_BODY_MAX_BYTES: usize = 64 * 1024;
-const CREATE_SESSION_RPC_BODY_MAX_BYTES: usize = 64 * 1024 * 1024;
+const CREATE_SESSION_RPC_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SEND_RPC_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
 const DEBUG_RPC_BODY_MAX_BYTES: usize = DEBUG_RELAY_CHUNK_MAX_BYTES * 2 + 1024;
 
@@ -2132,6 +2129,12 @@ fn lifecycle_error_response(error: LifecycleApiError) -> Response {
             StatusCode::CONFLICT,
             RpcStatusCode::InvalidState,
             "session-command-rejected",
+            &error.to_string(),
+        ),
+        LifecycleApiError::PayloadTooLarge { .. } => typed_rpc_status_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            RpcStatusCode::InvalidArgument,
+            "resume-inline-payload-too-large",
             &error.to_string(),
         ),
         LifecycleApiError::ResourceLimit(limit) => resource_limit::response(&limit),

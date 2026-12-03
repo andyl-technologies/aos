@@ -1,5 +1,6 @@
 [
   "crucible-campaign"
+  "crucible-sqlite-heap"
   "crucible-store"
   "aos-linux-project-quota"
   "crucible-store-s3"

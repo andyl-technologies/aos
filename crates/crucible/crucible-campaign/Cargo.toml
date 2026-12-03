@@ -14,6 +14,7 @@ test-support = []
 
 [dependencies]
 blake3 = { workspace = true }
+crucible-sqlite-heap = { workspace = true }
 crucible-store = { workspace = true }
 ed25519-dalek = { workspace = true }
 num-bigint = { workspace = true }
