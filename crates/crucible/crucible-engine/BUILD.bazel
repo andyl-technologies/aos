@@ -23,6 +23,7 @@ ENGINE_DEPS = [
     "//crates/crucible/crucible-campaign:crucible_campaign",
     "//crates/crucible/crucible-determinism:crucible_determinism",
     "//crates/crucible/crucible-device:crucible_device",
+    "//crates/crucible/crucible-node-format:crucible_node_format",
     "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
     "//crates/crucible/crucible-store:crucible_store",
     "@aos_crates//:blake3",

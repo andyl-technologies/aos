@@ -84,6 +84,10 @@ QEMU integration and transport:
 - [QEMU plugin](qemu-plugin.md): the in-QEMU plugin.
 - [Shared-memory ABI](shmem-abi.md): the public data-plane layout.
 - [Control protocol](control-protocol.md): the host/plugin socket protocol.
+- [Universal simulation node contract (CNP/1)](node-contract.md): CNP/1
+  framing, exact versus quantized timing, `SimulationNode`,
+  `WorldActivationBarrier`, and the QEMU-SIM, `gem5 + DMTCP`, and opt-in KVM
+  providers.
 - [I/O sub-nodes](io-subnodes.md): deterministic disk, 9p, and network devices.
 - [Guest/host channel](guest-host-channel.md): the optional guest doorbell.
 
