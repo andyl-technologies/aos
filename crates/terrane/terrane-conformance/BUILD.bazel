@@ -26,7 +26,11 @@ rust_library(
         "//crates/terrane/terrane-cbor:terrane_cbor",
         "//crates/terrane/terrane-core:terrane_core",
         "//crates/terrane/terrane-format:terrane_format",
+        "//crates/terrane/terrane-gc:terrane_gc",
         "//crates/terrane/terrane-pack:terrane_pack",
+        "//crates/terrane/terrane-publish:terrane_publish",
+        "//crates/terrane/terrane-store:terrane_store",
+        "//crates/terrane/terrane-tiers:terrane_tiers",
         "//crates/terrane/terrane-trust:terrane_trust",
         "//crates/terrane/terrane-wire:terrane_wire",
     ] + aos_crates_deps([
