@@ -22,6 +22,7 @@ rust_library(
     deps = [
         "//crates/artifacts/aos-oci-types:aos_oci_types",
         "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-sshsig:aos_sshsig",
     ] + aos_crates_deps([
         "anyhow",
         "base64",

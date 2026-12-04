@@ -523,19 +523,19 @@ impl S3Protocol {
         let mut config_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
 
         if let Some(Credential::AwsSigV4 {
-            ref region,
-            ref profile,
-            ref endpoint,
+            region,
+            profile,
+            endpoint,
         }) = auth
         {
             config_loader = config_loader.region(aws_config::Region::new(region.clone()));
-            if let Some(ref p) = profile {
+            if let Some(p) = profile {
                 config_loader = config_loader.profile_name(p);
             }
             let config = config_loader.load().await;
             let native_aws = endpoint.is_none() && native_aws_configuration(&config)?;
             let mut s3_config = aws_sdk_s3::config::Builder::from(&config);
-            if let Some(ref ep) = endpoint {
+            if let Some(ep) = endpoint {
                 s3_config = s3_config.endpoint_url(ep).force_path_style(true);
             }
             Ok((
@@ -673,7 +673,7 @@ impl S3Protocol {
                     resumed,
                 })
             }
-            TransferOutput::Callback(ref cb) => {
+            TransferOutput::Callback(cb) => {
                 let mut bytes_transferred: u64 = 0;
                 let mut chunk_buf = vec![0u8; 64 * 1024];
 

@@ -20,7 +20,9 @@ rust_library(
     package = PACKAGE,
     deps = [
         "//crates/artifacts/aos-oci-types:aos_oci_types",
-        "//crates/registry/aos-registry-format:aos_registry_format",
+        "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
+        "//crates/core/aos-sshsig:aos_sshsig",
         "@aos_crates//:anyhow",
         "@aos_crates//:base64",
         "@aos_crates//:bytes",

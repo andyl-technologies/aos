@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use aos_nix::StoreHash;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Metadata about a store path from the Nix SQLite DB.
 ///
@@ -75,9 +75,11 @@ impl NixStore {
     /// does not exist or is not readable) or the journal-mode pragma query
     /// fails.
     pub fn open(db_path: &Path) -> Result<Self> {
-        let conn = Connection::open_with_flags(
+        let conn = aos_fs::sqlite::open(
             db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            aos_fs::sqlite::SqliteProfile::ReadOnly {
+                busy_timeout: std::time::Duration::from_secs(5),
+            },
         )
         .with_context(|| format!("opening Nix DB at {}", db_path.display()))?;
 

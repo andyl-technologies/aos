@@ -311,8 +311,10 @@
     stripDevDependencies = true;
     workspaceMembers = [
       "artifacts/aos-artifact-evidence"
+      "artifacts/aos-nar"
       "artifacts/aos-oci-types"
       "core/aos-core"
+      "core/aos-sshsig"
       "hub/aos-hub-api"
       "hub/aos-hub-console"
       "hub/aos-hub-db"

@@ -32,7 +32,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -3147,16 +3146,12 @@ pub(super) fn atomic_write_file(destination: &Path, bytes: &[u8]) -> Result<()> 
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .with_context(|| format!("creating parent directory {}", parent.display()))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating temporary file in {}", parent.display()))?;
-    temp.write_all(bytes)
-        .with_context(|| format!("writing {}", destination.display()))?;
-    temp.as_file()
-        .sync_all()
-        .with_context(|| format!("syncing {}", destination.display()))?;
-    temp.persist(destination)
-        .map_err(|error| error.error)
-        .with_context(|| format!("persisting {}", destination.display()))?;
+    aos_fs::write_atomic(
+        destination,
+        bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("persisting {}", destination.display()))?;
     Ok(())
 }
 

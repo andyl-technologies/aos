@@ -18,3 +18,6 @@ tempfile.workspace = true
 [[bin]]
 name = "aos-kernel-tunable-provider"
 path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -462,7 +462,7 @@ impl HttpProtocol {
                     resumed,
                 })
             }
-            TransferOutput::Callback(ref cb) => {
+            TransferOutput::Callback(cb) => {
                 let mut bytes_transferred: u64 = 0;
                 let mut stream = response.bytes_stream();
 

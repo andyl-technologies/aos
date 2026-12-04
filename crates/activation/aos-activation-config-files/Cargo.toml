@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+aos-fs.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -19,3 +20,6 @@ toml.workspace = true
 [[bin]]
 name = "aos-configuration-provider"
 path = "src/main.rs"
+
+[lints]
+workspace = true

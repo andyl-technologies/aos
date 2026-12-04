@@ -52,6 +52,28 @@ impl NarCompression {
             Self::Xz => "nar.xz",
         }
     }
+
+    /// Parses a narinfo `Compression:` value (`"none"`, `""`, `"zstd"`, or `"xz"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for any unrecognized compression name.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "none" | "" => Ok(Self::None),
+            "zstd" => Ok(Self::Zstd),
+            "xz" => Ok(Self::Xz),
+            other => bail!("unsupported NAR compression '{other}'"),
+        }
+    }
+}
+
+impl std::str::FromStr for NarCompression {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
 }
 
 /// Input for rendering one static Nix binary-cache narinfo file.
@@ -188,8 +210,7 @@ impl NarInfoSigner {
     }
 }
 
-/// Nix's custom base32 alphabet (omits `e`, `o`, `t`, `u`).
-const NIX_BASE32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+pub use aos_core::nix_base32::{NIX_BASE32, decode_nix_base32, encode_nix_base32};
 
 /// Normalises a SHA-256 NAR hash to Nix's base32 `sha256:` form.
 ///
@@ -221,64 +242,6 @@ pub fn normalize_sha256_nix32(hash: &str) -> String {
         return format!("sha256:{}", encode_nix_base32(&bytes));
     }
     hash.to_string()
-}
-
-/// Decodes Nix's base32 variant (the inverse of [`encode_nix_base32`]).
-///
-/// Returns `None` for characters outside the Nix alphabet, for an
-/// encoding whose spare high bits are non-zero (which no valid Nix
-/// encoder produces), or for a length that does not round-trip a whole
-/// number of bytes (e.g. lengths `1, 3, 6, …` where the top digit would
-/// have no byte to land in). The output length is `len * 5 / 8` bytes -
-/// pass a 52-char digest to get the 32 bytes of a SHA-256.
-///
-/// Never panics: every buffer index is bounds-checked rather than indexed
-/// directly, so a malformed or wrong-length input fails with `None`.
-pub fn decode_nix_base32(encoded: &str) -> Option<Vec<u8>> {
-    let len = encoded.len() * 5 / 8;
-    let mut out = vec![0u8; len];
-
-    for (n, ch) in encoded.chars().rev().enumerate() {
-        let digit = NIX_BASE32.iter().position(|&b| b as char == ch)? as u16;
-        let bit = n * 5;
-        let i = bit / 8;
-        let j = bit % 8;
-        // The lowest 8-j bits land in byte i; the rest carry into i+1.
-        // A digit whose low bits have no byte (i >= len) is an invalid
-        // length, not a valid encoding.
-        *out.get_mut(i)? |= (digit << j) as u8;
-        let carry = digit >> (8 - j);
-        match out.get_mut(i + 1) {
-            Some(next) => *next |= carry as u8,
-            None if carry != 0 => return None,
-            None => {}
-        }
-    }
-
-    Some(out)
-}
-
-/// Encodes bytes in Nix's base32 variant: little-endian bit order,
-/// most-significant digit first, using the [`NIX_BASE32`] alphabet.
-/// Matches `nix hash convert --to nix32`.
-fn encode_nix_base32(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-
-    let len = (bytes.len() * 8).div_ceil(5);
-    let mut out = String::with_capacity(len);
-    for n in (0..len).rev() {
-        let bit = n * 5;
-        let i = bit / 8;
-        let j = bit % 8;
-        let mut c = (bytes[i] >> j) as u16;
-        if i + 1 < bytes.len() {
-            c |= (bytes[i + 1] as u16) << (8 - j);
-        }
-        out.push(NIX_BASE32[(c & 0x1f) as usize] as char);
-    }
-    out
 }
 
 /// Splits and decodes a `name:base64-secret` key string into its name
@@ -381,6 +344,22 @@ pub fn render_static_narinfo(
     store_dir: &str,
     signer: Option<&NarInfoSigner>,
 ) -> Result<String> {
+    let info = static_narinfo(input, store_dir, signer)?;
+    Ok(info::format(&info))
+}
+
+/// Builds a structured [`NarInfo`] directly from [`StaticNarInfoInput`] without
+/// a render-then-parse round trip.
+///
+/// # Errors
+///
+/// Returns an error if the compressed NAR's file hash is not a supported,
+/// well-formed SHA-256 hash.
+pub fn static_narinfo(
+    input: &StaticNarInfoInput<'_>,
+    store_dir: &str,
+    signer: Option<&NarInfoSigner>,
+) -> Result<NarInfo> {
     let store_path = format!("{store_dir}/{}", basename(input.store_path));
     let references: Vec<String> = input
         .references
@@ -408,7 +387,7 @@ pub fn render_static_narinfo(
         }
     }
 
-    let info = info::from_path_info(&PathInfoParams {
+    Ok(info::from_path_info(&PathInfoParams {
         path: &store_path,
         nar_hash: input.nar_hash,
         nar_size: input.nar_size,
@@ -419,24 +398,7 @@ pub fn render_static_narinfo(
         file_size: input.file_size,
         compression: input.compression.name(),
         nar_url: &url,
-    });
-    Ok(info::format(&info))
-}
-
-/// Builds a structured [`NarInfo`] for callers that need data rather
-/// than text; equivalent to parsing [`render_static_narinfo`] output.
-///
-/// # Errors
-///
-/// Returns an error if rendering rejects the file hash, or if the generated
-/// narinfo unexpectedly fails to parse.
-pub fn static_narinfo(
-    input: &StaticNarInfoInput<'_>,
-    store_dir: &str,
-    signer: Option<&NarInfoSigner>,
-) -> Result<NarInfo> {
-    let rendered = render_static_narinfo(input, store_dir, signer)?;
-    info::parse(&rendered).context("parsing rendered static narinfo")
+    }))
 }
 
 /// Renders a stock Nix `nix-cache-info` file body advertising

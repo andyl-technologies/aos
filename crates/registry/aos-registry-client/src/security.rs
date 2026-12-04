@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use aos_sshsig::TrustedEd25519Key;
 use base64::Engine;
 use sha2::{Digest, Sha256};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "signing", feature = "test-support"))]
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
-use ssh_key::{PublicKey, SshSig};
 
 use crate::registry::repo;
 
@@ -657,20 +657,16 @@ pub fn tofu_check(
 // Commit signature verification
 // ---------------------------------------------------------------------------
 
-/// Parse a `registry:Ed25519:<base64>` trust line into an OpenSSH public key.
-///
-/// The base64 field is the same key blob that follows `ssh-ed25519 ` in an
-/// `authorized_keys` line, so we reconstruct that one-line form and let
-/// `ssh-key` decode it.
+/// Parse a `registry:Ed25519:<base64>` trust line into a validated
+/// [`TrustedEd25519Key`].
 ///
 /// # Errors
 ///
 /// Returns an error when the trust line is malformed or the key blob is not a
 /// valid OpenSSH ed25519 public key.
-fn trusted_ssh_public_key(trusted_key: &str) -> Result<PublicKey> {
-    let (_registry, _algorithm, public_key) = parse_signing_key(trusted_key)?;
-    PublicKey::from_openssh(&format!("ssh-ed25519 {public_key}"))
-        .with_context(|| "parsing trusted ssh-ed25519 public key")
+fn trusted_ssh_public_key(trusted_key: &str) -> Result<TrustedEd25519Key> {
+    let _ = parse_signing_key(trusted_key)?;
+    TrustedEd25519Key::parse(trusted_key).context("parsing trusted ssh-ed25519 public key")
 }
 
 /// Verify an armored SSHSIG over `message` in `namespace` against any key in
@@ -687,16 +683,14 @@ fn verify_sshsig_any(
     if trusted_keys.is_empty() {
         bail!("empty trusted key set; refusing to verify signatures against no keys");
     }
-    let Ok(signature) = SshSig::from_pem(signature_pem) else {
+    let parsed_keys: Vec<TrustedEd25519Key> = trusted_keys
+        .iter()
+        .map(|key| trusted_ssh_public_key(key))
+        .collect::<Result<_>>()?;
+    let Ok(armored) = std::str::from_utf8(signature_pem) else {
         return Ok(false);
     };
-    for key in trusted_keys {
-        let public_key = trusted_ssh_public_key(key)?;
-        if public_key.verify(namespace, message, &signature).is_ok() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(aos_sshsig::verify_armored_namespace(armored, message, &parsed_keys, namespace).is_ok())
 }
 
 /// Verify a git commit's SSH signature against a set of trusted Ed25519
@@ -747,7 +741,7 @@ pub fn verify_tag_signature(repo_path: &Path, tag: &str, trusted_keys: &[String]
 ///
 /// Returns an error when the file cannot be read or does not contain an
 /// unencrypted OpenSSH private key.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "signing", feature = "test-support"))]
 fn read_openssh_private_key(key_path: &Path) -> Result<PrivateKey> {
     let contents = fs::read_to_string(key_path)
         .with_context(|| format!("reading signing key {}", key_path.display()))?;
@@ -755,7 +749,7 @@ fn read_openssh_private_key(key_path: &Path) -> Result<PrivateKey> {
         .with_context(|| format!("reading signing key {}", key_path.display()))
 }
 
-/// Derives a test fixture's base64 SSH wire-format public key from an Ed25519 private
+/// Derives the base64 SSH wire-format public key of an OpenSSH Ed25519 private
 /// key — the `<base64>` field of a `ssh-ed25519 <base64>` line, which is the
 /// material a `registry:Ed25519:<base64>` trust line carries.
 ///
@@ -763,7 +757,7 @@ fn read_openssh_private_key(key_path: &Path) -> Result<PrivateKey> {
 ///
 /// Returns an error when the key cannot be read, is not Ed25519, or cannot be
 /// encoded.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "signing", feature = "test-support"))]
 pub fn public_ed25519_blob(key_path: &Path) -> Result<String> {
     let key = read_openssh_private_key(key_path)?;
     let public = key.public_key();
@@ -778,7 +772,7 @@ pub fn public_ed25519_blob(key_path: &Path) -> Result<String> {
         .context("public key has no key material")
 }
 
-/// Signs an authenticated test-fixture payload with an OpenSSH private key.
+/// Signs an arbitrary payload with an OpenSSH Ed25519 private key.
 ///
 /// Produces an armored SSHSIG over `payload` in `namespace` — the same
 /// OpenSSH format (`-----BEGIN SSH SIGNATURE-----`) that `ssh-keygen -Y sign`
@@ -788,7 +782,7 @@ pub fn public_ed25519_blob(key_path: &Path) -> Result<String> {
 ///
 /// Returns an error when the private key cannot be read, is not an unencrypted
 /// OpenSSH key, or signing fails.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "signing", feature = "test-support"))]
 pub fn sign_payload_signature(key_path: &Path, namespace: &str, payload: &[u8]) -> Result<String> {
     let key = read_openssh_private_key(key_path)?;
     let signature = key
@@ -814,11 +808,14 @@ pub fn verify_payload_signature(
     trusted_key: &str,
     namespace: &str,
 ) -> Result<bool> {
-    let Ok(signature) = SshSig::from_pem(signature.as_bytes()) else {
-        return Ok(false);
-    };
-    let public_key = trusted_ssh_public_key(trusted_key)?;
-    Ok(public_key.verify(namespace, payload, &signature).is_ok())
+    let parsed_key = trusted_ssh_public_key(trusted_key)?;
+    Ok(aos_sshsig::verify_armored_namespace(
+        signature,
+        payload,
+        std::slice::from_ref(&parsed_key),
+        namespace,
+    )
+    .is_ok())
 }
 
 // ---------------------------------------------------------------------------

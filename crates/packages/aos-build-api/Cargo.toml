@@ -1,7 +1,7 @@
 [package]
 name = "aos-build-api"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license.workspace = true
 
 [package.metadata.aos]
@@ -18,3 +18,6 @@ http-body = "1"
 
 [build-dependencies]
 connectrpc-build = "0.9"
+
+[lints]
+workspace = true

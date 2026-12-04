@@ -29,11 +29,8 @@ fn external_signing_verifies_and_atomically_assembles_complete_bundle() {
     assert!(write_container_signature_pae(&inputs, &pae_path).is_err());
 
     let signing_key = SigningKey::from_bytes(&[41_u8; 32]);
-    let signer = aos_registry_format::sshsig::trusted_key_line(
-        "qualification",
-        &signing_key.verifying_key(),
-    );
-    let signature = aos_registry_format::sshsig::sign_armored_namespace(
+    let signer = aos_sshsig::trusted_key_line("qualification", &signing_key.verifying_key());
+    let signature = aos_sshsig::sign_armored_namespace(
         &expected_pae,
         &signing_key,
         CONTAINER_DSSE_SIGNATURE_NAMESPACE,
@@ -80,15 +77,9 @@ fn wrong_namespace_or_key_never_exposes_a_partial_bundle() {
     let pae = container_signature_pae(&inputs).expect("PAE");
 
     let signing_key = SigningKey::from_bytes(&[42_u8; 32]);
-    let signer = aos_registry_format::sshsig::trusted_key_line(
-        "qualification",
-        &signing_key.verifying_key(),
-    );
-    let wrong_namespace = aos_registry_format::sshsig::sign_armored_namespace(
-        &pae,
-        &signing_key,
-        "wrong-container-namespace",
-    );
+    let signer = aos_sshsig::trusted_key_line("qualification", &signing_key.verifying_key());
+    let wrong_namespace =
+        aos_sshsig::sign_armored_namespace(&pae, &signing_key, "wrong-container-namespace");
     let signature = workspace.path().join("wrong.sig");
     fs::write(&signature, wrong_namespace).expect("wrong signature");
     let output = workspace.path().join("must-not-exist");
@@ -96,7 +87,7 @@ fn wrong_namespace_or_key_never_exposes_a_partial_bundle() {
     assert!(!output.exists());
 
     let other = SigningKey::from_bytes(&[43_u8; 32]);
-    let valid_wrong_key = aos_registry_format::sshsig::sign_armored_namespace(
+    let valid_wrong_key = aos_sshsig::sign_armored_namespace(
         &pae,
         &other,
         CONTAINER_DSSE_SIGNATURE_NAMESPACE,

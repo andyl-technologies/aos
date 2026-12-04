@@ -24,3 +24,6 @@ sha2 = { workspace = true }
 ssh-key = { workspace = true }
 tempfile = { workspace = true }
 zeroize = { workspace = true }
+
+[lints]
+workspace = true

@@ -26,7 +26,7 @@ use std::io::{self, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -1541,18 +1541,7 @@ fn compress_nar_to_file(
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
 
-    let mut child = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["--dump", store_path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawning nix-store --dump {store_path}"))?;
-    let mut dump_stdout = child
-        .stdout
-        .take()
-        .context("nix-store --dump produced no stdout")?;
-
+    let mut dump = aos_nix::NarDumpPipeline::new(store_path).spawn_stdout()?;
     let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let mut encoder =
         zstd::stream::write::Encoder::new(HashingWriter::new(BufWriter::new(file)), level)
@@ -1563,24 +1552,15 @@ fn compress_nar_to_file(
             .context("enabling zstd multithreading")?;
     }
 
-    let copy_result = io::copy(&mut dump_stdout, &mut encoder).context("compressing NAR stream");
-    // Always reap the child to avoid a zombie, even if copy/finish failed.
+    let copy_result = io::copy(&mut dump, &mut encoder).context("compressing NAR stream");
     let digest = copy_result.and_then(|_| {
         let writer = encoder.finish().context("finalizing zstd stream")?;
         writer.finish().context("flushing compressed NAR")
     });
 
-    let status = child.wait().context("waiting for nix-store --dump")?;
-    if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut handle) = child.stderr.take() {
-            let _ = handle.read_to_string(&mut stderr);
-        }
+    if let Err(err) = dump.finish() {
         let _ = std::fs::remove_file(&tmp);
-        bail!(
-            "nix-store --dump failed for {store_path}: {}",
-            stderr.trim()
-        );
+        return Err(err);
     }
 
     let digest = match digest {
@@ -1602,37 +1582,24 @@ fn dump_nar_to_file(store_path: &str, dest: &Path) -> Result<(String, u64)> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
 
-    let mut child = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["--dump", store_path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("spawning nix-store --dump {store_path}"))?;
-    let mut dump_stdout = child
-        .stdout
-        .take()
-        .context("nix-store --dump produced no stdout")?;
-
+    let mut dump = aos_nix::NarDumpPipeline::new(store_path).spawn_stdout()?;
     let file = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let mut writer = HashingWriter::new(BufWriter::new(file));
-    let copy_result = io::copy(&mut dump_stdout, &mut writer).context("copying plain NAR stream");
+    let copy_result = io::copy(&mut dump, &mut writer).context("copying plain NAR stream");
     let digest = copy_result.and_then(|_| writer.finish().context("flushing plain NAR"));
 
-    let status = child.wait().context("waiting for nix-store --dump")?;
-    if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut handle) = child.stderr.take() {
-            let _ = handle.read_to_string(&mut stderr);
-        }
+    if let Err(err) = dump.finish() {
         let _ = std::fs::remove_file(&tmp);
-        bail!(
-            "nix-store --dump failed for {store_path}: {}",
-            stderr.trim()
-        );
+        return Err(err);
     }
 
-    let digest = digest?;
+    let digest = match digest {
+        Ok(digest) => digest,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
     std::fs::rename(&tmp, dest)
         .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()))?;
     Ok(digest)

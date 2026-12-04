@@ -1,17 +1,13 @@
 //! Publishes synchronized files and shares the service ownership lock.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::io::Read as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, ensure};
-use rustix::fs::{FlockOperation, Mode, OFlags, fchown, flock, openat};
-use rustix::process::{Gid, Uid};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
 use sha2::{Digest as _, Sha256};
-
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn digest(contents: &[u8]) -> String {
     format!("{:x}", Sha256::digest(contents))
@@ -89,8 +85,8 @@ pub(crate) fn read_digest(path: &Path) -> Result<Option<String>> {
 }
 
 pub(crate) fn synchronize_parent(path: &Path) -> Result<()> {
-    File::open(path.parent().context("resource has no parent")?)?.sync_all()?;
-    Ok(())
+    aos_fs::sync_parent(path)
+        .with_context(|| format!("syncing parent directory of {}", path.display()))
 }
 
 pub(crate) fn unlink(path: &Path) -> Result<()> {
@@ -110,46 +106,12 @@ pub(crate) fn write(
 ) -> Result<()> {
     let parent = path.parent().context("resource has no parent")?;
     fs::create_dir_all(parent)?;
-    let (temporary, mut file) = temporary(parent)?;
-    let result = (|| -> Result<()> {
-        if uid.is_some() || gid.is_some() {
-            // Apply ownership before permissions and atomic publication so
-            // secrets are never visible under root ownership and Linux fchown
-            // cannot strip setuid/setgid bits from the requested mode.
-            fchown(&file, uid.map(Uid::from_raw), gid.map(Gid::from_raw))
-                .context("setting configuration ownership on temporary file")?;
-        }
-        file.set_permissions(fs::Permissions::from_mode(permissions))?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        synchronize_parent(path)
-    })();
-    let _ = fs::remove_file(&temporary);
-    result
-}
-
-fn temporary(parent: &Path) -> Result<(std::path::PathBuf, File)> {
-    // A crash may leave an earlier temporary behind; only newly created files
-    // are eligible for publication or cleanup, including after PID reuse.
-    for _ in 0..1024 {
-        let path = parent.join(format!(
-            ".aos-native-{}-{}",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("creating configuration temporary"),
-        }
+    let mut options = aos_fs::AtomicWriteOptions::new().mode(permissions);
+    if uid.is_some() || gid.is_some() {
+        options = options.ownership(uid, gid);
     }
-    anyhow::bail!("configuration temporary names exhausted")
+    aos_fs::write_atomic(path, contents, options)
+        .with_context(|| format!("atomically writing configuration file {}", path.display()))
 }
 
 pub(crate) fn lock(directory: &Path) -> Result<File> {
@@ -182,11 +144,12 @@ mod tests {
     #[test]
     fn stale_temporaries_are_preserved_while_publication_recovers() {
         let root = TempDir::new().unwrap();
-        let sequence = SEQUENCE.load(Ordering::Relaxed);
-        let stale = (sequence..sequence + 64)
+        let stale = (0..64)
             .map(|sequence| {
-                root.path()
-                    .join(format!(".aos-native-{}-{sequence}", std::process::id()))
+                root.path().join(format!(
+                    ".configuration.{}.{sequence}.tmp",
+                    std::process::id()
+                ))
             })
             .collect::<Vec<_>>();
         for path in &stale {

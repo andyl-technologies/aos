@@ -269,11 +269,12 @@ fn read_cache(cache: &Path, key: &TrustedEd25519Key) -> Result<BTreeMap<String, 
             bail!("cache narinfo URL is outside the nar directory");
         }
         let nar_path = cache.join(relative.as_str());
+        let compression = aos_nar::cache::NarCompression::parse(&parsed.compression)?;
         aos_nar::verify::verify_nar_identity_with_compression(
             &nar_path,
             &parsed.nar_hash,
             parsed.nar_size,
-            &parsed.compression,
+            compression,
         )
         .with_context(|| format!("verifying NAR payload {}", nar_path.display()))?;
         let narinfo_id = format!("narinfo/{}", info::store_hash(&parsed.store_path));

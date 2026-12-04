@@ -34,3 +34,6 @@ path = "src/certificate_main.rs"
 [[bin]]
 name = "aos-configuration-lower"
 path = "src/main.rs"
+
+[lints]
+workspace = true

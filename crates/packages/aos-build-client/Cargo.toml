@@ -22,3 +22,6 @@ tokio-stream = { workspace = true }
 [dev-dependencies]
 rustls-pemfile = { workspace = true }
 webpki = { package = "rustls-webpki", version = "0.103.16" }
+
+[lints]
+workspace = true

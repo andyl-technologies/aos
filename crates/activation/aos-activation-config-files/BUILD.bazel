@@ -24,6 +24,7 @@ rust_library(
     package = PACKAGE,
     rustc_env_files = ["@aos_runtime_tools//:configuration_provider.env"],
     deps = [
+        "//crates/core/aos-fs:aos_fs",
         "@aos_crates//:anyhow",
         "@aos_crates//:rustix",
         "@aos_crates//:serde",

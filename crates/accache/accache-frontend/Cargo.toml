@@ -13,3 +13,7 @@ shlex = "2.0.1"
 itertools = "0.14"
 tempfile = "3"
 temp-env = "0.3"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

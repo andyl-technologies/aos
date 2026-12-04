@@ -111,7 +111,7 @@ async fn stage_import_cache(nar_path: &Path, info: &NarInfo) -> Result<tempfile:
     .context("staging signed narinfo for import")?;
     tokio::fs::write(
         cache.path().join("nix-cache-info"),
-        format!("StoreDir: {}\n", store_dir_of(&info.store_path)),
+        aos_nar::cache::nix_cache_info(&store_dir_of(&info.store_path), 40),
     )
     .await
     .context("staging binary cache identity")?;
@@ -709,7 +709,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(cache.path().join("nix-cache-info")).unwrap(),
-            "StoreDir: /var/lib/aos/store\n",
+            aos_nar::cache::nix_cache_info("/var/lib/aos/store", 40),
         );
         assert_eq!(
             std::fs::metadata(cache.path())

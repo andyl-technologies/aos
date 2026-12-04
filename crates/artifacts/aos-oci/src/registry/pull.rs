@@ -1,9 +1,9 @@
 //! Resumable Distribution pull into a verified single-platform OCI layout.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_oci_types::limits::MAX_JSON_BYTES;
@@ -27,7 +27,6 @@ use crate::reference::{PlatformSelector, RegistryReference};
 const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
 const MAX_INDEX_DEPTH: usize = 8;
 const PULL_STATE_SCHEMA: &str = "aos.oci.pull-state/v1";
-static PULL_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) async fn run(
     client: &RegistryClient,
@@ -616,32 +615,13 @@ fn open_regular_at(directory: &File, name: &str, create: bool) -> Result<Option<
 }
 
 fn atomic_write_at(directory: &File, name: &str, bytes: &[u8]) -> Result<()> {
-    let sequence = PULL_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary_name = format!(".{name}.{}.{}.tmp", std::process::id(), sequence);
-    let descriptor = rustix::fs::openat(
+    aos_fs::write_atomic_at(
         directory,
-        &temporary_name,
-        rustix::fs::OFlags::WRONLY
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::EXCL
-            | rustix::fs::OFlags::CLOEXEC
-            | rustix::fs::OFlags::NOFOLLOW,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        OsStr::new(name),
+        bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
     )
-    .context("creating temporary OCI pull-state file")?;
-    let mut file = File::from(descriptor);
-    let result = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        rustix::fs::renameat(directory, &temporary_name, directory, name)?;
-        rustix::fs::fsync(directory)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = rustix::fs::unlinkat(directory, &temporary_name, rustix::fs::AtFlags::empty());
-    }
-    result.context("persisting OCI pull-state file")
+    .context("persisting OCI pull-state file")
 }
 
 async fn verify_regular_file_blocking(

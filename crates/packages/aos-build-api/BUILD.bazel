@@ -15,7 +15,7 @@ package(default_visibility = ["//visibility:public"])
 PACKAGE = aos_rust_package(
     name = "aos-build-api",
     version = "0.1.0",
-    edition = "2021",
+    edition = "2024",
     license_expression = "Apache-2.0",
     license_domain = "apache-host",
     description = "Generated ConnectRPC build, cache, authentication, and GC API types",
@@ -29,7 +29,7 @@ cargo_build_script(
     },
     crate_root = "build.rs",
     data = ["//api/proto:build_protos"],
-    edition = "2021",
+    edition = "2024",
     pkg_name = "aos-build-api",
     tags = ["aos-license:apache-host"],
     tools = ["@aos_runtime_tools//:bin/protoc"],
@@ -63,7 +63,7 @@ rust_test(
 aos_rust_integration_test(
     name = "decode_limits_test",
     srcs = ["tests/decode_limits.rs"],
-    edition = "2021",
+    edition = "2024",
     deps = [
         ":aos_build_api",
         "@aos_crates//:buffa",

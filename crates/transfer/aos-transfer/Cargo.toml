@@ -1,12 +1,13 @@
 [package]
 name = "aos-transfer"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license.workspace = true
 
 [features]
 default = ["transfer"]
 transfer = [
+    "dep:aos-fs",
     "dep:async-trait",
     "dep:aws-config",
     "dep:aws-sdk-s3",
@@ -29,11 +30,12 @@ transfer = [
 ]
 
 [dependencies]
+aos-fs = { workspace = true, optional = true }
 
 # HTTP
 reqwest = { workspace = true, features = ["stream"], optional = true }
 url = { workspace = true, optional = true }
-bytes = { version = "1", optional = true }
+bytes = { workspace = true, optional = true }
 
 # Async
 tokio = { workspace = true, features = ["rt", "sync", "time", "fs", "io-util"], optional = true }
@@ -42,7 +44,7 @@ futures-util = { workspace = true, optional = true }
 
 # Hashing
 sha2 = { workspace = true, optional = true }
-digest = { version = "0.10", optional = true }
+digest = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 
 # S3
@@ -73,3 +75,9 @@ zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

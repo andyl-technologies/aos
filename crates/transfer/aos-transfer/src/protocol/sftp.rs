@@ -368,7 +368,7 @@ impl SftpProtocol {
                 }
 
                 if !authenticated {
-                    if let Some(ref kp) = key_path {
+                    if let Some(kp) = key_path {
                         if session
                             .userauth_pubkey_file(user, None, Path::new(kp), password.as_deref())
                             .is_ok()
@@ -379,8 +379,8 @@ impl SftpProtocol {
                 }
             }
             Some(Credential::SshPassword {
-                username: ref u,
-                ref password,
+                username: u,
+                password,
             }) => {
                 session
                     .userauth_password(u, password)
@@ -671,7 +671,7 @@ impl Protocol for SftpProtocol {
                             resumed: false,
                         })
                     }
-                    TransferOutput::Callback(ref cb) => {
+                    TransferOutput::Callback(cb) => {
                         // For callback output, read to memory in chunks then call back.
                         let session_clone = Arc::clone(&session);
                         let path = remote_path.clone();

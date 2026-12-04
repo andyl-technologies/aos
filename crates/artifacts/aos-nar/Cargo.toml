@@ -10,6 +10,7 @@ default = []
 compression = ["dep:thiserror", "dep:zstd"]
 
 [dependencies]
+aos-core.workspace = true
 thiserror = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 anyhow.workspace = true

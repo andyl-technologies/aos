@@ -390,10 +390,9 @@ async fn fetch_narinfos_with_budget(
         buf[idx] = Some(resolved);
     }
 
-    Ok(buf
-        .into_iter()
-        .map(|o| o.expect("all slots filled"))
-        .collect())
+    buf.into_iter()
+        .map(|slot| slot.context("missing resolved download slot"))
+        .collect()
 }
 
 /// Fetch narinfos for the requested paths and all recursive NAR references.

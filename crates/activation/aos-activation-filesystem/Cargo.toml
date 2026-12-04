@@ -22,3 +22,6 @@ tempfile.workspace = true
 [[bin]]
 name = "aos-filesystem-provider"
 path = "src/main.rs"
+
+[lints]
+workspace = true

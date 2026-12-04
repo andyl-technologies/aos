@@ -402,24 +402,12 @@ pub async fn run_source(
         // Now dump and hash the built output.
         printer.info("Hashing rebuilt output...");
 
-        let dump_output = tokio::process::Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["--dump", &built_path])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .with_context(|| format!("running nix-store --dump {built_path}"))?;
-
-        if !dump_output.status.success() {
-            let stderr = String::from_utf8_lossy(&dump_output.stderr);
-            bail!(
-                "nix-store --dump failed for {built_path}: {}",
-                stderr.trim()
-            );
-        }
-
-        let actual_hash = aos_nar::verify::sha256_stream(dump_output.stdout.as_slice())?;
+        let owned_path = built_path.clone();
+        let (actual_hash, _) = tokio::task::spawn_blocking(move || {
+            aos_nix::NarDumpPipeline::new(owned_path).dump_and_hash()
+        })
+        .await
+        .context("nix-store --dump hashing task panicked")??;
 
         printer.kv("Expected NAR hash", &expected_hash);
         printer.kv("Rebuilt NAR hash", &actual_hash);

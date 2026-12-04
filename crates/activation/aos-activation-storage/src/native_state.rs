@@ -1,16 +1,12 @@
 //! Durable native storage claims keyed by logical effect identity.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use aos_core::Sha256Digest;
 use serde::{Serialize, de::DeserializeOwned};
-
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Holds an exclusive storage-domain mutation lock.
 pub struct Lock {
@@ -68,7 +64,7 @@ fn path(root: &Path, id: &str) -> PathBuf {
 /// # Errors
 /// Returns an error for malformed records or failed filesystem access.
 pub fn read<T: DeserializeOwned>(root: &Path, id: &str) -> Result<Option<T>> {
-    let file = match OpenOptions::new()
+    let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path(root, id))
@@ -81,9 +77,7 @@ pub fn read<T: DeserializeOwned>(root: &Path, id: &str) -> Result<Option<T>> {
         file.metadata()?.is_file(),
         "storage claim is not a regular file"
     );
-    let mut bytes = Vec::new();
-    file.take(65537).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 65536, "storage claim exceeds byte bound");
+    let bytes = aos_fs::read_bounded(&mut file, 65536).context("storage claim exceeds byte bound")?;
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
@@ -95,45 +89,12 @@ pub fn write<T: Serialize>(root: &Path, id: &str, value: &T) -> Result<()> {
     let destination = path(root, id);
     let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= 65536, "storage claim exceeds byte bound");
-    let (temporary, mut file) = create_temporary(root, &destination)?;
-    let result = (|| -> Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, &destination)?;
-        File::open(root)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-fn create_temporary(root: &Path, destination: &Path) -> Result<(PathBuf, File)> {
-    let stem = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("storage claim destination has no UTF-8 file name")?;
-    // A crash may leave an earlier temporary behind; combining PID with a
-    // monotonic sequence and O_EXCL prevents collisions even after PID reuse.
-    for _ in 0..1024 {
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = root.join(format!(".{stem}.{}.{sequence}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&temporary)
-        {
-            Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).context("creating storage claim temporary file");
-            }
-        }
-    }
-    bail!("storage claim temporary names exhausted")
+    aos_fs::write_atomic(
+        &destination,
+        &bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
+    )
+    .context("atomically persisting storage claim")
 }
 
 /// Durably removes a logical effect's ownership receipt.
@@ -142,9 +103,7 @@ fn create_temporary(root: &Path, destination: &Path) -> Result<(PathBuf, File)> 
 /// Returns an error when removal or synchronization fails.
 pub fn remove(root: &Path, id: &str) -> Result<()> {
     match fs::remove_file(path(root, id)) {
-        Ok(()) => File::open(root)?
-            .sync_all()
-            .context("synchronizing claim removal"),
+        Ok(()) => aos_fs::sync_directory(root).context("synchronizing claim removal"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
@@ -158,13 +117,10 @@ mod tests {
     #[test]
     fn write_skips_stale_pid_sequence_temporaries_without_overwriting() {
         let root = tempdir().unwrap();
-        let destination = path(root.path(), "effect-1");
-        let stem = destination.file_name().unwrap().to_str().unwrap();
-        let start = TEMP_SEQUENCE.load(Ordering::Relaxed);
-        let stale: Vec<_> = (start..start + 16)
+        let stale: Vec<_> = (0..16)
             .map(|seq| {
                 root.path()
-                    .join(format!(".{stem}.{}.{seq}.tmp", std::process::id()))
+                    .join(format!(".file.{}.{seq}.tmp", std::process::id()))
             })
             .collect();
         for file in &stale {
