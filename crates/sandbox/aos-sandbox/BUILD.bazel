@@ -50,6 +50,9 @@ rust_library(
         "aos_sbx_net",
         "aos_sbx_store",
         "aos_sbx_nixproxy",
+        "aos_sbx_tree",
+        "aos_sbx_bind",
+        "aos_sbx_logs",
     ]
 ]
 

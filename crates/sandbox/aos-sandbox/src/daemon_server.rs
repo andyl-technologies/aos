@@ -1705,11 +1705,19 @@ async fn handle_fork(
 
     let mut child_spec = parent.spec.clone();
     child_spec.name = name;
-    // Foreign-owner fork strips attachments and secret references (`Attach.fork_foreign`, `Secrets.fork_foreign`).
+    // Foreign-owner fork strips all owner-bound references (`Attach.fork_foreign`, `Secrets.fork_foreign`).
     if peer.uid != parent.meta.owner {
         child_spec.attachments.clear();
         child_spec.secrets.clear();
         child_spec.sockets.clear();
+        for cache in &mut child_spec.caches {
+            cache.seed = None;
+        }
+        child_spec
+            .network
+            .allow
+            .retain(|a| !matches!(a.target, Target::Sandbox(_)));
+        child_spec.network.publish.clear();
     }
 
     let problems = child_spec.problems();
@@ -2298,8 +2306,10 @@ async fn start_sandbox_resources(
 
     // Start forwarded Unix socket proxies (running as the sandbox owner).
     if !sbx.spec.sockets.is_empty() {
-        fs::create_dir_all(Runtime::Sockets.path(id))
+        let sockets_dir = Runtime::Sockets.path(id);
+        fs::create_dir_all(&sockets_dir)
             .map_err(|e| ("sockets", format!("mkdir sockets dir: {e}")))?;
+        let _ = fs::set_permissions(&sockets_dir, fs::Permissions::from_mode(0o755));
         for sock in &sbx.spec.sockets {
             // Verify the socket's parent directory beneath `socketRoots` as the sandbox owner
             // using `openat2(RESOLVE_BENEATH)` before spawning `systemd-socket-proxyd`.
@@ -3670,6 +3680,7 @@ async fn handle_attach(
         );
         return Ok(());
     }
+    let prev_spec = sbx.spec.clone();
     sbx.spec.attachments.retain(|a| a.name != attachment.name);
     sbx.spec.attachments.push(attachment);
 
@@ -3761,6 +3772,7 @@ async fn handle_attach(
     if phase.active()
         && let Err(msg) = run_bind_sync_helper(config, policy, &sbx)
     {
+        let _ = write_spec(id, &prev_spec);
         let _ = write_json_frame(
             stream,
             &json!({"version": 1, "result": "failed", "step": "binds", "message": msg}),
@@ -3856,11 +3868,13 @@ async fn handle_detach(
         return Ok(());
     }
 
+    let prev_spec = sbx.spec.clone();
     sbx.spec.attachments.retain(|a| a.name != name);
     write_spec(id, &sbx.spec).map_err(|e| format!("write spec: {e}"))?;
     if phase.active()
         && let Err(msg) = run_bind_sync_helper(config, policy, &sbx)
     {
+        let _ = write_spec(id, &prev_spec);
         let _ = write_json_frame(
             stream,
             &json!({"version": 1, "result": "failed", "step": "binds", "message": msg}),
@@ -4563,8 +4577,13 @@ fn run_bind_sync_helper(
     if !helper_exists(config, "aos-sbx-bind") {
         return Ok(());
     }
-    let (_, owner_gid, owner_groups) =
+    let (owner_home, owner_gid, owner_groups) =
         lookup_user(sbx.meta.owner).unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+    let attach_roots: Vec<String> = policy
+        .attach_roots
+        .iter()
+        .map(|root| root.resolve(&owner_home).to_string())
+        .collect();
     let job = json!({
         "owner": {
             "uid": sbx.meta.owner,
@@ -4575,6 +4594,7 @@ fn run_bind_sync_helper(
         "group": sbx.spec.group,
         "slot": sbx.meta.slot,
         "uidBase": policy.uid_base,
+        "attachRoots": attach_roots,
         "attachments": sbx.spec.attachments.iter().map(|a| a.to_json()).collect::<Vec<_>>(),
     });
     run_helper(config, &HelperCall::BindSync(sbx.meta.id), &job, None).map(|_| ())
