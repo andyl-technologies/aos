@@ -266,14 +266,6 @@ impl PartitionMap {
             .enumerate()
             .map(|(i, v)| (i as u8, v.as_ref()))
     }
-
-    /// Counts partitions that target `version`.
-    pub fn count_targeting(&self, version: &semver::Version) -> usize {
-        self.targets
-            .iter()
-            .filter(|target| target.as_ref() == Some(version))
-            .count()
-    }
 }
 
 /// Compute the stable rollout bucket for a seed string.

@@ -50,7 +50,6 @@ pub(in crate::registry_ops) fn git_raw(dir: &Path, args: &[&str]) -> Result<Vec<
 }
 
 /// Run a git command that is allowed to fail, returning (success, stdout, stderr).
-#[allow(dead_code)]
 pub(in crate::registry_ops) fn git_try(
     dir: &Path,
     args: &[&str],

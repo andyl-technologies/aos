@@ -2,7 +2,7 @@
 //!
 //! [`NixCli`] shells out to `nix-instantiate`, `nix-build`, and
 //! `nix-store` for instantiation, realisation, closure queries, path
-//! metadata, validity checks, and NAR dump/export/import. Unlike
+//! metadata, and validity checks. Unlike
 //! [`NixRunner`](crate::NixRunner) it has no notion of a project
 //! root: every operation takes explicit file paths, attributes, or
 //! store paths, making it suitable for cache and package-manager code
@@ -13,9 +13,8 @@
 //! `AOS_ROOT` is set and the canonical `/nix/store` otherwise.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -422,111 +421,6 @@ impl NixCli {
         Ok(status.success())
     }
 
-    /// Spawns `nix-store --dump <path>` with piped stdout, producing a
-    /// bare NAR stream.
-    ///
-    /// The caller owns the returned [`Child`] and must read its stdout
-    /// and `wait` on it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the process cannot be spawned. A dump
-    /// failure surfaces later through the child's exit status.
-    #[allow(dead_code)] // public API
-    pub fn nar_dump(&self, path: &str) -> Result<Child> {
-        Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["--dump", path])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("spawning nix-store --dump {path}"))
-    }
-
-    /// Spawns `nix-store --export <path>` with piped stdout, producing
-    /// an export stream (NAR plus metadata trailer; see
-    /// [`aos_nar::export`]).
-    ///
-    /// The caller owns the returned [`Child`] and must read its stdout
-    /// and `wait` on it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the process cannot be spawned. An export
-    /// failure surfaces later through the child's exit status.
-    #[allow(dead_code)] // public API
-    pub fn nar_export(&self, path: &str) -> Result<Child> {
-        Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["--export", path])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("spawning nix-store --export {path}"))
-    }
-
-    /// Pipes an export stream to `nix-store --import` and returns the
-    /// imported store paths.
-    ///
-    /// The data must be a framed import stream as produced by
-    /// `nix-store --export` (or
-    /// [`ExportTrailer::write_import_stream`](aos_nar::export::ExportTrailer::write_import_stream)).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the process cannot be spawned, the data
-    /// cannot be written to its stdin, the import fails, or the output
-    /// is not UTF-8.
-    #[allow(dead_code)] // public API
-    pub fn nar_import(&self, mut data: impl Read) -> Result<Vec<String>> {
-        let mut child = Command::new("nix-store")
-            .envs(aos_nix_env())
-            .arg("--import")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("failed to spawn nix-store --import")?;
-
-        // Drain stdout concurrently while writing stdin so a multi-path import
-        // cannot fill the 64 KiB pipe buffer and deadlock.
-        let mut stdout = child
-            .stdout
-            .take()
-            .context("no stdout for nix-store --import")?;
-        let stdout_reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            stdout.read_to_end(&mut buf)?;
-            Ok(buf)
-        });
-
-        let write_result = {
-            let mut stdin = child
-                .stdin
-                .take()
-                .context("no stdin for nix-store --import")?;
-            std::io::copy(&mut data, &mut stdin).context("writing to nix-store --import")
-        };
-
-        let status = child.wait().context("waiting for nix-store --import")?;
-        let stdout_bytes = stdout_reader
-            .join()
-            .map_err(|_| anyhow::anyhow!("nix-store --import stdout reader panicked"))?
-            .context("reading stdout from nix-store --import")?;
-
-        write_result?;
-        if !status.success() {
-            anyhow::bail!("nix-store --import failed");
-        }
-
-        let text =
-            String::from_utf8(stdout_bytes).context("invalid utf-8 from nix-store --import")?;
-        Ok(text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect())
-    }
 }
 
 /// Maximum number of store paths passed per `nix` / `nix-store` invocation to

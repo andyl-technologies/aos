@@ -19,10 +19,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -1043,37 +1042,6 @@ impl NixRunner {
         }
 
         Ok(output)
-    }
-
-    /// Stream a child process's stdout and stderr line-by-line to the
-    /// terminal.  Used for interactive / long-running commands where the user
-    /// wants to see real-time output.
-    #[allow(dead_code)] // intended for future use by interactive commands
-    fn stream_output(&self, child: &mut Child) -> Result<ExitStatus> {
-        // Drain stderr in a background thread so we don't deadlock.
-        let stderr_handle = child.stderr.take().map(|stderr| {
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().map_while(std::result::Result::ok) {
-                    eprintln!("{line}");
-                }
-            })
-        });
-
-        // Drain stdout on the main thread.
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(std::result::Result::ok) {
-                println!("{line}");
-            }
-        }
-
-        if let Some(handle) = stderr_handle {
-            let _ = handle.join();
-        }
-
-        let status = child.wait().context("waiting for child process")?;
-        Ok(status)
     }
 }
 

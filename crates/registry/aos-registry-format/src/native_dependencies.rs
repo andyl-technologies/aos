@@ -142,15 +142,6 @@ impl ModuleDependency {
         matches!(self, Self::Ranged { .. })
     }
 
-    /// Returns the exact dependency source when no range resolution is required.
-    #[must_use]
-    pub fn as_exact(&self) -> Option<&ModuleSource> {
-        match self {
-            Self::Exact(source) => Some(source),
-            Self::Ranged { .. } => None,
-        }
-    }
-
     /// Checks the authored seed and bounded semantic-version requirements.
     ///
     /// # Errors

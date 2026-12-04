@@ -3,7 +3,7 @@
 //! Pull resolves installables to store paths, enumerates their closure,
 //! and for every path missing from the local store fetches the narinfo
 //! and compressed NAR from the [`CacheBackend`], then imports it via
-//! `nix-store --import` (see [`streaming_import`]). Downloads honour an
+//! `nix-store --import` (see [`streaming_import_with_buffer_size`]). Downloads honour an
 //! optional shared bandwidth limit and a concurrency cap.
 
 use std::time::Instant;

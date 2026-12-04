@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::RELEASE_MANIFEST_V2;
-use crate::artifact::{ArtifactKind, ArtifactRecord, require_identifier};
+use crate::artifact::{ArtifactKind, ArtifactRecord};
 use crate::digest::Sha256Digest;
 use crate::plan::{PlatformCell, ReleaseClass, ReleasePlan};
 use crate::platform::{
@@ -429,13 +429,4 @@ fn validate_final_cells(
         }
     }
     Ok(())
-}
-
-/// Validates a stable public manifest identifier.
-///
-/// # Errors
-///
-/// Returns an error under the same conditions as the shared identifier check.
-pub fn validate_manifest_identifier(value: &str) -> Result<()> {
-    require_identifier(value, "manifest identifier")
 }

@@ -49,22 +49,6 @@ pub struct SignedEnvelope {
     pub signature_base64: String,
 }
 
-/// Verifies and decodes a canonical signed receipt envelope.
-///
-/// # Errors
-///
-/// Returns an error for noncanonical JSON, unknown keys, malformed payloads or
-/// signatures, or a failed domain-separated Ed25519 verification.
-pub fn verify_signed_receipt<T>(
-    envelope_bytes: &[u8],
-    trusted_keys: &BTreeMap<String, [u8; 32]>,
-) -> Result<T>
-where
-    T: DeserializeOwned + Serialize,
-{
-    verify_signed_receipt_with_key(envelope_bytes, trusted_keys).map(|(_, receipt)| receipt)
-}
-
 /// Verifies and decodes a canonical signed receipt envelope with its key id.
 ///
 /// This variant lets callers bind a receipt-level authority identity to the
@@ -339,13 +323,15 @@ mod tests {
         };
         let bytes = crate::canonical::to_vec(&envelope).unwrap();
         let keys = BTreeMap::from([("receipt-key".into(), key.verifying_key().to_bytes())]);
-        let verified: ChannelReceipt = verify_signed_receipt(&bytes, &keys).unwrap();
+        let (key_id, verified): (String, ChannelReceipt) =
+            verify_signed_receipt_with_key(&bytes, &keys).unwrap();
+        assert_eq!(key_id, "receipt-key");
         assert_eq!(verified, receipt);
 
         let mut changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         changed["payload"]["last_partition"] = serde_json::json!(4);
         let changed = crate::canonical::to_vec(&changed).unwrap();
-        assert!(verify_signed_receipt::<ChannelReceipt>(&changed, &keys).is_err());
+        assert!(verify_signed_receipt_with_key::<ChannelReceipt>(&changed, &keys).is_err());
     }
 
     #[test]

@@ -53,7 +53,6 @@ rust_library(
         "//crates/hub/aos-hub-client:aos_hub_client",
         "//crates/hub/aos-hub-cutover:aos_hub_cutover",
         "//crates/modules/aos-module-docs:aos_module_docs",
-        "//crates/modules/aos-module-format:aos_module_format",
         "//crates/nix/aos-nix:aos_nix",
         "//crates/packages/aos-build-client:aos_build_client",
         "//crates/packages/aos-build-server:aos_build_server",
@@ -96,7 +95,6 @@ rust_library(
         "@aos_crates//:reqwest",
         "@aos_crates//:rnix",
         "@aos_crates//:rustix",
-        "@aos_crates//:rustls-pemfile",
         "@aos_crates//:semver",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",
@@ -107,10 +105,8 @@ rust_library(
         "@aos_crates//:tokio-rustls",
         "@aos_crates//:tokio-util",
         "@aos_crates//:toml",
-        "@aos_crates//:tower",
         "@aos_crates//:tracing",
         "@aos_crates//:url",
-        "@aos_crates//:zeroize",
     ],
 )
 
@@ -251,7 +247,6 @@ rust_test(
     crate = ":aos_cli",
     env = {"PATH": TEST_TOOLS_PATH},
     deps = [
-        "@aos_crates//:flate2",
         "@aos_crates//:tar",
         "@aos_crates//:uuid",
         "@aos_crates//:zstd",

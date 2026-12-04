@@ -41,9 +41,6 @@ git2 = { workspace = true }
 ssh-key = { workspace = true }
 flate2 = { workspace = true }
 
-[dev-dependencies]
-ed25519-dalek.workspace = true
-
 [lints.clippy]
 disallowed_methods = "allow"
 disallowed_types = "allow"
