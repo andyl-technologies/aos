@@ -29,6 +29,8 @@ struct AttachedProc {
     pid: libc::pid_t,
     conn: OwnedFd,
     disconnect_kill_at: Option<Instant>,
+    exec_deadline: Option<Instant>,
+    timed_out: bool,
 }
 
 struct JobRecord {
@@ -43,6 +45,9 @@ struct JobRecord {
     output_file: Option<File>,
     waiters: Vec<OwnedFd>,
     log_followers: Vec<(OwnedFd, u64)>,
+    exec_deadline: Option<Instant>,
+    kill_deadline: Option<Instant>,
+    timed_out: bool,
 }
 
 struct InitState {
@@ -204,17 +209,52 @@ pub fn run_init_with_config(
             }
         }
 
-        // 5. Enforce 5-second SIGKILL deadline for disconnected attached commands.
-        // Guest PID 1 uses monotonic host clock for disconnect deadlines (not Crucible state).
+        // 5. Enforce 5-second SIGKILL deadline for disconnected attached commands
+        //    and per-command execution timeouts (SIGTERM -> 5s -> SIGKILL, exit 124).
+        // Guest PID 1 uses monotonic host clock for deadlines (not Crucible state).
         #[allow(clippy::disallowed_methods)]
         let now = Instant::now();
         for proc_info in state.attached.values_mut() {
+            if let Some(deadline) = proc_info.exec_deadline
+                && now >= deadline
+                && !proc_info.timed_out
+            {
+                proc_info.timed_out = true;
+                proc_info.exec_deadline = None;
+                // SAFETY: Sending SIGTERM to timed-out child's process group.
+                let _ = unsafe { libc::kill(-proc_info.pid, libc::SIGTERM) };
+                if proc_info.disconnect_kill_at.is_none() {
+                    proc_info.disconnect_kill_at = Some(now + Duration::from_secs(5));
+                }
+            }
             if let Some(deadline) = proc_info.disconnect_kill_at
                 && now >= deadline
             {
                 // SAFETY: Sending SIGKILL to child's session/process group.
                 let _ = unsafe { libc::kill(-proc_info.pid, libc::SIGKILL) };
                 proc_info.disconnect_kill_at = Some(now + Duration::from_secs(60));
+            }
+        }
+        for job in state.jobs.values_mut() {
+            let Some(pid) = job.pid else {
+                continue;
+            };
+            if let Some(deadline) = job.exec_deadline
+                && now >= deadline
+                && !job.timed_out
+            {
+                job.timed_out = true;
+                job.exec_deadline = None;
+                // SAFETY: Sending SIGTERM to timed-out detached job's process group.
+                let _ = unsafe { libc::kill(-pid, libc::SIGTERM) };
+                job.kill_deadline = Some(now + Duration::from_secs(5));
+            }
+            if let Some(deadline) = job.kill_deadline
+                && now >= deadline
+            {
+                // SAFETY: Escalating timed-out detached job to SIGKILL.
+                let _ = unsafe { libc::kill(-pid, libc::SIGKILL) };
+                job.kill_deadline = Some(now + Duration::from_secs(60));
             }
         }
 
@@ -288,7 +328,16 @@ fn next_timeout_ms(state: &InitState) -> i32 {
     let now = Instant::now();
     let mut min_wait: Option<Duration> = None;
     for proc_info in state.attached.values() {
-        if let Some(deadline) = proc_info.disconnect_kill_at {
+        for deadline in [proc_info.disconnect_kill_at, proc_info.exec_deadline]
+            .into_iter()
+            .flatten()
+        {
+            let rem = deadline.saturating_duration_since(now);
+            min_wait = Some(min_wait.map_or(rem, |cur| cur.min(rem)));
+        }
+    }
+    for job in state.jobs.values() {
+        for deadline in [job.exec_deadline, job.kill_deadline].into_iter().flatten() {
             let rem = deadline.saturating_duration_since(now);
             min_wait = Some(min_wait.map_or(rem, |cur| cur.min(rem)));
         }
@@ -393,10 +442,24 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
     let gid = req.get("gid").and_then(Value::as_u64).unwrap_or(0) as u32;
     let tty = req.get("tty").and_then(Value::as_bool).unwrap_or(false);
     let detach = req.get("detach").and_then(Value::as_bool).unwrap_or(false);
-    let limit = req
+    let base_limit = req
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(aos_sandbox_core::init_proto::DEFAULT_LIMIT);
+    let stdout_limit = req.get("stdoutLimit").and_then(Value::as_u64);
+    let stderr_limit = req.get("stderrLimit").and_then(Value::as_u64);
+    let limit = match (stdout_limit, stderr_limit) {
+        (Some(a), Some(b)) => a.saturating_add(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => base_limit,
+    };
+    #[allow(clippy::disallowed_methods)]
+    let exec_deadline = req
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
+        .map(|secs| Instant::now() + Duration::from_secs(secs));
     let rows = req.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
     let cols = req.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
     let env_entries = parse_env_list(req);
@@ -464,6 +527,9 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
                         output_file: Some(out_file),
                         waiters: Vec::new(),
                         log_followers: Vec::new(),
+                        exec_deadline,
+                        kill_deadline: None,
+                        timed_out: false,
                     },
                 );
                 let _ = send_reply(conn.as_fd(), Reply::Started(job_id), &[]);
@@ -496,6 +562,8 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
                                 pid,
                                 conn,
                                 disconnect_kill_at: None,
+                                exec_deadline,
+                                timed_out: false,
                             },
                         );
                     }
@@ -540,6 +608,8 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
                     pid,
                     conn,
                     disconnect_kill_at: None,
+                    exec_deadline,
+                    timed_out: false,
                 },
             );
         }
@@ -968,19 +1038,29 @@ fn reap_children(state: &mut InitState) {
         };
 
         if let Some(proc_info) = state.attached.remove(&pid) {
-            let _ = send_reply(proc_info.conn.as_fd(), reply, &[]);
+            let final_reply = if proc_info.timed_out {
+                Reply::Exited(124)
+            } else {
+                reply
+            };
+            let _ = send_reply(proc_info.conn.as_fd(), final_reply, &[]);
         } else if let Some(jid) = state.job_by_pid.remove(&pid) {
             drain_job_output(state, jid);
             let jobs_dir = state.jobs_dir.clone();
             if let Some(job) = state.jobs.get_mut(&jid) {
+                let final_reply = if job.timed_out {
+                    Reply::Exited(124)
+                } else {
+                    reply
+                };
                 job.pid = None;
-                job.done = Some(reply);
+                job.done = Some(final_reply);
                 job.output_pipe = None;
                 job.output_file = None;
                 flush_job_followers(&jobs_dir, job);
                 job.log_followers.clear();
 
-                let status_json = match reply {
+                let status_json = match final_reply {
                     Reply::Exited(code) => json!({
                         "exited": code,
                         "captured": job.captured,
@@ -1004,7 +1084,7 @@ fn reap_children(state: &mut InitState) {
                 }
 
                 for waiter in job.waiters.drain(..) {
-                    let _ = send_reply(waiter.as_fd(), reply, &[]);
+                    let _ = send_reply(waiter.as_fd(), final_reply, &[]);
                 }
             }
         }

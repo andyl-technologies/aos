@@ -83,11 +83,12 @@ def parseNetwork (j : Json) : Except String Spec.Network := do
 
 def parseAttachment (j : Json) : Except String Spec.Attachment := do
   let name ← textField j "name"
+  let noexec := fieldOr Bool j "noexec" false
   match j.getObjVal? "export" with
   | .ok exported =>
     return ⟨name, .export (← exported.getObjValAs? Nat "sandbox") (← textField exported "name"),
-      fieldOr Bool j "write" false⟩
-  | .error _ => return ⟨name, .host (← textField j "host"), fieldOr Bool j "write" false⟩
+      fieldOr Bool j "write" false, noexec⟩
+  | .error _ => return ⟨name, .host (← textField j "host"), fieldOr Bool j "write" false, noexec⟩
 
 def parseSecret (j : Json) : Except String Spec.Secret := do
   let source := match textOpt j "file" with

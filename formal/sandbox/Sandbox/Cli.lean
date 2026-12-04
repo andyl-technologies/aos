@@ -225,9 +225,34 @@ inductive Kind where
   | switch
   /-- `closure` or `open`. -/
   | storeMode
+  /-- Signal number (`1..64`) or POSIX signal name (`TERM`, `SIGKILL`, ...). -/
+  | signal
   /-- Anything. -/
   | free
   deriving Repr, DecidableEq
+
+/-- Uppercase an ASCII character list for case-insensitive signal parsing. -/
+def toUpperAscii (raw : Text) : Text :=
+  raw.map fun c =>
+    if 'a' ≤ c && c ≤ 'z' then Char.ofNat (c.toNat - 32) else c
+
+/-- Parses a signal number (`1..64`) or POSIX signal name (with optional `SIG` prefix). -/
+def signal? (raw : Text) : Option Nat :=
+  match number? raw with
+  | some n => if 1 ≤ n && n ≤ 64 then some n else none
+  | none =>
+    let upper := toUpperAscii raw
+    let stripped := match upper with
+      | 'S' :: 'I' :: 'G' :: rest => rest
+      | other => other
+    if stripped = t!"HUP" then some 1
+    else if stripped = t!"INT" then some 2
+    else if stripped = t!"QUIT" then some 3
+    else if stripped = t!"KILL" then some 9
+    else if stripped = t!"USR1" then some 10
+    else if stripped = t!"USR2" then some 12
+    else if stripped = t!"TERM" then some 15
+    else none
 
 /-- Whether typed text is acceptable for a kind. -/
 def accepts : Kind → Text → Bool
@@ -252,6 +277,7 @@ def accepts : Kind → Text → Bool
   | .phase, raw => [t!"stopped", t!"running", t!"frozen", t!"removed"].contains raw
   | .switch, raw => raw = t!"on" || raw = t!"off"
   | .storeMode, raw => raw = t!"closure" || raw = t!"open"
+  | .signal, raw => (signal? raw).isSome
   | .free, _ => true
 
 /-! ## Commands -/
@@ -300,7 +326,9 @@ def specFlags : List Flag :=
 /-- The flags that say how to run a command. -/
 def runFlags : List Flag :=
   [switch t!"tty", switch t!"no-tty", switch t!"no-stdin", switch t!"detach",
-   one t!"output-limit" .size, one t!"user" .number, one t!"group" .number,
+   one t!"output-limit" .size, one t!"stdout-limit" .size, one t!"stderr-limit" .size,
+   one t!"timeout" .number, one t!"shell" .free,
+   one t!"user" .number, one t!"group" .number,
    one t!"workdir" .free, many t!"env" .assign]
 
 /-- The sandbox argument every per-sandbox command starts with. -/
@@ -309,23 +337,28 @@ def box : Text × Kind := (t!"sandbox", .sandbox)
 /-- Every command. -/
 def commands : List Command :=
   [⟨[t!"create"], [(t!"name", .name)], false,
-      specFlags ++ [one t!"seed" .path, one t!"seed-export" .exportRef, many t!"share" .grant],
+      specFlags ++ [one t!"seed" .path, one t!"seed-export" .exportRef, one t!"seed-git" .path,
+                    one t!"spec" .path, one t!"profile" .free, many t!"share" .grant,
+                    switch t!"dry-run", switch t!"json"],
       t!"create"⟩,
-   ⟨[t!"configure"], [box], false, specFlags, t!"configure"⟩,
-   ⟨[t!"fork"], [box, (t!"name", .name)], false, [], t!"fork"⟩,
+   ⟨[t!"configure"], [box], false, specFlags ++ [switch t!"dry-run", switch t!"json"], t!"configure"⟩,
+   ⟨[t!"fork"], [box, (t!"name", .name)], false, [one t!"from-snapshot" .name], t!"fork"⟩,
    ⟨[t!"start"], [box], false, [many t!"secret" .secret], t!"start"⟩,
    ⟨[t!"stop"], [box], false, [], t!"stop"⟩,
    ⟨[t!"freeze"], [box], false, [], t!"freeze"⟩,
    ⟨[t!"thaw"], [box], false, [], t!"thaw"⟩,
+   ⟨[t!"hibernate"], [box], false, [one t!"snapshot" .name], t!"stop"⟩,
    ⟨[t!"remove"], [box], false, [], t!"remove"⟩,
    ⟨[t!"repair"], [box], false, [switch t!"dry-run"], t!"repair"⟩,
    ⟨[t!"list"], [], false, [switch t!"all", switch t!"json"], t!"list"⟩,
    ⟨[t!"limits"], [], false, [switch t!"json"], t!"limits"⟩,
    ⟨[t!"status"], [box], false, [switch t!"json"], t!"status"⟩,
    ⟨[t!"logs"], [box], false,
-      [switch t!"follow", one t!"lines" .number, one t!"since" .free, switch t!"json"], t!"logs"⟩,
+      [switch t!"follow", one t!"lines" .number, one t!"since" .free,
+       switch t!"json", switch t!"json-lines"], t!"logs"⟩,
    ⟨[t!"events"], [box], false,
-      [switch t!"follow", one t!"since" .free, switch t!"json"], t!"events"⟩,
+      [switch t!"follow", one t!"since" .free, switch t!"audit-only",
+       one t!"resume-after" .free, switch t!"json", switch t!"json-lines"], t!"events"⟩,
    ⟨[t!"stats"], [box], false, [switch t!"json"], t!"stats"⟩,
    ⟨[t!"wait"], [box], false, [one t!"for" .phase, one t!"timeout" .number], t!"wait"⟩,
    ⟨[t!"exec"], [box], true, runFlags, t!"exec"⟩,
@@ -334,29 +367,35 @@ def commands : List Command :=
    ⟨[t!"job", t!"list"], [box], false, [switch t!"json"], t!"job"⟩,
    ⟨[t!"job", t!"logs"], [box, (t!"job", .number)], false, [switch t!"follow"], t!"job"⟩,
    ⟨[t!"job", t!"wait"], [box, (t!"job", .number)], false, [], t!"job"⟩,
-   ⟨[t!"job", t!"kill"], [box, (t!"job", .number)], false, [one t!"signal" .number], t!"job"⟩,
+   ⟨[t!"job", t!"kill"], [box, (t!"job", .number)], false, [one t!"signal" .signal], t!"job"⟩,
    ⟨[t!"snapshot", t!"create"], [box, (t!"name", .name)], false, [], t!"snapshot"⟩,
    ⟨[t!"snapshot", t!"list"], [box], false, [switch t!"json"], t!"snapshots"⟩,
    ⟨[t!"snapshot", t!"delete"], [box, (t!"name", .name)], false, [], t!"snapshot-delete"⟩,
    ⟨[t!"restore"], [box, (t!"name", .name)], false, [], t!"restore"⟩,
    ⟨[t!"store", t!"add"], [box, (t!"add", .storePath)], false, [], t!"roots"⟩,
+   ⟨[t!"store", t!"install"], [box, (t!"package", .free)], false, [], t!"roots"⟩,
    ⟨[t!"store", t!"remove"], [box, (t!"remove", .storePath)], false, [], t!"roots"⟩,
    ⟨[t!"store", t!"list"], [box], false, [switch t!"json"], t!"status"⟩,
    ⟨[t!"attach"], [box, (t!"name", .name), (t!"source", .free)], false,
-      [switch t!"write", switch t!"replace", switch t!"export"], t!"attach"⟩,
+      [switch t!"write", switch t!"replace", switch t!"export", switch t!"noexec"], t!"attach"⟩,
    ⟨[t!"detach"], [box, (t!"name", .name)], false, [], t!"detach"⟩,
    ⟨[t!"export", t!"create"], [box, (t!"name", .name)], false,
       [one t!"subpath" .free, switch t!"freeze"], t!"export"⟩,
    ⟨[t!"export", t!"list"], [box], false, [switch t!"json"], t!"exports"⟩,
    ⟨[t!"export", t!"delete"], [box, (t!"name", .name)], false, [], t!"export-delete"⟩,
    ⟨[t!"export", t!"path"], [box, (t!"name", .name)], false, [], t!"export-view"⟩,
+   ⟨[t!"export", t!"git-bundle"], [box, (t!"output", .path)], false,
+      [one t!"ref" .free], t!"exec"⟩,
+   ⟨[t!"inspect-files"], [box], false,
+      [one t!"export" .name, one t!"subpath" .free, switch t!"json"], t!"export-view"⟩,
    ⟨[t!"net", t!"allow"], [box, (t!"rule", .rule)], false, [], t!"allow"⟩,
    ⟨[t!"net", t!"deny"], [box, (t!"rule", .rule)], false, [], t!"deny"⟩,
    ⟨[t!"net", t!"show"], [box], false, [switch t!"json"], t!"status"⟩,
    ⟨[t!"share"], [box, (t!"grant", .grant)], false, [], t!"share"⟩,
    ⟨[t!"unshare"], [box, (t!"subject", .free)], false, [], t!"share"⟩,
    ⟨[t!"access"], [box], false, [switch t!"json"], t!"access"⟩,
-   ⟨[t!"cache", t!"clear"], [box], false, [], t!"cache-clear"⟩]
+   ⟨[t!"cache", t!"clear"], [box], false, [], t!"cache-clear"⟩,
+   ⟨[t!"cache", t!"status"], [box], false, [switch t!"json"], t!"status"⟩]
 
 /-- Every command sends a request the daemon knows. -/
 theorem commands_send_known : ∀ command ∈ commands, command.sends ∈ Wire.verbs := by decide

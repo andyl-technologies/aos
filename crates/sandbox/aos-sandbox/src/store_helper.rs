@@ -242,7 +242,60 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
         }
     }
 
+    // Step 5: maintain the `/usr/local/bin` PATH facade for installed store roots
+    // when the sandbox rootfs is mounted, removing stale symlinks from removed roots.
+    sync_profile_bin_facade(id, &job.desired);
+
     Ok(())
+}
+
+fn sync_profile_bin_facade(id: u64, desired_roots: &[String]) {
+    let root_dir = PathBuf::from(Runtime::Root.path(id));
+    if !root_dir.is_dir() {
+        return;
+    }
+    let bin_dir = root_dir.join("usr/local/bin");
+    if fs::create_dir_all(&bin_dir).is_err() {
+        return;
+    }
+
+    let mut desired_links: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for root in desired_roots {
+        let pkg_bin = Path::new(root).join("bin");
+        let Ok(entries) = fs::read_dir(&pkg_bin) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && !name.starts_with('.')
+            {
+                desired_links.insert(name.to_string(), pkg_bin.join(name));
+            }
+        }
+    }
+
+    // Remove stale `/nix/store/...` symlinks no longer backed by `desired_roots`.
+    if let Ok(existing) = fs::read_dir(&bin_dir) {
+        for entry in existing.flatten() {
+            let path = entry.path();
+            if let Ok(target) = fs::read_link(&path)
+                && target.starts_with("/nix/store/")
+                && let Some(name) = entry.file_name().to_str()
+                && desired_links.get(name) != Some(&target)
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+
+    for (name, target) in desired_links {
+        let link = bin_dir.join(name);
+        if fs::read_link(&link).ok().as_ref() != Some(&target) {
+            let _ = fs::remove_file(&link);
+            let _ = std::os::unix::fs::symlink(&target, &link);
+        }
+    }
 }
 
 fn cmd_down(id: u64) -> Result<(), (i32, String)> {

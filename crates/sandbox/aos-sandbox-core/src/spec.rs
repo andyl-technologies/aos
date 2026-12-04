@@ -180,6 +180,8 @@ pub struct Attachment {
     pub source: AttachSource,
     /// Whether the sandbox may write to the mount (must be `false` for exports).
     pub write: bool,
+    /// Whether execution from the mount is disabled (`MS_NOEXEC`).
+    pub noexec: bool,
 }
 
 /// Source of a secret delivered at start.
@@ -881,6 +883,7 @@ impl Attachment {
         let obj = as_object(value, "attachment")?;
         let name = get_str(obj, "name")?.to_string();
         let write = get_bool_or(obj, "write", false)?;
+        let noexec = get_bool_or(obj, "noexec", false)?;
         let source = if let Some(exp_val) = obj.get("export") {
             let exp_obj = as_object(exp_val, "export")?;
             AttachSource::Export {
@@ -894,6 +897,7 @@ impl Attachment {
             name,
             source,
             write,
+            noexec,
         })
     }
 
@@ -914,6 +918,9 @@ impl Attachment {
             }
         }
         obj.insert("write".to_string(), Value::from(self.write));
+        if self.noexec {
+            obj.insert("noexec".to_string(), Value::from(true));
+        }
         Value::Object(obj)
     }
 }

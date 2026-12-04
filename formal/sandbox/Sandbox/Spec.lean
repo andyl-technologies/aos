@@ -88,6 +88,8 @@ structure Attachment where
   source : AttachSource
   /-- Whether the sandbox may write it. Never set for an export. -/
   write : Bool
+  /-- Whether execution from the mount is disabled (`MS_NOEXEC`). -/
+  noexec : Bool := false
   deriving Repr, DecidableEq
 
 /-- Where a secret's value comes from. -/

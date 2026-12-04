@@ -510,6 +510,8 @@ dependencies = [
  "aos-registry-format",
  "aos-release-coordinator",
  "aos-release-format",
+ "aos-sandbox",
+ "aos-sandbox-core",
  "aos-sshsig",
  "aos-transfer",
  "async-trait",
@@ -1430,16 +1432,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aos-sshsig"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "ed25519-dalek",
- "sha2 0.10.9",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "aos-sandbox"
 version = "0.1.0"
 dependencies = [
@@ -1461,6 +1453,16 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aos-sshsig"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "sha2 0.10.9",
  "thiserror 2.0.18",
 ]
 

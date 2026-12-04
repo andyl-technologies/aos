@@ -1270,6 +1270,7 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
                 name,
                 source: AttachSource::Host("/x".to_string()),
                 write: false,
+                noexec: false,
             },
             replace: false,
         },

@@ -28,10 +28,14 @@ pub struct LogsReadJob {
     pub lines: Option<u64>,
     /// Optional `--since` timestamp specification.
     pub since: Option<String>,
+    /// Optional `--after-cursor` resume token (`--resume-after`).
+    pub resume_after: Option<String>,
     /// Whether to follow new entries (`-f`).
     pub follow: bool,
     /// `true` for trusted audit events (`aos-audit`) + unit events, `false` for console logs (`aos-sandbox`).
     pub events: bool,
+    /// When `events = true`, restrict output strictly to `aos-audit` records.
+    pub audit_only: bool,
     /// `true` to emit JSON lines (`--output=json`).
     pub json: bool,
 }
@@ -73,15 +77,33 @@ pub fn parse_logs_job(job: &Value) -> Result<LogsReadJob, (i32, String)> {
                 .to_string(),
         ),
     };
+    let resume_after = match job.get("resumeAfter") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| (2, "job.resumeAfter must be a string".to_string()))?
+                .to_string(),
+        ),
+    };
     let follow = job.get("follow").and_then(Value::as_bool).unwrap_or(false);
     let events = job.get("events").and_then(Value::as_bool).unwrap_or(false);
-    let json = job.get("json").and_then(Value::as_bool).unwrap_or(false);
+    let audit_only = job
+        .get("auditOnly")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let json = job.get("json").and_then(Value::as_bool).unwrap_or(false)
+        || job
+            .get("jsonLines")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
     Ok(LogsReadJob {
         lines,
         since,
+        resume_after,
         follow,
         events,
+        audit_only,
         json,
     })
 }
@@ -107,6 +129,9 @@ pub fn build_journalctl_args(id: u64, job: &LogsReadJob) -> Vec<String> {
     }
     if let Some(since) = &job.since {
         args.push(format!("--since={since}"));
+    }
+    if let Some(cursor) = &job.resume_after {
+        args.push(format!("--after-cursor={cursor}"));
     }
     if job.follow {
         args.push("-f".to_string());
@@ -157,7 +182,7 @@ fn cmd_read(id: u64, job: &LogsReadJob) -> Result<(), (i32, String)> {
     // SAFETY: `dup_fd` is a valid newly duplicated file descriptor.
     let client_file = unsafe { File::from_raw_fd(dup_fd) };
 
-    if job.events && !job.follow {
+    if job.events && !job.follow && !job.audit_only {
         let client_file2 = client_file
             .try_clone()
             .map_err(|e| (1, format!("clone client fd: {e}")))?;

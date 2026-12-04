@@ -257,8 +257,34 @@ pub enum ValueKind {
     Switch,
     /// `closure` or `open`.
     StoreMode,
+    /// Signal number (`1..=64`) or POSIX signal name (`TERM`, `SIGKILL`, ...).
+    Signal,
     /// Any string.
     Free,
+}
+
+/// Parses a POSIX signal number (`1..=64`) or name (`HUP`, `INT`, `QUIT`, `KILL`,
+/// `USR1`, `USR2`, `TERM`, case-insensitive, with optional `SIG` prefix).
+#[must_use]
+pub fn parse_signal(raw: &str) -> Option<u32> {
+    if let Some(n) = parse_number(raw) {
+        if (1..=64).contains(&n) {
+            return u32::try_from(n).ok();
+        }
+        return None;
+    }
+    let upper = raw.to_ascii_uppercase();
+    let stripped = upper.strip_prefix("SIG").unwrap_or(&upper);
+    match stripped {
+        "HUP" => Some(1),
+        "INT" => Some(2),
+        "QUIT" => Some(3),
+        "KILL" => Some(9),
+        "USR1" => Some(10),
+        "USR2" => Some(12),
+        "TERM" => Some(15),
+        _ => None,
+    }
 }
 
 /// Returns whether `raw` is acceptable for `kind`.
@@ -288,6 +314,7 @@ pub fn accepts(kind: ValueKind, raw: &str) -> bool {
         ValueKind::Phase => matches!(raw, "stopped" | "running" | "frozen" | "removed"),
         ValueKind::Switch => matches!(raw, "on" | "off"),
         ValueKind::StoreMode => matches!(raw, "closure" | "open"),
+        ValueKind::Signal => parse_signal(raw).is_some(),
         ValueKind::Free => true,
     }
 }
@@ -342,7 +369,7 @@ const fn flag_switch(long: &'static str) -> FlagDef {
     }
 }
 
-const SPEC_FLAGS: &[FlagDef] = &[
+const CONFIGURE_FLAGS: &[FlagDef] = &[
     flag_one("image", ValueKind::StorePath),
     flag_one("store", ValueKind::StoreMode),
     flag_many("root", ValueKind::StorePath),
@@ -362,6 +389,8 @@ const SPEC_FLAGS: &[FlagDef] = &[
     flag_one("group", ValueKind::Number),
     flag_one("workdir", ValueKind::Free),
     flag_many("env", ValueKind::Assign),
+    flag_switch("dry-run"),
+    flag_switch("json"),
 ];
 
 const CREATE_FLAGS: &[FlagDef] = &[
@@ -386,7 +415,12 @@ const CREATE_FLAGS: &[FlagDef] = &[
     flag_many("env", ValueKind::Assign),
     flag_one("seed", ValueKind::Path),
     flag_one("seed-export", ValueKind::ExportRef),
+    flag_one("seed-git", ValueKind::Path),
+    flag_one("spec", ValueKind::Path),
+    flag_one("profile", ValueKind::Free),
     flag_many("share", ValueKind::Grant),
+    flag_switch("dry-run"),
+    flag_switch("json"),
 ];
 
 const RUN_FLAGS: &[FlagDef] = &[
@@ -395,6 +429,10 @@ const RUN_FLAGS: &[FlagDef] = &[
     flag_switch("no-stdin"),
     flag_switch("detach"),
     flag_one("output-limit", ValueKind::Size),
+    flag_one("stdout-limit", ValueKind::Size),
+    flag_one("stderr-limit", ValueKind::Size),
+    flag_one("timeout", ValueKind::Number),
+    flag_one("shell", ValueKind::Free),
     flag_one("user", ValueKind::Number),
     flag_one("group", ValueKind::Number),
     flag_one("workdir", ValueKind::Free),
@@ -416,14 +454,14 @@ pub const COMMANDS: &[CommandDef] = &[
         words: &["configure"],
         args: &[BOX_ARG],
         rest: false,
-        flags: SPEC_FLAGS,
+        flags: CONFIGURE_FLAGS,
         sends: "configure",
     },
     CommandDef {
         words: &["fork"],
         args: &[BOX_ARG, ("name", ValueKind::Name)],
         rest: false,
-        flags: &[],
+        flags: &[flag_one("from-snapshot", ValueKind::Name)],
         sends: "fork",
     },
     CommandDef {
@@ -453,6 +491,13 @@ pub const COMMANDS: &[CommandDef] = &[
         rest: false,
         flags: &[],
         sends: "thaw",
+    },
+    CommandDef {
+        words: &["hibernate"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[flag_one("snapshot", ValueKind::Name)],
+        sends: "stop",
     },
     CommandDef {
         words: &["remove"],
@@ -498,6 +543,7 @@ pub const COMMANDS: &[CommandDef] = &[
             flag_one("lines", ValueKind::Number),
             flag_one("since", ValueKind::Free),
             flag_switch("json"),
+            flag_switch("json-lines"),
         ],
         sends: "logs",
     },
@@ -508,7 +554,10 @@ pub const COMMANDS: &[CommandDef] = &[
         flags: &[
             flag_switch("follow"),
             flag_one("since", ValueKind::Free),
+            flag_switch("audit-only"),
+            flag_one("resume-after", ValueKind::Free),
             flag_switch("json"),
+            flag_switch("json-lines"),
         ],
         sends: "events",
     },
@@ -578,7 +627,7 @@ pub const COMMANDS: &[CommandDef] = &[
         words: &["job", "kill"],
         args: &[BOX_ARG, ("job", ValueKind::Number)],
         rest: false,
-        flags: &[flag_one("signal", ValueKind::Number)],
+        flags: &[flag_one("signal", ValueKind::Signal)],
         sends: "job",
     },
     CommandDef {
@@ -617,6 +666,13 @@ pub const COMMANDS: &[CommandDef] = &[
         sends: "roots",
     },
     CommandDef {
+        words: &["store", "install"],
+        args: &[BOX_ARG, ("package", ValueKind::Free)],
+        rest: false,
+        flags: &[],
+        sends: "roots",
+    },
+    CommandDef {
         words: &["store", "remove"],
         args: &[BOX_ARG, ("remove", ValueKind::StorePath)],
         rest: false,
@@ -642,6 +698,7 @@ pub const COMMANDS: &[CommandDef] = &[
             flag_switch("write"),
             flag_switch("replace"),
             flag_switch("export"),
+            flag_switch("noexec"),
         ],
         sends: "attach",
     },
@@ -678,6 +735,24 @@ pub const COMMANDS: &[CommandDef] = &[
         args: &[BOX_ARG, ("name", ValueKind::Name)],
         rest: false,
         flags: &[],
+        sends: "export-view",
+    },
+    CommandDef {
+        words: &["export", "git-bundle"],
+        args: &[BOX_ARG, ("output", ValueKind::Path)],
+        rest: false,
+        flags: &[flag_one("ref", ValueKind::Free)],
+        sends: "exec",
+    },
+    CommandDef {
+        words: &["inspect-files"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[
+            flag_one("export", ValueKind::Name),
+            flag_one("subpath", ValueKind::Free),
+            flag_switch("json"),
+        ],
         sends: "export-view",
     },
     CommandDef {
@@ -728,6 +803,13 @@ pub const COMMANDS: &[CommandDef] = &[
         rest: false,
         flags: &[],
         sends: "cache-clear",
+    },
+    CommandDef {
+        words: &["cache", "status"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "status",
     },
 ];
 
@@ -990,5 +1072,187 @@ pub fn pick(visible: &[(u64, String)], typed: &str) -> Result<u64, CliError> {
             typed.to_string(),
             several.iter().map(u64::to_string).collect(),
         )),
+    }
+}
+
+/// Renders a concise usage summary derived directly from [`COMMANDS`].
+#[must_use]
+pub fn render_help(program: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "Usage: {program} <command> [args...] [flags...]");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Commands:");
+    for cmd in COMMANDS {
+        let name = cmd.words.join(" ");
+        let args: Vec<String> = cmd
+            .args
+            .iter()
+            .map(|(field, _)| format!("<{field}>"))
+            .collect();
+        let rest = if cmd.rest { " [-- <cmd>...]" } else { "" };
+        if args.is_empty() {
+            let _ = writeln!(out, "  {name}{rest}");
+        } else {
+            let _ = writeln!(out, "  {name} {}{rest}", args.join(" "));
+        }
+    }
+    let _ = writeln!(out, "  completions <bash|fish|zsh>");
+    out
+}
+
+/// Generates a shell completion script (`bash`, `fish`, or `zsh`) for `bin_name`
+/// derived directly from [`COMMANDS`].
+#[must_use]
+pub fn generate_completions(bin_name: &str, shell: &str) -> Option<String> {
+    use std::collections::BTreeMap;
+    use std::fmt::Write;
+
+    let mut top_words: Vec<&str> = Vec::new();
+    let mut sub_words: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut flags_by_cmd: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for cmd in COMMANDS {
+        if let Some(&first) = cmd.words.first() {
+            if !top_words.contains(&first) {
+                top_words.push(first);
+            }
+            if let Some(&second) = cmd.words.get(1) {
+                sub_words.entry(first).or_default().push(second);
+            }
+        }
+        let key = cmd.words.join(" ");
+        let flags: Vec<String> = cmd.flags.iter().map(|f| format!("--{}", f.long)).collect();
+        flags_by_cmd.insert(key, flags);
+    }
+    top_words.push("completions");
+    sub_words.insert("completions", vec!["bash", "fish", "zsh"]);
+
+    let fn_name = bin_name.replace(['-', ' '], "_");
+    let mut out = String::new();
+
+    match shell {
+        "bash" => {
+            let _ = writeln!(out, "_{fn_name}() {{");
+            let _ = writeln!(out, "  local cur prev cmd sub");
+            let _ = writeln!(out, "  COMPREPLY=()");
+            let _ = writeln!(out, "  cur=\"${{COMP_WORDS[COMP_CWORD]}}\"");
+            let _ = writeln!(out, "  cmd=\"${{COMP_WORDS[1]:-}}\"");
+            let _ = writeln!(out, "  sub=\"${{COMP_WORDS[2]:-}}\"");
+            let _ = writeln!(out, "  if [[ $COMP_CWORD -eq 1 ]]; then");
+            let _ = writeln!(
+                out,
+                "    COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") )",
+                top_words.join(" ")
+            );
+            let _ = writeln!(out, "    return 0");
+            let _ = writeln!(out, "  fi");
+            let _ = writeln!(out, "  if [[ $COMP_CWORD -eq 2 ]]; then");
+            let _ = writeln!(out, "    case \"$cmd\" in");
+            for (first, subs) in &sub_words {
+                let _ = writeln!(
+                    out,
+                    "      {first}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+                    subs.join(" ")
+                );
+            }
+            let _ = writeln!(out, "    esac");
+            let _ = writeln!(out, "  fi");
+            let _ = writeln!(out, "  if [[ \"$cur\" == -* ]]; then");
+            let _ = writeln!(out, "    case \"$cmd $sub\" in");
+            for (key, flags) in &flags_by_cmd {
+                if key.contains(' ') && !flags.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "      \"{key}\") COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+                        flags.join(" ")
+                    );
+                }
+            }
+            let _ = writeln!(out, "    esac");
+            let _ = writeln!(out, "    case \"$cmd\" in");
+            for (key, flags) in &flags_by_cmd {
+                if !key.contains(' ') && !flags.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "      {key}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+                        flags.join(" ")
+                    );
+                }
+            }
+            let _ = writeln!(out, "    esac");
+            let _ = writeln!(out, "  fi");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "complete -F _{fn_name} {bin_name}");
+            Some(out)
+        }
+        "fish" => {
+            let _ = writeln!(out, "# Fish completions for {bin_name}");
+            for top in &top_words {
+                let _ = writeln!(
+                    out,
+                    "complete -c {bin_name} -n '__fish_use_subcommand' -a '{top}'"
+                );
+            }
+            for (first, subs) in &sub_words {
+                for sub in subs {
+                    let _ = writeln!(
+                        out,
+                        "complete -c {bin_name} -n '__fish_seen_subcommand_from {first}' -a '{sub}'"
+                    );
+                }
+            }
+            for cmd in COMMANDS {
+                let cond = if let Some(&second) = cmd.words.get(1) {
+                    format!(
+                        "__fish_seen_subcommand_from {}; and __fish_seen_subcommand_from {second}",
+                        cmd.words[0]
+                    )
+                } else {
+                    format!("__fish_seen_subcommand_from {}", cmd.words[0])
+                };
+                for flag in cmd.flags {
+                    let req = if flag.value.is_some() { " -r" } else { "" };
+                    let _ = writeln!(
+                        out,
+                        "complete -c {bin_name} -n '{cond}' -l '{}'{req}",
+                        flag.long
+                    );
+                }
+            }
+            Some(out)
+        }
+        "zsh" => {
+            let _ = writeln!(out, "#compdef {bin_name}");
+            let _ = writeln!(out, "_{fn_name}() {{");
+            let _ = writeln!(out, "  local -a commands");
+            let _ = writeln!(out, "  commands=(");
+            for top in &top_words {
+                let _ = writeln!(out, "    '{top}:{top} command'");
+            }
+            let _ = writeln!(out, "  )");
+            let _ = writeln!(out, "  if (( CURRENT == 2 )); then");
+            let _ = writeln!(out, "    _describe 'command' commands");
+            let _ = writeln!(out, "    return");
+            let _ = writeln!(out, "  fi");
+            let _ = writeln!(out, "  case \"$words[2]\" in");
+            for (first, subs) in &sub_words {
+                let _ = writeln!(
+                    out,
+                    "    {first}) compadd -- {} ;;",
+                    subs.join(" ")
+                );
+            }
+            for (key, flags) in &flags_by_cmd {
+                if !key.contains(' ') && !flags.is_empty() {
+                    let _ = writeln!(out, "    {key}) compadd -- {} ;;", flags.join(" "));
+                }
+            }
+            let _ = writeln!(out, "  esac");
+            let _ = writeln!(out, "}}");
+            let _ = writeln!(out, "compdef _{fn_name} {bin_name}");
+            Some(out)
+        }
+        _ => None,
     }
 }

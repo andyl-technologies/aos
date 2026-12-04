@@ -80,6 +80,8 @@ aos-advisory = { workspace = true }
 aos-release-format = { workspace = true }
 aos-image-finalizer = { workspace = true }
 aos-closure-analysis = { workspace = true }
+aos-sandbox = { workspace = true }
+aos-sandbox-core = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 anyhow = { workspace = true }
