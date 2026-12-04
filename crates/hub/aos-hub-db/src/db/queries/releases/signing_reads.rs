@@ -29,25 +29,30 @@ impl Database {
         &self,
         sealer: &dyn aos_hub_model::auth::seal::SecretSealer,
     ) -> Result<(ed25519_dalek::SigningKey, String)> {
-        let seed: [u8; 32] = match self.instance_config_get(Self::DRAFT_SIGNING_KEY).await? {
-            Some(sealed) => {
-                let seed_hex = sealer
-                    .unseal(&sealed)
-                    .context("unsealing the draft-signing key")?;
-                hex::decode(seed_hex.trim())
-                    .context("decoding the draft-signing key seed")?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("draft-signing key seed is not 32 bytes"))?
-            }
+        let sealed = match self.instance_config_get(Self::DRAFT_SIGNING_KEY).await? {
+            Some(existing) => existing,
             None => {
                 use rand::Rng as _;
-                let seed: [u8; 32] = rand::rng().random();
-                let sealed = sealer.seal(&hex::encode(seed))?;
-                self.instance_config_set(Self::DRAFT_SIGNING_KEY, &sealed)
+                let candidate_seed: [u8; 32] = rand::rng().random();
+                let candidate_sealed = sealer.seal(&hex::encode(candidate_seed))?;
+                // First writer wins; concurrent first-use callers re-read the
+                // single persisted row instead of overwriting one another.
+                self.instance_config_set_if_absent(Self::DRAFT_SIGNING_KEY, &candidate_sealed)
                     .await?;
-                seed
+                self.instance_config_get(Self::DRAFT_SIGNING_KEY)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("draft-signing key missing after atomic initialization")
+                    })?
             }
         };
+        let seed_hex = sealer
+            .unseal(&sealed)
+            .context("unsealing the draft-signing key")?;
+        let seed: [u8; 32] = hex::decode(seed_hex.trim())
+            .context("decoding the draft-signing key seed")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("draft-signing key seed is not 32 bytes"))?;
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
         let public_line = aos_registry_format::sshsig::trusted_key_line(
             "aos-hub-draft",

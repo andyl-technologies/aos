@@ -103,7 +103,7 @@ pub(super) struct SurfaceCredentials {
     /// Static-origin transport credentials.
     pub(super) auth: aos_nix_cache::backend::AuthOptions,
     /// Optional Hub direct-upload policy/journal overrides.
-    pub(super) direct_upload: crate::cli::HubDirectUploadArgs,
+    pub(super) direct_upload: crate::cli::DirectUploadArgs,
 }
 
 /// One Ed25519 signer key with its pinned provider identity.

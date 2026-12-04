@@ -332,6 +332,70 @@ impl Database {
         Ok(updated == 1)
     }
 
+    /// Lists all live `invitations` rows carrying a sealed `secret_enc`.
+    ///
+    /// Only unaccepted, uncancelled, unexpired invitations are returned,
+    /// ordered by `id`, matching [`Database::recoverable_invitation_sealed_secret`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn list_sealed_invitation_secrets(&self) -> Result<Vec<(i64, String)>> {
+        let now = unix_now();
+        let rows = self
+            .backend
+            .query(
+                "SELECT id, secret_enc
+                 FROM invitations
+                 WHERE accepted_at IS NULL
+                   AND cancelled_at IS NULL
+                   AND expires_at > ?1
+                   AND secret_enc IS NOT NULL
+                 ORDER BY id",
+                &vals![now],
+            )
+            .await
+            .context("listing sealed invitation secrets")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(out)
+    }
+
+    /// Atomically updates one live `invitations.secret_enc` row guarded by its
+    /// expected ciphertext and live state.
+    ///
+    /// Returns `Ok(true)` when updated or `Ok(false)` if the invitation was
+    /// accepted, cancelled, expired, pruned, or updated concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn reseal_invitation_secret(
+        &self,
+        invitation_id: i64,
+        expected_sealed: &str,
+        new_sealed: &str,
+    ) -> Result<bool> {
+        let now = unix_now();
+        let updated = self
+            .backend
+            .execute(
+                "UPDATE invitations
+                 SET secret_enc = ?1
+                 WHERE id = ?2
+                   AND secret_enc = ?3
+                   AND accepted_at IS NULL
+                   AND cancelled_at IS NULL
+                   AND expires_at > ?4",
+                &vals![new_sealed, invitation_id, expected_sealed, now],
+            )
+            .await
+            .context("updating re-sealed invitation secret")?;
+        Ok(updated == 1)
+    }
+
     /// Record an in-flight OIDC authorization-code request.
     ///
     /// Stores the opaque `state`, the verifier configuration, the `nonce` the

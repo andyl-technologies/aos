@@ -690,6 +690,44 @@ async fn draft_signing_key_is_generated_once_and_persists() {
 }
 
 #[tokio::test]
+async fn concurrent_draft_signing_key_init_returns_single_persisted_key() {
+    use std::sync::Arc;
+
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let sealer: Arc<dyn aos_hub_model::auth::seal::SecretSealer> =
+        Arc::from(aos_hub_model::auth::seal::dev_sealer());
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let db = Arc::clone(&db);
+        let sealer = Arc::clone(&sealer);
+        handles.push(tokio::spawn(async move {
+            db.get_or_create_draft_signing_key(sealer.as_ref())
+                .await
+                .unwrap()
+        }));
+    }
+
+    let mut results = Vec::new();
+    for handle in handles {
+        results.push(handle.await.unwrap());
+    }
+    let (first_key, first_line) = &results[0];
+    for (key, line) in &results[1..] {
+        assert_eq!(key.to_bytes(), first_key.to_bytes());
+        assert_eq!(line, first_line);
+    }
+
+    // Re-reading agrees with the winning key.
+    let (persisted_key, persisted_line) = db
+        .get_or_create_draft_signing_key(sealer.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(persisted_key.to_bytes(), first_key.to_bytes());
+    assert_eq!(persisted_line, *first_line);
+}
+
+#[tokio::test]
 async fn close_reopen_preserves_draft_auto_merge() {
     let db = Database::open_in_memory().await.unwrap();
     db.create_git_changeset(

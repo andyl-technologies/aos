@@ -83,6 +83,10 @@ async fn restore_sqlite_inner(
     budget.check()?;
 
     if destination_sqlite.exists() {
+        tracing::error!(
+            destination = %destination_sqlite.display(),
+            "refusing SQLite snapshot restore over existing destination file"
+        );
         return Err(SnapshotError::Output);
     }
     let parent = destination_sqlite
@@ -90,6 +94,10 @@ async fn restore_sqlite_inner(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     if !parent.is_dir() {
+        tracing::error!(
+            parent = %parent.display(),
+            "SQLite snapshot restore destination parent is not an existing directory"
+        );
         return Err(SnapshotError::Output);
     }
 
@@ -162,8 +170,20 @@ async fn restore_sqlite_inner(
         Ok(())
     })
     .await
-    .map_err(|_| SnapshotError::Output)?
-    .map_err(|_| SnapshotError::Output)?;
+    .map_err(|error| {
+        tracing::error!(
+            error = %error,
+            "SQLite snapshot restore finalization task panicked or was cancelled"
+        );
+        SnapshotError::Output
+    })?
+    .map_err(|error| {
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "SQLite snapshot restore verification, commit, or publication failed"
+        );
+        SnapshotError::Output
+    })?;
 
     cleanup.disarm();
 
@@ -212,12 +232,25 @@ pub async fn restore_postgres(
     let temp_dir = tempfile::Builder::new()
         .prefix("aos-hub-pg-restore-")
         .tempdir()
-        .map_err(|_| SnapshotError::Output)?;
+        .map_err(|error| {
+            tracing::error!(
+                error = %error,
+                "failed to create temporary staging directory for PostgreSQL snapshot restore"
+            );
+            SnapshotError::Output
+        })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| SnapshotError::Output)?;
+        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                tracing::error!(
+                    error = %error,
+                    "failed to set 0700 permissions on PostgreSQL snapshot restore staging directory"
+                );
+                SnapshotError::Output
+            },
+        )?;
     }
     let staged_sqlite = temp_dir.path().join("verified.sqlite");
     let sqlite_report =
@@ -242,15 +275,33 @@ pub async fn restore_postgres(
             topological_table_order(&connection, &retained_tables)
         })
         .await
-        .map_err(|_| SnapshotError::Output)?
-        .map_err(|_| SnapshotError::Verification)?;
+        .map_err(|error| {
+            tracing::error!(
+                error = %error,
+                "PostgreSQL snapshot restore table-ordering task failed"
+            );
+            SnapshotError::Output
+        })?
+        .map_err(|error| {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "PostgreSQL snapshot restore topological table ordering failed"
+            );
+            SnapshotError::Verification
+        })?;
 
     let restored_rows = tokio::select! {
         result = aos_hub_db::backend::postgres_snapshot::restore_postgres_from_verified_sqlite(
             &url,
             &staged_sqlite,
             &ordered_tables,
-        ) => result.map_err(|_| SnapshotError::Output)?,
+        ) => result.map_err(|error| {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "PostgreSQL snapshot restore failed while writing to target database"
+            );
+            SnapshotError::Output
+        })?,
         _ = budget.stopped() => return Err(SnapshotError::Cancelled),
     };
     drop(url);

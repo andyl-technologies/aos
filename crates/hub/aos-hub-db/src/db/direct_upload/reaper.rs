@@ -101,6 +101,161 @@ impl Database {
             .collect()
     }
 
+    /// Atomically fences one expired non-terminal `direct_upload_sessions` row
+    /// into a non-terminal abort state (`abort_pending` or retained
+    /// `abort_unknown`) and advances `resource_version` before any external
+    /// provider cleanup hook executes.
+    ///
+    /// Once this claim commits, no concurrent commit can succeed against the
+    /// session. If a subsequent provider cleanup hook fails, the row remains
+    /// non-terminal and retryable on later sweeps.
+    ///
+    /// Returns `Ok(Some(claimed))` with the updated state and incremented
+    /// `resource_version` when this call won the CAS fence, or `Ok(None)` if a
+    /// concurrent commit, abort, or sibling reaper already modified the row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds or an unrecoverable database
+    /// failure while the row remains overdue and unmodified.
+    pub async fn claim_expired_direct_upload_session_for_abort(
+        &self,
+        candidate: &ExpiredDirectUploadSession,
+        cutoff: i64,
+        now: i64,
+    ) -> Result<Option<ExpiredDirectUploadSession>> {
+        ensure!(
+            cutoff > 0 && now > 0 && now >= cutoff && candidate.expires_at <= cutoff,
+            "direct upload reap timestamp or cutoff is invalid"
+        );
+        let next_version = candidate
+            .resource_version
+            .checked_add(1)
+            .filter(|_| candidate.resource_version > 0)
+            .context("direct upload reap resource version is invalid")?;
+
+        let mut statements = Vec::new();
+        let (next_state, abort_operation_id) = match &candidate.existing_abort_operation_id {
+            Some(existing_op_id) => {
+                // Already in `abort_pending` or `abort_unknown` (e.g., retry
+                // after an earlier hook failure). Bump `resource_version` as a
+                // CAS fence without downgrading `abort_unknown`.
+                statements.push(
+                    Statement::new(
+                        "UPDATE direct_upload_sessions
+                         SET updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
+                             resource_version = resource_version + 1
+                         WHERE deployment_id = ?1 AND session_id = ?2
+                           AND resource_version = ?3
+                           AND state IN ('abort_pending', 'abort_unknown')
+                           AND expires_at <= ?5",
+                        vals![
+                            &candidate.deployment_id,
+                            &candidate.session_id,
+                            candidate.resource_version,
+                            now,
+                            cutoff
+                        ],
+                    )
+                    .expecting(1),
+                );
+                (candidate.state.clone(), existing_op_id.clone())
+            }
+            None => {
+                let operation_id = digest(&(
+                    "aos-direct-upload-reaper-abort-v1",
+                    &candidate.deployment_id,
+                    &candidate.session_id,
+                    candidate.resource_version,
+                ))?;
+                let intent = DirectAbortRequest {
+                    session: DirectSessionRef {
+                        session_id: candidate.session_id.clone(),
+                        logical_fingerprint: candidate.logical_fingerprint.clone(),
+                    },
+                    operation_id: operation_id.clone(),
+                    expected_resource_version: WireInteger::new(u64::try_from(
+                        candidate.resource_version,
+                    )?),
+                };
+                statements.push(
+                    Statement::new(
+                        "INSERT INTO direct_upload_abort_intents
+                         (deployment_id, session_id, operation_id, expected_resource_version,
+                          intent_digest, intent_json, admitted_at, terminal_receipt_digest,
+                          settled_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)",
+                        vals![
+                            &candidate.deployment_id,
+                            &candidate.session_id,
+                            &operation_id,
+                            candidate.resource_version,
+                            digest(&intent)?,
+                            canonical(&intent)?,
+                            now
+                        ],
+                    )
+                    .expecting(1),
+                );
+                statements.push(
+                    Statement::new(
+                        "UPDATE direct_upload_sessions
+                         SET state = 'abort_pending',
+                             updated_at = CASE WHEN ?4 >= created_at THEN ?4 ELSE created_at END,
+                             resource_version = resource_version + 1
+                         WHERE deployment_id = ?1 AND session_id = ?2
+                           AND resource_version = ?3
+                           AND state IN ('admitted', 'staged_verified')
+                           AND expires_at <= ?5",
+                        vals![
+                            &candidate.deployment_id,
+                            &candidate.session_id,
+                            candidate.resource_version,
+                            now,
+                            cutoff
+                        ],
+                    )
+                    .expecting(1),
+                );
+                ("abort_pending".to_owned(), operation_id)
+            }
+        };
+
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => {
+                let mut claimed = candidate.clone();
+                claimed.state = next_state;
+                claimed.resource_version = next_version;
+                claimed.existing_abort_operation_id = Some(abort_operation_id);
+                Ok(Some(claimed))
+            }
+            Err(error) => {
+                let still_same_due = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM direct_upload_sessions
+                         WHERE deployment_id = ?1 AND session_id = ?2
+                           AND resource_version = ?3
+                           AND state NOT IN ('committed', 'aborted')
+                           AND expires_at <= ?4",
+                        &vals![
+                            &candidate.deployment_id,
+                            &candidate.session_id,
+                            candidate.resource_version,
+                            cutoff
+                        ],
+                    )
+                    .await?
+                    .is_some();
+                if still_same_due {
+                    Err(error).context("claiming expired direct upload session for abort")
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
     /// Atomically transitions one expired non-terminal `direct_upload_sessions`
     /// row to `aborted` and releases its held cache write slot, OCI upload
     /// claims, and reserved organization quota inside one checked batch.

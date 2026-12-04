@@ -13,12 +13,17 @@
 //! - expired non-terminal `native_direct_uploads` (whose journal
 //!   `original.expires_at <= now - grace`).
 //!
-//! Optional provider/broker abort hooks run best-effort before logical
-//! settlement; hook failures are counted without wedging logical slot and quota
-//! reclamation, because provider bucket lifecycle policies independently clean
-//! up orphaned multipart uploads.
+//! When a provider/broker cleanup hook is attached, the reaper first fences
+//! each overdue row into a non-terminal abort state (`abort_pending` or
+//! `aborting`) via a SQL CAS before invoking external cleanup so a concurrent
+//! commit can never lose its staged bytes. If the hook fails, the error is
+//! logged and the row remains in its non-terminal abort state so subsequent
+//! sweeps retry cleanup rather than prematurely marking it terminally
+//! `aborted`. [`DirectUploadReaper`] retains its scan cursor across sweeps so
+//! expired rows beyond the first `page_size * max_pages` active entries are
+//! never permanently starved.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Result};
 use aos_hub_db::db::{
@@ -102,16 +107,30 @@ pub struct DirectUploadReapReport {
     pub has_more: bool,
 }
 
-/// Optional best-effort cleanup hook invoked before logical reaping.
+/// Persistent scan cursor carried across bounded reaper sweeps so expired
+/// rows beyond `page_size * max_pages` active entries are never starved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectUploadReapCursor {
+    /// Last inspected `direct_upload_sessions.expires_at` boundary.
+    pub direct_after_expires_at: i64,
+    /// Last inspected `direct_upload_sessions.session_id` boundary.
+    pub direct_after_session_id: String,
+    /// Last inspected `native_direct_uploads.session_id` boundary.
+    pub native_after_session_id: String,
+}
+
+/// Optional provider/broker cleanup hook invoked after claiming an overdue row
+/// into a non-terminal abort state and before finalizing terminal `aborted`.
 ///
-/// Deployments may supply a hook to notify a Worker broker or attempt provider
-/// multipart abort before the Hub releases logical SQL reservations. Hook
-/// errors are recorded in [`DirectUploadReapReport::hook_failures`] and do not
-/// block logical reclamation, since bucket lifecycle rules reap orphaned
-/// provider multipart state independently.
+/// Deployments may supply a hook to notify a Worker broker or abort provider
+/// multipart state before the Hub releases logical SQL reservations. Hook
+/// errors are logged and recorded in [`DirectUploadReapReport::hook_failures`],
+/// leaving the session in its non-terminal abort state (`abort_pending` or
+/// `aborting`) so subsequent sweeps retry cleanup.
 #[async_trait]
 pub trait DirectUploadReapHook: Send + Sync {
-    /// Attempts best-effort cleanup for one overdue `direct_upload_sessions` row.
+    /// Attempts provider or broker cleanup for one claimed overdue
+    /// `direct_upload_sessions` row.
     ///
     /// # Errors
     ///
@@ -122,7 +141,8 @@ pub trait DirectUploadReapHook: Send + Sync {
         now: i64,
     ) -> Result<()>;
 
-    /// Attempts best-effort cleanup for one overdue `native_direct_uploads` row.
+    /// Attempts provider cleanup for one claimed overdue
+    /// `native_direct_uploads` row.
     ///
     /// # Errors
     ///
@@ -134,11 +154,17 @@ pub trait DirectUploadReapHook: Send + Sync {
     ) -> Result<()>;
 }
 
-/// Stateful wrapper around [`reap_expired_direct_uploads`] for background tasks.
+/// Stateful wrapper around [`reap_expired_direct_uploads_with_cursor`] for
+/// background tasks.
+///
+/// Retains a [`DirectUploadReapCursor`] across [`DirectUploadReaper::reap`]
+/// calls so bounded sweeps traverse the entire keyspace in round-robin order
+/// without starving overdue rows behind long-lived active uploads.
 pub struct DirectUploadReaper {
     db: Arc<Database>,
     config: DirectUploadReapConfig,
     hook: Option<Arc<dyn DirectUploadReapHook>>,
+    cursor: Mutex<DirectUploadReapCursor>,
 }
 
 impl DirectUploadReaper {
@@ -150,6 +176,7 @@ impl DirectUploadReaper {
             db,
             config: DirectUploadReapConfig::default(),
             hook: None,
+            cursor: Mutex::new(DirectUploadReapCursor::default()),
         }
     }
 
@@ -160,29 +187,74 @@ impl DirectUploadReaper {
         self
     }
 
-    /// Attaches an optional best-effort provider or broker cleanup hook.
+    /// Attaches an optional provider or broker cleanup hook.
     #[must_use]
     pub fn with_hook(mut self, hook: Arc<dyn DirectUploadReapHook>) -> Self {
         self.hook = Some(hook);
         self
     }
 
-    /// Executes one bounded reap sweep at Unix timestamp `now`.
+    /// Executes one bounded reap sweep at Unix timestamp `now`, advancing the
+    /// retained cursor across sweeps.
     ///
     /// # Errors
     ///
     /// Returns an error if `now` or the configuration is invalid, or if listing
     /// candidate pages from the database fails.
     pub async fn reap(&self, now: i64) -> Result<DirectUploadReapReport> {
-        reap_expired_direct_uploads(&self.db, now, self.config, self.hook.as_deref()).await
+        let mut cursor = self
+            .cursor
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let report = reap_expired_direct_uploads_with_cursor(
+            &self.db,
+            now,
+            self.config,
+            self.hook.as_deref(),
+            &mut cursor,
+        )
+        .await?;
+        if let Ok(mut guard) = self.cursor.lock() {
+            *guard = cursor;
+        }
+        Ok(report)
     }
 }
 
 /// Reaps one bounded sweep of expired non-terminal `direct_upload_sessions`
-/// and `native_direct_uploads` rows at Unix timestamp `now`.
+/// and `native_direct_uploads` rows at Unix timestamp `now`, starting from the
+/// beginning of each table.
+///
+/// For recurring background tasks, prefer [`DirectUploadReaper`] or
+/// [`reap_expired_direct_uploads_with_cursor`] so the scan cursor advances
+/// across sweeps and cannot starve overdue rows past `page_size * max_pages`.
+///
+/// # Errors
+///
+/// Returns an error for an invalid timestamp, invalid [`DirectUploadReapConfig`],
+/// or a database error while listing candidate pages. Per-session settlement
+/// failures are logged and counted in [`DirectUploadReapReport`] so one bad row
+/// cannot stall the rest of the page.
+pub async fn reap_expired_direct_uploads(
+    db: &Database,
+    now: i64,
+    config: DirectUploadReapConfig,
+    hook: Option<&dyn DirectUploadReapHook>,
+) -> Result<DirectUploadReapReport> {
+    let mut cursor = DirectUploadReapCursor::default();
+    reap_expired_direct_uploads_with_cursor(db, now, config, hook, &mut cursor).await
+}
+
+/// Reaps one bounded sweep of expired non-terminal `direct_upload_sessions`
+/// and `native_direct_uploads` rows at Unix timestamp `now`, resuming from and
+/// updating `cursor`.
 ///
 /// Eligible rows must satisfy `expires_at <= now - config.safety_grace_seconds`.
-/// Each row is transitioned to `aborted` atomically alongside its held
+/// When `hook` is supplied, each overdue row is first fenced into a
+/// non-terminal abort state via SQL CAS before invoking the hook; hook failures
+/// leave the row non-terminal for retry on later sweeps. When `hook` is `None`,
+/// each row transitions directly to `aborted` alongside its held
 /// `cache_write_tickets` slot, `oci_upload_sessions` / `oci_blob_claims`, and
 /// reserved `org_usage` quota inside a checked SQL batch.
 ///
@@ -190,13 +262,14 @@ impl DirectUploadReaper {
 ///
 /// Returns an error for an invalid timestamp, invalid [`DirectUploadReapConfig`],
 /// or a database error while listing candidate pages. Per-session settlement
-/// failures are counted in [`DirectUploadReapReport`] so one bad row cannot
-/// stall the rest of the page.
-pub async fn reap_expired_direct_uploads(
+/// failures are logged and counted in [`DirectUploadReapReport`] so one bad row
+/// cannot stall the rest of the page.
+pub async fn reap_expired_direct_uploads_with_cursor(
     db: &Database,
     now: i64,
     config: DirectUploadReapConfig,
     hook: Option<&dyn DirectUploadReapHook>,
+    cursor: &mut DirectUploadReapCursor,
 ) -> Result<DirectUploadReapReport> {
     config.validate()?;
     ensure!(now > 0, "direct upload reap timestamp must be positive");
@@ -208,10 +281,14 @@ pub async fn reap_expired_direct_uploads(
     let mut report = DirectUploadReapReport::default();
 
     // 1. Bounded cursor sweep over expired `direct_upload_sessions`.
-    let mut after_expires_at = 0_i64;
-    let mut after_session_id = String::new();
+    let mut after_expires_at = cursor.direct_after_expires_at;
+    let mut after_session_id = cursor.direct_after_session_id.clone();
+    let direct_started_at_beginning = after_expires_at == 0 && after_session_id.is_empty();
+    let mut direct_wrapped = false;
+    let mut direct_exhausted = false;
+
     for page_index in 0..config.max_pages {
-        let page = db
+        let mut page = db
             .list_expired_direct_upload_sessions(
                 cutoff,
                 after_expires_at,
@@ -219,39 +296,89 @@ pub async fn reap_expired_direct_uploads(
                 config.page_size,
             )
             .await?;
+        if page.is_empty() && !direct_started_at_beginning && !direct_wrapped {
+            after_expires_at = 0;
+            after_session_id.clear();
+            direct_wrapped = true;
+            page = db
+                .list_expired_direct_upload_sessions(
+                    cutoff,
+                    after_expires_at,
+                    &after_session_id,
+                    config.page_size,
+                )
+                .await?;
+        }
         let page_len = page.len();
         if page.is_empty() {
+            direct_exhausted = true;
             break;
         }
         for candidate in &page {
             report.direct_sessions_scanned = report.direct_sessions_scanned.saturating_add(1);
-            if let Some(hook) = hook {
-                if hook
-                    .on_expired_direct_session(candidate, now)
+            after_expires_at = candidate.expires_at;
+            after_session_id.clone_from(&candidate.session_id);
+
+            let settled = if let Some(hook) = hook {
+                let claimed = match db
+                    .claim_expired_direct_upload_session_for_abort(candidate, cutoff, now)
                     .await
-                    .is_err()
                 {
+                    Ok(Some(claimed)) => claimed,
+                    Ok(None) => {
+                        report.direct_sessions_raced =
+                            report.direct_sessions_raced.saturating_add(1);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            deployment_id = %candidate.deployment_id,
+                            session_id = %candidate.session_id,
+                            error = %format!("{error:#}"),
+                            "failed to claim expired direct upload session for abort"
+                        );
+                        report.direct_sessions_failed =
+                            report.direct_sessions_failed.saturating_add(1);
+                        continue;
+                    }
+                };
+                if let Err(error) = hook.on_expired_direct_session(&claimed, now).await {
+                    tracing::warn!(
+                        deployment_id = %claimed.deployment_id,
+                        session_id = %claimed.session_id,
+                        error = %format!("{error:#}"),
+                        "direct upload cleanup hook failed; retaining non-terminal abort state for retry"
+                    );
                     report.hook_failures = report.hook_failures.saturating_add(1);
+                    continue;
                 }
-            }
-            match db
-                .reap_expired_direct_upload_session(candidate, cutoff, now)
-                .await
-            {
+                db.reap_expired_direct_upload_session(&claimed, cutoff, now)
+                    .await
+            } else {
+                db.reap_expired_direct_upload_session(candidate, cutoff, now)
+                    .await
+            };
+
+            match settled {
                 Ok(true) => {
                     report.direct_sessions_reaped = report.direct_sessions_reaped.saturating_add(1);
                 }
                 Ok(false) => {
                     report.direct_sessions_raced = report.direct_sessions_raced.saturating_add(1);
                 }
-                Err(_) => {
+                Err(error) => {
+                    tracing::warn!(
+                        deployment_id = %candidate.deployment_id,
+                        session_id = %candidate.session_id,
+                        error = %format!("{error:#}"),
+                        "failed to finalize expired direct upload session reap"
+                    );
                     report.direct_sessions_failed = report.direct_sessions_failed.saturating_add(1);
                 }
             }
-            after_expires_at = candidate.expires_at;
-            after_session_id.clone_from(&candidate.session_id);
         }
         if page_len < config.page_size as usize {
+            direct_exhausted = true;
             break;
         }
         if page_index + 1 == config.max_pages {
@@ -259,14 +386,34 @@ pub async fn reap_expired_direct_uploads(
         }
     }
 
+    if direct_exhausted {
+        cursor.direct_after_expires_at = 0;
+        cursor.direct_after_session_id.clear();
+    } else {
+        cursor.direct_after_expires_at = after_expires_at;
+        cursor.direct_after_session_id = after_session_id;
+    }
+
     // 2. Bounded cursor sweep over non-terminal `native_direct_uploads`.
-    let mut after_native_id = String::new();
+    let mut after_native_id = cursor.native_after_session_id.clone();
+    let native_started_at_beginning = after_native_id.is_empty();
+    let mut native_wrapped = false;
+    let mut native_exhausted = false;
+
     for page_index in 0..config.max_pages {
-        let page = db
+        let mut page = db
             .list_non_terminal_native_direct_uploads(&after_native_id, config.page_size)
             .await?;
+        if page.is_empty() && !native_started_at_beginning && !native_wrapped {
+            after_native_id.clear();
+            native_wrapped = true;
+            page = db
+                .list_non_terminal_native_direct_uploads(&after_native_id, config.page_size)
+                .await?;
+        }
         let page_len = page.len();
         if page.is_empty() {
+            native_exhausted = true;
             break;
         }
         for candidate in &page {
@@ -279,32 +426,81 @@ pub async fn reap_expired_direct_uploads(
             if meta.expires_at > cutoff {
                 continue;
             }
-            if let Some(hook) = hook {
-                if hook.on_expired_native_upload(candidate, now).await.is_err() {
+
+            let settled = if let Some(hook) = hook {
+                let claimed = match db
+                    .claim_expired_native_direct_upload_for_abort(candidate)
+                    .await
+                {
+                    Ok(Some(claimed)) => claimed,
+                    Ok(None) => {
+                        report.native_uploads_raced = report.native_uploads_raced.saturating_add(1);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            deployment_id = %candidate.deployment_id,
+                            session_id = %candidate.session_id,
+                            error = %format!("{error:#}"),
+                            "failed to claim expired native direct upload for abort"
+                        );
+                        report.native_uploads_failed =
+                            report.native_uploads_failed.saturating_add(1);
+                        continue;
+                    }
+                };
+                if let Err(error) = hook.on_expired_native_upload(&claimed, now).await {
+                    tracing::warn!(
+                        deployment_id = %claimed.deployment_id,
+                        session_id = %claimed.session_id,
+                        error = %format!("{error:#}"),
+                        "native direct upload cleanup hook failed; retaining non-terminal abort state for retry"
+                    );
                     report.hook_failures = report.hook_failures.saturating_add(1);
+                    continue;
                 }
-            }
-            match db
-                .reap_expired_native_direct_upload(candidate, meta.cache_ticket_id.as_deref(), now)
+                db.reap_expired_native_direct_upload(&claimed, meta.cache_ticket_id.as_deref(), now)
+                    .await
+            } else {
+                db.reap_expired_native_direct_upload(
+                    candidate,
+                    meta.cache_ticket_id.as_deref(),
+                    now,
+                )
                 .await
-            {
+            };
+
+            match settled {
                 Ok(true) => {
                     report.native_uploads_reaped = report.native_uploads_reaped.saturating_add(1);
                 }
                 Ok(false) => {
                     report.native_uploads_raced = report.native_uploads_raced.saturating_add(1);
                 }
-                Err(_) => {
+                Err(error) => {
+                    tracing::warn!(
+                        deployment_id = %candidate.deployment_id,
+                        session_id = %candidate.session_id,
+                        error = %format!("{error:#}"),
+                        "failed to finalize expired native direct upload reap"
+                    );
                     report.native_uploads_failed = report.native_uploads_failed.saturating_add(1);
                 }
             }
         }
         if page_len < config.page_size as usize {
+            native_exhausted = true;
             break;
         }
         if page_index + 1 == config.max_pages {
             report.has_more = true;
         }
+    }
+
+    if native_exhausted {
+        cursor.native_after_session_id.clear();
+    } else {
+        cursor.native_after_session_id = after_native_id;
     }
 
     Ok(report)
@@ -334,7 +530,7 @@ fn parse_native_journal_metadata(state_json: &str) -> Option<NativeJournalMetada
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use aos_hub_db::db::{
         BeginDirectOciUpload, DirectSqlOwner, NewSurfacePlacementSpec, OrgQuota, SurfaceTarget,
@@ -352,18 +548,23 @@ mod tests {
     struct RecordingHook {
         direct_calls: AtomicU64,
         native_calls: AtomicU64,
-        fail: bool,
+        fail: AtomicBool,
     }
 
     #[async_trait]
     impl DirectUploadReapHook for RecordingHook {
         async fn on_expired_direct_session(
             &self,
-            _session: &ExpiredDirectUploadSession,
+            session: &ExpiredDirectUploadSession,
             _now: i64,
         ) -> Result<()> {
+            assert!(
+                matches!(session.state.as_str(), "abort_pending" | "abort_unknown"),
+                "hook must only run after SQL CAS fenced session into non-terminal abort state, got {}",
+                session.state
+            );
             self.direct_calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
+            if self.fail.load(Ordering::SeqCst) {
                 anyhow::bail!("simulated provider abort failure");
             }
             Ok(())
@@ -371,11 +572,16 @@ mod tests {
 
         async fn on_expired_native_upload(
             &self,
-            _upload: &NativeDirectUploadRecord,
+            upload: &NativeDirectUploadRecord,
             _now: i64,
         ) -> Result<()> {
+            assert!(
+                matches!(upload.state.as_str(), "aborting" | "blocked_unknown"),
+                "hook must only run after SQL CAS fenced native upload into non-terminal abort state, got {}",
+                upload.state
+            );
             self.native_calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
+            if self.fail.load(Ordering::SeqCst) {
                 anyhow::bail!("simulated native abort failure");
             }
             Ok(())
@@ -516,21 +722,42 @@ mod tests {
         assert_eq!(report.direct_sessions_scanned, 0);
         assert_eq!(report.direct_sessions_reaped, 0);
 
-        // Once past expires_at + grace (now = 400 -> cutoff = 100), the reaper
-        // settles the session, releases active_cache_slot, and refunds org_usage.
+        // Once past expires_at + grace (now = 400 -> cutoff = 100), a failing
+        // cleanup hook must fence the session into `abort_pending` (Aborting)
+        // without marking it terminally `aborted` so the next sweep retries.
         let hook = Arc::new(RecordingHook {
             direct_calls: AtomicU64::new(0),
             native_calls: AtomicU64::new(0),
-            fail: true, // Hook error must not block logical reclamation.
+            fail: AtomicBool::new(true),
         });
         let hook_trait: Arc<dyn DirectUploadReapHook> = hook.clone();
         let reaper = DirectUploadReaper::new(Arc::clone(&db)).with_hook(hook_trait);
-        let report = reaper.reap(400).await.unwrap();
+        let first = reaper.reap(400).await.unwrap();
+        assert_eq!(first.direct_sessions_scanned, 1);
+        assert_eq!(first.direct_sessions_reaped, 0);
+        assert_eq!(first.direct_sessions_failed, 0);
+        assert_eq!(first.hook_failures, 1);
+        assert_eq!(hook.direct_calls.load(Ordering::SeqCst), 1);
+
+        let mid = db
+            .direct_upload_session("deployment", &admitted.admission.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mid.state, DirectSessionState::Aborting);
+        assert!(mid.abort_intent.is_some());
+        let usage_mid = db.org_usage(1).await.unwrap();
+        assert_eq!((usage_mid.used_bytes, usage_mid.object_count), (4_096, 1));
+
+        // Once the provider cleanup hook succeeds on retry, the reaper settles
+        // the session to Aborted, releases active_cache_slot, and refunds org_usage.
+        hook.fail.store(false, Ordering::SeqCst);
+        let report = reaper.reap(410).await.unwrap();
         assert_eq!(report.direct_sessions_scanned, 1);
         assert_eq!(report.direct_sessions_reaped, 1);
         assert_eq!(report.direct_sessions_failed, 0);
-        assert_eq!(report.hook_failures, 1);
-        assert_eq!(hook.direct_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.hook_failures, 0);
+        assert_eq!(hook.direct_calls.load(Ordering::SeqCst), 2);
 
         // Session loads cleanly through strict invariant validation as Aborted.
         let reloaded = db
@@ -551,10 +778,10 @@ mod tests {
         let usage_after = db.org_usage(1).await.unwrap();
         assert_eq!((usage_after.used_bytes, usage_after.object_count), (0, 0));
 
-        // Second sweep is an idempotent no-op.
-        let second = reaper.reap(500).await.unwrap();
-        assert_eq!(second.direct_sessions_scanned, 0);
-        assert_eq!(second.direct_sessions_reaped, 0);
+        // Third sweep is an idempotent no-op.
+        let third = reaper.reap(500).await.unwrap();
+        assert_eq!(third.direct_sessions_scanned, 0);
+        assert_eq!(third.direct_sessions_reaped, 0);
     }
 
     #[tokio::test]
@@ -957,5 +1184,277 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(still_live.state, "uploading");
+    }
+
+    #[tokio::test]
+    async fn reaper_fences_sql_before_hook_and_skips_hook_on_concurrent_commit_race() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let sha = "a".repeat(64);
+        let native = NativeDirectUploadRecord {
+            session_id: "native-race-01".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-race-01".into(),
+            oci_upload_id: None,
+            state: "uploading".into(),
+            source_sha256: sha.clone(),
+            declared_size: 1_024,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 100, "owner": "Publication" },
+                "state": "active",
+                "pending": null
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        let created = db.create_native_direct_upload(&native).await.unwrap();
+
+        // Simulate a concurrent commit winning before the reaper's claim executes.
+        let mut committed = created.clone();
+        committed.state = "committed".into();
+        committed.verified_sha256 = Some(sha.clone());
+        committed.verified_size = Some(1_024);
+        committed.state_json = serde_json::json!({
+            "original": { "expires_at": 100, "owner": "Publication" },
+            "state": "committed",
+            "pending": null
+        })
+        .to_string();
+        committed.resource_version = 2;
+        db.replace_native_direct_upload(&committed, 1, Vec::new())
+            .await
+            .unwrap();
+
+        // Claiming the stale snapshot loses the CAS cleanly without erroring.
+        let claimed = db
+            .claim_expired_native_direct_upload_for_abort(&created)
+            .await
+            .unwrap();
+        assert!(claimed.is_none());
+
+        // And a fresh sweep sees the committed row is already terminal and never
+        // invokes the destructive cleanup hook.
+        let hook = Arc::new(RecordingHook {
+            direct_calls: AtomicU64::new(0),
+            native_calls: AtomicU64::new(0),
+            fail: AtomicBool::new(false),
+        });
+        let report = reap_expired_direct_uploads(
+            &db,
+            500,
+            DirectUploadReapConfig {
+                safety_grace_seconds: 60,
+                page_size: 16,
+                max_pages: 4,
+            },
+            Some(hook.as_ref()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.native_uploads_scanned, 0);
+        assert_eq!(hook.native_calls.load(Ordering::SeqCst), 0);
+
+        // Conversely, once the reaper claims an overdue upload into `aborting`,
+        // a concurrent commit with the original resource_version is rejected.
+        let overdue = NativeDirectUploadRecord {
+            session_id: "native-race-02".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-race-02".into(),
+            oci_upload_id: None,
+            state: "uploading".into(),
+            source_sha256: sha.clone(),
+            declared_size: 1_024,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 100, "owner": "Publication" },
+                "state": "active",
+                "pending": null
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        let overdue = db.create_native_direct_upload(&overdue).await.unwrap();
+        let claimed = db
+            .claim_expired_native_direct_upload_for_abort(&overdue)
+            .await
+            .unwrap()
+            .expect("reaper claim must succeed before concurrent commit");
+        assert_eq!(claimed.state, "aborting");
+        assert_eq!(claimed.resource_version, 2);
+
+        let mut late_commit = overdue.clone();
+        late_commit.state = "committed".into();
+        late_commit.verified_sha256 = Some(sha);
+        late_commit.verified_size = Some(1_024);
+        late_commit.resource_version = 2;
+        assert!(db
+            .replace_native_direct_upload(&late_commit, 1, Vec::new())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn reaper_native_hook_failure_retains_aborting_and_retries_until_hook_succeeds() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let overdue = NativeDirectUploadRecord {
+            session_id: "native-retry-01".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-retry-01".into(),
+            oci_upload_id: None,
+            state: "uploading".into(),
+            source_sha256: "c".repeat(64),
+            declared_size: 256,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 100, "owner": "Publication" },
+                "state": "active",
+                "pending": "step"
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        db.create_native_direct_upload(&overdue).await.unwrap();
+
+        let hook = Arc::new(RecordingHook {
+            direct_calls: AtomicU64::new(0),
+            native_calls: AtomicU64::new(0),
+            fail: AtomicBool::new(true),
+        });
+        let reaper = DirectUploadReaper::new(Arc::clone(&db))
+            .with_config(DirectUploadReapConfig {
+                safety_grace_seconds: 60,
+                page_size: 16,
+                max_pages: 4,
+            })
+            .with_hook(hook.clone());
+
+        let first = reaper.reap(500).await.unwrap();
+        assert_eq!(first.native_uploads_scanned, 1);
+        assert_eq!(first.native_uploads_reaped, 0);
+        assert_eq!(first.hook_failures, 1);
+        let retained = db
+            .native_direct_upload("deployment", "native-retry-01")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.state, "aborting");
+        assert_eq!(retained.resource_version, 2);
+
+        hook.fail.store(false, Ordering::SeqCst);
+        let second = reaper.reap(510).await.unwrap();
+        assert_eq!(second.native_uploads_scanned, 1);
+        assert_eq!(second.native_uploads_reaped, 1);
+        assert_eq!(second.hook_failures, 0);
+        let settled = db
+            .native_direct_upload("deployment", "native-retry-01")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, "aborted");
+        assert_eq!(hook.native_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn reaper_advances_native_cursor_so_expired_rows_past_max_pages_are_not_starved() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        for i in 1..=4 {
+            let live = NativeDirectUploadRecord {
+                session_id: format!("aaa-live-{i:02}"),
+                deployment_id: "deployment".into(),
+                principal_id: "principal-1".into(),
+                client_operation_id: format!("op-live-{i:02}"),
+                oci_upload_id: None,
+                state: "uploading".into(),
+                source_sha256: "d".repeat(64),
+                declared_size: 128,
+                verified_sha256: None,
+                verified_size: None,
+                materialization_placement_id: Some(1),
+                materialization_binding_id: Some(1),
+                state_json: serde_json::json!({
+                    "original": { "expires_at": 9_999, "owner": "Publication" },
+                    "state": "active",
+                    "pending": null
+                })
+                .to_string(),
+                resource_version: 1,
+            };
+            db.create_native_direct_upload(&live).await.unwrap();
+        }
+        let starved_candidate = NativeDirectUploadRecord {
+            session_id: "zzz-expired-05".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-expired-05".into(),
+            oci_upload_id: None,
+            state: "uploading".into(),
+            source_sha256: "e".repeat(64),
+            declared_size: 128,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 100, "owner": "Publication" },
+                "state": "active",
+                "pending": null
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        db.create_native_direct_upload(&starved_candidate)
+            .await
+            .unwrap();
+
+        // Budget of 2 rows per sweep (page_size = 1, max_pages = 2) cannot
+        // reach `zzz-expired-05` in a single sweep because 4 live rows precede
+        // it lexicographically. Advancing the cursor across sweeps must still
+        // reach and reap `zzz-expired-05` on sweep 3.
+        let reaper = DirectUploadReaper::new(Arc::clone(&db)).with_config(DirectUploadReapConfig {
+            safety_grace_seconds: 60,
+            page_size: 1,
+            max_pages: 2,
+        });
+
+        let sweep1 = reaper.reap(500).await.unwrap();
+        assert_eq!(sweep1.native_uploads_scanned, 2);
+        assert_eq!(sweep1.native_uploads_reaped, 0);
+        assert!(sweep1.has_more);
+
+        let sweep2 = reaper.reap(501).await.unwrap();
+        assert_eq!(sweep2.native_uploads_scanned, 2);
+        assert_eq!(sweep2.native_uploads_reaped, 0);
+        assert!(sweep2.has_more);
+
+        let sweep3 = reaper.reap(502).await.unwrap();
+        // Page 1 scans and reaps `zzz-expired-05`; page 2 wraps around to
+        // `aaa-live-01` cleanly within the same 2-page budget.
+        assert_eq!(sweep3.native_uploads_scanned, 2);
+        assert_eq!(sweep3.native_uploads_reaped, 1);
+        assert!(sweep3.has_more);
+
+        let reaped = db
+            .native_direct_upload("deployment", "zzz-expired-05")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reaped.state, "aborted");
+
+        // Sweep 4 wraps around to the beginning of the table cleanly.
+        let sweep4 = reaper.reap(503).await.unwrap();
+        assert_eq!(sweep4.native_uploads_scanned, 2);
+        assert_eq!(sweep4.native_uploads_reaped, 0);
     }
 }

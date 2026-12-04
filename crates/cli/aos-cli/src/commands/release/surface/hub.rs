@@ -25,7 +25,7 @@ use super::{
     ChannelAdvance, ChannelExpectation, PublicationRequest, PublishedSurface, SignedReceipt,
     StagedSurface, SurfaceClient, SurfaceObject, TimestampPublication, TimestampReceipt,
 };
-use crate::cli::{HubAccessArgs, HubDirectUploadArgs};
+use crate::cli::{HubAccessArgs, DirectUploadArgs};
 use aos_release_coordinator::readback;
 
 /// Path of the only mutable TUF pointer.
@@ -36,7 +36,7 @@ pub(super) struct HubSurface {
     planned: PlannedSurface,
     registry: String,
     token: Option<String>,
-    direct_upload: HubDirectUploadArgs,
+    direct_upload: DirectUploadArgs,
     public: reqwest::Client,
 }
 
@@ -46,7 +46,7 @@ impl HubSurface {
         planned: PlannedSurface,
         registry: &str,
         token: Option<String>,
-        direct_upload: HubDirectUploadArgs,
+        direct_upload: DirectUploadArgs,
     ) -> Result<Self> {
         Ok(Self {
             planned,

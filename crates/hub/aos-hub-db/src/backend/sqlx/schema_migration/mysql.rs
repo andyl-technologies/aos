@@ -1,9 +1,13 @@
-//! MySQL-family reset-only initialization with a same-connection named lock.
+//! MySQL-family schema initialization and forward migration with a
+//! same-connection named lock.
 //!
 //! DDL can commit implicitly. A detached connection owns the lock through every
 //! statement; cancellation closes it rather than returning a held lock to the
-//! pool. Interrupted DDL leaves a nonempty schema without the new serving stamp
-//! and therefore requires explicit reset, never inferred prefix resumption.
+//! pool. Interrupted fresh initialization leaves a nonempty schema without the
+//! new serving stamp and therefore requires explicit reset, never inferred
+//! prefix resumption. Forward upgrades advance `schema_version` and
+//! `hub_schema_version` atomically after each individual migration script so a
+//! mid-upgrade failure never replays already-committed earlier DDL.
 
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -66,60 +70,88 @@ async fn migrate_held(connection: &mut MySqlConnection) -> Result<()> {
                     .await?;
             }
         }
+        let mut current_version = admission.applied;
         for script in &MIGRATIONS[admission.applied..] {
             for statement in crate::backend::split_statements(script) {
                 sqlx::query(&Dialect::Mysql.translate(&statement)?.sql)
                     .execute(&mut *connection)
                     .await?;
             }
+            let next_version = current_version + 1;
+            if admission.applied > 0 {
+                // MySQL DDL commits implicitly: advance both ledgers
+                // immediately after each forward script so a subsequent script
+                // failure never replays earlier already-committed DDL.
+                advance_mysql_version(connection, current_version, next_version).await?;
+            }
+            current_version = next_version;
         }
-        // Stamp/advance both ledgers atomically after DDL completes.
-        let mut transaction = connection.begin().await?;
         if admission.applied == 0 {
-            sqlx::query("INSERT INTO schema_version(version) VALUES (?)")
-                .bind(i64::try_from(MIGRATIONS.len())?)
-                .execute(&mut *transaction)
-                .await?;
-            sqlx::query("INSERT INTO hub_schema_version(id,version) VALUES(1,?)")
-                .bind(i64::try_from(MIGRATIONS.len())?)
-                .execute(&mut *transaction)
-                .await?;
-            let stamped = sqlx::query("UPDATE hub_schema_identity SET identity=? WHERE identity=?")
-                .bind(SCHEMA_IDENTITY)
-                .bind(HISTORICAL_SCHEMA_IDENTITY)
-                .execute(&mut *transaction)
-                .await?;
-            ensure!(
-                stamped.rows_affected() == 1,
-                "fresh serving identity did not settle"
-            );
-        } else {
-            let updated_legacy = sqlx::query("UPDATE schema_version SET version=? WHERE version=?")
-                .bind(i64::try_from(MIGRATIONS.len())?)
-                .bind(i64::try_from(admission.applied)?)
-                .execute(&mut *transaction)
-                .await?;
-            ensure!(
-                updated_legacy.rows_affected() == 1,
-                "forward MySQL schema_version did not settle"
-            );
-            let updated_keyed =
-                sqlx::query("UPDATE hub_schema_version SET version=? WHERE id=1 AND version=?")
-                    .bind(i64::try_from(MIGRATIONS.len())?)
-                    .bind(i64::try_from(admission.applied)?)
-                    .execute(&mut *transaction)
-                    .await?;
-            ensure!(
-                updated_keyed.rows_affected() == 1,
-                "forward MySQL hub_schema_version did not settle"
-            );
+            stamp_fresh_mysql_version(connection, MIGRATIONS.len()).await?;
         }
-        transaction.commit().await?;
     }
     ensure!(
         inspect(connection).await?.applied == MIGRATIONS.len(),
         "MySQL-family schema migration did not settle"
     );
+    Ok(())
+}
+
+async fn stamp_fresh_mysql_version(
+    connection: &mut MySqlConnection,
+    target_version: usize,
+) -> Result<()> {
+    let version = i64::try_from(target_version)?;
+    let mut transaction = connection.begin().await?;
+    sqlx::query("INSERT INTO schema_version(version) VALUES (?)")
+        .bind(version)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("INSERT INTO hub_schema_version(id,version) VALUES(1,?)")
+        .bind(version)
+        .execute(&mut *transaction)
+        .await?;
+    let stamped = sqlx::query("UPDATE hub_schema_identity SET identity=? WHERE identity=?")
+        .bind(SCHEMA_IDENTITY)
+        .bind(HISTORICAL_SCHEMA_IDENTITY)
+        .execute(&mut *transaction)
+        .await?;
+    ensure!(
+        stamped.rows_affected() == 1,
+        "fresh serving identity did not settle"
+    );
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn advance_mysql_version(
+    connection: &mut MySqlConnection,
+    from_version: usize,
+    to_version: usize,
+) -> Result<()> {
+    let from = i64::try_from(from_version)?;
+    let to = i64::try_from(to_version)?;
+    let mut transaction = connection.begin().await?;
+    let updated_legacy = sqlx::query("UPDATE schema_version SET version=? WHERE version=?")
+        .bind(to)
+        .bind(from)
+        .execute(&mut *transaction)
+        .await?;
+    ensure!(
+        updated_legacy.rows_affected() == 1,
+        "forward MySQL schema_version did not settle"
+    );
+    let updated_keyed =
+        sqlx::query("UPDATE hub_schema_version SET version=? WHERE id=1 AND version=?")
+            .bind(to)
+            .bind(from)
+            .execute(&mut *transaction)
+            .await?;
+    ensure!(
+        updated_keyed.rows_affected() == 1,
+        "forward MySQL hub_schema_version did not settle"
+    );
+    transaction.commit().await?;
     Ok(())
 }
 

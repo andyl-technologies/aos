@@ -199,7 +199,7 @@ mod tests {
             token: None,
             config: None,
             output: temp.path().join("evidence"),
-            direct_upload: crate::cli::HubDirectUploadArgs::default(),
+            direct_upload: crate::cli::DirectUploadArgs::default(),
         };
         let publication = PublishedSurface {
             operation_id: "bootstrap-publication".into(),

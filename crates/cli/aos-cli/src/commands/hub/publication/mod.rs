@@ -1,6 +1,6 @@
 //! Dispatches Hub publication commands through shared registry adapters.
 
-use crate::cli::{HubAccessArgs, HubDirectUploadArgs, HubPublishCmd};
+use crate::cli::{DirectUploadArgs, HubAccessArgs, HubPublishCmd};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::topology_read;
 use crate::commands::hub::output::print_topology_message;
@@ -127,7 +127,7 @@ pub(in crate::commands::hub) async fn publish(
 /// Returns an error for credential, inventory, transfer, or publication failures.
 pub(crate) async fn upload_registry_publication(
     access: &HubAccessArgs,
-    direct_upload: &HubDirectUploadArgs,
+    direct_upload: &DirectUploadArgs,
     registry: &str,
     manifest: Option<&std::path::Path>,
     root: &std::path::Path,
@@ -154,7 +154,7 @@ pub(crate) async fn upload_registry_publication(
 /// Returns an error for credential, inventory, transfer, or publication failures.
 pub(crate) async fn prepare_registry_publication(
     access: &HubAccessArgs,
-    direct_upload: &HubDirectUploadArgs,
+    direct_upload: &DirectUploadArgs,
     registry: &str,
     manifest: Option<&std::path::Path>,
     root: &std::path::Path,

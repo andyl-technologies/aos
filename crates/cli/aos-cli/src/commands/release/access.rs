@@ -56,7 +56,7 @@ pub(super) async fn connect(
         token,
         config_path,
         need,
-        crate::cli::HubDirectUploadArgs::default(),
+        crate::cli::DirectUploadArgs::default(),
     )
     .await
 }
@@ -68,7 +68,7 @@ pub(super) async fn connect_with_direct_upload(
     token: Option<&str>,
     config_path: Option<&Path>,
     need: SignerNeed,
-    direct_upload: crate::cli::HubDirectUploadArgs,
+    direct_upload: crate::cli::DirectUploadArgs,
 ) -> Result<Box<dyn SurfaceClient>> {
     let planned = plan.surface(role)?;
     let config = match (planned.kind, need, config_path) {

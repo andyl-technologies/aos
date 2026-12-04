@@ -31,19 +31,6 @@ pub struct HubAccessArgs {
 }
 
 #[derive(Args, Debug, Clone, Default)]
-pub struct HubDirectUploadArgs {
-    /// Read an explicit direct-provider origin/CIDR/public-CA policy
-    #[arg(long, value_name = "FILE")]
-    pub direct_provider_policy: Option<PathBuf>,
-    /// Resume or create this owner-private direct upload journal
-    #[arg(long, value_name = "FILE")]
-    pub direct_upload_journal: Option<PathBuf>,
-    /// Use a new direct upload run while preserving prior journals
-    #[arg(long)]
-    pub new_direct_upload_run: bool,
-}
-
-#[derive(Args, Debug, Clone, Default)]
 pub struct HubOptionalAccessArgs {
     /// Hub base URL; defaults to the active profile
     #[arg(long, env = "AOS_HUB")]
@@ -480,18 +467,7 @@ pub enum HubStorageAuthorityCmd {
         idempotency_key: Option<String>,
     },
     /// Apply a reviewed storage-authority decision plan
-    Apply {
-        #[command(flatten)]
-        access: HubAccessArgs,
-        #[arg(long)]
-        plan_id: String,
-        #[arg(long)]
-        confirm_hash: String,
-        #[arg(long)]
-        idempotency_key: String,
-        #[arg(long)]
-        yes: bool,
-    },
+    Apply(HubReviewedApplyArgs),
 }
 
 #[derive(Subcommand)]
@@ -819,7 +795,7 @@ pub enum HubPublishCmd {
         #[command(flatten)]
         access: HubAccessArgs,
         #[command(flatten)]
-        direct_upload: HubDirectUploadArgs,
+        direct_upload: super::DirectUploadArgs,
         registry: String,
         /// Read a reviewed publication manifest instead of deriving one from --root.
         #[arg(long)]
