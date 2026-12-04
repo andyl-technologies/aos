@@ -48,7 +48,34 @@ pub use server::*;
 pub use test::*;
 pub use vm::*;
 
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct DirectUploadArgs {
+    /// Read an explicit direct-provider origin/CIDR/public-CA policy
+    #[arg(long, value_name = "FILE")]
+    pub direct_provider_policy: Option<std::path::PathBuf>,
+    /// Resume or create this owner-private direct upload journal
+    #[arg(long, value_name = "FILE")]
+    pub direct_upload_journal: Option<std::path::PathBuf>,
+    /// Use a new direct upload run while preserving prior journals
+    #[arg(long)]
+    pub new_direct_upload_run: bool,
+}
+
+impl DirectUploadArgs {
+    /// Converts explicit CLI custody/reachability flags into direct-upload options.
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    pub fn options(&self) -> aos_hub_client::DirectUploadOptions {
+        aos_hub_client::DirectUploadOptions {
+            journal: self.direct_upload_journal.clone(),
+            provider_policy: self.direct_provider_policy.clone(),
+            new_run: self.new_direct_upload_run,
+            ..aos_hub_client::DirectUploadOptions::default()
+        }
+    }
+}
 
 /// Selects the installed command whose parser supplies completion metadata.
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]

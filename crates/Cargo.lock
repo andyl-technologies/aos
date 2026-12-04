@@ -1408,7 +1408,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-hub-api",
- "aos-module-format",
  "async-trait",
  "aws-config",
  "aws-sdk-s3",

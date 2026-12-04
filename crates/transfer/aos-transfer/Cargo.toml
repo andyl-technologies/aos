@@ -27,11 +27,17 @@ transfer = [
     "dep:url",
 ]
 
-direct-upload = ["transfer", "dep:aos-hub-api", "dep:base64", "dep:md-5"]
+direct-upload = [
+    "transfer",
+    "dep:aos-hub-api",
+    "dep:base64",
+    "dep:md-5",
+    "dep:rusqlite",
+    "dep:rustix",
+]
 
 [dependencies]
 aos-hub-api = { workspace = true, optional = true }
-aos-module-format.workspace = true
 
 # HTTP
 reqwest = { workspace = true, features = ["stream"], optional = true }
@@ -64,8 +70,8 @@ tokio-util = { workspace = true, optional = true }
 # Serialization (for auth token refresh)
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true }
-rusqlite = { workspace = true, features = ["limits"] }
-rustix = { workspace = true, features = ["fs", "process"] }
+rusqlite = { workspace = true, features = ["limits"], optional = true }
+rustix = { workspace = true, features = ["fs", "process"], optional = true }
 
 # Error handling
 anyhow = { workspace = true }

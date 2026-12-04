@@ -352,6 +352,103 @@ impl Database {
             .collect()
     }
 
+    /// Atomically fences one expired non-terminal `native_direct_uploads` row
+    /// into `'aborting'` (or preserves `'blocked_unknown'`) and increments
+    /// `resource_version` before any external provider cleanup hook executes.
+    ///
+    /// Returns `Ok(Some(claimed))` with the updated state and incremented
+    /// `resource_version` when this call won the CAS fence, or `Ok(None)` if a
+    /// concurrent commit, abort, or sibling reaper already modified the row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs, malformed journal JSON, or an
+    /// unrecoverable database failure while the row remains unmodified.
+    pub async fn claim_expired_native_direct_upload_for_abort(
+        &self,
+        record: &NativeDirectUploadRecord,
+    ) -> Result<Option<NativeDirectUploadRecord>> {
+        record.validate()?;
+        ensure!(
+            !matches!(record.state.as_str(), "committed" | "aborted"),
+            "Native direct upload is already terminal"
+        );
+        let next_version = record
+            .resource_version
+            .checked_add(1)
+            .context("Native direct upload revision exhausted")?;
+
+        let next_state = if record.state == "blocked_unknown" {
+            "blocked_unknown"
+        } else {
+            "aborting"
+        };
+        let mut json: serde_json::Value = serde_json::from_str(&record.state_json)
+            .context("Native direct upload progress is malformed")?;
+        if let Some(object) = json.as_object_mut() {
+            if next_state == "aborting" && object.contains_key("state") {
+                object.insert("state".into(), serde_json::Value::String("aborting".into()));
+            }
+            if object.contains_key("pending") {
+                object.insert("pending".into(), serde_json::Value::Null);
+            }
+        }
+        let next_state_json = serde_json::to_string(&json)?;
+        ensure!(
+            next_state_json.len() <= MAX_STATE_BYTES,
+            "Native direct upload claimed abort progress exceeds bound"
+        );
+
+        let statements = [Statement::new(
+            "UPDATE native_direct_uploads
+             SET state = ?4, state_json = ?5, resource_version = ?6
+             WHERE deployment_id = ?1 AND session_id = ?2
+               AND resource_version = ?3
+               AND state NOT IN ('committed', 'aborted')",
+            vals![
+                &record.deployment_id,
+                &record.session_id,
+                record.resource_version,
+                next_state,
+                &next_state_json,
+                next_version
+            ],
+        )
+        .expecting(1)];
+
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => {
+                let mut claimed = record.clone();
+                claimed.state = next_state.to_owned();
+                claimed.state_json = next_state_json;
+                claimed.resource_version = next_version;
+                Ok(Some(claimed))
+            }
+            Err(error) => {
+                let still_same = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM native_direct_uploads
+                         WHERE deployment_id = ?1 AND session_id = ?2
+                           AND resource_version = ?3
+                           AND state NOT IN ('committed', 'aborted')",
+                        &vals![
+                            &record.deployment_id,
+                            &record.session_id,
+                            record.resource_version
+                        ],
+                    )
+                    .await?
+                    .is_some();
+                if still_same {
+                    Err(error).context("claiming expired Native direct upload for abort")
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
     /// Atomically transitions one expired non-terminal `native_direct_uploads`
     /// row to `aborted` and releases its held cache write ticket or OCI upload
     /// reservation inside one checked batch.

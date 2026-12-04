@@ -161,7 +161,7 @@ pub struct ReleaseAdvanceArgs {
     pub config: Option<PathBuf>,
 
     #[command(flatten)]
-    pub direct_upload: super::HubDirectUploadArgs,
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args)]
@@ -183,7 +183,7 @@ pub struct ReleaseDestinationArgs {
     pub config: Option<PathBuf>,
 
     #[command(flatten)]
-    pub direct_upload: super::HubDirectUploadArgs,
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args)]
@@ -685,7 +685,7 @@ pub struct ReleaseBootstrapArgs {
     pub output: PathBuf,
 
     #[command(flatten)]
-    pub direct_upload: super::HubDirectUploadArgs,
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Subcommand)]
@@ -747,7 +747,7 @@ pub struct ReleaseTimestampPublishArgs {
     pub output: PathBuf,
 
     #[command(flatten)]
-    pub direct_upload: super::HubDirectUploadArgs,
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args)]
@@ -1387,7 +1387,7 @@ pub struct ReleasePublishArgs {
     pub output: PathBuf,
 
     #[command(flatten)]
-    pub direct_upload: super::HubDirectUploadArgs,
+    pub direct_upload: super::DirectUploadArgs,
 }
 
 #[derive(Args, Clone)]

@@ -1,12 +1,13 @@
 //! Handles `aos hub storage-authority {show, plan, apply}` commands.
 
 use anyhow::{Context as _, Result};
-use aos_cli_ui::output::Printer;
+use aos_cli_ui::output::{OutputMode, Printer};
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 
 use crate::cli::HubStorageAuthorityCmd;
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{confirm_destructive, new_idempotency_key, topology_read};
+use crate::commands::hub::output::print_hub_json;
 use crate::commands::input::read_bounded_file;
 
 const MAX_STORAGE_AUTHORITY_DECISION_BYTES: u64 = 1024 * 1024;
@@ -70,26 +71,32 @@ pub(super) async fn storage_authority(
             )
             .await
         }
-        HubStorageAuthorityCmd::Apply {
-            access,
-            plan_id,
-            confirm_hash,
-            idempotency_key,
-            yes,
-        } => {
-            if !confirm_destructive(*yes, "reviewed storage-authority decision plan")? {
-                printer.info("storage-authority plan application cancelled");
+        HubStorageAuthorityCmd::Apply(apply) => {
+            if !confirm_destructive(apply.yes, "reviewed storage-authority decision plan")? {
+                if printer.mode() == OutputMode::Json {
+                    print_hub_json(
+                        printer,
+                        "storage_authority_decision_cancelled",
+                        serde_json::json!({
+                            "plan_id": apply.plan_id,
+                            "applied": false,
+                            "cancelled": true,
+                        }),
+                    );
+                } else {
+                    printer.info("storage-authority plan application cancelled");
+                }
                 return Ok(());
             }
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
+            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
             topology_read::<_, hub_types::StorageAuthorityDecisionResponse>(
                 printer,
                 &client,
                 HubTopologyMethod::StorageAuthorityDecision,
                 &hub_types::ApplyStorageAuthorityDecisionRequest {
-                    plan_id: plan_id.clone(),
-                    confirmation_hash: confirm_hash.clone(),
-                    idempotency_key: idempotency_key.clone(),
+                    plan_id: apply.plan_id.clone(),
+                    confirmation_hash: apply.confirm_hash.clone(),
+                    idempotency_key: apply.idempotency_key.clone(),
                 },
             )
             .await

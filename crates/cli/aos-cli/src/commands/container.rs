@@ -559,7 +559,7 @@ async fn push(
     mount_from: &[String],
     hub: Option<&str>,
     token: Option<&str>,
-    direct: &crate::cli::ContainerDirectUploadArgs,
+    direct: &crate::cli::DirectUploadArgs,
     verbose: u8,
     printer: &Printer,
 ) -> Result<()> {
@@ -609,7 +609,7 @@ async fn push(
 }
 
 struct PublishInput<'a> {
-    direct: &'a crate::cli::ContainerDirectUploadArgs,
+    direct: &'a crate::cli::DirectUploadArgs,
     name: &'a str,
     reference: &'a str,
     release_path: &'a Path,
@@ -1414,7 +1414,7 @@ async fn push_layout(
     mount_from: &[RepositoryName],
     hub: Option<&str>,
     token: Option<&str>,
-    direct: &crate::cli::ContainerDirectUploadArgs,
+    direct: &crate::cli::DirectUploadArgs,
     printer: &Printer,
 ) -> Result<aos_oci::PushResult> {
     let client = registry_client(reference, hub, token)?;

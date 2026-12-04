@@ -2102,6 +2102,11 @@ async fn main() -> Result<()> {
             }
             {
                 let inventory_db = Arc::clone(&inventory_db);
+                let direct_upload_reaper = Arc::new(
+                    aos_hub_service::direct_upload_reaper::DirectUploadReaper::new(Arc::clone(
+                        &inventory_db,
+                    )),
+                );
                 let inventory_surfaces = Arc::clone(&inventory_surfaces);
                 let inventory_writers = Arc::clone(&inventory_writers);
                 let oci_gc_controller = Arc::clone(&oci_gc_controller);
@@ -2117,20 +2122,13 @@ async fn main() -> Result<()> {
                     true,
                     move || {
                         let inventory_db = Arc::clone(&inventory_db);
+                        let direct_upload_reaper = Arc::clone(&direct_upload_reaper);
                         let inventory_surfaces = Arc::clone(&inventory_surfaces);
                         let inventory_writers = Arc::clone(&inventory_writers);
                         let oci_gc_controller = Arc::clone(&oci_gc_controller);
                         let conditional_delete_probes = Arc::clone(&conditional_delete_probes);
                         async move {
-                            if let Err(error) =
-                                aos_hub_service::direct_upload_reaper::reap_expired_direct_uploads(
-                                    &inventory_db,
-                                    now_secs(),
-                                    aos_hub_service::direct_upload_reaper::DirectUploadReapConfig::default(),
-                                    None,
-                                )
-                                .await
-                            {
+                            if let Err(error) = direct_upload_reaper.reap(now_secs()).await {
                                 tracing::warn!(
                                     error = %format!("{error:#}"),
                                     "expired direct upload reaper pass failed"

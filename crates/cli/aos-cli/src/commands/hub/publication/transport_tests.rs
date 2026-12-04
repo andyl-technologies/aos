@@ -85,7 +85,7 @@ async fn cli_upload_preserves_direct_required_actor_refusal() {
 
     let result = upload_registry_publication(
         &access,
-        &crate::cli::HubDirectUploadArgs::default(),
+        &crate::cli::DirectUploadArgs::default(),
         "example/main",
         None,
         root.path(),
