@@ -81,8 +81,27 @@ let
     '';
   };
 
-  fixupPhaseFor = stripCommand: {
+  # Reuse the canonical fixup phase definitions from lib/derivations.nix so
+  # phase templates stay aligned on multi-output stripping, RPATH shrinking,
+  # and cross-target validation without duplicating the script.
+  derivationPhases = (import ../lib/derivations.nix {system = "x86_64-linux";}).phases;
+  inherit
+    (derivationPhases)
+    fixupPhaseFor
+    fixupPhase
+    crossElfFixupPhase
+    darwinCrossFixupPhase
+    ;
+
+  # Bootstrap toolchain stages (stdenv/toolchains/lib/mk-autotools-tool.nix)
+  # invoke `autoconfPhases` with every fixup action disabled (`dontStrip`,
+  # `dontPatchShebangs`, `dontPatchELF`, `dontValidateRunpath`, `dontMoveDocs`).
+  # Preserve the exact historical fixup script bytes for `autoconfPhases` so
+  # deduplicating `fixupPhase` across language builders does not invalidate
+  # every audited bootstrap toolchain and stdenv store path.
+  bootstrapAutotoolsFixupPhase = {
     name = "fixup";
+    _aosStandardFixup = true;
     script = ''
       object_format="''${AOS_OBJECT_FORMAT:-elf}"
 
@@ -95,26 +114,26 @@ let
       if [ -z "''${dontStrip:-}" ]; then
         echo "stripping..."
         archive_strip_flags=-S
-        case "$(${stripCommand} --help 2>&1 || true)" in
+        case "$(strip --help 2>&1 || true)" in
           *--enable-deterministic-archives*) archive_strip_flags='-D -S' ;;
         esac
         find "$out" -type f \( -name '*.so*' -o -name '*.dylib' -o -name '*.dylib.*' \) \
-          -exec chmod u+w {} \; -exec ${stripCommand} --strip-unneeded {} \; 2>/dev/null || true
+          -exec chmod u+w {} \; -exec strip --strip-unneeded {} \; 2>/dev/null || true
         # Use deterministic headers where strip supports them; older bootstrap
         # tools still need their original archive-strip operation.
         find "$out" -type f -name '*.a' \
-          -exec chmod u+w {} \; -exec ${stripCommand} $archive_strip_flags {} \; 2>/dev/null || true
+          -exec chmod u+w {} \; -exec strip $archive_strip_flags {} \; 2>/dev/null || true
         if [ -d "$out/bin" ]; then
           find "$out/bin" -type f \
-            -exec chmod u+w {} \; -exec ${stripCommand} -s {} \; 2>/dev/null || true
+            -exec chmod u+w {} \; -exec strip -s {} \; 2>/dev/null || true
         fi
         if [ -d "$out/sbin" ]; then
           find "$out/sbin" -type f \
-            -exec chmod u+w {} \; -exec ${stripCommand} -s {} \; 2>/dev/null || true
+            -exec chmod u+w {} \; -exec strip -s {} \; 2>/dev/null || true
         fi
         if [ -d "$out/libexec" ]; then
           find "$out/libexec" -type f \
-            -exec chmod u+w {} \; -exec ${stripCommand} -s {} \; 2>/dev/null || true
+            -exec chmod u+w {} \; -exec strip -s {} \; 2>/dev/null || true
         fi
       fi
 
@@ -217,29 +236,6 @@ let
       fi
     '';
   };
-
-  fixupPhase = fixupPhaseFor "strip";
-
-  # Language builders bypass mkDerivation's default phase selection. Their
-  # Linux cross outputs must still use the selected target strip.
-  crossElfFixupPhase = fixupPhaseFor "\"$STRIP\"";
-
-  # Preserve the native phase bytes while avoiding grep -q's intentional
-  # early pipe close for large Mach-O archives in Darwin cross builds.
-  darwinCrossFixupPhase = let
-    crossFixupPhase = fixupPhaseFor "\"$STRIP\"";
-    script =
-      builtins.replaceStrings
-      [
-        "    if ! echo \"$header\" | grep -q \"$expected_cpu\"; then\n      echo \"Mach-O architecture mismatch in $f: expected $expected_cpu\" >&2\n      echo \"$header\" >&2\n      exit 1\n    fi"
-      ]
-      [
-        "    case \"$header\" in\n      *\"$expected_cpu\"*) ;;\n      *)\n        echo \"Mach-O architecture mismatch in $f: expected $expected_cpu\" >&2\n        echo \"$header\" >&2\n        exit 1\n        ;;\n    esac"
-      ]
-      crossFixupPhase.script;
-  in
-    assert script != crossFixupPhase.script;
-      crossFixupPhase // {inherit script;};
 in rec {
   inherit fixupPhase crossElfFixupPhase darwinCrossFixupPhase;
 
@@ -307,7 +303,7 @@ in rec {
           make install DESTDIR="" $installFlags
         '';
       }
-      fixupPhase
+      bootstrapAutotoolsFixupPhase
     ];
 
   # CMake

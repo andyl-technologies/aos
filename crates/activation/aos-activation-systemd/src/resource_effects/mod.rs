@@ -5,11 +5,11 @@
 
 mod credential;
 mod identity;
-pub(crate) use identity::restore as restore_identities;
+pub use identity::restore as restore_identities;
 mod listener;
 mod packaged_unit;
 mod unit;
-pub(crate) use unit::render_resource_groups;
+pub use unit::render_resource_groups;
 mod watchdog;
 
 use std::fs::{self, File, OpenOptions};
@@ -29,7 +29,7 @@ const STATE_ROOT: &str = "/var/lib/aos/systemd-resources";
 /// # Errors
 /// Returns an error for invalid invocation values, unavailable host resources,
 /// lost ownership, or failed convergence. Observation reports uncertain state.
-pub(super) async fn execute(
+pub async fn execute(
     invocation: &Invocation,
     action: &str,
     creds: Option<&str>,
@@ -79,7 +79,13 @@ pub(super) async fn execute(
         }
         _ => bail!("unsupported ancillary operation"),
     };
-    if action == "observe" && result.is_err() {
+    if action == "observe"
+        && let Err(error) = result
+    {
+        eprintln!(
+            "systemd-resources: observe failed for {} ({ability}.{operation}): {error:#}",
+            invocation.id
+        );
         return Ok(serde_json::json!({"status":"indeterminate"}));
     }
     result

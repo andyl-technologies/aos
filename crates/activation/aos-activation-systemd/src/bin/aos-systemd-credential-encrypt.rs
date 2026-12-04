@@ -1,7 +1,8 @@
 //! Encrypts credentials with an exact retained systemd-creds executable.
 
-#[path = "../credential_encryption.rs"]
-mod credential_encryption;
+#![forbid(unsafe_code)]
+
+use aos_activation_systemd::credential_encryption;
 
 fn main() {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();

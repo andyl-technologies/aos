@@ -1,0 +1,290 @@
+##! pkgs/build-support/_companions.nix — Package deployment, documentation, and qualification companions.
+{
+  lib,
+  stdenv,
+  resolvedBuildPackages,
+  callPackage,
+  packageVersions,
+  artifactLib,
+}: let
+  # Companion metadata is an artifact of a package, not another installable
+  # package. Using the public builder here would recursively attach companions.
+  # Keep these builders limited to text tools so inert catalog locators cannot
+  # become scanned compiler references.
+  artifactBuilders.writeTextFile = lib.build.writeArtifact {
+    inherit (resolvedBuildPackages) bash coreutils;
+    system = stdenv.buildPlatform.system;
+  };
+
+  # Package recipes declare their smoke test as `smokeTest`.
+  authoredSmokeTest = packageName: attrs:
+    if attrs ? qualification
+    then throw "Package '${packageName}' sets qualification; declare its smoke test as smokeTest."
+    else attrs.smokeTest or null;
+
+  moduleDependencies = import ../../lib/packages/module-dependencies.nix;
+
+  # The companion document keeps its `aos.package.qualification` schema and
+  # `qualificationDocument`/`qualificationArtifact` names, which published
+  # packages already carry.
+  qualificationArtifactsFor = package:
+    lib.optionalAttrs (package ? smokeTest) (let
+      packageName = package.catalogName or package.pname or package.name;
+      projected = lib.qualification.projectPackageProbe {
+        owner = packageName;
+        probe = package.smokeTest;
+      };
+      dependencies = builtins.genericClosure {
+        startSet = [
+          {
+            key = builtins.toString package;
+            value = package;
+          }
+        ];
+        operator = item:
+          map (dependency: {
+            key = builtins.toString dependency;
+            value = dependency;
+          }) ((item.value.runtimeDeps or [])
+            ++ (item.value.buildDeps or [])
+            ++ (item.value.propagatedDeps or [])
+            ++ (map moduleDependencies.seed (item.value.moduleDeps or [])));
+      };
+      retainOutput = item: knownOutputs: output: let
+        selector = {
+          package = item.value.catalogName or item.value.pname or item.value.name;
+          inherit output;
+        };
+        key = builtins.toJSON selector;
+        path = builtins.toString (item.value.${output} or item.value);
+      in
+        if !(builtins.elem selector projected.selectors)
+        then knownOutputs
+        # A package qualifies its own outputs, even when building or testing
+        # it needs an earlier variant of that same package. Dependency
+        # selectors still require a unique artifact in the declared closure.
+        else if selector.package == packageName && item.key != builtins.toString package
+        then knownOutputs
+        else if knownOutputs ? ${key} && knownOutputs.${key} != path
+        then throw "Package '${packageName}' smoke test selects conflicting artifacts for ${key}."
+        else knownOutputs // {${key} = path;};
+      outputs = builtins.foldl' (known: item:
+        builtins.foldl' (retainOutput item) known (item.value.outputs or ["out"])) {}
+      dependencies;
+      artifacts =
+        map (selector: let
+          key = builtins.toJSON selector;
+        in {
+          inherit selector;
+          path = outputs.${key} or (throw "Package '${packageName}' smoke test selector ${key} is outside its declared dependency closure.");
+        })
+        projected.selectors;
+      document = {
+        schema = "aos.package.qualification";
+        package = {
+          name = packageName;
+          version = package.version or "0";
+        };
+        inherit (projected) selectors;
+        inherit artifacts;
+        probe = projected.value;
+      };
+    in {
+      qualificationDocument = document;
+      qualificationArtifact = artifactBuilders.writeTextFile {
+        name = "${packageName}-qualification";
+        destination = "/qualification.json";
+        text = builtins.toJSON document;
+      };
+    });
+
+  deploymentLib = import ../../lib {system = stdenv.hostPlatform.system;};
+  compatibility = import ../../lib/packages/release-compatibility.nix {lib = deploymentLib;};
+
+  nativeArtifactsFor = package: let
+    packageName = artifactLib.nameFor package;
+    deployment = assert compatibility.checkSeeds [package]; artifactLib.envelope package;
+    documentation =
+      (deploymentLib.evalPackageModules {
+        scope = ["package" packageName];
+        packages = [package];
+      })
+      .documentation;
+    documentationSources =
+      builtins.map (record: record.configRoot)
+      (deploymentLib.packageModules.closure [package]);
+    # Documentation can describe available payloads without selecting them.
+    # Only its authenticated module source locations carry retention contexts.
+    documentationText =
+      builtins.appendContext
+      (builtins.unsafeDiscardStringContext (builtins.toJSON documentation))
+      (builtins.getContext (builtins.toJSON documentationSources));
+  in {
+    inherit deployment documentation;
+    deploymentArtifact = artifactBuilders.writeTextFile {
+      name = "${packageName}-${package.outputName or "out"}-deployment";
+      destination = "/deployment.json";
+      text = builtins.toJSON deployment;
+    };
+    documentationArtifact = artifactBuilders.writeTextFile {
+      name = "${packageName}-documentation";
+      destination = "/options.json";
+      text = documentationText;
+    };
+  };
+
+  # Audited bootstrap payloads keep their derivations while receiving the same
+  # source-independent publication companions as ordinary packages.
+  withNativeArtifacts = package: let
+    actualOutput = package.outputName or "out";
+    primaryOutput =
+      if builtins.elem actualOutput (package.outputs or ["out"])
+      then actualOutput
+      else "out";
+    common =
+      builtins.intersectAttrs {
+        pname = null;
+        catalogName = null;
+        version = null;
+        versionRequirement = null;
+        meta = null;
+        module = null;
+        moduleDeps = null;
+        runtimeDeps = null;
+        system = null;
+        targetSystem = null;
+        platformSupport = null;
+        smokeTest = null;
+        qualificationDocument = null;
+        qualificationArtifact = null;
+      }
+      package;
+    views = builtins.listToAttrs (builtins.map (output: {
+      name = output;
+      value =
+        if output == primaryOutput
+        then result
+        else let
+          selected = (package.${output} or package) // common // views // nativeArtifactsFor selected;
+        in
+          selected;
+    }) (package.outputs or [primaryOutput]));
+    result = package // views // {${actualOutput} = result;} // nativeArtifactsFor result;
+  in
+    if package ? deploymentArtifact
+    then package
+    else result;
+
+  defaultMaintainers = ["Andyl, Inc."];
+
+  withDistributionMeta = extra: drv:
+    drv
+    // {
+      meta =
+        (drv.meta or {})
+        // {
+          maintainers = drv.meta.maintainers or defaultMaintainers;
+        }
+        // extra;
+    };
+
+  withDefaultMaintainers = withDistributionMeta {};
+
+  withPlatformSupport = declaration: package:
+    withNativeArtifacts (package
+      // {
+        inherit (declaration) platformSupport;
+      });
+
+  # Qualification metadata is independent of the package deployment interface.
+  withQualification = {
+    packageName,
+    version,
+    packageProbe,
+    platformSupport ? null,
+  }: package: let
+    release = packageVersions.normalize version;
+    normalized = lib.qualification.normalizePackageProbe packageProbe;
+    # Giving a selected derivation output its own public package coordinate
+    # creates one logical payload, rather than borrowing its parent's siblings.
+    selectedAlias =
+      (package.outputName or "out")
+      != "out"
+      && packageName != (package.catalogName or package.pname or package.name);
+    payload =
+      if selectedAlias
+      then
+        (builtins.removeAttrs package (package.outputs or []))
+        // {
+          outputs = ["out"];
+          out = package;
+        }
+      else package;
+    authored =
+      payload
+      // {
+        catalogName = packageName;
+        inherit (release) version versionRequirement;
+        smokeTest = normalized;
+      };
+    result =
+      authored
+      // qualificationArtifactsFor authored
+      // lib.optionalAttrs (platformSupport != null) {
+        platformSupport = lib.packagePlatform.normalize "package '${packageName}' platformSupport" platformSupport;
+      };
+  in
+    # A qualified alias may start from a package that already has companions.
+    # Regenerate them with this alias's release policy and identity.
+    builtins.deepSeq normalized (withNativeArtifacts (builtins.removeAttrs result [
+      "deployment"
+      "documentation"
+      "deploymentArtifact"
+      "documentationArtifact"
+    ]));
+
+  # Bootstrap tools retain their audited derivations, but need the same public
+  # metadata as their target builds. Never attach a different source version.
+  withBootstrapPublication = name: let
+    # Read only the declaration: realizing the target derivation here would
+    # recurse through the very bootstrap tools whose metadata we are filling.
+    package = callPackage (../base + "/${name}.nix") {
+      mkDerivation = attrs: attrs;
+    };
+    release = packageVersions.normalize package.version;
+    bootstrap = stdenv.${name};
+    version = (builtins.parseDrvName bootstrap.name).version;
+    annotated =
+      (withDistributionMeta package.meta bootstrap)
+      // {
+        inherit version;
+        inherit (release) versionRequirement;
+        pname = name;
+        catalogName = name;
+      };
+  in
+    assert version == release.version;
+      if authoredSmokeTest name package == null
+      then annotated
+      else
+        withQualification {
+          packageName = name;
+          version = package.version;
+          packageProbe = authoredSmokeTest name package;
+        }
+        annotated;
+in {
+  inherit
+    artifactBuilders
+    authoredSmokeTest
+    qualificationArtifactsFor
+    nativeArtifactsFor
+    withNativeArtifacts
+    defaultMaintainers
+    withDistributionMeta
+    withDefaultMaintainers
+    withPlatformSupport
+    withQualification
+    withBootstrapPublication
+    ;
+}

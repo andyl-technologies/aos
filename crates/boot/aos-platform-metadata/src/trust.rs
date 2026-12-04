@@ -25,9 +25,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-use sha2::{Digest as _, Sha256};
-use ssh_key::{PublicKey, SshSig};
+use aos_sshsig::TrustedEd25519Key;
 
 const REVOKED_LINE_PREFIX: &str = "# revoked:";
 
@@ -165,7 +163,7 @@ pub fn authenticate_config_payload_files(
 fn authenticate_candidates(
     payload: &[u8],
     detached_sig: Option<&str>,
-    candidates: Vec<(String, PublicKey, String)>,
+    candidates: Vec<TrustedEd25519Key>,
     namespace: &str,
 ) -> Result<HostNixTrust, HostNixTrustError> {
     if candidates.is_empty() {
@@ -174,18 +172,14 @@ fn authenticate_candidates(
     let Some(sig) = detached_sig else {
         return Err(HostNixTrustError::MissingSignature);
     };
-    let Ok(signature) = SshSig::from_pem(sig.as_bytes()) else {
+    let Ok(matched) = aos_sshsig::verify_armored_namespace(sig, payload, &candidates, namespace)
+    else {
         return Err(HostNixTrustError::Untrusted);
     };
-    for (operator_id, public_key, fingerprint) in candidates {
-        if public_key.verify(namespace, payload, &signature).is_ok() {
-            return Ok(HostNixTrust {
-                operator_id,
-                operator_key: fingerprint,
-            });
-        }
-    }
-    Err(HostNixTrustError::Untrusted)
+    Ok(HostNixTrust {
+        operator_id: matched.name().to_owned(),
+        operator_key: matched.fingerprint_hex8(),
+    })
 }
 
 /// Authenticate the `host.nix` file at `host_nix_path`, reading the sibling
@@ -249,7 +243,7 @@ fn sig_path_for(host_nix_path: &Path) -> PathBuf {
 /// `<op>:Ed25519:<base64>`, parsed and revocation-filtered by
 /// Operator ids are discovered by enumerating `*.pub` filenames, so the gate
 /// need not be told which operator signed.
-fn collect_trusted_config_keys(trusted_dirs: &[PathBuf]) -> Vec<(String, PublicKey, String)> {
+fn collect_trusted_config_keys(trusted_dirs: &[PathBuf]) -> Vec<TrustedEd25519Key> {
     let files = operator_ids(trusted_dirs)
         .into_iter()
         .flat_map(|operator_id| {
@@ -261,7 +255,7 @@ fn collect_trusted_config_keys(trusted_dirs: &[PathBuf]) -> Vec<(String, PublicK
     collect_trusted_config_key_files(&files)
 }
 
-fn collect_trusted_config_key_files(trusted_files: &[PathBuf]) -> Vec<(String, PublicKey, String)> {
+fn collect_trusted_config_key_files(trusted_files: &[PathBuf]) -> Vec<TrustedEd25519Key> {
     let mut revoked = Vec::new();
     let mut candidates = Vec::new();
     for path in trusted_files {
@@ -281,60 +275,34 @@ fn collect_trusted_config_key_files(trusted_files: &[PathBuf]) -> Vec<(String, P
             .map(str::trim)
             .filter(|line| !line.is_empty())
         {
-            if let Some(line) = revoked_key_line(line) {
-                if !revoked.contains(&line) {
-                    revoked.push(line);
+            if let Some(revoked_key) = revoked_key_line(line) {
+                if !revoked.contains(&revoked_key) {
+                    revoked.push(revoked_key);
                 }
                 continue;
             }
-            let Ok((declared_operator, public_key)) = parse_trusted_key(line) else {
+            let Ok(parsed) = TrustedEd25519Key::parse(line) else {
                 continue;
             };
-            if declared_operator == operator_id {
-                candidates.push((declared_operator, line.to_string(), public_key));
+            if parsed.name() == operator_id {
+                candidates.push(parsed);
             }
         }
     }
 
-    let mut seen = Vec::new();
     let mut out = Vec::new();
-    for (operator_id, line, public_key) in candidates {
-        if revoked.contains(&line) || seen.contains(&line) {
+    for key in candidates {
+        if revoked.contains(&key) || out.contains(&key) {
             continue;
         }
-        seen.push(line.clone());
-        out.push((operator_id, public_key, key_fingerprint(&line)));
+        out.push(key);
     }
     out
 }
 
-fn revoked_key_line(line: &str) -> Option<String> {
+fn revoked_key_line(line: &str) -> Option<TrustedEd25519Key> {
     let key = line.strip_prefix(REVOKED_LINE_PREFIX)?.trim();
-    parse_trusted_key(key).ok()?;
-    Some(key.to_string())
-}
-
-fn parse_trusted_key(line: &str) -> Result<(String, PublicKey), ()> {
-    let mut fields = line.splitn(3, ':');
-    let operator_id = fields.next().filter(|value| !value.is_empty()).ok_or(())?;
-    let algorithm = fields.next().ok_or(())?;
-    let public_key = fields.next().filter(|value| !value.is_empty()).ok_or(())?;
-    if algorithm != "Ed25519" {
-        return Err(());
-    }
-    let parsed = PublicKey::from_openssh(&format!("ssh-ed25519 {public_key}")).map_err(|_| ())?;
-    Ok((operator_id.to_string(), parsed))
-}
-
-fn key_fingerprint(key_line: &str) -> String {
-    let encoded = key_line
-        .rsplit_once(':')
-        .map_or(key_line, |(_, value)| value);
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .unwrap_or_else(|_| encoded.as_bytes().to_vec());
-    let hash = hex::encode(Sha256::digest(bytes));
-    hash[..8].to_string()
+    TrustedEd25519Key::parse(key).ok()
 }
 
 /// Operator ids present across `trusted_dirs`, derived from `<op>.pub`
@@ -363,38 +331,26 @@ fn operator_ids(trusted_dirs: &[PathBuf]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use ssh_key::private::Ed25519Keypair;
-    use ssh_key::{HashAlg, LineEnding, PrivateKey};
+    use ed25519_dalek::SigningKey;
     use tempfile::TempDir;
 
     use super::*;
 
-    fn enrolled_operator(directory: &Path, operator_id: &str, seed: u8) -> PrivateKey {
-        let private = PrivateKey::from(Ed25519Keypair::from_seed(&[seed; 32]));
-        let public = private
-            .public_key()
-            .to_openssh()
-            .expect("encode public key");
-        let encoded = public
-            .split_whitespace()
-            .nth(1)
-            .expect("public key material");
+    fn enrolled_operator(directory: &Path, operator_id: &str, seed: u8) -> SigningKey {
+        let private = SigningKey::from_bytes(&[seed; 32]);
+        let key_line = aos_sshsig::trusted_key_line(operator_id, &private.verifying_key());
 
         std::fs::create_dir_all(directory).expect("create trust directory");
         std::fs::write(
             directory.join(format!("{operator_id}.pub")),
-            format!("{operator_id}:Ed25519:{encoded}\n"),
+            format!("{key_line}\n"),
         )
         .expect("write trust anchor");
         private
     }
 
-    fn signature(private: &PrivateKey, namespace: &str, payload: &[u8]) -> String {
-        private
-            .sign(namespace, HashAlg::Sha512, payload)
-            .expect("sign payload")
-            .to_pem(LineEnding::LF)
-            .expect("encode signature")
+    fn signature(private: &SigningKey, namespace: &str, payload: &[u8]) -> String {
+        aos_sshsig::sign_armored_namespace(payload, private, namespace)
     }
 
     #[test]

@@ -16,10 +16,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use futures::stream::{StreamExt, TryStreamExt};
-use indicatif::HumanBytes;
 use sha2::{Digest, Sha256};
 
-use aos_cli_ui::output::Printer;
 use aos_nar::info as narinfo;
 use aos_nar::pack::{self, PackPath};
 use aos_nix::{NixCli, PathInfo};
@@ -28,9 +26,12 @@ use aos_transfer::{
     MultipartSource, MultipartUploadRequest, TransferEngine, TransferEngineConfig,
 };
 
-use crate::backend::{CacheBackend, ObjectUploadAdmission, UploadedNarinfo};
+use crate::backend::{
+    CacheBackend, HubUploadCache, ObjectUploadAdmission, PackUploadCache, UploadedNarinfo,
+};
 use crate::bandwidth;
 use crate::compress::{compression_ext, compression_name, streaming_compress, streaming_export};
+use crate::progress::{CacheReporter, format_bytes};
 use crate::resolve::resolve_installables;
 
 /// Uploads all closure paths missing from the cache.
@@ -64,7 +65,7 @@ use crate::resolve::resolve_installables;
 /// any backend upload or query fails.
 #[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
 pub async fn run_push(
-    printer: &Printer,
+    printer: &dyn CacheReporter,
     backend: &dyn CacheBackend,
     installables: &[String],
     file: Option<&str>,
@@ -128,7 +129,7 @@ pub async fn run_push(
                 printer.plain(&format!(
                     "  {} ({})",
                     narinfo::basename(&info.path),
-                    HumanBytes(info.nar_size)
+                    format_bytes(info.nar_size)
                 ));
             }
         }
@@ -153,7 +154,7 @@ pub async fn run_push(
     let mut total_bytes: u64 = 0;
     let uploaded: u64;
 
-    if backend.supports_pack() {
+    if let Some(pack_upload) = backend.as_pack_upload() {
         // AOS pack mode: small NARs are batched into dependency-ordered pack
         // uploads. This accumulation is stateful, so it stays sequential.
         let mut pack_paths: Vec<PackPath> = Vec::new();
@@ -191,10 +192,10 @@ pub async fn run_push(
                 pack_paths.push(pack_path);
                 pack_narinfos.push(pack_narinfo);
             } else {
-                upload_pack_entries(backend, &pack_paths, &pack_narinfos).await?;
+                upload_pack_entries(backend, pack_upload, &pack_paths, &pack_narinfos).await?;
                 pack_paths.clear();
                 pack_narinfos.clear();
-                upload_pack_entries(backend, &[pack_path], &[pack_narinfo]).await?;
+                upload_pack_entries(backend, pack_upload, &[pack_path], &[pack_narinfo]).await?;
             }
 
             total_bytes += file_size;
@@ -202,7 +203,7 @@ pub async fn run_push(
             overall.inc(1);
         }
         // Flush any remaining pack paths.
-        upload_pack_entries(backend, &pack_paths, &pack_narinfos).await?;
+        upload_pack_entries(backend, pack_upload, &pack_paths, &pack_narinfos).await?;
         uploaded = count;
     } else {
         // Direct-upload mode (the common HTTP/Worker path): genuinely
@@ -228,7 +229,10 @@ pub async fn run_push(
                 .iter()
                 .map(|upload| (upload.nar_path.clone(), upload.file_size))
                 .collect::<Vec<_>>();
-            let admissions = backend.create_object_uploads(&admission_inputs).await?;
+            let admissions = match backend.as_hub_upload() {
+                Some(hub) => hub.create_object_uploads(&admission_inputs).await?,
+                None => std::collections::HashMap::new(),
+            };
             let results: Vec<(u64, UploadedNarinfo)> =
                 futures::stream::iter(prepared.into_iter())
                     .map(|upload| {
@@ -245,7 +249,16 @@ pub async fn run_push(
                 .iter()
                 .map(|(_, narinfo)| narinfo.clone())
                 .collect::<Vec<_>>();
-            backend.register_narinfos(&narinfos).await?;
+            match backend.as_hub_upload() {
+                Some(hub) => hub.register_narinfos(&narinfos).await?,
+                None => {
+                    for narinfo in &narinfos {
+                        backend
+                            .put_narinfo(&narinfo.store_hash, &narinfo.narinfo)
+                            .await?;
+                    }
+                }
+            }
 
             let wave_count = u64::try_from(results.len()).unwrap_or(u64::MAX);
             completed = completed.saturating_add(wave_count);
@@ -262,7 +275,7 @@ pub async fn run_push(
     printer.success(&format!(
         "Uploaded {uploaded}/{} paths ({}) in {:.1}s",
         all_paths.len(),
-        HumanBytes(total_bytes),
+        format_bytes(total_bytes),
         elapsed.as_secs_f64()
     ));
 
@@ -379,8 +392,10 @@ async fn upload_prepared(
     );
     match admission {
         Some(admission) => {
-            backend
-                .upload_to_admitted_url(&admission.upload_url, &upload.compressed)
+            let hub = backend
+                .as_hub_upload()
+                .context("backend does not support admitted object upload")?;
+            hub.upload_to_admitted_url(&admission.upload_url, &upload.compressed)
                 .await?
         }
         None if use_multipart => {
@@ -415,7 +430,7 @@ const MAX_MULTIPART_WINDOW_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MULTIPART_PARTS: usize = 10_000;
 
 struct CacheMultipartAdapter<'a> {
-    backend: &'a dyn CacheBackend,
+    hub: &'a dyn HubUploadCache,
     path: &'a str,
     sha256: Option<&'a str>,
     preferred_chunk_size: Option<u64>,
@@ -461,7 +476,7 @@ impl MultipartBackend for CacheMultipartAdapter<'_> {
             }
         }
         let (session, backend_part_size) = self
-            .backend
+            .hub
             .initiate_multipart(self.path, size, self.sha256)
             .await?;
         let part_size = self
@@ -502,7 +517,7 @@ impl MultipartBackend for CacheMultipartAdapter<'_> {
         bytes: aos_transfer::Bytes,
     ) -> Result<Self::Part> {
         let part = self
-            .backend
+            .hub
             .upload_part(self.path, session, part_number, &bytes)
             .await?;
         anyhow::ensure!(
@@ -539,7 +554,7 @@ impl MultipartBackend for CacheMultipartAdapter<'_> {
         } else {
             parts.to_vec()
         };
-        self.backend
+        self.hub
             .complete_multipart(self.path, session, &accepted)
             .await?;
         if let Some(journal) = &self.journal {
@@ -549,7 +564,7 @@ impl MultipartBackend for CacheMultipartAdapter<'_> {
     }
 
     async fn abort(&self, session: &Self::Session) -> Result<()> {
-        self.backend.abort_multipart(self.path, session).await
+        self.hub.abort_multipart(self.path, session).await
     }
 }
 
@@ -560,6 +575,9 @@ pub(crate) async fn upload_multipart_source(
     source: MultipartSource,
     sha256: Option<&str>,
 ) -> Result<()> {
+    let hub = backend
+        .as_hub_upload()
+        .context("multipart upload not supported by this backend")?;
     let fallback;
     let manager = match backend.transfer_manager() {
         Some(manager) => manager,
@@ -568,7 +586,7 @@ pub(crate) async fn upload_multipart_source(
             &fallback
         }
     };
-    let namespace = backend.multipart_resume_namespace();
+    let namespace = hub.multipart_resume_namespace();
     let identity = if namespace.is_some() {
         Some(crate::upload_resume::source_identity(&source)?)
     } else {
@@ -582,7 +600,7 @@ pub(crate) async fn upload_multipart_source(
     }
     let journal = match (&namespace, &identity) {
         (Some(namespace), Some((size, digest))) => {
-            Some(match backend.multipart_resume_directory() {
+            Some(match hub.multipart_resume_directory() {
                 Some(root) => crate::upload_resume::ResumeJournal::open_at(
                     root, namespace, path, *size, digest,
                 )?,
@@ -610,7 +628,7 @@ pub(crate) async fn upload_multipart_source(
         chunk.max(MAX_MULTIPART_PART_SIZE as u64)
     });
     let adapter = CacheMultipartAdapter {
-        backend,
+        hub,
         path,
         sha256: identity
             .as_ref()
@@ -682,6 +700,7 @@ pub(crate) async fn upload_nar_multipart(
 /// server-side once the pack import registers the paths).
 async fn upload_pack_entries(
     backend: &dyn CacheBackend,
+    pack_upload: &dyn PackUploadCache,
     pack_paths: &[PackPath],
     pack_narinfos: &[(String, String)],
 ) -> Result<()> {
@@ -689,8 +708,8 @@ async fn upload_pack_entries(
         return Ok(());
     }
 
-    let pack_data = pack::create_pack(pack_paths);
-    backend.upload_pack(&pack_data).await?;
+    let pack_data = pack::create_pack(pack_paths)?;
+    pack_upload.upload_pack(&pack_data).await?;
     for (hash, narinfo_text) in pack_narinfos {
         backend.put_narinfo(hash, narinfo_text).await?;
     }
@@ -807,17 +826,9 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::backend::CacheBackend for MaliciousNegotiationBackend {
+    impl crate::backend::ObjectStore for MaliciousNegotiationBackend {
         async fn exists(&self, _relative_path: &str) -> anyhow::Result<bool> {
             anyhow::bail!("unused test operation")
-        }
-
-        fn multipart_resume_namespace(&self) -> Option<String> {
-            self.resume_root.as_ref().map(|_| "test-hub".to_owned())
-        }
-
-        fn multipart_resume_directory(&self) -> Option<std::path::PathBuf> {
-            self.resume_root.clone()
         }
 
         async fn static_file_identity(
@@ -827,6 +838,24 @@ mod tests {
             Ok(self.final_identity.lock().unwrap().clone())
         }
 
+        async fn put_static_file(
+            &self,
+            _relative_path: &str,
+            _source: &std::path::Path,
+            _content_type: Option<&str>,
+            _cache_control: Option<&str>,
+            _content_disposition: Option<&str>,
+            _sha256: Option<&str>,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unused test operation")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::ConditionalObjectStore for MaliciousNegotiationBackend {}
+
+    #[async_trait::async_trait]
+    impl crate::backend::NixBinaryCache for MaliciousNegotiationBackend {
         async fn get_narinfo(&self, _store_hash: &str) -> anyhow::Result<String> {
             anyhow::bail!("unused test operation")
         }
@@ -854,17 +883,16 @@ mod tests {
         async fn put_cache_info(&self, _content: &str) -> anyhow::Result<()> {
             anyhow::bail!("unused test operation")
         }
+    }
 
-        async fn put_static_file(
+    #[async_trait::async_trait]
+    impl crate::backend::HubUploadCache for MaliciousNegotiationBackend {
+        async fn create_object_upload(
             &self,
-            _relative_path: &str,
-            _source: &std::path::Path,
-            _content_type: Option<&str>,
-            _cache_control: Option<&str>,
-            _content_disposition: Option<&str>,
-            _sha256: Option<&str>,
-        ) -> anyhow::Result<()> {
-            anyhow::bail!("unused test operation")
+            _path: &str,
+            _size: u64,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(None)
         }
 
         async fn upload_to_admitted_url(&self, url: &str, data: &[u8]) -> anyhow::Result<()> {
@@ -875,8 +903,32 @@ mod tests {
             Ok(())
         }
 
+        async fn create_object_uploads(
+            &self,
+            _uploads: &[(String, u64)],
+        ) -> anyhow::Result<
+            std::collections::HashMap<String, crate::backend::ObjectUploadAdmission>,
+        > {
+            Ok(std::collections::HashMap::new())
+        }
+
+        async fn register_narinfos(
+            &self,
+            _narinfos: &[crate::backend::UploadedNarinfo],
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
         fn supports_multipart(&self) -> bool {
             true
+        }
+
+        fn multipart_resume_namespace(&self) -> Option<String> {
+            self.resume_root.as_ref().map(|_| "test-hub".to_owned())
+        }
+
+        fn multipart_resume_directory(&self) -> Option<std::path::PathBuf> {
+            self.resume_root.clone()
         }
 
         async fn initiate_multipart(
@@ -936,6 +988,13 @@ mod tests {
             self.aborted
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::backend::CacheBackend for MaliciousNegotiationBackend {
+        fn as_hub_upload(&self) -> Option<&dyn crate::backend::HubUploadCache> {
+            Some(self)
         }
     }
 

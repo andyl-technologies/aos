@@ -1,6 +1,6 @@
 load("@aos_runtime_tools//:tools.bzl", "TEST_TOOLS_PATH")
 load("@rules_rust//rust:defs.bzl", "rust_test")
-load("//tools/bazel/rules:compile.bzl", "rust_binary")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
 load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 
@@ -30,23 +30,45 @@ COMMON_DEPS = [
     "@aos_crates//:tokio",
 ]
 
-rust_binary(
-    name = "aos-systemd-credential-encrypt",
-    srcs = [
-        "src/bin/aos-systemd-credential-encrypt.rs",
-        "src/credential_encryption.rs",
-    ],
-    crate_root = "src/bin/aos-systemd-credential-encrypt.rs",
+rust_library(
+    name = "aos_activation_systemd",
+    crate_name = "aos_activation_systemd",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**/*.rs"],
+    ),
+    crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = COMMON_DEPS,
 )
 
 rust_binary(
+    name = "aos-systemd-credential-encrypt",
+    srcs = ["src/bin/aos-systemd-credential-encrypt.rs"],
+    crate_root = "src/bin/aos-systemd-credential-encrypt.rs",
+    package = PACKAGE,
+    deps = [":aos_activation_systemd"],
+)
+
+rust_binary(
     name = "aos-systemd-native-resource-provider",
-    srcs = ["src/bin/aos-systemd-native-resource-provider.rs"] + glob(["src/resource_effects/**/*.rs"]),
+    srcs = ["src/bin/aos-systemd-native-resource-provider.rs"],
     crate_root = "src/bin/aos-systemd-native-resource-provider.rs",
     package = PACKAGE,
-    deps = COMMON_DEPS,
+    deps = [
+        ":aos_activation_systemd",
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "aos_activation_systemd_test",
+    crate = ":aos_activation_systemd",
+    env = {"PATH": TEST_TOOLS_PATH},
 )
 
 rust_test(

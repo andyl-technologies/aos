@@ -14,3 +14,9 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

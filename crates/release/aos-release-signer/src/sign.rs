@@ -21,7 +21,7 @@ use ed25519_dalek::Signer as _;
 use ssh_key::{HashAlg, LineEnding};
 
 use crate::config::SignerConfigV1;
-use crate::exchange::ExchangeRequest;
+use aos_release_format::signing::exchange::ExchangeRequest;
 use crate::image;
 use crate::keys::LoadedKey;
 
@@ -495,6 +495,8 @@ mod tests {
         let private_key = dir.path().join("private.pem");
         let public_key = dir.path().join("public.pem");
         std::fs::write(&private_key, "nonempty private key fixture").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&private_key, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::write(&public_key, "public key fixture").unwrap();
 
         let mut config = config(dir.path());

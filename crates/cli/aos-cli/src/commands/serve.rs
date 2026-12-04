@@ -143,7 +143,9 @@ pub async fn run(printer: &Printer, config_path: &Path) -> Result<()> {
         .with_context(|| format!("binding to {}", cfg.listen))?;
 
     let shutdown = async move {
-        drain::wait_for_shutdown_signal().await;
+        if let Err(err) = drain::wait_for_shutdown_signal().await {
+            tracing::error!(error = %err, "failed to install shutdown signal handler");
+        }
         eprintln!("Shutdown signal received, draining...");
         drain_state.start_drain();
         state.build_mgr.broadcast_drain();

@@ -62,7 +62,10 @@ pub struct PoolPermit {
 
 impl Drop for PoolPermit {
     fn drop(&mut self) {
-        let mut counts = self.active_counts.lock().unwrap();
+        let mut counts = self
+            .active_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(count) = counts.get_mut(&self.host) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -110,14 +113,18 @@ impl ConnectionPool {
     pub async fn acquire(&self, host: &str) -> PoolPermit {
         // Get or create the per-host semaphore.
         let host_sem = {
-            let mut sems = self.host_semaphores.lock().unwrap();
+            let mut sems = self
+                .host_semaphores
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sems.entry(host.to_string())
                 .or_insert_with(|| Arc::new(Semaphore::new(self.config.max_connections_per_host)))
                 .clone()
         };
 
         // Acquire both permits (global first to prevent deadlock with
-        // consistent ordering).
+        // consistent ordering). Pool semaphores are never closed.
+        #[allow(clippy::expect_used)]
         let global_permit = self
             .global_semaphore
             .clone()
@@ -125,6 +132,7 @@ impl ConnectionPool {
             .await
             .expect("global semaphore closed");
 
+        #[allow(clippy::expect_used)]
         let host_permit = host_sem
             .acquire_owned()
             .await
@@ -132,7 +140,10 @@ impl ConnectionPool {
 
         // Track active count.
         {
-            let mut counts = self.active_counts.lock().unwrap();
+            let mut counts = self
+                .active_counts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             *counts.entry(host.to_string()).or_insert(0) += 1;
         }
 
@@ -146,7 +157,10 @@ impl ConnectionPool {
 
     /// Get current pool statistics.
     pub fn stats(&self) -> PoolStats {
-        let counts = self.active_counts.lock().unwrap();
+        let counts = self
+            .active_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let total: usize = counts.values().sum();
 
         PoolStats {

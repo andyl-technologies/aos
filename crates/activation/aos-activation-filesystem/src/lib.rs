@@ -4,6 +4,8 @@
 //! and resolves child views without following symbolic links. The executable
 //! handler owns durable realization through native apply/remove/observe invocations.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 

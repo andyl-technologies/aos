@@ -1,6 +1,7 @@
 //! Resolves hub profiles and credentials into public API clients.
 
 use crate::cli::HubAccessArgs;
+use crate::commands::auth;
 use anyhow::Result;
 use aos_hub_client::HubClient;
 
@@ -14,7 +15,7 @@ pub(in crate::commands) async fn release_hub_client(
     origin: &str,
     token: Option<&str>,
 ) -> Result<HubClient> {
-    aos_registry_client::hub_auth::authenticated_hub_client(origin, token).await
+    auth::resolve_authenticated_hub_client(origin, token).await
 }
 
 /// Builds a hub client: token-authenticated when a JWT is supplied, else
@@ -53,19 +54,7 @@ pub(super) async fn hub_client<H: HubArgument + ?Sized>(
     hub: &H,
     token: Option<&str>,
 ) -> Result<HubClient> {
-    let resolved = resolve_token_fallback(token);
-    aos_registry_client::hub_auth::hub_client(hub.as_optional_hub(), resolved.as_deref()).await
-}
-
-fn resolve_token_fallback(token: Option<&str>) -> Option<String> {
-    token
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            std::env::var("AOS_TOKEN")
-                .ok()
-                .filter(|value| !value.is_empty())
-        })
+    auth::resolve_hub_client(hub.as_optional_hub(), token).await
 }
 
 /// Resolves the Hub endpoint and credential for one container-admin command.

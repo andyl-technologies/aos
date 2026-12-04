@@ -14,7 +14,19 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any
+
+_SUPPORT_ROOT = Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import (
+    canonical as _common_canonical,
+    hash_file,
+    read_json,
+    run as _common_run,
+)
 
 
 FORMATS = ("qcow2", "raw", "vhd", "vmdk")
@@ -45,7 +57,7 @@ def require(condition: bool, message: str) -> None:
 def canonical(value: Any) -> bytes:
     """Serializes evidence deterministically."""
 
-    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    return _common_canonical(value, ensure_ascii=True, trailing_newline=True)
 
 
 def digest(value: Any) -> str:
@@ -54,37 +66,21 @@ def digest(value: Any) -> str:
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
-def hash_file(path: Path) -> str:
-    """Hashes the complete file, including any trailing bytes."""
-
-    result = hashlib.sha256()
-    with path.open("rb") as source:
-        while block := source.read(8 * 1024 * 1024):
-            result.update(block)
-    return result.hexdigest()
-
-
 def is_sha256(value: Any) -> bool:
     """Recognizes a complete lowercase SHA-256 identity."""
 
     return isinstance(value, str) and HEX_SHA256.fullmatch(value) is not None
 
 
-def read_json(path: Path) -> Any:
-    """Reads JSON from an explicit matrix input or report."""
-
-    return json.loads(path.read_bytes())
-
-
 def run(arguments: list[str], *, timeout: int = 1800) -> subprocess.CompletedProcess[str]:
     """Runs a native tool and preserves its diagnostic on failure."""
 
-    result = subprocess.run(
-        arguments, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        timeout=timeout, check=False,
+    return _common_run(
+        arguments,
+        timeout=timeout,
+        error_type=MatrixError,
+        include_status=False,
     )
-    require(result.returncode == 0, f"command failed: {arguments!r}\n{result.stdout}")
-    return result
 
 
 def validate_manifest(manifest: dict[str, Any]) -> None:

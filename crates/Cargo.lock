@@ -164,24 +164,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "aos-activation-bpf-lsm"
+name = "aos-activation-bpf"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "aos-activation-bpf-network"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aos-activation",
- "aos-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -192,6 +181,8 @@ name = "aos-activation-config-files"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-activation",
+ "aos-fs",
  "rustix",
  "serde",
  "serde_json",
@@ -249,6 +240,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -276,6 +268,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "aos-storage-layout",
  "rustix",
@@ -289,7 +282,9 @@ name = "aos-activation-sysctl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-activation",
  "aos-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -312,6 +307,32 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "aos-advisory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-cli-ui",
+ "aos-core",
+ "aos-fs",
+ "aos-package-maintenance",
+ "aos-release-format",
+ "clap",
+ "futures-util",
+ "hex",
+ "humantime",
+ "regex",
+ "reqwest",
+ "rnix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "url",
 ]
 
 [[package]]
@@ -342,6 +363,7 @@ dependencies = [
  "aos-boot-identity",
  "aos-boot-media",
  "aos-core",
+ "aos-fs",
  "aos-nix",
  "aos-release-format",
  "hex",
@@ -375,11 +397,11 @@ dependencies = [
  "aos-build-api",
  "aos-nar",
  "aos-nix",
+ "aos-transfer",
  "buffa",
  "connectrpc",
  "http",
  "prost",
- "rustls-native-certs",
  "rustls-pemfile",
  "rustls-webpki",
  "tokio",
@@ -394,6 +416,7 @@ dependencies = [
  "anyhow",
  "aos-build-api",
  "aos-build-client",
+ "aos-fs",
  "aos-nar",
  "aos-nix",
  "async-trait",
@@ -401,7 +424,6 @@ dependencies = [
  "base64 0.22.1",
  "buffa",
  "connectrpc",
- "console",
  "ed25519-dalek",
  "futures",
  "futures-util",
@@ -409,7 +431,6 @@ dependencies = [
  "hex",
  "humantime",
  "humantime-serde",
- "indicatif",
  "jsonwebtoken",
  "libc",
  "prost",
@@ -443,6 +464,7 @@ dependencies = [
  "alejandra",
  "anyhow",
  "aos-activation",
+ "aos-advisory",
  "aos-artifact-evidence",
  "aos-build-client",
  "aos-build-server",
@@ -451,8 +473,10 @@ dependencies = [
  "aos-core",
  "aos-deployment",
  "aos-deployment-format",
+ "aos-fs",
  "aos-hub-api",
  "aos-hub-client",
+ "aos-hub-cutover",
  "aos-hub-db",
  "aos-hub-model",
  "aos-hub-native",
@@ -473,6 +497,7 @@ dependencies = [
  "aos-registry-format",
  "aos-release-coordinator",
  "aos-release-format",
+ "aos-sshsig",
  "aos-transfer",
  "async-trait",
  "axum",
@@ -524,8 +549,8 @@ dependencies = [
  "aos-transfer",
  "console",
  "indicatif",
+ "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -604,6 +629,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-fs"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "aos-hub-api"
 version = "0.1.0"
 dependencies = [
@@ -649,6 +684,25 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "aos-hub-cutover"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-cli-ui",
+ "aos-release-format",
+ "base64 0.22.1",
+ "clap",
+ "ed25519-dalek",
+ "libc",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]
@@ -925,6 +979,7 @@ version = "0.1.0"
 dependencies = [
  "aos-core",
  "aos-module-format",
+ "aos-nar",
  "schemars",
  "semver",
  "serde",
@@ -952,12 +1007,14 @@ name = "aos-nar"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
  "base64 0.22.1",
  "ed25519-dalek",
  "hex",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
+ "zeroize",
  "zstd",
 ]
 
@@ -981,17 +1038,14 @@ name = "aos-nix-cache"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aos-cli-ui",
  "aos-hub-api",
  "aos-nar",
  "aos-nix",
  "aos-transfer",
  "async-trait",
  "base64 0.22.1",
- "console",
  "futures",
  "hex",
- "indicatif",
  "regex",
  "serde",
  "serde_json",
@@ -1025,8 +1079,11 @@ name = "aos-oci"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
+ "aos-fs",
  "aos-oci-types",
- "aos-registry-format",
+ "aos-sshsig",
+ "aos-transfer",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -1036,7 +1093,6 @@ dependencies = [
  "hex",
  "reqwest",
  "rustix",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1082,6 +1138,7 @@ dependencies = [
  "aos-core",
  "aos-deployment",
  "aos-deployment-format",
+ "aos-fs",
  "aos-hub-api",
  "aos-hub-client",
  "aos-module-docs",
@@ -1113,6 +1170,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "url",
+ "xz2",
  "zbus",
  "zstd",
 ]
@@ -1126,10 +1184,12 @@ dependencies = [
  "aos-core",
  "aos-module-format",
  "aos-nix",
+ "aos-sshsig",
  "aos-storage-layout",
  "aos-transfer",
  "async-trait",
  "base64 0.22.1",
+ "ed25519-dalek",
  "hex",
  "rand 0.9.4",
  "reqwest",
@@ -1137,7 +1197,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "ssh-key",
  "tempfile",
  "tokio",
  "url",
@@ -1173,6 +1232,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-cli-ui",
+ "aos-core",
  "aos-deployment",
  "aos-deployment-format",
  "aos-hub-client",
@@ -1222,6 +1282,7 @@ dependencies = [
  "aos-hub-client",
  "aos-nar",
  "aos-registry-format",
+ "aos-sshsig",
  "aos-transfer",
  "async-trait",
  "base64 0.22.1",
@@ -1255,6 +1316,7 @@ dependencies = [
  "anyhow",
  "aos-core",
  "aos-oci-types",
+ "aos-sshsig",
  "base64 0.22.1",
  "crc32fast",
  "ed25519-dalek",
@@ -1340,11 +1402,23 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "ssh-key",
  "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "aos-sshsig"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -1378,6 +1452,7 @@ name = "aos-transfer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-fs",
  "async-trait",
  "aws-config",
  "aws-sdk-s3",
@@ -1388,6 +1463,8 @@ dependencies = [
  "hex",
  "rand 0.9.4",
  "reqwest",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1397,6 +1474,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

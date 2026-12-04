@@ -35,11 +35,10 @@
 //! the JWT's view list and permissions before doing any work.
 
 use std::convert::Infallible;
-use std::process::Stdio;
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, Bytes},
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
@@ -47,23 +46,21 @@ use axum::{
     routing::{get, head, post, put},
 };
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Semaphore;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
-use aos_nar::cache::nix_cache_info;
-use aos_nix::{StoreHash, aos_nix_env};
+use aos_nar::info as core_narinfo;
+use aos_nix::StoreHash;
 
-use crate::access;
 use crate::auth::{self, AuthClaims, AuthResult, ViewAccessError};
 use crate::build::BuildManager;
-use crate::compress::{self, Compression};
+use crate::compress;
 use crate::config::ServerConfig;
 use crate::drain::DrainState;
 use crate::narinfo;
-use crate::pack;
+use crate::ops::{self, GcOptions, UploadAdmission};
 use crate::sign::NarInfoSigner;
 use crate::store::NixStore;
 use crate::tokens::TokenStore;
@@ -91,21 +88,6 @@ fn parse_store_hash(value: &str) -> Result<StoreHash, Response> {
         tracing::warn!(hash = %value, %error, "rejected invalid store hash");
         (StatusCode::BAD_REQUEST, "invalid store hash").into_response()
     })
-}
-
-/// Parses a NAR filename and returns its canonical store identity.
-fn parse_nar_filename(name: &str) -> Result<StoreHash, Response> {
-    if name.is_empty()
-        || !name.is_ascii()
-        || !name
-            .bytes()
-            .all(|character| character.is_ascii_alphanumeric() || character == b'-')
-    {
-        return Err((StatusCode::BAD_REQUEST, "invalid NAR filename").into_response());
-    }
-
-    let hash = name.split_once('-').map_or(name, |(hash, _suffix)| hash);
-    parse_store_hash(hash)
 }
 
 // ConnectRPC service extension traits for registration
@@ -188,8 +170,10 @@ pub(crate) async fn measure_nar_bounded(
 /// `/{view}/{...}` REST patterns cannot shadow them), and the ConnectRPC
 /// service also acts as the fallback for unmatched paths.
 pub fn router(state: Arc<AppState>) -> Router {
-    // Build ConnectRPC service router.
-    let connect_router = build_connectrpc_router(Arc::clone(&state));
+    let upload_admission = UploadAdmission::new(state.config.uploads.max_concurrent);
+
+    // Build ConnectRPC service router sharing the server-wide upload admission budget.
+    let connect_router = build_connectrpc_router(Arc::clone(&state), upload_admission.clone());
     let connect_paths: Vec<String> = connect_router
         .methods()
         .map(|method| format!("/{method}"))
@@ -215,13 +199,22 @@ pub fn router(state: Arc<AppState>) -> Router {
         router = router.route_service(&path, connect_service.clone());
     }
 
-    router.fallback_service(connect_service).with_state(state)
+    router
+        .fallback_service(connect_service)
+        .layer(Extension(upload_admission))
+        .with_state(state)
 }
 
 /// Builds the ConnectRPC service router with all four RPC services
 /// (cache, build, gc, auth) registered against the shared state.
-fn build_connectrpc_router(state: Arc<AppState>) -> connectrpc::Router {
-    let cache_svc = Arc::new(services::cache::CacheServiceImpl::new(Arc::clone(&state)));
+fn build_connectrpc_router(
+    state: Arc<AppState>,
+    upload_admission: UploadAdmission,
+) -> connectrpc::Router {
+    let cache_svc = Arc::new(services::cache::CacheServiceImpl::with_upload_admission(
+        Arc::clone(&state),
+        upload_admission.semaphore(),
+    ));
     let build_svc = Arc::new(services::build::BuildServiceImpl {
         state: Arc::clone(&state),
     });
@@ -289,8 +282,7 @@ async fn cache_info_handler(
         return response;
     }
 
-    let mut body = nix_cache_info(&state.store_dir, 30);
-    body.push_str("Capabilities: pack-upload query-missing sse-logs zstd xz content-range\n");
+    let body = ops::nix_cache_info_text(&state.store_dir);
 
     (StatusCode::OK, [(header::CONTENT_TYPE, "text/plain")], body).into_response()
 }
@@ -329,72 +321,11 @@ async fn narinfo_handler(
         Err(response) => return response,
     };
 
-    let store_path = match state.views.check_visibility(&view, &hash) {
-        Ok(Some(path)) => path,
-        Ok(None) => return (StatusCode::NOT_FOUND, "path not in view").into_response(),
-        Err(e) => {
-            tracing::error!(view = %view, hash = %hash, error = %e, "visibility check failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("visibility check: {e}"),
-            )
-                .into_response();
-        }
+    let info = match ops::build_visible_narinfo(&state, &view, &hash).await {
+        Ok(info) => info,
+        Err(error) => return error.into_rest_response(),
     };
-
-    let info = match state.store.path_info(&store_path) {
-        Ok(Some(info)) => info,
-        Ok(None) => return (StatusCode::NOT_FOUND, "path not in store").into_response(),
-        Err(e) => {
-            tracing::error!(view = %view, hash = %hash, error = %e, "store query failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("store query: {e}"),
-            )
-                .into_response();
-        }
-    };
-
-    // Update access metadata (best-effort, don't fail the request).
-    let _ = access::update_access(&state.views, &view, &hash);
-
-    let measured_file = match measure_nar_bounded(&state, info.clone()).await {
-        Ok(measured_file) => measured_file,
-        Err(NarMaterializationError::Busy) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::RETRY_AFTER, "1")],
-                "NAR materialization capacity is busy",
-            )
-                .into_response();
-        }
-        Err(NarMaterializationError::Failed(error)) => {
-            tracing::error!(view = %view, hash = %hash, %error, "narinfo measurement failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "narinfo rendering failed",
-            )
-                .into_response();
-        }
-    };
-
-    let body = match narinfo::format_narinfo(
-        &info,
-        &state.store_dir,
-        &state.config.compression,
-        measured_file,
-        Some(&state.signer),
-    ) {
-        Ok(body) => body,
-        Err(error) => {
-            tracing::error!(view = %view, hash = %hash, %error, "narinfo rendering failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "narinfo rendering failed",
-            )
-                .into_response();
-        }
-    };
+    let body = core_narinfo::format(&info);
 
     tracing::info!(view = %view, hash = %hash, "narinfo served");
 
@@ -433,37 +364,15 @@ async fn nar_handler(
         return response;
     }
 
-    let zstd_level = state.config.compression.level;
-    let (name, compression) = if let Some(name) = filename.strip_suffix(".nar.zst") {
-        (name, Compression::Zstd { level: zstd_level })
-    } else if let Some(name) = filename.strip_suffix(".nar.xz") {
-        (name, Compression::Xz { level: zstd_level })
-    } else if let Some(name) = filename.strip_suffix(".nar") {
-        (name, Compression::None)
-    } else {
-        return (
-            StatusCode::BAD_REQUEST,
-            "expected .nar, .nar.zst, or .nar.xz suffix",
-        )
-            .into_response();
-    };
+    let (store_hash, compression) =
+        match ops::parse_nar_download_filename(&filename, state.config.compression.level) {
+            Ok(parsed) => parsed,
+            Err(error) => return error.into_rest_response(),
+        };
 
-    let store_hash = match parse_nar_filename(name) {
-        Ok(hash) => hash,
-        Err(response) => return response,
-    };
-
-    let store_path = match state.views.check_visibility(&view, &store_hash) {
-        Ok(Some(path)) => path,
-        Ok(None) => return (StatusCode::NOT_FOUND, "path not in view").into_response(),
-        Err(e) => {
-            tracing::error!(view = %view, hash = %store_hash, error = %e, "visibility check failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("visibility check: {e}"),
-            )
-                .into_response();
-        }
+    let store_path = match ops::resolve_visible_store_path(&state, &view, &store_hash) {
+        Ok(path) => path,
+        Err(error) => return error.into_rest_response(),
     };
 
     if let Some(range) = headers.get(header::RANGE) {
@@ -682,23 +591,16 @@ async fn query_missing_handler(
         return (StatusCode::FORBIDDEN, "view not authorized").into_response();
     }
 
-    let mut missing = Vec::new();
-    for path in &body.paths {
-        match state.store.is_valid_path_or_hash(path) {
-            Ok(true) => {}
-            Ok(false) => missing.push(path.clone()),
-            Err(e) => {
-                tracing::error!(view = %view, error = %e, "store query failed in query-missing");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("store query: {e}"),
-                )
-                    .into_response();
-            }
+    let total = body.paths.len();
+    let missing = match ops::query_missing_paths(&state, body.paths).await {
+        Ok(missing) => missing,
+        Err(error) => {
+            tracing::error!(view = %view, %error, "store query failed in query-missing");
+            return error.into_rest_response();
         }
-    }
+    };
 
-    tracing::info!(view = %view, total = body.paths.len(), missing = missing.len(), "query-missing completed");
+    tracing::info!(view = %view, total, missing = missing.len(), "query-missing completed");
     Json(serde_json::json!({ "missing": missing })).into_response()
 }
 
@@ -740,6 +642,7 @@ fn upload_session_error(error: SessionError) -> Response {
 async fn upload_path_handler(
     Path((view, hash)): Path<(String, String)>,
     State(state): State<Arc<AppState>>,
+    Extension(upload_admission): Extension<UploadAdmission>,
     AuthClaims(claims): AuthClaims,
     headers: HeaderMap,
     body: Bytes,
@@ -765,24 +668,13 @@ async fn upload_path_handler(
         return (StatusCode::FORBIDDEN, "build permission required").into_response();
     }
 
-    // Enforce per-view max_paths quota.
-    if let Some(view_config) = state.views.get_view(&view) {
-        if let Some(max_paths) = view_config.max_paths {
-            match state.views.count_roots(&view) {
-                Ok(count) if count >= max_paths => {
-                    tracing::warn!(view = %view, count, max_paths, "upload rejected: max_paths exceeded");
-                    return (
-                        StatusCode::INSUFFICIENT_STORAGE,
-                        format!("view has {count} rooted paths, max is {max_paths}"),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    tracing::error!(view = %view, error = %e, "failed to count roots for quota check");
-                }
-                _ => {}
-            }
-        }
+    let _permit = match upload_admission.try_acquire() {
+        Ok(permit) => permit,
+        Err(error) => return error.into_rest_response(),
+    };
+
+    if let Err(error) = ops::check_view_max_paths(&state, &view) {
+        return error.into_rest_response();
     }
 
     if let Some(content_range) = headers.get(header::CONTENT_RANGE) {
@@ -811,10 +703,19 @@ async fn upload_path_handler(
 
         if progress.is_complete() {
             tracing::info!(view = %view, hash = %hash, total_bytes = progress.total, "chunked upload complete, importing");
-            let response =
-                import_nar_file_with_tmp_root(&progress.path, &state.views, &view, &hash).await;
+            let result = ops::import_nar_file_with_offset(
+                &progress.path,
+                upload_session::HEADER_LENGTH,
+            )
+            .await
+            .and_then(|imported| {
+                ops::register_imported_nar(&state.views, &view, imported, Some(&hash))
+            });
             upload_session::remove(&progress.path).await;
-            return response;
+            return match result {
+                Ok(imported) => Json(serde_json::json!({ "path": imported })).into_response(),
+                Err(error) => error.into_rest_response(),
+            };
         }
 
         return (
@@ -827,174 +728,16 @@ async fn upload_path_handler(
             .into_response();
     }
 
-    // No Content-Range — import the full body directly (original behavior).
+    // No Content-Range — import the full body directly.
     tracing::info!(view = %view, hash = %hash, bytes = body.len(), "upload received, importing");
-    import_nar_with_tmp_root(&body, &state.views, &view, &hash).await
-}
-
-/// Imports NAR data via `nix-store --import` and returns the imported
-/// store path, after vetting it with
-/// [`pack::validate_imported_path`]. Failures are returned as ready-made
-/// error responses (`500` for process errors, `400` for import or
-/// validation rejections).
-async fn import_nar(data: &[u8]) -> Result<String, Response> {
-    let mut reader = std::io::Cursor::new(data);
-    import_nar_reader(&mut reader).await
-}
-
-async fn import_nar_file(path: &std::path::Path) -> Result<String, Response> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
+    let mut reader = std::io::Cursor::new(&body[..]);
+    match ops::import_nar_reader(&mut reader)
         .await
-        .map_err(|error| {
-            tracing::error!(%error, "failed to open completed upload");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("opening completed upload: {error}"),
-            )
-                .into_response()
-        })?;
-    file.seek(std::io::SeekFrom::Start(upload_session::HEADER_LENGTH))
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "failed to read completed upload header");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("reading completed upload header: {error}"),
-            )
-                .into_response()
-        })?;
-    import_nar_reader(&mut file).await
-}
-
-async fn import_nar_reader<R>(reader: &mut R) -> Result<String, Response>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut child = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .arg("--import")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            tracing::error!(error = %e, "failed to spawn nix-store --import");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("spawning nix-store --import: {e}"),
-            )
-                .into_response()
-        })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        tokio::io::copy(reader, &mut stdin).await.map_err(|e| {
-            tracing::error!(error = %e, "failed to write NAR to nix-store");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("writing NAR to nix-store: {e}"),
-            )
-                .into_response()
-        })?;
-        drop(stdin);
+        .and_then(|imported| ops::register_imported_nar(&state.views, &view, imported, Some(&hash)))
+    {
+        Ok(imported) => Json(serde_json::json!({ "path": imported })).into_response(),
+        Err(error) => error.into_rest_response(),
     }
-
-    let output = child.wait_with_output().await.map_err(|e| {
-        tracing::error!(error = %e, "failed waiting for nix-store --import");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("waiting for nix-store --import: {e}"),
-        )
-            .into_response()
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::error!(stderr = %stderr, "nix-store --import failed");
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("nix-store --import failed: {stderr}"),
-        )
-            .into_response());
-    }
-
-    let imported = String::from_utf8_lossy(&output.stdout).trim().to_string();
-
-    if let Err(reason) = pack::validate_imported_path(&imported).await {
-        tracing::warn!(path = %imported, reason = %reason, "imported path rejected");
-        return Err((StatusCode::BAD_REQUEST, reason).into_response());
-    }
-
-    tracing::info!(path = %imported, "store path imported");
-    Ok(imported)
-}
-
-/// Imports NAR data and creates a temporary GC root in the given view,
-/// returning the `{"path": ...}` JSON response (or the import's error
-/// response). A failure to create the tmp root is logged but not fatal.
-async fn import_nar_with_tmp_root(
-    data: &[u8],
-    views: &ViewManager,
-    view: &str,
-    expected_hash: &StoreHash,
-) -> Response {
-    let imported = match import_nar(data).await {
-        Ok(path) => path,
-        Err(resp) => return resp,
-    };
-
-    finish_import(imported, views, view, expected_hash)
-}
-
-async fn import_nar_file_with_tmp_root(
-    path: &std::path::Path,
-    views: &ViewManager,
-    view: &str,
-    expected_hash: &StoreHash,
-) -> Response {
-    let imported = match import_nar_file(path).await {
-        Ok(path) => path,
-        Err(response) => return response,
-    };
-
-    finish_import(imported, views, view, expected_hash)
-}
-
-fn finish_import(
-    imported: String,
-    views: &ViewManager,
-    view: &str,
-    expected_hash: &StoreHash,
-) -> Response {
-    let imported_hash = match StoreHash::from_store_path(&imported) {
-        Ok(hash) => hash,
-        Err(error) => {
-            tracing::warn!(path = %imported, %error, "import returned an invalid store path");
-            return (
-                StatusCode::BAD_REQUEST,
-                "import returned an invalid store path",
-            )
-                .into_response();
-        }
-    };
-    if &imported_hash != expected_hash {
-        tracing::warn!(path = %imported, expected = %expected_hash, actual = %imported_hash, "import returned a different store identity");
-        return (
-            StatusCode::BAD_REQUEST,
-            "imported store identity does not match request",
-        )
-            .into_response();
-    }
-
-    // Create a temporary GC root to protect the path until its build creates bin/ roots.
-    if let Err(e) = views.create_tmp_root(view, &imported_hash, &imported) {
-        tracing::warn!(view = %view, path = %imported, error = %e, "failed to create tmp GC root");
-    }
-
-    Json(serde_json::json!({ "path": imported })).into_response()
 }
 
 /// `HEAD /{view}/store/{hash}` — queries the progress of a partial upload.
@@ -1081,33 +824,9 @@ async fn build_handler(
         return (StatusCode::FORBIDDEN, "build permission required").into_response();
     }
 
-    // Reject builds during drain.
-    if state.drain.is_draining() {
-        tracing::warn!(view = %view, drv = %query.drv, "build rejected during drain");
-        return (StatusCode::SERVICE_UNAVAILABLE, "server is shutting down").into_response();
-    }
-
     let drv_path = &query.drv;
-
-    // Verify the .drv exists in the store.
-    match state.store.is_valid_path(drv_path) {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::warn!(view = %view, drv = %drv_path, "derivation not found");
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("derivation not found: {drv_path}"),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            tracing::error!(view = %view, drv = %drv_path, error = %e, "store query failed for build");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("store query: {e}"),
-            )
-                .into_response();
-        }
+    if let Err(error) = ops::validate_build_derivations(&state, std::slice::from_ref(&query.drv)) {
+        return error.into_rest_response();
     }
 
     // Parse Last-Event-ID for reconnection replay.
@@ -1206,36 +925,8 @@ async fn build_closure_handler(
         return (StatusCode::FORBIDDEN, "build permission required").into_response();
     }
 
-    if state.drain.is_draining() {
-        tracing::warn!(view = %view, count = body.drvs.len(), "build-closure rejected during drain");
-        return (StatusCode::SERVICE_UNAVAILABLE, "server is shutting down").into_response();
-    }
-
-    if body.drvs.is_empty() {
-        return (StatusCode::BAD_REQUEST, "drvs list is empty").into_response();
-    }
-
-    // Verify all drvs exist in the store.
-    for drv_path in &body.drvs {
-        match state.store.is_valid_path(drv_path) {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::warn!(view = %view, drv = %drv_path, "derivation not found in build-closure");
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("derivation not found: {drv_path}"),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                tracing::error!(view = %view, drv = %drv_path, error = %e, "store query failed in build-closure");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("store query: {e}"),
-                )
-                    .into_response();
-            }
-        }
+    if let Err(error) = ops::validate_build_derivations(&state, &body.drvs) {
+        return error.into_rest_response();
     }
 
     tracing::info!(view = %view, count = body.drvs.len(), "build-closure started");
@@ -1336,6 +1027,7 @@ fn format_build_closure_sse_event(drv: &str, event: &crate::build::BuildEvent) -
 async fn upload_pack_handler(
     Path(view): Path<String>,
     State(state): State<Arc<AppState>>,
+    Extension(upload_admission): Extension<UploadAdmission>,
     AuthClaims(claims): AuthClaims,
     body: Bytes,
 ) -> Response {
@@ -1356,58 +1048,23 @@ async fn upload_pack_handler(
         return (StatusCode::FORBIDDEN, "build permission required").into_response();
     }
 
-    // Enforce per-view max_paths quota.
-    if let Some(view_config) = state.views.get_view(&view) {
-        if let Some(max_paths) = view_config.max_paths {
-            match state.views.count_roots(&view) {
-                Ok(count) if count >= max_paths => {
-                    tracing::warn!(view = %view, count, max_paths, "upload-pack rejected: max_paths exceeded");
-                    return (
-                        StatusCode::INSUFFICIENT_STORAGE,
-                        format!("view has {count} rooted paths, max is {max_paths}"),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    tracing::error!(view = %view, error = %e, "failed to count roots for quota check");
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let entries = match pack::parse_pack(&body, state.config.uploads.max_pack_entries) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::warn!(view = %view, error = %e, "invalid pack upload");
-            return (StatusCode::BAD_REQUEST, format!("invalid pack: {e}")).into_response();
-        }
+    let _permit = match upload_admission.try_acquire() {
+        Ok(permit) => permit,
+        Err(error) => return error.into_rest_response(),
     };
 
-    let count = entries.len();
+    if let Err(error) = ops::check_view_max_paths(&state, &view) {
+        return error.into_rest_response();
+    }
 
-    match pack::import_pack(&entries).await {
-        Ok(paths) => {
-            // Create temporary GC roots for all imported paths.
-            for path in &paths {
-                if let Ok(hash) = StoreHash::from_store_path(path) {
-                    if let Err(e) = state.views.create_tmp_root(&view, &hash, path) {
-                        tracing::warn!(view = %view, path = %path, error = %e, "failed to create tmp GC root for pack entry");
-                    }
-                }
-            }
-            tracing::info!(view = %view, accepted = count, paths = paths.len(), "pack upload completed");
-            Json(serde_json::json!({
-                "accepted": count,
-                "rejected": 0,
-                "paths": paths,
-            }))
-            .into_response()
-        }
-        Err(e) => {
-            tracing::error!(view = %view, error = %e, "pack import failed");
-            (StatusCode::BAD_REQUEST, format!("pack import failed: {e}")).into_response()
-        }
+    match ops::import_pack_bytes(&state, &view, &body).await {
+        Ok(result) => Json(serde_json::json!({
+            "accepted": result.accepted,
+            "rejected": 0,
+            "paths": result.paths,
+        }))
+        .into_response(),
+        Err(error) => error.into_rest_response(),
     }
 }
 
@@ -1462,116 +1119,43 @@ async fn gc_handler(
 
     tracing::info!(view = %view, dry_run = body.dry_run, collect = body.collect, "GC triggered");
 
-    use crate::evict;
-
-    // Step 1: Expire TTL roots.
-    let expired = match evict::expire_ttl_roots(&state.views, &view) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::error!(view = %view, error = %e, "TTL expiry failed");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("TTL expiry: {e}"),
-            )
-                .into_response();
-        }
+    let summary = match ops::run_view_gc(
+        &state,
+        &view,
+        GcOptions {
+            dry_run: body.dry_run,
+            collect: body.collect,
+            max_size: body.max_size,
+        },
+    )
+    .await
+    {
+        Ok(summary) => summary,
+        Err(error) => return error.into_rest_response(),
     };
 
-    if !expired.is_empty() {
-        tracing::info!(view = %view, count = expired.len(), "TTL roots expired");
-    }
-
-    // Step 2: Budget-based eviction if max_size is specified.
-    let mut evicted = Vec::new();
-    if let Some(max_size) = body.max_size {
-        match evict::evict_until_budget(&state.store, &state.views, &view, max_size, body.dry_run) {
-            Ok(candidates) => {
-                if !candidates.is_empty() {
-                    tracing::info!(view = %view, count = candidates.len(), max_size, "eviction candidates selected");
-                }
-                evicted = candidates
-                    .iter()
-                    .map(|c| {
-                        serde_json::json!({
-                            "hash": c.hash,
-                            "store_path": c.store_path,
-                            "unique_size": c.unique_size,
-                            "age_days": c.age_days,
-                            "score": c.score,
-                        })
-                    })
-                    .collect();
-            }
-            Err(e) => {
-                tracing::error!(view = %view, error = %e, "eviction failed");
-                return (StatusCode::INTERNAL_SERVER_ERROR, format!("eviction: {e}"))
-                    .into_response();
-            }
-        }
-    }
-
-    // Step 3: Run `nix-store --gc` when collect is true and not a dry run.
-    let collected = if body.collect && !body.dry_run {
-        match Command::new("nix-store")
-            .envs(aos_nix_env())
-            .arg("--gc")
-            .arg("--print-freed")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => match child.wait_with_output().await {
-                Ok(output) if output.status.success() => {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    // nix-store --gc --print-freed outputs freed bytes on the last line.
-                    let freed_bytes: u64 = stdout
-                        .lines()
-                        .last()
-                        .and_then(|line| line.trim().parse().ok())
-                        .unwrap_or(0);
-                    tracing::info!(view = %view, freed_bytes, "nix-store --gc completed");
-                    Some(serde_json::json!({
-                        "freed_bytes": freed_bytes,
-                    }))
-                }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    tracing::error!(view = %view, stderr = %stderr, "nix-store --gc failed");
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("nix-store --gc failed: {stderr}"),
-                    )
-                        .into_response();
-                }
-                Err(e) => {
-                    tracing::error!(view = %view, error = %e, "waiting for nix-store --gc failed");
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("waiting for nix-store --gc: {e}"),
-                    )
-                        .into_response();
-                }
-            },
-            Err(e) => {
-                tracing::error!(view = %view, error = %e, "spawning nix-store --gc failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("spawning nix-store --gc: {e}"),
-                )
-                    .into_response();
-            }
-        }
-    } else {
-        None
-    };
-
-    tracing::info!(view = %view, expired = expired.len(), evicted = evicted.len(), "GC completed");
+    let evicted: Vec<serde_json::Value> = summary
+        .candidates
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "hash": c.hash,
+                "store_path": c.store_path,
+                "unique_size": c.unique_size,
+                "age_days": c.age_days,
+                "score": c.score,
+            })
+        })
+        .collect();
+    let collected = summary
+        .collected_bytes
+        .map(|freed_bytes| serde_json::json!({ "freed_bytes": freed_bytes }));
 
     Json(serde_json::json!({
-        "expired": expired.len(),
+        "expired": summary.expired,
         "evicted": evicted.len(),
         "eviction_candidates": evicted,
-        "dry_run": body.dry_run,
+        "dry_run": summary.dry_run,
         "collected": collected,
     }))
     .into_response()
@@ -1580,10 +1164,11 @@ async fn gc_handler(
 #[cfg(test)]
 mod tests {
     use super::{
-        NarMaterializationError, format_build_closure_sse_event, parse_nar_filename,
-        parse_range_header, try_nar_materialization_permit,
+        NarMaterializationError, format_build_closure_sse_event, parse_range_header,
+        try_nar_materialization_permit,
     };
     use crate::build::{BuildEvent, BuildEventKind};
+    use crate::ops::parse_nar_filename;
     use std::sync::Arc;
     use tokio::sync::Semaphore;
 

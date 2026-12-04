@@ -9,13 +9,13 @@ aos-deployment.workspace = true
 aos-deployment-format.workspace = true
 thiserror.workspace = true
 aos-registry-client.workspace = true
-aos-registry-authoring.workspace = true
 aos-nar = { workspace = true, features = ["compression"] }
 aos-nix.workspace = true
 aos-cli-ui.workspace = true
 aos-module-format = { workspace = true }
 aos-activation = { workspace = true }
 aos-core = { workspace = true }
+aos-fs = { workspace = true }
 aos-module-docs = { workspace = true }
 aos-nix-cache = { workspace = true }
 aos-transfer = { workspace = true, features = ["transfer"] }
@@ -36,6 +36,7 @@ base64 = { workspace = true }
 clap = { workspace = true }
 semver = { workspace = true }
 zstd = { workspace = true }
+xz2 = { workspace = true }
 url = { workspace = true }
 tempfile = { workspace = true }
 libc = { workspace = true }
@@ -44,6 +45,13 @@ ssh-key = { workspace = true }
 rustix = { workspace = true, features = ["event", "net", "process"] }
 
 [dev-dependencies]
+aos-registry-authoring = { workspace = true }
 aos-registry-client = { workspace = true, features = ["test-support"] }
 crc32fast = { workspace = true }
 zbus = { version = "5", default-features = false, features = ["tokio", "p2p", "bus-impl"] }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

@@ -13,6 +13,9 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::cache::NarCompression;
+use crate::wire;
+
 /// Reports a content digest that differs from its authenticated expectation.
 #[derive(Debug, Error)]
 pub enum NarVerificationError {
@@ -137,7 +140,7 @@ pub fn verify_download_hash(path: &Path, expected: &str) -> Result<()> {
 /// the file cannot be opened, is not valid zstd, or `expected` is a
 /// malformed SRI hash.
 pub fn verify_nar_hash(path: &Path, expected: &str) -> Result<()> {
-    verify_nar_hash_with_compression(path, expected, "zstd")
+    verify_nar_hash_with_compression(path, expected, NarCompression::Zstd)
 }
 
 /// Verifies a NAR hash using the transport encoding declared by narinfo.
@@ -149,19 +152,19 @@ pub fn verify_nar_hash(path: &Path, expected: &str) -> Result<()> {
 pub fn verify_nar_hash_with_compression(
     path: &Path,
     expected: &str,
-    compression: &str,
+    compression: NarCompression,
 ) -> Result<()> {
     let file = File::open(path)
         .with_context(|| format!("opening {} for NAR hash verification", path.display()))?;
     let reader = BufReader::new(file);
     let actual = match compression {
-        "none" => sha256_stream(reader)?,
-        "zstd" => {
+        NarCompression::None => sha256_stream(reader)?,
+        NarCompression::Zstd => {
             let decoder = zstd::stream::read::Decoder::new(reader)
                 .with_context(|| format!("creating zstd decoder for {}", path.display()))?;
             sha256_stream(decoder)?
         }
-        other => bail!("unsupported NAR compression '{other}'"),
+        NarCompression::Xz => bail!("unsupported NAR compression 'xz'"),
     };
     if !sha256_hashes_equal(&actual, expected)? {
         return Err(NarVerificationError::HashMismatch {
@@ -188,17 +191,17 @@ pub fn verify_nar_identity_with_compression(
     path: &Path,
     expected_hash: &str,
     expected_size: u64,
-    compression: &str,
+    compression: NarCompression,
 ) -> Result<()> {
     let file = File::open(path)
         .with_context(|| format!("opening {} for NAR identity verification", path.display()))?;
     let reader: Box<dyn Read> = match compression {
-        "none" => Box::new(BufReader::new(file)),
-        "zstd" => Box::new(
+        NarCompression::None => Box::new(BufReader::new(file)),
+        NarCompression::Zstd => Box::new(
             zstd::stream::read::Decoder::new(BufReader::new(file))
                 .with_context(|| format!("creating zstd decoder for {}", path.display()))?,
         ),
-        other => bail!("unsupported NAR compression '{other}'"),
+        NarCompression::Xz => bail!("unsupported NAR compression 'xz'"),
     };
     let limit = expected_size
         .checked_add(1)
@@ -256,7 +259,7 @@ pub fn extract_regular_file_nar(
         output,
         expected_file_size,
         expected_nar_size,
-        "zstd",
+        NarCompression::Zstd,
     )
 }
 
@@ -275,36 +278,36 @@ pub fn extract_regular_file_nar_with_compression(
     mut output: impl Write,
     expected_file_size: u64,
     expected_nar_size: u64,
-    compression: &str,
+    compression: NarCompression,
 ) -> Result<()> {
     let file = File::open(path)
         .with_context(|| format!("opening {} for NAR extraction", path.display()))?;
     let reader = BufReader::new(file);
     let decoder: Box<dyn Read> = match compression {
-        "none" => Box::new(reader),
-        "zstd" => Box::new(
+        NarCompression::None => Box::new(reader),
+        NarCompression::Zstd => Box::new(
             zstd::stream::read::Decoder::new(reader)
                 .with_context(|| format!("creating zstd decoder for {}", path.display()))?,
         ),
-        other => bail!("unsupported NAR compression '{other}'"),
+        NarCompression::Xz => bail!("unsupported NAR compression 'xz'"),
     };
     let mut reader = CountingReader::new(decoder);
 
-    expect_nix_string(&mut reader, b"nix-archive-1", "archive magic")?;
-    expect_nix_string(&mut reader, b"(", "root opening marker")?;
-    expect_nix_string(&mut reader, b"type", "root type attribute")?;
-    expect_nix_string(&mut reader, b"regular", "regular-file root type")?;
-    expect_nix_string(&mut reader, b"contents", "non-executable file contents")?;
+    wire::expect_string(&mut reader, wire::NAR_MAGIC, "archive magic")?;
+    wire::expect_string(&mut reader, b"(", "root opening marker")?;
+    wire::expect_string(&mut reader, b"type", "root type attribute")?;
+    wire::expect_string(&mut reader, b"regular", "regular-file root type")?;
+    wire::expect_string(&mut reader, b"contents", "non-executable file contents")?;
 
-    let content_size = read_u64(&mut reader, "file content size")?;
+    let content_size = wire::read_u64(&mut reader, "file content size")?;
     if content_size != expected_file_size {
         bail!(
             "NAR regular-file size {content_size} does not match signed image size {expected_file_size}"
         );
     }
-    copy_exact(&mut reader, &mut output, content_size)?;
-    read_zero_padding(&mut reader, content_size, "file contents")?;
-    expect_nix_string(&mut reader, b")", "root closing marker")?;
+    wire::copy_exact(&mut reader, &mut output, content_size)?;
+    wire::read_zero_padding(&mut reader, content_size, "file contents")?;
+    wire::expect_string(&mut reader, b")", "root closing marker")?;
 
     let mut trailing = [0_u8; 1];
     if reader.read(&mut trailing)? != 0 {
@@ -347,61 +350,6 @@ impl<R: Read> Read for CountingReader<R> {
             .ok_or_else(|| std::io::Error::other("NAR byte count overflow"))?;
         Ok(count)
     }
-}
-
-fn read_u64(reader: &mut impl Read, label: &str) -> Result<u64> {
-    let mut encoded = [0_u8; 8];
-    reader
-        .read_exact(&mut encoded)
-        .with_context(|| format!("reading NAR {label}"))?;
-    Ok(u64::from_le_bytes(encoded))
-}
-
-fn expect_nix_string(reader: &mut impl Read, expected: &[u8], label: &str) -> Result<()> {
-    let size = read_u64(reader, label)?;
-    if size != expected.len() as u64 {
-        bail!("NAR {label} has an unexpected length");
-    }
-    let mut actual = vec![0_u8; expected.len()];
-    reader
-        .read_exact(&mut actual)
-        .with_context(|| format!("reading NAR {label}"))?;
-    if actual != expected {
-        bail!("NAR {label} is not the required regular-file encoding");
-    }
-    read_zero_padding(reader, size, label)
-}
-
-fn read_zero_padding(reader: &mut impl Read, size: u64, label: &str) -> Result<()> {
-    let padding = (8 - size % 8) % 8;
-    let mut bytes = [0_u8; 7];
-    reader
-        .read_exact(&mut bytes[..padding as usize])
-        .with_context(|| format!("reading NAR {label} padding"))?;
-    if bytes[..padding as usize].iter().any(|byte| *byte != 0) {
-        bail!("NAR {label} has non-zero padding");
-    }
-    Ok(())
-}
-
-fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, size: u64) -> Result<()> {
-    let mut remaining = size;
-    let mut buffer = [0_u8; 1024 * 1024];
-    while remaining != 0 {
-        let wanted = usize::try_from(remaining.min(buffer.len() as u64))
-            .context("converting NAR read size")?;
-        let count = reader
-            .read(&mut buffer[..wanted])
-            .context("reading NAR regular-file contents")?;
-        if count == 0 {
-            bail!("NAR ended before its declared regular-file contents");
-        }
-        writer
-            .write_all(&buffer[..count])
-            .context("writing extracted NAR regular file")?;
-        remaining -= count as u64;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -706,7 +654,7 @@ mod tests {
                 tmp.path(),
                 &hash,
                 u64::try_from(content.len()).unwrap(),
-                "zstd",
+                NarCompression::Zstd,
             )
             .is_ok()
         );
@@ -715,7 +663,7 @@ mod tests {
                 tmp.path(),
                 &hash,
                 u64::try_from(content.len() - 1).unwrap(),
-                "zstd",
+                NarCompression::Zstd,
             )
             .is_err()
         );

@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
+import pathlib
 import re
+import sys
 from typing import Any
+
+_HERE = pathlib.Path(__file__).resolve()
+_CANDIDATES = [_HERE.parent]
+if len(_HERE.parents) > 2:
+    _CANDIDATES.append(_HERE.parents[2] / "lib" / "testing")
+for _candidate in _CANDIDATES:
+    if (_candidate / "aos_qualification").is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+        break
+
+from aos_qualification.common import canonical, raw_digest as sha256
 
 PROBE_SCHEMA = "aos.release.native-adapter-postcondition-probe/v1"
 CELL_SUBJECT_SCHEMA = "aos.release.native-adapter-cell-cohort-subject/v1"
@@ -26,20 +38,6 @@ def _postcondition_kind(cell: dict[str, Any], name: str) -> str:
     ):
         raise RuntimeError("matrix cell postcondition policy is malformed")
     return kinds[name]
-
-
-def canonical(value: Any) -> bytes:
-    """Encodes one value in the canonical JSON dialect used by evidence."""
-
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode()
-
-
-def sha256(value: Any) -> str:
-    """Computes the raw canonical SHA-256 identity of one value."""
-
-    return "sha256:" + hashlib.sha256(canonical(value)).hexdigest()
 
 
 def _bound_cohort_subject(

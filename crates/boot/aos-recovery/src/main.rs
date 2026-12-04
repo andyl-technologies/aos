@@ -1,5 +1,7 @@
 //! Runs the bounded console application in the dedicated recovery initrd.
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 use std::fs;
 use std::io::{self, BufRead, Write};

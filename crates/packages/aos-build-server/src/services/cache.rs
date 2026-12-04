@@ -22,14 +22,12 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
 use aos_build_api::aos::cache::v1::*;
-use aos_nar::info as core_narinfo;
-use aos_nix::{StoreHash, aos_nix_env};
+use aos_nar::info::NarInfo as CoreNarInfo;
+use aos_nix::StoreHash;
 
-use crate::access;
-use crate::compress::{self, Compression};
-use crate::narinfo;
-use crate::pack;
-use crate::routes::{AppState, NarMaterializationError, measure_nar_bounded};
+use crate::compress;
+use crate::ops::{self, UploadAdmission};
+use crate::routes::AppState;
 use crate::services;
 #[cfg(test)]
 use crate::views::ViewManager;
@@ -45,9 +43,16 @@ pub struct CacheServiceImpl {
 }
 
 impl CacheServiceImpl {
-    /// Creates a cache service with the configured shared upload budget.
+    /// Creates a cache service with a newly allocated upload budget matching
+    /// `state.config.uploads.max_concurrent`.
     pub fn new(state: Arc<AppState>) -> Self {
         let upload_admission = Arc::new(Semaphore::new(state.config.uploads.max_concurrent));
+        Self::with_upload_admission(state, upload_admission)
+    }
+
+    /// Creates a cache service sharing `upload_admission` with the REST upload
+    /// handlers so concurrent upload limits apply server-wide.
+    pub fn with_upload_admission(state: Arc<AppState>, upload_admission: Arc<Semaphore>) -> Self {
         Self {
             state,
             upload_admission,
@@ -181,18 +186,12 @@ impl CacheService for CacheServiceImpl {
             .ok_or_else(|| ConnectError::new(ErrorCode::NotFound, "unknown view"))?;
         services::require_rpc_read_access(&ctx, &self.state, view, view_config.anonymous_read)?;
 
+        let meta = ops::cache_info_metadata(&self.state.store_dir);
         let response = CacheInfo {
-            store_dir: self.state.store_dir.clone(),
-            want_mass_query: true,
-            priority: 30,
-            capabilities: vec![
-                "pack-upload".into(),
-                "query-missing".into(),
-                "sse-logs".into(),
-                "zstd".into(),
-                "xz".into(),
-                "content-range".into(),
-            ],
+            store_dir: meta.store_dir,
+            want_mass_query: meta.want_mass_query,
+            priority: meta.priority as i32,
+            capabilities: meta.capabilities,
             ..Default::default()
         };
 
@@ -203,9 +202,9 @@ impl CacheService for CacheServiceImpl {
     ///
     /// Same read-access rules as `GetCacheInfo`. The hash must be visible
     /// in the view (`not_found` otherwise). Serving the info bumps the
-    /// path's access metadata for eviction scoring. Internally the narinfo
-    /// text is rendered (and signed) exactly as for REST, then parsed back
-    /// into the proto message.
+    /// path's access metadata for eviction scoring. Built directly from the
+    /// structured [`aos_nar::info::NarInfo`] without a text format/re-parse
+    /// round-trip.
     async fn get_nar_info<'a>(
         &'a self,
         ctx: RequestContext,
@@ -226,49 +225,11 @@ impl CacheService for CacheServiceImpl {
             .ok_or_else(|| ConnectError::new(ErrorCode::NotFound, "unknown view"))?;
         services::require_rpc_read_access(&ctx, &self.state, view, view_config.anonymous_read)?;
 
-        let store_path = self
-            .state
-            .views
-            .check_visibility(view, &store_hash)
-            .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("visibility check: {e}")))?
-            .ok_or_else(|| ConnectError::new(ErrorCode::NotFound, "path not in view"))?;
-
-        let info = self
-            .state
-            .store
-            .path_info(&store_path)
-            .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("store query: {e}")))?
-            .ok_or_else(|| ConnectError::new(ErrorCode::NotFound, "path not in store"))?;
-
-        // Update access metadata (best-effort).
-        let _ = access::update_access(&self.state.views, view, &store_hash);
-
-        let measured_file = measure_nar_bounded(&self.state, info.clone())
+        let info = ops::build_visible_narinfo(&self.state, view, &store_hash)
             .await
-            .map_err(|error| match error {
-                NarMaterializationError::Busy => ConnectError::new(
-                    ErrorCode::ResourceExhausted,
-                    "NAR materialization capacity is busy",
-                ),
-                NarMaterializationError::Failed(error) => ConnectError::new(
-                    ErrorCode::Internal,
-                    format!("narinfo measurement: {error:#}"),
-                ),
-            })?;
+            .map_err(ops::OpsError::into_connect_error)?;
 
-        let narinfo_text = narinfo::format_narinfo(
-            &info,
-            &self.state.store_dir,
-            &self.state.config.compression,
-            measured_file,
-            Some(&self.state.signer),
-        )
-        .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("narinfo rendering: {e}")))?;
-
-        // Parse the narinfo text back into structured fields.
-        let response = parse_narinfo_to_proto(&narinfo_text)?;
-
-        Response::ok(response)
+        Response::ok(core_narinfo_to_proto(info))
     }
 
     /// `QueryMissing` — reports which of the given store paths the server
@@ -290,20 +251,9 @@ impl CacheService for CacheServiceImpl {
         services::require_rpc_view(&ctx, &self.state, view)?;
 
         let store_paths: Vec<String> = req.store_paths.iter().map(|s| s.to_string()).collect();
-        let mut missing = Vec::new();
-
-        for path in &store_paths {
-            match self.state.store.is_valid_path_or_hash(path) {
-                Ok(true) => {}
-                Ok(false) => missing.push(path.clone()),
-                Err(e) => {
-                    return Err(ConnectError::new(
-                        ErrorCode::Internal,
-                        format!("store query: {e}"),
-                    ));
-                }
-            }
-        }
+        let missing = ops::query_missing_paths(&self.state, store_paths)
+            .await
+            .map_err(ops::OpsError::into_connect_error)?;
 
         Response::ok(QueryMissingResponse {
             missing,
@@ -324,11 +274,9 @@ impl CacheService for CacheServiceImpl {
         requests: InboundStream<UploadChunk>,
     ) -> ServiceResult<impl Encodable<UploadResponse> + Send + use<'a>> {
         services::require_rpc_claims(&ctx, &self.state)?;
-        let _permit = Arc::clone(&self.upload_admission)
-            .try_acquire_owned()
-            .map_err(|_| {
-                ConnectError::new(ErrorCode::ResourceExhausted, "upload capacity reached")
-            })?;
+        let _permit = UploadAdmission::from_semaphore(Arc::clone(&self.upload_admission))
+            .try_acquire()
+            .map_err(ops::OpsError::into_connect_error)?;
         let deadline = tokio::time::Instant::from_std(self.upload_deadline(&ctx));
 
         tokio::time::timeout_at(deadline, receive_nar_upload(self, &ctx, requests))
@@ -361,28 +309,19 @@ impl CacheService for CacheServiceImpl {
             .ok_or_else(|| ConnectError::new(ErrorCode::NotFound, "unknown view"))?;
         services::require_rpc_read_access(&ctx, &self.state, view, view_config.anonymous_read)?;
 
-        let zstd_level = self.state.config.compression.level;
-        let (name, compression) = if let Some(name) = filename.strip_suffix(".nar.zst") {
-            (name, Compression::Zstd { level: zstd_level })
-        } else if let Some(name) = filename.strip_suffix(".nar.xz") {
-            (name, Compression::Xz { level: zstd_level })
-        } else if let Some(name) = filename.strip_suffix(".nar") {
-            (name, Compression::None)
-        } else {
+        if req.offset != 0 {
             return Err(ConnectError::new(
-                ErrorCode::InvalidArgument,
-                "expected .nar, .nar.zst, or .nar.xz suffix",
+                ErrorCode::Unimplemented,
+                "resumed ConnectRPC NAR downloads with non-zero offset are not supported",
             ));
-        };
+        }
 
-        let store_hash = parse_nar_filename(name)?;
+        let (store_hash, compression) =
+            ops::parse_nar_download_filename(filename, self.state.config.compression.level)
+                .map_err(ops::OpsError::into_connect_error)?;
 
-        let store_path = self
-            .state
-            .views
-            .check_visibility(view, &store_hash)
-            .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("visibility check: {e}")))?
-            .ok_or_else(|| ConnectError::new(ErrorCode::NotFound, "path not in view"))?;
+        let store_path = ops::resolve_visible_store_path(&self.state, view, &store_hash)
+            .map_err(ops::OpsError::into_connect_error)?;
 
         let body = compress::nar_stream(&store_path, compression)
             .await
@@ -425,11 +364,9 @@ impl CacheService for CacheServiceImpl {
         requests: InboundStream<PackChunk>,
     ) -> ServiceResult<impl Encodable<UploadPackResponse> + Send + use<'a>> {
         services::require_rpc_claims(&ctx, &self.state)?;
-        let _permit = Arc::clone(&self.upload_admission)
-            .try_acquire_owned()
-            .map_err(|_| {
-                ConnectError::new(ErrorCode::ResourceExhausted, "upload capacity reached")
-            })?;
+        let _permit = UploadAdmission::from_semaphore(Arc::clone(&self.upload_admission))
+            .try_acquire()
+            .map_err(ops::OpsError::into_connect_error)?;
         let deadline = tokio::time::Instant::from_std(self.upload_deadline(&ctx));
 
         tokio::time::timeout_at(deadline, receive_pack_upload(self, &ctx, requests))
@@ -446,26 +383,11 @@ fn authorize_upload_view(
     context: &RequestContext,
     view: &str,
 ) -> Result<(), ConnectError> {
-    let view_config = service
-        .state
-        .views
-        .get_view(view)
-        .ok_or_else(|| ConnectError::new(ErrorCode::NotFound, "unknown view"))?;
-    services::require_rpc_permission(context, &service.state, view, "build")?;
-
-    if let Some(maximum) = view_config.max_paths {
-        let count = service.state.views.count_roots(view).map_err(|error| {
-            ConnectError::new(ErrorCode::Internal, format!("counting view roots: {error}"))
-        })?;
-        if count >= maximum {
-            return Err(ConnectError::new(
-                ErrorCode::ResourceExhausted,
-                format!("view has {count} rooted paths, max is {maximum}"),
-            ));
-        }
+    if service.state.views.get_view(view).is_none() {
+        return Err(ConnectError::new(ErrorCode::NotFound, "unknown view"));
     }
-
-    Ok(())
+    services::require_rpc_permission(context, &service.state, view, "build")?;
+    ops::check_view_max_paths(&service.state, view).map_err(ops::OpsError::into_connect_error)
 }
 
 async fn receive_nar_upload(
@@ -543,12 +465,11 @@ async fn receive_nar_upload(
         .flush()
         .await
         .map_err(internal_upload_error("flushing RPC upload spool"))?;
-    let imported = import_nar_file(&spool.path).await.map_err(|error| {
-        ConnectError::new(ErrorCode::Internal, format!("import failed: {error}"))
-    })?;
-    if let Ok(hash) = StoreHash::from_store_path(&imported) {
-        let _ = service.state.views.create_tmp_root(&view, &hash, &imported);
-    }
+    let imported = ops::import_nar_file_with_offset(&spool.path, 0)
+        .await
+        .map_err(ops::OpsError::into_connect_error)?;
+    let imported = ops::register_imported_nar(&service.state.views, &view, imported, None)
+        .map_err(ops::OpsError::into_connect_error)?;
 
     Ok(UploadResponse {
         store_path: imported,
@@ -612,112 +533,34 @@ async fn receive_pack_upload(
     }
 
     let data = spool.read_bounded().await?;
-    let entries = pack::parse_pack(&data, limits.max_pack_entries).map_err(|error| {
-        ConnectError::new(ErrorCode::InvalidArgument, format!("invalid pack: {error}"))
-    })?;
-    let count = entries.len();
-    let paths = pack::import_pack(&entries).await.map_err(|error| {
-        ConnectError::new(ErrorCode::Internal, format!("pack import failed: {error}"))
-    })?;
-    for path in &paths {
-        if let Ok(hash) = StoreHash::from_store_path(path) {
-            let _ = service.state.views.create_tmp_root(&view, &hash, path);
-        }
-    }
+    let result = ops::import_pack_bytes(&service.state, &view, &data)
+        .await
+        .map_err(ops::OpsError::into_connect_error)?;
 
     Ok(UploadPackResponse {
-        accepted: count as i32,
+        accepted: result.accepted as i32,
         rejected: 0,
-        paths,
+        paths: result.paths,
         ..Default::default()
     })
 }
 
-fn parse_nar_filename(name: &str) -> Result<StoreHash, ConnectError> {
-    if name.is_empty()
-        || !name.is_ascii()
-        || !name
-            .bytes()
-            .all(|character| character.is_ascii_alphanumeric() || character == b'-')
-    {
-        return Err(ConnectError::new(
-            ErrorCode::InvalidArgument,
-            "invalid NAR filename",
-        ));
-    }
-
-    let hash = name.split_once('-').map_or(name, |(hash, _suffix)| hash);
-    hash.parse().map_err(|error| {
-        ConnectError::new(
-            ErrorCode::InvalidArgument,
-            format!("invalid NAR filename: {error}"),
-        )
-    })
-}
-
-/// Parses rendered narinfo text into a proto `NarInfo` message.
-fn parse_narinfo_to_proto(narinfo_text: &str) -> Result<NarInfo, ConnectError> {
-    let parsed = core_narinfo::parse(narinfo_text)
-        .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("narinfo parse: {e}")))?;
-
-    Ok(NarInfo {
-        store_path: parsed.store_path,
-        url: parsed.url,
-        compression: parsed.compression,
-        file_hash: parsed.file_hash.unwrap_or_default(),
-        file_size: parsed.file_size.unwrap_or_default() as i64,
-        nar_hash: parsed.nar_hash,
-        nar_size: parsed.nar_size as i64,
-        references: parsed.references,
-        deriver: parsed.deriver.unwrap_or_default(),
-        signatures: parsed.signatures,
+/// Converts a structured [`CoreNarInfo`] directly into the ConnectRPC proto
+/// `NarInfo` message without formatting or re-parsing text.
+fn core_narinfo_to_proto(info: CoreNarInfo) -> NarInfo {
+    NarInfo {
+        store_path: info.store_path,
+        url: info.url,
+        compression: info.compression,
+        file_hash: info.file_hash.unwrap_or_default(),
+        file_size: info.file_size.unwrap_or_default() as i64,
+        nar_hash: info.nar_hash,
+        nar_size: info.nar_size as i64,
+        references: info.references,
+        deriver: info.deriver.unwrap_or_default(),
+        signatures: info.signatures,
         ..Default::default()
-    })
-}
-
-/// Imports a spooled NAR via `nix-store --import` and returns the imported
-/// store path, after vetting it with [`pack::validate_imported_path`].
-async fn import_nar_file(path: &Path) -> Result<String, String> {
-    use std::process::Stdio;
-    use tokio::process::Command;
-
-    let mut child = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .arg("--import")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("spawning nix-store --import: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| format!("opening spooled NAR: {e}"))?;
-        tokio::io::copy(&mut file, &mut stdin)
-            .await
-            .map_err(|e| format!("writing NAR: {e}"))?;
-        drop(stdin);
     }
-
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("waiting for nix-store: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("nix-store --import failed: {stderr}"));
-    }
-
-    let imported = String::from_utf8_lossy(&output.stdout).trim().to_string();
-
-    if let Err(reason) = pack::validate_imported_path(&imported).await {
-        return Err(reason);
-    }
-
-    Ok(imported)
 }
 
 #[cfg(test)]
@@ -1062,7 +905,7 @@ mod tests {
     fn rpc_nar_filenames_require_a_canonical_store_hash() {
         let valid_hash = "0123456789abcdfghijklmnpqrsvwxyz";
         assert_eq!(
-            parse_nar_filename(&format!("{valid_hash}-sha256-deadbeef"))
+            ops::parse_nar_filename(&format!("{valid_hash}-sha256-deadbeef"))
                 .unwrap()
                 .as_str(),
             valid_hash
@@ -1074,7 +917,7 @@ mod tests {
             "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-sha256-deadbeef",
         ] {
             assert!(
-                parse_nar_filename(filename).is_err(),
+                ops::parse_nar_filename(filename).is_err(),
                 "accepted {filename:?}"
             );
         }
@@ -1082,30 +925,59 @@ mod tests {
 
     #[test]
     fn narinfo_proto_preserves_download_metadata() {
-        let narinfo = "\
-StorePath: /nix/store/abc123-tool-1.0
-URL: nar/abc123-sha256-deadbeef.nar.zst
-Compression: zstd
-FileHash: sha256:feedface
-FileSize: 42
-NarHash: sha256:deadbeef
-NarSize: 24
-References: dep456-lib-1.0
-Deriver: drv789-tool.drv
-Sig: cache.example:signature
-";
+        let structured = CoreNarInfo {
+            store_path: "/nix/store/abc123-tool-1.0".into(),
+            url: "nar/abc123-sha256-deadbeef.nar.zst".into(),
+            compression: "zstd".into(),
+            file_hash: Some("sha256:feedface".into()),
+            file_size: Some(42),
+            nar_hash: "sha256:deadbeef".into(),
+            nar_size: 24,
+            references: vec!["dep456-lib-1.0".into()],
+            deriver: Some("drv789-tool.drv".into()),
+            signatures: vec!["cache.example:signature".into()],
+        };
 
-        let parsed = parse_narinfo_to_proto(narinfo).unwrap();
+        let proto = core_narinfo_to_proto(structured);
 
-        assert_eq!(parsed.store_path, "/nix/store/abc123-tool-1.0");
-        assert_eq!(parsed.url, "nar/abc123-sha256-deadbeef.nar.zst");
-        assert_eq!(parsed.compression, "zstd");
-        assert_eq!(parsed.file_hash, "sha256:feedface");
-        assert_eq!(parsed.file_size, 42);
-        assert_eq!(parsed.nar_hash, "sha256:deadbeef");
-        assert_eq!(parsed.nar_size, 24);
-        assert_eq!(parsed.references, vec!["dep456-lib-1.0"]);
-        assert_eq!(parsed.deriver, "drv789-tool.drv");
-        assert_eq!(parsed.signatures, vec!["cache.example:signature"]);
+        assert_eq!(proto.store_path, "/nix/store/abc123-tool-1.0");
+        assert_eq!(proto.url, "nar/abc123-sha256-deadbeef.nar.zst");
+        assert_eq!(proto.compression, "zstd");
+        assert_eq!(proto.file_hash, "sha256:feedface");
+        assert_eq!(proto.file_size, 42);
+        assert_eq!(proto.nar_hash, "sha256:deadbeef");
+        assert_eq!(proto.nar_size, 24);
+        assert_eq!(proto.references, vec!["dep456-lib-1.0"]);
+        assert_eq!(proto.deriver, "drv789-tool.drv");
+        assert_eq!(proto.signatures, vec!["cache.example:signature"]);
+    }
+
+    #[tokio::test]
+    async fn download_rejects_non_zero_offset_with_unimplemented() {
+        use buffa::Message as _;
+        use buffa::view::MessageView as _;
+
+        let (_directory, service, ctx) = test_service_with(1024, |cfg| {
+            cfg.views[0].anonymous_read = true;
+        });
+        let req = DownloadRequest {
+            view: "default".into(),
+            filename: "0123456789abcdfghijklmnpqrsvwxyz.nar".into(),
+            offset: 64,
+            ..Default::default()
+        };
+        let body = axum::body::Bytes::from(req.encode_to_vec());
+        let view = <DownloadRequest as buffa::HasMessageView>::View::decode_view(&body).unwrap();
+        let err = match CacheService::download(
+            &service,
+            ctx,
+            ServiceRequest::<DownloadRequest>::from_parts(&view, &body),
+        )
+        .await
+        {
+            Ok(_) => panic!("non-zero offset download must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, ErrorCode::Unimplemented);
     }
 }

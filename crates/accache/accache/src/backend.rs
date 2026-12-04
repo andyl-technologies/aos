@@ -454,9 +454,10 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
     fs::create_dir_all(parent)?;
     let mut temporary = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o666))
+        .permissions(fs::Permissions::from_mode(0o664))
         .tempfile_in(parent)?;
     temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
     temporary.persist(path)?;
     Ok(())
 }
@@ -550,6 +551,20 @@ mod tests {
         worker
             .join()
             .map_err(|_| anyhow::anyhow!("lock contender panicked"))??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writes_non_world_writable_file() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temporary = tempfile::tempdir()?;
+        let target = temporary.path().join("entry.bin");
+        super::atomic(&target, b"cached-bytes")?;
+        let mode = std::fs::metadata(&target)?.permissions().mode() & 0o777;
+        assert_eq!(mode & 0o002, 0, "cache entry must not be world-writable");
+        assert_eq!(std::fs::read(&target)?, b"cached-bytes");
         Ok(())
     }
 }

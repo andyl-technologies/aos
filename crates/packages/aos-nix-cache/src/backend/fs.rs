@@ -19,8 +19,8 @@ use super::conditional::{
     outcome_with_reported_versions, read_small_object, send_conditional_put, validate_relative_path,
 };
 use super::{
-    CacheBackend, ConditionalOutcome, Expectation, ObjectVersion, StaticFileIdentity,
-    TransferOptions, add_static_metadata_headers,
+    CacheBackend, ConditionalObjectStore, ConditionalOutcome, Expectation, NixBinaryCache,
+    ObjectStore, ObjectVersion, StaticFileIdentity, TransferOptions, add_static_metadata_headers,
 };
 
 /// Filesystem cache backend.
@@ -68,15 +68,7 @@ impl FsBackend {
 }
 
 #[async_trait]
-impl CacheBackend for FsBackend {
-    fn transfer_manager(&self) -> Option<&TransferEngine> {
-        Some(self.engine.as_ref())
-    }
-
-    fn transfer_options(&self) -> TransferOptions {
-        self.transfer.clone()
-    }
-
+impl ObjectStore for FsBackend {
     async fn exists(&self, relative_path: &str) -> Result<bool> {
         Ok(self.root.join(relative_path).exists())
     }
@@ -114,6 +106,105 @@ impl CacheBackend for FsBackend {
         }))
     }
 
+    async fn put_static_file(
+        &self,
+        relative_path: &str,
+        source: &std::path::Path,
+        content_type: Option<&str>,
+        cache_control: Option<&str>,
+        content_disposition: Option<&str>,
+        sha256: Option<&str>,
+    ) -> Result<()> {
+        if let Some(expected) =
+            sha256.filter(|_| cache_control == Some(super::IMMUTABLE_CACHE_CONTROL))
+        {
+            let root = self.root.clone();
+            let relative = relative_path.to_owned();
+            let source = source.to_path_buf();
+            let expected = expected.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                super::fs_resume::put(&root, &relative, &source, &expected)
+            })
+            .await
+            .context("filesystem upload task failed")?;
+        }
+        let url = self.file_url(relative_path);
+        let mut req = TransferRequest::put_file(&url, source.to_path_buf());
+        add_static_metadata_headers(
+            &mut req,
+            content_type,
+            cache_control,
+            content_disposition,
+            sha256,
+        );
+        self.engine
+            .execute(req)
+            .await
+            .with_context(|| format!("writing static file {url}"))?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ConditionalObjectStore for FsBackend {
+    async fn put_immutable_file(
+        &self,
+        relative_path: &str,
+        source: &std::path::Path,
+        sha256: &str,
+    ) -> Result<()> {
+        let root = self.root.clone();
+        let relative = relative_path.to_owned();
+        let source = source.to_path_buf();
+        let sha256 = sha256.to_owned();
+        tokio::task::spawn_blocking(move || {
+            super::fs_resume::put(&root, &relative, &source, &sha256)
+        })
+        .await
+        .context("filesystem immutable upload task failed")?
+    }
+
+    async fn get_static_object(
+        &self,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, ObjectVersion)>> {
+        validate_relative_path(relative_path)?;
+        let url = self.file_url(relative_path);
+
+        let object = read_small_object(&self.engine, &url, max_bytes).await?;
+        Ok(object.map(|object| {
+            let version = ObjectVersion(content_version(&object.bytes));
+            (object.bytes, version)
+        }))
+    }
+
+    async fn put_static_file_conditional(
+        &self,
+        relative_path: &str,
+        source: &std::path::Path,
+        content_type: Option<&str>,
+        cache_control: Option<&str>,
+        expect: Expectation,
+    ) -> Result<ConditionalOutcome> {
+        validate_relative_path(relative_path)?;
+        let url = self.file_url(relative_path);
+
+        let response = send_conditional_put(
+            &self.engine,
+            &url,
+            source,
+            content_type,
+            cache_control,
+            &expect,
+        )
+        .await?;
+        outcome_with_reported_versions(&url, response)
+    }
+}
+
+#[async_trait]
+impl NixBinaryCache for FsBackend {
     async fn has_narinfo(&self, store_hash: &str) -> Result<bool> {
         let url = self.narinfo_url(store_hash);
         let result = self.engine.head(&url).await?;
@@ -197,7 +288,7 @@ impl CacheBackend for FsBackend {
 
         let info_path = self.root.join("nix-cache-info");
         if !info_path.exists() {
-            let content = format!("StoreDir: {store_dir}\nWantMassQuery: 1\nPriority: 40\n");
+            let content = aos_nar::cache::nix_cache_info(store_dir, 40);
             let url = self.file_url("nix-cache-info");
             let req = TransferRequest::put(&url, content.into_bytes());
             self.engine
@@ -221,97 +312,15 @@ impl CacheBackend for FsBackend {
             .context("writing nix-cache-info")?;
         Ok(())
     }
+}
 
-    async fn put_static_file(
-        &self,
-        relative_path: &str,
-        source: &std::path::Path,
-        content_type: Option<&str>,
-        cache_control: Option<&str>,
-        content_disposition: Option<&str>,
-        sha256: Option<&str>,
-    ) -> Result<()> {
-        if let Some(expected) =
-            sha256.filter(|_| cache_control == Some(super::IMMUTABLE_CACHE_CONTROL))
-        {
-            let root = self.root.clone();
-            let relative = relative_path.to_owned();
-            let source = source.to_path_buf();
-            let expected = expected.to_owned();
-            return tokio::task::spawn_blocking(move || {
-                super::fs_resume::put(&root, &relative, &source, &expected)
-            })
-            .await
-            .context("filesystem upload task failed")?;
-        }
-        let url = self.file_url(relative_path);
-        let mut req = TransferRequest::put_file(&url, source.to_path_buf());
-        add_static_metadata_headers(
-            &mut req,
-            content_type,
-            cache_control,
-            content_disposition,
-            sha256,
-        );
-        self.engine
-            .execute(req)
-            .await
-            .with_context(|| format!("writing static file {url}"))?;
-        Ok(())
+#[async_trait]
+impl CacheBackend for FsBackend {
+    fn transfer_manager(&self) -> Option<&TransferEngine> {
+        Some(self.engine.as_ref())
     }
 
-    async fn put_immutable_file(
-        &self,
-        relative_path: &str,
-        source: &std::path::Path,
-        sha256: &str,
-    ) -> Result<()> {
-        let root = self.root.clone();
-        let relative = relative_path.to_owned();
-        let source = source.to_path_buf();
-        let sha256 = sha256.to_owned();
-        tokio::task::spawn_blocking(move || {
-            super::fs_resume::put(&root, &relative, &source, &sha256)
-        })
-        .await
-        .context("filesystem immutable upload task failed")?
-    }
-
-    async fn get_static_object(
-        &self,
-        relative_path: &str,
-        max_bytes: usize,
-    ) -> Result<Option<(Vec<u8>, ObjectVersion)>> {
-        validate_relative_path(relative_path)?;
-        let url = self.file_url(relative_path);
-
-        let object = read_small_object(&self.engine, &url, max_bytes).await?;
-        Ok(object.map(|object| {
-            let version = ObjectVersion(content_version(&object.bytes));
-            (object.bytes, version)
-        }))
-    }
-
-    async fn put_static_file_conditional(
-        &self,
-        relative_path: &str,
-        source: &std::path::Path,
-        content_type: Option<&str>,
-        cache_control: Option<&str>,
-        expect: Expectation,
-    ) -> Result<ConditionalOutcome> {
-        validate_relative_path(relative_path)?;
-        let url = self.file_url(relative_path);
-
-        let response = send_conditional_put(
-            &self.engine,
-            &url,
-            source,
-            content_type,
-            cache_control,
-            &expect,
-        )
-        .await?;
-        outcome_with_reported_versions(&url, response)
+    fn transfer_options(&self) -> TransferOptions {
+        self.transfer.clone()
     }
 }

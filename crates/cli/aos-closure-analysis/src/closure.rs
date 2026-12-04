@@ -17,8 +17,8 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result};
-use aos_nix::NixCli;
+use anyhow::{Context, Result, bail};
+use aos_nix::{NixCli, PathInfo};
 use serde::Serialize;
 
 use crate::scan::{self, store_name};
@@ -87,18 +87,7 @@ impl ClosureGraph {
         let mut fwd = vec![Vec::new(); n];
         let mut rev = vec![Vec::new(); n];
 
-        // `path_info_batch` preserves input order, so info[i] matches paths[i].
-        for (i, info) in infos.iter().enumerate() {
-            sizes[i] = info.nar_size;
-            for r in &info.references {
-                if let Some(&j) = index.get(r)
-                    && j != i
-                {
-                    fwd[i].push(j);
-                    rev[j].push(i);
-                }
-            }
-        }
+        populate_graph_edges(&paths, &infos, &index, &mut sizes, &mut fwd, &mut rev)?;
 
         let exclusive = exclusive_sizes(n, root_idx, &fwd, &rev, &sizes);
 
@@ -428,9 +417,61 @@ fn intersect(mut a: usize, mut b: usize, idom: &[usize], post: &[usize]) -> usiz
     a
 }
 
+/// Populates `sizes`, `fwd`, and `rev` after verifying that `infos` matches
+/// `paths` in length.
+fn populate_graph_edges(
+    paths: &[String],
+    infos: &[PathInfo],
+    index: &HashMap<String, usize>,
+    sizes: &mut [u64],
+    fwd: &mut [Vec<usize>],
+    rev: &mut [Vec<usize>],
+) -> Result<()> {
+    let n = paths.len();
+    if infos.len() != n {
+        bail!(
+            "path_info_batch returned {} entries for {} closure paths",
+            infos.len(),
+            n
+        );
+    }
+
+    // `path_info_batch` preserves input order, so info[i] matches paths[i].
+    for (i, info) in infos.iter().enumerate() {
+        sizes[i] = info.nar_size;
+        for r in &info.references {
+            if let Some(&j) = index.get(r)
+                && j != i
+            {
+                fwd[i].push(j);
+                rev[j].push(i);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn populate_graph_edges_rejects_mismatched_info_len() {
+        let paths = vec!["/nix/store/a".to_string(), "/nix/store/b".to_string()];
+        let index: HashMap<String, usize> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.clone(), i))
+            .collect();
+        let mut sizes = vec![0u64; 2];
+        let mut fwd = vec![Vec::new(); 2];
+        let mut rev = vec![Vec::new(); 2];
+
+        let err = populate_graph_edges(&paths, &[], &index, &mut sizes, &mut fwd, &mut rev)
+            .expect_err("mismatched info count must fail without panicking");
+        assert!(err.to_string().contains("returned 0 entries for 2"));
+    }
 
     #[test]
     fn pname_strips_version() {

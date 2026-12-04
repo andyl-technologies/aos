@@ -7,7 +7,6 @@
 
 mod commands;
 mod error;
-mod initial_sync;
 
 pub use commands::*;
 
@@ -18,21 +17,121 @@ pub mod provenance;
 pub mod security;
 
 /// Generates and serializes registry maintainer Ed25519 keys.
-pub mod sshkey;
+pub use aos_registry_client::sshkey;
 
 pub mod registry;
 pub mod registry_ops;
-use aos_registry_client::{config, security as client_security};
+use aos_registry_client::config;
+use aos_registry_client::consumer_ops::{self, RegistryAddRequest};
 use error::RegistryAuthoringError;
 #[cfg(test)]
 mod gitcmd;
 #[cfg(test)]
-mod testutil;
+use aos_registry_client::testutil;
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_registry_format::consumer::*;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+/// Returns whether an `apr` registry-authoring command is strictly read-only
+/// with respect to registry configuration and workspace state.
+///
+/// The match is exhaustive so new subcommands must explicitly classify their
+/// mutability for read-only container enforcement.
+#[must_use]
+pub fn is_read_only(command: &RegistryCommand) -> bool {
+    match command {
+        RegistryCommand::Stage { command } => matches!(
+            command,
+            RegistryStageCommand::List { .. } | RegistryStageCommand::Show { .. }
+        ),
+        RegistryCommand::List
+        | RegistryCommand::Show { .. }
+        | RegistryCommand::Packages { .. }
+        | RegistryCommand::Diff { .. }
+        | RegistryCommand::Status { .. }
+        | RegistryCommand::Log { .. }
+        | RegistryCommand::Store {
+            command: StoreCommand::Verify { .. },
+        }
+        | RegistryCommand::Trust {
+            command: TrustCommand::List { .. },
+        }
+        | RegistryCommand::Keys {
+            command: KeysCommand::List { .. },
+        }
+        | RegistryCommand::Branch {
+            command: BranchCommand::List { .. },
+        }
+        | RegistryCommand::Channel {
+            command: ChannelCommand::Status { .. },
+        }
+        | RegistryCommand::Change {
+            command: ChangeCommand::List { .. } | ChangeCommand::Show { .. },
+        } => true,
+        RegistryCommand::Verify { fix, .. } | RegistryCommand::Validate { fix, .. } => !*fix,
+        RegistryCommand::Cache {
+            command: CacheCommand::Gc { dry_run, .. },
+        }
+        | RegistryCommand::Release { dry_run, .. } => *dry_run,
+        RegistryCommand::Origin {
+            command:
+                OriginCommand::Config {
+                    upload_urls,
+                    token,
+                    view,
+                    http_user,
+                    http_password,
+                    header,
+                    s3_region,
+                    s3_profile,
+                    s3_endpoint,
+                    ssh_key,
+                    ssh_password,
+                    ssh_ask_pass,
+                    unset,
+                    ..
+                },
+        } => {
+            upload_urls.is_empty()
+                && token.is_none()
+                && view.is_none()
+                && http_user.is_none()
+                && http_password.is_none()
+                && header.is_empty()
+                && s3_region.is_none()
+                && s3_profile.is_none()
+                && s3_endpoint.is_none()
+                && ssh_key.is_none()
+                && ssh_password.is_none()
+                && !*ssh_ask_pass
+                && unset.is_empty()
+        }
+        RegistryCommand::Create { .. }
+        | RegistryCommand::Add { .. }
+        | RegistryCommand::Remove { .. }
+        | RegistryCommand::Enable { .. }
+        | RegistryCommand::Disable { .. }
+        | RegistryCommand::Trust { .. }
+        | RegistryCommand::Keys { .. }
+        | RegistryCommand::Publish { .. }
+        | RegistryCommand::Unpublish { .. }
+        | RegistryCommand::Commit { .. }
+        | RegistryCommand::Branch { .. }
+        | RegistryCommand::Push { .. }
+        | RegistryCommand::Pull { .. }
+        | RegistryCommand::Merge { .. }
+        | RegistryCommand::Channel { .. }
+        | RegistryCommand::Change { .. }
+        | RegistryCommand::Cache { .. }
+        | RegistryCommand::Store { .. }
+        | RegistryCommand::Origin { .. }
+        | RegistryCommand::Web { .. }
+        | RegistryCommand::Tag { .. }
+        | RegistryCommand::Sign { .. } => false,
+    }
+}
 
 /// Reports whether a registry subcommand honors the global `--dry-run` flag.
 ///
@@ -107,22 +206,20 @@ pub async fn run(
             no_verify,
             no_clone,
         } => {
-            registry_add(
-                config,
+            let request = RegistryAddRequest {
                 url,
-                name.as_deref(),
-                *priority,
-                commit.as_deref(),
-                branch.as_deref(),
-                channel.as_deref(),
-                tag.as_deref(),
-                version.as_deref(),
-                trust_key,
-                *no_verify,
-                !no_clone,
-                printer,
-            )
-            .await
+                name_override: name.as_deref(),
+                priority: *priority,
+                commit: commit.as_deref(),
+                branch: branch.as_deref(),
+                channel: channel.as_deref(),
+                tag: tag.as_deref(),
+                version: version.as_deref(),
+                trust_keys: trust_key,
+                no_verify: *no_verify,
+                clone: !no_clone,
+            };
+            registry_add(config, &request, printer).await
         }
         RegistryCommand::Remove {
             name,
@@ -529,31 +626,24 @@ pub async fn registry_list(config: &config::ApmConfig, printer: &Printer) -> Res
         .map(|(cfg, _)| cfg.name.as_str())
         .collect();
     let local = registry_ops::local_registries(&config.scope.registries_path(), &configured_names);
+    let summaries = consumer_ops::registry_list(config);
 
     if printer.mode() == OutputMode::Json {
-        let cache_dir = config.cache_path();
-        let registries = config
-            .registries
+        let registries = summaries
             .iter()
-            .map(|(reg_config, state)| {
-                let tracking = reg_config
-                    .tracking_mode()
-                    .map(|m| m.to_string())
-                    .unwrap_or_else(|_| "invalid".to_string());
-                let packages_dir = cache_dir.join(&reg_config.name).join("packages");
-                let signing_required = reg_config.signing.as_ref().map(|signing| signing.required);
+            .map(|summary| {
                 serde_json::json!({
-                    "name": &reg_config.name,
-                    "url": &reg_config.url,
-                    "priority": reg_config.priority,
-                    "enabled": reg_config.enabled,
-                    "status": if reg_config.enabled { "enabled" } else { "disabled" },
-                    "transport": format!("{:?}", reg_config.transport()),
-                    "tracking": tracking,
-                    "packages": count_packages_in_dir(&packages_dir),
-                    "last_update": state.as_ref().and_then(|state| state.last_update.as_ref()),
-                    "last_commit": state.as_ref().and_then(|state| state.last_commit.as_ref()),
-                    "signing_required": signing_required,
+                    "name": &summary.name,
+                    "url": &summary.url,
+                    "priority": summary.priority,
+                    "enabled": summary.enabled,
+                    "status": if summary.enabled { "enabled" } else { "disabled" },
+                    "transport": &summary.transport,
+                    "tracking": &summary.tracking,
+                    "packages": summary.packages,
+                    "last_update": &summary.last_update,
+                    "last_commit": &summary.last_commit,
+                    "signing_required": summary.signing_required,
                 })
             })
             .collect::<Vec<_>>();
@@ -561,7 +651,7 @@ pub async fn registry_list(config: &config::ApmConfig, printer: &Printer) -> Res
         return Ok(());
     }
 
-    if config.registries.is_empty() {
+    if summaries.is_empty() {
         printer.info(&format!(
             "No registries configured. Add one with `{} add <url>`.",
             aos_cli_ui::invocation::package_registry_command()
@@ -573,37 +663,28 @@ pub async fn registry_list(config: &config::ApmConfig, printer: &Printer) -> Res
     printer.header("Configured registries:");
     printer.plain("");
 
-    for (reg_config, state) in &config.registries {
-        let status = if reg_config.enabled {
+    for summary in &summaries {
+        let status = if summary.enabled {
             "enabled"
         } else {
             "disabled"
         };
 
-        let tracking = reg_config
-            .tracking_mode()
-            .map(|m| m.to_string())
-            .unwrap_or_else(|_| "invalid".to_string());
-
         printer.header(&format!(
             "  {} (priority {})",
-            reg_config.name, reg_config.priority
+            summary.name, summary.priority
         ));
-        printer.kv("URL", &reg_config.url);
+        printer.kv("URL", &summary.url);
         printer.kv("Status", status);
-        printer.kv("Transport", &format!("{:?}", reg_config.transport()));
-        printer.kv("Tracking", &tracking);
+        printer.kv("Transport", &summary.transport);
+        printer.kv("Tracking", &summary.tracking);
+        printer.kv("Packages", &format!("{}", summary.packages));
 
-        let cache_dir = config.cache_path();
-        let packages_dir = cache_dir.join(&reg_config.name).join("packages");
-        let pkg_count = count_packages_in_dir(&packages_dir);
-        printer.kv("Packages", &format!("{pkg_count}"));
-
-        if let Some(s) = state {
-            if let Some(ref ts) = s.last_update {
+        if summary.last_update.is_some() || summary.last_commit.is_some() {
+            if let Some(ref ts) = summary.last_update {
                 printer.kv("Last update", ts);
             }
-            if let Some(ref commit) = s.last_commit {
+            if let Some(ref commit) = summary.last_commit {
                 let short = &commit[..commit.len().min(12)];
                 printer.kv("Last commit", short);
             }
@@ -617,8 +698,8 @@ pub async fn registry_list(config: &config::ApmConfig, printer: &Printer) -> Res
             );
         }
 
-        if let Some(ref signing) = reg_config.signing {
-            printer.kv("Signing", &format!("required={}", signing.required));
+        if let Some(required) = summary.signing_required {
+            printer.kv("Signing", &format!("required={required}"));
         }
 
         printer.plain("");
@@ -656,222 +737,59 @@ fn print_local_registries(local: &[registry_ops::LocalRegistry], printer: &Print
     ));
 }
 
-/// `apr add` — register a registry by writing `registries.d/<name>.toml`
-/// (with at most one tracking field and optional `[registry.signing]`),
-/// pinning the `--trust-key` if given, then syncing the initial clone unless
-/// `--no-clone` was passed. A failed initial sync is non-fatal.
-struct RegistryAddConfigToml<'a> {
-    name: &'a str,
-    url: &'a str,
-    priority: u32,
-    commit: Option<&'a str>,
-    branch: Option<&'a str>,
-    channel: Option<&'a str>,
-    tag: Option<&'a str>,
-    version: Option<&'a str>,
-    trusted_key: Option<&'a client_security::TrustedKey>,
-    no_verify: bool,
-}
-
-fn registry_add_config_toml(config: RegistryAddConfigToml<'_>) -> Result<String> {
-    let mut registry = toml::map::Map::new();
-    registry.insert("name".into(), toml::Value::String(config.name.to_string()));
-    registry.insert("url".into(), toml::Value::String(config.url.to_string()));
-    registry.insert(
-        "priority".into(),
-        toml::Value::Integer(config.priority.into()),
-    );
-    registry.insert("enabled".into(), toml::Value::Boolean(true));
-
-    if let Some(commit) = config.commit {
-        registry.insert("commit".into(), toml::Value::String(commit.to_string()));
-    } else if let Some(branch) = config.branch {
-        registry.insert("branch".into(), toml::Value::String(branch.to_string()));
-    } else if let Some(channel) = config.channel {
-        registry.insert("channel".into(), toml::Value::String(channel.to_string()));
-    } else if let Some(tag) = config.tag {
-        registry.insert("tag".into(), toml::Value::String(tag.to_string()));
-    } else if let Some(version) = config.version {
-        registry.insert("version".into(), toml::Value::String(version.to_string()));
-    }
-
-    if let Some(key) = config.trusted_key {
-        let mut signing = toml::map::Map::new();
-        signing.insert("required".into(), toml::Value::Boolean(true));
-        signing.insert(
-            "public_key".into(),
-            toml::Value::String(format!(
-                "{}:{}:{}",
-                key.registry, key.algorithm, key.public_key
-            )),
-        );
-        registry.insert("signing".into(), toml::Value::Table(signing));
-    } else if config.no_verify {
-        let mut signing = toml::map::Map::new();
-        signing.insert("required".into(), toml::Value::Boolean(false));
-        registry.insert("signing".into(), toml::Value::Table(signing));
-    }
-
-    let mut root = toml::map::Map::new();
-    root.insert("registry".into(), toml::Value::Table(registry));
-    Ok(toml::to_string_pretty(&toml::Value::Table(root))?)
-}
-
-/// Adds a layered consumer source and performs its initial registry refresh.
+/// Adds a layered registry source and performs its initial refresh (plus
+/// authoring clone materialization when invoked via `apr`).
 ///
 /// # Errors
 ///
 /// Returns an error for invalid source or tracking arguments, duplicate names,
-/// invalid trust pins, or configuration persistence failures. Initial refresh
-/// failures are reported while retaining the new source configuration.
-#[allow(clippy::too_many_arguments)]
+/// invalid trust pins, configuration persistence failures, or authoring clone
+/// failures. Initial metadata refresh failures are reported non-fatally while
+/// retaining the new source configuration.
 pub async fn registry_add(
     config: &config::ApmConfig,
-    url: &str,
-    name_override: Option<&str>,
-    priority: u32,
-    commit: Option<&str>,
-    branch: Option<&str>,
-    channel: Option<&str>,
-    tag: Option<&str>,
-    version: Option<&str>,
-    trust_keys: &[String],
-    no_verify: bool,
-    clone: bool,
+    request: &RegistryAddRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
-    let name = name_override
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| derive_registry_name(url));
-    validate_registry_name(&name)?;
-
-    if config.find_registry(&name).is_some() {
-        bail!(
-            "registry '{}' already exists. Remove it first with `{} remove {}`.",
-            name,
-            aos_cli_ui::invocation::package_registry_command(),
-            name
-        );
-    }
-
-    if let Some(c) = commit {
-        validate_commit_hash(c)?;
-    }
-    // Validate version constraint if provided.
-    if let Some(v) = version {
-        semver::VersionReq::parse(v)
-            .map_err(|e| anyhow::anyhow!("invalid version constraint '{}': {}", v, e))?;
-    }
-    if let Some(b) = branch {
-        validate_branch_name(b)?;
-    }
-    if let Some(c) = channel {
-        validate_channel_name(c)?;
-    }
-    if let Some(t) = tag {
-        validate_git_ref_name(t)?;
-    }
-    let trusted_keys = trust_keys
-        .iter()
-        .map(|key| {
-            let (registry, algorithm, public_key) = client_security::parse_signing_key(key)?;
-            if registry != name {
-                bail!(
-                    "--trust-key belongs to registry '{}', expected '{}'",
-                    registry,
-                    name,
-                );
-            }
-            Ok(client_security::TrustedKey {
-                registry,
-                algorithm,
-                fingerprint: client_security::key_fingerprint(&public_key),
-                public_key,
-                source: client_security::KeySource::Tofu,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let persisted = consumer_ops::registry_add_persist(config, request)?;
+    let name = &persisted.name;
 
     printer.header(&format!("Adding registry '{name}'..."));
-    printer.kv("URL", url);
-    printer.kv("Priority", &priority.to_string());
-
-    // A brand-new registry is a self-sufficient definition, written to the
-    // writable config layer (`/var/lib/apm/config` for --system), never the
-    // read-only `/etc/apm` seed.
-    let registries_dir = config.scope.writable_config_dir().join("registries.d");
-    fs::create_dir_all(&registries_dir)
-        .with_context(|| format!("creating {}", registries_dir.display()))?;
-
-    let toml_path = registries_dir.join(format!("{name}.toml"));
-
-    let tracking = if let Some(c) = commit {
-        format!("commit:{}", c.chars().take(12).collect::<String>())
-    } else if let Some(b) = branch {
-        format!("branch:{b}")
-    } else if let Some(c) = channel {
-        format!("channel:{c}")
-    } else if let Some(t) = tag {
-        format!("tag:{t}")
-    } else if let Some(v) = version {
-        format!("version:{v}")
-    } else {
-        "default".to_string()
-    };
-
-    if tracking != "default" {
-        printer.kv("Tracking", &tracking);
+    printer.kv("URL", request.url);
+    printer.kv("Priority", &request.priority.to_string());
+    if persisted.tracking != "default" {
+        printer.kv("Tracking", &persisted.tracking);
     }
-    if no_verify && trusted_keys.is_empty() {
-        // Verification is fail-closed by default; the explicit opt-out is
-        // recorded in the config so the choice is visible and auditable.
+    if request.no_verify && persisted.trusted_keys_pinned == 0 {
         printer.kv("Signing", "verification disabled (--no-verify)");
     }
-
-    let toml_content = registry_add_config_toml(RegistryAddConfigToml {
-        name: &name,
-        url,
-        priority,
-        commit,
-        branch,
-        channel,
-        tag,
-        version,
-        trusted_key: trusted_keys.first(),
-        no_verify,
-    })?;
-    fs::write(&toml_path, &toml_content)
-        .with_context(|| format!("writing {}", toml_path.display()))?;
-    for key in &trusted_keys {
-        client_security::KeyStore::new(config.scope.trusted_keys_dirs()).store(key)?;
-    }
-    if !trusted_keys.is_empty() {
+    if persisted.trusted_keys_pinned > 0 {
         printer.kv(
             "Signing",
-            &format!("{} trusted key(s) pinned", trusted_keys.len()),
+            &format!("{} trusted key(s) pinned", persisted.trusted_keys_pinned),
         );
     }
 
     let pkg_cmd = aos_cli_ui::invocation::package_manager_command();
 
-    if !clone {
+    if !request.clone {
         if printer.mode() == OutputMode::Json {
             printer.json(&serde_json::json!({
                 "action": "registry_add",
                 "status": "added",
-                "registry": &name,
-                "name": &name,
-                "url": url,
-                "priority": priority,
+                "registry": name,
+                "name": name,
+                "url": request.url,
+                "priority": request.priority,
                 "enabled": true,
-                "tracking": &tracking,
+                "tracking": &persisted.tracking,
                 "clone": false,
                 "synced": false,
-                "config": toml_path.to_string_lossy(),
-                "signing_required": !no_verify,
-                "verification_disabled": no_verify,
-                "trusted_key_pinned": !trusted_keys.is_empty(),
-                "trusted_keys_pinned": trusted_keys.len(),
+                "config": persisted.config_path.to_string_lossy(),
+                "signing_required": !request.no_verify,
+                "verification_disabled": request.no_verify,
+                "trusted_key_pinned": persisted.trusted_keys_pinned > 0,
+                "trusted_keys_pinned": persisted.trusted_keys_pinned,
             }));
             return Ok(());
         }
@@ -884,78 +802,104 @@ pub async fn registry_add(
     printer.success(&format!("Registry '{name}' added."));
 
     if aos_cli_ui::invocation::binary_name() == "apr" {
-        materialize_authoring_clone(config, &name, url, branch, tag, commit, printer)?;
+        materialize_authoring_clone(
+            config,
+            name,
+            request.url,
+            request.branch,
+            request.tag,
+            request.commit,
+            printer,
+        )?;
     }
 
-    // Materialise the local clone under the scope's registry-storage directory
-    // by syncing now. The config was just written to disk, so reload the scope
-    // to pick it up, acquire its metadata, and save its verified state. A sync
-    // failure is non-fatal: the registry is registered and
-    // can be retried with `<pkg> update`.
     let synced = config::ApmConfig::load(config.scope)?;
     let sync_printer = if printer.mode() == OutputMode::Json {
         Printer::new(0, true, false)
     } else {
         printer.clone()
     };
-    let sync_result = initial_sync::run(&synced, &name, &sync_printer).await;
-    if let Err(e) = sync_result {
-        if printer.mode() == OutputMode::Json {
-            let packages_dir = config.cache_path().join(&name).join("packages");
-            printer.json(&serde_json::json!({
-                "action": "registry_add",
-                "status": "added",
-                "registry": &name,
-                "name": &name,
-                "url": url,
-                "priority": priority,
-                "enabled": true,
-                "tracking": &tracking,
-                "clone": true,
-                "synced": false,
-                "sync_error": e.to_string(),
-                "packages": count_packages_in_dir(&packages_dir),
-                "config": toml_path.to_string_lossy(),
-                "signing_required": !no_verify,
-                "verification_disabled": no_verify,
-                "trusted_key_pinned": !trusted_keys.is_empty(),
-                "trusted_keys_pinned": trusted_keys.len(),
-            }));
-            return Ok(());
+    let sync_result = consumer_ops::initial_sync(&synced, name, &sync_printer).await;
+    match sync_result {
+        Ok(outcome) => {
+            sync_printer.success(&format!(
+                "Registry '{}': done ({} packages; {} added, {} updated, {} removed; commit {})",
+                name,
+                outcome.packages_count,
+                outcome.packages_added,
+                outcome.packages_updated,
+                outcome.packages_removed,
+                &outcome.new_commit[..outcome.new_commit.len().min(12)]
+            ));
+            if !outcome.pruned_overlays.is_empty() {
+                sync_printer.info(&format!(
+                    "Pruned {} orphaned registry overlay(s): {}",
+                    outcome.pruned_overlays.len(),
+                    outcome.pruned_overlays.join(", ")
+                ));
+            }
+            if let Some(warning) = outcome.prune_warning {
+                sync_printer.warning(&format!("could not prune orphaned overlays: {warning}"));
+            }
+            if printer.mode() == OutputMode::Json {
+                let reloaded = config::ApmConfig::load(config.scope)?;
+                let state = reloaded
+                    .registries
+                    .iter()
+                    .find(|(cfg, _)| cfg.name == *name)
+                    .and_then(|(_, state)| state.as_ref());
+                let packages_dir = config.cache_path().join(name).join("packages");
+                printer.json(&serde_json::json!({
+                    "action": "registry_add",
+                    "status": "added",
+                    "registry": name,
+                    "name": name,
+                    "url": request.url,
+                    "priority": request.priority,
+                    "enabled": true,
+                    "tracking": &persisted.tracking,
+                    "clone": true,
+                    "synced": true,
+                    "sync_error": null,
+                    "packages": consumer_ops::count_packages_in_dir(&packages_dir),
+                    "last_commit": state.and_then(|state| state.last_commit.as_ref()),
+                    "config": persisted.config_path.to_string_lossy(),
+                    "signing_required": !request.no_verify,
+                    "verification_disabled": request.no_verify,
+                    "trusted_key_pinned": persisted.trusted_keys_pinned > 0,
+                    "trusted_keys_pinned": persisted.trusted_keys_pinned,
+                }));
+            }
         }
-        printer.warning(&format!(
-            "Registry '{name}' was added, but the initial sync failed: {e}\n\
-             Retry with `{pkg_cmd} update --registry {name}`."
-        ));
-    }
-    if printer.mode() == OutputMode::Json {
-        let reloaded = config::ApmConfig::load(config.scope)?;
-        let state = reloaded
-            .registries
-            .iter()
-            .find(|(cfg, _)| cfg.name == name)
-            .and_then(|(_, state)| state.as_ref());
-        let packages_dir = config.cache_path().join(&name).join("packages");
-        printer.json(&serde_json::json!({
-            "action": "registry_add",
-            "status": "added",
-            "registry": &name,
-            "name": &name,
-            "url": url,
-            "priority": priority,
-            "enabled": true,
-            "tracking": &tracking,
-            "clone": true,
-            "synced": true,
-            "sync_error": null,
-            "packages": count_packages_in_dir(&packages_dir),
-            "last_commit": state.and_then(|state| state.last_commit.as_ref()),
-            "config": toml_path.to_string_lossy(),
-            "signing_required": !no_verify,
-            "verification_disabled": no_verify,
-            "trusted_key_pinned": !trusted_keys.is_empty(),
-            "trusted_keys_pinned": trusted_keys.len(),
-        }));
+        Err(e) => {
+            if printer.mode() == OutputMode::Json {
+                let packages_dir = config.cache_path().join(name).join("packages");
+                printer.json(&serde_json::json!({
+                    "action": "registry_add",
+                    "status": "added",
+                    "registry": name,
+                    "name": name,
+                    "url": request.url,
+                    "priority": request.priority,
+                    "enabled": true,
+                    "tracking": &persisted.tracking,
+                    "clone": true,
+                    "synced": false,
+                    "sync_error": e.to_string(),
+                    "packages": consumer_ops::count_packages_in_dir(&packages_dir),
+                    "config": persisted.config_path.to_string_lossy(),
+                    "signing_required": !request.no_verify,
+                    "verification_disabled": request.no_verify,
+                    "trusted_key_pinned": persisted.trusted_keys_pinned > 0,
+                    "trusted_keys_pinned": persisted.trusted_keys_pinned,
+                }));
+                return Ok(());
+            }
+            printer.warning(&format!(
+                "Registry '{name}' was added, but the initial sync failed: {e}\n\
+                 Retry with `{pkg_cmd} update --registry {name}`."
+            ));
+        }
     }
 
     Ok(())
@@ -1164,9 +1108,6 @@ pub async fn registry_remove(
     validate_registry_name(name)?;
     let clone_dir = config.scope.registries_path().join(name);
 
-    // A registry can exist as a local authoring clone (`apr create`) without
-    // a registries.d entry; accept those too so everything `apr list` shows
-    // can be removed.
     if config.find_registry(name).is_none() && !clone_dir.is_dir() {
         return Err(RegistryAuthoringError::RegistryError {
             message: format!("registry '{name}' not found"),
@@ -1188,39 +1129,7 @@ pub async fn registry_remove(
         .into());
     }
 
-    // Removing a registry is a config operation over user-owned paths
-    // (`registries.d/`, the local clone, the metadata cache, trusted keys). It
-    // deliberately does NOT touch the package profile under
-    // `/var/lib/profiles`: that is `apm`'s domain, requires privileges an
-    // unprivileged `apr` invocation may not have, and gating a config delete on
-    // installed-package state conflates the two tools. Any packages still
-    // installed from this registry become orphans; `apm orphans` surfaces them.
-    let toml_path = registry_config_path_for_removal(config, name)?;
-    let toml_existed = toml_path.exists();
-
-    if toml_path.exists() {
-        fs::remove_file(&toml_path).with_context(|| format!("removing {}", toml_path.display()))?;
-    }
-
-    let mut cache_removed = false;
-    let mut local_removed = false;
-    if !keep_local {
-        let cache_dir = config.cache_path().join(name);
-        if cache_dir.exists() {
-            let _ = fs::remove_dir_all(&cache_dir);
-            cache_removed = !cache_dir.exists();
-        }
-
-        if clone_dir.exists() {
-            let _ = fs::remove_dir_all(&clone_dir);
-            local_removed = !clone_dir.exists();
-        }
-    }
-
-    // Remove the runtime pin from the writable trusted-keys store and mask any
-    // colocated read-only seed anchor.
-    let trusted_keys_removed =
-        client_security::KeyStore::new(config.scope.trusted_keys_dirs()).remove(name)?;
+    let outcome = consumer_ops::registry_remove(config, name, keep_local, force)?;
 
     if printer.mode() == OutputMode::Json {
         printer.json(&serde_json::json!({
@@ -1230,12 +1139,12 @@ pub async fn registry_remove(
             "name": name,
             "keep_local": keep_local,
             "force": force,
-            "config": toml_path.to_string_lossy(),
-            "config_removed": toml_existed && !toml_path.exists(),
-            "local": clone_dir.to_string_lossy(),
-            "local_removed": local_removed,
-            "cache_removed": cache_removed,
-            "trusted_keys_removed": trusted_keys_removed,
+            "config": outcome.config_path.to_string_lossy(),
+            "config_removed": outcome.config_removed,
+            "local": outcome.local_path.to_string_lossy(),
+            "local_removed": outcome.local_removed,
+            "cache_removed": outcome.cache_removed,
+            "trusted_keys_removed": outcome.trusted_keys_removed,
             "orphan_command": format!("{} orphans", aos_cli_ui::invocation::package_manager_command()),
         }));
         return Ok(());
@@ -1250,7 +1159,7 @@ pub async fn registry_remove(
     Ok(())
 }
 
-/// `apm registry enable|disable` — toggle whether a registry participates in
+/// `apr enable|disable` — toggle whether a registry participates in
 /// resolution and updates, while keeping its config, local clone, cache, and
 /// trusted keys intact.
 pub async fn registry_set_enabled(
@@ -1259,24 +1168,14 @@ pub async fn registry_set_enabled(
     enabled: bool,
     printer: &Printer,
 ) -> Result<()> {
-    validate_registry_name(name)?;
-    let (reg_config, _) =
-        config
-            .find_registry(name)
-            .ok_or_else(|| RegistryAuthoringError::RegistryError {
-                message: format!("registry '{name}' not found"),
-            })?;
-
-    let toml_path = config.registry_overlay_path(name);
-    let previous_enabled = reg_config.enabled;
-    write_registry_enabled(&toml_path, enabled)?;
+    let outcome = consumer_ops::registry_set_enabled(config, name, enabled)?;
 
     let action = if enabled {
         "registry_enable"
     } else {
         "registry_disable"
     };
-    let status = if previous_enabled == enabled {
+    let status = if outcome.previous_enabled == enabled {
         "unchanged"
     } else if enabled {
         "enabled"
@@ -1285,22 +1184,21 @@ pub async fn registry_set_enabled(
     };
 
     if printer.mode() == OutputMode::Json {
-        let packages_dir = config.cache_path().join(name).join("packages");
         printer.json(&serde_json::json!({
             "action": action,
             "status": status,
             "registry": name,
             "name": name,
             "enabled": enabled,
-            "previous_enabled": previous_enabled,
-            "changed": previous_enabled != enabled,
-            "config": toml_path.to_string_lossy(),
-            "packages": count_packages_in_dir(&packages_dir),
+            "previous_enabled": outcome.previous_enabled,
+            "changed": outcome.previous_enabled != enabled,
+            "config": outcome.config_path.to_string_lossy(),
+            "packages": outcome.packages,
         }));
         return Ok(());
     }
 
-    match (enabled, previous_enabled == enabled) {
+    match (enabled, outcome.previous_enabled == enabled) {
         (true, true) => printer.info(&format!("Registry '{name}' is already enabled.")),
         (true, false) => printer.success(&format!("Registry '{name}' enabled.")),
         (false, true) => printer.info(&format!("Registry '{name}' is already disabled.")),
@@ -1308,134 +1206,6 @@ pub async fn registry_set_enabled(
     }
 
     Ok(())
-}
-
-/// Persist a registry's `enabled` flag to the writable config layer.
-///
-/// When the writable-layer file already exists (an operator-added definition
-/// or a prior overlay), its `enabled` field is updated in place, preserving
-/// every other field. When it does not exist (a *seeded* registry), a minimal
-/// `[registry]` overlay carrying only `enabled` is written, so the registry's
-/// url/signing keep inheriting from the `/etc` seed rather than being shadowed
-/// by a full copy.
-///
-/// # Errors
-///
-/// Returns an error when an existing file cannot be read or parsed, when the
-/// parent directory cannot be created, or when the file cannot be written.
-fn write_registry_enabled(path: &std::path::Path, enabled: bool) -> Result<()> {
-    let mut root: toml::Value = if path.exists() {
-        let content =
-            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?
-    } else {
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        toml::Value::Table(toml::map::Map::new())
-    };
-
-    let table = root
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("{}: top level is not a TOML table", path.display()))?;
-    let registry = table
-        .entry("registry".to_string())
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("{}: [registry] is not a TOML table", path.display()))?;
-    registry.insert("enabled".to_string(), toml::Value::Boolean(enabled));
-
-    let rendered = toml::to_string_pretty(&root)?;
-    fs::write(path, rendered).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Derive a registry name from its URL: the last path segment with any
-/// trailing `/` or `.git` stripped, filtered to `[A-Za-z0-9_-]`.
-fn derive_registry_name(url: &str) -> String {
-    let cleaned = url.trim_end_matches('/').trim_end_matches(".git");
-    let name = cleaned.rsplit('/').next().unwrap_or("unknown");
-    name.chars()
-        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-        .collect::<String>()
-}
-
-/// Count package TOML files in a registry's sharded `packages/` directory
-/// (`packages/<first-letter>/<name>.toml`). Unreadable directories count as
-/// zero rather than erroring — this only feeds informational output.
-fn count_packages_in_dir(dir: &std::path::Path) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-
-    let mut count = 0;
-    for letter_entry in entries.flatten() {
-        let letter_path = letter_entry.path();
-        if !letter_path.is_dir() {
-            continue;
-        }
-        let Ok(sub) = fs::read_dir(&letter_path) else {
-            continue;
-        };
-        for entry in sub.flatten() {
-            if entry
-                .path()
-                .extension()
-                .map(|e| e == "toml")
-                .unwrap_or(false)
-            {
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
-/// Return the writable-layer config file that `registry remove` should delete.
-///
-/// Removal only ever deletes from the writable layer
-/// (`/var/lib/apm/config` for system scope). A registry that is (also) defined
-/// by a read-only seed below it — typically `/etc/apm`, baked into the image —
-/// cannot be removed this way: deleting the writable file would leave it
-/// visible from the seed, and apm never writes `/etc`. Such a removal is
-/// refused with guidance to blank the seed through signed host configuration.
-fn registry_config_path_for_removal(config: &config::ApmConfig, name: &str) -> Result<PathBuf> {
-    if registry_defined_by_seed(config, name) {
-        return Err(RegistryAuthoringError::RegistryError {
-            message: format!(
-                "registry '{name}' is defined by a read-only seed (e.g. /etc/apm) that apm \
-                 cannot modify. To remove a seeded registry, blank its seed file \
-                 (replace the contents of registries.d/{name}.toml) through signed host.nix."
-            ),
-        }
-        .into());
-    }
-
-    Ok(config
-        .scope
-        .writable_config_dir()
-        .join("registries.d")
-        .join(format!("{name}.toml")))
-}
-
-/// Whether a layer strictly below the writable one defines registry `name`.
-///
-/// A "definition" is a non-blank `registries.d/{name}.toml` that contributes a
-/// `url`. Seeds always carry a `url`; a writable-layer overlay that only
-/// adjusts state or `enabled` does not. Used to refuse removing a seeded
-/// registry (which apm cannot delete) — see [`registry_config_path_for_removal`].
-fn registry_defined_by_seed(config: &config::ApmConfig, name: &str) -> bool {
-    let layers = config.scope.config_layers();
-    // The last entry is the writable layer; everything below it is a seed.
-    let seed_layers = &layers[..layers.len().saturating_sub(1)];
-    seed_layers.iter().any(|layer| {
-        config::registry_file_has_url(&layer.join("registries.d").join(format!("{name}.toml")))
-    })
 }
 
 #[cfg(test)]
@@ -1514,139 +1284,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn derive_name_from_https_url() {
-        assert_eq!(
-            derive_registry_name("https://registry.aos.dev/core"),
-            "core"
-        );
-    }
-
-    #[test]
-    fn derive_name_from_git_url() {
-        assert_eq!(
-            derive_registry_name("git+https://github.com/andyl/registry.git"),
-            "registry"
-        );
-    }
-
-    #[test]
-    fn derive_name_trailing_slash() {
-        assert_eq!(
-            derive_registry_name("https://registry.aos.dev/extra/"),
-            "extra"
-        );
-    }
-
-    #[tokio::test]
-    async fn registry_list_shows_registries() {
-        let tmp = TempDir::new().unwrap();
-        let config = make_config(
-            &tmp,
-            vec![
-                (reg_config("aos-core", 500), None),
-                (
-                    reg_config("aos-extra", 400),
-                    Some(aos_registry_format::consumer::RegistryState {
-                        last_commit: Some("deadbeef1234".into()),
-                        last_update: Some("2026-02-16T12:00:00Z".into()),
-                        ..aos_registry_format::consumer::RegistryState::default()
-                    }),
-                ),
-            ],
-        );
-
-        let printer = Printer::new(0, true, false);
-        let result = registry_list(&config, &printer).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn registry_list_empty() {
-        let tmp = TempDir::new().unwrap();
-        let config = make_config(&tmp, vec![]);
-
-        let printer = Printer::new(0, true, false);
-        let result = registry_list(&config, &printer).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn registry_add_creates_config_file() {
-        let tmp = TempDir::new().unwrap();
-
-        let config_dir = tmp.path().join("config-add");
-        fs::create_dir_all(config_dir.join("registries.d")).unwrap();
-
-        let name = derive_registry_name("https://registry.aos.dev/core");
-        assert_eq!(name, "core");
-
-        let toml_content = format!(
-            "[registry]\nname = \"{name}\"\nurl = \"https://registry.aos.dev/core\"\npriority = 500\nenabled = true\n",
-        );
-        let toml_path = config_dir.join("registries.d").join(format!("{name}.toml"));
-        fs::write(&toml_path, &toml_content).unwrap();
-
-        assert!(toml_path.exists());
-        let content = fs::read_to_string(&toml_path).unwrap();
-        assert!(content.contains("name = \"core\""));
-        assert!(content.contains("https://registry.aos.dev/core"));
-        assert!(content.contains("priority = 500"));
-    }
-
-    #[test]
-    fn registry_add_config_toml_escapes_url_and_tracking_fields() {
-        let content = registry_add_config_toml(RegistryAddConfigToml {
-            name: "quoted-url",
-            url: "file:///tmp/registry with \"quotes\"\nand newline",
-            priority: 750,
-            commit: None,
-            branch: Some("feature/quoted-url"),
-            channel: None,
-            tag: None,
-            version: None,
-            trusted_key: None,
-            no_verify: true,
-        })
-        .unwrap();
-
-        let parsed: aos_registry_format::consumer::RegistryFile = toml::from_str(&content).unwrap();
-        assert_eq!(parsed.registry.name.as_deref(), Some("quoted-url"));
-        assert_eq!(
-            parsed.registry.url.as_deref(),
-            Some("file:///tmp/registry with \"quotes\"\nand newline")
-        );
-        assert_eq!(parsed.registry.priority, 750);
-        assert!(parsed.registry.enabled);
-        assert_eq!(
-            parsed.registry.branch.as_deref(),
-            Some("feature/quoted-url")
-        );
-        assert_eq!(parsed.registry.signing.unwrap().required, false);
-    }
-
     #[tokio::test]
     async fn registry_add_rejects_duplicate() {
         let tmp = TempDir::new().unwrap();
         let config = make_config(&tmp, vec![(reg_config("core", 500), None)]);
 
         let printer = Printer::new(0, true, false);
-        let result = registry_add(
-            &config,
-            "https://registry.aos.dev/core",
-            None,
-            500,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            false,
-            false,
-            &printer,
-        )
-        .await;
+        let request = RegistryAddRequest {
+            url: "https://registry.aos.dev/core",
+            name_override: None,
+            priority: 500,
+            commit: None,
+            branch: None,
+            channel: None,
+            tag: None,
+            version: None,
+            trust_keys: &[],
+            no_verify: false,
+            clone: false,
+        };
+        let result = registry_add(&config, &request, &printer).await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("already exists"), "got: {err}");
@@ -1665,15 +1322,40 @@ mod tests {
     }
 
     #[test]
-    fn registry_config_path_for_removal_targets_writable_layer() {
-        let tmp = TempDir::new().unwrap();
-        let config = make_config(&tmp, vec![]);
-        // A registry that no read-only seed defines resolves to the writable
-        // layer, never the `/etc` seed. (The unique name is absent from any
-        // real seed dir, so the seed check is deterministically false.)
-        let path = registry_config_path_for_removal(&config, "operator-added-xyz").unwrap();
-        assert!(path.starts_with(config.scope.writable_config_dir()));
-        assert!(path.ends_with("registries.d/operator-added-xyz.toml"));
+    fn is_read_only_classifies_registry_authoring_commands() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestRegistryCli {
+            #[command(subcommand)]
+            command: RegistryCommand,
+        }
+
+        let parse = |arguments: &[&str]| {
+            TestRegistryCli::try_parse_from(std::iter::once("apr").chain(arguments.iter().copied()))
+                .expect("test registry command parses")
+                .command
+        };
+
+        for arguments in [
+            &["list"][..],
+            &["verify"][..],
+            &["branch", "list"][..],
+            &["cache", "gc", "--dry-run"][..],
+            &["stage", "list"][..],
+            &["stage", "show", "candidate-1"][..],
+        ] {
+            assert!(is_read_only(&parse(arguments)));
+        }
+
+        assert!(!is_read_only(&parse(&[
+            "stage",
+            "discard",
+            "candidate-1",
+            "--stage-revision",
+            "1",
+        ])));
+        assert!(!is_read_only(&parse(&["create", "example"])));
     }
 
     #[test]
@@ -1751,26 +1433,5 @@ mod tests {
         assert_eq!(auth.ssh_key.as_deref(), Some("/tmp/cli-key"));
         assert_eq!(auth.ssh_password.as_deref(), Some("config-ssh-pass"));
         assert!(auth.ssh_ask_pass);
-    }
-
-    #[test]
-    fn count_packages_empty_dir() {
-        let tmp = TempDir::new().unwrap();
-        assert_eq!(count_packages_in_dir(tmp.path()), 0);
-    }
-
-    #[test]
-    fn count_packages_with_toml_files() {
-        let tmp = TempDir::new().unwrap();
-        let c_dir = tmp.path().join("c");
-        fs::create_dir_all(&c_dir).unwrap();
-        fs::write(c_dir.join("curl.toml"), "test").unwrap();
-
-        let z_dir = tmp.path().join("z");
-        fs::create_dir_all(&z_dir).unwrap();
-        fs::write(z_dir.join("zlib.toml"), "test").unwrap();
-        fs::write(z_dir.join("zstd.toml"), "test").unwrap();
-
-        assert_eq!(count_packages_in_dir(tmp.path()), 3);
     }
 }

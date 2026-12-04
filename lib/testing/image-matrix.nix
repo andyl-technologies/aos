@@ -45,15 +45,20 @@
     sgdisk = "${buildPackages.gptfdisk}/sbin/sgdisk";
     objcopy = "${buildPackages.binutils}/bin/objcopy";
   };
+  aosQualificationSupport = import ./aos_qualification {inherit pkgs;};
   runnerFiles = {
     "image_matrix.py" = ./image_matrix.py;
     "image_matrix_boot.py" = ./image_matrix_boot.py;
     "qualification_image.py" = ./qualification-image.py;
   };
-  installRunner = lib.concatStringsSep "\n" (lib.mapAttrsToList (name: path: ''
-      cp ${path} "$TMPDIR/image-matrix/${name}"
-    '')
-    runnerFiles);
+  installRunner =
+    lib.concatStringsSep "\n" (lib.mapAttrsToList (name: path: ''
+        cp ${path} "$TMPDIR/image-matrix/${name}"
+      '')
+      runnerFiles)
+    + ''
+      cp -r ${aosQualificationSupport}/share/aos-release/aos_qualification "$TMPDIR/image-matrix/aos_qualification"
+    '';
   nativeTools = [
     buildPackages.coreutils
     buildPackages.python3
@@ -131,6 +136,7 @@
         name = "check";
         script = ''
           mkdir -p "$TMPDIR/image-matrix" "$out"
+          cp -r ${aosQualificationSupport}/share/aos-release/aos_qualification "$TMPDIR/image-matrix/aos_qualification"
           cp ${./image_matrix.py} "$TMPDIR/image-matrix/image_matrix.py"
           cp ${./image_matrix_boot.py} "$TMPDIR/image-matrix/image_matrix_boot.py"
           cp ${./test_image_matrix.py} "$TMPDIR/image-matrix/test_image_matrix.py"
@@ -196,7 +202,8 @@ in
           name = "aggregate";
           script = ''
             mkdir -p "$out"
-            PYTHONDONTWRITEBYTECODE=1 ${buildPackages.python3}/bin/python3 ${./image_matrix.py} merge \
+            PYTHONPATH=${lib.escapeShellArg "${aosQualificationSupport}/share/aos-release"} \
+              PYTHONDONTWRITEBYTECODE=1 ${buildPackages.python3}/bin/python3 ${./image_matrix.py} merge \
               --manifest ${manifest inventory} \
               --output "$out/report.json" \
               ${lib.concatStringsSep " \\\n            " (map (name: "${checks.${name}}/report.json") systemNames)}

@@ -312,7 +312,21 @@ aos_dev_main() {
     esac
   done
 
-  aos_dev_system=${AOS_DEV_SYSTEM:-$(uname -m)-linux}
+  if [[ -n ${AOS_DEV_SYSTEM:-} ]]; then
+    aos_dev_system=$AOS_DEV_SYSTEM
+  else
+    local host_arch host_os
+    host_arch=$(uname -m)
+    case $host_arch in
+      arm64) host_arch=aarch64 ;;
+    esac
+    case $(uname -s) in
+      Darwin) host_os=darwin ;;
+      Linux) host_os=linux ;;
+      *) host_os=$(uname -s | tr '[:upper:]' '[:lower:]') ;;
+    esac
+    aos_dev_system="${host_arch}-${host_os}"
+  fi
   cd "$aos_dev_root" || aos_dev_error 'cannot enter the repository root'
 
   local command=${1:-help}

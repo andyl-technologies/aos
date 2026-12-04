@@ -5,6 +5,7 @@ pub mod hub_publication;
 pub mod hub_stage;
 pub mod membership;
 pub mod nixcache;
+pub mod objectstore;
 pub mod pack;
 pub mod release;
 pub mod staging;
@@ -16,5 +17,5 @@ pub mod tuf;
 pub mod webgen;
 
 pub(crate) use aos_registry_client::registry::{
-    channel, keys, objectstore, parse, state, store, support,
+    channel, keys, parse, state, store, support,
 };

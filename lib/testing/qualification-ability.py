@@ -24,6 +24,12 @@ import tomllib
 import urllib.parse
 from typing import Any
 
+_SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import canonical, digest, raw_digest, read_json, sha256_file
+
 
 ROOT = pathlib.Path.cwd()
 REQUEST = ROOT / "request.json"
@@ -93,47 +99,6 @@ MATRIX_COHORT = (
 )
 
 
-def canonical(value: Any) -> bytes:
-    """Encodes the canonical JSON form used by release evidence."""
-
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode()
-
-
-def digest(domain: str, value: Any) -> str:
-    """Computes a domain-separated canonical SHA-256 identity."""
-
-    hashed = hashlib.sha256()
-    hashed.update(domain.encode())
-    hashed.update(b"\0")
-    hashed.update(canonical(value))
-    return "sha256:" + hashed.hexdigest()
-
-
-def raw_digest(value: Any) -> str:
-    """Computes raw SHA-256 over one canonical value."""
-
-    return "sha256:" + hashlib.sha256(canonical(value)).hexdigest()
-
-
-def read_json(path: pathlib.Path) -> Any:
-    """Reads one JSON document from an already bounded local path."""
-
-    with path.open("rb") as source:
-        return json.load(source)
-
-
-def sha256_file(path: pathlib.Path) -> str:
-    """Hashes one retained release object without loading it into memory."""
-
-    hashed = hashlib.sha256()
-    with path.open("rb") as source:
-        while block := source.read(8 * 1024 * 1024):
-            hashed.update(block)
-    return "sha256:" + hashed.hexdigest()
-
-
 def one(values: list[Any], label: str) -> Any:
     """Selects one structurally unique value or rejects the input."""
 
@@ -156,7 +121,6 @@ class PublishedImageMachine(IMAGE.VirtualMachine):
     def __init__(self, *args: Any, scenario: "Scenario", **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.scenario = scenario
-        self.metadata_attached = True
         self.native_tools: dict[str, str] = {}
         self.native_image_bundle: dict[str, Any] | None = None
         self.native_package_runtime = ""
@@ -164,15 +128,6 @@ class PublishedImageMachine(IMAGE.VirtualMachine):
         self.metadata_free_reboots = 0
         self.expected_image_role = "candidate"
         self.rollout_branch = ""
-
-    def _arguments(self) -> list[str]:
-        arguments = super()._arguments()
-        if self.metadata_attached:
-            return arguments
-
-        index = arguments.index("-fw_cfg")
-        del arguments[index : index + 2]
-        return arguments
 
     def _ssh_arguments(self, command: str) -> list[str]:
         return [
@@ -329,7 +284,7 @@ class PublishedImageMachine(IMAGE.VirtualMachine):
         self.swtpm = None
 
     def reboot_without_metadata(self, timeout: float = 600) -> None:
-        self.metadata_attached = False
+        self.attach_host_config = False
         self.ssh("systemctl poweroff", timeout=30, check=False)
         self._wait_exit(int(timeout))
         self._stop_after_exit()

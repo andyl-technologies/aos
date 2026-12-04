@@ -6,13 +6,11 @@
 
 use std::sync::Arc;
 
-use connectrpc::{
-    ConnectError, Encodable, ErrorCode, RequestContext, Response, ServiceRequest, ServiceResult,
-};
+use connectrpc::{Encodable, RequestContext, Response, ServiceRequest, ServiceResult};
 
 use aos_build_api::aos::auth::v1::*;
 
-use crate::auth;
+use crate::ops;
 use crate::routes::AppState;
 
 /// ConnectRPC auth service backed by the shared [`AppState`].
@@ -34,34 +32,14 @@ impl AuthService for AuthServiceImpl {
         _ctx: RequestContext,
         req: ServiceRequest<'_, TokenRequest>,
     ) -> ServiceResult<impl Encodable<TokenResponse> + Send + use<'a>> {
-        let provisioning_token: &str = req.provisioning_token;
-
-        // Validate the provisioning secret against the token store.
-        let token_record = self
-            .state
-            .tokens
-            .validate_token(provisioning_token)
-            .map_err(|e| {
-                ConnectError::new(ErrorCode::Internal, format!("token validation error: {e}"))
-            })?
-            .ok_or_else(|| {
-                ConnectError::new(ErrorCode::Unauthenticated, "invalid provisioning secret")
-            })?;
-
-        let ttl = self.state.config.oauth2.access_token_ttl;
-
-        let access_token = auth::create_access_token(&self.state.jwt_secret, &token_record, ttl)
-            .map_err(|e| {
-                ConnectError::new(ErrorCode::Internal, format!("token creation error: {e}"))
-            })?;
-
-        let scope = token_record.permissions.join(" ");
+        let issued = ops::exchange_provisioning_token(&self.state, req.provisioning_token)
+            .map_err(ops::OpsError::into_connect_error)?;
 
         Response::ok(TokenResponse {
-            access_token,
-            token_type: "Bearer".into(),
-            expires_in: ttl,
-            scope,
+            access_token: issued.access_token,
+            token_type: issued.token_type.into(),
+            expires_in: issued.expires_in,
+            scope: issued.scope,
             ..Default::default()
         })
     }

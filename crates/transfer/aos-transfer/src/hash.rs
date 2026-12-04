@@ -86,20 +86,24 @@ impl StreamingHasher {
     /// Finalize the hash and return the result.
     ///
     /// The comparison against the expected value (if any) is
-    /// case-insensitive, and a `"sha256:"` or `"sha512:"` prefix on the
-    /// expected string is ignored.
+    /// case-insensitive. If the expected string carries an algorithm prefix
+    /// (`"<alg>:<hex>"`), the prefix must strictly match this hasher's
+    /// algorithm (`"sha256:"` or `"sha512:"`).
     pub fn finalize(self) -> HashResult {
-        let hex = match self.state {
-            HasherState::Sha256(h) => hex::encode(h.finalize()),
-            HasherState::Sha512(h) => hex::encode(h.finalize()),
+        let (expected_prefix, hex) = match self.state {
+            HasherState::Sha256(h) => ("sha256:", hex::encode(h.finalize())),
+            HasherState::Sha512(h) => ("sha512:", hex::encode(h.finalize())),
         };
 
         let matched = self.expected.as_ref().map(|expected| {
-            // Support both bare hex and prefixed formats like "sha256:abc..."
-            let expected_hex = expected
-                .strip_prefix("sha256:")
-                .or_else(|| expected.strip_prefix("sha512:"))
-                .unwrap_or(expected);
+            let expected_hex = if let Some(rest) = expected.strip_prefix(expected_prefix) {
+                rest
+            } else if expected.contains(':') {
+                // Reject any mismatched or unknown algorithm prefix.
+                return false;
+            } else {
+                expected.as_str()
+            };
             hex.eq_ignore_ascii_case(expected_hex)
         });
 
@@ -181,5 +185,15 @@ mod tests {
         hasher.update(b"hello");
         let result = hasher.finalize();
         assert_eq!(result.hex.len(), 128); // SHA-512 produces 64 bytes = 128 hex chars
+    }
+
+    #[test]
+    fn test_mismatched_algorithm_prefix_rejected() {
+        let mut hasher = StreamingHasher::with_expected(
+            HashAlgorithm::Sha256,
+            "sha512:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        );
+        hasher.update(b"hello");
+        assert_eq!(hasher.finalize().matched, Some(false));
     }
 }

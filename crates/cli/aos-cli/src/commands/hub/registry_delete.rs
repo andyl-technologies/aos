@@ -36,11 +36,11 @@ pub(super) async fn delete_registry(
     command: &HubRegistryDeleteCmd,
 ) -> Result<()> {
     match command {
-        HubRegistryDeleteCmd::Plan {
+        HubRegistryDeleteCmd::Plan(crate::cli::HubRegistryDeletePlanArgs {
             request,
             registry,
             if_version,
-        } => {
+        }) => {
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
             plan_registry_deletion(printer, &client, request, registry, if_version.as_deref()).await
         }

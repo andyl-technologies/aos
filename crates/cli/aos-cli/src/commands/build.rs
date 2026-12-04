@@ -162,9 +162,7 @@ pub async fn run_remote_attr(
     view: &str,
     token: Option<&str>,
 ) -> Result<RemoteBuildResult> {
-    let resolved_token = token
-        .map(str::to_owned)
-        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+    let resolved_token = crate::commands::auth::resolve_build_token(token);
     let token = resolved_token
         .as_deref()
         .ok_or_else(|| CliError::InvalidArgument {
@@ -249,7 +247,11 @@ pub async fn run_remote_attr(
             }
         }
 
-        let pack_data = (!pack_paths.is_empty()).then(|| aos_nar::pack::create_pack(&pack_paths));
+        let pack_data = if pack_paths.is_empty() {
+            None
+        } else {
+            Some(aos_nar::pack::create_pack(&pack_paths)?)
+        };
         let upload_bytes = pack_data
             .as_ref()
             .map_or(0, |pack| pack.len() as u64)

@@ -186,15 +186,23 @@ aos_dev_nix_build() {
     [[ $argument != --dry-run ]] || dry_run=true
     prior=$argument
   done
+  local quoted_capture old_exit_trap
   capture=$(mktemp)
+  printf -v quoted_capture '%q' "$capture"
+  old_exit_trap=$(trap -p EXIT)
+  trap "rm -f -- $quoted_capture" EXIT RETURN
   if "${command[@]}" "$@" | tee "$capture"; then
     if [[ $dry_run == false ]]; then
       aos_dev_cache_record_builds "$capture" "$attr"
     fi
     rm -f -- "$capture"
+    trap - RETURN
+    eval "${old_exit_trap:-trap - EXIT}"
   else
     status=$?
     rm -f -- "$capture"
+    trap - RETURN
+    eval "${old_exit_trap:-trap - EXIT}"
     return "$status"
   fi
 }

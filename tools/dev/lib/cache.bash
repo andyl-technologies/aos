@@ -73,19 +73,10 @@ aos_dev_cache_validate_sandbox_paths() {
       [[ $path == "$other" || $path != "$other/"* ]] || aos_dev_error 'sandbox cache paths must not be nested'
     done
     [[ $path == /* && $path != / && $path != /nix && $path != /nix/* && \
-       ! $path =~ [[:space:]] && $path != *'/../'* && $path != *'/./'* ]] || \
+       ! $path =~ [[:space:]] && $path != *'/../'* && $path != *'/./'* && \
+       $path != */.. && $path != */. ]] || \
       aos_dev_error "sandbox cache path must be an absolute path without spaces or dot segments: $path"
   done
-  [[ $aos_dev_go_cache_path != "$aos_dev_bazel_cache_path" && \
-     $aos_dev_go_cache_path != "$aos_dev_rust_cache_path" && \
-     $aos_dev_bazel_cache_path != "$aos_dev_rust_cache_path" ]] || \
-    aos_dev_error 'sandbox cache paths must be distinct'
-  if [[ ${aos_dev_accache:-false} == true ]]; then
-    for path in "$aos_dev_go_cache_path" "$aos_dev_bazel_cache_path" "$aos_dev_rust_cache_path"; do
-      [[ $path != "$aos_dev_accache_path" && $path != "$aos_dev_accache_state_path" ]] || aos_dev_error 'sandbox cache paths must be distinct'
-    done
-    [[ $aos_dev_accache_path != "$aos_dev_accache_state_path" ]] || aos_dev_error 'accache data and state paths must be distinct'
-  fi
 }
 
 aos_dev_cache_check_nix() {
@@ -134,13 +125,17 @@ aos_dev_cache_check_nix() {
   # A static daemon mount is a fallback for developers who cannot be trusted
   # users. Accept the earlier single-root mount for its default child paths,
   # so existing daemon configuration continues to work during migration.
+  local bazel_remote_active=false
+  if aos_dev_bazel_remote_active; then
+    bazel_remote_active=true
+  fi
   if [[ $aos_dev_go_cache_path == /aos-build-cache/go && \
      $aos_dev_bazel_cache_path == /aos-build-cache/bazel && \
      $aos_dev_rust_cache_path == /aos-build-cache/rust && \
      ( ${aos_dev_image_cache:-false} == false || $aos_dev_image_cache_path == /aos-build-cache/images ) && \
      ( ${aos_dev_accache:-false} == false || ( $aos_dev_accache_path == /aos-build-cache/accache && \
      $aos_dev_accache_state_path == /aos-build-cache/accache-state ) ) && \
-     ( ! $(aos_dev_bazel_remote_active && printf true || printf false) || ( $aos_dev_bazel_remote_socket_path == /aos-build-cache/bazel-remote.sock && \
+     ( $bazel_remote_active == false || ( $aos_dev_bazel_remote_socket_path == /aos-build-cache/bazel-remote.sock && \
      $(aos_dev_bazel_remote_host_socket_effective) == "$aos_dev_cache_dir/bazel-remote.sock" ) ) && \
      " $paths " == *" /aos-build-cache=$aos_dev_cache_dir "* ]]; then
     return
@@ -219,6 +214,10 @@ aos_dev_cache_probe_once() {
       --argstr accacheStateDir "$aos_dev_accache_state_path")
   fi
   log=$(mktemp)
+  local quoted_log old_exit_trap
+  printf -v quoted_log '%q' "$log"
+  old_exit_trap=$(trap -p EXIT)
+  trap "rm -f -- $quoted_log" EXIT RETURN
 
   # Nix may report a user interruption with exit status 1 instead of 130.
   # Keep its diagnostics live and inspect the message before reporting the
@@ -230,6 +229,8 @@ aos_dev_cache_probe_once() {
       "${compiler_probe_options[@]}" "$@" --no-out-link "${aos_dev_cache_nix_options[@]}" \
       2>&1 >/dev/null | tee "$log" >&2; then
     rm -f -- "$log"
+    trap - RETURN
+    eval "${old_exit_trap:-trap - EXIT}"
     return 0
   else
     status=$?
@@ -239,6 +240,8 @@ aos_dev_cache_probe_once() {
     interrupted=true
   fi
   rm -f -- "$log"
+  trap - RETURN
+  eval "${old_exit_trap:-trap - EXIT}"
   aos_dev_cache_probe_error "$status" "$interrupted"
   return "$status"
 }
@@ -317,19 +320,40 @@ aos_dev_cache_bazel_remote_log_file() {
   printf '%s/bazel-remote.log\n' "$aos_dev_cache_dir"
 }
 
+aos_dev_pid_start_time() {
+  local pid=$1 stat rest
+  local -a fields=()
+  [[ -r /proc/$pid/stat ]] || return 1
+  IFS= read -r stat < "/proc/$pid/stat" || return 1
+  # Field 2 is `(comm)` and may contain spaces or parentheses; field 22
+  # (starttime) is index 19 after the final closing parenthesis.
+  rest=${stat##*')'}
+  read -r -a fields <<< "$rest"
+  [[ ${#fields[@]} -gt 19 && ${fields[19]} =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
+
 aos_dev_cache_bazel_remote_running_pid() {
-  local pid_file pid
+  local pid_file pid expected_start='' actual_start='' comm=''
   pid_file=$(aos_dev_cache_bazel_remote_pid_file)
   [[ -f $pid_file ]] || return 1
-  pid=$(cat "$pid_file" 2>/dev/null || true)
+  read -r pid expected_start _ < "$pid_file" 2>/dev/null || return 1
   [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -r /proc/$pid/comm ]]; then
+    IFS= read -r comm < "/proc/$pid/comm" 2>/dev/null || return 1
+    [[ $comm == aos-reapi-local ]] || return 1
+  fi
+  if [[ -n $expected_start ]]; then
+    actual_start=$(aos_dev_pid_start_time "$pid" 2>/dev/null || true)
+    [[ -n $actual_start && $actual_start == "$expected_start" ]] || return 1
+  fi
   printf '%s\n' "$pid"
 }
 
 aos_dev_cache_bazel_remote_command() {
   local subcommand=${1:-status}
   shift || true
-  local socket pid_file log_file pid
+  local socket pid_file log_file pid start_time=''
   socket=$(aos_dev_bazel_remote_host_socket_effective)
   pid_file=$(aos_dev_cache_bazel_remote_pid_file)
   log_file=$(aos_dev_cache_bazel_remote_log_file)
@@ -375,7 +399,12 @@ aos_dev_cache_bazel_remote_command() {
       rm -f "$socket" "$pid_file"
       nohup "$daemon_pkg/bin/aos-reapi-local" "${daemon_args[@]}" >"$log_file" 2>&1 </dev/null &
       pid=$!
-      printf '%s\n' "$pid" > "$pid_file"
+      start_time=$(aos_dev_pid_start_time "$pid" 2>/dev/null || true)
+      if [[ -n $start_time ]]; then
+        printf '%s %s\n' "$pid" "$start_time" > "$pid_file"
+      else
+        printf '%s\n' "$pid" > "$pid_file"
+      fi
 
       local attempt
       for ((attempt = 0; attempt < 100; attempt++)); do
@@ -390,7 +419,15 @@ aos_dev_cache_bazel_remote_command() {
       aos_dev_error "local REAPI daemon failed to bind '$socket'; inspect '$log_file'"
       ;;
     stop)
-      (( $# == 0 )) || aos_dev_error 'cache bazel-remote stop accepts no arguments'
+      while (( $# > 0 )); do
+        case $1 in
+          --socket)
+            (( $# >= 2 )) || aos_dev_error 'cache bazel-remote stop --socket requires a path'
+            socket=$2; shift 2 ;;
+          --socket=*) socket=${1#*=}; shift ;;
+          *) aos_dev_error "unknown option '$1' for cache bazel-remote stop" ;;
+        esac
+      done
       if pid=$(aos_dev_cache_bazel_remote_running_pid); then
         kill "$pid" 2>/dev/null || true
         local attempt
@@ -398,6 +435,9 @@ aos_dev_cache_bazel_remote_command() {
           kill -0 "$pid" 2>/dev/null || break
           sleep 0.05
         done
+        if kill -0 "$pid" 2>/dev/null; then
+          aos_dev_error "local REAPI daemon (pid $pid) did not exit after SIGTERM"
+        fi
         rm -f "$pid_file" "$socket"
         printf 'Stopped local REAPI daemon (pid %s)\n' "$pid"
       else
@@ -406,7 +446,15 @@ aos_dev_cache_bazel_remote_command() {
       fi
       ;;
     status)
-      (( $# == 0 )) || aos_dev_error 'cache bazel-remote status accepts no arguments'
+      while (( $# > 0 )); do
+        case $1 in
+          --socket)
+            (( $# >= 2 )) || aos_dev_error 'cache bazel-remote status --socket requires a path'
+            socket=$2; shift 2 ;;
+          --socket=*) socket=${1#*=}; shift ;;
+          *) aos_dev_error "unknown option '$1' for cache bazel-remote status" ;;
+        esac
+      done
       if pid=$(aos_dev_cache_bazel_remote_running_pid) && [[ -S $socket ]]; then
         printf 'running pid=%s socket=%s log=%s\n' "$pid" "$socket" "$log_file"
       else

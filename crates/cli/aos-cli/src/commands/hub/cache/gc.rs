@@ -31,7 +31,7 @@ async fn cache_gc_policy(printer: &Printer, command: &HubCacheGcPolicyCmd) -> Re
             .await
         }
         HubCacheGcPolicyCmd::Set { command } => match command {
-            HubCacheGcPolicySetCmd::Plan {
+            HubCacheGcPolicySetCmd::Plan(crate::cli::HubCacheGcPolicySetPlanArgs {
                 request,
                 cache,
                 unreferenced_grace,
@@ -46,7 +46,7 @@ async fn cache_gc_policy(printer: &Printer, command: &HubCacheGcPolicyCmd) -> Re
                 retry_max_attempts,
                 tombstone_retention,
                 if_version,
-            } => {
+            }) => {
                 let mut update_mask = vec![
                     "unreferenced_grace_seconds".into(),
                     "schedule".into(),
@@ -120,11 +120,11 @@ async fn cache_gc_policy(printer: &Printer, command: &HubCacheGcPolicyCmd) -> Re
 
 async fn cache_gc_first_sweep(printer: &Printer, command: &HubCacheGcFirstSweepCmd) -> Result<()> {
     match command {
-        HubCacheGcFirstSweepCmd::Plan {
+        HubCacheGcFirstSweepCmd::Plan(crate::cli::HubCacheGcFirstSweepPlanArgs {
             request,
             cache,
             gc_plan_id,
-        } => {
+        }) => {
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
             let current: hub_types::GetCacheGcPolicyResponse = client
                 .call_topology(
@@ -251,12 +251,12 @@ async fn cache_gc_jobs(printer: &Printer, command: &HubCacheGcJobsCmd) -> Result
             .await
         }
         HubCacheGcJobsCmd::Retry { command } => match command {
-            HubCacheGcJobRetryCmd::Plan {
+            HubCacheGcJobRetryCmd::Plan(crate::cli::HubCacheGcJobRetryPlanArgs {
                 request,
                 cache,
                 job_id,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "cache GC deletion retry requires a non-empty --if-version"
@@ -291,12 +291,12 @@ async fn cache_gc_jobs(printer: &Printer, command: &HubCacheGcJobsCmd) -> Result
             }
         },
         HubCacheGcJobsCmd::Abandon { command } => match command {
-            HubCacheGcJobAbandonCmd::Plan {
+            HubCacheGcJobAbandonCmd::Plan(crate::cli::HubCacheGcJobAbandonPlanArgs {
                 request,
                 cache,
                 job_id,
                 if_version,
-            } => {
+            }) => {
                 plan_cache_mutation(
                     printer,
                     request,

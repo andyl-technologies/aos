@@ -1,0 +1,67 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-fs",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Host-side atomic filesystem, bounded reading, and SQLite hardening primitives",
+)
+
+rust_library(
+    name = "aos_fs",
+    crate_name = "aos_fs",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "@aos_crates//:rustix",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_library(
+    name = "aos_fs_sqlite",
+    crate_name = "aos_fs",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["sqlite"],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "@aos_crates//:rusqlite",
+        "@aos_crates//:rustix",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:thiserror",
+    ],
+)
+
+rust_test(
+    name = "aos_fs_test",
+    crate = ":aos_fs_sqlite",
+)
+
+aos_rust_clippy(
+    name = "aos_fs_clippy",
+    deps = [
+        ":aos_fs",
+        ":aos_fs_sqlite",
+    ],
+)
+
+aos_rust_doc(
+    name = "aos_fs_doc",
+    crate = ":aos_fs_sqlite",
+)
+
+aos_rust_doc_test(
+    name = "aos_fs_doc_test",
+    crate = ":aos_fs_sqlite",
+)

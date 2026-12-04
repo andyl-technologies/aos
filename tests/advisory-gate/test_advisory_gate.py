@@ -484,7 +484,10 @@ class AdvisoryGateTests(unittest.TestCase):
         )
 
         advisory_gate.validate(self._arguments(today=None, hermetic=True))
-        advisory_gate.validate(self._arguments(today=None, hermetic=False))
+        with self.assertRaisesRegex(
+            advisory_gate.GateError, "specify either --today YYYY-MM-DD or --hermetic"
+        ):
+            advisory_gate.validate(self._arguments(today=None, hermetic=False))
 
         # Rejects exception exceeding 90 days from snapshot date.
         self._write_json(
@@ -529,6 +532,14 @@ class AdvisoryGateTests(unittest.TestCase):
     def test_today_and_hermetic_conflict_fails(self) -> None:
         with self.assertRaisesRegex(advisory_gate.GateError, "cannot be combined"):
             advisory_gate.validate(self._arguments(today="2026-10-22", hermetic=True))
+
+    def test_lock_path_traversal_fails(self) -> None:
+        arguments = self._arguments()
+        arguments.lock = ["../outside.lock"]
+        with self.assertRaisesRegex(
+            advisory_gate.GateError, "normalized repository-relative"
+        ):
+            advisory_gate.validate(arguments)
 
 
 if __name__ == "__main__":

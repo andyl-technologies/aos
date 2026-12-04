@@ -66,10 +66,13 @@ impl TokenStore {
     /// Returns an error if the database cannot be opened or the schema
     /// cannot be created.
     pub fn open(db_path: &Path) -> Result<Self> {
-        let conn = Connection::open(db_path)
-            .with_context(|| format!("opening token DB at {}", db_path.display()))?;
-
-        conn.pragma_update(None, "journal_mode", "wal")?;
+        let conn = aos_fs::sqlite::open(
+            db_path,
+            aos_fs::sqlite::SqliteProfile::DurableWal {
+                busy_timeout: std::time::Duration::from_secs(5),
+            },
+        )
+        .with_context(|| format!("opening token DB at {}", db_path.display()))?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS provisioning_tokens (

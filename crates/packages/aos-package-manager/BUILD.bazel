@@ -21,6 +21,7 @@ COMMON_DEPS = [
     "//crates/boot/aos-storage-layout:aos_storage_layout",
     "//crates/cli/aos-cli-ui:aos_cli_ui",
     "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-fs:aos_fs",
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/hub/aos-hub-client:aos_hub_client",
     "//crates/modules/aos-module-docs:aos_module_docs",
@@ -49,6 +50,7 @@ COMMON_DEPS = [
     "@aos_crates//:tokio",
     "@aos_crates//:toml",
     "@aos_crates//:url",
+    "@aos_crates//:xz2",
     "@aos_crates//:zstd",
 ]
 
@@ -62,7 +64,6 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = COMMON_DEPS + [
-        "//crates/registry/aos-registry-authoring:aos_registry_authoring",
         "//crates/registry/aos-registry-client:aos_registry_client",
     ],
 )
@@ -129,6 +130,17 @@ rust_binary(
 )
 
 rust_binary(
+    name = "aos-provisioning-configuration-evaluator",
+    srcs = ["src/bin/aos-provisioning-configuration-evaluator.rs"],
+    crate_root = "src/bin/aos-provisioning-configuration-evaluator.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_package_manager",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
     name = "package_deployment_check",
     srcs = ["examples/package_deployment_check.rs"],
     crate_root = "examples/package_deployment_check.rs",
@@ -163,7 +175,6 @@ rust_test(
     },
     tags = ["aos-license:apache-host"],
     deps = COMMON_DEPS + [
-        "//crates/registry/aos-registry-authoring:aos_registry_authoring_test_support",
         "//crates/registry/aos-registry-client:aos_registry_client_test_support",
         "@aos_crates//:crc32fast",
         "@aos_crates//:zbus",

@@ -46,7 +46,7 @@ use futures_util::stream::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use aos_registry_client::registry::objectstore;
+use crate::registry::objectstore;
 
 /// Maximum origin-file uploads kept in flight per destination. The
 /// `aos_transfer` connection pool enforces the real per-host limit; this only
@@ -1685,7 +1685,39 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl CacheBackend for RecordingBackend {
+    impl aos_nix_cache::backend::ObjectStore for RecordingBackend {
+        async fn exists(&self, _relative_path: &str) -> Result<bool> {
+            // The recording backend treats every object as absent, so the
+            // skip-cached fast path never fires and the upload log records
+            // every file (the ordering invariant under test).
+            Ok(false)
+        }
+
+        async fn put_static_file(
+            &self,
+            relative_path: &str,
+            _source: &std::path::Path,
+            _content_type: Option<&str>,
+            _cache_control: Option<&str>,
+            _content_disposition: Option<&str>,
+            _sha256: Option<&str>,
+        ) -> Result<()> {
+            if self.fail_on.as_deref() == Some(relative_path) {
+                bail!("injected failure uploading {relative_path}");
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push((self.name.to_string(), relative_path.to_string()));
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl aos_nix_cache::backend::ConditionalObjectStore for RecordingBackend {}
+
+    #[async_trait::async_trait]
+    impl aos_nix_cache::backend::NixBinaryCache for RecordingBackend {
         async fn has_narinfo(&self, _store_hash: &str) -> Result<bool> {
             unimplemented!("not used by static origin upload")
         }
@@ -1717,33 +1749,10 @@ mod tests {
         async fn put_cache_info(&self, _content: &str) -> Result<()> {
             unimplemented!("not used by static origin upload")
         }
-
-        async fn exists(&self, _relative_path: &str) -> Result<bool> {
-            // The recording backend treats every object as absent, so the
-            // skip-cached fast path never fires and the upload log records
-            // every file (the ordering invariant under test).
-            Ok(false)
-        }
-
-        async fn put_static_file(
-            &self,
-            relative_path: &str,
-            _source: &std::path::Path,
-            _content_type: Option<&str>,
-            _cache_control: Option<&str>,
-            _content_disposition: Option<&str>,
-            _sha256: Option<&str>,
-        ) -> Result<()> {
-            if self.fail_on.as_deref() == Some(relative_path) {
-                bail!("injected failure uploading {relative_path}");
-            }
-            self.log
-                .lock()
-                .unwrap()
-                .push((self.name.to_string(), relative_path.to_string()));
-            Ok(())
-        }
     }
+
+    #[async_trait::async_trait]
+    impl CacheBackend for RecordingBackend {}
 
     fn write_fixture_origin(root: &Path) {
         let repository = git2::Repository::init_bare(root).unwrap();

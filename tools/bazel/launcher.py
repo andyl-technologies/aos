@@ -230,6 +230,7 @@ def main():
         "--flagfile", "--flag_alias", "--default_override",
         "--dynamic_local_strategy", "--dynamic_remote_strategy", "--sandbox_add_mount_pair",
         "--sandbox_block_path",
+        "--repository_cache", "--distdir", "--experimental_downloader_config",
     )
     bazel_arguments = arguments[:arguments.index("--")] if "--" in arguments else arguments
     if any(argument.startswith(forbidden) for argument in bazel_arguments):

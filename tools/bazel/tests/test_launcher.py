@@ -182,8 +182,14 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(arguments[-1], "argument with spaces")
 
     def test_remote_cache_and_toolchain_overrides_are_rejected(self):
-        for option in ["--remote_cache=https://example.invalid", "--action_env=RUSTFLAGS=bad",
-                       "--override_module=rules_rust=/unreviewed"]:
+        for option in [
+            "--remote_cache=https://example.invalid",
+            "--action_env=RUSTFLAGS=bad",
+            "--override_module=rules_rust=/unreviewed",
+            "--repository_cache=/tmp/repo-cache",
+            "--distdir=/tmp/distdir",
+            "--experimental_downloader_config=/tmp/downloader.cfg",
+        ]:
             with self.subTest(option=option):
                 result = self.invoke(["build", "//:example", option])
                 self.assertNotEqual(result.returncode, 0)

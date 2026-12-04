@@ -20,12 +20,19 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
 import tomllib
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any
+
+_SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import canonical, digest, hash_file, read_json, run
 
 
 ROOT = pathlib.Path.cwd()
@@ -56,6 +63,7 @@ PACKAGE_CHECKS = frozenset(json.loads(os.environ.get("AOS_QUALIFICATION_PACKAGE_
 
 MAX_RECOVERY_INITRD_BYTES = 2 * 1024 * 1024 * 1024
 MAX_RECOVERY_EXECUTABLE_BYTES = 128 * 1024 * 1024
+MAX_SERIAL_BUFFER_BYTES = 16 * 1024 * 1024
 
 # Hosted AArch64 boots under TCG and can advance guest time several times more
 # slowly than wall time when image qualifications share the build host. Keep
@@ -78,59 +86,6 @@ def execution_host_platform() -> str:
     if PLATFORM == "x86_64-linux" and architecture != "x86_64":
         raise RuntimeError("x86_64 KVM qualification requires an x86_64 host")
     return f"{architecture}-linux"
-
-
-def canonical(value: Any) -> bytes:
-    """Encodes the canonical JSON form used by release evidence."""
-
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode()
-
-
-def digest(domain: str, value: Any) -> str:
-    """Computes a domain-separated canonical SHA-256 identity."""
-
-    hashed = hashlib.sha256()
-    hashed.update(domain.encode())
-    hashed.update(b"\0")
-    hashed.update(canonical(value))
-    return "sha256:" + hashed.hexdigest()
-
-
-def read_json(path: pathlib.Path) -> Any:
-    with path.open("rb") as source:
-        return json.load(source)
-
-
-def hash_file(path: pathlib.Path) -> str:
-    hashed = hashlib.sha256()
-    with path.open("rb") as source:
-        while block := source.read(8 * 1024 * 1024):
-            hashed.update(block)
-    return hashed.hexdigest()
-
-
-def run(
-    arguments: list[str],
-    *,
-    timeout: int = 1800,
-) -> subprocess.CompletedProcess[str]:
-    """Runs a host command and retains its output on failure."""
-
-    result = subprocess.run(
-        arguments,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=timeout,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"command failed ({result.returncode}): {arguments!r}\n{result.stdout}"
-        )
-    return result
 
 
 def decode_zstd_bounded(source: pathlib.Path, destination: pathlib.Path) -> None:
@@ -279,6 +234,8 @@ class Counts:
 class VirtualMachine:
     """Owns one persistent QEMU disk, firmware store, TPM, and SSH endpoint."""
 
+    attach_host_config: bool = True
+
     def __init__(
         self,
         name: str,
@@ -288,6 +245,7 @@ class VirtualMachine:
         counts: Counts,
         recovery_media: pathlib.Path | None = None,
         extra_disks: list[dict[str, int]] | None = None,
+        attach_host_config: bool = True,
     ) -> None:
         self.name = name
         self.root = ROOT / name
@@ -307,6 +265,7 @@ class VirtualMachine:
         self.qemu_log = self.root / "qemu.log"
         self.swtpm_log = self.root / "swtpm.log"
         self.host_config = host_config
+        self.attach_host_config = attach_host_config
         self.ssh_key = ssh_key
         self.recovery_media = recovery_media
         self.extra_disks = []
@@ -316,6 +275,7 @@ class VirtualMachine:
         self.swtpm: subprocess.Popen[bytes] | None = None
         self.serial: socket.socket | None = None
         self.serial_bytes = bytearray()
+        self.serial_discarded = 0
         self.serial_lock = threading.Lock()
 
         run([QEMU_IMG, "convert", "-O", "raw", str(source), str(self.disk)])
@@ -338,28 +298,61 @@ class VirtualMachine:
     def _start_swtpm(self) -> None:
         if self.tpm_socket.exists():
             self.tpm_socket.unlink()
-        log = self.swtpm_log.open("ab")
-        self.swtpm = subprocess.Popen(
-            [
-                SWTPM,
-                "socket",
-                "--tpm2",
-                f"--tpmstate=dir={self.tpm_state}",
-                f"--ctrl=type=unixio,path={self.tpm_socket}",
-                "--flags=startup-clear",
-                "--log=level=5",
-            ],
-            stdout=log,
-            stderr=log,
+        with self.swtpm_log.open("ab") as log:
+            self.swtpm = subprocess.Popen(
+                [
+                    SWTPM,
+                    "socket",
+                    "--tpm2",
+                    f"--tpmstate=dir={self.tpm_state}",
+                    f"--ctrl=type=unixio,path={self.tpm_socket}",
+                    "--flags=startup-clear",
+                    "--log=level=5",
+                ],
+                stdout=log,
+                stderr=log,
+            )
+        self._wait_path(
+            self.tpm_socket,
+            10,
+            process=self.swtpm,
+            log_path=self.swtpm_log,
+            label=f"{self.name} swtpm",
         )
-        self._wait_path(self.tpm_socket, 10)
 
     @staticmethod
-    def _wait_path(path: pathlib.Path, timeout: int) -> None:
+    def _log_tail(path: pathlib.Path, max_bytes: int = 8192) -> str:
+        try:
+            with path.open("rb") as source:
+                source.seek(0, os.SEEK_END)
+                size = source.tell()
+                source.seek(max(0, size - max_bytes))
+                return source.read().decode(errors="replace").strip()
+        except OSError:
+            return ""
+
+    @classmethod
+    def _wait_path(
+        cls,
+        path: pathlib.Path,
+        timeout: int,
+        *,
+        process: subprocess.Popen[bytes] | None = None,
+        log_path: pathlib.Path | None = None,
+        label: str = "process",
+    ) -> None:
         deadline = time.monotonic() + timeout
         while not path.exists():
+            if process is not None and process.poll() is not None:
+                tail = cls._log_tail(log_path) if log_path is not None else ""
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(
+                    f"{label} exited ({process.returncode}) before creating {path}{detail}"
+                )
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"timed out waiting for {path}")
+                tail = cls._log_tail(log_path) if log_path is not None else ""
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(f"timed out waiting for {path}{detail}")
             time.sleep(0.05)
 
     def _arguments(self) -> list[str]:
@@ -393,7 +386,13 @@ class VirtualMachine:
             "-monitor", "none",
             "-drive", f"file={self.disk},format=raw,if=virtio",
             "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{self.port}-:22",
-            "-fw_cfg", f"name=opt/org.andyl/host-nix,file={self.host_config}",
+        ]
+        if self.attach_host_config:
+            arguments += [
+                "-fw_cfg",
+                f"name=opt/org.andyl/host-nix,file={self.host_config}",
+            ]
+        arguments += [
             "-chardev", f"socket,id=serial,path={self.serial_socket},server=on,wait=off",
             "-serial", "chardev:serial",
             "-device", "virtio-rng-pci",
@@ -417,26 +416,37 @@ class VirtualMachine:
         self._start_swtpm()
         if self.serial_socket.exists():
             self.serial_socket.unlink()
-        log = self.qemu_log.open("ab")
-        self.qemu = subprocess.Popen(self._arguments(), stdout=log, stderr=log)
-        self._wait_path(self.serial_socket, 20)
+        with self.qemu_log.open("ab") as log:
+            self.qemu = subprocess.Popen(self._arguments(), stdout=log, stderr=log)
+        self._wait_path(
+            self.serial_socket,
+            20,
+            process=self.qemu,
+            log_path=self.qemu_log,
+            label=f"{self.name} QEMU",
+        )
         self.serial = socket.socket(socket.AF_UNIX)
         self.serial.connect(str(self.serial_socket))
         threading.Thread(target=self._drain_serial, args=(self.serial,), daemon=True).start()
         self.wait_for_ssh(BOOT_READY_TIMEOUT)
 
     def _drain_serial(self, serial: socket.socket) -> None:
-        while True:
-            try:
-                data = serial.recv(65536)
-            except OSError:
-                return
-            if not data:
-                return
-            with self.serial_lock:
-                self.serial_bytes.extend(data)
-            with self.serial_log.open("ab") as output:
+        with self.serial_log.open("ab") as output:
+            while True:
+                try:
+                    data = serial.recv(65536)
+                except OSError:
+                    return
+                if not data:
+                    return
+                with self.serial_lock:
+                    self.serial_bytes.extend(data)
+                    overflow = len(self.serial_bytes) - MAX_SERIAL_BUFFER_BYTES
+                    if overflow > 0:
+                        del self.serial_bytes[:overflow]
+                        self.serial_discarded += overflow
                 output.write(data)
+                output.flush()
 
     def ssh(
         self,
@@ -490,7 +500,11 @@ class VirtualMachine:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.qemu is not None and self.qemu.poll() is not None:
-                raise RuntimeError(f"{self.name} QEMU exited while waiting for SSH")
+                tail = self._log_tail(self.qemu_log)
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(
+                    f"{self.name} QEMU exited ({self.qemu.returncode}) while waiting for SSH{detail}"
+                )
             try:
                 active = self.ssh(
                     "systemctl is-active multi-user.target",
@@ -509,6 +523,12 @@ class VirtualMachine:
         response = self.ssh("systemctl reboot", timeout=30, check=False)
         deadline = time.monotonic() + REBOOT_TIMEOUT
         while time.monotonic() < deadline:
+            if self.qemu is not None and self.qemu.poll() is not None:
+                tail = self._log_tail(self.qemu_log)
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(
+                    f"{self.name} QEMU exited ({self.qemu.returncode}) while rebooting{detail}"
+                )
             try:
                 after = self.ssh(
                     "cat /proc/sys/kernel/random/boot_id",
@@ -553,7 +573,7 @@ class VirtualMachine:
 
     def serial_mark(self) -> int:
         with self.serial_lock:
-            return len(self.serial_bytes)
+            return self.serial_discarded + len(self.serial_bytes)
 
     def serial_send(self, line: str) -> None:
         if self.serial is None:
@@ -565,11 +585,16 @@ class VirtualMachine:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.serial_lock:
-                captured = bytes(self.serial_bytes[mark:])
+                start = max(0, mark - self.serial_discarded)
+                captured = bytes(self.serial_bytes[start:])
             if needle in captured:
                 return captured.decode(errors="replace")
             if self.qemu is not None and self.qemu.poll() is not None:
-                raise RuntimeError(f"QEMU exited while waiting for serial text {text!r}")
+                tail = self._log_tail(self.qemu_log)
+                detail = f"\n{tail}" if tail else ""
+                raise RuntimeError(
+                    f"{self.name} QEMU exited ({self.qemu.returncode}) while waiting for serial text {text!r}{detail}"
+                )
             time.sleep(0.2)
         raise RuntimeError(f"timed out waiting for serial text {text!r}")
 

@@ -107,8 +107,8 @@ impl Fixture {
         prepared
             .reference("refs/tags/1.0.0", tag, false, "candidate")
             .unwrap();
-        aos_registry_client::registry::objectstore::ensure_loose_completeness(&workspace).unwrap();
-        aos_registry_client::registry::objectstore::refresh_server_info(&workspace).unwrap();
+        crate::registry::objectstore::ensure_loose_completeness(&workspace).unwrap();
+        crate::registry::objectstore::refresh_server_info(&workspace).unwrap();
         fs::create_dir_all(origin.join("info")).unwrap();
         fs::write(origin.join("HEAD"), "ref: refs/heads/public-custom\n").unwrap();
         fs::write(
@@ -493,7 +493,7 @@ async fn lightweight_candidate_tag_cannot_be_captured_as_a_release() {
     repository
         .reference("refs/tags/1.0.0", commit, true, "invalid candidate")
         .unwrap();
-    aos_registry_client::registry::objectstore::refresh_server_info(&fixture.workspace).unwrap();
+    crate::registry::objectstore::refresh_server_info(&fixture.workspace).unwrap();
 
     assert!(
         fixture
@@ -565,7 +565,7 @@ async fn completed_release_retry_preserves_a_newer_publication() {
     repository
         .reference("refs/tags/1.0.1", tag, false, "next candidate")
         .unwrap();
-    aos_registry_client::registry::objectstore::refresh_server_info(&fixture.workspace).unwrap();
+    crate::registry::objectstore::refresh_server_info(&fixture.workspace).unwrap();
     fixture
         .store
         .capture(

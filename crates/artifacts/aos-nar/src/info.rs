@@ -11,7 +11,7 @@
 //! The module also hosts the small store-path helpers [`store_hash`]
 //! and [`basename`] used throughout the NAR code.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 /// Parsed narinfo data — shared between server and cache client.
 ///
@@ -49,23 +49,26 @@ pub struct NarInfo {
 ///
 /// Blank lines and unknown keys are ignored, so the parser is forwards
 /// compatible with fields this crate does not model. An empty `Deriver`
-/// value is treated as absent.
+/// value is treated as absent. Every non-blank line must follow the
+/// `Key: value` syntax, single-valued fields may appear at most once, and
+/// numeric fields (`NarSize`, `FileSize`) must parse cleanly as `u64`.
 ///
 /// # Errors
 ///
-/// Returns an error if any of the required fields -- `StorePath`,
-/// `URL`, `NarHash`, or `NarSize` -- is missing (or, for `NarSize`,
-/// not a valid integer).
+/// Returns an error if any non-blank line lacks `:`, if a single-valued field
+/// is duplicated, if `FileSize` or `NarSize` is not a valid `u64`, or if any
+/// required field (`StorePath`, `URL`, `NarHash`, `NarSize`) is missing.
 pub fn parse(text: &str) -> Result<NarInfo> {
     let mut store_path = None;
     let mut url = None;
-    let mut compression = "none".to_string();
+    let mut compression = None;
     let mut file_hash = None;
     let mut file_size = None;
     let mut nar_hash = None;
     let mut nar_size = None;
-    let mut references = Vec::new();
+    let mut references = None;
     let mut deriver = None;
+    let mut saw_deriver = false;
     let mut signatures = Vec::new();
 
     for line in text.lines() {
@@ -74,41 +77,83 @@ pub fn parse(text: &str) -> Result<NarInfo> {
             continue;
         }
 
-        if let Some((key, value)) = line.split_once(':') {
-            let key = key.trim();
-            let value = value.trim();
+        let Some((key, value)) = line.split_once(':') else {
+            bail!("malformed narinfo line (expected 'Key: Value'): {line:?}");
+        };
+        let key = key.trim();
+        let value = value.trim();
 
-            match key {
-                "StorePath" => store_path = Some(value.to_string()),
-                "URL" => url = Some(value.to_string()),
-                "Compression" => compression = value.to_string(),
-                "FileHash" => file_hash = Some(value.to_string()),
-                "FileSize" => file_size = value.parse().ok(),
-                "NarHash" => nar_hash = Some(value.to_string()),
-                "NarSize" => nar_size = value.parse().ok(),
-                "References" => {
-                    references = value.split_whitespace().map(String::from).collect();
+        match key {
+            "StorePath" => {
+                if store_path.replace(value.to_string()).is_some() {
+                    bail!("duplicate StorePath field in narinfo");
                 }
-                "Deriver" => {
-                    if !value.is_empty() {
-                        deriver = Some(value.to_string());
-                    }
-                }
-                "Sig" => signatures.push(value.to_string()),
-                _ => {} // Ignore unknown fields
             }
+            "URL" => {
+                if url.replace(value.to_string()).is_some() {
+                    bail!("duplicate URL field in narinfo");
+                }
+            }
+            "Compression" => {
+                if compression.replace(value.to_string()).is_some() {
+                    bail!("duplicate Compression field in narinfo");
+                }
+            }
+            "FileHash" => {
+                if file_hash.replace(value.to_string()).is_some() {
+                    bail!("duplicate FileHash field in narinfo");
+                }
+            }
+            "FileSize" => {
+                let parsed: u64 = value
+                    .parse()
+                    .with_context(|| format!("invalid FileSize in narinfo: {value:?}"))?;
+                if file_size.replace(parsed).is_some() {
+                    bail!("duplicate FileSize field in narinfo");
+                }
+            }
+            "NarHash" => {
+                if nar_hash.replace(value.to_string()).is_some() {
+                    bail!("duplicate NarHash field in narinfo");
+                }
+            }
+            "NarSize" => {
+                let parsed: u64 = value
+                    .parse()
+                    .with_context(|| format!("invalid NarSize in narinfo: {value:?}"))?;
+                if nar_size.replace(parsed).is_some() {
+                    bail!("duplicate NarSize field in narinfo");
+                }
+            }
+            "References" => {
+                let parsed: Vec<String> = value.split_whitespace().map(String::from).collect();
+                if references.replace(parsed).is_some() {
+                    bail!("duplicate References field in narinfo");
+                }
+            }
+            "Deriver" => {
+                if saw_deriver {
+                    bail!("duplicate Deriver field in narinfo");
+                }
+                saw_deriver = true;
+                if !value.is_empty() {
+                    deriver = Some(value.to_string());
+                }
+            }
+            "Sig" => signatures.push(value.to_string()),
+            _ => {} // Ignore unknown fields
         }
     }
 
     Ok(NarInfo {
         store_path: store_path.context("missing StorePath in narinfo")?,
         url: url.context("missing URL in narinfo")?,
-        compression,
+        compression: compression.unwrap_or_else(|| "none".to_string()),
         file_hash,
         file_size,
         nar_hash: nar_hash.context("missing NarHash in narinfo")?,
         nar_size: nar_size.context("missing NarSize in narinfo")?,
-        references,
+        references: references.unwrap_or_default(),
         deriver,
         signatures,
     })
@@ -264,5 +309,18 @@ mod tests {
     #[test]
     fn basename_full_path() {
         assert_eq!(basename("/nix/store/abc123-foo"), "abc123-foo");
+    }
+
+    #[test]
+    fn parse_rejects_malformed_lines_bad_file_size_and_duplicate_keys() {
+        let base = "StorePath: /nix/store/abc-foo\nURL: nar/abc.nar\nNarHash: sha256:00\nNarSize: 10\n";
+
+        assert!(parse(&format!("{base}garbage-line\n")).is_err());
+        assert!(parse(&format!("{base}FileSize: notanumber\n")).is_err());
+        assert!(parse(&format!("{base}NarHash: sha256:11\n")).is_err());
+        assert!(parse(&format!("{base}StorePath: /nix/store/def-bar\n")).is_err());
+
+        let multi_sig = parse(&format!("{base}Sig: k1:aaa\nSig: k2:bbb\n")).unwrap();
+        assert_eq!(multi_sig.signatures, vec!["k1:aaa", "k2:bbb"]);
     }
 }

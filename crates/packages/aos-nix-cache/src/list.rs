@@ -6,11 +6,11 @@
 
 use anyhow::Result;
 
-use aos_cli_ui::output::Printer;
 use aos_nar::info as narinfo;
 use aos_nix::NixCli;
 
 use crate::backend::CacheBackend;
+use crate::progress::CacheReporter;
 use crate::resolve::resolve_installables;
 
 /// Lists closure paths with their local-store and cache status.
@@ -30,7 +30,7 @@ use crate::resolve::resolve_installables;
 /// fails. A missing installable argument is not an error: a warning is
 /// printed and the function returns successfully.
 pub async fn run_list(
-    printer: &Printer,
+    printer: &dyn CacheReporter,
     backend: &dyn CacheBackend,
     installables: &[String],
     file: Option<&str>,

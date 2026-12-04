@@ -140,7 +140,7 @@ impl LocalStageStore {
         let advertisement = common_pointer(&readers, "info/refs").await?.context(
             "stage destination has no public ref advertisement; bootstrap it before staging",
         )?;
-        let git_dir = aos_registry_client::registry::objectstore::repo_git_dir(workspace)?;
+        let git_dir = crate::registry::objectstore::repo_git_dir(workspace)?;
         let prepared_refs = fs::read(git_dir.join("info/refs"))?;
         let merged_refs =
             merge_release_advertisement(&advertisement, &prepared_refs, release_id, &commit)?;

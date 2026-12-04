@@ -22,7 +22,8 @@ use crate::config::CompressionConfig;
 use crate::sign::NarInfoSigner;
 use crate::store::DbPathInfo;
 use anyhow::Context as _;
-use aos_nar::cache::{NarCompression, StaticNarInfoInput, render_static_narinfo};
+use aos_nar::cache::{NarCompression, StaticNarInfoInput, static_narinfo};
+use aos_nar::info::{self, NarInfo};
 
 /// Resolves the configured algorithm name to the narinfo `Compression:` enum.
 ///
@@ -77,28 +78,29 @@ pub fn measure_nar(
     .with_context(|| format!("measuring compressed NAR for {}", info.path))
 }
 
-/// Formats a [`DbPathInfo`] as a Nix `.narinfo` response body.
+/// Builds a structured [`NarInfo`] record for a [`DbPathInfo`] without
+/// rendering or re-parsing text.
 ///
-/// The rendered document advertises a NAR URL whose extension matches the
-/// configured compression (`.nar`, `.nar.zst`, or `.nar.xz`). `FileHash` and
-/// `FileSize` always describe the bytes the client will actually download:
-/// for uncompressed responses they equal `NarHash`/`NarSize`, while for
-/// zstd/xz the compression pipeline is run once to measure them.
+/// The returned metadata advertises a NAR URL whose extension matches the
+/// configured compression (`.nar`, `.nar.zst`, or `.nar.xz`). `file_hash` and
+/// `file_size` always describe the bytes the client will actually download:
+/// for uncompressed responses they equal `nar_hash`/`nar_size`, while for
+/// zstd/xz the precomputed `measured_file` is used.
 ///
-/// When `signer` is provided, a fresh `Sig:` line is appended in addition to
-/// any signatures already stored in the database.
+/// When `signer` is provided, a fresh signature is appended in addition to any
+/// signatures already stored in the database.
 ///
 /// # Errors
 ///
 /// Returns an error if a compressed NAR has no measurement, or if the stored
 /// or computed file hash is not a supported, well-formed SHA-256 hash.
-pub fn format_narinfo(
+pub fn build_narinfo(
     info: &DbPathInfo,
     store_dir: &str,
     compression: &CompressionConfig,
     measured_file: Option<(String, u64)>,
     signer: Option<&NarInfoSigner>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<NarInfo> {
     // The NarHash in the DB is stored as "sha256:{base16}" — narinfo needs it as-is.
     let nar_hash = &info.nar_hash;
     let nar_compression = nar_compression(compression);
@@ -115,7 +117,7 @@ pub fn format_narinfo(
         measured_file.context("compressed NAR measurement is required")?
     };
 
-    render_static_narinfo(
+    static_narinfo(
         &StaticNarInfoInput {
             store_path: &info.path,
             nar_hash,
@@ -130,6 +132,24 @@ pub fn format_narinfo(
         store_dir,
         signer,
     )
+}
+
+/// Formats a [`DbPathInfo`] as a Nix `.narinfo` response body.
+///
+/// Thin wrapper around [`build_narinfo`] and [`aos_nar::info::format`].
+///
+/// # Errors
+///
+/// Returns an error if [`build_narinfo`] fails.
+pub fn format_narinfo(
+    info: &DbPathInfo,
+    store_dir: &str,
+    compression: &CompressionConfig,
+    measured_file: Option<(String, u64)>,
+    signer: Option<&NarInfoSigner>,
+) -> anyhow::Result<String> {
+    let structured = build_narinfo(info, store_dir, compression, measured_file, signer)?;
+    Ok(info::format(&structured))
 }
 
 #[cfg(test)]

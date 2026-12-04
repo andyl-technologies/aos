@@ -1,9 +1,9 @@
 //! Resumable Distribution pull into a verified single-platform OCI layout.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_oci_types::limits::MAX_JSON_BYTES;
@@ -21,13 +21,11 @@ use super::{
     PullOptions, RegistryClient, TransferEvent, build_headers, check_response, emit,
     ensure_not_cancelled, header, repository_path,
 };
-use crate::layout::verify_layout;
-use crate::reference::{PlatformSelector, RegistryReference};
+use crate::layout::{MAX_INDEX_DEPTH, selector_platform, verify_layout};
+use crate::reference::RegistryReference;
 
 const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
-const MAX_INDEX_DEPTH: usize = 8;
 const PULL_STATE_SCHEMA: &str = "aos.oci.pull-state/v1";
-static PULL_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) async fn run(
     client: &RegistryClient,
@@ -313,8 +311,9 @@ async fn download_blob(
         },
     );
     let final_name = descriptor.digest.encoded();
-    if let Some(mut final_file) = destination.open_blob(&final_name, false)? {
-        if verify_regular_file(&mut final_file, descriptor).is_ok() {
+    if let Some(final_file) = destination.open_blob(&final_name, false)? {
+        let (_final_file, verified) = verify_regular_file_blocking(final_file, descriptor.clone()).await?;
+        if verified.is_ok() {
             emit(
                 &options.events,
                 TransferEvent::Complete {
@@ -337,7 +336,9 @@ async fn download_blob(
         "partial OCI blob exceeds descriptor size"
     );
     if offset == descriptor.size {
-        if verify_regular_file(&mut file, descriptor).is_ok() {
+        let (returned_file, verified) = verify_regular_file_blocking(file, descriptor.clone()).await?;
+        file = returned_file;
+        if verified.is_ok() {
             drop(file);
             destination.promote_blob(&partial_name, &final_name)?;
             emit(
@@ -414,14 +415,19 @@ async fn download_blob(
             },
         );
     }
-    file.sync_all().context("syncing partial OCI blob")?;
+    file = tokio::task::spawn_blocking(move || -> Result<File> {
+        file.sync_all().context("syncing partial OCI blob")?;
+        Ok(file)
+    })
+    .await
+    .context("blob sync task panicked")??;
     ensure!(
         offset == descriptor.size,
         "registry blob response ended before descriptor size"
     );
     ensure_not_cancelled(&options.cancellation)?;
-    file.seek(SeekFrom::Start(0))?;
-    if let Err(error) = verify_regular_file(&mut file, descriptor) {
+    let (file, verified) = verify_regular_file_blocking(file, descriptor.clone()).await?;
+    if let Err(error) = verified {
         file.set_len(0)
             .context("clearing invalid partial OCI blob")?;
         file.sync_all()
@@ -492,13 +498,13 @@ impl PullDestination {
             options.platform
         );
         match open_regular_at(&root, ".aos-oci-pull-state", false)? {
-            Some(mut marker) => {
+            Some(marker) => {
                 ensure!(
                     marker.metadata()?.len() <= 4096,
                     "OCI pull-state marker is oversized"
                 );
                 let mut bytes = Vec::new();
-                marker.read_to_end(&mut bytes)?;
+                marker.take(4097).read_to_end(&mut bytes)?;
                 ensure!(bytes.len() <= 4096, "OCI pull-state marker grew oversized");
                 ensure!(
                     bytes == identity.as_bytes(),
@@ -530,7 +536,8 @@ impl PullDestination {
 
     fn promote_blob(&self, partial: &str, final_name: &str) -> Result<()> {
         rustix::fs::renameat(&self.blobs, partial, &self.blobs, final_name)
-            .context("promoting verified OCI blob")
+            .context("promoting verified OCI blob")?;
+        rustix::fs::fsync(&self.blobs).context("syncing OCI blobs directory")
     }
 
     fn store_exact_blob(&self, descriptor: &Descriptor, bytes: &[u8]) -> Result<()> {
@@ -607,31 +614,25 @@ fn open_regular_at(directory: &File, name: &str, create: bool) -> Result<Option<
 }
 
 fn atomic_write_at(directory: &File, name: &str, bytes: &[u8]) -> Result<()> {
-    let sequence = PULL_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary_name = format!(".{name}.{}.{}.tmp", std::process::id(), sequence);
-    let descriptor = rustix::fs::openat(
+    aos_fs::write_atomic_at(
         directory,
-        &temporary_name,
-        rustix::fs::OFlags::WRONLY
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::EXCL
-            | rustix::fs::OFlags::CLOEXEC
-            | rustix::fs::OFlags::NOFOLLOW,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        OsStr::new(name),
+        bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
     )
-    .context("creating temporary OCI pull-state file")?;
-    let mut file = File::from(descriptor);
-    let result = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        rustix::fs::renameat(directory, &temporary_name, directory, name)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = rustix::fs::unlinkat(directory, &temporary_name, rustix::fs::AtFlags::empty());
-    }
-    result.context("persisting OCI pull-state file")
+    .context("persisting OCI pull-state file")
+}
+
+async fn verify_regular_file_blocking(
+    mut file: File,
+    descriptor: Descriptor,
+) -> Result<(File, Result<()>)> {
+    tokio::task::spawn_blocking(move || {
+        let outcome = verify_regular_file(&mut file, &descriptor);
+        (file, outcome)
+    })
+    .await
+    .context("OCI blob verification task panicked")
 }
 
 fn verify_regular_file(file: &mut File, descriptor: &Descriptor) -> Result<()> {
@@ -664,25 +665,62 @@ fn validate_content_range(value: Option<&HeaderValue>, offset: u64, total: u64) 
         .context("resumed blob response lacks Content-Range")?
         .to_str()
         .context("blob Content-Range is not ASCII")?;
-    let prefix = format!("bytes {offset}-");
+    let spec = value
+        .strip_prefix("bytes ")
+        .context("blob Content-Range must use bytes unit")?;
+    let (range, total_str) = spec
+        .split_once('/')
+        .context("blob Content-Range missing '/' total separator")?;
+    let (start_str, end_str) = range
+        .split_once('-')
+        .context("blob Content-Range missing '-' range separator")?;
+    let start: u64 = start_str
+        .parse()
+        .context("blob Content-Range start byte is not a valid integer")?;
+    let end: u64 = end_str
+        .parse()
+        .context("blob Content-Range end byte is not a valid integer")?;
+    let parsed_total: u64 = total_str
+        .parse()
+        .context("blob Content-Range total size is not a valid integer")?;
+
     ensure!(
-        value.starts_with(&prefix),
+        parsed_total == total && total > 0,
+        "blob Content-Range has the wrong total size"
+    );
+    ensure!(
+        start == offset,
         "blob Content-Range starts at the wrong offset"
     );
     ensure!(
-        value.ends_with(&format!("/{total}")),
-        "blob Content-Range has the wrong total size"
+        end == total - 1 && start <= end,
+        "blob Content-Range ends at the wrong byte"
     );
     Ok(())
 }
 
-fn selector_platform(selector: &PlatformSelector) -> Platform {
-    Platform {
-        architecture: selector.architecture.clone(),
-        os: selector.os.clone(),
-        os_version: None,
-        os_features: Vec::new(),
-        variant: selector.variant.clone(),
-        features: Vec::new(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_content_range_enforces_exact_start_end_and_total() {
+        let ok = HeaderValue::from_static("bytes 10-99/100");
+        assert!(validate_content_range(Some(&ok), 10, 100).is_ok());
+
+        for bad in [
+            "bytes 10-98/100",
+            "bytes 10-100/100",
+            "bytes 10-abc/100",
+            "bytes 11-99/100",
+            "bytes 10-99/101",
+            "items 10-99/100",
+        ] {
+            let hdr = HeaderValue::from_str(bad).unwrap();
+            assert!(
+                validate_content_range(Some(&hdr), 10, 100).is_err(),
+                "expected Content-Range {bad:?} to be rejected"
+            );
+        }
     }
 }

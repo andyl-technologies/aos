@@ -29,6 +29,7 @@ rust_library(
         "//crates/boot/aos-boot-identity:aos_boot_identity",
         "//crates/boot/aos-boot-media:aos_boot_media",
         "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
         "//crates/nix/aos-nix:aos_nix",
         "//crates/release/aos-release-format:aos_release_format",
         "@aos_crates//:anyhow",

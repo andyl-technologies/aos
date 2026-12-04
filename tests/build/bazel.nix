@@ -98,6 +98,7 @@
       "crates/core/aos-core"
       "crates/hub/aos-hub-api"
       "crates/hub/aos-hub-client"
+      "crates/hub/aos-hub-cutover"
       "crates/linux/aos-systemd-client"
       "crates/modules/aos-module-docs"
       "crates/modules/aos-module-format"
@@ -112,6 +113,7 @@
       "crates/registry/aos-registry-authoring"
       "crates/registry/aos-registry-client"
       "crates/registry/aos-registry-format"
+      "crates/release/aos-advisory"
       "crates/release/aos-image-finalizer"
       "crates/release/aos-package-maintenance"
       "crates/release/aos-release-coordinator"
@@ -134,8 +136,7 @@
       "crates/accache/accache"
       "crates/accache/accache-frontend"
       "crates/activation/aos-activation"
-      "crates/activation/aos-activation-bpf-lsm"
-      "crates/activation/aos-activation-bpf-network"
+      "crates/activation/aos-activation-bpf"
       "crates/activation/aos-activation-config-files"
       "crates/activation/aos-activation-filesystem"
       "crates/activation/aos-activation-kubernetes"
@@ -155,8 +156,8 @@
     extraFiles = ebpfSecurityFiles;
     analysisTargets = [
       "//crates/accache/accache:package"
-      "//crates/activation/aos-activation-bpf-lsm:package"
-      "//crates/activation/aos-activation-bpf-network:package"
+      "//crates/activation/aos-activation-bpf:lsm_package"
+      "//crates/activation/aos-activation-bpf:network_package"
       "//crates/activation/aos-activation-nftables:package"
       "//crates/activation/aos-activation-nix-store:package"
       "//crates/activation/aos-activation-storage:package"
@@ -182,6 +183,7 @@
       "crates/core/aos-core"
       "crates/hub/aos-hub-api"
       "crates/hub/aos-hub-client"
+      "crates/hub/aos-hub-cutover"
       "crates/hub/aos-hub-console"
       "crates/hub/aos-hub-db"
       "crates/hub/aos-hub-model"
@@ -364,6 +366,7 @@ in
         "//crates/cli/aos-nix-docs:aos_nix_docs_test"
         "//crates/hub/aos-hub-api:aos_hub_api_test"
         "//crates/hub/aos-hub-client:aos_hub_client_test"
+        "//crates/hub/aos-hub-cutover:aos_hub_cutover_test"
         "//crates/linux/aos-systemd-client:aos_systemd_client_test"
         "//crates/nix/aos-nix:aos_nix_test"
         "//crates/packages/aos-build-api:aos_build_api_test"
@@ -375,6 +378,7 @@ in
         "//crates/packages/aos-package-manager:aos_package_manager_test"
         "//crates/registry/aos-registry-authoring:aos_registry_authoring_test"
         "//crates/registry/aos-registry-client:aos_registry_client_test"
+        "//crates/release/aos-advisory:aos_advisory_test"
         "//crates/release/aos-package-maintenance:aos_package_maintenance_test"
         "//crates/release/aos-release-coordinator:aos_release_coordinator_test"
         "//crates/transfer/aos-transfer:aos_transfer_test"
@@ -423,8 +427,7 @@ in
       targets = [
         "//crates/accache/accache:accache_test"
         "//crates/accache/accache-frontend:accache_frontend_test"
-        "//crates/activation/aos-activation-bpf-lsm:aos_activation_bpf_lsm_test"
-        "//crates/activation/aos-activation-bpf-network:aos_activation_bpf_network_test"
+        "//crates/activation/aos-activation-bpf:aos_activation_bpf_test"
         "//crates/activation/aos-activation-config-files:aos_activation_config_files_test"
         "//crates/activation/aos-activation-filesystem:aos_activation_filesystem_test"
         "//crates/activation/aos-activation-kubernetes:aos_activation_kubernetes_test"
@@ -432,6 +435,7 @@ in
         "//crates/activation/aos-activation-nix-store:aos_activation_nix_store_test"
         "//crates/activation/aos-activation-storage:aos_activation_storage_test"
         "//crates/activation/aos-activation-sysctl:aos_activation_sysctl_test"
+        "//crates/activation/aos-activation-systemd:aos_activation_systemd_test"
         "//crates/activation/aos-activation-systemd:aos_systemd_credential_encrypt_test"
         "//crates/activation/aos-activation-systemd:aos_systemd_native_resource_provider_test"
       ];
@@ -441,8 +445,8 @@ in
       workspace = activationAndAccacheWorkspace;
       targets = [
         "//crates/accache/accache:package"
-        "//crates/activation/aos-activation-bpf-lsm:package"
-        "//crates/activation/aos-activation-bpf-network:package"
+        "//crates/activation/aos-activation-bpf:lsm_package"
+        "//crates/activation/aos-activation-bpf:network_package"
         "//crates/activation/aos-activation-config-files:package"
         "//crates/activation/aos-activation-filesystem:package"
         "//crates/activation/aos-activation-kubernetes:package"
@@ -816,8 +820,8 @@ in
       pname = "aos-bazel-static-and-ebpf-build";
       workspace = activationAndAccacheWorkspace;
       targets = [
-        "//crates/activation/aos-activation-bpf-lsm:package"
-        "//crates/activation/aos-activation-bpf-network:package"
+        "//crates/activation/aos-activation-bpf:lsm_package"
+        "//crates/activation/aos-activation-bpf:network_package"
         "//crates/activation/aos-activation-nix-store:package"
       ];
     };
@@ -829,17 +833,17 @@ in
       runtimeDeps = [];
     };
     ebpf-lsm-package = pkgs.mkAosBazelPackage {
-      pname = "aos-activation-bpf-lsm";
+      pname = "aos-ebpf-lsm-policy";
       version = "0.1.0";
       build = static-and-ebpf-build;
-      packageLabel = "//crates/activation/aos-activation-bpf-lsm:package";
+      packageLabel = "//crates/activation/aos-activation-bpf:lsm_package";
       runtimeDeps = [pkgs.gcc-libs pkgs.libbpf pkgs.json-c];
     };
     ebpf-net-package = pkgs.mkAosBazelPackage {
-      pname = "aos-activation-bpf-network";
+      pname = "aos-ebpf-net-policy";
       version = "0.1.0";
       build = static-and-ebpf-build;
-      packageLabel = "//crates/activation/aos-activation-bpf-network:package";
+      packageLabel = "//crates/activation/aos-activation-bpf:network_package";
       runtimeDeps = [pkgs.gcc-libs pkgs.libbpf pkgs.json-c];
     };
     cross-aarch64-build =
@@ -1018,6 +1022,7 @@ in
         "crates/crucible/crucible-test-support"
         "crates/hub/aos-hub-api"
         "crates/hub/aos-hub-client"
+        "crates/hub/aos-hub-cutover"
         "crates/linux/aos-linux-project-quota"
         "crates/linux/aos-systemd-client"
         "crates/modules/aos-module-docs"
@@ -1033,7 +1038,8 @@ in
         "crates/registry/aos-registry-authoring"
         "crates/registry/aos-registry-client"
         "crates/registry/aos-registry-format"
-        "crates/release/aos-image-finalizer"
+        "crates/release/aos-advisory"
+      "crates/release/aos-image-finalizer"
         "crates/release/aos-package-maintenance"
         "crates/release/aos-release-coordinator"
         "crates/release/aos-release-format"

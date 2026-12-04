@@ -509,7 +509,8 @@ pub fn remove_realisations(registry_dir: &Path, ia_hash: &str, ca: Option<&str>)
 
 /// Write a record, creating its shard directory.
 fn write_entry(path: &Path, entry: &StoreEntry) -> Result<()> {
-    std::fs::create_dir_all(path.parent().expect("store record path has a parent"))?;
+    let parent = path.parent().context("store record path has no parent")?;
+    std::fs::create_dir_all(parent)?;
     std::fs::write(path, serialize_entry(entry))
         .with_context(|| format!("writing store record {}", path.display()))
 }

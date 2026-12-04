@@ -189,15 +189,22 @@ fn stop_vm(args: &VmStopArgs, printer: &Printer) -> Result<()> {
     }
 
     let pid_path = state_dir.join(PID_FILE_NAME);
-    let Some(pid) = read_live_pid(&pid_path) else {
+    let Some(record) = read_live_pid_record(&pid_path) else {
         if pid_path.exists() {
             let _ = fs::remove_file(&pid_path);
         }
         bail!("VM '{}' is not running", args.name);
     };
+    let pid = record.pid;
 
     #[cfg(unix)]
     {
+        // Re-verify process start time immediately before signalling so a
+        // recycled PID cannot receive our signal.
+        if !pid_record_matches_live(&record) {
+            let _ = fs::remove_file(&pid_path);
+            bail!("VM '{}' is no longer running", args.name);
+        }
         let raw = i32::try_from(pid).context("VM PID exceeds signed process ID range")?;
         let target = rustix::process::Pid::from_raw(raw)
             .ok_or_else(|| anyhow::anyhow!("invalid VM PID {pid}"))?;
@@ -301,27 +308,104 @@ fn inspect_vm_dir(name: &str, state_dir: &Path) -> VmSummary {
     }
 }
 
-fn read_live_pid(pid_path: &Path) -> Option<u32> {
-    let contents = fs::read_to_string(pid_path).ok()?;
-    let pid: u32 = contents.trim().parse().ok()?;
-    if pid == 0 {
-        return None;
-    }
-    #[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PidRecord {
+    pid: u32,
+    start_time: Option<u64>,
+}
+
+/// Parses field 22 (`starttime`) from Linux `/proc/<pid>/stat` contents.
+///
+/// Field 2 is `(comm)`, which may contain spaces and parentheses, so parsing
+/// locates the last `)` and indexes field 22 relative to field 3 (`state`).
+fn parse_proc_stat_start_time(stat: &str) -> Option<u64> {
+    let rparen = stat.rfind(')')?;
+    let after_comm = stat.get(rparen + 1..)?;
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn read_process_start_time(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
     {
-        let raw = i32::try_from(pid).ok()?;
-        let target = rustix::process::Pid::from_raw(raw)?;
-        rustix::process::test_kill_process(target).ok()?;
-        Some(pid)
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        parse_proc_stat_start_time(&stat)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
-        Some(pid)
+        let _ = pid;
+        None
     }
 }
 
+fn parse_pid_record(contents: &str) -> Option<PidRecord> {
+    let mut parts = contents.split_whitespace();
+    let pid: u32 = parts.next()?.parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let start_time = match parts.next() {
+        Some(raw) => Some(raw.parse::<u64>().ok()?),
+        None => None,
+    };
+    Some(PidRecord { pid, start_time })
+}
+
+fn pid_record_matches_live(record: &PidRecord) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(raw) = i32::try_from(record.pid) else {
+            return false;
+        };
+        let Some(target) = rustix::process::Pid::from_raw(raw) else {
+            return false;
+        };
+        if rustix::process::test_kill_process(target).is_err() {
+            return false;
+        }
+    }
+    if let Some(expected_start) = record.start_time {
+        #[cfg(target_os = "linux")]
+        {
+            return read_process_start_time(record.pid) == Some(expected_start);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = expected_start;
+        }
+    }
+    true
+}
+
+fn read_live_pid_record(pid_path: &Path) -> Option<PidRecord> {
+    let contents = fs::read_to_string(pid_path).ok()?;
+    let record = parse_pid_record(&contents)?;
+    pid_record_matches_live(&record).then_some(record)
+}
+
+fn read_live_pid(pid_path: &Path) -> Option<u32> {
+    read_live_pid_record(pid_path).map(|record| record.pid)
+}
+
 fn write_pid_file(pid_path: &Path, pid: u32) -> Result<PidFileGuard> {
-    fs::write(pid_path, format!("{pid}\n"))
+    use std::io::Write as _;
+
+    let payload = match read_process_start_time(pid) {
+        Some(start_time) => format!("{pid} {start_time}\n"),
+        None => format!("{pid}\n"),
+    };
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+
+    let mut file = options
+        .open(pid_path)
+        .with_context(|| format!("opening VM PID file {}", pid_path.display()))?;
+    file.write_all(payload.as_bytes())
         .with_context(|| format!("writing VM PID file {}", pid_path.display()))?;
     set_private_file_permissions(pid_path)?;
     Ok(PidFileGuard {
@@ -1276,6 +1360,36 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn pid_record_parses_stat_and_rejects_recycled_start_time() {
+        let stat = "1234 (qemu (with parens)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20 21";
+        assert_eq!(parse_proc_stat_start_time(stat), Some(987654));
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join(PID_FILE_NAME);
+        let guard = write_pid_file(&pid_path, std::process::id()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&pid_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(read_live_pid(&pid_path), Some(std::process::id()));
+        drop(guard);
+
+        // A mismatched start time indicates PID reuse and must not match live.
+        #[cfg(target_os = "linux")]
+        {
+            let actual = read_process_start_time(std::process::id()).unwrap();
+            fs::write(
+                &pid_path,
+                format!("{} {}\n", std::process::id(), actual.wrapping_add(1)),
+            )
+            .unwrap();
+            assert_eq!(read_live_pid(&pid_path), None);
+        }
     }
 
     fn test_args(image: &Path) -> VmRunArgs {

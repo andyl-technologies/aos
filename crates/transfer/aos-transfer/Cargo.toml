@@ -1,12 +1,19 @@
 [package]
 name = "aos-transfer"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license.workspace = true
 
 [features]
 default = ["transfer"]
+tls = [
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:webpki-roots",
+]
 transfer = [
+    "tls",
+    "dep:aos-fs",
     "dep:async-trait",
     "dep:aws-config",
     "dep:aws-sdk-s3",
@@ -25,14 +32,19 @@ transfer = [
     "dep:tokio-util",
     "dep:tracing",
     "dep:url",
+    "dep:zeroize",
 ]
 
 [dependencies]
+aos-fs = { workspace = true, optional = true }
 
-# HTTP
+# HTTP / TLS
 reqwest = { workspace = true, features = ["stream"], optional = true }
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
-bytes = { version = "1", optional = true }
+bytes = { workspace = true, optional = true }
 
 # Async
 tokio = { workspace = true, features = ["rt", "sync", "time", "fs", "io-util"], optional = true }
@@ -41,7 +53,7 @@ futures-util = { workspace = true, optional = true }
 
 # Hashing
 sha2 = { workspace = true, optional = true }
-digest = { version = "0.10", optional = true }
+digest = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 
 # S3
@@ -68,6 +80,13 @@ tracing = { workspace = true, optional = true }
 # Misc
 tempfile = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

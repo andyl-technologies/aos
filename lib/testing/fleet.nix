@@ -65,7 +65,11 @@
     machineNames = builtins.attrNames machines;
   in
     lib.imap (i: mname: let
-      m = machines.${mname};
+      validName =
+        if builtins.match "[A-Za-z_][A-Za-z0-9_]*" mname != null
+        then mname
+        else throw "fleet: machine name '${mname}' must be a valid ASCII identifier ([A-Za-z_][A-Za-z0-9_]*)";
+      m = machines.${validName};
       bootMode = m.bootMode or "kernel";
       varProvisioning = m.varProvisioning or "baked";
       packages = m.packages or [];
@@ -509,6 +513,14 @@
 
       requiredSystemFeatures = ["kvm"];
     };
+    # Expose the exact systems baked into the VM images for identity checks.
+    machineSystems = builtins.listToAttrs (
+      map (machine: {
+        inherit (machine) name;
+        value = machine.system;
+      })
+      machineBuilds
+    );
   in
     # Attach `driverInteractive` as a function on the test derivation —
     # mirrors nixpkgs' `passthru.driverInteractive` shape, but applied
@@ -520,19 +532,8 @@
       # Expose the exact generated inputs for inspection without booting a VM.
       testScript = testPyFile;
       manifest = manifestFile;
-      effectiveSystems = builtins.listToAttrs (map (machine: {
-          inherit (machine) name;
-          value = machine.system;
-        })
-        machineBuilds);
-      # Expose the exact systems baked into the VM images for identity checks.
-      machineSystems = builtins.listToAttrs (
-        map (machine: {
-          name = machine.name;
-          value = machine.system;
-        })
-        machineBuilds
-      );
+      effectiveSystems = machineSystems;
+      inherit machineSystems;
       driverInteractive = sshAuthorizedKey:
         mkFleetTestInteractive {inherit spec sshAuthorizedKey;};
     };
@@ -637,8 +638,7 @@
             # 10.0.2.0/24 server; QEMU forwards 127.0.0.1:$PORT on the host
             # to :22 in the guest.
             "${pkgs.qemu}/bin/qemu-system-x86_64" \
-              -machine q35,accel=kvm \
-              -cpu host \
+              "''${QEMU_ACCEL_ARGS[@]}" \
               -m ${toString mb.memoryMiB} \
               -smp 2 \
               -nographic \
@@ -728,10 +728,12 @@
       MCAST_PORT=$(( 10000 + ($$ % 50000) ))
       echo "Fleet L2 mcast: $MCAST_GROUP:$MCAST_PORT"
 
-      if [ -e /dev/kvm ]; then
+      if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
         echo "KVM: available"
+        QEMU_ACCEL_ARGS=(-machine q35,accel=kvm -cpu host)
       else
         echo "KVM: NOT available (the fleet will boot under TCG, expect very slow startup)"
+        QEMU_ACCEL_ARGS=(-machine q35,accel=tcg -cpu max)
       fi
 
       QEMU_PIDS=()

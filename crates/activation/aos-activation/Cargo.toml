@@ -11,7 +11,7 @@ aos-module-format.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-rustix = { workspace = true, features = ["net", "event"] }
+rustix = { workspace = true, features = ["net", "event", "fs", "process"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

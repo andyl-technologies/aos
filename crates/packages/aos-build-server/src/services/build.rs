@@ -20,6 +20,7 @@ use tokio_stream::StreamExt;
 use aos_build_api::aos::build::v1::*;
 
 use crate::build::{BuildEvent as InternalBuildEvent, BuildEventKind};
+use crate::ops;
 use crate::routes::AppState;
 use crate::services;
 
@@ -53,30 +54,8 @@ impl BuildService for BuildServiceImpl {
         }
         services::require_rpc_permission(&ctx, &self.state, view, "build")?;
 
-        // Reject builds during drain.
-        if self.state.drain.is_draining() {
-            return Err(ConnectError::new(
-                ErrorCode::Unavailable,
-                "server is shutting down",
-            ));
-        }
-
-        // Verify the .drv exists in the store.
-        match self.state.store.is_valid_path(&drv_path) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(ConnectError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("derivation not found: {drv_path}"),
-                ));
-            }
-            Err(e) => {
-                return Err(ConnectError::new(
-                    ErrorCode::Internal,
-                    format!("store query: {e}"),
-                ));
-            }
-        }
+        ops::validate_build_derivations(&self.state, std::slice::from_ref(&drv_path))
+            .map_err(ops::OpsError::into_connect_error)?;
 
         // Get or start the build (deduplication).
         let handle = self
@@ -136,38 +115,8 @@ impl BuildService for BuildServiceImpl {
         }
         services::require_rpc_permission(&ctx, &self.state, view, "build")?;
 
-        if self.state.drain.is_draining() {
-            return Err(ConnectError::new(
-                ErrorCode::Unavailable,
-                "server is shutting down",
-            ));
-        }
-
-        if drvs.is_empty() {
-            return Err(ConnectError::new(
-                ErrorCode::InvalidArgument,
-                "derivations list is empty",
-            ));
-        }
-
-        // Verify all drvs exist.
-        for drv_path in &drvs {
-            match self.state.store.is_valid_path(drv_path) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(ConnectError::new(
-                        ErrorCode::InvalidArgument,
-                        format!("derivation not found: {drv_path}"),
-                    ));
-                }
-                Err(e) => {
-                    return Err(ConnectError::new(
-                        ErrorCode::Internal,
-                        format!("store query: {e}"),
-                    ));
-                }
-            }
-        }
+        ops::validate_build_derivations(&self.state, &drvs)
+            .map_err(ops::OpsError::into_connect_error)?;
 
         // Start all builds and collect handles.
         let handles: Vec<_> = drvs
