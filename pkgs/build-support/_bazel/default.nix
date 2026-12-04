@@ -325,6 +325,8 @@
       "registry/aos-registry-format"
       "registry/aos-registry-web"
       "release/aos-release-format"
+      "terrane/terrane-cbor"
+      "terrane/terrane-core"
     ];
   };
   accacheDeps = import ../../tools/_accache-deps.nix {

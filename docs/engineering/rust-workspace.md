@@ -59,6 +59,7 @@ crates/
   packages/   package consumption and deployment
   registry/   registry formats, clients, authoring, and static web application
   release/    release formats, coordination, image finalization, and signing
+  terrane/    Terrane content-addressed tree store primitives, formats, and conformance
   transfer/   transfer protocols and progress reporting
 ```
 
@@ -148,7 +149,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 82 member packages. Packages inherit the workspace
+The workspace has 86 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -234,4 +235,7 @@ The workspace has 82 member packages. Packages inherit the workspace
 | `aos-release-coordinator` | [release/aos-release-coordinator](../../crates/release/aos-release-coordinator/Cargo.toml) | Verified publication preparation, durable release journals, and external signing coordination |
 | `aos-release-format` | [release/aos-release-format](../../crates/release/aos-release-format/Cargo.toml) | Pure release contracts and offline verification for canonical publication |
 | `aos-release-signer` | [release/aos-release-signer](../../crates/release/aos-release-signer/Cargo.toml) | File-backed signing process for the release signer-exchange protocol |
+| `terrane-cbor` | [terrane/terrane-cbor](../../crates/terrane/terrane-cbor/Cargo.toml) | Strict deterministic 5-type CBOR codec for Terrane objects |
+| `terrane-conformance` | [terrane/terrane-conformance](../../crates/terrane/terrane-conformance/Cargo.toml) | Terrane formal specification vector loader, JSON translators, and conformance suites |
+| `terrane-core` | [terrane/terrane-core](../../crates/terrane/terrane-core/Cargo.toml) | Portable core data models, hashing, chunking, tree algebra, history, and ref rules for Terrane |
 | `aos-transfer` | [transfer/aos-transfer](../../crates/transfer/aos-transfer/Cargo.toml) | Reusable HTTP, streaming transfer, and transport utilities |
