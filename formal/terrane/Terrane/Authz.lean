@@ -48,8 +48,10 @@ that does not exist, so a caller cannot probe for names it may not see.
 
 The signature scheme and the canonical encoding are parameters (`Scheme`).
 What each signature covers is fixed here by `Preimage`. No theorem assumes
-anything about the scheme except `authorize_issued`, which states
-unforgeability and an injective encoding as hypotheses.
+anything about the scheme except `authorize_issued` and `Token.id_inj`,
+which state unforgeability and an encoding that is injective on the
+preimages it can write as hypotheses. `Terrane.Format.Token` supplies the
+encoding and proves that hypothesis.
 
 An implementer must: verify the whole chain before reading any grant; verify
 the possession signature against the last holder key on every request; apply
@@ -699,18 +701,22 @@ theorem epoch_bump_refuses {token : Token} {link : Link} (member : link ∈ toke
 /-- Under unforgeability an allowed request rests on an authority block an
 issuer really signed. `issued` is the set of authority blocks the issuers
 have signed; the hypothesis says a signature that verifies under an issuer
-key exists only for those, and the encoding tells preimages apart. -/
-theorem authorize_issued {issued : RootBlock → Prop}
-    (injective : ∀ a b, scheme.encode a = scheme.encode b → a = b)
+key exists only for those. `formed` says which preimages the encoding can
+write (an encoding with bounded lengths cannot write every value); the
+encoding must tell those apart, the issuers sign only such blocks, and the
+token presented is one, as every token decoded from bytes is. -/
+theorem authorize_issued {issued : RootBlock → Prop} {formed : Preimage → Prop}
+    (injective : ∀ a b, formed a → formed b → scheme.encode a = scheme.encode b → a = b)
     (unforgeable : ∀ key, key ∈ issuers → ∀ message signature,
       scheme.verify key message signature = true →
-        ∃ block, issued block ∧ message = scheme.encode (.root block))
-    {token : Token} {request : Request} {possession : Signature}
+        ∃ block, issued block ∧ formed (.root block) ∧ message = scheme.encode (.root block))
+    {token : Token} (wellFormed : formed (.root token.root)) {request : Request}
+    {possession : Signature}
     (allowed : authorize scheme issuers now epochs token request possession = true) :
     issued token.root := by
   obtain ⟨key, isIssuer, signed⟩ := ((authorize_iff token request possession).mp allowed).issued
-  obtain ⟨block, wasIssued, same⟩ := unforgeable key isIssuer _ _ signed
-  cases injective _ _ same
+  obtain ⟨block, wasIssued, blockFormed, same⟩ := unforgeable key isIssuer _ _ signed
+  cases injective _ _ wellFormed blockFormed same
   exact wasIssued
 
 /-- Every allowed request is in a readable domain. -/
@@ -860,11 +866,14 @@ theorem Token.id_append (hash : Hash) (token : Token) (block : Block) (signature
     (token.append block signature).id hash scheme = token.id hash scheme := rfl
 
 /-- Tokens with the same identifier have the same authority block, given a
-collision-free hash and an encoding that tells preimages apart. -/
+collision-free hash and an encoding that tells apart the preimages it can
+write (`formed`), of which both authority blocks are. -/
 theorem Token.id_inj {hash : Hash} (collisionFree : CollisionFree hash)
-    (injective : ∀ a b, scheme.encode a = scheme.encode b → a = b) {a b : Token}
+    {formed : Preimage → Prop}
+    (injective : ∀ a b, formed a → formed b → scheme.encode a = scheme.encode b → a = b)
+    {a b : Token} (formedA : formed (.root a.root)) (formedB : formed (.root b.root))
     (same : a.id hash scheme = b.id hash scheme) : a.root = b.root := by
   have encoded := (collisionFree _ _ _ _ same).2
-  exact Preimage.root.inj (injective _ _ encoded)
+  exact Preimage.root.inj (injective _ _ formedA formedB encoded)
 
 end Terrane.Authz

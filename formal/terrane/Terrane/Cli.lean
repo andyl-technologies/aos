@@ -385,6 +385,8 @@ inductive Kind where
   | pattern
   /-- `REF=N`. -/
   | epoch
+  /-- A cache surface: `reapi`, `oci`, or `actions`. -/
+  | cache
   /-- Anything. -/
   | text
   deriving DecidableEq, Repr
@@ -404,6 +406,7 @@ def accepts : Kind → Text → Bool
   | .grant, raw => (grant? raw).isSome
   | .pattern, raw => (Authz.Pattern.parse (bytes raw)).isSome
   | .epoch, raw => (epoch? raw).isSome
+  | .cache, raw => raw = t!"reapi" || raw = t!"oci" || raw = t!"actions"
   | .text, _ => true
 
 /-! ## Commands -/
@@ -485,6 +488,12 @@ def Command.allFlags (command : Command) : List Flag :=
 * `token issue`, `token attenuate TOKEN`, `token show TOKEN` make, narrow,
   and print tokens.
 * `gc` runs one collector cycle.
+* `retain CACHE --age SECONDS` sweeps the cache on `--ref` of entries not
+  used for that long and publishes the swept tree as a commit with no
+  parents (`Terrane.Cache.Retention`).
+* `restore` gives a copied bucket its own identity: a fresh store record,
+  no collector lease, no tombstones (`Terrane.Format.Records.restore`). It
+  runs only on a store nothing else has open.
 * `job run NAME TARGET COMMAND...` runs one shard of the tree job
   `jobs/NAME` over ref `TARGET`; `job status NAME` prints its cursors. The
   command to run is written after `--`.
@@ -515,6 +524,8 @@ def commands : List Command :=
        one t!"epoch" .epoch, one t!"holder" .path, one t!"output" .path]⟩,
    ⟨[t!"token", t!"show"], [arg t!"file" .path], []⟩,
    ⟨[t!"gc"], [], [switch t!"dry-run"]⟩,
+   ⟨[t!"retain"], [arg t!"cache" .cache], [one t!"age" .number, switch t!"dry-run"]⟩,
+   ⟨[t!"restore"], [], []⟩,
    ⟨[t!"job", t!"run"], [arg t!"name" .refPath, arg t!"target" .ref, ⟨t!"command", .text, .many⟩],
       [one t!"shards" .number, one t!"shard" .number]⟩,
    ⟨[t!"job", t!"status"], [arg t!"name" .refPath], []⟩,

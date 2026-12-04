@@ -42,6 +42,13 @@ Theorems:
 * `lookup_remove`, `lookup_remove_other`: the same for `remove`.
 * `put_missing_parent`: a `put` beneath a path that holds no directory is
   refused.
+* `lookup_append`, `lookup_dir`, `lookup_one`: a lookup of a joined path is
+  two lookups, and one step down is a search of the directory's entries.
+* `canonical_lookup`, `canonical_empty`, `canonical_filter`: every node of a
+  canonical tree, the empty directory, and a filtered directory are
+  canonical.
+* `insert_insert`, `find_filter`: writing an entry twice is writing it once,
+  and a filter keeps exactly the entries it accepts.
 -/
 
 namespace Terrane.Tree
@@ -721,5 +728,108 @@ theorem put_missing_parent {root : Node} {parent : Path} (name : Bytes) (rest : 
           simp [ih noDir']
         · simp
       · rfl
+
+/-! ## Lemmas for layouts built on trees
+
+Facts that modules laying files out at fixed paths need: lookups compose,
+every node of a canonical tree is canonical, and filtering or rewriting a
+directory's entries behaves as the denotation says. -/
+
+/-- Walking a joined path is walking its first part and then its second. -/
+theorem lookup_append (tree : Node) (first second : Path) :
+    Tree.lookup tree (first ++ second) = (Tree.lookup tree first).bind (Tree.lookup · second) := by
+  induction first generalizing tree with
+  | nil => rfl
+  | cons name rest ih =>
+    simp only [List.cons_append, Tree.lookup]
+    cases Tree.child tree name with
+    | none => rfl
+    | some next => exact ih next
+
+/-- One step down from a directory is a search of its entries. -/
+theorem lookup_dir (entries : Entries) (name : Bytes) (rest : Path) :
+    Tree.lookup (.dir entries) (name :: rest) =
+      (Tree.find name entries).bind (Tree.lookup · rest) := by
+  simp only [Tree.lookup, Tree.child]
+  cases Tree.find name entries <;> rfl
+
+/-- One step down from a directory, and no further, is a search of its
+entries. -/
+theorem lookup_one (entries : Entries) (name : Bytes) :
+    Tree.lookup (.dir entries) [name] = Tree.find name entries := by
+  rw [lookup_dir]
+  cases Tree.find name entries <;> rfl
+
+/-- Every node of a canonical tree is canonical. -/
+theorem canonical_lookup {tree node : Node} (canon : Canonical tree) :
+    ∀ {path : Path}, Tree.lookup tree path = some node → Canonical node := by
+  intro path
+  induction path generalizing tree with
+  | nil =>
+    intro found
+    cases found
+    exact canon
+  | cons name rest ih =>
+    intro found
+    cases tree with
+    | dir entries =>
+      rw [lookup_dir] at found
+      cases step : Tree.find name entries with
+      | none => simp [step] at found
+      | some next =>
+        rw [step] at found
+        exact ih (canon.find step) found
+    | file executable size content => simp [Tree.lookup, Tree.child] at found
+    | symlink target => simp [Tree.lookup, Tree.child] at found
+
+/-- The empty directory is canonical. -/
+theorem canonical_empty : Canonical (.dir []) :=
+  .dir [] List.Pairwise.nil (fun _ _ mem => nomatch mem) (fun _ _ mem => nomatch mem)
+
+/-- Writing an entry twice is writing it once. -/
+theorem insert_insert (name : Bytes) (first second : Node) (entries : Entries) :
+    Tree.insert name second (Tree.insert name first entries) = Tree.insert name second entries := by
+  induction entries with
+  | nil => simp [Tree.insert, List.lt_irrefl]
+  | cons head rest ih =>
+    obtain ⟨key, old⟩ := head
+    by_cases less : name < key
+    · simp [Tree.insert, less, List.lt_irrefl]
+    · by_cases same : name = key
+      · simp [Tree.insert, same, List.lt_irrefl]
+      · simp [Tree.insert, less, same, ih]
+
+/-- Filtering a directory's entries keeps the entry of a name exactly when
+the filter keeps it. -/
+theorem find_filter {entries : Entries} (sorted : Sorted entries) (keep : Bytes × Node → Bool)
+    (name : Bytes) :
+    Tree.find name (entries.filter keep) =
+      (Tree.find name entries).filter fun node => keep (name, node) := by
+  induction entries with
+  | nil => rfl
+  | cons head rest ih =>
+    obtain ⟨key, node⟩ := head
+    obtain ⟨below, sortedRest⟩ := List.pairwise_cons.mp sorted
+    have later : key = name → Tree.find name rest = none := fun same =>
+      Tree.find_eq_none fun e mem eq => List.lt_irrefl key (by
+        have lt := below e mem
+        rw [eq, ← same] at lt
+        exact lt)
+    by_cases kept : keep (key, node) = true
+    · by_cases same : key = name
+      · subst same
+        simp [kept, Tree.find, Option.filter]
+      · simp [kept, Tree.find, same, ih sortedRest]
+    · by_cases same : key = name
+      · subst same
+        simp [kept, Tree.find, Option.filter, ih sortedRest, later rfl]
+      · simp [kept, Tree.find, same, ih sortedRest]
+
+/-- Filtering a canonical directory's entries leaves a canonical directory. -/
+theorem canonical_filter {entries : Entries} (canon : Canonical (.dir entries))
+    (keep : Bytes × Node → Bool) : Canonical (.dir (entries.filter keep)) :=
+  .dir _ (List.Pairwise.filter _ canon.sorted)
+    (fun _ _ mem => (canon.entry (List.mem_filter.mp mem).1).1)
+    (fun _ _ mem => (canon.entry (List.mem_filter.mp mem).1).2)
 
 end Terrane.Tree

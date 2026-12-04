@@ -64,6 +64,19 @@ the `fingerprint`: the store path, `NarHash`, `NarSize`, and the references.
 None of those lines is rewritten, so every `Sig` line an uploader wrote
 verifies against the served text exactly as it did against the uploaded one.
 
+## Signatures
+
+The cache keeps `Sig` lines and never verifies one. This is a decision, not
+an omission. A client verifies each signature against its own trusted keys,
+and a cache that verified would need a trust policy of its own: which keys,
+for which paths, and what to do when they change. The cache guarantees one
+thing: the served narinfo holds exactly the `Sig` lines of the stored one,
+byte for byte and in order (`signatures_rewrite`).
+
+A signature is added to a stored narinfo with `addSignature`, which appends
+one `Sig` line and changes nothing else. The cache accepts a line that is
+not empty, holds no newline, and holds a `:` (`validSignature`).
+
 ## Theorems
 
 * `parse_sound`, `parse_render`: text and parsed lines correspond one to
@@ -76,6 +89,12 @@ verifies against the served text exactly as it did against the uploaded one.
   `Facts`.
 * `serve_idempotent`: serving a served narinfo changes nothing.
 * `read_valid`: the store path of an accepted narinfo is valid.
+* `signatures_rewrite`: the served narinfo holds exactly the uploaded `Sig`
+  lines, in order.
+* `signed_addSignature`, `check_addSignature`, `read_addSignature`: adding a
+  signature changes no signed field and not the cache's reading.
+* `serve_addSignature`, `values_addSignature`: the new `Sig` line is the
+  last line of the stored and the served text, and nothing else changes.
 -/
 
 namespace Terrane.Nix.Narinfo
@@ -663,6 +682,141 @@ theorem read_valid {storeDir text : Bytes} {info : Narinfo} {facts : Facts}
     · next checked =>
       simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
       exact ⟨accepted.1 ▸ parsed, accepted.2 ▸ check_valid checked⟩
+    · simp at accepted
+
+/-! ## Signatures -/
+
+/-- The text of joined lines is the joined text. -/
+theorem render_append (first second : List Line) : render (first ++ second) = render first ++ render second := by
+  induction first with
+  | nil => rfl
+  | cons line rest ih => simp [render, ih]
+
+/-- A line appended under another key does not change a field. -/
+theorem field_append {key : Bytes} (lines : List Line) {line : Line} (other : line.1 ≠ key) :
+    field key (lines ++ [line]) = field key lines := by
+  induction lines with
+  | nil => simp [field, other]
+  | cons head rest ih => simp [field, ih]
+
+/-- The values under any key the cache does not rewrite are served
+unchanged and in order. -/
+theorem values_rewrite {key : Bytes} (other : key ∉ rewritten) (lines : List Line) :
+    values key (rewrite lines) = values key lines := by
+  unfold rewrite
+  generalize (field keyNarHash lines).getD [] = narHash
+  generalize (field keyNarSize lines).getD [] = narSize
+  induction lines with
+  | nil => rfl
+  | cons line rest ih =>
+    simp only [values] at ih ⊢
+    simp only [List.map_cons, List.filter_cons, rewriteLine_key]
+    split
+    · next same =>
+      have isKey : line.1 = key := by simpa using same
+      simp [rewriteLine_other narHash narSize (isKey ▸ other), ih]
+    · exact ih
+
+/-- The served narinfo holds exactly the `Sig` lines of the uploaded one, in
+the same order. This is everything the cache guarantees about signatures:
+it keeps them and never verifies one. -/
+theorem signatures_rewrite (lines : List Line) : values keySig (rewrite lines) = values keySig lines :=
+  values_rewrite (by decide) lines
+
+/-- Whether a signature may be added: it is not empty, holds no newline, and
+has the `:` that separates the key name from the signature. The cache checks
+this much so the narinfo stays well formed; it does not check the
+signature. -/
+def validSignature (signature : Bytes) : Bool :=
+  !signature.isEmpty && !signature.contains newline && signature.contains colon
+
+/-- A signature that may be added holds no newline. -/
+theorem validSignature_oneLine {signature : Bytes} (valid : validSignature signature = true) :
+    newline ∉ signature := by
+  simp only [validSignature, Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+    decide_eq_false_iff_not] at valid
+  exact valid.1.2
+
+/-- A narinfo with one more `Sig` line, appended as its last line. Every
+other byte of the text is kept. -/
+def addSignature (info : Narinfo) (signature : Bytes) : Narinfo :=
+  ⟨info.text ++ render [(keySig, signature)], info.lines ++ [(keySig, signature)]⟩
+
+/-- One more `Sig` key repeats nothing. -/
+theorem repeated_sig (keys : List Bytes) : repeated (keys ++ [keySig]) = repeated keys := by
+  induction keys with
+  | nil => simp [repeated]
+  | cons key rest ih =>
+    by_cases isSig : key = keySig <;> simp [repeated, ih, isSig]
+
+/-- Adding a signature changes no signed field. -/
+theorem signed_addSignature (lines : List Line) (signature : Bytes) :
+    signed (lines ++ [(keySig, signature)]) = signed lines := by
+  simp [signed, field_append lines (line := (keySig, signature)) (by decide : keySig ≠ keyStorePath),
+    field_append lines (line := (keySig, signature)) (by decide : keySig ≠ keyNarHash),
+    field_append lines (line := (keySig, signature)) (by decide : keySig ≠ keyNarSize),
+    field_append lines (line := (keySig, signature)) (by decide : keySig ≠ keyReferences)]
+
+/-- Adding a signature does not change how the cache reads a narinfo. -/
+theorem check_addSignature (storeDir : Bytes) (lines : List Line) (signature : Bytes) :
+    check storeDir (lines ++ [(keySig, signature)]) = check storeDir lines := by
+  have found : required.find? (fun key => !(lines.map (·.1) ++ [keySig]).contains key) =
+      required.find? (fun key => !(lines.map (·.1)).contains key) := by
+    have listed : ∀ key, key ≠ keySig →
+        (key ∈ lines.map (·.1) ++ [keySig] ↔ key ∈ lines.map (·.1)) := by
+      intro key differ
+      simp [differ]
+    simp only [required, List.find?_cons, List.find?_nil, List.contains_eq_mem, listed keyStorePath (by decide),
+      listed keyUrl (by decide), listed keyCompression (by decide), listed keyNarHash (by decide),
+      listed keyNarSize (by decide)]
+  simp only [check, checkWith, List.map_append, List.map_cons, List.map_nil, signed_addSignature,
+    repeated_sig, found]
+
+/-- The lines served after a signature is added are the lines served
+before, then the new `Sig` line. -/
+theorem rewrite_addSignature (lines : List Line) (signature : Bytes) :
+    rewrite (lines ++ [(keySig, signature)]) = rewrite lines ++ [(keySig, signature)] := by
+  have fields := signed_addSignature lines signature
+  simp only [signed, Signed.mk.injEq] at fields
+  rw [rewrite, fields.2.1, fields.2.2.1, List.map_append]
+  simp [rewrite, rewriteLine_other _ _ (line := (keySig, signature)) (show keySig ∉ rewritten by decide)]
+
+/-- The text served after a signature is added is the text served before
+with the `Sig` line appended. -/
+theorem serve_addSignature (info : Narinfo) (signature : Bytes) :
+    serve (addSignature info signature) = serve info ++ render [(keySig, signature)] := by
+  simp only [serve, addSignature, rewrite_addSignature, render_append]
+
+/-- The signatures after one is added are those before, then the new one. -/
+theorem values_addSignature (info : Narinfo) (signature : Bytes) :
+    values keySig (addSignature info signature).lines = values keySig info.lines ++ [signature] := by
+  simp [values, addSignature]
+
+/-- A narinfo with a signature added reads back as itself, with the same
+facts. -/
+theorem read_addSignature {storeDir text signature : Bytes} {info : Narinfo} {facts : Facts}
+    (accepted : read storeDir text = .ok (info, facts)) (oneLine : newline ∉ signature) :
+    read storeDir (addSignature info signature).text = .ok (addSignature info signature, facts) := by
+  unfold read at accepted
+  split at accepted
+  · simp at accepted
+  · next found parsed =>
+    split at accepted
+    · next checked =>
+      simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
+      obtain ⟨same, sameFacts⟩ := accepted
+      subst same sameFacts
+      obtain ⟨kept, rendered, clean⟩ := parse_sound parsed
+      have added : ∀ line ∈ found.lines ++ [(keySig, signature)], Clean line := by
+        intro line listed
+        rcases List.mem_append.mp listed with old | new
+        · exact clean line old
+        · rw [List.mem_singleton.mp new]
+          exact ⟨show colon ∉ keySig by decide, show newline ∉ keySig by decide, oneLine⟩
+      have whole : (addSignature found signature).text = render (found.lines ++ [(keySig, signature)]) := by
+        rw [render_append, rendered, addSignature, kept]
+      rw [read, whole, parse_render added, ← whole]
+      simp [addSignature, check_addSignature, checked]
     · simp at accepted
 
 end Terrane.Nix.Narinfo

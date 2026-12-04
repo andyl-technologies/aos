@@ -1,6 +1,7 @@
 import Terrane.Ident
 import Terrane.Tree
 import Terrane.Mount
+import Terrane.Host.Seal
 
 /-!
 # The image mount's composefs dump
@@ -92,6 +93,8 @@ when both hold.
 * `line_attr`: a line carries its node's attributes.
 * `payload_inside`: a file's payload is two components of hex digits, so it
   names a file inside the sealed directory and cannot leave it.
+* `payloadPath_sealedPath`: `sealed/` followed by a file's payload is the
+  path the host cache seals the file at (`Host.sealedPath`).
 * `image_requires`, `payload_resident`: an image exists only when every
   file is resident, and then every payload names a resident sealed file.
 -/
@@ -708,6 +711,27 @@ theorem payload_inside (id : Digest) :
     · exact (front _ early).2.2 rfl
     · exact absurd same (by decide)
     · exact (digits _ late).2.2 rfl
+
+/-- The text of two strings joined is their texts joined. -/
+theorem ascii_append (first second : String) :
+    Ident.ascii (first ++ second) = Ident.ascii first ++ Ident.ascii second := by
+  simp [Ident.ascii]
+
+/-- A file's payload is where the host cache put the file: when `hex` is the
+id's lowercase hex digits, `Host.sealedPath hex` is `sealed/` followed by
+the payload. The image's data directory is therefore the cache's `sealed`
+directory and nothing else. -/
+theorem payloadPath_sealedPath (id : Digest) (hex : String) (digits : Ident.ascii hex = Ident.hexEncode id.bytes) :
+    Ident.ascii (Host.sealedPath hex) = Ident.ascii "sealed/" ++ payloadPath id := by
+  have front : Ident.ascii (Host.fanout hex) = (Ident.hexEncode id.bytes).take 2 := by
+    rw [← digits]
+    simp [Ident.ascii, Host.fanout]
+  have whole : Host.sealedPath hex = "sealed/" ++ Host.fanout hex ++ "/" ++ hex := by
+    have joined : "sealed" ++ "/" = "sealed/" := by decide
+    simp [Host.sealedPath, Host.Dir.name, ToString.toString, joined]
+  have bar : Ident.ascii "/" = [slash] := by decide
+  rw [whole, ascii_append, ascii_append, ascii_append, front, digits, payloadPath, bar]
+  simp
 
 /-! ## When an image exists -/
 

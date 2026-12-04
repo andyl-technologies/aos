@@ -54,8 +54,8 @@ functions here fix the bytes.
 * `serialize_supplied`: such a node serializes whenever the reader returns
   the bytes of every file in it.
 * `serialize_injective_content`, `serialize_store_content`: the same facts
-  for the content store's own reader and writer, with no hypothesis left
-  about references.
+  for the content store's own reader and writer, for any manifest codec
+  that holds the manifest of every file shorter than 2^64 bytes.
 * `serialize_store`, `store_expressible`: every accepted archive is a
   canonical `Node`, given a way to store file contents, and that node
   serializes to the same archive. `Node` holds exactly what NAR expresses.
@@ -997,25 +997,103 @@ theorem serialize_supplied {read : ContentRef → Option Bytes} {node : Node}
   obtain ⟨tree, loaded⟩ := literal_supplied node ((expressible_iff node).mp valid).1 supplied
   exact ⟨encode tree, serialize_total valid loaded⟩
 
+mutual
+
+/-- The contents of every file in a tree. -/
+def files : Lit → List Bytes
+  | .file _ contents => [contents]
+  | .symlink _ => []
+  | .dir entries => filesIn entries
+
+/-- The contents of every file in a directory's entries. -/
+def filesIn : List (Bytes × Lit) → List Bytes
+  | [] => []
+  | (_, node) :: rest => files node ++ filesIn rest
+
+end
+
+mutual
+
+/-- Storing a tree and reading it back gives the tree, when the reader
+returns what was stored for each file of the tree. -/
+theorem literal_store_files {read : ContentRef → Option Bytes} {put : Bytes → ContentRef} : ∀ tree : Lit,
+    (∀ contents ∈ files tree, read (put contents) = some contents) →
+    literal read (store put tree) = some tree
+  | .file _ contents, kept => by simp [store, literal, kept contents (by simp [files])]
+  | .symlink _, _ => by simp [store, literal]
+  | .dir entries, kept => by
+    simp [store, literal, literalEntries_store_files entries (by simpa [files] using kept)]
+
+/-- The same for entries. -/
+theorem literalEntries_store_files {read : ContentRef → Option Bytes} {put : Bytes → ContentRef} :
+    ∀ entries : List (Bytes × Lit), (∀ contents ∈ filesIn entries, read (put contents) = some contents) →
+    literalEntries read (storeEntries put entries) = some entries
+  | [], _ => rfl
+  | (name, node) :: rest, kept => by
+    simp [storeEntries, literalEntries,
+      literal_store_files node (fun contents member => kept contents (by simp [filesIn, member])),
+      literalEntries_store_files rest (fun contents member => kept contents (by simp [filesIn, member]))]
+
+end
+
+mutual
+
+/-- Every file of a canonical tree is shorter than 2^64 bytes. -/
+theorem files_bounded : ∀ tree : Lit, canonical tree = true → ∀ contents ∈ files tree,
+    contents.length < limit
+  | .file _ _, valid, contents, member => by
+    simp only [files, List.mem_singleton] at member
+    simpa [canonical, member] using valid
+  | .symlink _, _, _, member => by simp [files] at member
+  | .dir entries, valid, contents, member => by
+    simp only [canonical] at valid
+    exact filesIn_bounded entries none valid contents (by simpa [files] using member)
+
+/-- The same for entries. -/
+theorem filesIn_bounded : ∀ (entries : List (Bytes × Lit)) (previous : Option Bytes),
+    canonicalEntries previous entries = true → ∀ contents ∈ filesIn entries, contents.length < limit
+  | [], _, _, _, member => by simp [filesIn] at member
+  | (name, node) :: rest, previous, valid, contents, member => by
+    simp only [canonicalEntries, Bool.and_eq_true] at valid
+    simp only [filesIn, List.mem_append] at member
+    rcases member with first | later
+    · exact files_bounded node valid.1.2 contents first
+    · exact filesIn_bounded rest (some name) valid.2 contents later
+
+end
+
 /-- With the content store's reader, two nodes with the same archive are the
 same node. The reader verifies every body against its identifier, so a
-reference that reads is the one reference of those bytes. -/
+reference that reads is the one reference of those bytes. `fits` is the set
+of manifests the codec can hold; nothing is asked of it here, because a
+file that was read has a manifest that was decoded. -/
 theorem serialize_injective_content (profile : Chunker.Profile) (hash : Hash) {codec : Content.Codec}
-    (lawful : codec.Lawful) (fetch : Content.Fetch) {first second : Node} {bytes : Bytes}
+    {fits : Content.Manifest → Prop} (lawful : codec.Lawful fits) (fetch : Content.Fetch)
+    {first second : Node} {bytes : Bytes}
     (one : serialize (Content.read profile hash codec fetch) first = some bytes)
     (two : serialize (Content.read profile hash codec fetch) second = some bytes) : first = second :=
   serialize_injective (put := fun contents => (Content.store profile hash codec contents).1)
     (fun _ _ found => Content.read_canonical lawful found) one two
 
 /-- Unpacking an archive into the content store and serializing the result
-gives back the archive, from any source that holds the objects written. -/
+gives back the archive, from any source that holds the objects written for
+the archive's files. `fits` is the set of manifests the codec can hold. The
+codec must hold the manifest of every file shorter than 2^64 bytes, which is
+every file an archive can carry; the stored format's codec does. -/
 theorem serialize_store_content (profile : Chunker.Profile) (hash : Hash) {codec : Content.Codec}
-    (lawful : codec.Lawful) {fetch : Content.Fetch}
-    (holds : ∀ contents, ∀ object ∈ (Content.store profile hash codec contents).2,
+    {fits : Content.Manifest → Prop} (lawful : codec.Lawful fits) {fetch : Content.Fetch}
+    {bytes : Bytes} {tree : Lit} (parsed : parse bytes = some tree)
+    (holds : ∀ contents ∈ files tree, ∀ object ∈ (Content.store profile hash codec contents).2,
       fetch object.id = some object.body)
-    {bytes : Bytes} {tree : Lit} (parsed : parse bytes = some tree) :
+    (sized : ∀ contents : Bytes, contents.length < limit → profile.min < contents.length →
+      fits (Content.Manifest.of hash (Chunker.chunk profile contents))) :
     serialize (Content.read profile hash codec fetch)
-      (store (fun contents => (Content.store profile hash codec contents).1) tree) = some bytes :=
-  serialize_store (fun contents => Content.read_store profile hash lawful contents (holds contents)) parsed
+      (store (fun contents => (Content.store profile hash codec contents).1) tree) = some bytes := by
+  have valid := (parse_sound parsed).1
+  have loaded := literal_store_files (read := Content.read profile hash codec fetch)
+    (put := fun contents => (Content.store profile hash codec contents).1) tree fun contents member =>
+      Content.read_store profile hash lawful contents (holds contents member)
+        (sized contents (files_bounded tree valid contents member))
+  simp [serialize, store_expressible _ parsed, loaded, (parse_sound parsed).2]
 
 end Terrane.Nar

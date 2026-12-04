@@ -135,6 +135,13 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Formal model](sandbox/formal-model.md) covers the Lean specification, its
   theorems and platform assumptions, and the conformance vectors.
 
+## Terrane
+
+- [`formal/terrane/Terrane.lean`](../../formal/terrane/Terrane.lean) is the
+  specification of Terrane, the content-addressed store with branchable
+  filesystem trees. The design, its theorems, and its platform assumptions
+  are the Lean model's definitions and documentation comments.
+
 ## OCI containers
 
 - [OCI containers](oci-containers/README.md) gives the build and distribution
