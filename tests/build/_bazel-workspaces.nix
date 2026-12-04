@@ -348,4 +348,23 @@ in {
       "//crates/packages/aos-reapi-local:package"
     ];
   };
+
+  terraneWorkspace = pkgs.mkAosBazelWorkspace {
+    root = ../..;
+    sourceDirectories = [
+      "tools/bazel/toolchains"
+      "tools/bazel/rules"
+      "formal/terrane/vectors"
+      "crates/linux/aos-linux-fsverity"
+      "crates/linux/aos-linux-project-quota"
+      "crates/linux/aos-linux-seccomp"
+      "crates/terrane"
+    ];
+    extraFiles = ["formal/terrane/BUILD.bazel"];
+    analysisTargets = [
+      "//crates/terrane:package"
+      "//crates/terrane/terrane-conformance:completeness_gate"
+      "//crates/terrane/terrane-host-ipc:unix_ipc"
+    ];
+  };
 }

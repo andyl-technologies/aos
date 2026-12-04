@@ -137,6 +137,15 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 
 ## Terrane
 
+- [Terrane content-addressed tree store](terrane.md) covers the 10-layer
+  architecture, Gear-hash CDC and Prolly trees, pack publication and two-mark
+  GC, capability tokens and disclosure domains, the 10-route wire protocol and
+  read-only Wasm edge worker, host-cache security boundaries, FUSE 7.40
+  passthrough and composefs/overlayfs mounts, protocol surfaces, and AOS
+  service module and VM qualification suites.
+- [Terrane implementation architecture](terrane/README.md) covers the Rust crate
+  layers, eight-program privilege split, formal conformance completeness gate,
+  and AOS packaging and service module integration.
 - [`formal/terrane/Terrane.lean`](../../formal/terrane/Terrane.lean) is the
   specification of Terrane, the content-addressed store with branchable
   filesystem trees. The design, its theorems, and its platform assumptions

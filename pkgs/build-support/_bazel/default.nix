@@ -397,8 +397,9 @@
   };
   mkAosBazelCheck = arguments: mkAosBazelBuild (arguments // {command = "test";});
   defaultWorkspaceSources = {
-    sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
+    sourceDirectories = ["api/proto" "crates" "formal/terrane/vectors" "tests/crucible/fixtures" "tools/bazel"];
     extraFiles = [
+      "formal/terrane/BUILD.bazel"
       "pkgs/security/BUILD.bazel"
       "pkgs/security/aos-ebpf-lsm-policy.bpf.c"
       "pkgs/security/aos-ebpf-lsm-policy.c"

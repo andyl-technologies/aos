@@ -1,0 +1,18 @@
+[package]
+name = "terrane-config"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Daemon configuration schema, validator, and strict JSON/TOML parsers for Terrane"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

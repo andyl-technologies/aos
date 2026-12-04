@@ -1,0 +1,222 @@
+//! Authentication, authorization, and shared HTTP response helpers for
+//! `terraned` protocol surfaces.
+//!
+//! All four protocol surfaces share [`check_auth`], which enforces possession
+//! signatures before revealing writability or ref-scope denial, binds
+//! authorization requests to each surface's backing ref, and records nonces in
+//! the shared [`ReplayCache`].
+
+use std::collections::BTreeMap;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
+use terrane_authz::{
+    AuthzRequest, Ed25519TokenScheme, Envelope, Preimage, Proof, ReplayCache, TokenSignatureScheme,
+    Verb, authorize, parse_authorization_header_within_limits,
+};
+use terrane_core::base::Digest;
+use terrane_format::domain::Domain;
+use terrane_wire::edge::PRIVATE_CACHE_CONTROL;
+
+use super::{SurfaceExposurePolicy, SurfaceId, SurfaceWriter, surface_storage_ref_path};
+
+/// Per-request cryptographic verification context supplied by `terraned`.
+pub struct SurfaceAuthContext<'a, F>
+where
+    F: Fn(&Domain, &[Vec<u8>]) -> u64,
+{
+    /// Configured Ed25519 issuer public keys.
+    pub issuers: &'a [Vec<u8>],
+    /// Monotonic proof replay cache shared with the gateway.
+    pub replay: &'a mut ReplayCache,
+    /// Current fencing epoch lookup for `(domain, ref_path)`.
+    pub epochs: F,
+    /// Current wall-clock time in Unix seconds.
+    pub now: u64,
+    /// Fresh 16-byte nonce for unpredictable upload session identifiers.
+    pub nonce: [u8; 16],
+    /// Already-verified writer metadata reused on internal CAS retries after
+    /// the original request's proof nonce was recorded.
+    pub preverified_writer: Option<SurfaceWriter>,
+}
+
+/// Outcome of a failed surface authentication or authorization check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthCheckError {
+    Unauthenticated,
+    Forbidden,
+}
+
+/// Verifies authentication and authorization for one surface request, always
+/// authenticating the caller before enforcing `!policy.writable` or ref-scope
+/// grants, and always scoping `AuthzRequest.ref_name` to the concrete ref
+/// backing `surface`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_auth<F>(
+    surface: SurfaceId,
+    policy: &SurfaceExposurePolicy,
+    verb: Verb,
+    method: &Method,
+    raw_target: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    auth: &mut SurfaceAuthContext<'_, F>,
+    writer_out: &mut Option<SurfaceWriter>,
+) -> Result<(), AuthCheckError>
+where
+    F: Fn(&Domain, &[Vec<u8>]) -> u64,
+{
+    if let Some(verified) = &auth.preverified_writer {
+        if verb == Verb::Commit && !policy.writable {
+            return Err(AuthCheckError::Forbidden);
+        }
+        *writer_out = Some(verified.clone());
+        return Ok(());
+    }
+
+    let has_auth_header = headers.contains_key(header::AUTHORIZATION);
+    if verb == Verb::Read && policy.public_read && !has_auth_header {
+        return Ok(());
+    }
+
+    let token_hdr = headers
+        .get(header::AUTHORIZATION)
+        .ok_or(AuthCheckError::Unauthenticated)?;
+    let token = parse_authorization_header_within_limits(token_hdr.as_bytes())
+        .map_err(|_| AuthCheckError::Unauthenticated)?;
+
+    let proof_hdr = headers
+        .get("terrane-proof")
+        .ok_or(AuthCheckError::Unauthenticated)?;
+    let proof =
+        Proof::parse_header(proof_hdr.as_bytes()).map_err(|_| AuthCheckError::Unauthenticated)?;
+
+    if !auth.replay.accepts(auth.now, proof.timestamp, &proof.nonce) {
+        return Err(AuthCheckError::Unauthenticated);
+    }
+
+    let envelope = Envelope::of(
+        method.as_str().as_bytes(),
+        raw_target.as_bytes(),
+        body,
+        &proof,
+    );
+    let scheme = Ed25519TokenScheme::new(&envelope);
+
+    if auth.now >= token.root.expiry || !token.verified(&scheme, auth.issuers) {
+        return Err(AuthCheckError::Unauthenticated);
+    }
+
+    let ref_name = Some(
+        policy
+            .ref_path
+            .clone()
+            .unwrap_or_else(|| surface_storage_ref_path(surface)),
+    );
+    let authz_req = AuthzRequest {
+        domain: policy.domain.clone(),
+        ref_name,
+        verb,
+    };
+
+    // Verify possession signature before returning any authorization-level
+    // 403 (`!policy.writable` or ref-scope denial) so unauthenticated
+    // callers never learn exposure writability or grant boundaries.
+    let req_bytes = scheme
+        .encode(Preimage::Request {
+            previous: token.last_signature(),
+            request: &authz_req,
+        })
+        .map_err(|_| AuthCheckError::Unauthenticated)?;
+    if !scheme.verify(token.holder(), &req_bytes, &proof.signature) {
+        return Err(AuthCheckError::Unauthenticated);
+    }
+
+    if verb == Verb::Commit && !policy.writable {
+        return Err(AuthCheckError::Forbidden);
+    }
+
+    if !token.scope().permits(auth.now, &auth.epochs, &authz_req) {
+        return Err(AuthCheckError::Forbidden);
+    }
+
+    if !authorize(
+        &scheme,
+        auth.issuers,
+        auth.now,
+        &auth.epochs,
+        &token,
+        &authz_req,
+        &proof.signature,
+    ) {
+        return Err(AuthCheckError::Unauthenticated);
+    }
+
+    let _ = auth
+        .replay
+        .record(auth.now, proof.timestamp, proof.nonce.clone());
+    let token_id = token.id().unwrap_or(Digest::ZERO);
+    let author = std::str::from_utf8(&token.root.subject)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "terraned-surface".to_owned(), str::to_owned);
+    *writer_out = Some(SurfaceWriter { token_id, author });
+    Ok(())
+}
+
+/// Attaches `Cache-Control: private, no-store` to `resp` when `domain` is a
+/// private disclosure domain.
+pub(super) fn apply_private_cache_control(resp: &mut Response<Body>, domain: &Domain) {
+    if matches!(domain, Domain::Private(_)) {
+        set_header(resp, header::CACHE_CONTROL, PRIVATE_CACHE_CONTROL);
+    }
+}
+
+/// Inserts a header on `resp` when `value` is a valid HTTP header value.
+pub(super) fn set_header(resp: &mut Response<Body>, name: HeaderName, value: &str) {
+    if let Ok(val) = HeaderValue::from_str(value) {
+        resp.headers_mut().insert(name, val);
+    }
+}
+
+/// Builds an HTTP response with `status`, `Content-Type`, and raw body bytes.
+pub(super) fn status_response(
+    status: StatusCode,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Response<Body> {
+    let mut builder = Response::builder().status(status);
+    if let Ok(val) = HeaderValue::from_str(content_type) {
+        builder = builder.header(header::CONTENT_TYPE, val);
+    }
+    builder
+        .body(Body::from(body))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Translates an [`AuthCheckError`] into a plain-text HTTP `401`/`403` response.
+pub(super) fn auth_error_http(err: AuthCheckError) -> Response<Body> {
+    match err {
+        AuthCheckError::Unauthenticated => status_response(
+            StatusCode::UNAUTHORIZED,
+            "text/plain",
+            b"unauthorized".to_vec(),
+        ),
+        AuthCheckError::Forbidden => {
+            status_response(StatusCode::FORBIDDEN, "text/plain", b"forbidden".to_vec())
+        }
+    }
+}
+
+/// Splits raw `k=v&...` query parameters without URL decoding.
+pub(super) fn parse_query_params(raw_query: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for pair in raw_query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && !k.is_empty()
+        {
+            out.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    out
+}

@@ -1,0 +1,1304 @@
+//! End-to-end integration tests exercising the `terrane` CLI execution engine
+//! against real `FsStore` directories.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use ed25519_dalek::SigningKey;
+use rustix::fs::{CWD, FileType, Mode, XattrFlags, mknodat, setxattr};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use terrane_cli::exec::{GatewayPackCache, execute_with_pack_cache, writable_mount_state_path};
+use terrane_cli::{COMMANDS, Failure, Invocation, execute, parse, read_token_bundle};
+use terrane_core::base::Digest;
+use terrane_core::ident::hex_encode;
+use terrane_format::domain::Domain;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+async fn run_cli(args: &[&str]) -> Result<String, String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let inv = parse(&owned).map_err(|e| format!("parse error for {args:?}: {e:?}"))?;
+    execute(&inv)
+        .await
+        .map_err(|e| format!("exec error ({:?}) for {args:?}: {}", e.failure, e.message))
+}
+
+async fn run_cli_json(args: &[&str]) -> Result<Value, String> {
+    let out = run_cli(args).await?;
+    serde_json::from_str(&out).map_err(|e| format!("invalid json `{out}`: {e}"))
+}
+
+fn write_file(path: &Path, content: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(path, content).map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let store_dir = tmp.path().join("store");
+    let store_url = format!("file://{}", store_dir.display());
+
+    // 1. init
+    let init_json = run_cli_json(&["init", "--store", &store_url, "--json"]).await?;
+    assert_eq!(init_json["initialized"], Value::Bool(true));
+
+    // 2. token issue (with auto-generated holder) + token issue with 32-byte PUBLIC KEY holder!
+    let issuer_seed = [0x11u8; 32];
+    let issuer_path = tmp.path().join("issuer.key");
+    fs::write(&issuer_path, issuer_seed)?;
+
+    let holder_seed = [0x22u8; 32];
+    let holder_sk = SigningKey::from_bytes(&holder_seed);
+    let holder_pub_path = tmp.path().join("holder.pub");
+    fs::write(
+        &holder_pub_path,
+        format!("pub:{}", hex_encode(holder_sk.verifying_key().as_bytes())),
+    )?;
+
+    let token_path = tmp.path().join("main.tok");
+    let issue_json = run_cli_json(&[
+        "token",
+        "issue",
+        "--subject",
+        "alice",
+        "--grant",
+        "heads/*=read,commit,fork,admin",
+        "--grant",
+        "tags/*=read,commit,tag",
+        "--grant",
+        "jobs/*=read,commit",
+        "--expires",
+        "4000000000",
+        "--key",
+        &issuer_path.display().to_string(),
+        "--output",
+        &token_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+    assert!(issue_json["id"].as_str().is_some());
+
+    // Verify public-key holder issuance works without needing holder private key.
+    let pub_token_path = tmp.path().join("pub-holder.tok");
+    let pub_issue = run_cli_json(&[
+        "token",
+        "issue",
+        "--subject",
+        "bob",
+        "--grant",
+        "heads/main=read",
+        "--expires",
+        "4000000000",
+        "--key",
+        &issuer_path.display().to_string(),
+        "--holder",
+        &holder_pub_path.display().to_string(),
+        "--output",
+        &pub_token_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+    assert!(pub_issue["id"].as_str().is_some());
+    let pub_bundle = read_token_bundle(&pub_token_path)?;
+    assert_eq!(
+        pub_bundle.token.root.holder.as_slice(),
+        holder_sk.verifying_key().as_bytes()
+    );
+
+    // 3. token attenuate (with public key holder + caveats) & token show (grants/holder/caveats)
+    let atten_path = tmp.path().join("atten.tok");
+    let _ = run_cli_json(&[
+        "token",
+        "attenuate",
+        &token_path.display().to_string(),
+        "--grant",
+        "heads/main=read",
+        "--before",
+        "3999999999",
+        "--within",
+        "heads/*",
+        "--epoch",
+        "heads/main=1",
+        "--holder",
+        &holder_pub_path.display().to_string(),
+        "--output",
+        &atten_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+
+    let show_json =
+        run_cli_json(&["token", "show", &atten_path.display().to_string(), "--json"]).await?;
+    assert_eq!(show_json["subject"], Value::String("alice".to_owned()));
+    assert_eq!(show_json["links"], Value::from(1));
+    assert_eq!(
+        show_json["holder"],
+        Value::String(hex_encode(holder_sk.verifying_key().as_bytes()))
+    );
+    assert!(
+        show_json["grants"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty())
+    );
+    assert!(
+        show_json["caveats"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 3)
+    );
+    let show_text = run_cli(&["token", "show", &atten_path.display().to_string()]).await?;
+    assert!(show_text.contains("holder:"));
+    assert!(show_text.contains("grants:"));
+    assert!(show_text.contains("caveats:"));
+
+    let tok_arg = token_path.display().to_string();
+
+    // 4. commit v1 on heads/main
+    let work_v1 = tmp.path().join("work-v1");
+    write_file(&work_v1.join("README.md"), b"hello terrane v1\n")?;
+    write_file(
+        &work_v1.join("src/lib.rs"),
+        b"pub fn version() -> u32 { 1 }\n",
+    )?;
+
+    let c1_json = run_cli_json(&[
+        "commit",
+        &work_v1.display().to_string(),
+        "--message",
+        "initial commit",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let c1_id = c1_json["commit"]
+        .as_str()
+        .ok_or("missing commit id")?
+        .to_owned();
+
+    // 5. status
+    let status_json = run_cli_json(&[
+        "status",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--json",
+    ])
+    .await?;
+    assert_eq!(
+        status_json["record"]["target"],
+        Value::String(c1_id.clone())
+    );
+
+    // 6. fork heads/feat from heads/main
+    let fork_json = run_cli_json(&[
+        "fork",
+        "heads/feat",
+        "--from",
+        "heads/main",
+        "--store",
+        &store_url,
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(fork_json["commit"], Value::String(c1_id.clone()));
+
+    // 7. commit v2 on heads/main (edits README.md) and commit feat on heads/feat (adds feat.txt)
+    let work_v2 = tmp.path().join("work-v2");
+    write_file(&work_v2.join("README.md"), b"hello terrane v2\n")?;
+    write_file(
+        &work_v2.join("src/lib.rs"),
+        b"pub fn version() -> u32 { 1 }\n",
+    )?;
+    let c2_json = run_cli_json(&[
+        "commit",
+        &work_v2.display().to_string(),
+        "--message",
+        "update readme on main",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let c2_id = c2_json["commit"]
+        .as_str()
+        .ok_or("missing c2 id")?
+        .to_owned();
+
+    let work_feat = tmp.path().join("work-feat");
+    write_file(&work_feat.join("README.md"), b"hello terrane v1\n")?;
+    write_file(
+        &work_feat.join("src/lib.rs"),
+        b"pub fn version() -> u32 { 1 }\n",
+    )?;
+    write_file(&work_feat.join("feat.txt"), b"feature payload\n")?;
+    let cf_json = run_cli_json(&[
+        "commit",
+        &work_feat.display().to_string(),
+        "--message",
+        "add feat.txt",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/feat",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let cf_id = cf_json["commit"]
+        .as_str()
+        .ok_or("missing cf id")?
+        .to_owned();
+
+    // 8. diff & diff --stat between heads/main and heads/feat
+    let diff_json = run_cli_json(&[
+        "diff",
+        "heads/main",
+        "heads/feat",
+        "--store",
+        &store_url,
+        "--json",
+    ])
+    .await?;
+    assert!(
+        diff_json["changes"]
+            .as_array()
+            .is_some_and(|arr| arr.len() >= 2)
+    );
+    let diff_stat = run_cli_json(&[
+        "diff",
+        "heads/main",
+        "heads/feat",
+        "--stat",
+        "--store",
+        &store_url,
+        "--json",
+    ])
+    .await?;
+    assert!(diff_stat["added"].as_u64().unwrap_or(0) >= 1);
+
+    // 9. merge heads/feat into heads/main
+    let merge_json = run_cli_json(&[
+        "merge",
+        "heads/feat",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let cm_id = merge_json["commit"]
+        .as_str()
+        .ok_or("missing merge commit")?
+        .to_owned();
+    assert_ne!(cm_id, c2_id);
+
+    // 10. fork heads/feat2 from heads/main, add file2.txt, and fold heads/feat2 --into heads/main
+    let _ = run_cli_json(&[
+        "fork",
+        "heads/feat2",
+        "--from",
+        "heads/main",
+        "--store",
+        &store_url,
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let work_feat2 = tmp.path().join("work-feat2");
+    write_file(&work_feat2.join("README.md"), b"hello terrane v2\n")?;
+    write_file(
+        &work_feat2.join("src/lib.rs"),
+        b"pub fn version() -> u32 { 1 }\n",
+    )?;
+    write_file(&work_feat2.join("feat.txt"), b"feature payload\n")?;
+    write_file(&work_feat2.join("fold.txt"), b"folded payload\n")?;
+    let _ = run_cli_json(&[
+        "commit",
+        &work_feat2.display().to_string(),
+        "--message",
+        "add fold.txt",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/feat2",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+
+    let fold_json = run_cli_json(&[
+        "fold",
+        "heads/feat2",
+        "--into",
+        "heads/main",
+        "--store",
+        &store_url,
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert!(fold_json["commit"].as_str().is_some());
+
+    // 11. log
+    let log_json = run_cli_json(&["log", "heads/main", "--store", &store_url, "--json"]).await?;
+    assert!(
+        log_json["commits"]
+            .as_array()
+            .is_some_and(|arr| arr.len() >= 4)
+    );
+
+    // 12. blame
+    let blame_json = run_cli_json(&[
+        "blame",
+        "heads/main",
+        "feat.txt",
+        "--store",
+        &store_url,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(blame_json["introduced"], Value::String(cf_id));
+
+    // 13. tag
+    let tag_json = run_cli_json(&[
+        "tag",
+        "v1.0",
+        "heads/main",
+        "--store",
+        &store_url,
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(tag_json["tag"], Value::String("tags/v1.0".to_owned()));
+
+    // 14. checkout & verify exact merged + folded files on disk
+    let out_dir = tmp.path().join("checkout-out");
+    let checkout_json = run_cli_json(&[
+        "checkout",
+        "tags/v1.0",
+        &out_dir.display().to_string(),
+        "--store",
+        &store_url,
+        "--json",
+    ])
+    .await?;
+    assert!(checkout_json["operations"].as_u64().unwrap_or(0) >= 4);
+    assert_eq!(fs::read(out_dir.join("README.md"))?, b"hello terrane v2\n");
+    assert_eq!(fs::read(out_dir.join("feat.txt"))?, b"feature payload\n");
+    assert_eq!(fs::read(out_dir.join("fold.txt"))?, b"folded payload\n");
+
+    // 15. fence heads/feat -> epoch increments
+    let fence_json = run_cli_json(&[
+        "fence",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/feat",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert!(fence_json["epoch"].as_u64().unwrap_or(0) >= 1);
+
+    // 16. delete heads/feat
+    let del_json = run_cli_json(&[
+        "delete",
+        "heads/feat",
+        "--store",
+        &store_url,
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(del_json["deleted"], Value::String("heads/feat".to_owned()));
+
+    // 17. gc --dry-run
+    let gc_dry = run_cli_json(&[
+        "gc",
+        "--dry-run",
+        "--store",
+        &store_url,
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(gc_dry["dryRun"], Value::Bool(true));
+
+    // 18. restore (rotates STORE uuid and clears gc/lease + tombstones)
+    let restore_json = run_cli_json(&[
+        "restore",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(restore_json["restored"], Value::Bool(true));
+    assert!(restore_json["newUuid"].as_str().is_some());
+
+    // 19. real gc cycle after restore cleared the lease
+    let gc_real =
+        run_cli_json(&["gc", "--store", &store_url, "--token", &tok_arg, "--json"]).await?;
+    assert_eq!(gc_real["dryRun"], Value::Bool(false));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_pull_retain_and_jobs_against_real_fs_stores() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = TempDir::new()?;
+    let local_dir = tmp.path().join("local-store");
+    let remote_dir = tmp.path().join("remote-store");
+    let local_url = format!("file://{}", local_dir.display());
+    let remote_url = format!("file://{}", remote_dir.display());
+
+    let _ = run_cli_json(&["init", "--store", &local_url, "--json"]).await?;
+    let _ = run_cli_json(&["init", "--store", &remote_url, "--json"]).await?;
+
+    let issuer_path = tmp.path().join("issuer.key");
+    fs::write(&issuer_path, [0x33u8; 32])?;
+    let token_path = tmp.path().join("tok.cbor");
+    let _ = run_cli_json(&[
+        "token",
+        "issue",
+        "--subject",
+        "ci",
+        "--grant",
+        "heads/*=read,commit",
+        "--grant",
+        "jobs/*=read,commit",
+        "--expires",
+        "4000000000",
+        "--key",
+        &issuer_path.display().to_string(),
+        "--output",
+        &token_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+    let tok_arg = token_path.display().to_string();
+
+    // Commit a dataset into local store.
+    let work = tmp.path().join("work");
+    write_file(&work.join("a.txt"), b"alpha")?;
+    write_file(&work.join("b.txt"), b"beta")?;
+    let committed = run_cli_json(&[
+        "commit",
+        &work.display().to_string(),
+        "--message",
+        "dataset",
+        "--store",
+        &local_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let cid = committed["commit"]
+        .as_str()
+        .ok_or("missing commit")?
+        .to_owned();
+
+    // Push heads/main from local -> remote.
+    let push_json = run_cli_json(&[
+        "push",
+        &remote_url,
+        "heads/main",
+        "--store",
+        &local_url,
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(push_json["action"], Value::String("push".to_owned()));
+    assert_eq!(push_json["refsUpdated"], Value::from(1));
+
+    // Verify remote has heads/main pointing to cid.
+    let remote_status = run_cli_json(&[
+        "status",
+        "--store",
+        &remote_url,
+        "--ref",
+        "heads/main",
+        "--json",
+    ])
+    .await?;
+    assert_eq!(
+        remote_status["record"]["target"],
+        Value::String(cid.clone())
+    );
+
+    // Pull heads/main from remote -> a fresh third store.
+    let mirror_dir = tmp.path().join("mirror-store");
+    let mirror_url = format!("file://{}", mirror_dir.display());
+    let _ = run_cli_json(&["init", "--store", &mirror_url, "--json"]).await?;
+    let pull_json = run_cli_json(&[
+        "pull",
+        &remote_url,
+        "heads/main",
+        "--store",
+        &mirror_url,
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(pull_json["action"], Value::String("pull".to_owned()));
+    assert_eq!(pull_json["refsUpdated"], Value::from(1));
+
+    // Retain dry-run on actions & reapi caches.
+    let retain_actions = run_cli_json(&[
+        "retain",
+        "actions",
+        "--age",
+        "86400",
+        "--dry-run",
+        "--store",
+        &local_url,
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(
+        retain_actions["surface"],
+        Value::String("actions".to_owned())
+    );
+    assert_eq!(retain_actions["dryRun"], Value::Bool(true));
+
+    // Run a sharded job and check `job status`.
+    let job_run = run_cli_json(&[
+        "job",
+        "run",
+        "verify-batch",
+        "heads/main",
+        "--shards",
+        "1",
+        "--shard",
+        "0",
+        "--store",
+        &local_url,
+        "--token",
+        &tok_arg,
+        "--json",
+        "--",
+        "true",
+    ])
+    .await?;
+    assert_eq!(job_run["cursor"], Value::from(2));
+    assert_eq!(job_run["shardLen"], Value::from(2));
+    assert_eq!(job_run["processed"], Value::from(2));
+
+    let job_status = run_cli_json(&[
+        "job",
+        "status",
+        "verify-batch",
+        "--store",
+        &local_url,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(job_status["job"], Value::String("verify-batch".to_owned()));
+    assert_eq!(job_status["shards"].as_array().map(Vec::len), Some(1));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn writable_overlay_commit_merges_upper_and_refuses_special_nodes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let store_dir = tmp.path().join("store");
+    let store_url = format!("file://{}", store_dir.display());
+
+    let _ = run_cli_json(&["init", "--store", &store_url, "--json"]).await?;
+
+    let issuer_path = tmp.path().join("issuer.key");
+    fs::write(&issuer_path, [0x44u8; 32])?;
+    let token_path = tmp.path().join("tok.cbor");
+    let _ = run_cli_json(&[
+        "token",
+        "issue",
+        "--subject",
+        "overlay-tester",
+        "--grant",
+        "heads/*=read,commit",
+        "--expires",
+        "4000000000",
+        "--key",
+        &issuer_path.display().to_string(),
+        "--output",
+        &token_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+    let tok_arg = token_path.display().to_string();
+
+    // Seed base commit with files and a directory we will mutate via upper/.
+    let base_dir = tmp.path().join("base");
+    write_file(&base_dir.join("keep.txt"), b"unchanged\n")?;
+    write_file(&base_dir.join("modify.txt"), b"old-content\n")?;
+    write_file(&base_dir.join("delete-me.txt"), b"to-be-removed\n")?;
+    write_file(&base_dir.join("replaced-dir/old-inner.txt"), b"stale\n")?;
+
+    let base_res = run_cli_json(&[
+        "commit",
+        &base_dir.display().to_string(),
+        "--message",
+        "base tree",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let base_cid = base_res["commit"]
+        .as_str()
+        .ok_or("missing base commit")?
+        .to_owned();
+
+    // Set up writable overlay state layout alongside mountpoint <tmp>/mnt.
+    let mnt_dir_raw = tmp.path().join("mnt");
+    fs::create_dir_all(&mnt_dir_raw)?;
+    let mnt_dir = fs::canonicalize(&mnt_dir_raw)?;
+    let state_path = writable_mount_state_path(&mnt_dir);
+    let state_dir = state_path
+        .parent()
+        .ok_or("missing state_dir parent")?
+        .to_path_buf();
+    let lower_dir = state_dir.join("lower");
+    let upper_dir = state_dir.join("upper");
+    let work_dir = state_dir.join("work");
+    fs::create_dir_all(&lower_dir)?;
+    fs::create_dir_all(&upper_dir)?;
+    fs::create_dir_all(&work_dir)?;
+
+    let state_json = json!({
+        "store": store_url,
+        "domain": "public",
+        "ref": "heads/main",
+        "baseCommit": base_cid,
+        "lower": lower_dir.display().to_string(),
+        "upper": upper_dir.display().to_string(),
+        "work": work_dir.display().to_string(),
+        "index": Value::Null,
+        "writable": true,
+    });
+    fs::write(&state_path, serde_json::to_vec_pretty(&state_json)?)?;
+
+    // Populate upper/ with an added file, a modified file, a Linux 6.7+ xwhiteout
+    // deletion, and an opaque replacement directory.
+    write_file(&upper_dir.join("added.txt"), b"new-file\n")?;
+    write_file(&upper_dir.join("modify.txt"), b"updated-content\n")?;
+
+    let whiteout_path = upper_dir.join("delete-me.txt");
+    fs::write(&whiteout_path, b"")?;
+    let xattr_whiteout_ok = setxattr(
+        &whiteout_path,
+        "user.overlay.whiteout",
+        b"",
+        XattrFlags::empty(),
+    )
+    .is_ok();
+    if !xattr_whiteout_ok {
+        // Filesystem does not support user.* xattrs; remove the empty file so
+        // we still test added/modified/special-refusal cleanly.
+        fs::remove_file(&whiteout_path)?;
+    }
+
+    let opaque_dir = upper_dir.join("replaced-dir");
+    fs::create_dir_all(&opaque_dir)?;
+    write_file(&opaque_dir.join("fresh.txt"), b"fresh-inner\n")?;
+    let xattr_opaque_ok = setxattr(
+        &opaque_dir,
+        "user.overlay.opaque",
+        b"y",
+        XattrFlags::empty(),
+    )
+    .is_ok();
+
+    let supports_user_xattr = !matches!(
+        rustix::fs::getxattr(&upper_dir, "user.terrane.probe", &mut [0u8; 8]),
+        Err(rustix::io::Errno::OPNOTSUPP)
+    );
+    if !supports_user_xattr {
+        let args: Vec<String> = [
+            "commit",
+            &mnt_dir.display().to_string(),
+            "--message",
+            "overlay upper commit",
+            "--store",
+            &store_url,
+            "--ref",
+            "heads/main",
+            "--token",
+            &tok_arg,
+            "--json",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let inv = parse(&args).map_err(|e| format!("parse error: {e:?}"))?;
+        let err = match execute(&inv).await {
+            Ok(out) => {
+                return Err(format!(
+                    "expected fail-closed Refused when user.* xattrs unsupported, got Ok({out})"
+                )
+                .into());
+            }
+            Err(err) => err,
+        };
+        assert_eq!(err.failure, Failure::Refused);
+        return Ok(());
+    }
+
+    let commit_res = run_cli_json(&[
+        "commit",
+        &mnt_dir.display().to_string(),
+        "--message",
+        "overlay upper commit",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let merged_cid = commit_res["commit"]
+        .as_str()
+        .ok_or("missing overlay commit id")?
+        .to_owned();
+    assert_ne!(merged_cid, base_cid);
+
+    // Verify commit parent is baseCommit.
+    let log_json = run_cli_json(&["log", "heads/main", "--store", &store_url, "--json"]).await?;
+    let commits = log_json["commits"]
+        .as_array()
+        .ok_or("missing commits array")?;
+    let head_entry = commits
+        .iter()
+        .find(|c| c["commit"].as_str() == Some(merged_cid.as_str()))
+        .ok_or("merged commit missing from log")?;
+    assert_eq!(head_entry["parents"], json!([base_cid]));
+
+    // Checkout merged tree and verify exact overlay merge results.
+    let out_dir = tmp.path().join("checkout-overlay");
+    let _ = run_cli_json(&[
+        "checkout",
+        "heads/main",
+        &out_dir.display().to_string(),
+        "--store",
+        &store_url,
+        "--json",
+    ])
+    .await?;
+    assert_eq!(fs::read(out_dir.join("keep.txt"))?, b"unchanged\n");
+    assert_eq!(fs::read(out_dir.join("modify.txt"))?, b"updated-content\n");
+    assert_eq!(fs::read(out_dir.join("added.txt"))?, b"new-file\n");
+    assert_eq!(
+        fs::read(out_dir.join("replaced-dir/fresh.txt"))?,
+        b"fresh-inner\n"
+    );
+    if xattr_whiteout_ok {
+        assert!(!out_dir.join("delete-me.txt").exists());
+    }
+    if xattr_opaque_ok {
+        assert!(!out_dir.join("replaced-dir/old-inner.txt").exists());
+    }
+
+    // Verify state.json was updated with the new baseCommit so subsequent commits chain cleanly.
+    let updated_state: Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    assert_eq!(
+        updated_state["baseCommit"].as_str(),
+        Some(merged_cid.as_str())
+    );
+
+    // Second sequential overlay commit adds another file and chains cleanly on merged_cid.
+    write_file(&upper_dir.join("second.txt"), b"second-commit\n")?;
+    let commit2_res = run_cli_json(&[
+        "commit",
+        &mnt_dir.display().to_string(),
+        "--message",
+        "second overlay commit",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let merged_cid_2 = commit2_res["commit"]
+        .as_str()
+        .ok_or("missing second overlay commit id")?
+        .to_owned();
+    assert_ne!(merged_cid_2, merged_cid);
+    let log_json2 = run_cli_json(&["log", "heads/main", "--store", &store_url, "--json"]).await?;
+    let commits2 = log_json2["commits"]
+        .as_array()
+        .ok_or("missing commits2 array")?;
+    let head2 = commits2
+        .iter()
+        .find(|c| c["commit"].as_str() == Some(merged_cid_2.as_str()))
+        .ok_or("second overlay commit missing from log")?;
+    assert_eq!(head2["parents"], json!([merged_cid]));
+
+    // Create a FIFO special file in upper/ and verify cmd_commit fails closed with Refused.
+    let fifo_path = upper_dir.join("illegal.fifo");
+    mknodat(CWD, &fifo_path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)?;
+
+    let args: Vec<String> = [
+        "commit",
+        &mnt_dir.display().to_string(),
+        "--message",
+        "must refuse fifo",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let inv = parse(&args).map_err(|e| format!("parse error: {e:?}"))?;
+    let err = match execute(&inv).await {
+        Ok(out) => return Err(format!("expected Refused on FIFO, got Ok({out})").into()),
+        Err(err) => err,
+    };
+    assert_eq!(err.failure, Failure::Refused);
+    assert!(
+        err.message.contains("illegal.fifo"),
+        "expected FIFO path in refusal diagnostic, got: {}",
+        err.message
+    );
+    fs::remove_file(&fifo_path)?;
+
+    // Concurrent commit on heads/main causes writable overlay commit to refuse (never clobber!).
+    let concurrent_dir = tmp.path().join("concurrent");
+    write_file(
+        &concurrent_dir.join("other.txt"),
+        b"from concurrent writer\n",
+    )?;
+    let _ = run_cli_json(&[
+        "commit",
+        &concurrent_dir.display().to_string(),
+        "--message",
+        "concurrent write",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+
+    let diverged_args: Vec<String> = [
+        "commit",
+        &mnt_dir.display().to_string(),
+        "--message",
+        "must refuse diverged ref",
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let diverged_inv = parse(&diverged_args).map_err(|e| format!("parse error: {e:?}"))?;
+    let diverged_err = match execute(&diverged_inv).await {
+        Ok(out) => return Err(format!("expected Refused on diverged ref, got Ok({out})").into()),
+        Err(err) => err,
+    };
+    assert_eq!(diverged_err.failure, Failure::Refused);
+    assert!(
+        diverged_err.message.contains("diverged"),
+        "expected diverged ref diagnostic, got: {}",
+        diverged_err.message
+    );
+
+    Ok(())
+}
+
+struct MockGatewayState {
+    packs: Mutex<BTreeMap<String, Vec<u8>>>,
+    refs: Mutex<BTreeMap<String, (Vec<u8>, u64)>>,
+    get_pack_count: AtomicUsize,
+}
+
+async fn spawn_mock_gateway() -> Result<(String, Arc<MockGatewayState>), Box<dyn std::error::Error>>
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let state = Arc::new(MockGatewayState {
+        packs: Mutex::new(BTreeMap::new()),
+        refs: Mutex::new(BTreeMap::new()),
+        get_pack_count: AtomicUsize::new(0),
+    });
+    let server_state = Arc::clone(&state);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+
+                let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let mut lines = header_text.lines();
+                let Some(req_line) = lines.next() else {
+                    return;
+                };
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("").to_owned();
+
+                let mut content_len = 0usize;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let body = raw[header_end..raw.len().min(header_end + content_len)].to_vec();
+
+                let date_hdr = "Date: Thu, 01 Jan 2026 00:00:00 GMT";
+                if let Some(pack_id) = target.strip_prefix("/v1/public/packs/") {
+                    match method.as_str() {
+                        "PUT" => {
+                            if let Ok(mut map) = st.packs.lock() {
+                                map.insert(pack_id.to_owned(), body);
+                            }
+                            let resp = format!(
+                                "HTTP/1.1 201 Created\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "GET" => {
+                            st.get_pack_count.fetch_add(1, Ordering::Relaxed);
+                            let found = st
+                                .packs
+                                .lock()
+                                .ok()
+                                .and_then(|map| map.get(pack_id).cloned());
+                            if let Some(bytes) = found {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    bytes.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&bytes).await;
+                            } else {
+                                let resp = format!(
+                                    "HTTP/1.1 404 Not Found\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(ref_name) = target.strip_prefix("/v1/public/refs/") {
+                    match method.as_str() {
+                        "PUT" => {
+                            let seq = if let Ok(mut map) = st.refs.lock() {
+                                let next = map.get(ref_name).map_or(1, |(_, s)| s + 1);
+                                map.insert(ref_name.to_owned(), (body, next));
+                                next
+                            } else {
+                                1
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\n{date_hdr}\r\nETag: \"{seq}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "GET" => {
+                            let found = st
+                                .refs
+                                .lock()
+                                .ok()
+                                .and_then(|map| map.get(ref_name).cloned());
+                            if let Some((bytes, seq)) = found {
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\n{date_hdr}\r\nETag: \"{seq}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    bytes.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&bytes).await;
+                            } else {
+                                let resp = format!(
+                                    "HTTP/1.1 404 Not Found\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    Ok((format!("http://{addr}"), state))
+}
+
+fn build_gateway_invocation(
+    words: &[&str],
+    args: &[&str],
+    flags: &[(&str, Option<&str>)],
+) -> Result<Invocation, Box<dyn std::error::Error>> {
+    let command = COMMANDS
+        .iter()
+        .find(|cmd| cmd.words == words)
+        .ok_or_else(|| format!("unknown command {words:?}"))?;
+    Ok(Invocation {
+        command,
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        flags: flags
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+            .collect(),
+    })
+}
+
+#[tokio::test]
+async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let (gw_url, gw_state) = spawn_mock_gateway().await?;
+
+    let issuer_path = tmp.path().join("issuer.key");
+    fs::write(&issuer_path, [0x55u8; 32])?;
+    let token_path = tmp.path().join("gw.tok");
+    let _ = run_cli_json(&[
+        "token",
+        "issue",
+        "--subject",
+        "gw-client",
+        "--grant",
+        "heads/*=read,commit",
+        "--expires",
+        "4000000000",
+        "--key",
+        &issuer_path.display().to_string(),
+        "--output",
+        &token_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+    let tok_arg = token_path.display().to_string();
+
+    // Commit v1 and v2 over the HTTP gateway using cache_a.
+    let cache_a = GatewayPackCache::new(tmp.path().join("cache-a"), Vec::new());
+
+    let dir_v1 = tmp.path().join("gw-v1");
+    write_file(&dir_v1.join("a.txt"), b"v1\n")?;
+    write_file(&dir_v1.join("b.txt"), b"keep\n")?;
+    let inv_c1 = build_gateway_invocation(
+        &["commit"],
+        &[&dir_v1.display().to_string()],
+        &[
+            ("store", Some(&gw_url)),
+            ("ref", Some("heads/main")),
+            ("token", Some(&tok_arg)),
+            ("message", Some("gw v1")),
+            ("json", None),
+        ],
+    )?;
+    let c1_json: Value = serde_json::from_str(
+        &execute_with_pack_cache(&inv_c1, &cache_a)
+            .await
+            .map_err(|e| e.message)?,
+    )?;
+    let c1_id = c1_json["commit"]
+        .as_str()
+        .ok_or("missing gw c1 id")?
+        .to_owned();
+
+    let dir_v2 = tmp.path().join("gw-v2");
+    write_file(&dir_v2.join("a.txt"), b"v2\n")?;
+    write_file(&dir_v2.join("b.txt"), b"keep\n")?;
+    write_file(&dir_v2.join("c.txt"), b"added\n")?;
+    let inv_c2 = build_gateway_invocation(
+        &["commit"],
+        &[&dir_v2.display().to_string()],
+        &[
+            ("store", Some(&gw_url)),
+            ("ref", Some("heads/main")),
+            ("token", Some(&tok_arg)),
+            ("message", Some("gw v2")),
+            ("json", None),
+        ],
+    )?;
+    let c2_json: Value = serde_json::from_str(
+        &execute_with_pack_cache(&inv_c2, &cache_a)
+            .await
+            .map_err(|e| e.message)?,
+    )?;
+    let c2_id = c2_json["commit"]
+        .as_str()
+        .ok_or("missing gw c2 id")?
+        .to_owned();
+
+    // Verify cache_a recorded every uploaded pack id for public domain.
+    let known_ids: Vec<Digest> = cache_a
+        .known_pack_ids(&Domain::Public)
+        .map_err(|e| e.message)?
+        .into_iter()
+        .collect();
+    assert!(
+        known_ids.len() >= 4,
+        "expected >=4 recorded packs, got {}",
+        known_ids.len()
+    );
+
+    // Warm diff using cache_a (zero GET /packs round-trips needed!).
+    let inv_diff = build_gateway_invocation(
+        &["diff"],
+        &[&c1_id, "heads/main"],
+        &[
+            ("store", Some(&gw_url)),
+            ("token", Some(&tok_arg)),
+            ("json", None),
+        ],
+    )?;
+    let diff_json: Value = serde_json::from_str(
+        &execute_with_pack_cache(&inv_diff, &cache_a)
+            .await
+            .map_err(|e| e.message)?,
+    )?;
+    assert_eq!(diff_json["changes"].as_array().map(Vec::len), Some(2));
+    assert_eq!(gw_state.get_pack_count.load(Ordering::Relaxed), 0);
+
+    // Cold cache_b knows only the pack digests (simulating TERRANE_GATEWAY_PACK_IDS):
+    // checkout must fetch missing packs over GET /v1/public/packs/<id>, verify
+    // digests, cache them locally, and materialize all files!
+    let cache_b = GatewayPackCache::new(tmp.path().join("cache-b"), known_ids.clone());
+    let checkout_dir = tmp.path().join("gw-checkout");
+    let inv_checkout = build_gateway_invocation(
+        &["checkout"],
+        &["heads/main", &checkout_dir.display().to_string()],
+        &[
+            ("store", Some(&gw_url)),
+            ("token", Some(&tok_arg)),
+            ("json", None),
+        ],
+    )?;
+    let _ = execute_with_pack_cache(&inv_checkout, &cache_b)
+        .await
+        .map_err(|e| e.message)?;
+    assert_eq!(fs::read(checkout_dir.join("a.txt"))?, b"v2\n");
+    assert_eq!(fs::read(checkout_dir.join("b.txt"))?, b"keep\n");
+    assert_eq!(fs::read(checkout_dir.join("c.txt"))?, b"added\n");
+    let fetches_after_cold = gw_state.get_pack_count.load(Ordering::Relaxed);
+    assert_eq!(fetches_after_cold, known_ids.len());
+
+    // Subsequent blame against cache_b hits the local disk cache with zero new HTTP fetches!
+    let inv_blame = build_gateway_invocation(
+        &["blame"],
+        &["heads/main", "c.txt"],
+        &[
+            ("store", Some(&gw_url)),
+            ("token", Some(&tok_arg)),
+            ("json", None),
+        ],
+    )?;
+    let blame_json: Value = serde_json::from_str(
+        &execute_with_pack_cache(&inv_blame, &cache_b)
+            .await
+            .map_err(|e| e.message)?,
+    )?;
+    assert_eq!(blame_json["introduced"], Value::String(c2_id));
+    assert_eq!(
+        gw_state.get_pack_count.load(Ordering::Relaxed),
+        fetches_after_cold
+    );
+
+    Ok(())
+}
