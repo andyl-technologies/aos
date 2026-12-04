@@ -35,8 +35,8 @@ mod format;
 
 use btree_index::{
     BTREE_ROOT_MAGIC, BTreeRootState, build_compacted, cleanup_stale_page_files,
-    decode_root_superblock, for_each_entry, insert_cow, lookup, publish_root_superblock,
-    remove_cow, root_digest,
+    decode_root_superblock, for_each_entry, insert_cow, lookup, maybe_compact,
+    publish_root_superblock, remove_cow, root_digest,
 };
 use format::{
     decode_legacy_v1_index, decode_repack_plan, encode_pack_manifest, encode_repack_plan,
@@ -447,6 +447,18 @@ impl PackedBlobBackend {
                 Ok(_) | Err(_) => Err(error),
             },
         }
+    }
+
+    /// Compacts the B-tree page file if dead CoW pages exceed the compaction
+    /// threshold, atomically publishes the updated root, and removes superseded
+    /// `.pages` files once publication succeeds.
+    fn commit_btree_root(&self, next: BTreeRootState) -> Result<BTreeRootState, StoreError> {
+        let (next, compacted) = maybe_compact(&self.admin, next)?;
+        self.publish_root_reconciled(&next)?;
+        if compacted {
+            cleanup_stale_page_files(&self.admin, next.btree_file_generation)?;
+        }
+        Ok(next)
     }
 
     fn create_temporary(
@@ -894,7 +906,7 @@ impl ImmutableBlobBackend for PackedBlobBackend {
                 .ok_or(StoreError::Incompatible)?
                 .to_index_entry(candidate.id);
             let next = insert_cow(&self.admin, &root, id, entry)?;
-            self.publish_root_reconciled(&next)?;
+            let _ = self.commit_btree_root(next)?;
             Ok(packed_receipt(&self.name, id, source.logical_length()))
         })();
         remove_temporary(&candidate.temporary, result.is_ok())?;
@@ -950,7 +962,7 @@ impl BlobInventoryFence for PackedInventoryFence<'_> {
             self.backend.cleanup_unreferenced_packs(&self.root)?;
             return Ok(PlannedDeleteDisposition::AlreadyAbsent);
         };
-        self.backend.publish_root_reconciled(&next)?;
+        let next = self.backend.commit_btree_root(next)?;
         self.root = next;
         let mut still_referenced = false;
         for_each_entry(&self.backend.admin, &self.root, &mut |_id, entry| {
@@ -996,7 +1008,7 @@ impl BlobInventoryFence for PackedInventoryFence<'_> {
                 .ok_or(StoreError::Incompatible)?
                 .to_index_entry(candidate.id);
             let next = insert_cow(&self.backend.admin, &self.root, id, entry)?;
-            self.backend.publish_root_reconciled(&next)?;
+            let next = self.backend.commit_btree_root(next)?;
             self.root = next;
             Ok(packed_receipt(
                 &self.backend.name,

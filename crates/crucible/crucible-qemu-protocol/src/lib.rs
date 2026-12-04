@@ -2300,17 +2300,19 @@ fn send_frame_with_fds(
         });
     }
 
-    let payload_len = fds.len() * std::mem::size_of::<RawFd>();
+    let payload_len = std::mem::size_of_val(fds);
     let cmsg_len = cmsg_len(payload_len)?;
-    // SAFETY: `cmsg` points into live aligned `control` storage, and `payload_len` exactly covers `fds`.
+    // SAFETY: `cmsg` points into live aligned `control` storage, and
+    // `payload_len` exactly covers `fds`. Byte-wise copy avoids requiring
+    // `RawFd` alignment on `CMSG_DATA(cmsg)`.
     unsafe {
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         (*cmsg).cmsg_len = cmsg_len as _;
         std::ptr::copy_nonoverlapping(
-            fds.as_ptr(),
-            libc::CMSG_DATA(cmsg).cast::<RawFd>(),
-            fds.len(),
+            fds.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(cmsg).cast::<u8>(),
+            payload_len,
         );
     }
 
@@ -2367,7 +2369,7 @@ fn recv_setup_prefix_and_fds(
 
     let received = loop {
         // SAFETY: `message` references live prefix and ancillary buffers for this syscall.
-        let result = unsafe { libc::recvmsg(socket_fd, &mut message, 0) };
+        let result = unsafe { libc::recvmsg(socket_fd, &mut message, recv_flags()) };
         if result < 0 {
             let errno = last_errno_value();
             if errno == libc::EINTR {
@@ -2501,10 +2503,13 @@ fn append_rights_fds(
 
     let count = data_len / fd_size;
     // SAFETY: `cmsg` is a valid `SCM_RIGHTS` header for this message.
-    let data = unsafe { libc::CMSG_DATA(cmsg).cast::<RawFd>() };
+    let data = unsafe { libc::CMSG_DATA(cmsg).cast::<u8>() };
     for index in 0..count {
-        // SAFETY: `data_len` is a whole number of `RawFd` elements, and `index` is in bounds.
-        let fd = unsafe { *data.add(index) };
+        // SAFETY: `data_len` is a whole multiple of `fd_size` and
+        // `index * fd_size + fd_size <= data_len`. `CMSG_DATA` is only
+        // guaranteed byte-aligned by POSIX, so `read_unaligned` avoids
+        // alignment UB.
+        let fd = unsafe { std::ptr::read_unaligned(data.add(index * fd_size).cast::<RawFd>()) };
         fds.push(fd);
     }
 
@@ -2556,6 +2561,18 @@ fn close_raw_fds(fds: Vec<RawFd>) {
         unsafe {
             drop(OwnedFd::from_raw_fd(fd));
         }
+    }
+}
+
+#[cfg(unix)]
+const fn recv_flags() -> libc::c_int {
+    #[cfg(target_os = "linux")]
+    {
+        libc::MSG_CMSG_CLOEXEC
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
     }
 }
 

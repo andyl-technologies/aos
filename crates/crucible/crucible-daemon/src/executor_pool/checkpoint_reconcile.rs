@@ -34,40 +34,15 @@ where
         Err(AttemptResultPreparationError::Candidate {
             mut pending,
             mut source,
-        }) => loop {
-            if pending.queued().cancellation().is_canceled() {
-                let (queued, _) = pending.into_parts();
-                reconcile_worker_failure(shared, queued, AttemptWorkerFailure::Canceled(()));
-                return Some(AttemptExecutionDisposition::Canceled);
-            }
-            if source.executor_rejection() != ExecutorRejection::UnavailableInput {
-                let (queued, _) = pending.into_parts();
-                reconcile_worker_failure(shared, queued, AttemptWorkerFailure::Terminal(source));
-                return Some(AttemptExecutionDisposition::Failed);
-            }
-            increment(&shared.counters.publication_retries);
-            record_retained_publication(
-                shared,
-                "preflight-unavailable-input",
-                pending.queued().cancellation(),
-            );
-            thread::sleep(WORKER_RETRY_INTERVAL);
-            match retry_pending_attempt_result::<W>(store, *pending) {
-                Ok(prepared) => {
-                    break PreparedAttemptWorkResult::Observation(Box::new(prepared));
+        }) => {
+            let mut backoff = RetryBackoff::new();
+            loop {
+                if pending.queued().cancellation().is_canceled() {
+                    let (queued, _) = pending.into_parts();
+                    reconcile_worker_failure(shared, queued, AttemptWorkerFailure::Canceled(()));
+                    return Some(AttemptExecutionDisposition::Canceled);
                 }
-                Err(AttemptResultPreparationError::Candidate {
-                    pending: next,
-                    source: next_source,
-                }) => {
-                    pending = next;
-                    source = next_source;
-                }
-                Err(AttemptResultPreparationError::Worker { queued, failure }) => {
-                    reconcile_worker_failure(shared, *queued, failure);
-                    return None;
-                }
-                Err(AttemptResultPreparationError::Checkpoint { pending, source }) => {
+                if source.executor_rejection() != ExecutorRejection::UnavailableInput {
                     let (queued, _) = pending.into_parts();
                     reconcile_worker_failure(
                         shared,
@@ -76,40 +51,62 @@ where
                     );
                     return Some(AttemptExecutionDisposition::Failed);
                 }
+                if !backoff.sleep_or_exhaust_cancellable(pending.queued().cancellation()) {
+                    let (queued, _) = pending.into_parts();
+                    reconcile_worker_failure(
+                        shared,
+                        queued,
+                        AttemptWorkerFailure::Terminal(source),
+                    );
+                    return Some(AttemptExecutionDisposition::Failed);
+                }
+                increment(&shared.counters.publication_retries);
+                record_retained_publication(
+                    shared,
+                    "preflight-unavailable-input",
+                    pending.queued().cancellation(),
+                );
+                match retry_pending_attempt_result::<W>(store, *pending) {
+                    Ok(prepared) => {
+                        break PreparedAttemptWorkResult::Observation(Box::new(prepared));
+                    }
+                    Err(AttemptResultPreparationError::Candidate {
+                        pending: next,
+                        source: next_source,
+                    }) => {
+                        pending = next;
+                        source = next_source;
+                    }
+                    Err(AttemptResultPreparationError::Worker { queued, failure }) => {
+                        reconcile_worker_failure(shared, *queued, failure);
+                        return None;
+                    }
+                    Err(AttemptResultPreparationError::Checkpoint { pending, source }) => {
+                        let (queued, _) = pending.into_parts();
+                        reconcile_worker_failure(
+                            shared,
+                            queued,
+                            AttemptWorkerFailure::Terminal(source),
+                        );
+                        return Some(AttemptExecutionDisposition::Failed);
+                    }
+                }
             }
-        },
+        }
         Err(AttemptResultPreparationError::Checkpoint {
             mut pending,
             mut source,
-        }) => loop {
-            if pending.queued().cancellation().is_canceled() {
-                let (queued, _) = pending.into_parts();
-                reconcile_worker_failure(shared, queued, AttemptWorkerFailure::Canceled(()));
-                return Some(AttemptExecutionDisposition::Canceled);
-            }
-            if !source.is_retryable() {
-                let (queued, _) = pending.into_parts();
-                reconcile_worker_failure(shared, queued, AttemptWorkerFailure::Terminal(source));
-                return Some(AttemptExecutionDisposition::Failed);
-            }
-            increment(&shared.counters.publication_retries);
-            thread::sleep(WORKER_RETRY_INTERVAL);
-            match retry_pending_checkpoint_result::<W>(&shared.checkpoints, *pending) {
-                Ok(prepared) => {
-                    break PreparedAttemptWorkResult::ExactCheckpoint(Box::new(prepared));
+        }) => {
+            let mut backoff = RetryBackoff::new();
+            loop {
+                if pending.queued().cancellation().is_canceled() {
+                    let (queued, _) = pending.into_parts();
+                    reconcile_worker_failure(shared, queued, AttemptWorkerFailure::Canceled(()));
+                    return Some(AttemptExecutionDisposition::Canceled);
                 }
-                Err(AttemptResultPreparationError::Checkpoint {
-                    pending: next,
-                    source: next_source,
-                }) => {
-                    pending = next;
-                    source = next_source;
-                }
-                Err(AttemptResultPreparationError::Worker { queued, failure }) => {
-                    reconcile_worker_failure(shared, *queued, failure);
-                    return None;
-                }
-                Err(AttemptResultPreparationError::Candidate { pending, source }) => {
+                if !source.is_retryable()
+                    || !backoff.sleep_or_exhaust_cancellable(pending.queued().cancellation())
+                {
                     let (queued, _) = pending.into_parts();
                     reconcile_worker_failure(
                         shared,
@@ -118,8 +115,34 @@ where
                     );
                     return Some(AttemptExecutionDisposition::Failed);
                 }
+                increment(&shared.counters.publication_retries);
+                match retry_pending_checkpoint_result::<W>(&shared.checkpoints, *pending) {
+                    Ok(prepared) => {
+                        break PreparedAttemptWorkResult::ExactCheckpoint(Box::new(prepared));
+                    }
+                    Err(AttemptResultPreparationError::Checkpoint {
+                        pending: next,
+                        source: next_source,
+                    }) => {
+                        pending = next;
+                        source = next_source;
+                    }
+                    Err(AttemptResultPreparationError::Worker { queued, failure }) => {
+                        reconcile_worker_failure(shared, *queued, failure);
+                        return None;
+                    }
+                    Err(AttemptResultPreparationError::Candidate { pending, source }) => {
+                        let (queued, _) = pending.into_parts();
+                        reconcile_worker_failure(
+                            shared,
+                            queued,
+                            AttemptWorkerFailure::Terminal(source),
+                        );
+                        return Some(AttemptExecutionDisposition::Failed);
+                    }
+                }
             }
-        },
+        }
     };
 
     let prepared = match prepared {
@@ -193,6 +216,7 @@ where
     };
 
     let guard = if captures.is_some() {
+        let mut backoff = RetryBackoff::new();
         Some(loop {
             if prepared.queued().cancellation().is_canceled() {
                 abort_prepared(shared, prepared);
@@ -201,10 +225,11 @@ where
             match store.acquire_finding_replay_publication_guard() {
                 Ok(guard) => break guard,
                 Err(source)
-                    if source.executor_rejection() == ExecutorRejection::UnavailableInput =>
+                    if source.executor_rejection() == ExecutorRejection::UnavailableInput
+                        && backoff
+                            .sleep_or_exhaust_cancellable(prepared.queued().cancellation()) =>
                 {
                     increment(&shared.counters.publication_retries);
-                    thread::sleep(WORKER_RETRY_INTERVAL);
                 }
                 Err(source) => return stop_capture_handoff(shared, prepared, source),
             }
@@ -214,6 +239,7 @@ where
     };
 
     if let (Some(guard), Some(captures)) = (&guard, &captures) {
+        let mut backoff = RetryBackoff::new();
         loop {
             if prepared.queued().cancellation().is_canceled() {
                 abort_prepared(shared, prepared);
@@ -221,9 +247,12 @@ where
             }
             match FindingReplayCaptureStore::publish_set(guard, captures) {
                 Ok(()) => break,
-                Err(source) if source.is_retryable() => {
+                Err(source)
+                    if source.is_retryable()
+                        && backoff
+                            .sleep_or_exhaust_cancellable(prepared.queued().cancellation()) =>
+                {
                     increment(&shared.counters.publication_retries);
-                    thread::sleep(WORKER_RETRY_INTERVAL);
                 }
                 Err(source) => {
                     return stop_capture_handoff(shared, prepared, source);
@@ -239,6 +268,7 @@ where
         return stop_capture_handoff(shared, prepared, source);
     }
 
+    let mut stage_journal_backoff = RetryBackoff::new();
     let mut prepared = loop {
         if prepared.queued().cancellation().is_canceled() {
             drop(guard);
@@ -252,12 +282,13 @@ where
         ) {
             Ok((journaled, _)) => break journaled,
             Err(error)
-                if matches!(error.source.as_ref(), PreparedResultJournalError::Io { .. }) =>
+                if matches!(error.source.as_ref(), PreparedResultJournalError::Io { .. })
+                    && stage_journal_backoff
+                        .sleep_or_exhaust_cancellable(error.prepared.queued().cancellation()) =>
             {
                 prepared = *error.prepared;
                 increment(&shared.counters.publication_retries);
                 record_retained_publication(shared, "journal-io", prepared.queued().cancellation());
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(error) => {
                 drop(guard);
@@ -274,6 +305,7 @@ where
         }
     };
 
+    let mut stage_ledger_backoff = RetryBackoff::new();
     loop {
         if prepared.queued().cancellation().is_canceled() {
             drop(guard);
@@ -298,14 +330,20 @@ where
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
                 prepared = *error.prepared;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
+                if !stage_ledger_backoff
+                    .sleep_or_exhaust_cancellable(prepared.queued().cancellation())
+                {
+                    drop(guard);
+                    abort_prepared(shared, prepared);
+                    return CaptureRootDisposition::Finished(AttemptExecutionDisposition::Failed);
+                }
+                increment(&shared.counters.publication_retries);
                 record_retained_publication(
                     shared,
                     "journal-stage-ledger",
                     prepared.queued().cancellation(),
                 );
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(error) => {
                 prepared = *error.prepared;
@@ -318,6 +356,7 @@ where
     }
 
     record_queued_phase("journal-commit-begin", prepared.queued());
+    let mut commit_backoff = RetryBackoff::new();
     loop {
         match prepared.commit_staged_journal() {
             Ok(journaled) => {
@@ -329,12 +368,12 @@ where
                 };
             }
             Err(error)
-                if matches!(error.source.as_ref(), PreparedResultJournalError::Io { .. }) =>
+                if matches!(error.source.as_ref(), PreparedResultJournalError::Io { .. })
+                    && commit_backoff.sleep_or_exhaust() =>
             {
                 prepared = *error.prepared;
                 increment(&shared.counters.publication_retries);
                 record_retained_publication(shared, "journal-io", prepared.queued().cancellation());
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(error) => retain_forever(shared, (error.prepared, guard)),
         }
@@ -370,6 +409,7 @@ where
     let Some(config) = &shared.prepared_results else {
         return Some(prepared);
     };
+    let mut backoff = RetryBackoff::new();
     loop {
         if prepared.queued().cancellation().is_canceled() {
             abort_prepared(shared, prepared);
@@ -382,10 +422,11 @@ where
         ) {
             Ok((journaled, _)) => return Some(journaled),
             Err(error) => {
-                if matches!(error.source.as_ref(), PreparedResultJournalError::Io { .. }) {
+                if matches!(error.source.as_ref(), PreparedResultJournalError::Io { .. })
+                    && backoff.sleep_or_exhaust_cancellable(error.prepared.queued().cancellation())
+                {
                     prepared = *error.prepared;
                     increment(&shared.counters.publication_retries);
-                    thread::sleep(WORKER_RETRY_INTERVAL);
                     continue;
                 }
                 match (*error.prepared).into_queued_without_journal() {
@@ -445,6 +486,7 @@ where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut stage_backoff = RetryBackoff::new();
     let mut staged = loop {
         if prepared.queued().cancellation().is_canceled() {
             abort_checkpoint(
@@ -468,9 +510,15 @@ where
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
                 prepared = *error.prepared;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !stage_backoff.sleep_or_exhaust_cancellable(prepared.queued().cancellation()) {
+                    abort_checkpoint(
+                        shared,
+                        CheckpointResultAbortToken::Prepared(Box::new(prepared)),
+                    );
+                    return AttemptExecutionDisposition::Failed;
+                }
+                increment(&shared.counters.publication_retries);
             }
             Err(error) => {
                 drop(executor);
@@ -480,6 +528,7 @@ where
         }
     };
 
+    let mut publish_backoff = RetryBackoff::new();
     let mut published = loop {
         if staged.queued().cancellation().is_canceled() {
             abort_checkpoint(shared, CheckpointResultAbortToken::Staged(staged));
@@ -487,10 +536,13 @@ where
         }
         match publish_staged_checkpoint_result(&shared.checkpoints, *staged) {
             Ok(published) => break Box::new(published),
-            Err(error) if error.source.is_retryable() => {
+            Err(error)
+                if error.source.is_retryable()
+                    && publish_backoff
+                        .sleep_or_exhaust_cancellable(error.staged.queued().cancellation()) =>
+            {
                 staged = error.staged;
                 increment(&shared.counters.publication_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(error) => {
                 abort_checkpoint(shared, CheckpointResultAbortToken::Staged(error.staged));
@@ -499,6 +551,7 @@ where
         }
     };
 
+    let mut reconcile_backoff = RetryBackoff::new();
     loop {
         if published.queued().cancellation().is_canceled() {
             abort_checkpoint(shared, CheckpointResultAbortToken::Published(published));
@@ -524,9 +577,14 @@ where
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
                 published = error.published;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !reconcile_backoff
+                    .sleep_or_exhaust_cancellable(published.queued().cancellation())
+                {
+                    abort_checkpoint(shared, CheckpointResultAbortToken::Published(published));
+                    return AttemptExecutionDisposition::Failed;
+                }
+                increment(&shared.counters.publication_retries);
             }
             Err(error) => {
                 drop(executor);
@@ -564,6 +622,7 @@ fn enqueue_paused_checkpoint_promotion<L, V>(
     if shared.promotion_worker_count == 0 {
         return;
     }
+    let mut backoff = RetryBackoff::new();
     loop {
         if shared.state.load(Ordering::Acquire) != POOL_RUNNING {
             return;
@@ -591,9 +650,12 @@ fn enqueue_paused_checkpoint_promotion<L, V>(
             }
             Ok(None) => return,
             Err(error) if supervisor_error_is_retryable(&error) => {
-                increment(&shared.counters.promotion_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    increment(&shared.counters.promotion_failures);
+                    return;
+                }
+                increment(&shared.counters.promotion_retries);
             }
             Err(_) => {
                 increment(&shared.counters.promotion_failures);
@@ -609,6 +671,7 @@ where
     V: AttemptAdmissionValidator,
 {
     let native_retirement = token.native_retirement();
+    let mut backoff = RetryBackoff::new();
     loop {
         let mut executor = lock_or_retain(shared, &token);
         match abort_checkpoint_result(executor.supervisor_mut(), token) {
@@ -621,9 +684,11 @@ where
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
                 token = error.token;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    retain_forever(shared, token);
+                }
+                increment(&shared.counters.publication_retries);
             }
             Err(error) => {
                 drop(executor);
@@ -643,12 +708,12 @@ pub(super) fn retire_native_checkpoint_source<L, V>(
     let Some(retirement) = retirement else {
         return;
     };
+    let mut backoff = RetryBackoff::new();
     loop {
         match retire_production_exact_checkpoint_catalog(&retirement) {
             Ok(_) => return,
-            Err(error) if error.is_retryable() => {
+            Err(error) if error.is_retryable() && backoff.sleep_or_exhaust() => {
                 increment(&shared.counters.publication_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(_) => retain_forever(shared, retirement),
         }

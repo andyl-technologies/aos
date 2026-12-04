@@ -20,6 +20,7 @@ where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         if prepared.queued().cancellation().is_canceled() {
             abort_prepared(shared, prepared);
@@ -38,14 +39,17 @@ where
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
                 prepared = *error.prepared;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
+                if !backoff.sleep_or_exhaust_cancellable(prepared.queued().cancellation()) {
+                    abort_prepared(shared, prepared);
+                    return StageDisposition::Finished(AttemptExecutionDisposition::Failed);
+                }
+                increment(&shared.counters.publication_retries);
                 record_retained_publication(
                     shared,
                     "stage-ledger",
                     prepared.queued().cancellation(),
                 );
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(error) => {
                 prepared = *error.prepared;
@@ -66,6 +70,7 @@ where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         if staged.queued().cancellation().is_canceled() {
             abort_staged(shared, staged);
@@ -82,13 +87,16 @@ where
                 if error.source.executor_rejection() == ExecutorRejection::UnavailableInput =>
             {
                 staged = error.staged;
+                if !backoff.sleep_or_exhaust_cancellable(staged.queued().cancellation()) {
+                    abort_staged(shared, staged);
+                    return PublishDisposition::Finished(AttemptExecutionDisposition::Failed);
+                }
                 increment(&shared.counters.publication_retries);
                 record_retained_publication(
                     shared,
                     "publish-unavailable-input",
                     staged.queued().cancellation(),
                 );
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(error) => {
                 abort_staged(shared, error.staged);
@@ -106,6 +114,7 @@ where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         if published.queued().cancellation().is_canceled() {
             abort_published(shared, published);
@@ -122,14 +131,17 @@ where
                 source,
             }) if supervisor_error_is_retryable(&source) => {
                 published = *next;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
+                if !backoff.sleep_or_exhaust_cancellable(published.queued().cancellation()) {
+                    abort_published(shared, published);
+                    return AttemptExecutionDisposition::Failed;
+                }
+                increment(&shared.counters.publication_retries);
                 record_retained_publication(
                     shared,
                     "append-ledger",
                     published.queued().cancellation(),
                 );
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(AttemptWorkerReconcileError::CompletionPending {
                 published: next, ..
@@ -144,14 +156,16 @@ where
                 source,
             }) if matches!(source.as_ref(), PreparedResultJournalError::Io { .. }) => {
                 published = *next;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
+                if !backoff.sleep_or_exhaust_cancellable(published.queued().cancellation()) {
+                    retain_forever(shared, published);
+                }
+                increment(&shared.counters.publication_retries);
                 record_retained_publication(
                     shared,
                     "append-ledger",
                     published.queued().cancellation(),
                 );
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(AttemptWorkerReconcileError::JournalCleanupPending {
                 published: next, ..
@@ -176,6 +190,7 @@ pub(super) fn reconcile_worker_failure<L, V, W>(
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         let mut executor = lock_or_retain(shared, &queued);
         match reconcile_attempt_failure(executor.supervisor_mut(), queued, failure) {
@@ -199,9 +214,11 @@ pub(super) fn reconcile_worker_failure<L, V, W>(
             }) if supervisor_error_is_retryable(&source) => {
                 queued = *next;
                 failure = next_failure;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    retain_forever(shared, (queued, failure));
+                }
+                increment(&shared.counters.publication_retries);
             }
             Err(AttemptWorkerReconcileError::FailurePending {
                 queued: next,
@@ -229,6 +246,7 @@ pub(super) fn abort_prepared<L, V>(
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         let mut executor = lock_or_retain(shared, &prepared);
         match abort_prepared_attempt_result(executor.supervisor_mut(), prepared) {
@@ -240,9 +258,11 @@ pub(super) fn abort_prepared<L, V>(
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
                 prepared = *error.prepared;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    retain_forever(shared, prepared);
+                }
+                increment(&shared.counters.publication_retries);
             }
             Err(error) => {
                 drop(executor);
@@ -257,6 +277,7 @@ where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         let mut executor = lock_or_retain(shared, &staged);
         match abort_staged_attempt_result(executor.supervisor_mut(), staged) {
@@ -268,9 +289,11 @@ where
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
                 staged = error.staged;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    retain_forever(shared, staged);
+                }
+                increment(&shared.counters.publication_retries);
             }
             Err(error) => {
                 drop(executor);
@@ -285,6 +308,7 @@ where
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         let mut executor = lock_or_retain(shared, &published);
         match abort_published_attempt_result(executor.supervisor_mut(), published) {
@@ -296,9 +320,11 @@ where
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
                 published = *error.published;
-                increment(&shared.counters.publication_retries);
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    retain_forever(shared, published);
+                }
+                increment(&shared.counters.publication_retries);
             }
             Err(error) => {
                 drop(executor);
@@ -362,12 +388,12 @@ where
     V: AttemptAdmissionValidator,
     T: PreparedJournalCleanup,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         match token.remove_prepared_journal() {
             Ok(()) => return,
-            Err(PreparedResultJournalError::Io { .. }) => {
+            Err(PreparedResultJournalError::Io { .. }) if backoff.sleep_or_exhaust() => {
                 increment(&shared.counters.publication_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(_) => retain_forever(shared, token),
         }
@@ -382,6 +408,7 @@ pub(super) fn reconcile_panicked_worker<L, V>(
     L: AssignmentLedger,
     V: AttemptAdmissionValidator,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         let mut executor = match shared.executor.lock() {
             Ok(executor) => executor,
@@ -398,7 +425,9 @@ pub(super) fn reconcile_panicked_worker<L, V>(
             Ok(_) => return,
             Err(error) if supervisor_error_is_retryable(&error) => {
                 drop(executor);
-                thread::sleep(WORKER_RETRY_INTERVAL);
+                if !backoff.sleep_or_exhaust() {
+                    retain_forever(shared, (key, execution));
+                }
             }
             Err(_) => {
                 drop(executor);
@@ -452,13 +481,20 @@ pub(super) fn reconcile_worker_execution<L, V, W>(
     V: AttemptAdmissionValidator,
     W: LocalAttemptWorker,
 {
+    let mut backoff = RetryBackoff::new();
     loop {
         match worker.reconcile_execution(disposition) {
             Ok(AttemptExecutionReconciliationStep::Complete) => return,
-            Ok(AttemptExecutionReconciliationStep::Progressed) => thread::yield_now(),
+            Ok(AttemptExecutionReconciliationStep::Progressed) => {
+                backoff.reset();
+                thread::yield_now();
+            }
             Err(AttemptWorkerFailure::Retryable(_)) => {
+                if !backoff.sleep_or_exhaust() {
+                    shared.poison();
+                    return;
+                }
                 increment(&shared.counters.publication_retries);
-                thread::sleep(WORKER_RETRY_INTERVAL);
             }
             Err(AttemptWorkerFailure::Canceled(_) | AttemptWorkerFailure::Terminal(_)) => {
                 shared.poison();

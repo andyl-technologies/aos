@@ -12,12 +12,15 @@
 //! startup retires ephemeral native namespaces.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crucible_campaign::{DaemonEpoch, ExecutionId};
 use crucible_qemu_host::{QemuProcessIdentity, quarantine_orphaned_qemu_process};
+use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 use super::PACKAGED_NATIVE_NAMESPACES;
@@ -27,10 +30,14 @@ pub const PACKAGED_AUTHORITY_JOURNAL_NAMESPACE: &str = "campaign-run-authority";
 
 const AUTHORITY_RECORD_MAGIC: &[u8] = b"crucible.executor.run-authority-record.v1\0";
 const AUTHORITY_RECORD_CHECKSUM_DOMAIN: &str = "crucible.executor.run-authority-record.v1";
+const LEGACY_RUN_ID_DOMAIN: &str = "crucible.executor.legacy-run-authority-id.v1";
 const AUTHORITY_RECORD_EXTENSION: &str = "authority";
+const AUTHORITY_STAGING_SUFFIX: &str = ".authority.next";
 const MAX_AUTHORITY_RECORD_BYTES: u64 = 256 * 1024;
 const MAX_AUTHORITY_RECORDS: usize = 65_536;
 const ORPHAN_PROCESS_QUARANTINE_TIMEOUT: Duration = Duration::from_millis(500);
+
+static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Lifecycle state of one durable run-authority ownership record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,16 +210,26 @@ impl RunAuthorityJournal {
         validate_run_id(&record.run_id)?;
         let encoded = encode_authority_record(record)?;
         let final_path = self.record_path(&record.run_id);
+        let pid = std::process::id();
+        let seq = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let staging_path = self.root.join(format!(
-            ".{}.{AUTHORITY_RECORD_EXTENSION}.next",
+            ".{}.{pid}.{seq}{AUTHORITY_STAGING_SUFFIX}",
             record.run_id
         ));
-        let mut file =
-            File::create(&staging_path).map_err(|source| RunAuthorityJournalError::Io {
-                operation: "create staging",
-                path: staging_path.clone(),
-                source,
-            })?;
+
+        let staging_fd = rustix::fs::open(
+            &staging_path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|source| RunAuthorityJournalError::Io {
+            operation: "create staging",
+            path: staging_path.clone(),
+            source: source.into(),
+        })?;
+        let mut staging_guard = StagingFileGuard::new(staging_path.clone());
+        let mut file = File::from(staging_fd);
+
         file.write_all(&encoded)
             .and_then(|()| file.sync_all())
             .map_err(|source| RunAuthorityJournalError::Io {
@@ -226,6 +243,7 @@ impl RunAuthorityJournal {
             path: final_path,
             source,
         })?;
+        staging_guard.disarm();
         sync_directory(&self.root)
     }
 
@@ -270,6 +288,9 @@ impl RunAuthorityJournal {
 
     /// Loads every committed ownership record in deterministic sorted order.
     ///
+    /// Dotfiles (including in-flight `.authority.next` staging files) are
+    /// ignored and never deleted during reads so concurrent writers remain safe.
+    ///
     /// # Errors
     ///
     /// Returns [`RunAuthorityJournalError`] if directory enumeration fails,
@@ -292,8 +313,6 @@ impl RunAuthorityJournal {
                 continue;
             };
             if name.starts_with('.') {
-                // Clean up leftover staging files from an interrupted commit.
-                let _ = fs::remove_file(&path);
                 continue;
             }
             if path.extension().and_then(|ext| ext.to_str()) != Some(AUTHORITY_RECORD_EXTENSION) {
@@ -309,35 +328,118 @@ impl RunAuthorityJournal {
         paths.sort();
         let mut records = Vec::with_capacity(paths.len());
         for path in paths {
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|source| RunAuthorityJournalError::Io {
-                    operation: "inspect record",
-                    path: path.clone(),
-                    source,
-                })?;
-            if !metadata.file_type().is_file() {
-                return Err(RunAuthorityJournalError::InvalidPath { path });
-            }
-            if metadata.len() > MAX_AUTHORITY_RECORD_BYTES {
-                return Err(RunAuthorityJournalError::CorruptRecord {
-                    path,
-                    reason: "record-exceeds-maximum-bytes",
-                });
-            }
-            let bytes = fs::read(&path).map_err(|source| RunAuthorityJournalError::Io {
-                operation: "read record",
-                path: path.clone(),
-                source,
-            })?;
+            let bytes = read_bounded_regular_file(&path)?;
             records.push(decode_authority_record(&path, &bytes)?);
         }
         Ok(records)
+    }
+
+    /// Removes leftover `.authority.next` staging files during exclusive
+    /// startup recovery before concurrent writers are active.
+    fn cleanup_stale_staging_files(&self) -> Result<(), RunAuthorityJournalError> {
+        let entries = fs::read_dir(&self.root).map_err(|source| RunAuthorityJournalError::Io {
+            operation: "read directory",
+            path: self.root.clone(),
+            source,
+        })?;
+        let mut removed_any = false;
+        for entry in entries {
+            let entry = entry.map_err(|source| RunAuthorityJournalError::Io {
+                operation: "read directory entry",
+                path: self.root.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') && name.ends_with(AUTHORITY_STAGING_SUFFIX) {
+                let _ = fs::remove_file(&path);
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            sync_directory(&self.root)?;
+        }
+        Ok(())
     }
 
     fn record_path(&self, run_id: &str) -> PathBuf {
         self.root
             .join(format!("{run_id}.{AUTHORITY_RECORD_EXTENSION}"))
     }
+}
+
+struct StagingFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingFileGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, RunAuthorityJournalError> {
+    let fd = match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(RunAuthorityJournalError::InvalidPath {
+                path: path.to_path_buf(),
+            });
+        }
+        Err(source) => {
+            return Err(RunAuthorityJournalError::Io {
+                operation: "open record",
+                path: path.to_path_buf(),
+                source: source.into(),
+            });
+        }
+    };
+    let file = File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|source| RunAuthorityJournalError::Io {
+            operation: "inspect record",
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if !metadata.file_type().is_file() {
+        return Err(RunAuthorityJournalError::InvalidPath {
+            path: path.to_path_buf(),
+        });
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_AUTHORITY_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| RunAuthorityJournalError::Io {
+            operation: "read record",
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_AUTHORITY_RECORD_BYTES {
+        return Err(RunAuthorityJournalError::CorruptRecord {
+            path: path.to_path_buf(),
+            reason: "record-exceeds-maximum-bytes",
+        });
+    }
+    Ok(bytes)
 }
 
 /// Host reclamation operations invoked in reverse dependency order during startup.
@@ -416,14 +518,23 @@ pub fn reconcile_packaged_run_authority<R: RunAuthorityReconciler>(
 ) -> Result<RunAuthorityReconciliationReport, RunAuthorityJournalError> {
     let journal =
         RunAuthorityJournal::open(run_state_root.join(PACKAGED_AUTHORITY_JOURNAL_NAMESPACE))?;
+    journal.cleanup_stale_staging_files()?;
+    let existing_records = journal.load_all()?;
     let mut report = RunAuthorityReconciliationReport::default();
 
     // Recover any legacy `run-state.json` files inside soon-to-be-retired
-    // native namespaces before retirement removes them.
-    reconcile_legacy_native_run_states(run_state_root, reconciler, &mut report);
+    // native namespaces before retirement removes them. Any failed legacy reap
+    // is durably persisted as a Quarantined journal record so it survives
+    // namespace retirement and is retried on the next startup.
+    reconcile_legacy_native_run_states(
+        run_state_root,
+        current_epoch,
+        &journal,
+        reconciler,
+        &mut report,
+    )?;
 
-    let records = journal.load_all()?;
-    for record in records {
+    for record in existing_records {
         if record.belongs_to_epoch(current_epoch) {
             continue;
         }
@@ -479,9 +590,17 @@ struct LegacyRunManifestSummary {
 
 fn reconcile_legacy_native_run_states<R: RunAuthorityReconciler>(
     run_state_root: &Path,
+    current_epoch: DaemonEpoch,
+    journal: &RunAuthorityJournal,
     reconciler: &mut R,
     report: &mut RunAuthorityReconciliationReport,
-) {
+) -> Result<(), RunAuthorityJournalError> {
+    let legacy_epoch = if current_epoch.as_bytes() == [0_u8; 16] {
+        [0xFF_u8; 16]
+    } else {
+        [0_u8; 16]
+    };
+
     for namespace in PACKAGED_NATIVE_NAMESPACES {
         let root = run_state_root.join(namespace);
         let mut stack = vec![root];
@@ -507,25 +626,59 @@ fn reconcile_legacy_native_run_states<R: RunAuthorityReconciler>(
                     stack.push(path);
                 } else if metadata.file_type().is_file()
                     && path.file_name().and_then(|name| name.to_str()) == Some("run-state.json")
-                    && metadata.len() <= MAX_AUTHORITY_RECORD_BYTES
-                    && let Ok(bytes) = fs::read(&path)
+                    && let Ok(bytes) = read_bounded_regular_file(&path)
                     && let Ok(summary) = serde_json::from_slice::<LegacyRunStateSummary>(&bytes)
                 {
                     report.recovered_legacy_run_states += 1;
+                    let mut failed_processes = Vec::new();
+                    let mut failures = Vec::new();
                     for process in summary
                         .manifest
                         .processes
                         .values()
                         .chain(summary.manifest.staged_processes.values())
                     {
-                        if reconciler.reap_process(process).is_ok() {
-                            report.reaped_processes += 1;
+                        match reconciler.reap_process(process) {
+                            Ok(()) => report.reaped_processes += 1,
+                            Err(reason) => {
+                                failed_processes.push(process.clone());
+                                failures.push(reason);
+                            }
                         }
+                    }
+                    if !failed_processes.is_empty() {
+                        let quarantined = RunAuthorityRecord {
+                            run_id: legacy_quarantine_run_id(&path),
+                            daemon_epoch: legacy_epoch,
+                            attempt_id: Some(path.display().to_string()),
+                            execution: None,
+                            cgroup_path: None,
+                            workspace_path: None,
+                            processes: failed_processes,
+                            state: RunAuthorityState::Quarantined {
+                                reason: failures.join("; "),
+                            },
+                        };
+                        journal.record_live(&quarantined)?;
+                        report.quarantined_records += 1;
                     }
                 }
             }
         }
     }
+    Ok(())
+}
+
+fn legacy_quarantine_run_id(path: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = blake3::derive_key(LEGACY_RUN_ID_DOMAIN, path.as_os_str().as_bytes());
+    let mut run_id = String::with_capacity("legacy-".len() + 32);
+    run_id.push_str("legacy-");
+    for byte in &digest[..16] {
+        run_id.push(HEX[(byte >> 4) as usize] as char);
+        run_id.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    run_id
 }
 
 fn validate_run_id(run_id: &str) -> Result<(), RunAuthorityJournalError> {
@@ -629,6 +782,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingReconciler {
         events: Vec<String>,
+        fail_process: bool,
         fail_cgroup: bool,
         run_state_dir_to_verify_present: Option<PathBuf>,
     }
@@ -642,6 +796,9 @@ mod tests {
                 );
             }
             self.events.push(format!("process:{}", identity.process_id));
+            if self.fail_process {
+                return Err(format!("process {} still alive", identity.process_id));
+            }
             Ok(())
         }
 
@@ -748,6 +905,7 @@ mod tests {
 
         let mut reconciler = RecordingReconciler {
             events: Vec::new(),
+            fail_process: false,
             fail_cgroup: false,
             run_state_dir_to_verify_present: Some(legacy_dir.clone()),
         };
@@ -805,6 +963,7 @@ mod tests {
 
         let mut failing = RecordingReconciler {
             events: Vec::new(),
+            fail_process: false,
             fail_cgroup: true,
             run_state_dir_to_verify_present: None,
         };
@@ -828,5 +987,131 @@ mod tests {
         assert_eq!(second_report.reconciled_records, 1);
         assert_eq!(second_report.quarantined_records, 0);
         assert!(journal.load_all().expect("empty after reap").is_empty());
+    }
+
+    #[test]
+    fn load_all_preserves_in_flight_staging_files_and_rejects_symlinks_and_oversized_records() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let journal_root = tempdir.path().join("authority");
+        let journal = RunAuthorityJournal::open(&journal_root).expect("open");
+        let epoch = DaemonEpoch::from_bytes([0x51; 16]).expect("epoch");
+        let record = RunAuthorityRecord::active(
+            "run-live",
+            epoch,
+            None,
+            None,
+            None,
+            None,
+            vec![sample_process(4444)],
+        );
+        journal.record_live(&record).expect("record live");
+
+        // Simulate a concurrent writer's in-flight staging file.
+        let staging = journal_root.join(".run-concurrent.12345.0.authority.next");
+        fs::write(&staging, b"in-flight-staging").expect("write staging");
+
+        let loaded = journal.load_all().expect("load while staging active");
+        assert_eq!(loaded, vec![record]);
+        assert!(
+            staging.exists(),
+            "load_all must never delete concurrent staging dotfiles"
+        );
+
+        // Oversized record is rejected via bounded `.take()` read.
+        let oversized = journal_root.join("run-oversized.authority");
+        let big = vec![b'x'; (MAX_AUTHORITY_RECORD_BYTES as usize) + 16];
+        fs::write(&oversized, big).expect("write oversized");
+        assert!(matches!(
+            journal.load_all(),
+            Err(RunAuthorityJournalError::CorruptRecord {
+                reason: "record-exceeds-maximum-bytes",
+                ..
+            })
+        ));
+        fs::remove_file(&oversized).expect("remove oversized");
+
+        // Symlink record is rejected by `O_NOFOLLOW`.
+        let symlink_path = journal_root.join("run-symlink.authority");
+        std::os::unix::fs::symlink(journal_root.join("run-live.authority"), &symlink_path)
+            .expect("create symlink");
+        assert!(matches!(
+            journal.load_all(),
+            Err(RunAuthorityJournalError::InvalidPath { .. })
+        ));
+    }
+
+    #[test]
+    fn failed_legacy_reap_quarantines_orphan_process_across_namespace_retirement() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let run_state_root = tempdir.path();
+        let first_epoch = DaemonEpoch::from_bytes([0x61; 16]).expect("first epoch");
+        let second_epoch = DaemonEpoch::from_bytes([0x62; 16]).expect("second epoch");
+
+        let legacy_dir = run_state_root
+            .join("campaign-workers")
+            .join("worker-001")
+            .join("run-0009");
+        fs::create_dir_all(&legacy_dir).expect("create legacy dir");
+        let legacy_json = serde_json::json!({
+            "version": 2,
+            "manifest": {
+                "processes": {
+                    "node-0": {
+                        "process_id": 8888,
+                        "start_time_ticks": 50888,
+                        "executable": "/usr/bin/qemu-system-x86_64"
+                    }
+                },
+                "staged_processes": {}
+            }
+        });
+        fs::write(
+            legacy_dir.join("run-state.json"),
+            serde_json::to_vec(&legacy_json).expect("encode legacy json"),
+        )
+        .expect("write legacy run-state");
+
+        // First startup fails to reap the legacy orphan: must quarantine it in
+        // the durable journal instead of dropping the error before retirement.
+        let mut failing = RecordingReconciler {
+            events: Vec::new(),
+            fail_process: true,
+            fail_cgroup: false,
+            run_state_dir_to_verify_present: Some(legacy_dir.clone()),
+        };
+        let first_report =
+            reconcile_packaged_run_authority(run_state_root, first_epoch, &mut failing)
+                .expect("quarantine failed legacy reap");
+        assert_eq!(first_report.recovered_legacy_run_states, 1);
+        assert_eq!(first_report.reaped_processes, 0);
+        assert_eq!(first_report.quarantined_records, 1);
+
+        let journal =
+            RunAuthorityJournal::open(run_state_root.join(PACKAGED_AUTHORITY_JOURNAL_NAMESPACE))
+                .expect("open journal");
+        let quarantined = journal.load_all().expect("load quarantined legacy record");
+        assert_eq!(quarantined.len(), 1);
+        assert_eq!(quarantined[0].processes.len(), 1);
+        assert_eq!(quarantined[0].processes[0].process_id, 8888);
+        assert!(matches!(
+            quarantined[0].state,
+            RunAuthorityState::Quarantined { ref reason } if reason.contains("8888")
+        ));
+
+        // Retire native namespaces, deleting `run-state.json`.
+        crate::packaged_qemu_executor::reconcile_packaged_native_catalogs(run_state_root)
+            .expect("retire native namespaces");
+        assert!(!legacy_dir.exists());
+
+        // Second startup reaps the quarantined legacy orphan from the durable journal.
+        let mut succeeding = RecordingReconciler::default();
+        let second_report =
+            reconcile_packaged_run_authority(run_state_root, second_epoch, &mut succeeding)
+                .expect("reap quarantined legacy record");
+        assert_eq!(second_report.reconciled_records, 1);
+        assert_eq!(second_report.reaped_processes, 1);
+        assert_eq!(second_report.quarantined_records, 0);
+        assert_eq!(succeeding.events, vec![String::from("process:8888")]);
+        assert!(journal.load_all().expect("journal empty").is_empty());
     }
 }

@@ -9,7 +9,9 @@ pub struct MappedAcceleratorProducerRingMut<'a> {
     /// Fixed producer/consumer direction.
     pub direction: AcceleratorRingDirection,
     pub(super) header: &'a RingHeader,
-    pub(super) entries: &'a mut [AcceleratorEntry],
+    pub(super) entries: NonNull<AcceleratorEntry>,
+    pub(super) capacity: usize,
+    pub(super) _marker: core::marker::PhantomData<&'a mut MappedSetupRegion>,
 }
 
 impl MappedAcceleratorProducerRingMut<'_> {
@@ -19,7 +21,7 @@ impl MappedAcceleratorProducerRingMut<'_> {
     ///
     /// Returns [`SpscRingError`] when the ring geometry or indices are invalid.
     pub fn live_len(&self) -> Result<u64, SpscRingError> {
-        self.header.live_accelerator_len(self.entries)
+        self.header.live_accelerator_len_raw(self.capacity)
     }
 
     /// Enqueues one validated accelerator record.
@@ -28,7 +30,14 @@ impl MappedAcceleratorProducerRingMut<'_> {
     ///
     /// Returns [`SpscRingError`] for invalid geometry, indices, or exhaustion.
     pub fn enqueue(&mut self, entry: AcceleratorEntry) -> Result<(), SpscRingError> {
-        self.header.enqueue_accelerator(self.entries, entry)
+        // SAFETY: `self.entries` and `self.capacity` were validated against the
+        // live `MappedSetupRegion` borrow `'a`, and `&mut self` holds this
+        // process's sole producer role for the ring without creating a
+        // whole-ring `&mut [AcceleratorEntry]` reference over `MAP_SHARED`.
+        unsafe {
+            self.header
+                .enqueue_accelerator_raw(self.entries, self.capacity, entry)
+        }
     }
 }
 
@@ -39,7 +48,9 @@ pub struct MappedAcceleratorConsumerRingMut<'a> {
     /// Fixed producer/consumer direction.
     pub direction: AcceleratorRingDirection,
     pub(super) header: &'a RingHeader,
-    pub(super) entries: &'a mut [AcceleratorEntry],
+    pub(super) entries: NonNull<AcceleratorEntry>,
+    pub(super) capacity: usize,
+    pub(super) _marker: core::marker::PhantomData<&'a mut MappedSetupRegion>,
 }
 
 impl MappedAcceleratorConsumerRingMut<'_> {
@@ -49,7 +60,7 @@ impl MappedAcceleratorConsumerRingMut<'_> {
     ///
     /// Returns [`SpscRingError`] when the ring geometry or indices are invalid.
     pub fn live_len(&self) -> Result<u64, SpscRingError> {
-        self.header.live_accelerator_len(self.entries)
+        self.header.live_accelerator_len_raw(self.capacity)
     }
 
     /// Dequeues and validates one accelerator record.
@@ -58,7 +69,14 @@ impl MappedAcceleratorConsumerRingMut<'_> {
     ///
     /// Returns [`SpscRingError`] for invalid geometry, indices, or records.
     pub fn dequeue(&mut self) -> Result<Option<AcceleratorEntry>, SpscRingError> {
-        self.header.dequeue_accelerator(self.entries)
+        // SAFETY: `self.entries` and `self.capacity` were validated against the
+        // live `MappedSetupRegion` borrow `'a`, and `&mut self` holds this
+        // process's sole consumer role for the ring without creating a
+        // whole-ring slice reference over `MAP_SHARED`.
+        unsafe {
+            self.header
+                .dequeue_accelerator_raw(self.entries, self.capacity)
+        }
     }
 }
 
@@ -102,18 +120,13 @@ impl MappedPluginAcceleratorRingsMut<'_> {
     /// dropped. Callback access must remain serialized by the SPSC contract.
     #[must_use]
     pub unsafe fn detach_for_mapping_lifetime(self) -> DetachedPluginAcceleratorRings {
-        // SAFETY: validated accelerator rings have fixed nonzero capacity.
-        let request_entries = unsafe { NonNull::new_unchecked(self.requests.entries.as_mut_ptr()) };
-        let completion_entries =
-            // SAFETY: the same invariant holds for the completion ring.
-            unsafe { NonNull::new_unchecked(self.completions.entries.as_mut_ptr()) };
         DetachedPluginAcceleratorRings {
             request_header: NonNull::from(self.requests.header),
-            request_entries,
-            request_capacity: self.requests.entries.len(),
+            request_entries: self.requests.entries,
+            request_capacity: self.requests.capacity,
             completion_header: NonNull::from(self.completions.header),
-            completion_entries,
-            completion_capacity: self.completions.entries.len(),
+            completion_entries: self.completions.entries,
+            completion_capacity: self.completions.capacity,
         }
     }
 }
@@ -154,12 +167,15 @@ impl DetachedPluginAcceleratorRings {
     ///
     /// Returns [`SpscRingError`] for malformed indices, records, or exhaustion.
     pub fn enqueue_request(&mut self, entry: AcceleratorEntry) -> Result<(), SpscRingError> {
-        // SAFETY: the detach contract retains the unique producer range.
-        let entries = unsafe {
-            core::slice::from_raw_parts_mut(self.request_entries.as_ptr(), self.request_capacity)
-        };
-        // SAFETY: the mapping retains this validated header.
-        unsafe { self.request_header.as_ref() }.enqueue_accelerator(entries, entry)
+        // SAFETY: the detach contract retains the mapping, valid aligned entry
+        // storage, and this process's unique producer role for the request ring.
+        unsafe {
+            self.request_header.as_ref().enqueue_accelerator_raw(
+                self.request_entries,
+                self.request_capacity,
+                entry,
+            )
+        }
     }
 
     /// Dequeues one validated completion from the host adapter.
@@ -168,15 +184,13 @@ impl DetachedPluginAcceleratorRings {
     ///
     /// Returns [`SpscRingError`] for malformed indices or record bytes.
     pub fn dequeue_completion(&mut self) -> Result<Option<AcceleratorEntry>, SpscRingError> {
-        // SAFETY: the detach contract retains the unique consumer range.
-        let entries = unsafe {
-            core::slice::from_raw_parts_mut(
-                self.completion_entries.as_ptr(),
-                self.completion_capacity,
-            )
-        };
-        // SAFETY: the mapping retains this validated header.
-        unsafe { self.completion_header.as_ref() }.dequeue_accelerator(entries)
+        // SAFETY: the detach contract retains the mapping, valid aligned entry
+        // storage, and this process's unique consumer role for the completion ring.
+        unsafe {
+            self.completion_header
+                .as_ref()
+                .dequeue_accelerator_raw(self.completion_entries, self.completion_capacity)
+        }
     }
 }
 
@@ -244,12 +258,16 @@ impl SetupRegionBackingIdentity {
     }
 }
 
-pub(super) type AcceleratorRingPairMut<'a> = (
-    &'a RingHeader,
-    &'a mut [AcceleratorEntry],
-    &'a RingHeader,
-    &'a mut [AcceleratorEntry],
-);
+pub(super) struct AcceleratorRawRing<'a> {
+    pub(super) header: &'a RingHeader,
+    pub(super) entries: NonNull<AcceleratorEntry>,
+    pub(super) capacity: usize,
+}
+
+pub(super) struct AcceleratorRingPairMut<'a> {
+    pub(super) request: AcceleratorRawRing<'a>,
+    pub(super) completion: AcceleratorRawRing<'a>,
+}
 
 /// A mutable view of one mapped directed ring.
 pub struct MappedDirectedRingMut<'a> {
@@ -357,7 +375,9 @@ pub struct MappedGuestIntrospectionProducerRingMut<'a> {
     pub(super) vm_slot: u32,
     pub(super) direction: GuestIntrospectionRingDirection,
     pub(super) header: &'a RingHeader,
-    pub(super) entries: &'a mut [GuestIntrospectionEntry],
+    pub(super) entries: NonNull<GuestIntrospectionEntry>,
+    pub(super) capacity: usize,
+    pub(super) _marker: core::marker::PhantomData<&'a mut MappedSetupRegion>,
 }
 
 impl MappedGuestIntrospectionProducerRingMut<'_> {
@@ -380,7 +400,14 @@ impl MappedGuestIntrospectionProducerRingMut<'_> {
     /// Returns [`SpscRingError`] when the ring geometry or indices are invalid
     /// or the bounded queue is full.
     pub fn enqueue(&mut self, entry: GuestIntrospectionEntry) -> Result<(), SpscRingError> {
-        self.header.enqueue_guest_introspection(self.entries, entry)
+        // SAFETY: `self.entries` and `self.capacity` were validated against the
+        // live `MappedSetupRegion` borrow `'a`, and `&mut self` holds this
+        // process's sole producer role without forming a whole-ring slice over
+        // `MAP_SHARED` memory.
+        unsafe {
+            self.header
+                .enqueue_guest_introspection_raw(self.entries, self.capacity, entry)
+        }
     }
 }
 
@@ -389,7 +416,9 @@ pub struct MappedGuestIntrospectionConsumerRingMut<'a> {
     pub(super) vm_slot: u32,
     pub(super) direction: GuestIntrospectionRingDirection,
     pub(super) header: &'a RingHeader,
-    pub(super) entries: &'a mut [GuestIntrospectionEntry],
+    pub(super) entries: NonNull<GuestIntrospectionEntry>,
+    pub(super) capacity: usize,
+    pub(super) _marker: core::marker::PhantomData<&'a mut MappedSetupRegion>,
 }
 
 impl MappedGuestIntrospectionConsumerRingMut<'_> {
@@ -412,7 +441,14 @@ impl MappedGuestIntrospectionConsumerRingMut<'_> {
     /// Returns [`SpscRingError`] when the ring geometry or indices are invalid
     /// or the next untrusted cross-process entry is malformed.
     pub fn dequeue(&mut self) -> Result<Option<GuestIntrospectionEntry>, SpscRingError> {
-        self.header.dequeue_guest_introspection(self.entries)
+        // SAFETY: `self.entries` and `self.capacity` were validated against the
+        // live `MappedSetupRegion` borrow `'a`, and `&mut self` holds this
+        // process's sole consumer role without forming a whole-ring slice over
+        // `MAP_SHARED` memory.
+        unsafe {
+            self.header
+                .dequeue_guest_introspection_raw(self.entries, self.capacity)
+        }
     }
 }
 
@@ -458,20 +494,13 @@ impl MappedPluginGuestIntrospectionRingsMut<'_> {
     /// serialized according to the SPSC role contract.
     #[must_use]
     pub unsafe fn detach_for_mapping_lifetime(self) -> DetachedPluginGuestIntrospectionRings {
-        let request_entries = self.requests.entries.as_mut_ptr();
-        let response_entries = self.responses.entries.as_mut_ptr();
-        // SAFETY: validated guest-introspection queues have fixed nonzero
-        // capacity, so each slice supplies a non-null first-entry address.
-        let request_entries = unsafe { NonNull::new_unchecked(request_entries) };
-        // SAFETY: same invariant as the request queue above.
-        let response_entries = unsafe { NonNull::new_unchecked(response_entries) };
         DetachedPluginGuestIntrospectionRings {
             request_header: NonNull::from(self.requests.header),
-            request_entries,
-            request_capacity: self.requests.entries.len(),
+            request_entries: self.requests.entries,
+            request_capacity: self.requests.capacity,
             response_header: NonNull::from(self.responses.header),
-            response_entries,
-            response_capacity: self.responses.entries.len(),
+            response_entries: self.responses.entries,
+            response_capacity: self.responses.capacity,
         }
     }
 }
@@ -484,13 +513,13 @@ impl DetachedPluginGuestIntrospectionRings {
     /// Returns [`SpscRingError`] when ring indices or the next shared entry are
     /// malformed.
     pub fn peek_request(&mut self) -> Result<Option<GuestIntrospectionEntry>, SpscRingError> {
-        // SAFETY: the detach contract retains the mapping and unique plugin
-        // role for this exact entry range while the handle is live.
-        let entries = unsafe {
-            core::slice::from_raw_parts_mut(self.request_entries.as_ptr(), self.request_capacity)
-        };
-        // SAFETY: the same detach contract retains the shared header.
-        unsafe { self.request_header.as_ref() }.peek_guest_introspection(entries)
+        // SAFETY: the detach contract retains the mapping, valid aligned entry
+        // storage, and this process's unique consumer role for the request ring.
+        unsafe {
+            self.request_header
+                .as_ref()
+                .peek_guest_introspection_raw(self.request_entries, self.request_capacity)
+        }
     }
 
     /// Commits a previously peeked host request after guest delivery succeeds.
@@ -500,14 +529,15 @@ impl DetachedPluginGuestIntrospectionRings {
     /// Returns [`SpscRingError`] when the queue changed or its next entry does
     /// not have `expected_sequence`.
     pub fn commit_request(&mut self, expected_sequence: u64) -> Result<(), SpscRingError> {
-        // SAFETY: the detach contract retains the mapping and unique plugin
-        // role for this exact entry range while the handle is live.
-        let entries = unsafe {
-            core::slice::from_raw_parts_mut(self.request_entries.as_ptr(), self.request_capacity)
-        };
-        // SAFETY: the same detach contract retains the shared header.
-        unsafe { self.request_header.as_ref() }
-            .commit_guest_introspection(entries, expected_sequence)
+        // SAFETY: the detach contract retains the mapping, valid aligned entry
+        // storage, and this process's unique consumer role for the request ring.
+        unsafe {
+            self.request_header.as_ref().commit_guest_introspection_raw(
+                self.request_entries,
+                self.request_capacity,
+                expected_sequence,
+            )
+        }
     }
 
     /// Enqueues one validated guest response for the host consumer.
@@ -520,19 +550,24 @@ impl DetachedPluginGuestIntrospectionRings {
         &mut self,
         entry: GuestIntrospectionEntry,
     ) -> Result<(), SpscRingError> {
-        // SAFETY: the detach contract retains the mapping and unique plugin
-        // role for this exact entry range while the handle is live.
-        let entries = unsafe {
-            core::slice::from_raw_parts_mut(self.response_entries.as_ptr(), self.response_capacity)
-        };
-        // SAFETY: the same detach contract retains the shared header.
-        unsafe { self.response_header.as_ref() }.enqueue_guest_introspection(entries, entry)
+        // SAFETY: the detach contract retains the mapping, valid aligned entry
+        // storage, and this process's unique producer role for the response ring.
+        unsafe {
+            self.response_header
+                .as_ref()
+                .enqueue_guest_introspection_raw(
+                    self.response_entries,
+                    self.response_capacity,
+                    entry,
+                )
+        }
     }
 }
 
 pub(super) struct GuestIntrospectionRawRingMut<'a> {
     pub(super) header: &'a RingHeader,
-    pub(super) entries: &'a mut [GuestIntrospectionEntry],
+    pub(super) entries: NonNull<GuestIntrospectionEntry>,
+    pub(super) capacity: usize,
 }
 
 pub(super) struct GuestIntrospectionRingPairMut<'a> {
