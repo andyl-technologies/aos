@@ -1,0 +1,19 @@
+{
+ "steps": [
+  {
+   "op": "subscribe",
+   "webhook": "hook-1"
+  },
+  {
+   "op": "commit",
+   "discipline": "derived",
+   "wellFormed": true
+  },
+  {
+   "op": "read"
+  },
+  {
+   "op": "read"
+  }
+ ]
+}

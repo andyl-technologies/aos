@@ -1,0 +1,17 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "sealed", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "generationReused", "accepted": false}],
+ "registry_publication_manifest_sessions":
+ {"state": "sealed",
+  "required_placements": [1, 2],
+  "next_chunk_index": 1,
+  "manifest": [11],
+  "lease_token": 1,
+  "lease_expires_at": 900,
+  "chunks": [11]},
+ "epochs_issued": 1}

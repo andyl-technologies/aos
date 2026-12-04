@@ -1,0 +1,5 @@
+{"specified": {"action": "deleteAll"},
+ "deadlines": {"terminal": 286400, "abort": 286400, "abandoned": 87400},
+ "deadline": 200000,
+ "current": {"action": "deleteAll"},
+ "admissible": true}

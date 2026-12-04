@@ -1,0 +1,23 @@
+{
+ "steps": [
+  {
+   "op": "discard",
+   "now": 10
+  },
+  {
+   "op": "edit",
+   "now": 11
+  },
+  {
+   "op": "writePointers"
+  },
+  {
+   "op": "prune",
+   "now": 20
+  },
+  {
+   "op": "prune",
+   "now": 604810
+  }
+ ]
+}

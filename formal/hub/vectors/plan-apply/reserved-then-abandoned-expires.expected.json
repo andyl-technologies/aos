@@ -1,0 +1,20 @@
+{"topology_plans":
+ [{"state": "expired",
+   "result": null,
+   "request_idempotency_key": "req-1",
+   "plan_id": 0,
+   "finished_at": 900,
+   "expires_at": 900,
+   "confirmation_hash": 16926290175294579250,
+   "apply_idempotency_key": null,
+   "actor_incarnation": 0,
+   "actor_id": "alice"}],
+ "steps":
+ [{"plan_id": 0, "accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "notTerminal", "accepted": false},
+  {"accepted": true},
+  {"reason": "planExpired", "accepted": false}],
+ "resources": [{"value": null, "resource_version": null, "key": "route/a"}],
+ "effects": []}

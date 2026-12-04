@@ -1,0 +1,59 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "id": "root",
+   "payload": "p",
+   "needs": []
+  },
+  {
+   "op": "deliver",
+   "id": "root",
+   "worker": "c1",
+   "now": 10
+  },
+  {
+   "op": "finish",
+   "id": "root",
+   "claim": 1,
+   "result": "ok",
+   "now": 20,
+   "children": [
+    {
+     "id": "k",
+     "payload": "x"
+    },
+    {
+     "id": "k",
+     "payload": "y"
+    }
+   ]
+  },
+  {
+   "op": "finish",
+   "id": "root",
+   "claim": 1,
+   "result": "ok",
+   "now": 20,
+   "children": [
+    {
+     "id": "root",
+     "payload": "x"
+    }
+   ]
+  },
+  {
+   "op": "finish",
+   "id": "root",
+   "claim": 1,
+   "result": "ok",
+   "now": 20,
+   "children": [
+    {
+     "id": "k",
+     "payload": "x"
+    }
+   ]
+  }
+ ]
+}

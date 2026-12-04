@@ -1,0 +1,18 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "otherPlan", "accepted": false},
+  {"accepted": true}],
+ "observed": [{"value": "h-a", "key": "a"}],
+ "issued": null,
+ "cursor": 1,
+ "current":
+ {"snapshot": 9,
+  "placementVersion": 2,
+  "placement": "pl-1",
+  "job": 1,
+  "bindingVersion": 4,
+  "binding": "bind-1",
+  "authority": 1},
+ "complete": false,
+ "commits": [1]}

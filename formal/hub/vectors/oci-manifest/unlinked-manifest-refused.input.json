@@ -1,0 +1,32 @@
+{
+ "steps": [
+  {
+   "op": "setTag",
+   "repository": 1,
+   "tag": 0,
+   "digest": 7
+  },
+  {
+   "op": "publishTag",
+   "repository": 1,
+   "tag": 0,
+   "digest": 7
+  },
+  {
+   "op": "deleteManifest",
+   "repository": 1,
+   "digest": 7
+  },
+  {
+   "op": "link",
+   "repository": 2,
+   "digest": 7
+  },
+  {
+   "op": "setTag",
+   "repository": 1,
+   "tag": 0,
+   "digest": 7
+  }
+ ]
+}

@@ -1,0 +1,21 @@
+{"steps": [],
+ "snapshot_steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "releaseHasSnapshot", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "wrongState", "accepted": false},
+  {"reason": "wrongState", "accepted": false}],
+ "release_artifact_snapshots":
+ [{"state": "complete", "snapshot_id": 1, "release_id": 7}],
+ "release_artifact_snapshot_heads": [{"snapshot_id": 1, "release_id": 7}],
+ "registry_index":
+ {"state": "empty",
+  "roster_floor": 0,
+  "publication_in_progress": false,
+  "indexed_publication": 0,
+  "generation": 0,
+  "current_publication": 0,
+  "content_digest": null}}

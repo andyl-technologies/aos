@@ -1,0 +1,37 @@
+{
+ "steps": [
+  {
+   "op": "define",
+   "resource": "policy/p",
+   "needsPin": false
+  },
+  {
+   "op": "stage",
+   "resource": "policy/p",
+   "content": "a"
+  },
+  {
+   "op": "stage",
+   "resource": "policy/p",
+   "content": "b"
+  },
+  {
+   "op": "publish",
+   "resource": "policy/p",
+   "revision": 1,
+   "expected": 0
+  },
+  {
+   "op": "publish",
+   "resource": "policy/p",
+   "revision": 2,
+   "expected": 0
+  },
+  {
+   "op": "publish",
+   "resource": "policy/p",
+   "revision": 2,
+   "expected": 1
+  }
+ ]
+}

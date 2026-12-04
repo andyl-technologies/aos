@@ -1,0 +1,26 @@
+{
+ "build": "reported",
+ "mode": "hybrid",
+ "database": "postgres",
+ "localFiles": false,
+ "needs": {
+  "protocol": 2,
+  "capabilities": [
+   "storageWork",
+   "metadataBatch"
+  ],
+  "consoleAsset": 7
+ },
+ "peer": {
+  "protocols": [
+   1,
+   2
+  ],
+  "capabilities": [
+   "storageWork",
+   "metadataBatch",
+   "gcIncarnation"
+  ],
+  "consoleAsset": 7
+ }
+}

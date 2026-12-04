@@ -1,0 +1,35 @@
+{
+ "limit": 1000,
+ "steps": [
+  {
+   "op": "open",
+   "digest": 7
+  },
+  {
+   "op": "open",
+   "digest": 7
+  },
+  {
+   "op": "reserve",
+   "reservation": 0,
+   "bytes": 100
+  },
+  {
+   "op": "reserve",
+   "reservation": 1,
+   "bytes": 100
+  },
+  {
+   "op": "commit",
+   "reservation": 0
+  },
+  {
+   "op": "commit",
+   "reservation": 1
+  },
+  {
+   "op": "release",
+   "reservation": 1
+  }
+ ]
+}

@@ -1,0 +1,93 @@
+{
+ "placements": [
+  "p1",
+  "p2"
+ ],
+ "steps": [
+  {
+   "op": "upload",
+   "placement": "p1",
+   "key": "k1",
+   "digest": 7,
+   "size": 3
+  },
+  {
+   "op": "admit",
+   "key": "k1",
+   "digest": 7,
+   "size": 3
+  },
+  {
+   "op": "submit",
+   "placement": "p1",
+   "operation": 1
+  },
+  {
+   "op": "claim",
+   "placement": "p1",
+   "operation": 1,
+   "worker": "r1",
+   "now": 0
+  },
+  {
+   "op": "observe",
+   "placement": "p1",
+   "operation": 1,
+   "claim": 1,
+   "key": "k1",
+   "digest": 7,
+   "size": 3
+  },
+  {
+   "op": "markComplete",
+   "placement": "p1",
+   "operation": 1,
+   "claim": 1
+  },
+  {
+   "op": "complete",
+   "placement": "p1",
+   "operation": 1,
+   "claim": 1,
+   "now": 1
+  },
+  {
+   "op": "admit",
+   "key": "k2",
+   "digest": 8,
+   "size": 4
+  },
+  {
+   "op": "upload",
+   "placement": "p2",
+   "key": "k2",
+   "digest": 8,
+   "size": 4
+  },
+  {
+   "op": "admit",
+   "key": "k2",
+   "digest": 8,
+   "size": 4
+  },
+  {
+   "op": "upload",
+   "placement": "p1",
+   "key": "k2",
+   "digest": 8,
+   "size": 4
+  },
+  {
+   "op": "admit",
+   "key": "k2",
+   "digest": 8,
+   "size": 4
+  },
+  {
+   "op": "admit",
+   "key": "k2",
+   "digest": 8,
+   "size": 4
+  }
+ ]
+}

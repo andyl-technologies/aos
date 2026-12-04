@@ -1,0 +1,48 @@
+{
+ "permitted": [
+  "alice",
+  "bob"
+ ],
+ "steps": [
+  {
+   "op": "plan",
+   "key": "req-1",
+   "actor": "alice",
+   "change": {
+    "create": "route/a",
+    "id": 1,
+    "value": "v1"
+   },
+   "now": 0
+  },
+  {
+   "op": "retire",
+   "actor": "alice"
+  },
+  {
+   "op": "reserve",
+   "plan": 0,
+   "key": "a-1",
+   "actor": "alice",
+   "now": 1
+  },
+  {
+   "op": "reserve",
+   "plan": 0,
+   "key": "a-1",
+   "actor": "bob",
+   "now": 2
+  },
+  {
+   "op": "plan",
+   "key": "req-2",
+   "actor": "mallory",
+   "change": {
+    "create": "route/a",
+    "id": 1,
+    "value": "v1"
+   },
+   "now": 3
+  }
+ ]
+}

@@ -1,0 +1,10 @@
+{"turns": [
+  {"now": 10, "op": "admit", "expiresAt": 1000},
+  {"now": 11, "op": "register", "part": 1, "checksum": 41, "length": 50},
+  {"now": 13, "op": "report", "part": 1, "etag": 141},
+  {"now": 19, "op": "markSettled", "committed": true},
+  {"now": 20, "op": "freeze", "manifest": [141]},
+  {"now": 21, "op": "markSettled", "committed": true},
+  {"now": 22, "op": "retainAbort", "request": 5},
+  {"now": 23, "op": "markSettled", "committed": false}
+]}

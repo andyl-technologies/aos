@@ -1,0 +1,9 @@
+{"sessions": [{"session": 1, "admit": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 100}, "history": []}, {"session": 2, "admit": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 500}, "history": []}],
+ "steps": [
+  {"op": "sweep", "replica": "a", "now": 399},
+  {"op": "claim", "session": 1, "expected": 1, "now": 399},
+  {"op": "sweep", "replica": "a", "now": 400},
+  {"op": "claim", "session": 2, "expected": 1, "now": 400},
+  {"op": "claim", "session": 1, "expected": 1, "now": 400},
+  {"op": "claim", "session": 9, "expected": 1, "now": 400}
+]}

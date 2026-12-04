@@ -1,0 +1,29 @@
+{
+ "caps": [
+  {
+   "meter": "owner-9/orgs",
+   "cap": 1
+  },
+  {
+   "meter": "owner-8/orgs",
+   "cap": 1
+  }
+ ],
+ "steps": [
+  {
+   "op": "charge",
+   "meter": "owner-9/orgs",
+   "id": 1
+  },
+  {
+   "op": "charge",
+   "meter": "owner-9/orgs",
+   "id": 2
+  },
+  {
+   "op": "charge",
+   "meter": "owner-8/orgs",
+   "id": 3
+  }
+ ]
+}

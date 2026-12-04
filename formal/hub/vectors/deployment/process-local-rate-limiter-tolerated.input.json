@@ -1,0 +1,27 @@
+{
+ "build": "specified",
+ "mode": "replicated",
+ "database": "postgres",
+ "localFiles": false,
+ "needs": {
+  "protocol": 2,
+  "capabilities": [
+   "storageWork",
+   "metadataBatch"
+  ],
+  "consoleAsset": 7
+ },
+ "peer": null,
+ "overrides": [
+  {
+   "database": "postgres",
+   "mechanism": "rateLimiter",
+   "strength": "processLocal"
+  },
+  {
+   "database": "postgres",
+   "mechanism": "packValidationGate",
+   "strength": "missing"
+  }
+ ]
+}

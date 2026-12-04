@@ -1,0 +1,40 @@
+{
+ "epoch": 5,
+ "expires": 1000,
+ "targets": [
+  {
+   "digest": 7,
+   "placement": 0,
+   "version": 3
+  },
+  {
+   "digest": 8,
+   "placement": 0,
+   "version": 4
+  }
+ ],
+ "steps": [
+  {
+   "op": "send",
+   "action": 0
+  },
+  {
+   "op": "confirm",
+   "action": 0
+  },
+  {
+   "op": "giveUp",
+   "action": 0
+  },
+  {
+   "op": "finish"
+  },
+  {
+   "op": "abort"
+  },
+  {
+   "op": "send",
+   "action": 0
+  }
+ ]
+}

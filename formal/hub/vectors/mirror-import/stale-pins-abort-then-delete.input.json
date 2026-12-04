@@ -1,0 +1,62 @@
+{
+ "steps": [
+  {
+   "op": "acquire",
+   "now": 0
+  },
+  {
+   "op": "admit",
+   "token": 1
+  },
+  {
+   "op": "stage",
+   "token": 1
+  },
+  {
+   "op": "bumpAuthority"
+  },
+  {
+   "op": "publish",
+   "token": 1
+  },
+  {
+   "op": "deleteRegistry"
+  },
+  {
+   "op": "repin"
+  },
+  {
+   "op": "abort",
+   "token": 1
+  },
+  {
+   "op": "finishAbort",
+   "token": 1
+  },
+  {
+   "op": "cleanup",
+   "token": 1
+  },
+  {
+   "op": "finishAbort",
+   "token": 1
+  },
+  {
+   "op": "admit",
+   "token": 1
+  },
+  {
+   "op": "deleteRegistry"
+  },
+  {
+   "op": "deleteRegistry"
+  },
+  {
+   "op": "repin"
+  },
+  {
+   "op": "admit",
+   "token": 1
+  }
+ ]
+}

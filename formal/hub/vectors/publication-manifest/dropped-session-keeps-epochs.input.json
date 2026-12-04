@@ -1,0 +1,35 @@
+{
+ "steps": [
+  {
+   "op": "begin",
+   "now": 0,
+   "manifest": [
+    11
+   ]
+  },
+  {
+   "op": "drop"
+  },
+  {
+   "op": "begin",
+   "now": 0,
+   "manifest": [
+    11
+   ]
+  },
+  {
+   "op": "append",
+   "token": 1,
+   "index": 0,
+   "digest": 11,
+   "now": 0
+  },
+  {
+   "op": "append",
+   "token": 2,
+   "index": 0,
+   "digest": 11,
+   "now": 0
+  }
+ ]
+}

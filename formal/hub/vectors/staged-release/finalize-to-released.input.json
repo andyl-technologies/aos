@@ -1,0 +1,21 @@
+{
+ "steps": [
+  {
+   "op": "freeze",
+   "now": 10
+  },
+  {
+   "op": "writePointers"
+  },
+  {
+   "op": "commit"
+  },
+  {
+   "op": "index"
+  },
+  {
+   "op": "complete",
+   "now": 20
+  }
+ ]
+}

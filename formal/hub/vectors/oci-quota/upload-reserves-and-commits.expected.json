@@ -1,0 +1,8 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "org_usage": {"used_bytes": 150, "max_bytes": 1000},
+ "oci_quota_reservations":
+ [{"state": "committed", "id": 0, "digest": 7, "bytes": 150}]}

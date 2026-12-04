@@ -1,0 +1,35 @@
+{
+ "caps": [
+  {
+   "meter": "org-1/bytes",
+   "cap": 100
+  }
+ ],
+ "steps": [
+  {
+   "op": "charge",
+   "meter": "org-1/bytes",
+   "id": 1,
+   "amount": 10
+  },
+  {
+   "op": "charge",
+   "meter": "org-1/bytes",
+   "id": 1,
+   "amount": 10
+  },
+  {
+   "op": "reserve",
+   "meter": "org-1/bytes",
+   "id": 1,
+   "amount": 10,
+   "expires": 5
+  },
+  {
+   "op": "charge",
+   "meter": "org-2/bytes",
+   "id": 1,
+   "amount": 10
+  }
+ ]
+}

@@ -1,0 +1,12 @@
+{"steps":
+ [{"reason": "publicationNotCommitted", "accepted": false},
+  {"accepted": true},
+  {"reason": "publicationNotCommitted", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "release_timestamp_publications": [{"timestamp_version": 1, "publication": 8}],
+ "release_channel_advances": [],
+ "release_bundles": [],
+ "publications":
+ [{"state": "failed", "publication": 7},
+  {"state": "committed", "publication": 8}]}

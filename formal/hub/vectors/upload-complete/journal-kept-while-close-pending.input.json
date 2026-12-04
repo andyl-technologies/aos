@@ -1,0 +1,21 @@
+{"steps": [
+  {"op": "admit", "session": 1, "declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 1000, "now": 10},
+  {"op": "upload", "session": 1, "content": {"digest": 7, "size": 100}},
+  {"op": "sql", "session": 1, "transition": {"op": "freeze", "expected": 1, "current": 1, "now": 20}},
+  {"op": "freezeJ", "session": 1},
+  {"op": "closeBegin", "session": 1},
+  {"op": "sql", "session": 1, "transition": {"op": "abort", "expected": 2}},
+  {"op": "retainAbortJ", "session": 1},
+  {"op": "closeBegin", "session": 1},
+  {"op": "release", "session": 1},
+  {"op": "cleanBegin", "session": 1},
+  {"op": "cleanLand", "session": 1},
+  {"op": "cleanFinish", "session": 1},
+  {"op": "sql", "session": 1, "transition": {"op": "abortSettled", "expected": 3}},
+  {"op": "markSettled", "session": 1},
+  {"op": "deleteJournal", "session": 1},
+  {"op": "closeLand", "session": 1},
+  {"op": "closeGiveUp", "session": 1},
+  {"op": "deleteJournal", "session": 1},
+  {"op": "closeGiveUp", "session": 1}
+]}

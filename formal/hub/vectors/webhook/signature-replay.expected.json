@@ -1,0 +1,13 @@
+{"webhook_deliveries": [],
+ "verify":
+ [{"timestamped": true, "body_only": true},
+  {"timestamped": false, "body_only": true},
+  {"timestamped": false, "body_only": true},
+  {"timestamped": false, "body_only": true},
+  {"timestamped": false, "body_only": false},
+  {"timestamped": false, "body_only": true}],
+ "steps": [],
+ "posts": [],
+ "posting": {"valid": true, "may_post": []},
+ "deleted_webhooks": [],
+ "backoff_secs": []}

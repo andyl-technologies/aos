@@ -1,0 +1,13 @@
+{"write_intents": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "retired": true,
+ "oci_registry_state": {"purge_fence": false, "mutation_epoch": 2},
+ "oci_registry_delete_operations": {"state": "committed"},
+ "objects": [],
+ "listed_empty": []}

@@ -1,0 +1,18 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "unknownObject", "accepted": false},
+  {"reason": "unknownObject", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "scans": [],
+ "placements":
+ [{"store": [{"size": 3, "key": "k1", "digest": 7}],
+   "status": "syncing",
+   "placement": "p1",
+   "evidence": []},
+  {"store": [{"size": 3, "key": "k1", "digest": 7}],
+   "status": "syncing",
+   "placement": "p2",
+   "evidence": []}],
+ "live": [{"size": 3, "key": "k1", "digest": 7}]}

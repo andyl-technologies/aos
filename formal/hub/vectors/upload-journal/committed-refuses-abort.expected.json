@@ -1,0 +1,19 @@
+{"turns":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "markerMismatch", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "alreadyCompleted", "accepted": false},
+  {"reason": "outcomeChanged", "accepted": false}],
+ "journal":
+ {"settled": "committed",
+  "part/v1": [{"part": 1, "observed": 141, "length": 50, "checksum": 41}],
+  "effect/v1": [],
+  "complete/v1": [141],
+  "clock-floor/v1": 21,
+  "cleanup-at/v1": 86421,
+  "busy": null,
+  "admission/v1": 1000,
+  "abort/v1": null}}

@@ -1,0 +1,85 @@
+{
+ "steps": [
+  {
+   "op": "validate",
+   "lease": {
+    "generation": 3,
+    "state": "admitted",
+    "digest": 3,
+    "cohort": 1,
+    "purposes": [
+     "write"
+    ],
+    "keyId": 1,
+    "issuedAt": 40,
+    "notAfter": 100,
+    "sequence": 7
+   },
+   "purpose": "write",
+   "clock": {
+    "observedAt": 50,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "observeDenial",
+   "head": {
+    "generation": 4,
+    "state": "admitted",
+    "digest": 4
+   },
+   "clock": {
+    "observedAt": 55,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "observeDenial",
+   "head": {
+    "generation": 2,
+    "state": "blocked",
+    "digest": 2
+   },
+   "clock": {
+    "observedAt": 55,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "observeDenial",
+   "head": {
+    "generation": 3,
+    "state": "blocked",
+    "digest": 9
+   },
+   "clock": {
+    "observedAt": 55,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "observeDenial",
+   "head": {
+    "generation": 4,
+    "state": "blocked",
+    "digest": 4
+   },
+   "clock": {
+    "observedAt": 40,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "observeDenial",
+   "head": {
+    "generation": 3,
+    "state": "admitted",
+    "digest": 3
+   },
+   "clock": {
+    "observedAt": 55,
+    "uncertainty": 2
+   }
+  }
+ ]
+}

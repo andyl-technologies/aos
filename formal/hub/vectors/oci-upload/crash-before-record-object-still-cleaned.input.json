@@ -1,0 +1,31 @@
+{
+ "expires": 3600,
+ "steps": [
+  {
+   "op": "intend"
+  },
+  {
+   "op": "land",
+   "chunk": 0
+  },
+  {
+   "op": "crash"
+  },
+  {
+   "op": "fail",
+   "now": 4000
+  },
+  {
+   "op": "clean",
+   "chunk": 0
+  },
+  {
+   "op": "timeout",
+   "chunk": 0
+  },
+  {
+   "op": "clean",
+   "chunk": 0
+  }
+ ]
+}

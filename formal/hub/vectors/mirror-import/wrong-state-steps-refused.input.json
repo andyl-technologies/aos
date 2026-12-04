@@ -1,0 +1,55 @@
+{
+ "steps": [
+  {
+   "op": "acquire",
+   "now": 0
+  },
+  {
+   "op": "stage",
+   "token": 1
+  },
+  {
+   "op": "publish",
+   "token": 1
+  },
+  {
+   "op": "commit",
+   "token": 1
+  },
+  {
+   "op": "retire",
+   "token": 1
+  },
+  {
+   "op": "abort",
+   "token": 1
+  },
+  {
+   "op": "cleanup",
+   "token": 1
+  },
+  {
+   "op": "finishAbort",
+   "token": 1
+  },
+  {
+   "op": "lose",
+   "took": true
+  },
+  {
+   "op": "settle"
+  },
+  {
+   "op": "admit",
+   "token": 1
+  },
+  {
+   "op": "admit",
+   "token": 1
+  },
+  {
+   "op": "publish",
+   "token": 1
+  }
+ ]
+}

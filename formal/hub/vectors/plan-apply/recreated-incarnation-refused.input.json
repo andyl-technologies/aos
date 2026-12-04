@@ -1,0 +1,123 @@
+{
+ "permitted": [
+  "alice"
+ ],
+ "steps": [
+  {
+   "op": "plan",
+   "key": "req-1",
+   "actor": "alice",
+   "change": {
+    "create": "route/a",
+    "id": 1,
+    "value": "v1"
+   },
+   "now": 0
+  },
+  {
+   "op": "reserve",
+   "plan": 0,
+   "key": "a-1",
+   "actor": "alice",
+   "now": 1
+  },
+  {
+   "op": "commit",
+   "plan": 0,
+   "key": "a-1",
+   "actor": "alice",
+   "now": 2
+  },
+  {
+   "op": "plan",
+   "key": "req-2",
+   "actor": "alice",
+   "change": {
+    "update": "route/a",
+    "expected": {
+     "incarnation": 1,
+     "revision": 1
+    },
+    "value": "reviewed"
+   },
+   "now": 3
+  },
+  {
+   "op": "plan",
+   "key": "req-3",
+   "actor": "alice",
+   "change": {
+    "delete": "route/a",
+    "expected": {
+     "incarnation": 1,
+     "revision": 1
+    }
+   },
+   "now": 4
+  },
+  {
+   "op": "reserve",
+   "plan": 2,
+   "key": "a-3",
+   "actor": "alice",
+   "now": 5
+  },
+  {
+   "op": "commit",
+   "plan": 2,
+   "key": "a-3",
+   "actor": "alice",
+   "now": 6
+  },
+  {
+   "op": "plan",
+   "key": "req-4",
+   "actor": "alice",
+   "change": {
+    "create": "route/a",
+    "id": 1,
+    "value": "reuse"
+   },
+   "now": 7
+  },
+  {
+   "op": "plan",
+   "key": "req-5",
+   "actor": "alice",
+   "change": {
+    "create": "route/a",
+    "id": 2,
+    "value": "replacement"
+   },
+   "now": 8
+  },
+  {
+   "op": "reserve",
+   "plan": 3,
+   "key": "a-5",
+   "actor": "alice",
+   "now": 9
+  },
+  {
+   "op": "commit",
+   "plan": 3,
+   "key": "a-5",
+   "actor": "alice",
+   "now": 10
+  },
+  {
+   "op": "reserve",
+   "plan": 1,
+   "key": "a-2",
+   "actor": "alice",
+   "now": 11
+  },
+  {
+   "op": "commit",
+   "plan": 1,
+   "key": "a-2",
+   "actor": "alice",
+   "now": 12
+  }
+ ]
+}

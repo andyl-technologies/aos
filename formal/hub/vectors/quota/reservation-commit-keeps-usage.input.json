@@ -1,0 +1,34 @@
+{
+ "caps": [
+  {
+   "meter": "org-1/bytes",
+   "cap": 100
+  }
+ ],
+ "steps": [
+  {
+   "op": "reserve",
+   "meter": "org-1/bytes",
+   "id": 1,
+   "amount": 70,
+   "expires": 900
+  },
+  {
+   "op": "commit",
+   "id": 1
+  },
+  {
+   "op": "commit",
+   "id": 1
+  },
+  {
+   "op": "commit",
+   "id": 2
+  },
+  {
+   "op": "reap",
+   "id": 1,
+   "now": 5000
+  }
+ ]
+}

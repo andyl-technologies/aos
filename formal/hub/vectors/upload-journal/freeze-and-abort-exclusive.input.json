@@ -1,0 +1,16 @@
+{"turns": [
+  {"now": 10, "op": "admit", "expiresAt": 1000},
+  {"now": 11, "op": "register", "part": 1, "checksum": 41, "length": 50},
+  {"now": 13, "op": "report", "part": 1, "etag": 141},
+  {"now": 20, "op": "retainAbort", "request": 5},
+  {"now": 21, "op": "freeze", "manifest": [141]},
+  {"now": 22, "op": "retainAbort", "request": 5},
+  {"now": 23, "op": "retainAbort", "request": 6},
+  {"now": 24, "op": "begin", "effect": 1, "read": false, "side": "completion", "nonce": 7},
+  {"now": 25, "op": "begin", "effect": 4, "read": false, "side": "abort", "nonce": 7},
+  {"now": 26, "op": "markSettled", "committed": false},
+  {"now": 27, "op": "finish", "effect": 4, "nonce": 7, "receipt": 1},
+  {"now": 28, "op": "markSettled", "committed": true},
+  {"now": 29, "op": "markSettled", "committed": false},
+  {"now": 30, "op": "begin", "effect": 5, "read": false, "side": "abort", "nonce": 1}
+]}

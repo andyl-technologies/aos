@@ -1,0 +1,39 @@
+{
+ "ask": [
+  0,
+  5,
+  1000
+ ],
+ "steps": [
+  {
+   "op": "subscribe",
+   "sub": 1,
+   "index": 5
+  },
+  {
+   "op": "refreshBegin",
+   "id": 10,
+   "sub": 1,
+   "owner": 7,
+   "now": 0
+  },
+  {
+   "op": "refreshStage",
+   "id": 10,
+   "owner": 7,
+   "hash": 100
+  },
+  {
+   "op": "refreshStage",
+   "id": 10,
+   "owner": 7,
+   "hash": 101
+  },
+  {
+   "op": "refreshPublish",
+   "id": 10,
+   "owner": 7,
+   "now": 5
+  }
+ ]
+}

@@ -1,0 +1,79 @@
+{
+ "placements": [
+  1,
+  2
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "steps": [
+  {
+   "op": "fence",
+   "placement": 1,
+   "generation": 1
+  },
+  {
+   "op": "fence",
+   "placement": 2,
+   "generation": 1
+  },
+  {
+   "op": "recordFence",
+   "generation": 1
+  },
+  {
+   "op": "confirm",
+   "generation": 1
+  },
+  {
+   "op": "degrade",
+   "placement": 2
+  },
+  {
+   "op": "request",
+   "generation": 1,
+   "candidate": {
+    "placement": 2,
+    "spec": 0,
+    "binding": 0
+   }
+  },
+  {
+   "op": "request",
+   "generation": 1,
+   "candidate": {
+    "placement": 3,
+    "spec": 0,
+    "binding": 0
+   }
+  },
+  {
+   "op": "repair",
+   "placement": 2
+  },
+  {
+   "op": "respec",
+   "placement": 2
+  },
+  {
+   "op": "request",
+   "generation": 1,
+   "candidate": {
+    "placement": 2,
+    "spec": 0,
+    "binding": 0
+   }
+  },
+  {
+   "op": "request",
+   "generation": 1,
+   "candidate": {
+    "placement": 2,
+    "spec": 1,
+    "binding": 0
+   }
+  }
+ ]
+}

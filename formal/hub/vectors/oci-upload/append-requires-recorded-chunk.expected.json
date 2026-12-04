@@ -1,0 +1,22 @@
+{"steps":
+ [{"accepted": true},
+  {"reason": "notWritten", "accepted": false},
+  {"reason": "notStored", "accepted": false},
+  {"accepted": true},
+  {"reason": "notWritten", "accepted": false},
+  {"accepted": true},
+  {"reason": "emptyChunk", "accepted": false},
+  {"reason": "noSuchChunk", "accepted": false},
+  {"accepted": true},
+  {"reason": "notIntended", "accepted": false},
+  {"reason": "notIntended", "accepted": false},
+  {"reason": "noSuchChunk", "accepted": false}],
+ "oci_upload_sessions":
+ {"uploaded_size": 10,
+  "state": "active",
+  "expires_at": 3600,
+  "completion_claim": 0,
+  "canonical_written": false},
+ "oci_upload_chunks":
+ [{"state": "appended", "ordinal": 0, "object_stored": true}],
+ "oci_quota_reservations": {"state": "reserved", "bytes": 10}}

@@ -1,0 +1,14 @@
+{"topology_plans": [],
+ "steps":
+ [{"plan_id": 0, "accepted": true},
+  {"reason": "planExpired", "accepted": false},
+  {"reason": "notExpired", "accepted": false},
+  {"accepted": true},
+  {"reason": "planExpired", "accepted": false},
+  {"reason": "planExpired", "accepted": false},
+  {"reason": "alreadyTerminal", "accepted": false},
+  {"reason": "retained", "accepted": false},
+  {"accepted": true},
+  {"reason": "noSuchPlan", "accepted": false}],
+ "resources": [{"value": null, "resource_version": null, "key": "route/a"}],
+ "effects": []}

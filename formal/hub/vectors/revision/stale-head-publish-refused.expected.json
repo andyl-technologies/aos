@@ -1,0 +1,21 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "staleHead", "accepted": false},
+  {"accepted": true}],
+ "route_url_reservations": [],
+ "resources":
+ [{"revisions":
+   [{"state": "published", "revision": 1, "content": "a"},
+    {"state": "published", "revision": 2, "content": "b"}],
+   "resource_version": 2,
+   "resource": "policy/p",
+   "observed": null,
+   "next_revision": 3,
+   "needs_pin": false,
+   "head_revision": 2,
+   "enabled": false,
+   "effective": false}],
+ "dependents": []}

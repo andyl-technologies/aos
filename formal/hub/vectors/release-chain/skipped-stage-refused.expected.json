@@ -1,0 +1,13 @@
+{"steps":
+ [{"accepted": true},
+  {"reason": "missingPredecessor", "accepted": false},
+  {"accepted": true},
+  {"reason": "missingPredecessor", "accepted": false},
+  {"reason": "missingPredecessor", "accepted": false},
+  {"reason": "notPromoted", "accepted": false},
+  {"accepted": true},
+  {"reason": "missingPredecessor", "accepted": false}],
+ "release_timestamp_publications": [],
+ "release_channel_advances": [],
+ "release_bundles": [{"stage": "staged", "bundle": 1}],
+ "publications": [{"state": "committed", "publication": 1}]}

@@ -1,0 +1,19 @@
+{
+ "steps": [
+  {
+   "op": "link",
+   "repository": 1,
+   "digest": 7
+  },
+  {
+   "op": "deleteManifest",
+   "repository": 1,
+   "digest": 7
+  },
+  {
+   "op": "deleteManifest",
+   "repository": 1,
+   "digest": 7
+  }
+ ]
+}

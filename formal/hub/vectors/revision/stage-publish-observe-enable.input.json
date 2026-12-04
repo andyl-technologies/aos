@@ -1,0 +1,30 @@
+{
+ "steps": [
+  {
+   "op": "define",
+   "resource": "gateway/g",
+   "needsPin": false
+  },
+  {
+   "op": "stage",
+   "resource": "gateway/g",
+   "content": "listen :443"
+  },
+  {
+   "op": "publish",
+   "resource": "gateway/g",
+   "revision": 1,
+   "expected": 0
+  },
+  {
+   "op": "observe",
+   "resource": "gateway/g",
+   "revision": 1,
+   "ready": true
+  },
+  {
+   "op": "enable",
+   "resource": "gateway/g"
+  }
+ ]
+}

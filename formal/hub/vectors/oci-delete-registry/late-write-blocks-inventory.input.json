@@ -1,0 +1,60 @@
+{
+ "placements": [
+  0
+ ],
+ "objects": [],
+ "steps": [
+  {
+   "op": "write",
+   "placement": 0,
+   "digest": 7
+  },
+  {
+   "op": "retire"
+  },
+  {
+   "op": "fence"
+  },
+  {
+   "op": "inventory",
+   "placement": 0
+  },
+  {
+   "op": "commit"
+  },
+  {
+   "op": "land"
+  },
+  {
+   "op": "inventory",
+   "placement": 0
+  },
+  {
+   "op": "commit"
+  },
+  {
+   "op": "fail"
+  },
+  {
+   "op": "remove",
+   "placement": 0,
+   "digest": 7
+  },
+  {
+   "op": "retire"
+  },
+  {
+   "op": "retry"
+  },
+  {
+   "op": "fence"
+  },
+  {
+   "op": "inventory",
+   "placement": 0
+  },
+  {
+   "op": "commit"
+  }
+ ]
+}

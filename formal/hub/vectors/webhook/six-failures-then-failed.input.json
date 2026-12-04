@@ -1,0 +1,107 @@
+{
+ "steps": [
+  {
+   "op": "enqueue",
+   "webhook": "hook-1",
+   "event": 1
+  },
+  {
+   "op": "claim",
+   "webhook": "hook-1",
+   "event": 1,
+   "worker": "w",
+   "now": 0
+  },
+  {
+   "op": "fail",
+   "webhook": "hook-1",
+   "event": 1,
+   "claim": 1,
+   "now": 0
+  },
+  {
+   "op": "claim",
+   "webhook": "hook-1",
+   "event": 1,
+   "worker": "w",
+   "now": 19
+  },
+  {
+   "op": "claim",
+   "webhook": "hook-1",
+   "event": 1,
+   "worker": "w",
+   "now": 20
+  },
+  {
+   "op": "fail",
+   "webhook": "hook-1",
+   "event": 1,
+   "claim": 2,
+   "now": 20
+  },
+  {
+   "op": "claim",
+   "webhook": "hook-1",
+   "event": 1,
+   "worker": "w",
+   "now": 60
+  },
+  {
+   "op": "fail",
+   "webhook": "hook-1",
+   "event": 1,
+   "claim": 3,
+   "now": 60
+  },
+  {
+   "op": "claim",
+   "webhook": "hook-1",
+   "event": 1,
+   "worker": "w",
+   "now": 140
+  },
+  {
+   "op": "fail",
+   "webhook": "hook-1",
+   "event": 1,
+   "claim": 4,
+   "now": 140
+  },
+  {
+   "op": "claim",
+   "webhook": "hook-1",
+   "event": 1,
+   "worker": "w",
+   "now": 300
+  },
+  {
+   "op": "fail",
+   "webhook": "hook-1",
+   "event": 1,
+   "claim": 5,
+   "now": 300
+  },
+  {
+   "op": "claim",
+   "webhook": "hook-1",
+   "event": 1,
+   "worker": "w",
+   "now": 620
+  },
+  {
+   "op": "fail",
+   "webhook": "hook-1",
+   "event": 1,
+   "claim": 6,
+   "now": 620
+  },
+  {
+   "op": "claim",
+   "webhook": "hook-1",
+   "event": 1,
+   "worker": "w",
+   "now": 5000
+  }
+ ]
+}

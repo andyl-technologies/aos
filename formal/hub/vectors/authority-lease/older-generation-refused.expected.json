@@ -1,0 +1,37 @@
+{"steps":
+ [{"floor":
+   {"sequence": 7,
+    "retired": false,
+    "payload":
+    {"state": "admitted",
+     "sequence": 7,
+     "purposes": ["write"],
+     "notAfter": 100,
+     "keyId": 1,
+     "issuedAt": 40,
+     "generation": 3,
+     "digest": 3,
+     "cohort": 1},
+    "generation": 3,
+    "denied": false,
+    "decision": {"state": "admitted", "digest": 3},
+    "clockFloor": 50},
+   "accepted": true},
+  {"reason": "belowFloor", "accepted": false}],
+ "floor":
+ {"sequence": 7,
+  "retired": false,
+  "payload":
+  {"state": "admitted",
+   "sequence": 7,
+   "purposes": ["write"],
+   "notAfter": 100,
+   "keyId": 1,
+   "issuedAt": 40,
+   "generation": 3,
+   "digest": 3,
+   "cohort": 1},
+  "generation": 3,
+  "denied": false,
+  "decision": {"state": "admitted", "digest": 3},
+  "clockFloor": 50}}

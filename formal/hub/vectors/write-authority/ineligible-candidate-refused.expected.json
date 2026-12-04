@@ -1,0 +1,26 @@
+{"surface_write_authorities":
+ {"writes_in_flight": 0,
+  "removed": false,
+  "reconciliation_state": "pending",
+  "observed_generation": 1,
+  "observed": {"spec": 0, "placement": 1, "binding": 0},
+  "fenced_generation": 1,
+  "desired_generation": 2,
+  "desired": {"spec": 1, "placement": 2, "binding": 0}},
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "ineligible", "accepted": false},
+  {"reason": "ineligible", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "ineligible", "accepted": false},
+  {"accepted": true}],
+ "placements":
+ [{"spec": 0, "placement": 1, "healthy": true, "floor": 1},
+  {"spec": 1, "placement": 2, "healthy": true, "floor": 1}],
+ "landed": [],
+ "effective_writer": null}

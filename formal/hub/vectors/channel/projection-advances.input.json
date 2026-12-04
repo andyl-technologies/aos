@@ -1,0 +1,14 @@
+{
+ "steps": [
+  {
+   "op": "attest",
+   "release": 1
+  },
+  {
+   "op": "advance",
+   "source": "projection",
+   "expected": 0,
+   "target": 1
+  }
+ ]
+}

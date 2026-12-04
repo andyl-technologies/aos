@@ -1,0 +1,58 @@
+{
+ "hashes": [
+  1
+ ],
+ "steps": [
+  {
+   "op": "ticketBegin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 1
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 0
+  },
+  {
+   "op": "upload",
+   "id": 1,
+   "etag": 501
+  },
+  {
+   "op": "ticketAbort",
+   "id": 1,
+   "now": 1
+  },
+  {
+   "op": "ticketComplete",
+   "id": 1,
+   "now": 2
+  },
+  {
+   "op": "ticketAbort",
+   "id": 1,
+   "now": 3
+  },
+  {
+   "op": "ticketAbort",
+   "id": 9,
+   "now": 3
+  },
+  {
+   "op": "upload",
+   "id": 9,
+   "etag": 1
+  },
+  {
+   "op": "ticketComplete",
+   "id": 9,
+   "now": 3
+  },
+  {
+   "op": "ticketRecover",
+   "id": 9,
+   "now": 999
+  }
+ ]
+}

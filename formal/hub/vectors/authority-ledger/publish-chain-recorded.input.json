@@ -1,0 +1,49 @@
+{
+ "requests": [
+  {
+   "op": "watermark"
+  },
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 1,
+    "state": "admitted",
+    "digest": 1,
+    "expectedGeneration": 0,
+    "expected": null,
+    "validUntil": 1000
+   }
+  },
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 2,
+    "state": "blocked",
+    "digest": 2,
+    "expectedGeneration": 1,
+    "expected": {
+     "state": "admitted",
+     "digest": 1
+    },
+    "validUntil": 0
+   }
+  },
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 3,
+    "state": "admitted",
+    "digest": 3,
+    "expectedGeneration": 2,
+    "expected": {
+     "state": "blocked",
+     "digest": 2
+    },
+    "validUntil": 2000
+   }
+  },
+  {
+   "op": "watermark"
+  }
+ ]
+}

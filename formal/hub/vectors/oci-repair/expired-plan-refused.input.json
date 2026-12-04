@@ -1,0 +1,41 @@
+{
+ "epoch": 5,
+ "expires": 1000,
+ "targets": [
+  {
+   "digest": 7,
+   "placement": 0,
+   "version": 3
+  },
+  {
+   "digest": 8,
+   "placement": 0,
+   "version": 4
+  }
+ ],
+ "steps": [
+  {
+   "op": "expire",
+   "now": 10
+  },
+  {
+   "op": "apply",
+   "now": 1000
+  },
+  {
+   "op": "expire",
+   "now": 1000
+  },
+  {
+   "op": "apply",
+   "now": 10
+  },
+  {
+   "op": "abort"
+  },
+  {
+   "op": "expire",
+   "now": 2000
+  }
+ ]
+}

@@ -1,0 +1,23 @@
+{
+ "posting": {
+  "lease": 30,
+  "postTimeout": 15,
+  "batch": 100,
+  "margin": 0,
+  "skew": 0,
+  "ask": [
+   {
+    "claimed": 0,
+    "now": 0
+   },
+   {
+    "claimed": 0,
+    "now": 15
+   },
+   {
+    "claimed": 0,
+    "now": 30
+   }
+  ]
+ }
+}

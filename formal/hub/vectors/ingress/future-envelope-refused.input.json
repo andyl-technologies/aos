@@ -1,0 +1,33 @@
+{
+ "config": {
+  "trusted": [
+   "edge-key"
+  ],
+  "deployment": "dep-1"
+ },
+ "now": 100,
+ "steps": [
+  {
+   "op": "arrive",
+   "clock": 100,
+   "request": {
+    "method": "POST",
+    "path": "/v1/publish",
+    "body": "b1",
+    "claims": [],
+    "envelope": {
+     "signer": "edge-key",
+     "deployment": "dep-1",
+     "authority": "hub.example",
+     "method": "POST",
+     "path": "/v1/publish",
+     "body": "b1",
+     "client": "203.0.113.9",
+     "requestId": 1,
+     "issued": 110,
+     "expires": 130
+    }
+   }
+  }
+ ]
+}

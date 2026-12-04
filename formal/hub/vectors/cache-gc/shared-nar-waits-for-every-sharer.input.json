@@ -1,0 +1,222 @@
+{
+ "world": {
+  "narOf": [
+   [
+    3,
+    50
+   ],
+   [
+    4,
+    50
+   ]
+  ]
+ },
+ "hashes": [
+  3,
+  4
+ ],
+ "timing": {
+  "unreferencedGrace": 10,
+  "planTtl": 100
+ },
+ "steps": [
+  {
+   "op": "ticketBegin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 50
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 1
+  },
+  {
+   "op": "upload",
+   "id": 1,
+   "etag": 550
+  },
+  {
+   "op": "ticketComplete",
+   "id": 1,
+   "now": 2
+  },
+  {
+   "op": "ticketBegin",
+   "id": 2,
+   "key": {
+    "kind": "narinfo",
+    "hash": 3
+   },
+   "placement": "primary",
+   "size": 10,
+   "now": 3
+  },
+  {
+   "op": "upload",
+   "id": 2,
+   "etag": 103
+  },
+  {
+   "op": "ticketComplete",
+   "id": 2,
+   "now": 4
+  },
+  {
+   "op": "ticketBegin",
+   "id": 3,
+   "key": {
+    "kind": "narinfo",
+    "hash": 4
+   },
+   "placement": "primary",
+   "size": 10,
+   "now": 5
+  },
+  {
+   "op": "upload",
+   "id": 3,
+   "etag": 104
+  },
+  {
+   "op": "ticketComplete",
+   "id": 3,
+   "now": 6
+  },
+  {
+   "op": "inventoryBegin",
+   "now": 50
+  },
+  {
+   "op": "inventoryScan",
+   "token": 1,
+   "placement": "primary"
+  },
+  {
+   "op": "inventoryScan",
+   "token": 1,
+   "placement": "replica"
+  },
+  {
+   "op": "inventoryPublish",
+   "token": 1,
+   "now": 55
+  },
+  {
+   "op": "root",
+   "event": {
+    "op": "rootCreate",
+    "id": 1,
+    "hash": 4,
+    "lease": null
+   }
+  },
+  {
+   "op": "markBegin",
+   "id": 1,
+   "now": 100
+  },
+  {
+   "op": "markComplete",
+   "id": 1,
+   "marks": [
+    4
+   ],
+   "errors": []
+  },
+  {
+   "op": "planCreate",
+   "id": 1,
+   "candidates": [
+    {
+     "hash": 3,
+     "version": 1,
+     "since": 100
+    }
+   ],
+   "now": 110
+  },
+  {
+   "op": "acknowledge",
+   "plan": 1,
+   "now": 111
+  },
+  {
+   "op": "markBegin",
+   "id": 2,
+   "now": 120
+  },
+  {
+   "op": "markComplete",
+   "id": 2,
+   "marks": [
+    4
+   ],
+   "errors": []
+  },
+  {
+   "op": "planCreate",
+   "id": 2,
+   "candidates": [
+    {
+     "hash": 3,
+     "version": 1,
+     "since": 100
+    }
+   ],
+   "now": 121
+  },
+  {
+   "op": "gcApply",
+   "plan": 2,
+   "now": 122
+  },
+  {
+   "op": "root",
+   "event": {
+    "op": "rootDelete",
+    "root": 1
+   }
+  },
+  {
+   "op": "markBegin",
+   "id": 3,
+   "now": 140
+  },
+  {
+   "op": "markComplete",
+   "id": 3,
+   "marks": [],
+   "errors": []
+  },
+  {
+   "op": "planCreate",
+   "id": 3,
+   "candidates": [
+    {
+     "hash": 4,
+     "version": 1,
+     "since": 140
+    }
+   ],
+   "now": 149
+  },
+  {
+   "op": "planCreate",
+   "id": 3,
+   "candidates": [
+    {
+     "hash": 4,
+     "version": 1,
+     "since": 140
+    }
+   ],
+   "now": 150
+  },
+  {
+   "op": "gcApply",
+   "plan": 3,
+   "now": 151
+  }
+ ]
+}

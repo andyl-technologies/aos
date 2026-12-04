@@ -1,0 +1,35 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "id": "root",
+   "payload": "p",
+   "needs": []
+  },
+  {
+   "op": "deliver",
+   "id": "root",
+   "worker": "c1",
+   "now": 10
+  },
+  {
+   "op": "finish",
+   "id": "root",
+   "claim": 1,
+   "result": "ok",
+   "now": 20,
+   "children": []
+  },
+  {
+   "op": "prune",
+   "id": "root",
+   "now": 1209620
+  },
+  {
+   "op": "submit",
+   "id": "root",
+   "payload": "p",
+   "needs": []
+  }
+ ]
+}

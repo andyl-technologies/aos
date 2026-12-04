@@ -1,0 +1,10 @@
+{"steps":
+ [{"accepted": true},
+  {"reason": "duplicateCharge", "accepted": false},
+  {"reason": "duplicateCharge", "accepted": false},
+  {"reason": "duplicateCharge", "accepted": false}],
+ "org_usage":
+ [{"used": 10, "owed": 10, "meter": "org-1/bytes", "cap": 100},
+  {"used": 0, "owed": 0, "meter": "org-2/bytes", "cap": null}],
+ "charges":
+ [{"reserved_until": null, "meter": "org-1/bytes", "id": 1, "amount": 10}]}

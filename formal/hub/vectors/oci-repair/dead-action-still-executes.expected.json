@@ -1,0 +1,14 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "actionsPending", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "alreadyTerminal", "accepted": false},
+  {"accepted": true}],
+ "oci_untracked_repair_plans":
+ {"state": "executed", "expires_at": 1000, "captured_epoch": 5},
+ "oci_registry_state": {"mutation_epoch": 5, "locked_or_fenced": false},
+ "actions":
+ [{"version": 3, "state": "dead", "placement": 0, "digest": 7},
+  {"version": 4, "state": "dead", "placement": 0, "digest": 8}]}

@@ -1,0 +1,10 @@
+{"unreferenced": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "oci_tags": [{"tag": 0, "repository": 2, "kind": "manual", "digest": 7}],
+ "oci_tag_history": [{"tag": 0, "repository": 2, "before": null, "after": 7}],
+ "oci_repository_objects": [{"repository": 2, "digest": 7}],
+ "oci_release_roots": []}

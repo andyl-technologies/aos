@@ -1,0 +1,106 @@
+{
+ "ask": [
+  20,
+  30
+ ],
+ "steps": [
+  {
+   "op": "subscribe",
+   "sub": 1,
+   "index": 5
+  },
+  {
+   "op": "refreshBegin",
+   "id": 10,
+   "sub": 1,
+   "owner": 7,
+   "now": 0
+  },
+  {
+   "op": "refreshStage",
+   "id": 10,
+   "owner": 7,
+   "hash": 100
+  },
+  {
+   "op": "refreshPublish",
+   "id": 10,
+   "owner": 7,
+   "now": 5
+  },
+  {
+   "op": "refreshBegin",
+   "id": 11,
+   "sub": 1,
+   "owner": 7,
+   "now": 10
+  },
+  {
+   "op": "refreshStage",
+   "id": 11,
+   "owner": 7,
+   "hash": 101
+  },
+  {
+   "op": "refreshFail",
+   "id": 11,
+   "owner": 8
+  },
+  {
+   "op": "refreshFail",
+   "id": 11,
+   "owner": 7
+  },
+  {
+   "op": "refreshPublish",
+   "id": 11,
+   "owner": 7,
+   "now": 15
+  },
+  {
+   "op": "refreshStage",
+   "id": 11,
+   "owner": 7,
+   "hash": 102
+  },
+  {
+   "op": "refreshPrune",
+   "id": 10,
+   "now": 20
+  },
+  {
+   "op": "refreshPrune",
+   "id": 11,
+   "now": 20
+  },
+  {
+   "op": "refreshBegin",
+   "id": 12,
+   "sub": 1,
+   "owner": 7,
+   "now": 21
+  },
+  {
+   "op": "refreshStage",
+   "id": 12,
+   "owner": 7,
+   "hash": 103
+  },
+  {
+   "op": "refreshPublish",
+   "id": 12,
+   "owner": 7,
+   "now": 30
+  },
+  {
+   "op": "refreshPrune",
+   "id": 10,
+   "now": 29
+  },
+  {
+   "op": "refreshPrune",
+   "id": 10,
+   "now": 30
+  }
+ ]
+}

@@ -1,0 +1,54 @@
+{
+ "epoch": 5,
+ "expires": 1000,
+ "targets": [
+  {
+   "digest": 7,
+   "placement": 0,
+   "version": 3
+  },
+  {
+   "digest": 8,
+   "placement": 0,
+   "version": 4
+  }
+ ],
+ "steps": [
+  {
+   "op": "apply",
+   "now": 10
+  },
+  {
+   "op": "confirm",
+   "action": 0
+  },
+  {
+   "op": "send",
+   "action": 0
+  },
+  {
+   "op": "send",
+   "action": 0
+  },
+  {
+   "op": "send",
+   "action": 9
+  },
+  {
+   "op": "confirm",
+   "action": 9
+  },
+  {
+   "op": "giveUp",
+   "action": 9
+  },
+  {
+   "op": "confirm",
+   "action": 0
+  },
+  {
+   "op": "confirm",
+   "action": 0
+  }
+ ]
+}

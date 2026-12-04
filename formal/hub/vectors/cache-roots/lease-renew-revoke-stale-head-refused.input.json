@@ -1,0 +1,70 @@
+{
+ "ask": [
+  9,
+  15,
+  25,
+  30
+ ],
+ "steps": [
+  {
+   "op": "rootCreate",
+   "id": 1,
+   "hash": 100,
+   "lease": {
+    "id": 1,
+    "begins": 10,
+    "expires": 20
+   }
+  },
+  {
+   "op": "leaseRenew",
+   "root": 1,
+   "expectLease": 1,
+   "next": {
+    "id": 2,
+    "begins": 10,
+    "expires": 30
+   }
+  },
+  {
+   "op": "leaseRenew",
+   "root": 1,
+   "expectLease": 1,
+   "next": {
+    "id": 3,
+    "begins": 10,
+    "expires": 99
+   }
+  },
+  {
+   "op": "leaseRevoke",
+   "root": 1,
+   "expectLease": 1
+  },
+  {
+   "op": "rootCreate",
+   "id": 2,
+   "hash": 200,
+   "lease": {
+    "id": 5,
+    "begins": 0,
+    "expires": 50
+   }
+  },
+  {
+   "op": "leaseRevoke",
+   "root": 2,
+   "expectLease": 5
+  },
+  {
+   "op": "leaseRenew",
+   "root": 2,
+   "expectLease": 5,
+   "next": {
+    "id": 6,
+    "begins": 0,
+    "expires": 99
+   }
+  }
+ ]
+}

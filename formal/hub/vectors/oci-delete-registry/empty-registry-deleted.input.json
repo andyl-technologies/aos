@@ -1,0 +1,26 @@
+{
+ "placements": [
+  0,
+  1
+ ],
+ "objects": [],
+ "steps": [
+  {
+   "op": "retire"
+  },
+  {
+   "op": "fence"
+  },
+  {
+   "op": "inventory",
+   "placement": 0
+  },
+  {
+   "op": "inventory",
+   "placement": 1
+  },
+  {
+   "op": "commit"
+  }
+ ]
+}

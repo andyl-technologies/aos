@@ -1,0 +1,34 @@
+{
+ "epoch": 5,
+ "expires": 1000,
+ "targets": [
+  {
+   "digest": 7,
+   "placement": 0,
+   "version": 3
+  },
+  {
+   "digest": 8,
+   "placement": 0,
+   "version": 4
+  }
+ ],
+ "steps": [
+  {
+   "op": "setBusy",
+   "busy": true
+  },
+  {
+   "op": "apply",
+   "now": 10
+  },
+  {
+   "op": "setBusy",
+   "busy": false
+  },
+  {
+   "op": "apply",
+   "now": 10
+  }
+ ]
+}

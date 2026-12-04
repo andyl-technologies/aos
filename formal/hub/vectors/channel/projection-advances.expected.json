@@ -1,0 +1,3 @@
+{"steps": [{"accepted": true}, {"accepted": true}],
+ "channels": {"resource_version": 1, "frontier": 1, "floor": 1},
+ "attested": [1]}

@@ -1,0 +1,11 @@
+{"steps":
+ [{"accepted": true}, {"reason": "generationReused", "accepted": false}],
+ "registry_publication_manifest_sessions":
+ {"state": "accepting",
+  "required_placements": [],
+  "next_chunk_index": 0,
+  "manifest": [11, 12],
+  "lease_token": 1,
+  "lease_expires_at": 900,
+  "chunks": []},
+ "epochs_issued": 1}

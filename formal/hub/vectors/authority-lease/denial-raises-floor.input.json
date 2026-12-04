@@ -1,0 +1,133 @@
+{
+ "steps": [
+  {
+   "op": "validate",
+   "lease": {
+    "generation": 3,
+    "state": "admitted",
+    "digest": 3,
+    "cohort": 1,
+    "purposes": [
+     "write"
+    ],
+    "keyId": 1,
+    "issuedAt": 40,
+    "notAfter": 100,
+    "sequence": 7
+   },
+   "purpose": "write",
+   "clock": {
+    "observedAt": 50,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "observeDenial",
+   "head": {
+    "generation": 4,
+    "state": "blocked",
+    "digest": 4
+   },
+   "clock": {
+    "observedAt": 55,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "validate",
+   "lease": {
+    "generation": 3,
+    "state": "admitted",
+    "digest": 3,
+    "cohort": 1,
+    "purposes": [
+     "write"
+    ],
+    "keyId": 1,
+    "issuedAt": 40,
+    "notAfter": 100,
+    "sequence": 7
+   },
+   "purpose": "write",
+   "clock": {
+    "observedAt": 56,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "validate",
+   "lease": {
+    "generation": 4,
+    "state": "admitted",
+    "digest": 4,
+    "cohort": 1,
+    "purposes": [
+     "write"
+    ],
+    "keyId": 1,
+    "issuedAt": 50,
+    "notAfter": 120,
+    "sequence": 8
+   },
+   "purpose": "write",
+   "clock": {
+    "observedAt": 56,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "validate",
+   "lease": {
+    "generation": 4,
+    "state": "blocked",
+    "digest": 4,
+    "cohort": 1,
+    "purposes": [
+     "write"
+    ],
+    "keyId": 1,
+    "issuedAt": 50,
+    "notAfter": 120,
+    "sequence": 8
+   },
+   "purpose": "write",
+   "clock": {
+    "observedAt": 56,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "observeDenial",
+   "head": {
+    "generation": 4,
+    "state": "blocked",
+    "digest": 4
+   },
+   "clock": {
+    "observedAt": 57,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "validate",
+   "lease": {
+    "generation": 5,
+    "state": "admitted",
+    "digest": 5,
+    "cohort": 1,
+    "purposes": [
+     "write"
+    ],
+    "keyId": 1,
+    "issuedAt": 200,
+    "notAfter": 300,
+    "sequence": 9
+   },
+   "purpose": "write",
+   "clock": {
+    "observedAt": 210,
+    "uncertainty": 2
+   }
+  }
+ ]
+}

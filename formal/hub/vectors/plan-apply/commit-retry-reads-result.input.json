@@ -1,0 +1,46 @@
+{
+ "permitted": [
+  "alice"
+ ],
+ "steps": [
+  {
+   "op": "plan",
+   "key": "req-1",
+   "actor": "alice",
+   "change": {
+    "create": "route/a",
+    "id": 1,
+    "value": "v1"
+   },
+   "now": 100
+  },
+  {
+   "op": "reserve",
+   "plan": 0,
+   "key": "apply-1",
+   "actor": "alice",
+   "now": 110
+  },
+  {
+   "op": "commit",
+   "plan": 0,
+   "key": "apply-1",
+   "actor": "alice",
+   "now": 120
+  },
+  {
+   "op": "commit",
+   "plan": 0,
+   "key": "apply-1",
+   "actor": "alice",
+   "now": 5000
+  },
+  {
+   "op": "commit",
+   "plan": 0,
+   "key": "apply-2",
+   "actor": "alice",
+   "now": 130
+  }
+ ]
+}

@@ -1,0 +1,18 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "oci_upload_sessions":
+ {"uploaded_size": 100,
+  "state": "complete",
+  "expires_at": 910,
+  "completion_claim": 1,
+  "canonical_written": true},
+ "oci_upload_chunks":
+ [{"state": "cleaned", "ordinal": 0, "object_stored": false}],
+ "oci_quota_reservations": {"state": "committed", "bytes": 100}}

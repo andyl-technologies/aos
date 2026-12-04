@@ -1,0 +1,35 @@
+{
+ "steps": [
+  {
+   "op": "acquire",
+   "now": 0
+  },
+  {
+   "op": "admit",
+   "token": 1
+  },
+  {
+   "op": "stage",
+   "token": 1
+  },
+  {
+   "op": "publish",
+   "token": 1
+  },
+  {
+   "op": "commit",
+   "token": 1
+  },
+  {
+   "op": "retire",
+   "token": 1
+  },
+  {
+   "op": "admit",
+   "token": 1
+  },
+  {
+   "op": "deleteRegistry"
+  }
+ ]
+}

@@ -1,0 +1,6 @@
+{"steps":
+ [{"reason": "noSession", "accepted": false},
+  {"reason": "noSession", "accepted": false},
+  {"reason": "noSession", "accepted": false}],
+ "registry_publication_manifest_sessions": null,
+ "epochs_issued": 0}

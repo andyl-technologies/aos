@@ -1,0 +1,18 @@
+{"model": "target",
+ "row": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 1000},
+ "steps": [
+  {"op": "freeze", "expected": 1, "current": 1, "now": 20},
+  {"op": "stageVerified", "expected": 2, "current": 1, "now": 25},
+  {"op": "rollback", "expected": 3},
+  {"op": "commit", "expected": 3, "incarnation": 1, "upload": 0},
+  {"op": "permit", "expected": 3, "current": 1, "now": 30},
+  {"op": "abort", "expected": 4},
+  {"op": "reapClaim", "expected": 4, "now": 99999},
+  {"op": "markUnknown", "expected": 4},
+  {"op": "abortSettled", "expected": 4},
+  {"op": "permit", "expected": 4, "current": 1, "now": 31},
+  {"op": "rollback", "expected": 4},
+  {"op": "commit", "expected": 5, "incarnation": 1, "upload": 0},
+  {"op": "abortSettled", "expected": 5},
+  {"op": "abort", "expected": 6}
+]}

@@ -1,0 +1,36 @@
+{
+ "steps": [
+  {
+   "op": "admit",
+   "bundle": 1,
+   "publication": 1
+  },
+  {
+   "op": "failPublication",
+   "publication": 1
+  },
+  {
+   "op": "admit",
+   "bundle": 1,
+   "publication": 1
+  },
+  {
+   "op": "commitPublication",
+   "publication": 1
+  },
+  {
+   "op": "commitPublication",
+   "publication": 2
+  },
+  {
+   "op": "admit",
+   "bundle": 1,
+   "publication": 2
+  },
+  {
+   "op": "admit",
+   "bundle": 1,
+   "publication": 2
+  }
+ ]
+}

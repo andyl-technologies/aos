@@ -1,0 +1,44 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "kind": "pin",
+   "target": "pin/1",
+   "needs": []
+  },
+  {
+   "op": "claim",
+   "id": 0,
+   "worker": "ctl-1",
+   "now": 0
+  },
+  {
+   "op": "crash",
+   "worker": "ctl-1"
+  },
+  {
+   "op": "claim",
+   "id": 0,
+   "worker": "ctl-2",
+   "now": 60
+  },
+  {
+   "op": "lapse",
+   "id": 0,
+   "now": 120
+  },
+  {
+   "op": "claim",
+   "id": 0,
+   "worker": "ctl-2",
+   "now": 120
+  },
+  {
+   "op": "complete",
+   "id": 0,
+   "claim": 2,
+   "result": "moved",
+   "now": 125
+  }
+ ]
+}
