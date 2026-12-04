@@ -116,9 +116,12 @@ members = [
     "terrane/terrane-core",
     "terrane/terrane-edge",
     "terrane/terrane-format",
+    "terrane/terrane-fuse",
     "terrane/terrane-gc",
     "terrane/terrane-host-ipc",
     "terrane/terrane-host-model",
+    "terrane/terrane-index",
+    "terrane/terrane-mount",
     "terrane/terrane-pack",
     "terrane/terrane-publish",
     "terrane/terrane-seal",
@@ -364,9 +367,12 @@ terrane-conformance = { path = "terrane/terrane-conformance" }
 terrane-core = { path = "terrane/terrane-core" }
 terrane-edge = { path = "terrane/terrane-edge" }
 terrane-format = { path = "terrane/terrane-format" }
+terrane-fuse = { path = "terrane/terrane-fuse" }
 terrane-gc = { path = "terrane/terrane-gc" }
 terrane-host-ipc = { path = "terrane/terrane-host-ipc" }
 terrane-host-model = { path = "terrane/terrane-host-model" }
+terrane-index = { path = "terrane/terrane-index" }
+terrane-mount = { path = "terrane/terrane-mount" }
 terrane-pack = { path = "terrane/terrane-pack", default-features = false }
 terrane-publish = { path = "terrane/terrane-publish" }
 terrane-seal = { path = "terrane/terrane-seal" }
