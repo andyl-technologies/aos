@@ -1,0 +1,18 @@
+{
+ "encode": {
+  "level": 0,
+  "items": [
+   {
+    "name": {
+     "hex": "ff00"
+    },
+    "entry": {
+     "type": "symlink",
+     "target": {
+      "hex": "80"
+     }
+    }
+   }
+  ]
+ }
+}

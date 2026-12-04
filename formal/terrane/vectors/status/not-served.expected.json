@@ -1,0 +1,7 @@
+{"status": 421,
+ "retryAfter": null,
+ "location": null,
+ "errno": 95,
+ "code": 13,
+ "body": "820d7468747470733a2f2f686f6d652e6578616d706c65",
+ "advice": {"elsewhere": "https://home.example"}}

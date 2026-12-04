@@ -1,0 +1,15 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "link",
+    "node": {
+     "type": "symlink",
+     "target": ""
+    }
+   }
+  ]
+ },
+ "files": []
+}

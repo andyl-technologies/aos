@@ -3,6 +3,7 @@
    {"target":
     "blake3:0101010101010101010101010101010101010101010101010101010101010101",
     "seq": 1,
+    "retired": [],
     "epoch": 0},
    "name": "tags/v1"}],
  "outcomes": ["written", "invalid", "invalid", "invalid", "conflict"]}

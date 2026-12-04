@@ -29,6 +29,22 @@ lower tree. `commit` applies those operations to the lower tree. The walk
 visits a directory before its contents, so every operation finds its parent
 directory in place.
 
+The walk does not sort and does not need a sorted listing. It takes the
+entries in whatever order `readdir` gives them; each edit writes its entry
+into the tree with `Tree.insert`, which keeps a directory's names ascending,
+and that is the only place order is established. What an upper directory
+listing must satisfy is this: every name is a valid entry name (`wellNamed`),
+which every name a Linux filesystem returns is, and no name repeats, which no
+directory listing does. Under the first condition alone the committed tree
+is canonical. The second is needed only to read the result name by name
+(`lookup_merged`).
+
+Each edit is one operation of the tree algebra: a `put` edit is `Tree.put`
+at its path and a `remove` edit is `Tree.remove` (`alter_put`,
+`alter_remove`). A `remove` of a name the tree lacks, which `Tree.remove`
+refuses, changes nothing; a `mkdir` is a `put` of an empty directory unless a
+directory is already there.
+
 A tree holds less than a filesystem does, and the walk reduces accordingly:
 
 * a file's mode becomes the executable bit, which is the owner-execute
@@ -44,6 +60,11 @@ A tree holds less than a filesystem does, and the walk reduces accordingly:
 
 * `commit_eq_merged`: for every lower tree and every upper directory without
   an unsupported node, the committed tree is the merged tree.
+* `merged_canonical`, `commit_canonical`: over a canonical lower tree, an
+  upper directory with valid names merges and commits to a canonical tree,
+  in whatever order its entries are listed.
+* `alter_put`, `alter_remove`: an edit is the tree algebra's `put` or
+  `remove` at the edit's path.
 * `commit_refuses`: an upper directory with an unsupported node anywhere is
   refused, and the refusal names that node's path.
 * `commit_empty`: an untouched mount commits to the lower tree unchanged.
@@ -56,9 +77,6 @@ A tree holds less than a filesystem does, and the walk reduces accordingly:
 -/
 
 namespace Terrane.Overlay
-
-open Surface (lookup insert erase lookup_insert_self lookup_insert_ne insert_insert lookup_erase_self
-  lookup_erase_ne)
 
 /-! ## The upper directory -/
 
@@ -109,8 +127,8 @@ def entriesOf : Option Node → List (Bytes × Node)
 /-- Fills or empties the slot of a name in a directory. -/
 def place (name : Bytes) (slot : Option Node) (entries : List (Bytes × Node)) : List (Bytes × Node) :=
   match slot with
-  | some node => insert name node entries
-  | none => erase name entries
+  | some node => Tree.insert name node entries
+  | none => Tree.erase name entries
 
 /-! ## What the mount presents -/
 
@@ -132,7 +150,7 @@ def present (below : Option Node) : Upper → Option Node
 them, one upper entry at a time. -/
 def mergedEntries (current : List (Bytes × Node)) : Layer → List (Bytes × Node)
   | [] => current
-  | (name, node) :: rest => mergedEntries (place name (present (lookup name current) node) current) rest
+  | (name, node) :: rest => mergedEntries (place name (present (Tree.find name current) node) current) rest
 
 end
 
@@ -181,10 +199,10 @@ def Change.result : Change → Option Node → Option Node
 directory's entries. When `dir` does not name a directory the entries are
 unchanged; the walk never produces such an edit. -/
 def alter : Path → Bytes → Change → List (Bytes × Node) → List (Bytes × Node)
-  | [], name, change, entries => place name (change.result (lookup name entries)) entries
+  | [], name, change, entries => place name (change.result (Tree.find name entries)) entries
   | step :: rest, name, change, entries =>
-    match lookup step entries with
-    | some (.dir below) => insert step (.dir (alter rest name change below)) entries
+    match Tree.find step entries with
+    | some (.dir below) => Tree.insert step (.dir (alter rest name change below)) entries
     | _ => entries
 
 /-- Applies one edit to a directory's entries. -/
@@ -249,6 +267,21 @@ def commit (lower : Node) (upper : Layer) : Except (List Path) Node :=
 
 /-! ## Commit equals merge -/
 
+/-- A write replaces an earlier write under the same name. -/
+theorem insert_insert (name : Bytes) (first second : Node) (entries : List (Bytes × Node)) :
+    Tree.insert name second (Tree.insert name first entries) = Tree.insert name second entries := by
+  have irreflexive : ¬name < name := List.lt_irrefl name
+  induction entries with
+  | nil => simp [Tree.insert, irreflexive]
+  | cons head rest ih =>
+    obtain ⟨key, old⟩ := head
+    by_cases less : name < key
+    · simp [Tree.insert, less, irreflexive]
+    · by_cases same : name = key
+      · subst same
+        simp [Tree.insert, irreflexive]
+      · simp [Tree.insert, less, same, ih]
+
 /-- Applying one list of edits after another. -/
 theorem applyAll_append (first second : List Edit) (entries : List (Bytes × Node)) :
     applyAll (first ++ second) entries = applyAll second (applyAll first entries) := by
@@ -257,15 +290,15 @@ theorem applyAll_append (first second : List Edit) (entries : List (Bytes × Nod
 /-- Edits moved under a directory's name act on that directory's entries and
 on nothing else. -/
 theorem applyAll_under (name : Bytes) (inner : List Edit) (below current : List (Bytes × Node)) :
-    applyAll (inner.map (Edit.under name)) (insert name (.dir below) current) =
-      insert name (.dir (applyAll inner below)) current := by
+    applyAll (inner.map (Edit.under name)) (Tree.insert name (.dir below) current) =
+      Tree.insert name (.dir (applyAll inner below)) current := by
   induction inner generalizing below with
   | nil => rfl
   | cons edit rest ih =>
     simp only [List.map_cons, applyAll, List.foldl_cons]
-    have one : (Edit.under name edit).apply (insert name (.dir below) current) =
-        insert name (.dir (edit.apply below)) current := by
-      simp only [Edit.apply, Edit.under, alter, lookup_insert_self, insert_insert]
+    have one : (Edit.under name edit).apply (Tree.insert name (.dir below) current) =
+        Tree.insert name (.dir (edit.apply below)) current := by
+      simp [Edit.apply, Edit.under, alter, Tree.find_insert, insert_insert]
     rw [one]
     exact ih (edit.apply below)
 
@@ -274,14 +307,14 @@ mutual
 /-- The edits of one upper node do to a directory exactly what overlayfs
 presents for that node. -/
 theorem applyAll_editsOf : ∀ (node : Upper) (name : Bytes) (current : List (Bytes × Node)),
-    applyAll (editsOf name node) current = place name (present (lookup name current) node) current
+    applyAll (editsOf name node) current = place name (present (Tree.find name current) node) current
   | .file _ _ _, _, _ => by simp [editsOf, applyAll, Edit.apply, alter, present, Change.result]
   | .symlink _, _, _ => by simp [editsOf, applyAll, Edit.apply, alter, present, Change.result]
   | .special _, _, _ => by simp [editsOf, applyAll, Edit.apply, alter, present, Change.result]
   | .dir true _, _, _ => by simp [editsOf, applyAll, Edit.apply, alter, present, Change.result]
   | .dir false entries, name, current => by
     have made : applyAll [⟨[], name, .mkdir⟩] current =
-        insert name (.dir (entriesOf (lookup name current))) current := by
+        Tree.insert name (.dir (entriesOf (Tree.find name current))) current := by
       simp [applyAll, Edit.apply, alter, Change.result, place]
     rw [editsOf, ← List.singleton_append, applyAll_append, made, applyAll_under,
       applyAll_edits entries]
@@ -380,17 +413,17 @@ theorem find_absent {name : Bytes} {layer : Layer} (absent : name ∉ layer.map 
 
 /-- A placed slot is what its name finds. -/
 theorem lookup_place_self (name : Bytes) (slot : Option Node) (entries : List (Bytes × Node)) :
-    lookup name (place name slot entries) = slot := by
+    Tree.find name (place name slot entries) = slot := by
   cases slot with
-  | none => exact lookup_erase_self name entries
-  | some node => exact lookup_insert_self name node entries
+  | none => simp [place, Tree.find_erase]
+  | some node => simp [place, Tree.find_insert]
 
 /-- Placing a slot does not change what any other name finds. -/
 theorem lookup_place_ne {name other : Bytes} (differ : other ≠ name) (slot : Option Node)
-    (entries : List (Bytes × Node)) : lookup other (place name slot entries) = lookup other entries := by
+    (entries : List (Bytes × Node)) : Tree.find other (place name slot entries) = Tree.find other entries := by
   cases slot with
-  | none => exact lookup_erase_ne differ entries
-  | some node => exact lookup_insert_ne differ node entries
+  | none => simp [place, Tree.find_erase, differ]
+  | some node => simp [place, Tree.find_insert, differ]
 
 /-- The merged directory, name by name. A name the upper directory lacks
 shows the lower entry. A name it has shows what `present` gives for the
@@ -399,10 +432,10 @@ a file or link, a merged or replacing directory for a directory. An upper
 directory read from a filesystem never repeats a name. -/
 theorem lookup_merged (name : Bytes) (upper : Layer) (lower : List (Bytes × Node))
     (distinct : (upper.map (·.1)).Nodup) :
-    lookup name (mergedEntries lower upper) =
+    Tree.find name (mergedEntries lower upper) =
       match find name upper with
-      | none => lookup name lower
-      | some node => present (lookup name lower) node := by
+      | none => Tree.find name lower
+      | some node => present (Tree.find name lower) node := by
   induction upper generalizing lower with
   | nil => rfl
   | cons head rest ih =>
@@ -418,9 +451,160 @@ theorem lookup_merged (name : Bytes) (upper : Layer) (lower : List (Bytes × Nod
 committed tree. -/
 theorem whiteout_absent {name : Bytes} {upper : Layer} (lower : List (Bytes × Node))
     (distinct : (upper.map (·.1)).Nodup) (whiteout : find name upper = some (.special .whiteout)) :
-    lookup name (mergedEntries lower upper) = none := by
+    Tree.find name (mergedEntries lower upper) = none := by
   rw [lookup_merged name upper lower distinct, whiteout]
   rfl
+
+/-! ## Canonical form -/
+
+mutual
+
+/-- Whether every name at and below an upper node is a valid entry name. -/
+def wellNamed : Upper → Bool
+  | .dir _ entries => wellNamedIn entries
+  | .file _ _ _ => true
+  | .symlink _ => true
+  | .special _ => true
+
+/-- Whether every name in an upper directory, at every depth, is a valid
+entry name. This is all a listing must satisfy for the commit to be
+canonical; its order does not matter. -/
+def wellNamedIn : Layer → Bool
+  | [] => true
+  | (name, node) :: rest => validName name && wellNamed node && wellNamedIn rest
+
+end
+
+/-- The empty directory is canonical. -/
+theorem canonical_empty : Tree.Canonical (.dir []) :=
+  .dir [] List.Pairwise.nil (fun _ _ member => by simp at member) (fun _ _ member => by simp at member)
+
+/-- The directory in a slot of a canonical directory is canonical. -/
+theorem entriesOf_canonical {slot : Option Node} (canonical : ∀ node, slot = some node → Tree.Canonical node) :
+    Tree.Canonical (.dir (entriesOf slot)) := by
+  cases slot with
+  | none => exact canonical_empty
+  | some node =>
+    cases node with
+    | dir entries => exact canonical _ rfl
+    | file executable size content => exact canonical_empty
+    | symlink target => exact canonical_empty
+
+mutual
+
+/-- What an upper node with valid names presents over a canonical directory
+is canonical. -/
+theorem present_canonical : ∀ (node : Upper) (below : Option Node) (result : Node),
+    wellNamed node = true → Tree.Canonical (.dir (entriesOf below)) → present below node = some result →
+    Tree.Canonical result
+  | .file _ _ _, _, _, _, _, shown => by
+    simp only [present, Option.some.injEq] at shown
+    exact shown ▸ .file _ _ _
+  | .symlink _, _, _, _, _, shown => by
+    simp only [present, Option.some.injEq] at shown
+    exact shown ▸ .symlink _
+  | .special _, _, _, _, _, shown => by simp [present] at shown
+  | .dir replaces entries, below, result, named, canonical, shown => by
+    simp only [present, Option.some.injEq] at shown
+    simp only [wellNamed] at named
+    subst shown
+    cases replaces
+    · exact mergedEntries_canonical entries _ named canonical
+    · exact mergedEntries_canonical entries _ named canonical_empty
+
+/-- Merging an upper directory with valid names over a canonical directory
+gives a canonical directory, whatever the order of the upper entries. -/
+theorem mergedEntries_canonical : ∀ (upper : Layer) (current : List (Bytes × Node)),
+    wellNamedIn upper = true → Tree.Canonical (.dir current) →
+    Tree.Canonical (.dir (mergedEntries current upper))
+  | [], _, _, canonical => canonical
+  | (name, node) :: rest, current, named, canonical => by
+    simp only [wellNamedIn, Bool.and_eq_true] at named
+    rw [mergedEntries]
+    refine mergedEntries_canonical rest _ named.2 ?_
+    cases shown : present (Tree.find name current) node with
+    | none => exact Tree.canonical_erase name canonical
+    | some result =>
+      exact Tree.canonical_insert canonical named.1.1
+        (present_canonical node _ result named.1.2
+          (entriesOf_canonical fun child found => canonical.find found) shown)
+
+end
+
+/-- What the mount presents over a canonical lower tree is a canonical tree,
+when the upper directory's names are valid. -/
+theorem merged_canonical {lower : Node} {upper : Layer} (canonical : Tree.Canonical lower)
+    (named : wellNamedIn upper = true) : Tree.Canonical (merged lower upper) :=
+  mergedEntries_canonical upper _ named
+    (entriesOf_canonical fun _ found => Option.some.inj found ▸ canonical)
+
+/-- A commit over a canonical lower tree is a canonical tree, when the upper
+directory's names are valid. The upper directory may be listed in any
+order. -/
+theorem commit_canonical {lower result : Node} {upper : Layer} (canonical : Tree.Canonical lower)
+    (named : wellNamedIn upper = true) (committed : commit lower upper = .ok result) :
+    Tree.Canonical result := by
+  unfold commit at committed
+  split at committed
+  · simp only [Except.ok.injEq] at committed
+    rw [← committed, applyAll_edits]
+    exact merged_canonical canonical named
+  · simp at committed
+
+/-! ## Edits in the tree algebra -/
+
+/-- A `put` edit is `Tree.put` at the edit's path: whenever the tree algebra
+accepts the put, it gives the directory the edit gives. -/
+theorem alter_put (name : Bytes) (node : Node) : ∀ (dir : Path) (entries : List (Bytes × Node))
+    (result : Node), Tree.put (.dir entries) (dir ++ [name]) node = some result →
+    result = .dir (alter dir name (.put node) entries)
+  | [], entries, result, done => by
+    simp only [List.nil_append, Tree.put] at done
+    split at done
+    · split at done <;> simp_all [alter, place, Change.result]
+    · simp at done
+  | step :: rest, entries, result, done => by
+    simp only [List.cons_append, Tree.put] at done
+    split at done
+    · split at done
+      · next next found =>
+        cases stepped : Tree.put next (rest ++ [name]) node with
+        | none => simp [stepped] at done
+        | some below =>
+          simp only [stepped, Option.map_some, Option.some.injEq] at done
+          cases next with
+          | dir inner =>
+            rw [alter_put name node rest inner below stepped] at done
+            simp [alter, found, ← done]
+          | file executable size content => cases rest <;> simp [Tree.put] at stepped
+          | symlink target => cases rest <;> simp [Tree.put] at stepped
+      · simp at done
+    · simp at done
+
+/-- A `remove` edit is `Tree.remove` at the edit's path: whenever the tree
+algebra accepts the removal, it gives the directory the edit gives. -/
+theorem alter_remove (name : Bytes) : ∀ (dir : Path) (entries : List (Bytes × Node)) (result : Node),
+    Tree.remove (.dir entries) (dir ++ [name]) = some result →
+    result = .dir (alter dir name .remove entries)
+  | [], entries, result, done => by
+    simp only [List.nil_append, Tree.remove] at done
+    split at done <;> simp_all [alter, place, Change.result]
+  | step :: rest, entries, result, done => by
+    simp only [List.cons_append, Tree.remove] at done
+    split at done
+    · next next found =>
+      simp only [List.append_eq_nil_iff, List.cons_ne_self, and_false, ↓reduceIte] at done
+      cases stepped : Tree.remove next (rest ++ [name]) with
+      | none => simp [stepped] at done
+      | some below =>
+        simp only [stepped, Option.map_some, Option.some.injEq] at done
+        cases next with
+        | dir inner =>
+          rw [alter_remove name rest inner below stepped] at done
+          simp [alter, found, ← done]
+        | file executable size content => cases rest <;> simp [Tree.remove] at stepped
+        | symlink target => cases rest <;> simp [Tree.remove] at stepped
+    · simp at done
 
 /-! ## The writable mount as a surface -/
 

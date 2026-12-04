@@ -3,13 +3,22 @@
    {"target":
     "blake3:0101010101010101010101010101010101010101010101010101010101010101",
     "seq": 4,
+    "retired": [],
     "epoch": 2},
    "name": "heads/main"},
   {"record":
    {"target":
     "blake3:0101010101010101010101010101010101010101010101010101010101010101",
     "seq": 1,
+    "retired": [],
     "epoch": 7},
    "name": "heads/new"}],
  "outcomes":
- ["invalid", "invalid", "invalid", "invalid", "invalid", "invalid", "written"]}
+ ["invalid",
+  "invalid",
+  "invalid",
+  "invalid",
+  "invalid",
+  "invalid",
+  "invalid",
+  "written"]}

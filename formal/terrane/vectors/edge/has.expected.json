@@ -1,0 +1,5 @@
+{"status": 200,
+ "outcome": "ok",
+ "detail": null,
+ "bytes": "4101",
+ "body": {"present": [true, false]}}

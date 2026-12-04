@@ -1,0 +1,26 @@
+{
+ "command": {
+  "op": "cycle",
+  "epoch": 7,
+  "first": [
+   "c1",
+   "t1",
+   "f1"
+  ],
+  "candidates": [
+   "pack-a",
+   "pack-b"
+  ],
+  "second": [
+   "c1",
+   "t1",
+   "f1",
+   "c2",
+   "t2",
+   "f2"
+  ],
+  "doomed": [
+   "pack-a"
+  ]
+ }
+}

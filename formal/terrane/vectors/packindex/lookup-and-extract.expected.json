@@ -1,0 +1,7 @@
+{"range": {"offset": 51, "length": 5, "codec": 0, "bytes": 43},
+ "body":
+ {"stored": "776f726c64",
+  "kind": "chunk",
+  "id":
+  "blake3:277f67fb3962d94d29d637b90529f899dd36e1ab45a7ae8a9fba268e5684f03a",
+  "codec": 0}}

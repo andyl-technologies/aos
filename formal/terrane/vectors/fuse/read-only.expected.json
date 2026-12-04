@@ -1,0 +1,14 @@
+{"replies":
+ [{"error": "EROFS", "errno": 30},
+  {"error": "EROFS", "errno": 30},
+  {"error": "EROFS", "errno": 30},
+  {"error": "EROFS", "errno": 30},
+  {"error": "EROFS", "errno": 30},
+  {"error": "EROFS", "errno": 30},
+  {"statfs":
+   {"nameMax": 255,
+    "filesFree": 0,
+    "files": 7,
+    "blocks": 0,
+    "blockSize": 4096}},
+  {"error": "ENOSYS", "errno": 38}]}

@@ -1,0 +1,26 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "size": 10,
+        "executable": true,
+        "content":
+        {"inline":
+         "blake3:1111111111111111111111111111111111111111111111111111111111111111"}},
+       "name": "run"}]},
+    "name": "bin"},
+   {"node": {"type": "dir", "entries": []}, "name": "empty"},
+   {"node": {"type": "symlink", "target": "../../etc/passwd"},
+    "name": "latest"},
+   {"node":
+    {"type": "file",
+     "size": 20,
+     "executable": false,
+     "content":
+     {"inline":
+      "blake3:2222222222222222222222222222222222222222222222222222222222222222"}},
+    "name": "readme"}]}}

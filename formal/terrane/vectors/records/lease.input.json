@@ -1,0 +1,9 @@
+{
+ "encode": {
+  "type": "lease",
+  "store": "000102030405060708090a0b0c0d0e0f",
+  "holder": "gc-1",
+  "epoch": 7,
+  "expiry": 1000
+ }
+}
