@@ -21,7 +21,7 @@ mod atomic;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +29,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use digest::Digest as _;
+use sha2::Sha256;
 use ssh2::Session;
 
 use super::conditional::{WritePrecondition, LOCK_WAIT};
@@ -39,6 +41,32 @@ use crate::types::{Method, TransferBody, TransferOutput, TransferRequest, Transf
 /// Size of read/write chunks for SFTP I/O.
 const SFTP_CHUNK_SIZE: usize = 32 * 1024; // 32KB
 
+/// Default TCP connect timeout for SFTP connections.
+const DEFAULT_SFTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default SSH/SFTP I/O timeout.
+const DEFAULT_SFTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Policy controlling SSH server host-key verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostKeyPolicy {
+    /// Require the remote server's host key to match an entry in
+    /// `~/.ssh/known_hosts` (or `/etc/ssh/ssh_known_hosts`).
+    #[default]
+    VerifyKnownHosts,
+    /// Skip host-key verification (insecure; only for explicit opt-in).
+    InsecureAcceptAny,
+}
+
+/// Cache key isolating SFTP sessions by endpoint, resolved user, and credential.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SessionKey {
+    host: String,
+    port: u16,
+    user: String,
+    cred_fingerprint: String,
+}
+
 /// A cached session with last-used timestamp for idle eviction.
 struct CachedSession {
     session: Arc<Mutex<Session>>,
@@ -47,33 +75,57 @@ struct CachedSession {
 
 /// SFTP protocol handler.
 ///
-/// SSH sessions are cached per `host:port` and reused across
-/// transfers; sessions idle longer than the configured timeout are
-/// evicted on the next access. Because the underlying `ssh2` library
-/// is synchronous, all remote I/O runs on the Tokio blocking thread
-/// pool.
+/// SSH sessions are cached per `(host, port, user, credential_fingerprint)` and
+/// reused across transfers; sessions idle longer than the configured timeout
+/// are evicted on the next access. Because the underlying `ssh2` library is
+/// synchronous, all remote I/O runs on the Tokio blocking thread pool.
 pub struct SftpProtocol {
-    /// Cached sessions keyed by "host:port".
-    sessions: Mutex<BTreeMap<String, CachedSession>>,
+    /// Cached sessions keyed by `(host, port, user, cred_fingerprint)`.
+    sessions: Mutex<BTreeMap<SessionKey, CachedSession>>,
     /// Idle timeout for cached sessions.
     idle_timeout: Duration,
+    /// TCP connection timeout.
+    connect_timeout: Duration,
+    /// Per-operation SSH/SFTP I/O timeout.
+    io_timeout: Duration,
+    /// Server host-key verification policy.
+    host_key_policy: HostKeyPolicy,
 }
 
 impl SftpProtocol {
-    /// Create a new SFTP protocol handler with default idle timeout (90s).
+    /// Create a new SFTP protocol handler with default idle timeout (90s)
+    /// and strict `known_hosts` verification.
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(BTreeMap::new()),
             idle_timeout: Duration::from_secs(90),
+            connect_timeout: DEFAULT_SFTP_CONNECT_TIMEOUT,
+            io_timeout: DEFAULT_SFTP_IO_TIMEOUT,
+            host_key_policy: HostKeyPolicy::VerifyKnownHosts,
         }
     }
 
     /// Create a new SFTP protocol handler with a custom idle timeout.
     pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
-            sessions: Mutex::new(BTreeMap::new()),
             idle_timeout,
+            ..Self::new()
         }
+    }
+
+    /// Configure the SSH server host-key verification policy.
+    #[must_use]
+    pub fn with_host_key_policy(mut self, policy: HostKeyPolicy) -> Self {
+        self.host_key_policy = policy;
+        self
+    }
+
+    /// Configure TCP connect and SSH I/O timeouts.
+    #[must_use]
+    pub fn with_timeouts(mut self, connect_timeout: Duration, io_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self.io_timeout = io_timeout;
+        self
     }
 
     /// Parse an SFTP URL into (host, port, username, path).
@@ -105,8 +157,61 @@ impl SftpProtocol {
         Ok((host, port, username, path))
     }
 
+    fn resolve_user(username: Option<&str>, auth: Option<&Credential>) -> String {
+        if let Some(Credential::SshPassword { username: u, .. }) = auth {
+            return u.clone();
+        }
+        username
+            .map(str::to_string)
+            .or_else(|| std::env::var("USER").ok())
+            .unwrap_or_else(|| "root".to_string())
+    }
+
+    fn credential_fingerprint(auth: Option<&Credential>) -> String {
+        let mut hasher = Sha256::new();
+        match auth {
+            None => hasher.update(b"none"),
+            Some(Credential::SshKey {
+                key_path,
+                password,
+                use_agent,
+            }) => {
+                hasher.update(b"ssh_key\0");
+                if let Some(path) = key_path {
+                    hasher.update(path.to_string_lossy().as_bytes());
+                }
+                hasher.update(b"\0");
+                if let Some(pw) = password {
+                    hasher.update(pw.as_bytes());
+                }
+                hasher.update([u8::from(*use_agent)]);
+            }
+            Some(Credential::SshPassword { username, password }) => {
+                hasher.update(b"ssh_password\0");
+                hasher.update(username.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(password.as_bytes());
+            }
+            Some(_) => hasher.update(b"other"),
+        }
+        hex::encode(hasher.finalize())
+    }
+
+    fn session_key(
+        host: &str,
+        port: u16,
+        username: Option<&str>,
+        auth: Option<&Credential>,
+    ) -> SessionKey {
+        SessionKey {
+            host: host.to_ascii_lowercase(),
+            port,
+            user: Self::resolve_user(username, auth),
+            cred_fingerprint: Self::credential_fingerprint(auth),
+        }
+    }
+
     /// Get or create an SSH session for the given host, evicting idle sessions.
-    #[allow(clippy::disallowed_methods)]
     fn get_session(
         &self,
         host: &str,
@@ -114,11 +219,14 @@ impl SftpProtocol {
         username: Option<&str>,
         auth: Option<&Credential>,
     ) -> Result<Arc<Mutex<Session>>> {
-        let key = format!("{host}:{port}");
+        let key = Self::session_key(host, port, username, auth);
         let now = Instant::now();
 
         {
-            let mut sessions = self.sessions.lock().unwrap();
+            let mut sessions = self
+                .sessions
+                .lock()
+                .map_err(|e| anyhow::anyhow!("SFTP session cache lock poisoned: {e}"))?;
 
             // Evict expired sessions.
             sessions.retain(|_, cached| now.duration_since(cached.last_used) < self.idle_timeout);
@@ -130,10 +238,21 @@ impl SftpProtocol {
         }
 
         // Create new session.
-        let session = Self::create_session(host, port, username, auth)?;
+        let session = Self::create_session(
+            host,
+            port,
+            &key.user,
+            auth,
+            self.connect_timeout,
+            self.io_timeout,
+            self.host_key_policy,
+        )?;
         let session = Arc::new(Mutex::new(session));
 
-        let mut sessions = self.sessions.lock().unwrap();
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|e| anyhow::anyhow!("SFTP session cache lock poisoned: {e}"))?;
         sessions.insert(
             key,
             CachedSession {
@@ -145,36 +264,96 @@ impl SftpProtocol {
         Ok(session)
     }
 
-    /// Connect, handshake, and authenticate a new SSH session.
-    ///
-    /// The username falls back to `$USER`, then `"root"`. The
-    /// authentication chain depends on the credential:
-    ///
-    /// - [`Credential::SshKey`]: agent (if `use_agent`), then the
-    ///   explicit key file.
-    /// - [`Credential::SshPassword`]: password auth only.
-    /// - No/other credential: agent auth.
-    ///
-    /// If none of the above succeeds, the default key files
-    /// `~/.ssh/id_ed25519` and `~/.ssh/id_rsa` are tried as a last
-    /// resort before failing.
+    fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .with_context(|| format!("resolving {host}:{port}"))?
+            .collect();
+        if addrs.is_empty() {
+            anyhow::bail!("no socket addresses resolved for {host}:{port}");
+        }
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("connection failed")))
+        .with_context(|| format!("connecting to {host}:{port}"))
+    }
+
+    fn verify_host_key(
+        session: &Session,
+        host: &str,
+        port: u16,
+        policy: HostKeyPolicy,
+    ) -> Result<()> {
+        if policy == HostKeyPolicy::InsecureAcceptAny {
+            return Ok(());
+        }
+
+        let (remote_key, _key_type) = session
+            .host_key()
+            .ok_or_else(|| anyhow::anyhow!("SSH server {host}:{port} presented no host key"))?;
+        let mut known_hosts = session
+            .known_hosts()
+            .context("initializing SSH known_hosts store")?;
+
+        let mut loaded_any = false;
+        if let Ok(home) = std::env::var("HOME") {
+            let user_known_hosts = PathBuf::from(home).join(".ssh/known_hosts");
+            if user_known_hosts.is_file() {
+                known_hosts
+                    .read_file(&user_known_hosts, ssh2::KnownHostFileKind::OpenSSH)
+                    .with_context(|| format!("reading {}", user_known_hosts.display()))?;
+                loaded_any = true;
+            }
+        }
+        let system_known_hosts = Path::new("/etc/ssh/ssh_known_hosts");
+        if system_known_hosts.is_file() {
+            let _ = known_hosts.read_file(system_known_hosts, ssh2::KnownHostFileKind::OpenSSH);
+            loaded_any = true;
+        }
+        if !loaded_any {
+            anyhow::bail!(
+                "SSH host key verification failed for {host}:{port}: no known_hosts file found"
+            );
+        }
+
+        match known_hosts.check_port(host, port, remote_key) {
+            ssh2::CheckResult::Match => Ok(()),
+            ssh2::CheckResult::Mismatch => anyhow::bail!(
+                "SSH host key mismatch for {host}:{port}: remote key does not match known_hosts"
+            ),
+            ssh2::CheckResult::NotFound => anyhow::bail!(
+                "SSH host key for {host}:{port} is not present in known_hosts"
+            ),
+            ssh2::CheckResult::Failure => anyhow::bail!(
+                "SSH host key verification failed for {host}:{port}"
+            ),
+        }
+    }
+
+    /// Connect, handshake, verify host key, and authenticate a new SSH session.
     fn create_session(
         host: &str,
         port: u16,
-        username: Option<&str>,
+        user: &str,
         auth: Option<&Credential>,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        host_key_policy: HostKeyPolicy,
     ) -> Result<Session> {
-        let tcp = TcpStream::connect(format!("{host}:{port}"))
-            .with_context(|| format!("connecting to {host}:{port}"))?;
+        let tcp = Self::connect_with_timeout(host, port, connect_timeout)?;
 
         let mut session = Session::new().context("creating SSH session")?;
+        session.set_timeout(u32::try_from(io_timeout.as_millis()).unwrap_or(u32::MAX));
         session.set_tcp_stream(tcp);
         session.handshake().context("SSH handshake failed")?;
-
-        let user = username
-            .map(|s| s.to_string())
-            .or_else(|| std::env::var("USER").ok())
-            .unwrap_or_else(|| "root".to_string());
+        Self::verify_host_key(&session, host, port, host_key_policy)?;
 
         let mut authenticated = false;
 
@@ -185,13 +364,13 @@ impl SftpProtocol {
                 use_agent,
             }) => {
                 if *use_agent {
-                    authenticated = try_agent_auth(&session, &user);
+                    authenticated = try_agent_auth(&session, user);
                 }
 
                 if !authenticated {
                     if let Some(ref kp) = key_path {
                         if session
-                            .userauth_pubkey_file(&user, None, Path::new(kp), password.as_deref())
+                            .userauth_pubkey_file(user, None, Path::new(kp), password.as_deref())
                             .is_ok()
                         {
                             authenticated = true;
@@ -209,7 +388,7 @@ impl SftpProtocol {
                 authenticated = true;
             }
             _ => {
-                authenticated = try_agent_auth(&session, &user);
+                authenticated = try_agent_auth(&session, user);
             }
         }
 
@@ -220,7 +399,7 @@ impl SftpProtocol {
                 let key_path = PathBuf::from(&home).join(".ssh").join(key_name);
                 if key_path.exists()
                     && session
-                        .userauth_pubkey_file(&user, None, &key_path, None)
+                        .userauth_pubkey_file(user, None, &key_path, None)
                         .is_ok()
                 {
                     authenticated = true;
@@ -774,5 +953,28 @@ mod tests {
     fn test_idle_timeout_config() {
         let proto = SftpProtocol::with_idle_timeout(Duration::from_secs(30));
         assert_eq!(proto.idle_timeout, Duration::from_secs(30));
+        assert_eq!(proto.host_key_policy, HostKeyPolicy::VerifyKnownHosts);
+    }
+
+    #[test]
+    fn test_session_key_isolates_user_and_credentials() {
+        let k1 = SftpProtocol::session_key("host.example", 22, Some("alice"), None);
+        let k2 = SftpProtocol::session_key("host.example", 22, Some("bob"), None);
+        assert_ne!(k1, k2);
+
+        let c1 = Credential::SshKey {
+            key_path: Some(PathBuf::from("/tmp/key1")),
+            password: None,
+            use_agent: false,
+        };
+        let c2 = Credential::SshKey {
+            key_path: Some(PathBuf::from("/tmp/key2")),
+            password: None,
+            use_agent: false,
+        };
+        assert_ne!(
+            SftpProtocol::session_key("host.example", 22, Some("alice"), Some(&c1)),
+            SftpProtocol::session_key("host.example", 22, Some("alice"), Some(&c2)),
+        );
     }
 }

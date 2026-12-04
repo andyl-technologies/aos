@@ -13,16 +13,20 @@
 //!   `FileHash`/`FileSize` narinfo fields (see [`crate::narinfo`]).
 
 use std::fs::File;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::pin::Pin;
 use std::process::{Child, ChildStdout, Stdio};
+use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context as _, Result};
 use aos_nix::aos_nix_env;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
+use futures_util::Stream;
 use sha2::{Digest, Sha256};
 use tempfile::tempfile_in;
-use tokio::process::Command;
+use tokio::process::{Child as TokioChild, ChildStdout as TokioChildStdout, Command};
 use tokio_util::io::ReaderStream;
 
 /// Compression algorithm for NAR responses.
@@ -77,6 +81,156 @@ impl Compression {
 ///
 /// Returns an error if `nix-store` or the compressor process cannot be
 /// spawned, or if a child's stdout pipe is unavailable.
+/// Guards a synchronous [`std::process::Child`] so it is always killed and
+/// reaped if dropped before being awaited.
+struct SyncChildGuard(Option<Child>);
+
+impl SyncChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn wait_checked(mut self, label: &'static str) -> std::io::Result<()> {
+        let Some(mut child) = self.0.take() else {
+            return Ok(());
+        };
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(std::io::Error::other(format!(
+                "{label} exited with status {status}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SyncChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            terminate_child(&mut child);
+        }
+    }
+}
+
+struct ManagedNarReading {
+    reader: ReaderStream<TokioChildStdout>,
+    dump_child: Option<SyncChildGuard>,
+    main_child: Option<TokioChild>,
+    main_label: &'static str,
+}
+
+enum ManagedNarState {
+    Reading(Box<ManagedNarReading>),
+    Waiting {
+        wait_fut: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>,
+    },
+    Done,
+}
+
+/// Streaming NAR response that owns the subprocess pipeline, kills and reaps
+/// child processes on early drop, and surfaces non-zero exit statuses as stream
+/// errors after EOF.
+struct ManagedNarStream {
+    state: ManagedNarState,
+}
+
+impl ManagedNarStream {
+    fn new(
+        stdout: TokioChildStdout,
+        dump_child: Option<Child>,
+        main_child: TokioChild,
+        main_label: &'static str,
+    ) -> Self {
+        Self {
+            state: ManagedNarState::Reading(Box::new(ManagedNarReading {
+                reader: ReaderStream::new(stdout),
+                dump_child: dump_child.map(SyncChildGuard::new),
+                main_child: Some(main_child),
+                main_label,
+            })),
+        }
+    }
+}
+
+impl Drop for ManagedNarStream {
+    fn drop(&mut self) {
+        if let ManagedNarState::Reading(reading) = &mut self.state {
+            if let Some(mut child) = reading.main_child.take() {
+                let _ = child.start_kill();
+                let _ = child.try_wait();
+            }
+            drop(reading.dump_child.take());
+        }
+    }
+}
+
+impl Stream for ManagedNarStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.state {
+                ManagedNarState::Reading(reading) => match Pin::new(&mut reading.reader).poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(Ok(bytes))) => return Poll::Ready(Some(Ok(bytes))),
+                    Poll::Ready(Some(Err(err))) => {
+                        if let Some(mut child) = reading.main_child.take() {
+                            let _ = child.start_kill();
+                            let _ = child.try_wait();
+                        }
+                        drop(reading.dump_child.take());
+                        this.state = ManagedNarState::Done;
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                    Poll::Ready(None) => {
+                        let mut taken_main = reading.main_child.take();
+                        let taken_dump = reading.dump_child.take();
+                        let label = reading.main_label;
+                        let wait_fut = Box::pin(async move {
+                            if let Some(child) = taken_main.as_mut() {
+                                let status = child.wait().await?;
+                                if !status.success() {
+                                    // Kill/reap upstream dump process on downstream failure.
+                                    drop(taken_dump);
+                                    return Err(std::io::Error::other(format!(
+                                        "{label} exited with status {status}"
+                                    )));
+                                }
+                            }
+                            if let Some(dump_guard) = taken_dump {
+                                tokio::task::spawn_blocking(move || {
+                                    dump_guard.wait_checked("nix-store --dump")
+                                })
+                                .await
+                                .map_err(|err| {
+                                    std::io::Error::other(format!(
+                                        "waiting for nix-store --dump task failed: {err}"
+                                    ))
+                                })??;
+                            }
+                            Ok(())
+                        });
+                        this.state = ManagedNarState::Waiting { wait_fut };
+                    }
+                },
+                ManagedNarState::Waiting { wait_fut } => match wait_fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) => {
+                        this.state = ManagedNarState::Done;
+                        return Poll::Ready(None);
+                    }
+                    Poll::Ready(Err(err)) => {
+                        this.state = ManagedNarState::Done;
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                },
+                ManagedNarState::Done => return Poll::Ready(None),
+            }
+        }
+    }
+}
+
 pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Body> {
     match compression {
         Compression::None => {
@@ -85,6 +239,7 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
                 .args(["--dump", store_path])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .spawn()
                 .context("spawning nix-store --dump")
                 .map_err(|e| {
@@ -93,7 +248,7 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
                 })?;
 
             let stdout = child.stdout.take().context("no stdout")?;
-            let stream = ReaderStream::new(stdout);
+            let stream = ManagedNarStream::new(stdout, None, child, "nix-store --dump");
             Ok(Body::from_stream(stream))
         }
         Compression::Zstd { level } => {
@@ -111,23 +266,41 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
                     e
                 })?;
 
-            let dump_stdout: Stdio = dump.stdout.take().context("no stdout")?.into();
+            let dump_stdout: Stdio = match dump.stdout.take() {
+                Some(stdout) => stdout.into(),
+                None => {
+                    terminate_child(&mut dump);
+                    anyhow::bail!("no stdout");
+                }
+            };
 
             let level_arg = format!("-{level}");
-            let mut zstd_child = Command::new("zstd")
+            let mut zstd_child = match Command::new("zstd")
                 .args(["-c", &level_arg])
                 .stdin(dump_stdout)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .spawn()
                 .context("spawning zstd compressor")
-                .map_err(|e| {
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    terminate_child(&mut dump);
                     tracing::error!(store_path = %store_path, error = %e, "zstd compressor failed to spawn");
-                    e
-                })?;
+                    return Err(e);
+                }
+            };
 
-            let zstd_stdout = zstd_child.stdout.take().context("no stdout from zstd")?;
-            let stream = ReaderStream::new(zstd_stdout);
+            let zstd_stdout = match zstd_child.stdout.take() {
+                Some(stdout) => stdout,
+                None => {
+                    let _ = zstd_child.start_kill();
+                    terminate_child(&mut dump);
+                    anyhow::bail!("no stdout from zstd");
+                }
+            };
+            let stream = ManagedNarStream::new(zstd_stdout, Some(dump), zstd_child, "zstd");
             Ok(Body::from_stream(stream))
         }
         Compression::Xz { level } => {
@@ -143,23 +316,41 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
                     e
                 })?;
 
-            let dump_stdout: Stdio = dump.stdout.take().context("no stdout")?.into();
+            let dump_stdout: Stdio = match dump.stdout.take() {
+                Some(stdout) => stdout.into(),
+                None => {
+                    terminate_child(&mut dump);
+                    anyhow::bail!("no stdout");
+                }
+            };
 
             let level_arg = format!("-{level}");
-            let mut xz_child = Command::new("xz")
+            let mut xz_child = match Command::new("xz")
                 .args(["-c", "-T0", &level_arg])
                 .stdin(dump_stdout)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .spawn()
                 .context("spawning xz compressor")
-                .map_err(|e| {
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    terminate_child(&mut dump);
                     tracing::error!(store_path = %store_path, error = %e, "xz compressor failed to spawn");
-                    e
-                })?;
+                    return Err(e);
+                }
+            };
 
-            let xz_stdout = xz_child.stdout.take().context("no stdout from xz")?;
-            let stream = ReaderStream::new(xz_stdout);
+            let xz_stdout = match xz_child.stdout.take() {
+                Some(stdout) => stdout,
+                None => {
+                    let _ = xz_child.start_kill();
+                    terminate_child(&mut dump);
+                    anyhow::bail!("no stdout from xz");
+                }
+            };
+            let stream = ManagedNarStream::new(xz_stdout, Some(dump), xz_child, "xz");
             Ok(Body::from_stream(stream))
         }
     }
@@ -419,5 +610,28 @@ mod tests {
 
         assert!(error.to_string().contains("exceeds materialization limit"));
         assert!(output.len() <= 8);
+    }
+
+    #[tokio::test]
+    async fn managed_nar_stream_surfaces_non_zero_child_exit_status() {
+        use futures_util::StreamExt as _;
+
+        let mut child = tokio::process::Command::new("false")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut stream = super::ManagedNarStream::new(stdout, None, child, "false");
+
+        let mut saw_err = false;
+        while let Some(item) = stream.next().await {
+            if let Err(err) = item {
+                assert!(err.to_string().contains("exited with status"));
+                saw_err = true;
+            }
+        }
+        assert!(saw_err, "non-zero exit status must surface as stream error");
     }
 }

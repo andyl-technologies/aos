@@ -249,7 +249,11 @@ pub async fn run_remote_attr(
             }
         }
 
-        let pack_data = (!pack_paths.is_empty()).then(|| aos_nar::pack::create_pack(&pack_paths));
+        let pack_data = if pack_paths.is_empty() {
+            None
+        } else {
+            Some(aos_nar::pack::create_pack(&pack_paths)?)
+        };
         let upload_bytes = pack_data
             .as_ref()
             .map_or(0, |pack| pack.len() as u64)

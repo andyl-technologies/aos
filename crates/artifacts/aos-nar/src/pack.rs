@@ -8,11 +8,12 @@
 //! everything before it for integrity checking. See [`create_pack`] for
 //! the exact byte layout.
 
+use anyhow::{Context as _, Result, ensure};
 use sha2::{Digest, Sha256};
 
 /// A store path to be included in an upload pack.
 pub struct PackPath {
-    /// 32-character hex store hash (e.g. the hash portion of a Nix store path).
+    /// 32-character ASCII store hash (e.g. the hash portion of a Nix store path).
     pub hash: String,
     /// NAR export data for this path.
     pub nar_data: Vec<u8>,
@@ -31,16 +32,28 @@ pub struct PackPath {
 /// - SHA-256 digest of everything above (32 bytes)
 ///
 /// The entire pack is assembled in memory; callers streaming very large
-/// closures should keep that in mind. Each [`PackPath::hash`] is written
-/// verbatim, so it must be exactly 32 ASCII bytes for the result to be
-/// parseable.
-pub fn create_pack(paths: &[PackPath]) -> Vec<u8> {
+/// closures should keep that in mind.
+///
+/// # Errors
+///
+/// Returns an error if `paths.len()` exceeds `u32::MAX` or if any
+/// [`PackPath::hash`] is not exactly 32 ASCII bytes.
+pub fn create_pack(paths: &[PackPath]) -> Result<Vec<u8>> {
+    let count = u32::try_from(paths.len()).context("upload pack entry count exceeds u32::MAX")?;
+    for p in paths {
+        ensure!(
+            p.hash.len() == 32 && p.hash.is_ascii(),
+            "upload pack store hash must be 32 ASCII bytes, got {} bytes",
+            p.hash.len()
+        );
+    }
+
     let mut buf = Vec::new();
 
     // Header.
     buf.extend_from_slice(b"AOSP");
     buf.extend_from_slice(&1u32.to_be_bytes());
-    buf.extend_from_slice(&(paths.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&count.to_be_bytes());
 
     // Entries.
     for p in paths {
@@ -53,7 +66,7 @@ pub fn create_pack(paths: &[PackPath]) -> Vec<u8> {
     let hash = Sha256::digest(&buf);
     buf.extend_from_slice(&hash);
 
-    buf
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -67,7 +80,7 @@ mod tests {
             nar_data: vec![0xDE, 0xAD],
         }];
 
-        let pack = create_pack(&paths);
+        let pack = create_pack(&paths).unwrap();
 
         // Magic.
         assert_eq!(&pack[0..4], b"AOSP");
@@ -90,9 +103,18 @@ mod tests {
 
     #[test]
     fn empty_pack() {
-        let pack = create_pack(&[]);
+        let pack = create_pack(&[]).unwrap();
         // Magic(4) + version(4) + count(4) + sha256(32) = 44
         assert_eq!(pack.len(), 44);
         assert_eq!(&pack[8..12], &0u32.to_be_bytes());
+    }
+
+    #[test]
+    fn rejects_invalid_hash_length() {
+        let paths = vec![PackPath {
+            hash: "short".to_string(),
+            nar_data: vec![1, 2, 3],
+        }];
+        assert!(create_pack(&paths).is_err());
     }
 }

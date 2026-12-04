@@ -64,7 +64,7 @@ async fn atomic_write(destination: &std::path::Path, data: &[u8]) -> Result<()> 
 
         let write_result = async {
             file.write_all(data).await?;
-            file.flush().await?;
+            file.sync_all().await?;
             drop(file);
             tokio::fs::rename(&temporary, destination)
                 .await
@@ -74,7 +74,9 @@ async fn atomic_write(destination: &std::path::Path, data: &[u8]) -> Result<()> 
                         temporary.display(),
                         destination.display()
                     )
-                })
+                })?;
+            sync_parent_dir(parent).await?;
+            Ok(())
         }
         .await;
         if write_result.is_err() {
@@ -87,6 +89,29 @@ async fn atomic_write(destination: &std::path::Path, data: &[u8]) -> Result<()> 
         "could not reserve a temporary file beside {}",
         destination.display()
     )
+}
+
+/// Flushes directory metadata so a completed atomic rename survives power loss.
+async fn sync_parent_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let handle = std::fs::File::open(&dir)
+                .with_context(|| format!("opening directory {} for fsync", dir.display()))?;
+            handle
+                .sync_all()
+                .with_context(|| format!("syncing directory {}", dir.display()))?;
+            Ok(())
+        })
+        .await
+        .context("parent directory fsync task panicked")??;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 /// Exclusive lock file that serializes conditional writes of one target.

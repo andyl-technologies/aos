@@ -962,6 +962,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
+ "zeroize",
  "zstd",
 ]
 
@@ -1117,6 +1118,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "url",
+ "xz2",
  "zbus",
  "zstd",
 ]
@@ -1403,6 +1405,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]

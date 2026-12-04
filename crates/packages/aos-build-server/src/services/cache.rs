@@ -236,7 +236,8 @@ impl CacheService for CacheServiceImpl {
         let info = self
             .state
             .store
-            .path_info(&store_path)
+            .path_info_async(store_path.clone())
+            .await
             .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("store query: {e}")))?
             .ok_or_else(|| ConnectError::new(ErrorCode::NotFound, "path not in store"))?;
 
@@ -290,20 +291,19 @@ impl CacheService for CacheServiceImpl {
         services::require_rpc_view(&ctx, &self.state, view)?;
 
         let store_paths: Vec<String> = req.store_paths.iter().map(|s| s.to_string()).collect();
-        let mut missing = Vec::new();
-
-        for path in &store_paths {
-            match self.state.store.is_valid_path_or_hash(path) {
-                Ok(true) => {}
-                Ok(false) => missing.push(path.clone()),
-                Err(e) => {
-                    return Err(ConnectError::new(
-                        ErrorCode::Internal,
-                        format!("store query: {e}"),
-                    ));
+        let store = self.state.store.clone();
+        let missing = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
+            let mut missing = Vec::new();
+            for path in &store_paths {
+                if !store.is_valid_path_or_hash(path)? {
+                    missing.push(path.clone());
                 }
             }
-        }
+            Ok(missing)
+        })
+        .await
+        .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("store query task: {e}")))?
+        .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("store query: {e}")))?;
 
         Response::ok(QueryMissingResponse {
             missing,
@@ -360,6 +360,13 @@ impl CacheService for CacheServiceImpl {
             .get_view(view)
             .ok_or_else(|| ConnectError::new(ErrorCode::NotFound, "unknown view"))?;
         services::require_rpc_read_access(&ctx, &self.state, view, view_config.anonymous_read)?;
+
+        if req.offset != 0 {
+            return Err(ConnectError::new(
+                ErrorCode::Unimplemented,
+                "resumed ConnectRPC NAR downloads with non-zero offset are not supported",
+            ));
+        }
 
         let zstd_level = self.state.config.compression.level;
         let (name, compression) = if let Some(name) = filename.strip_suffix(".nar.zst") {
@@ -1107,5 +1114,34 @@ Sig: cache.example:signature
         assert_eq!(parsed.references, vec!["dep456-lib-1.0"]);
         assert_eq!(parsed.deriver, "drv789-tool.drv");
         assert_eq!(parsed.signatures, vec!["cache.example:signature"]);
+    }
+
+    #[tokio::test]
+    async fn download_rejects_non_zero_offset_with_unimplemented() {
+        use buffa::Message as _;
+        use buffa::view::MessageView as _;
+
+        let (_directory, service, ctx) = test_service_with(1024, |cfg| {
+            cfg.views[0].anonymous_read = true;
+        });
+        let req = DownloadRequest {
+            view: "default".into(),
+            filename: "0123456789abcdfghijklmnpqrsvwxyz.nar".into(),
+            offset: 64,
+            ..Default::default()
+        };
+        let body = axum::body::Bytes::from(req.encode_to_vec());
+        let view = <DownloadRequest as buffa::HasMessageView>::View::decode_view(&body).unwrap();
+        let err = match CacheService::download(
+            &service,
+            ctx,
+            ServiceRequest::<DownloadRequest>::from_parts(&view, &body),
+        )
+        .await
+        {
+            Ok(_) => panic!("non-zero offset download must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, ErrorCode::Unimplemented);
     }
 }

@@ -386,7 +386,7 @@ fn read_zero_padding(reader: &mut impl Read, size: u64, label: &str) -> Result<(
 
 fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, size: u64) -> Result<()> {
     let mut remaining = size;
-    let mut buffer = [0_u8; 1024 * 1024];
+    let mut buffer = vec![0_u8; HASH_BUF_SIZE];
     while remaining != 0 {
         let wanted = usize::try_from(remaining.min(buffer.len() as u64))
             .context("converting NAR read size")?;

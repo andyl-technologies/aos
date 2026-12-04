@@ -90,6 +90,13 @@ pub fn hash_nar_command(mut command: Command, timeout: Duration) -> Result<(Sha2
     let deadline = Instant::now()
         .checked_add(timeout)
         .context("NAR deadline overflow")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Place the command in its own process group so timeout termination can
+        // kill grandchildren holding stdout/stderr open.
+        command.process_group(0);
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -165,6 +172,14 @@ fn error_stream(mut reader: impl Read) -> Result<Vec<u8>> {
 }
 
 fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(raw_pid) = i32::try_from(child.id())
+            && let Some(pgid) = rustix::process::Pid::from_raw(raw_pid)
+        {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
 }

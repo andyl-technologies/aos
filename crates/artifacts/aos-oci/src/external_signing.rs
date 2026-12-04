@@ -205,19 +205,27 @@ pub fn finalize_container_publication(
     sync_directory(staging.path())?;
 
     let staging_path = staging.keep();
-    let staging_name = staging_path
-        .file_name()
-        .context("publication staging path lost its file name")?;
-    let parent_handle = File::open(&parent).context("opening finalized bundle output parent")?;
-    rustix::fs::renameat_with(
-        &parent_handle,
-        staging_name,
-        &parent_handle,
-        output_name,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .context("atomically installing finalized publication bundle without overwrite")?;
-    rustix::fs::fsync(&parent_handle).context("syncing finalized bundle output parent")?;
+    let install_result = (|| -> Result<()> {
+        let staging_name = staging_path
+            .file_name()
+            .context("publication staging path lost its file name")?;
+        let parent_handle =
+            File::open(&parent).context("opening finalized bundle output parent")?;
+        rustix::fs::renameat_with(
+            &parent_handle,
+            staging_name,
+            &parent_handle,
+            output_name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .context("atomically installing finalized publication bundle without overwrite")?;
+        rustix::fs::fsync(&parent_handle).context("syncing finalized bundle output parent")?;
+        Ok(())
+    })();
+    if let Err(err) = install_result {
+        let _ = fs::remove_dir_all(&staging_path);
+        return Err(err);
+    }
 
     let bundle = parent.join(output_name);
     Ok(FinalizedContainerPublication {

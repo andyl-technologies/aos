@@ -85,111 +85,30 @@ impl VerifiedBadge {
 
 /// Extract the trusted key set from a committed `keys.toml`.
 ///
-/// Returns each *active* key's `registry:Ed25519:<base64>` line, dropping
-/// any active key whose `id` also appears under `[[revoked]]`. This mirrors
-/// the roster semantics `aos_registry_client::registry::keys` enforces: the trust
-/// anchor is the active set minus revocations. A deliberately tiny scanner
-/// (the SPA ships no TOML parser) — it reads `[[keys]]` / `[[revoked]]`
-/// tables and their `id` / `key` string values, ignoring everything else.
-///
-/// The active table is spelled `[[keys]]` to match the on-disk format the
-/// server writes and reads: `aos_registry_client::registry::keys::KeysToml` declares
-/// its active vector as `#[serde(rename = "keys")]`, so a real committed
-/// `keys.toml` lists active keys under `[[keys]]`, never `[[active]]`.
+/// Parses `keys.toml` with [`aos_registry_format::manifest::parse_keys_toml`]
+/// (sharing the exact TOML grammar and [`aos_registry_format::manifest::KeysToml`]
+/// schema used by native clients and the Hub) and returns each *active* key's
+/// `registry:Ed25519:<base64>` line, dropping any active key whose `id` also
+/// appears under `[[revoked]]`.
 ///
 /// # Errors
 ///
-/// Returns an error when `keys_toml` is not UTF-8-decodable text the
-/// scanner can walk; malformed-but-decodable input yields an empty or
-/// partial key set rather than an error, and an empty set is rejected
-/// downstream by [`verify_signed_tag`].
+/// Returns an error when `keys_toml` is not valid `keys.toml` TOML or declares
+/// an unsupported schema version.
 pub fn roster_keys(keys_toml: &str) -> Result<Vec<String>> {
-    #[derive(Default)]
-    struct Entry {
-        id: Option<String>,
-        key: Option<String>,
-    }
-
-    let mut active: Vec<Entry> = Vec::new();
-    let mut revoked_ids: Vec<String> = Vec::new();
-    // Which table the current line belongs to: 0 = none, 1 = active,
-    // 2 = revoked.
-    let mut table = 0u8;
-
-    for raw in keys_toml.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line == "[[keys]]" {
-            table = 1;
-            active.push(Entry::default());
-            continue;
-        }
-        if line == "[[revoked]]" {
-            table = 2;
-            revoked_ids.push(String::new());
-            continue;
-        }
-        if line.starts_with('[') {
-            // Any other table (e.g. top-level keys after `[meta]`).
-            table = 0;
-            continue;
-        }
-        let Some((field, value)) = line.split_once('=') else {
-            continue;
-        };
-        let field = field.trim();
-        let value = unquote(value.trim());
-        match (table, field) {
-            (1, "key") => {
-                if let Some(entry) = active.last_mut() {
-                    entry.key = Some(value);
-                }
-            }
-            (1, "id") => {
-                if let Some(entry) = active.last_mut() {
-                    entry.id = Some(value);
-                }
-            }
-            (2, "id") => {
-                if let Some(last) = revoked_ids.last_mut() {
-                    *last = value;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let revoked_ids: Vec<String> = revoked_ids
-        .into_iter()
-        .filter(|id| !id.is_empty())
+    let roster = aos_registry_format::manifest::parse_keys_toml(keys_toml)?;
+    let revoked_ids: std::collections::BTreeSet<&str> = roster
+        .revoked
+        .iter()
+        .map(|entry| entry.id.as_str())
         .collect();
-    let keys = active
+    let keys = roster
+        .active
         .into_iter()
-        .filter(|entry| {
-            entry
-                .id
-                .as_ref()
-                .map(|id| !revoked_ids.contains(id))
-                .unwrap_or(true)
-        })
-        .filter_map(|entry| entry.key)
+        .filter(|entry| !revoked_ids.contains(entry.id.as_str()))
+        .map(|entry| entry.key)
         .collect();
     Ok(keys)
-}
-
-/// Strip one matched pair of surrounding single or double quotes.
-fn unquote(value: &str) -> String {
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 {
-        let first = bytes[0];
-        let last = bytes[bytes.len() - 1];
-        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
-            return value[1..value.len() - 1].to_string();
-        }
-    }
-    value.to_string()
 }
 
 /// Run the full in-browser verification for one channel against `fetch`.
@@ -368,6 +287,27 @@ reason = "rotated"
         // The revoked `ci` key is dropped; only the active `maintainer`
         // key remains trusted — the same set the server roster computes.
         assert_eq!(keys, vec!["aos-core:Ed25519:bWFpbnRhaW5lcg==".to_string()]);
+    }
+
+    #[test]
+    fn roster_keys_drops_revoked_keys_even_with_inline_toml_comments() {
+        let keys_toml = r#"
+schema = 1
+
+[[keys]]
+id = "root" # primary
+key = "aos:Ed25519:ROOTKEY"
+
+[[keys]]
+id = "ci" # compromised
+key = "aos:Ed25519:CIKEY"
+
+[[revoked]] # revoke ci
+id = "ci" # rotated
+reason = "compromised"
+"#;
+        let keys = roster_keys(keys_toml).unwrap();
+        assert_eq!(keys, vec!["aos:Ed25519:ROOTKEY".to_string()]);
     }
 
     /// An in-memory surface: a path → bytes map.

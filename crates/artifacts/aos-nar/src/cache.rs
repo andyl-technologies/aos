@@ -18,6 +18,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use base64::Engine;
+use zeroize::Zeroizing;
 
 use super::info::{self, NarInfo, PathInfoParams, basename, store_hash};
 
@@ -87,7 +88,7 @@ pub struct StaticNarInfoInput<'a> {
 /// adding a signature. Keys use Nix's `name:base64-secret` format, as
 /// produced by `nix-store --generate-binary-cache-key`.
 pub struct NarInfoSigner {
-    key_data: Option<(String, Vec<u8>)>,
+    key_data: Option<(String, Zeroizing<Vec<u8>>)>,
 }
 
 impl NarInfoSigner {
@@ -102,8 +103,10 @@ impl NarInfoSigner {
     pub fn load(key_file: Option<&Path>) -> Result<Self> {
         let key_data = match key_file {
             Some(path) => {
-                let content = std::fs::read_to_string(path)
-                    .with_context(|| format!("reading signing key from {}", path.display()))?;
+                let content = Zeroizing::new(
+                    std::fs::read_to_string(path)
+                        .with_context(|| format!("reading signing key from {}", path.display()))?,
+                );
                 Some(parse_key_data(content.trim())?)
             }
             None => None,
@@ -142,7 +145,7 @@ impl NarInfoSigner {
     /// matching Nix's 64-byte (seed + public key) key files.
     pub fn sign(&self, fingerprint: &str) -> Option<String> {
         let (name, secret) = self.key_data.as_ref()?;
-        let key_bytes: [u8; 32] = secret.get(..32)?.try_into().ok()?;
+        let key_bytes: Zeroizing<[u8; 32]> = Zeroizing::new(secret.get(..32)?.try_into().ok()?);
         use ed25519_dalek::Signer as _;
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&key_bytes);
         let signature = signing_key.sign(fingerprint.as_bytes());
@@ -150,17 +153,38 @@ impl NarInfoSigner {
         Some(format!("{name}:{sig_b64}"))
     }
 
-    /// Computes the Nix narinfo fingerprint for signing:
+    /// Computes the Nix narinfo fingerprint for signing using an unsigned
+    /// `u64` NAR size:
     /// `1;<store_path>;<nar_hash>;<nar_size>;<refs,comma,separated>`.
     ///
     /// `refs` must be full store paths. The NAR hash is normalised to
     /// Nix's base32 `sha256:` form (see `normalize_sha256_nix32`) so
     /// the signature verifies against stock Nix regardless of whether
     /// the caller holds an SRI, hex, or base32 hash.
-    pub fn fingerprint(store_path: &str, nar_hash: &str, nar_size: i64, refs: &[String]) -> String {
+    pub fn fingerprint_u64(
+        store_path: &str,
+        nar_hash: &str,
+        nar_size: u64,
+        refs: &[String],
+    ) -> String {
         let refs_str = refs.join(",");
         let nar_hash = normalize_sha256_nix32(nar_hash);
         format!("1;{store_path};{nar_hash};{nar_size};{refs_str}")
+    }
+
+    /// Computes the Nix narinfo fingerprint for signing:
+    /// `1;<store_path>;<nar_hash>;<nar_size>;<refs,comma,separated>`.
+    ///
+    /// Prefer [`Self::fingerprint_u64`] for unsigned sizes.
+    pub fn fingerprint(store_path: &str, nar_hash: &str, nar_size: i64, refs: &[String]) -> String {
+        match u64::try_from(nar_size) {
+            Ok(size) => Self::fingerprint_u64(store_path, nar_hash, size, refs),
+            Err(_) => {
+                let refs_str = refs.join(",");
+                let nar_hash = normalize_sha256_nix32(nar_hash);
+                format!("1;{store_path};{nar_hash};{nar_size};{refs_str}")
+            }
+        }
     }
 }
 
@@ -259,13 +283,15 @@ fn encode_nix_base32(bytes: &[u8]) -> String {
 
 /// Splits and decodes a `name:base64-secret` key string into its name
 /// and raw secret bytes, validating the minimum 32-byte seed length.
-fn parse_key_data(content: &str) -> Result<(String, Vec<u8>)> {
+fn parse_key_data(content: &str) -> Result<(String, Zeroizing<Vec<u8>>)> {
     let (name, b64) = content
         .split_once(':')
         .ok_or_else(|| anyhow::anyhow!("signing key must be name:base64"))?;
-    let secret = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .context("decoding signing key base64")?;
+    let secret = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .context("decoding signing key base64")?,
+    );
     if secret.len() < 32 {
         bail!("signing key secret must contain at least 32 bytes");
     }
@@ -371,10 +397,10 @@ pub fn render_static_narinfo(
 
     let mut signatures = input.signatures.to_vec();
     if let Some(signer) = signer {
-        let fingerprint = NarInfoSigner::fingerprint(
+        let fingerprint = NarInfoSigner::fingerprint_u64(
             &store_path,
             input.nar_hash,
-            input.nar_size as i64,
+            input.nar_size,
             &fingerprint_references,
         );
         if let Some(signature) = signer.sign(&fingerprint) {

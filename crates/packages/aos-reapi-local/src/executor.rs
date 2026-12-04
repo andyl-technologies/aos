@@ -9,7 +9,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::io::Write as _;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -112,13 +113,12 @@ pub async fn execute_action(
     }
 
     let exec_temp = tempfile::tempdir_in(store.root().join("tmp"))?;
-    let exec_root = exec_temp.path().to_path_buf();
+    let exec_root = fs::canonicalize(exec_temp.path())?;
 
-    materialize_directory(store, input_root_digest, &exec_root)?;
+    materialize_directory(store, input_root_digest, &exec_root, &exec_root)?;
 
     let work_rel = validate_relative_path(&command.working_directory)?;
-    let work_dir = exec_root.join(&work_rel);
-    fs::create_dir_all(&work_dir)?;
+    let work_dir = create_dir_all_contained(&exec_root, &exec_root, &work_rel)?;
 
     let mut declared_outputs = BTreeSet::new();
     for path in command
@@ -134,10 +134,13 @@ pub async fn execute_action(
     }
 
     // REAPI requires workers to pre-create parent directories for declared outputs.
+    // Walk component-by-component without following symlinks so a symlinked input
+    // directory cannot redirect mkdir outside `exec_root`.
     for rel in &declared_outputs {
-        let full = work_dir.join(rel);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_all_contained(&exec_root, &work_dir, parent)?;
         }
     }
 
@@ -147,6 +150,7 @@ pub async fn execute_action(
         .args(&command.arguments[1..])
         .current_dir(&work_dir)
         .env_clear()
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -253,18 +257,93 @@ fn resolve_program(work_dir: &Path, arg0: &str) -> PathBuf {
     }
 }
 
+/// Creates every missing component of `rel` below `base`, refusing to traverse
+/// any symlink or non-directory and verifying containment inside `exec_root`.
+fn create_dir_all_contained(
+    exec_root: &Path,
+    base: &Path,
+    rel: &Path,
+) -> Result<PathBuf, ExecError> {
+    let mut current = base.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(part) = component else {
+            return Err(ExecError::InvalidInput(format!(
+                "disallowed directory component in {}",
+                rel.display()
+            )));
+        };
+        let next = current.join(part);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ExecError::InvalidInput(format!(
+                        "refusing to traverse symlink or non-directory at {}",
+                        next.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&next)?;
+            }
+            Err(err) => return Err(ExecError::Io(err)),
+        }
+        current = next;
+    }
+
+    let canonical = fs::canonicalize(&current)?;
+    if !canonical.starts_with(exec_root) {
+        return Err(ExecError::InvalidInput(format!(
+            "directory {} escapes execution root",
+            rel.display()
+        )));
+    }
+    Ok(canonical)
+}
+
 fn materialize_directory(
     store: &LocalStore,
     digest: &Digest,
+    exec_root: &Path,
     target_dir: &Path,
 ) -> Result<(), ExecError> {
-    fs::create_dir_all(target_dir)?;
+    let target_meta = fs::symlink_metadata(target_dir)?;
+    if target_meta.file_type().is_symlink() || !target_meta.file_type().is_dir() {
+        return Err(ExecError::InvalidInput(format!(
+            "materialization target {} is not a real directory",
+            target_dir.display()
+        )));
+    }
+    let canonical_target = fs::canonicalize(target_dir)?;
+    if !canonical_target.starts_with(exec_root) {
+        return Err(ExecError::InvalidInput(format!(
+            "materialization target {} escapes execution root",
+            target_dir.display()
+        )));
+    }
+
     let dir = store
         .get_message::<Directory>(digest)?
         .ok_or_else(|| ExecError::MissingBlob(digest.hash.clone()))?;
 
+    // Reject duplicate names across files, symlinks, and subdirectories before
+    // touching disk so a crafted Directory cannot overwrite a symlink target.
+    let mut seen_names = BTreeSet::new();
+    for name in dir
+        .files
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(dir.symlinks.iter().map(|s| s.name.as_str()))
+        .chain(dir.directories.iter().map(|d| d.name.as_str()))
+    {
+        validate_entry_name(name)?;
+        if !seen_names.insert(name) {
+            return Err(ExecError::InvalidInput(format!(
+                "duplicate directory entry name: {name:?}"
+            )));
+        }
+    }
+
     for file in &dir.files {
-        validate_entry_name(&file.name)?;
         let file_digest = file
             .digest
             .as_ref()
@@ -272,25 +351,31 @@ fn materialize_directory(
         let bytes = store
             .get_blob(file_digest)?
             .ok_or_else(|| ExecError::MissingBlob(file_digest.hash.clone()))?;
-        let dest = target_dir.join(&file.name);
-        fs::write(&dest, bytes)?;
+        let dest = canonical_target.join(&file.name);
         let mode = if file.is_executable { 0o755 } else { 0o644 };
+        // `create_new(true)` uses O_CREAT|O_EXCL, which refuses to follow symlinks.
+        let mut handle = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&dest)?;
+        handle.write_all(&bytes)?;
         fs::set_permissions(&dest, fs::Permissions::from_mode(mode))?;
     }
 
     for link in &dir.symlinks {
-        validate_entry_name(&link.name)?;
-        let dest = target_dir.join(&link.name);
+        let dest = canonical_target.join(&link.name);
         symlink(&link.target, &dest)?;
     }
 
     for sub in &dir.directories {
-        validate_entry_name(&sub.name)?;
         let sub_digest = sub
             .digest
             .as_ref()
             .ok_or_else(|| ExecError::InvalidInput(format!("DirectoryNode {:?} missing digest", sub.name)))?;
-        materialize_directory(store, sub_digest, &target_dir.join(&sub.name))?;
+        let sub_dir = canonical_target.join(&sub.name);
+        fs::create_dir(&sub_dir)?;
+        materialize_directory(store, sub_digest, exec_root, &sub_dir)?;
     }
 
     Ok(())
@@ -348,4 +433,58 @@ fn capture_directory_tree(
         },
         children,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn materialize_directory_rejects_duplicate_entry_names_across_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path().join("store"), None).unwrap();
+        let blob = store.put_blob_unverified(b"data").unwrap();
+        let empty_dir = store
+            .put_message(&Directory {
+                files: vec![],
+                directories: vec![],
+                symlinks: vec![],
+            })
+            .unwrap();
+
+        let root_dir = Directory {
+            files: vec![FileNode {
+                name: "clash".to_owned(),
+                digest: Some(blob),
+                is_executable: false,
+            }],
+            directories: vec![DirectoryNode {
+                name: "clash".to_owned(),
+                digest: Some(empty_dir),
+            }],
+            symlinks: vec![],
+        };
+        let root_digest = store.put_message(&root_dir).unwrap();
+        let exec_root = fs::canonicalize(dir.path()).unwrap().join("exec");
+        fs::create_dir(&exec_root).unwrap();
+
+        let err = materialize_directory(&store, &root_digest, &exec_root, &exec_root)
+            .expect_err("duplicate entry name must be rejected");
+        assert!(matches!(err, ExecError::InvalidInput(msg) if msg.contains("duplicate")));
+    }
+
+    #[test]
+    fn create_dir_all_contained_rejects_symlink_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec_root = fs::canonicalize(dir.path()).unwrap().join("exec");
+        let outside = fs::canonicalize(dir.path()).unwrap().join("outside");
+        fs::create_dir(&exec_root).unwrap();
+        fs::create_dir(&outside).unwrap();
+
+        symlink(&outside, exec_root.join("out")).unwrap();
+        let err = create_dir_all_contained(&exec_root, &exec_root, Path::new("out/sub"))
+            .expect_err("symlink parent must be rejected");
+        assert!(matches!(err, ExecError::InvalidInput(_)));
+        assert!(!outside.join("sub").exists());
+    }
 }

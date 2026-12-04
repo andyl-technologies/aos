@@ -360,12 +360,17 @@ fn read_root_json(layout: &SecureLayout, name: &str, label: &str) -> Result<Vec<
 
 fn read_limited_file(file: &mut File, label: &str, limit: usize) -> Result<Vec<u8>> {
     let metadata = file.metadata()?;
+    let limit_u64 = u64::try_from(limit).context("file limit conversion")?;
     ensure!(
-        metadata.len() <= u64::try_from(limit).context("file limit conversion")?,
+        metadata.len() <= limit_u64,
         "{label} exceeds the {limit}-byte limit"
     );
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.read_to_end(&mut bytes)
+    let read_cap = limit_u64
+        .checked_add(1)
+        .context("file limit overflow")?;
+    file.take(read_cap)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("reading {label}"))?;
     ensure!(bytes.len() <= limit, "{label} changed or exceeds its limit");
     Ok(bytes)

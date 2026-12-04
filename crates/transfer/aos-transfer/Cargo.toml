@@ -25,6 +25,7 @@ transfer = [
     "dep:tokio-util",
     "dep:tracing",
     "dep:url",
+    "dep:zeroize",
 ]
 
 [dependencies]
@@ -68,6 +69,7 @@ tracing = { workspace = true, optional = true }
 # Misc
 tempfile = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

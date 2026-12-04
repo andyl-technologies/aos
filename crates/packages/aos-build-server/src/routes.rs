@@ -1464,8 +1464,13 @@ async fn gc_handler(
 
     use crate::evict;
 
-    // Step 1: Expire TTL roots.
-    let expired = match evict::expire_ttl_roots(&state.views, &view) {
+    // Step 1: Expire TTL roots (read-only when dry_run is set).
+    let ttl_result = if body.dry_run {
+        evict::find_expired_ttl_roots(&state.views, &view)
+    } else {
+        evict::expire_ttl_roots(&state.views, &view)
+    };
+    let expired = match ttl_result {
         Ok(e) => e,
         Err(e) => {
             tracing::error!(view = %view, error = %e, "TTL expiry failed");
