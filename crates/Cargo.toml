@@ -100,6 +100,7 @@ members = [
     "release/aos-release-format",
     "release/aos-release-signer",
 
+    "sandbox/aos-sandbox",
     "sandbox/aos-sandbox-core",
 
     "transfer/aos-transfer",
