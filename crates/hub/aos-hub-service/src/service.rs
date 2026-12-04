@@ -41,6 +41,7 @@ pub use reservation_keys::{
     ConfiguredRouteReservationKeyring, RouteReservationKey, RouteReservationKeyring,
 };
 
+mod assessment;
 mod container;
 mod container_admin;
 mod delivery_workflow;

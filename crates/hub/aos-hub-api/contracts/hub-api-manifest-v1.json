@@ -3137,6 +3137,153 @@
          "request" : "ListAccessTokensRequest",
          "response" : "ListAccessTokensResponse",
          "service" : "IdentityService"
+      },
+      {
+         "method" : "GetAssessmentStatus",
+         "path" : "aos.hub.v1.AssessmentService/GetAssessmentStatus",
+         "request" : "GetAssessmentStatusRequest",
+         "response" : "GetAssessmentStatusResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "GetAssessment",
+         "path" : "aos.hub.v1.AssessmentService/GetAssessment",
+         "request" : "GetAssessmentRequest",
+         "response" : "GetAssessmentResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "ListAssessmentAlerts",
+         "path" : "aos.hub.v1.AssessmentService/ListAssessmentAlerts",
+         "request" : "ListAssessmentAlertsRequest",
+         "response" : "ListAssessmentAlertsResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "PlanAcknowledgeAssessmentAlert",
+         "path" : "aos.hub.v1.AssessmentService/PlanAcknowledgeAssessmentAlert",
+         "request" : "PlanAcknowledgeAssessmentAlertRequest",
+         "response" : "TopologyPlanResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "AcknowledgeAssessmentAlert",
+         "path" : "aos.hub.v1.AssessmentService/AcknowledgeAssessmentAlert",
+         "request" : "ApplyTopologyPlanRequest",
+         "response" : "AssessmentAlertResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "ListAssessmentSchedules",
+         "path" : "aos.hub.v1.AssessmentService/ListAssessmentSchedules",
+         "request" : "ListAssessmentSchedulesRequest",
+         "response" : "ListAssessmentSchedulesResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "PlanUpsertAssessmentSchedule",
+         "path" : "aos.hub.v1.AssessmentService/PlanUpsertAssessmentSchedule",
+         "request" : "PlanUpsertAssessmentScheduleRequest",
+         "response" : "TopologyPlanResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "UpsertAssessmentSchedule",
+         "path" : "aos.hub.v1.AssessmentService/UpsertAssessmentSchedule",
+         "request" : "ApplyTopologyPlanRequest",
+         "response" : "AssessmentScheduleResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "PlanDeleteAssessmentSchedule",
+         "path" : "aos.hub.v1.AssessmentService/PlanDeleteAssessmentSchedule",
+         "request" : "PlanDeleteAssessmentScheduleRequest",
+         "response" : "TopologyPlanResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "DeleteAssessmentSchedule",
+         "path" : "aos.hub.v1.AssessmentService/DeleteAssessmentSchedule",
+         "request" : "ApplyTopologyPlanRequest",
+         "response" : "DeleteAssessmentScheduleResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "ListAssessmentDispositions",
+         "path" : "aos.hub.v1.AssessmentService/ListAssessmentDispositions",
+         "request" : "ListAssessmentDispositionsRequest",
+         "response" : "ListAssessmentDispositionsResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "PlanCreateAssessmentDisposition",
+         "path" : "aos.hub.v1.AssessmentService/PlanCreateAssessmentDisposition",
+         "request" : "PlanCreateAssessmentDispositionRequest",
+         "response" : "TopologyPlanResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "CreateAssessmentDisposition",
+         "path" : "aos.hub.v1.AssessmentService/CreateAssessmentDisposition",
+         "request" : "ApplyTopologyPlanRequest",
+         "response" : "AssessmentDispositionResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "PlanRevokeAssessmentDisposition",
+         "path" : "aos.hub.v1.AssessmentService/PlanRevokeAssessmentDisposition",
+         "request" : "PlanRevokeAssessmentDispositionRequest",
+         "response" : "TopologyPlanResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "RevokeAssessmentDisposition",
+         "path" : "aos.hub.v1.AssessmentService/RevokeAssessmentDisposition",
+         "request" : "ApplyTopologyPlanRequest",
+         "response" : "AssessmentDispositionResponse",
+         "service" : "AssessmentService"
+      },
+      {
+         "method" : "PlanRequestScan",
+         "path" : "aos.hub.v1.ScanService/PlanRequestScan",
+         "request" : "PlanRequestScanRequest",
+         "response" : "TopologyPlanResponse",
+         "service" : "ScanService"
+      },
+      {
+         "method" : "RequestScan",
+         "path" : "aos.hub.v1.ScanService/RequestScan",
+         "request" : "ApplyTopologyPlanRequest",
+         "response" : "AssessmentScanResponse",
+         "service" : "ScanService"
+      },
+      {
+         "method" : "GetScan",
+         "path" : "aos.hub.v1.ScanService/GetScan",
+         "request" : "GetScanRequest",
+         "response" : "AssessmentScanResponse",
+         "service" : "ScanService"
+      },
+      {
+         "method" : "ListScans",
+         "path" : "aos.hub.v1.ScanService/ListScans",
+         "request" : "ListScansRequest",
+         "response" : "ListScansResponse",
+         "service" : "ScanService"
+      },
+      {
+         "method" : "CancelScan",
+         "path" : "aos.hub.v1.ScanService/CancelScan",
+         "request" : "CancelScanRequest",
+         "response" : "AssessmentScanResponse",
+         "service" : "ScanService"
+      },
+      {
+         "method" : "RetryScan",
+         "path" : "aos.hub.v1.ScanService/RetryScan",
+         "request" : "RetryScanRequest",
+         "response" : "AssessmentScanResponse",
+         "service" : "ScanService"
       }
    ],
    "mutation_protocol" : {
@@ -3160,7 +3307,7 @@
    },
    "protobuf_package" : "aos.hub.v1",
    "protobuf_source" : "crates/packages/aos-build-api/src/proto/aos/hub/v1/hub.proto",
-   "rpc_count" : 339,
+   "rpc_count" : 360,
    "services" : [
       "RegistryService",
       "OrganizationService",
@@ -3177,6 +3324,8 @@
       "InstanceService",
       "RegistryConfigurationService",
       "PackageService",
+      "AssessmentService",
+      "ScanService",
       "DocumentationService",
       "AbilityDeploymentService",
       "ChannelService",

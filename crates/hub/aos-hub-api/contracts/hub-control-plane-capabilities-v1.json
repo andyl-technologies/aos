@@ -450,6 +450,68 @@
         {"method": "GetOrganizationDomain", "reason": "ListOrganizationDomains returns the complete claim and verification state rendered by the SSO workflow."}
       ],
       "methods": ["WhoAmI", "ListServiceAccounts", "GetServiceAccount", "PlanCreateServiceAccount", "CreateServiceAccount", "PlanUpdateServiceAccount", "UpdateServiceAccount", "PlanDeleteServiceAccount", "DeleteServiceAccount", "GetMembership", "PlanSetMembership", "SetMembership", "ListInvitations", "GetInvitation", "PlanCreateInvitation", "CreateInvitation", "PlanCancelInvitation", "CancelInvitation", "AcceptInvitation", "GetIdentityProvider", "PlanSetIdentityProvider", "SetIdentityProvider", "PlanRemoveIdentityProvider", "RemoveIdentityProvider", "ListOrganizationDomains", "GetOrganizationDomain", "PlanClaimOrganizationDomain", "ClaimOrganizationDomain", "PlanVerifyOrganizationDomain", "VerifyOrganizationDomain", "PlanReleaseOrganizationDomain", "ReleaseOrganizationDomain", "PlanIssueAccessToken", "IssueAccessToken", "PlanRetireAccessToken", "RetireAccessToken", "ListAccessTokens"]
+    },
+    {
+      "service": "AssessmentService",
+      "audience": "end-user",
+      "cli_families": ["maintain"],
+      "web_workflows": ["registry-assessments"],
+      "web_method_exceptions": [
+        {"method": "GetAssessmentStatus", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "GetAssessment", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "ListAssessmentAlerts", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "PlanAcknowledgeAssessmentAlert", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "AcknowledgeAssessmentAlert", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "ListAssessmentSchedules", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "PlanUpsertAssessmentSchedule", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "UpsertAssessmentSchedule", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "PlanDeleteAssessmentSchedule", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "DeleteAssessmentSchedule", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "ListAssessmentDispositions", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "PlanCreateAssessmentDisposition", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "CreateAssessmentDisposition", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "PlanRevokeAssessmentDisposition", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "RevokeAssessmentDisposition", "reason": "Console workflow lands in the stacked assessment console PR."}
+      ],
+      "methods": [
+        "GetAssessmentStatus",
+        "GetAssessment",
+        "ListAssessmentAlerts",
+        "PlanAcknowledgeAssessmentAlert",
+        "AcknowledgeAssessmentAlert",
+        "ListAssessmentSchedules",
+        "PlanUpsertAssessmentSchedule",
+        "UpsertAssessmentSchedule",
+        "PlanDeleteAssessmentSchedule",
+        "DeleteAssessmentSchedule",
+        "ListAssessmentDispositions",
+        "PlanCreateAssessmentDisposition",
+        "CreateAssessmentDisposition",
+        "PlanRevokeAssessmentDisposition",
+        "RevokeAssessmentDisposition"
+      ]
+    },
+    {
+      "service": "ScanService",
+      "audience": "end-user",
+      "cli_families": ["maintain"],
+      "web_workflows": ["registry-assessments"],
+      "web_method_exceptions": [
+        {"method": "PlanRequestScan", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "RequestScan", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "GetScan", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "ListScans", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "CancelScan", "reason": "Console workflow lands in the stacked assessment console PR."},
+        {"method": "RetryScan", "reason": "Console workflow lands in the stacked assessment console PR."}
+      ],
+      "methods": [
+        "PlanRequestScan",
+        "RequestScan",
+        "GetScan",
+        "ListScans",
+        "CancelScan",
+        "RetryScan"
+      ]
     }
   ]
 }

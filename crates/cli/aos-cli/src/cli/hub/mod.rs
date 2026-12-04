@@ -18,6 +18,7 @@ mod docs;
 mod domain;
 mod endpoint;
 mod gateway;
+mod maintain;
 mod network_policy;
 mod org;
 mod placement;
@@ -36,6 +37,7 @@ pub use docs::*;
 pub use domain::*;
 pub use endpoint::*;
 pub use gateway::*;
+pub use maintain::*;
 pub use network_policy::*;
 pub use org::*;
 pub use placement::*;
@@ -265,5 +267,10 @@ pub enum HubCmd {
     Operation {
         #[command(subcommand)]
         command: Box<HubOperationCmd>,
+    },
+    /// Inspect package assessments, scans, alerts, schedules, and dispositions on Hub
+    Maintain {
+        #[command(subcommand)]
+        command: Box<HubMaintainCmd>,
     },
 }

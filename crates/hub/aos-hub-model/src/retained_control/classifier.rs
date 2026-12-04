@@ -329,6 +329,8 @@ pub fn validate_method_manifest(methods: &[MethodDescriptor]) -> Vec<ManifestVio
                     path.as_str(),
                     "OperationService/CancelOperation"
                         | "OperationService/RetryOperation"
+                        | "ScanService/CancelScan"
+                        | "ScanService/RetryScan"
                         | "DeliveryService/ResumeDeliveryDestination"
                         | "ContainerService/CancelContainerGcRun"
                 ) {

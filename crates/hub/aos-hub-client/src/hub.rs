@@ -28,12 +28,12 @@
 //! inventory and authorized placement lifecycle calls.
 
 use anyhow::{Context, Result};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use std::fmt;
 use std::str::FromStr;
 
-use aos_hub_api::{CONNECT_PROTOCOL_VERSION, CONNECT_PROTOCOL_VERSION_HEADER, SurfaceRef};
+use aos_hub_api::{SurfaceRef, CONNECT_PROTOCOL_VERSION, CONNECT_PROTOCOL_VERSION_HEADER};
 
 use crate::validate_base_url;
 
@@ -2267,7 +2267,7 @@ impl HubClient {
     /// Returns an error if the hub is unreachable, the request cannot be
     /// serialized, the hub returns a non-2xx status (the envelope's `code` and
     /// `message` are surfaced), or the success body cannot be decoded as `Resp`.
-    async fn call<Req, Resp>(&self, full_method: &str, req: &Req) -> Result<Resp>
+    pub(crate) async fn call<Req, Resp>(&self, full_method: &str, req: &Req) -> Result<Resp>
     where
         Req: Serialize + ?Sized,
         Resp: DeserializeOwned,
@@ -2404,10 +2404,10 @@ fn ensure_trailing_slash(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{HubClient, HubSurfaceRef, HubTopologyMethod, decode_optional_response};
+    use super::{decode_optional_response, HubClient, HubSurfaceRef, HubTopologyMethod};
     use aos_hub_api::surface_ref::Target;
     use aos_hub_api::{
-        CONNECT_PROTOCOL_VERSION_HEADER, PlanCreatePlacementRequest, PlanUpdatePlacementRequest,
+        PlanCreatePlacementRequest, PlanUpdatePlacementRequest, CONNECT_PROTOCOL_VERSION_HEADER,
     };
     use std::str::FromStr as _;
 
