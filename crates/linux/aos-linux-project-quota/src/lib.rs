@@ -25,5 +25,5 @@ mod linux_project_quota;
 pub use linux_project_quota::{
     LinuxProjectQuotaBinding, LinuxProjectQuotaError, LinuxProjectQuotaInstallError,
     LinuxProjectQuotaLimits, LinuxProjectQuotaReleaseError, LinuxProjectQuotaReservation,
-    validate_project_quota_root,
+    MAX_PERSISTENT_PROJECT_QUOTA_INODES, validate_project_quota_root,
 };

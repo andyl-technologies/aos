@@ -26,6 +26,11 @@ use rustix::ioctl::{Getter, Setter, ioctl, opcode};
 use thiserror::Error;
 
 const EXT4_QUOTA_BLOCK_BYTES: u64 = 1 << 10;
+
+#[path = "persistent.rs"]
+mod persistent;
+
+pub use persistent::MAX_PERSISTENT_PROJECT_QUOTA_INODES;
 const PROJECT_QUOTA_TYPE: u32 = 2;
 const QUOTA_SUBCOMMAND_SHIFT: u32 = 8;
 const FS_XFLAG_PROJINHERIT: u32 = 0x0000_0200;
@@ -355,7 +360,8 @@ impl LinuxProjectQuotaBinding {
         if !project_id_is_supported(project_id) {
             return Err(LinuxProjectQuotaError::InvalidProjectId);
         }
-        let limits = LinuxProjectQuotaLimits::new(maximum_physical_bytes, maximum_inodes)?;
+        let limits =
+            LinuxProjectQuotaLimits::new_persistent(maximum_physical_bytes, maximum_inodes)?;
         let directory = open(
             root,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
