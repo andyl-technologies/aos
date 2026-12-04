@@ -541,16 +541,23 @@ fn cmd_snapshot_delete(id: u64, name: &str) -> Result<(), (i32, String)> {
 
 fn cmd_fork(parent: u64, child: u64, job: &Value) -> Result<(), (i32, String)> {
     cmd_create(child, job)?;
-    reflink_copy_tree(
-        Path::new(&Item::Upper.path(parent)),
-        Path::new(&Item::Upper.path(child)),
-    )
-    .map_err(|e| (1, format!("fork upper: {e}")))?;
-    reflink_copy_tree(
-        Path::new(&Item::Work.path(parent)),
-        Path::new(&Item::Work.path(child)),
-    )
-    .map_err(|e| (1, format!("fork work: {e}")))?;
+    let (src_upper, src_work) = if let Some(snap) = job.get("fromSnapshot").and_then(Value::as_str)
+    {
+        let snap_dir = PathBuf::from(Item::Snapshot(snap).path(parent));
+        if !snap_dir.is_dir() {
+            return Err((1, format!("snapshot `{snap}` not found on sandbox {parent}")));
+        }
+        (snap_dir.join("upper"), snap_dir.join("work"))
+    } else {
+        (
+            PathBuf::from(Item::Upper.path(parent)),
+            PathBuf::from(Item::Work.path(parent)),
+        )
+    };
+    reflink_copy_tree(&src_upper, Path::new(&Item::Upper.path(child)))
+        .map_err(|e| (1, format!("fork upper: {e}")))?;
+    reflink_copy_tree(&src_work, Path::new(&Item::Work.path(child)))
+        .map_err(|e| (1, format!("fork work: {e}")))?;
     Ok(())
 }
 

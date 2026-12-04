@@ -403,8 +403,9 @@ fn sync_one_attachment(
         return Ok(());
     }
 
-    let tree_fd = clone_and_configure_mount(src_fd.as_fd(), userns_fd.as_fd(), read_only)
-        .map_err(|e| (1, format!("prepare attachment `{}` mount: {e}", att.name)))?;
+    let tree_fd =
+        clone_and_configure_mount(src_fd.as_fd(), userns_fd.as_fd(), read_only, att.noexec)
+            .map_err(|e| (1, format!("prepare attachment `{}` mount: {e}", att.name)))?;
 
     if !already_mounted {
         if dst.exists() {
@@ -654,7 +655,9 @@ fn clone_and_configure_mount(
     src_fd: BorrowedFd<'_>,
     userns_fd: BorrowedFd<'_>,
     read_only: bool,
+    noexec: bool,
 ) -> io::Result<OwnedFd> {
+    const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
     let empty = c"";
     let flags = (libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC) as libc::c_uint
         | libc::AT_EMPTY_PATH as libc::c_uint;
@@ -676,6 +679,9 @@ fn clone_and_configure_mount(
     let mut attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_IDMAP;
     if read_only {
         attr_set |= MOUNT_ATTR_RDONLY;
+    }
+    if noexec {
+        attr_set |= MOUNT_ATTR_NOEXEC;
     }
     // Leave `propagation: 0`: `open_tree(OPEN_TREE_CLONE)` already returns a detached
     // private mount, and keeping `propagation` unset allows `MOVE_MOUNT_BENEATH`

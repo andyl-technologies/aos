@@ -426,6 +426,10 @@ async fn handle_connection(
         }
 
         Request::Create { spec, grants, seed } => {
+            let dry_run = raw_req
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             handle_create(
                 config,
                 &policy,
@@ -435,11 +439,16 @@ async fn handle_connection(
                 spec,
                 grants,
                 seed,
+                dry_run,
                 &mut stream,
             )?;
         }
 
         Request::Fork { id, name, .. } => {
+            let from_snapshot = raw_req
+                .get("from_snapshot")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             handle_fork(
                 config,
                 systemd,
@@ -449,6 +458,7 @@ async fn handle_connection(
                 cred.pid,
                 id,
                 name,
+                from_snapshot,
                 &mut stream,
             )
             .await?;
@@ -737,6 +747,10 @@ async fn handle_connection(
             obj.insert("result".to_string(), json!("ok"));
             obj.insert("network".to_string(), sbx.spec.network.to_json());
             obj.insert("spec".to_string(), sbx.spec.to_json());
+            obj.insert(
+                "caches".to_string(),
+                collect_cache_status(id, &sbx.spec.caches),
+            );
             let _ = write_json_frame(&mut stream, &Value::Object(obj));
         }
 
@@ -1235,6 +1249,10 @@ async fn handle_connection(
         }
 
         Request::Configure { id, spec } => {
+            let dry_run = raw_req
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             handle_configure(
                 config,
                 systemd,
@@ -1243,6 +1261,7 @@ async fn handle_connection(
                 cred.pid,
                 id,
                 spec,
+                dry_run,
                 &mut stream,
             )
             .await?;
@@ -1383,6 +1402,7 @@ fn handle_create(
     spec: Spec,
     grants: Vec<Grant>,
     seed: bool,
+    dry_run: bool,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
     let _host_lock = FileLock::lock_exclusive(Path::new(&aos_sandbox_core::layout::host_lock()))
@@ -1399,6 +1419,69 @@ fn handle_create(
             peer_pid,
             WireResult::Decided(Response::Denied),
         );
+        return Ok(());
+    }
+
+    if dry_run {
+        let problems: Vec<Value> = spec.problems().iter().map(|p| p.to_json()).collect();
+        let refusals: Vec<Value> = policy
+            .refusals(peer_home, is_admin(&authz_pol, peer), &spec)
+            .iter()
+            .map(|r| r.to_json())
+            .collect();
+        let existing = list_sandboxes().map_err(|e| format!("list sandboxes: {e}"))?;
+        let mut conflicts = Vec::new();
+        if existing
+            .values()
+            .any(|s| s.meta.owner == peer.uid && s.spec.name == spec.name)
+        {
+            conflicts.push(json!("nameInUse"));
+        }
+        if !references_valid(&existing, peer.uid, &spec) {
+            conflicts.push(json!("missingReference"));
+        }
+        let mut exhausted = Vec::new();
+        let next_slot = allocate_free_slot(&existing, policy.capacity);
+        if next_slot.is_none() {
+            exhausted.push(json!("capacityFull"));
+        }
+        if !admit(policy, &existing_summaries(&existing), peer.uid, spec.limits.disk) {
+            exhausted.push(json!("quotaOrUserLimit"));
+        }
+        let would_admit = problems.is_empty()
+            && refusals.is_empty()
+            && conflicts.is_empty()
+            && exhausted.is_empty();
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "create".to_string(),
+                sandbox: None,
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Decided(Response::Ok),
+                created: None,
+                detail: Some("dry-run".to_string()),
+            },
+            json!({
+                "version": 1,
+                "result": "ok",
+                "dry_run": true,
+                "would_admit": would_admit,
+                "slot": next_slot,
+                "problems": problems,
+                "refusals": refusals,
+                "conflicts": conflicts,
+                "exhausted": exhausted,
+                "effective_limits": {
+                    "memory": spec.limits.memory,
+                    "cpu": spec.limits.cpu,
+                    "tasks": spec.limits.tasks,
+                    "disk": spec.limits.disk,
+                },
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
         return Ok(());
     }
 
@@ -1642,6 +1725,7 @@ async fn handle_fork(
     peer_pid: u32,
     id: u64,
     name: String,
+    from_snapshot: Option<String>,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
     let _host_lock = FileLock::lock_exclusive(Path::new(&aos_sandbox_core::layout::host_lock()))
@@ -1705,6 +1789,28 @@ async fn handle_fork(
 
     let mut child_spec = parent.spec.clone();
     child_spec.name = name;
+    if let Some(snap) = &from_snapshot {
+        let snap_dir = PathBuf::from(Item::Snapshot(snap).path(id));
+        if !snap_dir.is_dir() {
+            send_simple_audited(
+                config,
+                stream,
+                "fork",
+                Some(id),
+                peer,
+                peer_pid,
+                WireResult::Decided(Response::NotFound),
+            );
+            return Ok(());
+        }
+        let roots_path = snap_dir.join("roots.json");
+        if roots_path.exists()
+            && let Ok(raw) = fs::read_to_string(&roots_path)
+            && let Ok(roots) = serde_json::from_str::<Vec<String>>(&raw)
+        {
+            child_spec.roots = roots;
+        }
+    }
     // Foreign-owner fork strips all owner-bound references (`Attach.fork_foreign`, `Secrets.fork_foreign`).
     if peer.uid != parent.meta.owner {
         child_spec.attachments.clear();
@@ -1856,11 +1962,14 @@ async fn handle_fork(
     };
 
     let proj = project_id(policy.project_base, slot);
-    let job = json!({
-        "slot": slot,
-        "project": proj,
-        "quota": child_spec.limits.disk,
-    });
+    let mut job_map = Map::new();
+    job_map.insert("slot".to_string(), json!(slot));
+    job_map.insert("project".to_string(), json!(proj));
+    job_map.insert("quota".to_string(), json!(child_spec.limits.disk));
+    if let Some(snap) = &from_snapshot {
+        job_map.insert("fromSnapshot".to_string(), json!(snap));
+    }
+    let job = Value::Object(job_map);
     if let Err(msg) = run_helper(
         config,
         &HelperCall::RootfsFork {
@@ -2809,6 +2918,9 @@ async fn handle_exec(
         "term": term.unwrap_or("xterm-256color"),
         "detach": command.detach,
         "limit": command.limit,
+        "timeout": raw_req.get("timeout").and_then(Value::as_u64),
+        "stdoutLimit": raw_req.get("stdout_limit").and_then(Value::as_u64),
+        "stderrLimit": raw_req.get("stderr_limit").and_then(Value::as_u64),
     });
 
     if command.detach {
@@ -3126,9 +3238,12 @@ async fn handle_logs(
     let job = json!({
         "lines": raw_req.get("lines").and_then(Value::as_u64),
         "since": raw_req.get("since").and_then(Value::as_str),
+        "resumeAfter": raw_req.get("resume_after").and_then(Value::as_str),
         "follow": raw_req.get("follow").and_then(Value::as_bool).unwrap_or(false),
         "events": events,
+        "auditOnly": raw_req.get("audit_only").and_then(Value::as_bool).unwrap_or(false),
         "json": raw_req.get("json").and_then(Value::as_bool).unwrap_or(false),
+        "jsonLines": raw_req.get("json_lines").and_then(Value::as_bool).unwrap_or(false),
     });
     let _ = run_helper(
         config,
@@ -3254,6 +3369,7 @@ async fn handle_configure(
     peer_pid: u32,
     id: u64,
     new_spec: Spec,
+    dry_run: bool,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
     let _host_lock = FileLock::lock_exclusive(Path::new(&aos_sandbox_core::layout::host_lock()))
@@ -3312,6 +3428,80 @@ async fn handle_configure(
             peer_pid,
             WireResult::Decided(Response::Rejected),
         );
+        return Ok(());
+    }
+
+    if dry_run {
+        let problems: Vec<Value> = new_spec.problems().iter().map(|p| p.to_json()).collect();
+        let (owner_home, _, owner_groups) = lookup_user(sbx.meta.owner)
+            .unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+        let owner_peer = Peer {
+            uid: sbx.meta.owner,
+            groups: owner_groups,
+        };
+        let refusals: Vec<Value> = policy
+            .refusals(&owner_home, is_admin(&authz_pol, &owner_peer), &new_spec)
+            .iter()
+            .map(|r| r.to_json())
+            .collect();
+        let all = list_sandboxes().unwrap_or_default();
+        let mut conflicts = Vec::new();
+        if new_spec.name != sbx.spec.name
+            && all.values().any(|other| {
+                other.meta.id != id
+                    && other.meta.owner == sbx.meta.owner
+                    && other.spec.name == new_spec.name
+            })
+        {
+            conflicts.push(json!("nameInUse"));
+        }
+        if !references_valid(&all, sbx.meta.owner, &new_spec) {
+            conflicts.push(json!("missingReference"));
+        }
+        let mut exhausted = Vec::new();
+        if new_spec.limits.disk > sbx.spec.limits.disk {
+            let used_without_self: u64 = all
+                .values()
+                .filter(|other| other.meta.id != id)
+                .map(|other| other.spec.limits.disk)
+                .sum();
+            if used_without_self.saturating_add(new_spec.limits.disk) > policy.pool {
+                exhausted.push(json!("poolExceeded"));
+            }
+        }
+        let would_admit = problems.is_empty()
+            && refusals.is_empty()
+            && conflicts.is_empty()
+            && exhausted.is_empty();
+        let reply = audit_and_reply(
+            config,
+            AuditRecord {
+                verb: "configure".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Decided(Response::Ok),
+                created: None,
+                detail: Some("dry-run".to_string()),
+            },
+            json!({
+                "version": 1,
+                "result": "ok",
+                "dry_run": true,
+                "would_admit": would_admit,
+                "problems": problems,
+                "refusals": refusals,
+                "conflicts": conflicts,
+                "exhausted": exhausted,
+                "effective_limits": {
+                    "memory": new_spec.limits.memory,
+                    "cpu": new_spec.limits.cpu,
+                    "tasks": new_spec.limits.tasks,
+                    "disk": new_spec.limits.disk,
+                },
+            }),
+        );
+        let _ = write_json_frame(stream, &reply);
         return Ok(());
     }
 
@@ -5008,6 +5198,49 @@ fn target_sandbox_id(req: &Request) -> Option<u64> {
         RequestKind::Operate(id, _) | RequestKind::Share(id) => Some(id),
         RequestKind::Global | RequestKind::Create => None,
     }
+}
+
+fn collect_cache_status(id: u64, caches: &[aos_sandbox_core::spec::Cache]) -> Value {
+    let entries: Vec<Value> = caches
+        .iter()
+        .enumerate()
+        .map(|(index, cache)| {
+            let data_dir = PathBuf::from(Item::Cache(index).path(id)).join("data");
+            let (bytes, files) = measure_tree_usage(&data_dir);
+            json!({
+                "index": index,
+                "path": cache.path,
+                "seed": cache.seed,
+                "bytes": bytes,
+                "files": files,
+            })
+        })
+        .collect();
+    Value::Array(entries)
+}
+
+fn measure_tree_usage(root: &Path) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (bytes, files)
 }
 
 fn cleanup_sandbox_views(id: u64) {

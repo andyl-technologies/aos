@@ -344,10 +344,62 @@ in
       vm.wait_until_succeeds("test ! -e /run/aos-sandbox/netns/99999")
       assert run_as("alice", "aos-sandbox exec alpha -- echo survived-restart").strip() == "survived-restart"
 
-      # 10. Clean teardown.
+      # 10. Extended PR #7 UX & security regression checks:
+      #     a) Nonexistent sandbox ID does not create `/var/lib/aos-sandbox/sandboxes/777777`.
+      fail_as("alice", "aos-sandbox status 777777")
+      vm.fail("test -e /var/lib/aos-sandbox/sandboxes/777777")
+
+      #     b) Dry-run create validation (admitted and rejected cases).
+      dry_ok = json.loads(run_as(
+          "alice",
+          f"aos-sandbox create drybox --image {shlex.quote(BASE_IMAGE)} --disk 32M --memory 256M --dry-run --json",
+      ))
+      assert dry_ok["dry_run"] is True and dry_ok["would_admit"] is True, dry_ok
+      assert "drybox" not in run_as("alice", "aos-sandbox list")
+
+      #     c) `exec --shell` and `exec --timeout` (exit 124).
+      assert run_as("alice", "aos-sandbox exec --shell 'echo shell-sugar-ok' alpha").strip() == "shell-sugar-ok"
+      rc_timeout, _, _ = vm.execute(_as_cmd("alice", "aos-sandbox exec --no-tty --timeout 1 alpha -- sleep 30"))
+      assert rc_timeout == 124, f"expected timeout exit 124, got {rc_timeout}"
+
+      #     d) `cache status --json`, `repair --dry-run`, `inspect-files --json`, and `events --audit-only --json-lines`.
+      cache_st = json.loads(run_as("alice", "aos-sandbox cache status --json alpha"))
+      assert "caches" in cache_st, cache_st
+      repair_dry = run_as("alice", "aos-sandbox repair --dry-run alpha")
+      assert "stop-unit" in repair_dry, repair_dry
+      insp = json.loads(run_as("alice", "aos-sandbox inspect-files --json alpha"))
+      assert insp["path"].startswith("/run/aos-sandbox/views/1000/"), insp
+      audit_ndjson = run_as("alice", "aos-sandbox events --audit-only --json-lines alpha")
+      assert "\"MESSAGE\"" in audit_ndjson, audit_ndjson
+
+      #     e) `attach --noexec` blocks executing binaries from the attached mount.
+      run_as("alice", "mkdir -p /var/home/alice/noexec-dir && printf '#!/bin/sh\\necho ran\\n' > /var/home/alice/noexec-dir/run.sh && chmod 0755 /var/home/alice/noexec-dir/run.sh")
+      run_as("alice", "aos-sandbox attach alpha noex /var/home/alice/noexec-dir --noexec")
+      fail_as("alice", "aos-sandbox exec alpha -- /mnt/noex/run.sh")
+      run_as("alice", "aos-sandbox detach alpha noex")
+
+      #     f) `hibernate` (atomic freeze + snapshot + stop) & `fork --from-snapshot` & partial `configure` preserving base/env.
+      run_as("alice", "aos-sandbox exec alpha -- /bin/sh -c 'echo before-hib > /work/hib.txt'")
+      run_as("alice", "aos-sandbox hibernate alpha --snapshot hibsnap")
+      assert json.loads(run_as("alice", "aos-sandbox status --json alpha"))["phase"] == "stopped"
+      run_as("alice", "aos-sandbox configure alpha --memory 192M")
+      alpha_after_cfg = json.loads(vm.succeed(f"cat /var/lib/aos-sandbox/sandboxes/{alpha_id}/spec.json"))
+      assert alpha_after_cfg["base"] == BASE_IMAGE, f"configure must preserve base image: {alpha_after_cfg}"
+      assert alpha_after_cfg["limits"]["memory"] == 192 * 1024 * 1024, alpha_after_cfg
+
+      snap_fork_id = int(run_as("alice", "aos-sandbox fork alpha snapfork --from-snapshot hibsnap").strip())
+      run_as("alice", "aos-sandbox start snapfork")
+      assert run_as("alice", "aos-sandbox exec snapfork -- cat /work/hib.txt").strip() == "before-hib"
+      run_as("alice", "aos-sandbox stop snapfork")
+      run_as("alice", "aos-sandbox remove snapfork")
+
+      #     g) Shell completions emit valid bash/fish/zsh scripts.
+      assert "complete -F _aos_sandbox aos-sandbox" in run_as("alice", "aos-sandbox completions bash")
+      assert "hibernate" in run_as("alice", "aos-sandbox completions fish")
+
+      # 11. Clean teardown.
       run_as("alice", "aos-sandbox stop secbox")
       run_as("alice", "aos-sandbox remove secbox")
-      run_as("alice", "aos-sandbox stop alpha")
       run_as("alice", "aos-sandbox remove alpha")
     '';
   }

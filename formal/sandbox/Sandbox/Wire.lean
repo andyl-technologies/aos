@@ -310,7 +310,7 @@ theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.ver
       attachments := [], secrets := [], sockets := [], caches := [],
       user := 0, group := 0, workdir := [], env := [] }
   let emptyCmd : Command := ⟨[], [], none, none, none, false, false, 0⟩
-  let emptyAtt : Attachment := ⟨[], .host [], false⟩
+  let emptyAtt : Attachment := ⟨[], .host [], false, false⟩
   let emptyAllow : Allow := ⟨.internet, none, none⟩
   simp only [verbs, List.mem_cons, List.not_mem_nil, or_false] at mem
   rcases mem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |

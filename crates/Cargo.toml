@@ -323,6 +323,7 @@ aos-hub-cutover = { path = "hub/aos-hub-cutover" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
+aos-sandbox = { path = "sandbox/aos-sandbox" }
 
 [patch.crates-io]
 libssh2-sys = { path = "bindings/libssh2-sys" }

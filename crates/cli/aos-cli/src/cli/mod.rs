@@ -62,6 +62,8 @@ pub enum CompletionCommand {
     Apm,
     /// Generate completions for the package registry author CLI.
     Apr,
+    /// Generate completions for the local sandbox CLI (`aos-sandbox`).
+    AosSandbox,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
@@ -385,6 +387,13 @@ pub enum Commands {
     Vm {
         #[command(subcommand)]
         command: Box<VmCommand>,
+    },
+    /// Create and manage isolated local Linux sandboxes
+    #[command(disable_help_flag = true)]
+    Sandbox {
+        /// Arguments forwarded directly to the local sandbox CLI
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Profile a closure for leaked build/dev artifacts
     Profile {

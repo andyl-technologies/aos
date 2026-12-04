@@ -287,7 +287,7 @@ def request (verb : String) (id fresh : Nat) (name : Text) (seed : Bool) :
   | "restore" => pure (.restore id name)
   | "snapshot-delete" => pure (.snapshotDelete id name)
   | "roots" => pure (.roots id [] [])
-  | "attach" => pure (.attach id ⟨name, .host t!"/x", false⟩ false)
+  | "attach" => pure (.attach id ⟨name, .host t!"/x", false, false⟩ false)
   | "detach" => pure (.detach id name)
   | "export" => pure (.export id name [])
   | "export-delete" => pure (.exportDelete id name)
