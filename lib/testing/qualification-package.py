@@ -25,6 +25,16 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
+_SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import (
+    canonical as _common_canonical,
+    digest as _common_digest,
+    run_bytes as run,
+)
+
 ROOT = pathlib.Path.cwd()
 REQUEST = ROOT / "request.json"
 OBJECTS = ROOT / "objects.json"
@@ -79,19 +89,14 @@ def canonical(value: Any) -> bytes:
     """Encodes the canonical JSON form used by release evidence."""
 
     validate_json_value(value)
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode()
+    return _common_canonical(value)
 
 
 def digest(domain: str, value: Any) -> str:
     """Computes a domain-separated canonical SHA-256 identity."""
 
-    hashed = hashlib.sha256()
-    hashed.update(domain.encode())
-    hashed.update(b"\0")
-    hashed.update(canonical(value))
-    return "sha256:" + hashed.hexdigest()
+    validate_json_value(value)
+    return _common_digest(domain, value)
 
 
 def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -205,35 +210,6 @@ def decode_nix_base32(encoded: str) -> bytes:
         elif carry:
             raise RuntimeError("noncanonical Nix-base32 SHA-256 identity")
     return bytes(decoded)
-
-
-def run(
-    arguments: list[str],
-    *,
-    environment: dict[str, str] | None = None,
-    cwd: pathlib.Path | None = None,
-    timeout: int = 1800,
-) -> subprocess.CompletedProcess[bytes]:
-    """Runs a required command and retains bounded diagnostics on failure."""
-
-    result = subprocess.run(
-        arguments,
-        cwd=cwd,
-        env=environment,
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout,
-    )
-    if result.returncode != 0:
-        output = (result.stdout + result.stderr)[-64 * 1024 :].decode(
-            errors="replace"
-        )
-        raise RuntimeError(
-            f"command failed with status {result.returncode}: "
-            f"{arguments!r}\n{output}"
-        )
-    return result
 
 
 def one(values: list[Any], label: str) -> Any:

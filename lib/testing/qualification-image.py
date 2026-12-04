@@ -20,12 +20,19 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import threading
 import time
 import tomllib
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any
+
+_SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
+
+from aos_qualification.common import canonical, digest, hash_file, read_json, run
 
 
 ROOT = pathlib.Path.cwd()
@@ -79,59 +86,6 @@ def execution_host_platform() -> str:
     if PLATFORM == "x86_64-linux" and architecture != "x86_64":
         raise RuntimeError("x86_64 KVM qualification requires an x86_64 host")
     return f"{architecture}-linux"
-
-
-def canonical(value: Any) -> bytes:
-    """Encodes the canonical JSON form used by release evidence."""
-
-    return json.dumps(
-        value, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode()
-
-
-def digest(domain: str, value: Any) -> str:
-    """Computes a domain-separated canonical SHA-256 identity."""
-
-    hashed = hashlib.sha256()
-    hashed.update(domain.encode())
-    hashed.update(b"\0")
-    hashed.update(canonical(value))
-    return "sha256:" + hashed.hexdigest()
-
-
-def read_json(path: pathlib.Path) -> Any:
-    with path.open("rb") as source:
-        return json.load(source)
-
-
-def hash_file(path: pathlib.Path) -> str:
-    hashed = hashlib.sha256()
-    with path.open("rb") as source:
-        while block := source.read(8 * 1024 * 1024):
-            hashed.update(block)
-    return hashed.hexdigest()
-
-
-def run(
-    arguments: list[str],
-    *,
-    timeout: int = 1800,
-) -> subprocess.CompletedProcess[str]:
-    """Runs a host command and retains its output on failure."""
-
-    result = subprocess.run(
-        arguments,
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        timeout=timeout,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"command failed ({result.returncode}): {arguments!r}\n{result.stdout}"
-        )
-    return result
 
 
 def decode_zstd_bounded(source: pathlib.Path, destination: pathlib.Path) -> None:
@@ -280,6 +234,8 @@ class Counts:
 class VirtualMachine:
     """Owns one persistent QEMU disk, firmware store, TPM, and SSH endpoint."""
 
+    attach_host_config: bool = True
+
     def __init__(
         self,
         name: str,
@@ -289,6 +245,7 @@ class VirtualMachine:
         counts: Counts,
         recovery_media: pathlib.Path | None = None,
         extra_disks: list[dict[str, int]] | None = None,
+        attach_host_config: bool = True,
     ) -> None:
         self.name = name
         self.root = ROOT / name
@@ -308,6 +265,7 @@ class VirtualMachine:
         self.qemu_log = self.root / "qemu.log"
         self.swtpm_log = self.root / "swtpm.log"
         self.host_config = host_config
+        self.attach_host_config = attach_host_config
         self.ssh_key = ssh_key
         self.recovery_media = recovery_media
         self.extra_disks = []
@@ -428,7 +386,13 @@ class VirtualMachine:
             "-monitor", "none",
             "-drive", f"file={self.disk},format=raw,if=virtio",
             "-nic", f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{self.port}-:22",
-            "-fw_cfg", f"name=opt/org.andyl/host-nix,file={self.host_config}",
+        ]
+        if self.attach_host_config:
+            arguments += [
+                "-fw_cfg",
+                f"name=opt/org.andyl/host-nix,file={self.host_config}",
+            ]
+        arguments += [
             "-chardev", f"socket,id=serial,path={self.serial_socket},server=on,wait=off",
             "-serial", "chardev:serial",
             "-device", "virtio-rng-pci",

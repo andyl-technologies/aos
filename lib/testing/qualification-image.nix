@@ -71,7 +71,11 @@
         '';
       })
   scenarioModules;
-  modulePath = lib.concatStringsSep ":" (map (module: "${module}/share/aos-release") modules);
+  aosQualificationSupport = import ./aos_qualification {inherit pkgs;};
+  modulePath = lib.concatStringsSep ":" (
+    ["${aosQualificationSupport}/share/aos-release"]
+    ++ map (module: "${module}/share/aos-release") modules
+  );
 in
   assert identity != "";
   assert isX86 || isAarch64;
