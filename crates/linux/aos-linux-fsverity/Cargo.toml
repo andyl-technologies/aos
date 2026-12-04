@@ -1,0 +1,15 @@
+[package]
+name = "aos-linux-fsverity"
+description = "Safe Linux fs-verity ioctl wrappers for enabling, measuring, and checking file verity"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = { workspace = true }
+rustix = { workspace = true }
+thiserror = { workspace = true }
