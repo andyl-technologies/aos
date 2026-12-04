@@ -48,9 +48,13 @@ impl GcService for GcServiceImpl {
         }
         services::require_rpc_permission(&ctx, &self.state, view, "build")?;
 
-        // Step 1: Expire TTL roots.
-        let expired = evict::expire_ttl_roots(&self.state.views, view)
-            .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("TTL expiry: {e}")))?;
+        // Step 1: Expire TTL roots (read-only when dry_run is set).
+        let expired = if dry_run {
+            evict::find_expired_ttl_roots(&self.state.views, view)
+        } else {
+            evict::expire_ttl_roots(&self.state.views, view)
+        }
+        .map_err(|e| ConnectError::new(ErrorCode::Internal, format!("TTL expiry: {e}")))?;
 
         // Step 2: Budget-based eviction if max_size is specified.
         let mut evicted_candidates = Vec::new();

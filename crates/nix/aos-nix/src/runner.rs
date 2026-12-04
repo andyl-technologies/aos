@@ -1095,16 +1095,34 @@ fn find_root_from_env(repo_root: Option<&str>, legacy_root: Option<&str>) -> Opt
     None
 }
 
-/// Minimal `which`-like lookup: checks if a binary is on `PATH`.
+/// Minimal `which`-like lookup: checks if an executable binary is on `PATH`.
 fn which(binary: &str) -> Result<PathBuf, ()> {
     let path_var = env::var_os("PATH").ok_or(())?;
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(binary);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Ok(candidate);
         }
     }
     Err(())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Appends the top-level cross-compilation argument when a target was chosen.
@@ -1794,5 +1812,22 @@ mod tests {
             Some(legacy)
         );
         assert_eq!(super::find_root_from_env(None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_file_requires_execute_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let non_exec = dir.path().join("plain");
+        let exec = dir.path().join("tool");
+        std::fs::write(&non_exec, b"data").unwrap();
+        std::fs::write(&exec, b"#!/bin/true\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!super::is_executable_file(&non_exec));
+        assert!(super::is_executable_file(&exec));
     }
 }

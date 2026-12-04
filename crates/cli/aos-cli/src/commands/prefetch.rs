@@ -274,7 +274,7 @@ pub(crate) fn validate_args(packages: &[String], all: bool, jobs: usize) -> Resu
 /// the package set fails, if none of the requested packages have `fetchurl`
 /// sources, or if any source fails to download from all of its mirrors (the
 /// remaining sources are still fetched and reported first).
-pub fn run(
+pub async fn run(
     nix: &NixRunner,
     printer: &Printer,
     packages: &[String],
@@ -354,61 +354,15 @@ pub fn run(
     // Collect entries into a Vec for iteration order.
     let entries: Vec<(String, SourceInfo)> = sources.into_iter().collect();
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("creating tokio runtime")?;
-
-    let mut manager_config = TransferEngineConfig::default();
-    manager_config.pool.connect_timeout = Duration::from_secs(connect_timeout);
-    manager_config.min_speed = (min_speed > 0).then_some(min_speed);
-    manager_config.min_speed_duration = speed_window;
-    let manager = TransferManager::new(manager_config);
-    let results: Vec<(String, Result<FetchOk>)> = rt.block_on(async {
-        let semaphore = Arc::new(Semaphore::new(jobs));
-        let manager = Arc::new(manager);
-        let overall = Arc::new(printer.items("Prefetching sources", entries.len() as u64));
-
-        let mut handles = Vec::new();
-
-        for (name, info) in &entries {
-            let permit = semaphore
-                .clone()
-                .acquire_owned()
-                .await
-                .context("prefetch concurrency controller closed unexpectedly")?;
-            let manager = manager.clone();
-            let urls = info.urls.clone();
-            let name = name.clone();
-            let overall = overall.clone();
-            let progress = printer.transfer(&name, 0);
-
-            handles.push(tokio::spawn(async move {
-                let result = fetch_hash(&manager, &urls, progress, &name).await;
-                drop(permit);
-                overall.inc(1);
-                (name, result)
-            }));
-        }
-
-        let mut results = Vec::new();
-        for handle in handles {
-            match handle.await {
-                Ok(result) => results.push(result),
-                Err(join_err) => {
-                    // A JoinError means the spawned task panicked or was
-                    // cancelled. Surface it as a failed fetch result.
-                    results.push((
-                        "<unknown>".to_string(),
-                        Err(anyhow::anyhow!("prefetch task panicked: {join_err}")),
-                    ));
-                }
-            }
-        }
-
-        overall.finish_and_clear();
-        Ok::<_, anyhow::Error>(results)
-    })?;
+    let results = prefetch_entries(
+        printer,
+        &entries,
+        jobs,
+        connect_timeout,
+        min_speed,
+        speed_window,
+    )
+    .await?;
 
     let wall_elapsed = wall_start.elapsed();
 
@@ -515,4 +469,94 @@ pub fn run(
     }
 
     Ok(())
+}
+
+/// Runs parallel hash fetches directly on the caller's Tokio runtime.
+async fn prefetch_entries(
+    printer: &Printer,
+    entries: &[(String, SourceInfo)],
+    jobs: usize,
+    connect_timeout: u64,
+    min_speed: u64,
+    speed_window: Duration,
+) -> Result<Vec<(String, Result<FetchOk>)>> {
+    let mut manager_config = TransferEngineConfig::default();
+    manager_config.pool.connect_timeout = Duration::from_secs(connect_timeout);
+    manager_config.min_speed = (min_speed > 0).then_some(min_speed);
+    manager_config.min_speed_duration = speed_window;
+
+    let semaphore = Arc::new(Semaphore::new(jobs));
+    let manager = Arc::new(TransferManager::new(manager_config));
+    let overall = Arc::new(printer.items("Prefetching sources", entries.len() as u64));
+
+    let mut handles = Vec::new();
+    for (name, info) in entries {
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .context("prefetch concurrency controller closed unexpectedly")?;
+        let manager = manager.clone();
+        let urls = info.urls.clone();
+        let name = name.clone();
+        let overall = overall.clone();
+        let progress = printer.transfer(&name, 0);
+
+        handles.push(tokio::spawn(async move {
+            let result = fetch_hash(&manager, &urls, progress, &name).await;
+            drop(permit);
+            overall.inc(1);
+            (name, result)
+        }));
+    }
+
+    let mut results = Vec::new();
+    for handle in handles {
+        match handle.await {
+            Ok(result) => results.push(result),
+            Err(join_err) => {
+                // A JoinError means the spawned task panicked or was
+                // cancelled. Surface it as a failed fetch result.
+                results.push((
+                    "<unknown>".to_string(),
+                    Err(anyhow::anyhow!("prefetch task panicked: {join_err}")),
+                ));
+            }
+        }
+    }
+
+    overall.finish_and_clear();
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prefetch_entries_runs_inside_active_tokio_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload_path = dir.path().join("payload.tar.gz");
+        std::fs::write(&payload_path, b"hello prefetch").unwrap();
+        let file_url = format!("file://{}", payload_path.display());
+
+        let printer = Printer::new(0, true, false);
+        let entries = vec![(
+            "demo".to_string(),
+            SourceInfo {
+                urls: vec![file_url.clone()],
+                hash: "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            },
+        )];
+
+        let results = prefetch_entries(&printer, &entries, 2, 5, 0, Duration::from_secs(15))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "demo");
+        let ok = results[0].1.as_ref().unwrap();
+        assert_eq!(ok.bytes, 14);
+        assert_eq!(ok.source_url, file_url);
+        assert!(ok.hash.starts_with("sha256-"));
+    }
 }

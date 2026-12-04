@@ -499,14 +499,16 @@ def validate(args: argparse.Namespace) -> None:
     raw_today = getattr(args, "today", None)
     if hermetic and raw_today is not None:
         raise GateError("--today cannot be combined with --hermetic")
+    if not hermetic and raw_today is None:
+        raise GateError("specify either --today YYYY-MM-DD or --hermetic")
 
     today: dt.date | None = (
-        None if hermetic or raw_today is None else parse_date(raw_today, "--today")
+        None if hermetic else parse_date(raw_today, "--today")
     )
-    cargo_locks = {
-        str(path.relative_to(repository)): lock_packages(path)
-        for path in (repository / relative for relative in args.lock)
-    }
+    cargo_locks: dict[str, set[Coordinate]] = {}
+    for relative in args.lock:
+        path = resolve_repo_relative_path(repository, relative, "--lock")
+        cargo_locks[str(path.relative_to(repository))] = lock_packages(path)
     native = native_coordinates(
         repository, load_json(args.native_inventory), cargo_locks
     )

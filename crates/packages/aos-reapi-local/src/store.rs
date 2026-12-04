@@ -6,16 +6,23 @@
 //! renames it into place. Reads re-verify SHA-256 digests so corrupted cache
 //! entries fail closed instead of propagating bad build artifacts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use prost::Message;
+use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::proto::{ActionResult, Digest, Directory, ProtoError, Tree};
+
+/// Minimum interval between background cache pruning sweeps.
+const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// SHA-256 hex digest of the 0-byte empty blob.
 ///
@@ -55,11 +62,133 @@ pub enum StoreError {
     Decode(#[from] prost::DecodeError),
 }
 
+#[derive(Debug, Default)]
+struct StoreRuntimeState {
+    prune_running: AtomicBool,
+    last_prune: Mutex<Option<Instant>>,
+    active_digests: Mutex<HashMap<String, usize>>,
+}
+
+/// RAII guard that pins a digest hash against background pruning while active.
+#[derive(Debug)]
+pub struct DigestPin {
+    state: Arc<StoreRuntimeState>,
+    hash: String,
+}
+
+impl Drop for DigestPin {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.state.active_digests.lock()
+            && let Some(count) = active.get_mut(&self.hash)
+        {
+            if *count <= 1 {
+                active.remove(&self.hash);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Streaming CAS blob writer backed by a temporary file under `<root>/tmp/`.
+///
+/// Enforces `written <= expected.size_bytes` on every chunk and verifies the
+/// full SHA-256 digest before atomically persisting into CAS.
+pub struct StreamingBlobWriter {
+    store: LocalStore,
+    expected: Digest,
+    expected_len: u64,
+    written: u64,
+    hasher: Sha256,
+    temp: NamedTempFile,
+    _pin: DigestPin,
+}
+
+impl StreamingBlobWriter {
+    /// Writes a chunk to the staging file, failing immediately if total bytes
+    /// would exceed `expected.size_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::DigestMismatch`] if the chunk overflows the
+    /// expected blob size, or [`StoreError::Io`] on filesystem write failure.
+    pub fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), StoreError> {
+        let next_written = self
+            .written
+            .checked_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| StoreError::DigestMismatch {
+                expected_hash: self.expected.hash.clone(),
+                expected_size: self.expected.size_bytes,
+                actual_hash: "<overflow>".to_owned(),
+                actual_size: i64::MAX,
+            })?;
+        if next_written > self.expected_len {
+            return Err(StoreError::DigestMismatch {
+                expected_hash: self.expected.hash.clone(),
+                expected_size: self.expected.size_bytes,
+                actual_hash: "<exceeded-size>".to_owned(),
+                actual_size: i64::try_from(next_written).unwrap_or(i64::MAX),
+            });
+        }
+        self.temp.write_all(chunk)?;
+        self.hasher.update(chunk);
+        self.written = next_written;
+        Ok(())
+    }
+
+    /// Returns the number of bytes written to the staging file so far.
+    #[must_use]
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// Verifies final length and SHA-256 digest and atomically persists the blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::DigestMismatch`] if size or hash does not match
+    /// `expected`, or [`StoreError::Io`] on sync/persist failure.
+    pub fn finish(self) -> Result<(), StoreError> {
+        let actual_hash = hex::encode(self.hasher.finalize());
+        let actual_size = i64::try_from(self.written).unwrap_or(i64::MAX);
+        if self.written != self.expected_len || actual_hash != self.expected.hash {
+            return Err(StoreError::DigestMismatch {
+                expected_hash: self.expected.hash,
+                expected_size: self.expected.size_bytes,
+                actual_hash,
+                actual_size,
+            });
+        }
+        if is_empty_blob(&self.expected) || self.store.has_blob(&self.expected)? {
+            return Ok(());
+        }
+        let dest = self.store.cas_path(&self.expected.hash);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        self.temp.as_file().sync_data()?;
+        self.temp.persist(&dest).map_err(|err| err.error)?;
+        Ok(())
+    }
+}
+
+/// Handle to a CAS blob opened for chunked streaming reads.
+pub struct OpenedBlob {
+    /// Underlying file (`None` only for the canonical 0-byte empty blob).
+    pub file: Option<fs::File>,
+    /// Verified blob length in bytes.
+    pub size_bytes: u64,
+    /// Path on disk (for removing corrupt entries if streaming verification fails).
+    pub path: Option<PathBuf>,
+    _pin: DigestPin,
+}
+
 /// On-disk content-addressable store and action cache.
 #[derive(Debug, Clone)]
 pub struct LocalStore {
     root: PathBuf,
     max_size_bytes: Option<u64>,
+    state: Arc<StoreRuntimeState>,
 }
 
 impl LocalStore {
@@ -75,7 +204,84 @@ impl LocalStore {
         Ok(Self {
             root,
             max_size_bytes,
+            state: Arc::new(StoreRuntimeState::default()),
         })
+    }
+
+    /// Pins `hash` so background pruning will not remove it until the guard drops.
+    #[must_use]
+    pub fn pin_digest(&self, hash: &str) -> DigestPin {
+        if let Ok(mut active) = self.state.active_digests.lock() {
+            *active.entry(hash.to_owned()).or_insert(0) += 1;
+        }
+        DigestPin {
+            state: Arc::clone(&self.state),
+            hash: hash.to_owned(),
+        }
+    }
+
+    /// Begins a streaming CAS write backed by a temporary file in `<root>/tmp/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Proto`] if `expected` is invalid, or
+    /// [`StoreError::Io`] if the staging file cannot be created.
+    pub fn begin_blob_write(&self, expected: &Digest) -> Result<StreamingBlobWriter, StoreError> {
+        let expected_len = expected.validate()?;
+        let pin = self.pin_digest(&expected.hash);
+        let temp = NamedTempFile::new_in(self.root.join("tmp"))?;
+        Ok(StreamingBlobWriter {
+            store: self.clone(),
+            expected: expected.clone(),
+            expected_len,
+            written: 0,
+            hasher: Sha256::new(),
+            temp,
+            _pin: pin,
+        })
+    }
+
+    /// Opens a CAS blob for chunked streaming reads without buffering the full
+    /// blob in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Proto`] if `expected` is malformed,
+    /// [`StoreError::DigestMismatch`] if the on-disk file length mismatches
+    /// `expected.size_bytes`, or [`StoreError::Io`] on filesystem failure.
+    pub fn open_blob(&self, expected: &Digest) -> Result<Option<OpenedBlob>, StoreError> {
+        let expected_len = expected.validate()?;
+        let pin = self.pin_digest(&expected.hash);
+        if is_empty_blob(expected) {
+            return Ok(Some(OpenedBlob {
+                file: None,
+                size_bytes: 0,
+                path: None,
+                _pin: pin,
+            }));
+        }
+        let path = self.cas_path(&expected.hash);
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() != expected_len {
+            let _ = fs::remove_file(&path);
+            return Err(StoreError::DigestMismatch {
+                expected_hash: expected.hash.clone(),
+                expected_size: expected.size_bytes,
+                actual_hash: "<size-mismatch>".to_owned(),
+                actual_size: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+            });
+        }
+        Ok(Some(OpenedBlob {
+            file: Some(file),
+            size_bytes: expected_len,
+            path: Some(path),
+            _pin: pin,
+        }))
     }
 
     /// Returns the filesystem root directory of this store.
@@ -255,9 +461,45 @@ impl LocalStore {
         let path = self.ac_path(&action_digest.hash);
         self.atomic_write(&path, &bytes)?;
         if let Some(limit) = self.max_size_bytes {
-            let _ = self.prune_if_over_limit(limit);
+            self.schedule_prune_if_over_limit(limit);
         }
         Ok(())
+    }
+
+    fn schedule_prune_if_over_limit(&self, limit: u64) {
+        let now = Instant::now();
+        {
+            let Ok(last) = self.state.last_prune.lock() else {
+                return;
+            };
+            if let Some(prev) = *last
+                && now.duration_since(prev) < PRUNE_MIN_INTERVAL
+            {
+                return;
+            }
+        }
+        if self
+            .state
+            .prune_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(mut last) = self.state.last_prune.lock() {
+            *last = Some(now);
+        }
+
+        let store = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = store.prune_if_over_limit(limit);
+                store.state.prune_running.store(false, Ordering::Release);
+            });
+        } else {
+            let _ = store.prune_if_over_limit(limit);
+            store.state.prune_running.store(false, Ordering::Release);
+        }
     }
 
     /// Retrieves an [`ActionResult`] only if all referenced CAS blobs still exist.
@@ -377,10 +619,58 @@ impl LocalStore {
             if total_bytes <= limit {
                 break;
             }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && self
+                    .state
+                    .active_digests
+                    .lock()
+                    .is_ok_and(|active| active.contains_key(name))
+            {
+                continue;
+            }
             if fs::remove_file(&path).is_ok() {
                 total_bytes = total_bytes.saturating_sub(size);
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_blob_writer_enforces_size_limit_and_verifies_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path().to_path_buf(), None).unwrap();
+        let payload = b"streamed-blob-payload";
+        let digest = Digest::of_bytes(payload);
+
+        let mut writer = store.begin_blob_write(&digest).unwrap();
+        writer.write_chunk(&payload[..8]).unwrap();
+        writer.write_chunk(&payload[8..]).unwrap();
+        // Extra byte must fail immediately.
+        assert!(matches!(
+            writer.write_chunk(b"!"),
+            Err(StoreError::DigestMismatch { .. })
+        ));
+        writer.finish().unwrap();
+
+        assert_eq!(store.get_blob(&digest).unwrap().unwrap(), payload);
+    }
+
+    #[test]
+    fn prune_skips_pinned_active_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path().to_path_buf(), Some(1)).unwrap();
+        let d1 = store.put_blob_unverified(b"first-blob-data").unwrap();
+        let d2 = store.put_blob_unverified(b"second-blob-data").unwrap();
+
+        let _pin = store.pin_digest(&d1.hash);
+        store.prune_if_over_limit(1).unwrap();
+
+        assert!(store.has_blob(&d1).unwrap(), "pinned digest must survive prune");
+        assert!(!store.has_blob(&d2).unwrap(), "unpinned digest should be pruned");
     }
 }

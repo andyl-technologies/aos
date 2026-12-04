@@ -192,10 +192,23 @@ async fn request_images(
 /// Reads ambient credentials only after the caller selected Hub discovery.
 fn hub_token(selection: &ImageSelectionArgs) -> Option<String> {
     selection.hub.as_ref()?;
-    selection
-        .token
-        .clone()
-        .or_else(|| std::env::var("AOS_TOKEN").ok())
+    resolve_hub_token(
+        selection.token.as_deref(),
+        std::env::var("AOS_HUB_TOKEN").ok().as_deref(),
+        std::env::var("AOS_TOKEN").ok().as_deref(),
+    )
+}
+
+fn resolve_hub_token(
+    explicit: Option<&str>,
+    hub_env: Option<&str>,
+    legacy_env: Option<&str>,
+) -> Option<String> {
+    [explicit, hub_env, legacy_env]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 async fn request_images_once(
@@ -1833,5 +1846,22 @@ mod tests {
         .unwrap();
         assert!(destination.commit().is_err());
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn resolve_hub_token_prefers_non_empty_explicit_then_hub_then_legacy() {
+        assert_eq!(
+            resolve_hub_token(Some("cli-tok"), Some("hub-tok"), Some("legacy-tok")),
+            Some("cli-tok".to_string())
+        );
+        assert_eq!(
+            resolve_hub_token(Some(""), Some("hub-tok"), Some("legacy-tok")),
+            Some("hub-tok".to_string())
+        );
+        assert_eq!(
+            resolve_hub_token(None, Some(""), Some("legacy-tok")),
+            Some("legacy-tok".to_string())
+        );
+        assert_eq!(resolve_hub_token(Some(""), Some(""), Some("")), None);
     }
 }

@@ -49,6 +49,7 @@ COMMON_DEPS = [
     "@aos_crates//:tokio",
     "@aos_crates//:toml",
     "@aos_crates//:url",
+    "@aos_crates//:xz2",
     "@aos_crates//:zstd",
 ]
 

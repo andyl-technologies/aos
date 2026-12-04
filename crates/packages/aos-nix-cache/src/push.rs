@@ -689,7 +689,7 @@ async fn upload_pack_entries(
         return Ok(());
     }
 
-    let pack_data = pack::create_pack(pack_paths);
+    let pack_data = pack::create_pack(pack_paths)?;
     backend.upload_pack(&pack_data).await?;
     for (hash, narinfo_text) in pack_narinfos {
         backend.put_narinfo(hash, narinfo_text).await?;

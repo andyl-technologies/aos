@@ -377,6 +377,13 @@ fn atomic_tar(
         .persist(output)
         .map_err(|error| error.error)
         .with_context(|| format!("persisting archive to {}", output.display()))?;
+    #[cfg(unix)]
+    {
+        let dir = File::open(parent)
+            .with_context(|| format!("opening archive parent directory {}", parent.display()))?;
+        dir.sync_all()
+            .with_context(|| format!("syncing archive parent directory {}", parent.display()))?;
+    }
     Ok(())
 }
 

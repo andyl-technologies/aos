@@ -337,15 +337,16 @@ fn executable_identity(metadata: &std::fs::Metadata) -> Result<(u64, std::time::
 ///
 /// # Errors
 ///
-/// Returns an error only if a verified success result cannot be serialized.
-/// Verification failures emit their result and terminate with exit status 1.
+/// Returns an error if a verified success result cannot be serialized, or
+/// [`crate::error::CliError::AlreadyReported`] with exit status 1 after
+/// emitting the closed JSON failure result.
 pub fn run(printer: &Printer, args: &HubTopologyCutoverVerifyArgs) -> Result<()> {
     let result = open_running_executable()
         .map_err(|error| classify_error(error, CutoverErrorCode::FilesystemBoundaryInvalid))
         .and_then(|executable| bundle::verify(args, &executable));
     match result {
         Ok(result) => print_machine(printer, &result),
-        Err(error) => emit_failure_and_exit(
+        Err(error) => emit_failure(
             printer,
             "aos.hub.topology-cutover-verifier-result/v1",
             error_code(&error).as_str(),
@@ -358,15 +359,16 @@ pub fn run(printer: &Printer, args: &HubTopologyCutoverVerifyArgs) -> Result<()>
 ///
 /// # Errors
 ///
-/// Returns an error only if a success result cannot be serialized. Generation
-/// failures emit their result and terminate with exit status 1.
+/// Returns an error if a success result cannot be serialized, or
+/// [`crate::error::CliError::AlreadyReported`] with exit status 1 after
+/// emitting the closed JSON failure result.
 pub fn run_generate(printer: &Printer, args: &HubTopologyCutoverGenerateArgs) -> Result<()> {
     let result = open_running_executable()
         .map_err(|error| classify_error(error, CutoverErrorCode::FilesystemBoundaryInvalid))
         .and_then(|executable| bundle::generate(args, &executable));
     match result {
         Ok(result) => print_machine(printer, &result),
-        Err(error) => emit_failure_and_exit(
+        Err(error) => emit_failure(
             printer,
             "aos.hub.topology-cutover-generator-result/v1",
             error_code(&error).as_str(),
@@ -379,8 +381,9 @@ pub fn run_generate(printer: &Printer, args: &HubTopologyCutoverGenerateArgs) ->
 ///
 /// # Errors
 ///
-/// Returns an error only if a success result cannot be serialized. Installation
-/// failures emit a closed JSON result and terminate with exit status 1.
+/// Returns an error if a success result cannot be serialized, or
+/// [`crate::error::CliError::AlreadyReported`] with exit status 1 after
+/// emitting the closed JSON failure result.
 pub fn run_materialize_verifier(
     printer: &Printer,
     args: &HubTopologyCutoverMaterializeVerifierArgs,
@@ -390,7 +393,7 @@ pub fn run_materialize_verifier(
         .and_then(|executable| bundle::materialize_verifier(args, &executable));
     match result {
         Ok(result) => print_machine(printer, &result),
-        Err(error) => emit_failure_and_exit(
+        Err(error) => emit_failure(
             printer,
             "aos.hub.topology-cutover-materializer-result/v1",
             error_code(&error).as_str(),
@@ -404,12 +407,12 @@ fn print_machine(printer: &Printer, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn emit_failure_and_exit(
+fn emit_failure(
     printer: &Printer,
     schema_version: &str,
     code: &str,
     error: &anyhow::Error,
-) -> ! {
+) -> Result<()> {
     let failure = serde_json::json!({
         "schema_version": schema_version,
         "result": "failed",
@@ -423,7 +426,7 @@ fn emit_failure_and_exit(
         "verifier_sha256": null
     });
     printer.json(&failure);
-    std::process::exit(1)
+    Err(crate::error::CliError::AlreadyReported { exit_code: 1 }.into())
 }
 
 #[cfg(test)]
@@ -431,6 +434,22 @@ mod tests {
     use anyhow::anyhow;
 
     use super::*;
+
+    #[test]
+    fn emit_failure_returns_already_reported_without_exiting_process() {
+        let printer = Printer::new(0, true, true);
+        let err = emit_failure(
+            &printer,
+            "aos.hub.topology-cutover-verifier-result/v1",
+            "filesystem_boundary_invalid",
+            &anyhow!("test failure"),
+        )
+        .expect_err("emit_failure must return Err");
+        assert!(matches!(
+            err.downcast_ref::<crate::error::CliError>(),
+            Some(crate::error::CliError::AlreadyReported { exit_code: 1 })
+        ));
+    }
 
     #[test]
     fn leaf_error_code_survives_context_layers() {

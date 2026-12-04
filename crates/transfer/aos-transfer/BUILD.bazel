@@ -41,6 +41,7 @@ rust_library(
         "@aos_crates//:tokio-util",
         "@aos_crates//:tracing",
         "@aos_crates//:url",
+        "@aos_crates//:zeroize",
     ],
 )
 

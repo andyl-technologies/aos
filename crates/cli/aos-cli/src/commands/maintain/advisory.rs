@@ -1260,33 +1260,117 @@ pub(super) fn load_native_inventory(repo: &Path) -> Result<(NativeInventoryFile,
 // Native component version & patch SHA-256 verification
 // ---------------------------------------------------------------------------
 
+/// Lexically normalizes `path` without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Walks every component of `relative` beneath `canonical_repo`, verifying via
+/// `symlink_metadata` that neither existing symlinks nor broken symlinks can
+/// escape `canonical_repo` even when the final target does not exist.
+fn verify_repo_contained_components(
+    canonical_repo: &Path,
+    relative: &Path,
+    context: &str,
+    raw_display: &str,
+) -> Result<PathBuf> {
+    let mut current = canonical_repo.to_path_buf();
+    let mut components = relative.components();
+
+    while let Some(component) = components.next() {
+        let Component::Normal(part) = component else {
+            bail!("{context} must be a normalized repository-relative path: {raw_display:?}");
+        };
+        let next = current.join(part);
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                match fs::canonicalize(&next) {
+                    Ok(resolved) => {
+                        if !resolved.starts_with(canonical_repo) {
+                            bail!("{context} escapes repository root: {raw_display:?}");
+                        }
+                        current = resolved;
+                    }
+                    Err(_) => {
+                        // Broken symlink: inspect its target directly and reject
+                        // any target that leaves the repository root.
+                        let link_target = fs::read_link(&next).with_context(|| {
+                            format!("reading symlink target for {context} ({raw_display})")
+                        })?;
+                        let resolved_target = if link_target.is_absolute() {
+                            normalize_lexical(&link_target)
+                        } else {
+                            normalize_lexical(&current.join(&link_target))
+                        };
+                        if !resolved_target.starts_with(canonical_repo) {
+                            bail!("{context} escapes repository root: {raw_display:?}");
+                        }
+                        current = resolved_target;
+                    }
+                }
+            }
+            Ok(_) => {
+                current = next;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                current = next;
+                for remaining in components {
+                    let Component::Normal(rest_part) = remaining else {
+                        bail!(
+                            "{context} must be a normalized repository-relative path: {raw_display:?}"
+                        );
+                    };
+                    current.push(rest_part);
+                }
+                break;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("inspecting {context} ({raw_display})"));
+            }
+        }
+    }
+
+    if !current.starts_with(canonical_repo) {
+        bail!("{context} escapes repository root: {raw_display:?}");
+    }
+    Ok(current)
+}
+
 fn resolve_repo_relative_path(repo: &Path, relative: &str, context: &str) -> Result<PathBuf> {
     if relative.trim().is_empty() {
         bail!("{context} must be a non-empty relative path");
     }
     let candidate = Path::new(relative);
     if candidate.is_absolute()
-        || candidate
-            .components()
-            .any(|part| matches!(part, Component::ParentDir | Component::RootDir))
+        || candidate.components().any(|part| {
+            matches!(
+                part,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     {
         bail!("{context} must be a normalized repository-relative path: {relative:?}");
     }
-    let joined = repo.join(candidate);
+    let normalized = normalize_lexical(candidate);
     let canonical_repo = repo
         .canonicalize()
         .with_context(|| format!("canonicalizing repository root {}", repo.display()))?;
-    if joined.exists() {
-        let resolved = joined
-            .canonicalize()
-            .with_context(|| format!("canonicalizing {context} ({relative})"))?;
-        if !resolved.starts_with(&canonical_repo) {
-            bail!("{context} escapes repository root: {relative:?}");
-        }
-        Ok(resolved)
-    } else {
-        Ok(joined)
-    }
+    verify_repo_contained_components(&canonical_repo, &normalized, context, relative)
 }
 
 fn read_nix_literal_version(
@@ -1324,10 +1408,48 @@ fn read_nix_literal_version(
     }
 }
 
+fn nix_attr_single_key(entry: &rnix::types::KeyValue) -> Option<String> {
+    use rnix::types::{TokenWrapper as _, TypedNode as _};
+    let key = entry.key()?;
+    let mut parts = key.path();
+    let first = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    rnix::types::Ident::cast(first).map(|ident| ident.as_str().to_string())
+}
+
+fn nix_string_literal(node: &rnix::SyntaxNode) -> Option<String> {
+    use rnix::types::TypedNode as _;
+    let string = rnix::types::Str::cast(node.clone())?;
+    match string.parts().as_slice() {
+        [rnix::StrPart::Literal(value)] => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn nix_path_literal(node: &rnix::SyntaxNode) -> Option<String> {
+    if node.kind() != rnix::SyntaxKind::NODE_LITERAL {
+        return None;
+    }
+    let token = node.first_token()?;
+    if token.kind() != rnix::SyntaxKind::TOKEN_PATH {
+        return None;
+    }
+    let text = token.text().trim();
+    if text.starts_with("./") || text.starts_with("../") {
+        Some(text.to_string())
+    } else {
+        None
+    }
+}
+
 fn parse_nix_backports(
     recipe_path: &Path,
     repo: &Path,
 ) -> Result<BTreeMap<String, RecipeBackport>> {
+    use rnix::types::{EntryHolder as _, TypedNode as _};
+
     let source = fs::read_to_string(recipe_path)
         .with_context(|| format!("reading Nix recipe {}", recipe_path.display()))?;
     let canonical_repo = repo
@@ -1339,53 +1461,68 @@ fn parse_nix_backports(
             recipe_path.display()
         )
     })?;
+    let canonical_recipe_dir = recipe_dir.canonicalize().with_context(|| {
+        format!(
+            "canonicalizing Nix recipe directory {}",
+            recipe_dir.display()
+        )
+    })?;
+    if !canonical_recipe_dir.starts_with(&canonical_repo) {
+        bail!(
+            "Nix recipe {} escapes repository root",
+            recipe_path.display()
+        );
+    }
 
-    let block_re = Regex::new(r"\{([^{}]*)\}").context("compiling attrset regex")?;
-    let identity_re =
-        Regex::new(r#"\bidentity\s*=\s*"([^"]+)"\s*;"#).context("compiling identity regex")?;
-    let file_re = Regex::new(r"\bfile\s*=\s*(\./[^\s;]+)\s*;").context("compiling file regex")?;
-    let sha256_re =
-        Regex::new(r#"\bsha256\s*=\s*"([^"]+)"\s*;"#).context("compiling sha256 regex")?;
-
+    let parsed = rnix::parse(&source);
     let mut backports = BTreeMap::new();
-    for captures in block_re.captures_iter(&source) {
-        let Some(block) = captures.get(1).map(|m| m.as_str()) else {
+
+    for node in parsed.node().descendants() {
+        let Some(set) = rnix::types::AttrSet::cast(node) else {
             continue;
         };
-        let (Some(identity_match), Some(file_match)) =
-            (identity_re.captures(block), file_re.captures(block))
-        else {
-            continue;
-        };
-        let Some(identity) = identity_match.get(1).map(|m| m.as_str().to_string()) else {
-            continue;
-        };
-        let Some(raw_file) = file_match.get(1).map(|m| m.as_str()) else {
-            continue;
-        };
-        let joined = recipe_dir.join(raw_file);
-        let resolved = if joined.exists() {
-            let canonical = joined
-                .canonicalize()
-                .with_context(|| format!("canonicalizing backport file {raw_file}"))?;
-            if !canonical.starts_with(&canonical_repo) {
-                bail!(
-                    "{} backport {identity} escapes repository root: {raw_file:?}",
-                    recipe_path.display()
-                );
+
+        let mut identity = None;
+        let mut raw_file = None;
+        let mut sha256 = None;
+
+        for entry in set.entries() {
+            let Some(key) = nix_attr_single_key(&entry) else {
+                continue;
+            };
+            let Some(value) = entry.value() else {
+                continue;
+            };
+            match key.as_str() {
+                "identity" => identity = nix_string_literal(&value),
+                "file" => raw_file = nix_path_literal(&value),
+                "sha256" => sha256 = nix_string_literal(&value),
+                _ => {}
             }
-            canonical
-        } else {
-            joined
+        }
+
+        let (Some(identity), Some(raw_file)) = (identity, raw_file) else {
+            continue;
         };
+
+        let lexically_resolved = normalize_lexical(&canonical_recipe_dir.join(&raw_file));
+        let Ok(repo_relative) = lexically_resolved.strip_prefix(&canonical_repo) else {
+            bail!(
+                "{} backport {identity} escapes repository root: {raw_file:?}",
+                recipe_path.display()
+            );
+        };
+        let resolved = verify_repo_contained_components(
+            &canonical_repo,
+            repo_relative,
+            &format!("{} backport {identity}", recipe_path.display()),
+            &raw_file,
+        )?;
         let relative_path = resolved
             .strip_prefix(&canonical_repo)
             .or_else(|_| resolved.strip_prefix(repo))
             .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| raw_file.to_string());
-        let sha256 = sha256_re
-            .captures(block)
-            .and_then(|c| c.get(1).map(|m| m.as_str().to_string()));
+            .unwrap_or_else(|_| raw_file.clone());
 
         backports.insert(
             identity,
@@ -4226,6 +4363,75 @@ mod tests {
         assert!(verify_disposition_files(&plan_path, &sbom_path, &blocked_out).valid);
 
         server.abort();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_repo_relative_path_rejects_broken_and_parent_escaping_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(repo.join("pkgs"))?;
+        fs::create_dir_all(&outside)?;
+
+        // Broken symlink directly pointing outside the repo.
+        std::os::unix::fs::symlink(outside.join("missing.patch"), repo.join("pkgs/broken.patch"))?;
+        assert!(resolve_repo_relative_path(&repo, "pkgs/broken.patch", "patch").is_err());
+
+        // Symlinked directory pointing outside the repo with a nonexistent child file.
+        std::os::unix::fs::symlink(&outside, repo.join("pkgs/escape-dir"))?;
+        assert!(resolve_repo_relative_path(&repo, "pkgs/escape-dir/new.patch", "patch").is_err());
+
+        // Nonexistent regular path inside the repo is allowed.
+        let inside = resolve_repo_relative_path(&repo, "pkgs/future.patch", "patch")?;
+        assert!(inside.starts_with(repo.canonicalize()?));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_nix_backports_handles_nested_attrsets_and_interpolations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("pkgs/demo"))?;
+        fs::write(repo.join("pkgs/demo/fix.patch"), b"patch")?;
+        let recipe = repo.join("pkgs/demo/default.nix");
+        fs::write(
+            &recipe,
+            r#"
+let
+  tag = "v1";
+  backports = [
+    {
+      identity = "aos/nested-fix";
+      file = ./fix.patch;
+      sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+      meta = {
+        note = "applies to ${tag}";
+      };
+    }
+  ];
+in backports
+"#,
+        )?;
+
+        let parsed = parse_nix_backports(&recipe, repo)?;
+        let bp = parsed
+            .get("aos/nested-fix")
+            .expect("nested attrset backport should be parsed");
+        assert_eq!(bp.relative_path, "pkgs/demo/fix.patch");
+        assert_eq!(
+            bp.sha256.as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+
+        // Escaping backport path must fail closed even when nonexistent.
+        let escaping_recipe = repo.join("pkgs/demo/escape.nix");
+        fs::write(
+            &escaping_recipe,
+            r#"[ { identity = "aos/escape"; file = ../../../outside.patch; } ]"#,
+        )?;
+        assert!(parse_nix_backports(&escaping_recipe, repo).is_err());
         Ok(())
     }
 }

@@ -48,7 +48,10 @@ pub async fn aos_main() {
             let result = tokio::select! {
                 result = run_release(&cli, command, &printer) => result,
                 signal = tokio::signal::ctrl_c() => match signal {
-                    Ok(()) => Err(anyhow::anyhow!("release interrupted; retained outputs can be resumed")),
+                    Ok(()) => Err(CliError::Interrupted {
+                        message: "release interrupted; retained outputs can be resumed".to_string(),
+                    }
+                    .into()),
                     Err(error) => Err(error.into()),
                 },
             };
@@ -181,6 +184,13 @@ pub async fn package_runtime_main() {
     let ApmCommand::Package(command) = &cli.command else {
         exit_surface_error("aos-package-runtime", "public package-consumer command");
     };
+    crate::logging::try_init(crate::logging::LogConfig::for_cli(
+        cli.verbose,
+        cli.quiet,
+        cli.json,
+        cli.color,
+        false,
+    ));
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
     exit_with_result(
         aos_package_manager::run(command, cli.dry_run, cli.yes, &printer).await,
@@ -498,16 +508,19 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
             jobs,
             connect_timeout,
             min_speed,
-        } => commands::prefetch::run(
-            &nix,
-            printer,
-            package,
-            *all,
-            *update,
-            *jobs,
-            *connect_timeout,
-            *min_speed,
-        ),
+        } => {
+            commands::prefetch::run(
+                &nix,
+                printer,
+                package,
+                *all,
+                *update,
+                *jobs,
+                *connect_timeout,
+                *min_speed,
+            )
+            .await
+        }
         Commands::Maintain(_) => unreachable!(),
         Commands::Doc {
             command:
