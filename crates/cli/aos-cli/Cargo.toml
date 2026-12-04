@@ -7,7 +7,11 @@ license.workspace = true
 [features]
 # Enables the native fleet fixture and runtime audit binaries in the
 # separately retained testSupport output.
-release-fleet-fixture = ["dep:aos-module-format", "dep:rustls-pemfile"]
+release-fleet-fixture = [
+    "aos-release-format/test-support",
+    "dep:aos-module-format",
+    "dep:rustls-pemfile",
+]
 
 [[bin]]
 name = "aos"

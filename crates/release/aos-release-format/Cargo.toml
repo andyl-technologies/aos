@@ -5,6 +5,11 @@ edition = "2024"
 license.workspace = true
 description = "Pure release contracts and offline verification for canonical AOS publication"
 
+[features]
+# Exposes synthetic qualification and native-adapter-matrix fixtures for
+# downstream protocol and integration tests. Disabled in production builds.
+test-support = []
+
 [dependencies]
 aos-core.workspace = true
 aos-module-format = { workspace = true }
@@ -16,6 +21,11 @@ humantime = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[[test]]
+name = "qualification"
+path = "tests/qualification.rs"
+required-features = ["test-support"]
 
 [lints]
 workspace = true

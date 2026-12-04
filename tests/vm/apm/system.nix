@@ -22,23 +22,7 @@
     pkgs = pkgs;
     aosPkg = apm;
   };
-
-  # nix runtime deps needed for LD_LIBRARY_PATH (RPATH doesn't cover all deps yet)
-  nixRuntimeDeps = [
-    pkgs.nix
-    pkgs.brotli
-    pkgs.curl
-    pkgs.openssl
-    pkgs.sqlite
-    pkgs.boost
-    pkgs.editline
-    pkgs.libsodium
-    pkgs.libarchive
-    pkgs.gc
-    pkgs.lowdown
-    pkgs.bzip2
-    pkgs.zlib
-  ];
+  inherit (fixtures) nixRuntimeDeps;
 
   testDeps =
     [

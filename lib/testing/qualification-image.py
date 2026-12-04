@@ -24,7 +24,6 @@ import sys
 import threading
 import time
 import tomllib
-import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,6 +32,15 @@ if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in 
     sys.path.insert(0, str(_SUPPORT_ROOT))
 
 from aos_qualification.common import canonical, digest, hash_file, read_json, run
+from aos_qualification.nar import one
+from aos_qualification.scenario import (
+    MANIFEST_OBJECT,
+    build_scenario_report,
+    generate_ed25519_keypair,
+    utc_timestamp,
+    validate_manifest_binding,
+    validate_staging_hub_url,
+)
 
 
 ROOT = pathlib.Path.cwd()
@@ -235,6 +243,9 @@ class VirtualMachine:
     """Owns one persistent QEMU disk, firmware store, TPM, and SSH endpoint."""
 
     attach_host_config: bool = True
+    qemu: subprocess.Popen[bytes] | None = None
+    swtpm: subprocess.Popen[bytes] | None = None
+    serial: socket.socket | None = None
 
     def __init__(
         self,
@@ -448,15 +459,13 @@ class VirtualMachine:
                 output.write(data)
                 output.flush()
 
-    def ssh(
+    def _ssh_arguments(
         self,
         command: str,
         *,
         user: str = "root",
-        timeout: int = 600,
-        check: bool = True,
-    ) -> str:
-        arguments = [
+    ) -> list[str]:
+        return [
             SSH,
             "-i", str(self.ssh_key),
             "-p", str(self.port),
@@ -468,8 +477,17 @@ class VirtualMachine:
             f"{user}@127.0.0.1",
             command,
         ]
+
+    def ssh(
+        self,
+        command: str,
+        *,
+        user: str = "root",
+        timeout: int = 600,
+        check: bool = True,
+    ) -> str:
         result = subprocess.run(
-            arguments,
+            self._ssh_arguments(command, user=user),
             check=False,
             text=True,
             stdout=subprocess.PIPE,
@@ -482,6 +500,70 @@ class VirtualMachine:
                 f"{command}\n{result.stdout}"
             )
         return result.stdout
+
+    def execute(self, command: str, timeout: float = 600) -> tuple[int, str, str]:
+        print(f"[{self.name}] {command.splitlines()[0][:160]}", flush=True)
+        result = subprocess.run(
+            self._ssh_arguments(command),
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    def succeed(self, *commands: str, timeout: float = 600) -> str:
+        output = ""
+        for command in commands:
+            status, output, error = self.execute(command, timeout=timeout)
+            if status != 0:
+                raise RuntimeError(
+                    f"guest command failed ({status}): {command}\n"
+                    + output
+                    + error
+                )
+        return output
+
+    def fail(self, *commands: str, timeout: float = 600) -> str:
+        output = ""
+        for command in commands:
+            status, output, error = self.execute(command, timeout=timeout)
+            if status == 0:
+                raise RuntimeError(f"guest command unexpectedly succeeded: {command}")
+            if status == 255:
+                raise RuntimeError(
+                    f"SSH transport failed while expecting guest rejection: {command}\n"
+                    + output
+                    + error
+                )
+        return output
+
+    def wait_until_succeeds(
+        self, command: str, timeout: float = 60, poll: float = 0.5
+    ) -> str:
+        deadline = time.monotonic() + timeout
+        last = (1, "", "")
+        while time.monotonic() < deadline:
+            try:
+                last = self.execute(command, timeout=min(30, timeout))
+            except (OSError, subprocess.TimeoutExpired) as error:
+                last = (1, "", str(error))
+            if last[0] == 0:
+                return last[1]
+            time.sleep(poll)
+        raise RuntimeError(
+            f"guest command did not succeed within {timeout}s: {command}\n"
+            + last[1]
+            + last[2]
+        )
+
+    def wait_for_unit(
+        self, unit: str, state: str = "active", timeout: float = 60
+    ) -> None:
+        self.wait_until_succeeds(
+            f"systemctl is-active --quiet {unit}", timeout=timeout
+        )
 
     def copy_to(self, source: pathlib.Path, destination: str) -> None:
         run([
@@ -628,18 +710,14 @@ class Scenario:
         self.predecessor_objects: dict[str, str] = read_json(PREDECESSOR_OBJECTS)
         self.counts = Counts()
         self.started = time.time()
-        self.started_at = time.strftime(
-            "%Y-%m-%dT%H:%M:%SZ",
-            time.gmtime(self.started),
-        )
+        self.started_at = utc_timestamp(self.started)
         self.current: VirtualMachine | None = None
         self.recovery_bindings: list[dict[str, Any]] = []
 
         self.work = ROOT / "image-work"
         self.work.mkdir()
         self.key = self.work / "ssh-key"
-        run([SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", str(self.key)])
-        public_key = (self.key.with_suffix(".pub")).read_text(encoding="ascii").strip()
+        public_key = generate_ed25519_keypair(SSH_KEYGEN, self.key)
         self.host_config = self.work / "host.nix"
         self.host_config.write_text(self._host_config(public_key), encoding="utf-8")
 
@@ -690,54 +768,30 @@ class Scenario:
                 raise RuntimeError("image claim check set differs from the implemented program")
         if self.case.get("predecessor") is None or not self.predecessor_objects:
             raise RuntimeError("image transition lacks its verified retained predecessor")
-        registry_name = self.request["registry"]
-        self.registry_client = (
-            "andyl"
-            if registry_name == "andyl/main"
-            else registry_name.replace("/", "-")
+        self.registry_client, self.staging_url = validate_staging_hub_url(
+            STAGING_HUB_URL, self.request["registry"]
         )
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", self.registry_client):
-            raise RuntimeError("request registry does not map to a safe client name")
-
-        staging_hub = urllib.parse.urlsplit(STAGING_HUB_URL)
-        if (
-            staging_hub.scheme != "https"
-            or not staging_hub.hostname
-            or staging_hub.username is not None
-            or staging_hub.password is not None
-            or staging_hub.query
-            or staging_hub.fragment
-            or staging_hub.path not in {"", "/"}
-        ):
-            raise RuntimeError("staging Hub URL is not a bounded HTTPS origin")
-        registry_path = urllib.parse.quote(registry_name, safe="/")
-        self.staging_url = STAGING_HUB_URL.rstrip("/") + f"/{registry_path}/"
 
         candidate_manifest = read_json(
-            pathlib.Path(self.objects["control/release-manifest-envelope"])
+            pathlib.Path(self.objects[MANIFEST_OBJECT])
         )
         predecessor_manifest = read_json(
-            pathlib.Path(
-                self.predecessor_objects["control/release-manifest-envelope"]
-            )
+            pathlib.Path(self.predecessor_objects[MANIFEST_OBJECT])
         )
-        if (
-            candidate_manifest["payload"]["registry"] != self.request["registry"]
-            or candidate_manifest["payload"]["release_id"]
-            != self.request["release_id"]
-            or candidate_manifest["payload_digest"]
-            != self.request["manifest_digest"]
-        ):
-            raise RuntimeError("candidate manifest differs from the executor request")
-        if (
-            predecessor_manifest["payload"]["registry"]
-            != self.case["predecessor"]["registry"]
-            or predecessor_manifest["payload"]["release_id"]
-            != self.case["predecessor"]["release_id"]
-            or predecessor_manifest["payload_digest"]
-            != self.case["predecessor"]["manifest_digest"]
-        ):
-            raise RuntimeError("retained predecessor differs from the frozen transition")
+        validate_manifest_binding(
+            candidate_manifest,
+            expected_registry=self.request["registry"],
+            expected_release_id=self.request["release_id"],
+            expected_digest=self.request["manifest_digest"],
+            label="candidate manifest differs from the executor request",
+        )
+        validate_manifest_binding(
+            predecessor_manifest,
+            expected_registry=self.case["predecessor"]["registry"],
+            expected_release_id=self.case["predecessor"]["release_id"],
+            expected_digest=self.case["predecessor"]["manifest_digest"],
+            label="retained predecessor differs from the frozen transition",
+        )
         self.candidate_manifest = candidate_manifest
         self.predecessor_manifest = predecessor_manifest
         self.candidate_version = candidate_manifest["payload"]["version"]
@@ -1874,26 +1928,22 @@ http {
             for check in self.case["checks"]
         }
         finished = time.time()
-        report = {
-            "schema_version": "aos.release.qualification-scenario-report/v1",
-            "registry": self.request["registry"],
-            "release_id": self.request["release_id"],
-            "staging_receipt_digest": self.request["staging_receipt_digest"],
-            "manifest_digest": self.request["manifest_digest"],
-            "case_digest": digest("aos.release.qualification-case/v2", self.case),
-            "started_at": self.started_at,
-            "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(finished)),
-            "observed_seconds": int(finished - self.started),
-            "checks": details,
-            "operations": {
+        report = build_scenario_report(
+            request=self.request,
+            case=self.case,
+            started_at=self.started_at,
+            finished_at=utc_timestamp(finished),
+            observed_seconds=int(finished - self.started),
+            checks=details,
+            operations={
                 "reboot_cycles": self.counts.reboot_cycles,
                 "cold_boot_cycles": self.counts.cold_boot_cycles,
                 "update_rollback_cycles": self.counts.update_rollback_cycles,
                 "workload_operations": self.counts.workload_operations,
                 "data_integrity_failures": 0,
             },
-            "environment": environment,
-        }
+            environment=environment,
+        )
         if self.package_mode and len(self.recovery_bindings) != 4:
             raise RuntimeError("recovery package report lacks both slots in both generations")
         if not self.package_mode:

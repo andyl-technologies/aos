@@ -6,11 +6,20 @@
 
 #![cfg(unix)]
 
+#[path = "support/cli_harness.rs"]
+mod cli_harness;
+#[path = "support/registry_fixture.rs"]
+mod registry_fixture;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use cli_harness::{
+    current_platform, find_shell, make_executable, path_with_prefix_first, replace_symlink,
+};
+use registry_fixture::fixture_platform_toml;
 use serde_json::Value;
 
 #[cfg(unix)]
@@ -792,44 +801,17 @@ version = "{}"
 {}
 "#,
             package.version,
-            fixture_platform_toml("x86_64-linux", package),
+            fixture_platform_toml("x86_64-linux", &package.store_path.display().to_string()),
         ));
         if platform != "x86_64-linux" {
             out.push('\n');
-            out.push_str(&fixture_platform_toml(&platform, package));
+            out.push_str(&fixture_platform_toml(
+                &platform,
+                &package.store_path.display().to_string(),
+            ));
         }
     }
     out
-}
-
-fn fixture_platform_toml(platform: &str, package: &PackageFixture) -> String {
-    format!(
-        r#"[versions.platforms.{platform}]
-store_path = "{}"
-nar_hash = "sha256:placeholder"
-nar_size = 1
-closure_size = 1
-source_drv = ""
-source_nar_hash = ""
-references = []
-"#,
-        package.store_path.display(),
-    )
-}
-
-fn current_platform() -> String {
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "x86_64",
-        "aarch64" => "aarch64",
-        "arm" => "armv7l",
-        other => other,
-    };
-    let os = match std::env::consts::OS {
-        "linux" => "linux",
-        "macos" => "darwin",
-        other => other,
-    };
-    format!("{arch}-{os}")
 }
 
 fn write_meta_file(dir: &Path, package: &PackageFixture, held: bool, explicit: bool) -> Result<()> {
@@ -945,50 +927,4 @@ fn assert_root_names(json: &Value, expected: &[(&str, &str)]) -> Result<()> {
     expected.sort();
     assert_eq!(actual, expected, "{json}");
     Ok(())
-}
-
-fn path_with_prefix_first(prefix: &Path) -> Result<std::ffi::OsString> {
-    let mut paths = vec![prefix.to_path_buf()];
-    if let Some(current) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&current));
-    }
-    std::env::join_paths(paths).context("joining PATH for profile command")
-}
-
-fn find_shell() -> Result<PathBuf> {
-    let path = std::env::var_os("PATH").context("PATH must be set to locate sh")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join("sh");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    bail!("sh not found in PATH");
-}
-
-#[cfg(unix)]
-fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
-    use std::os::unix::fs::symlink;
-
-    if let Some(parent) = link.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if link.symlink_metadata().is_ok() {
-        fs::remove_file(link)?;
-    }
-    symlink(target, link).with_context(|| {
-        format!(
-            "creating symlink {} -> {}",
-            link.display(),
-            target.display()
-        )
-    })
-}
-
-#[cfg(unix)]
-fn make_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("marking {} executable", path.display()))
 }

@@ -819,175 +819,89 @@ pub fn split_gnu_response_file_args(contents: &str) -> Vec<OsString> {
 #[cfg(test)]
 mod test {
     use super::*;
-use itertools::assert_equal;
-use std::io::Write;
-use temp_env::{with_var,with_var_unset};
-    fn parse_arguments_(
-        arguments: Vec<String>,
+    use itertools::assert_equal;
+    use std::io::Write;
+    use temp_env::{with_var, with_var_unset};
+
+    fn parse_with(
+        args: &[&str],
         plusplus: bool,
+        kind: CCompilerKind,
     ) -> CompilerArguments<ParsedArguments> {
-        let args = arguments.iter().map(OsString::from).collect::<Vec<_>>();
-        parse_arguments(&args, ".".as_ref(), &ARGS[..], plusplus, CCompilerKind::Gcc)
+        let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        parse_arguments(&os_args, ".".as_ref(), &ARGS[..], plusplus, kind)
     }
 
-    fn parse_arguments_clang(
-        arguments: Vec<String>,
-        plusplus: bool,
-    ) -> CompilerArguments<ParsedArguments> {
-        let args = arguments.iter().map(OsString::from).collect::<Vec<_>>();
-        parse_arguments(
-            &args,
-            ".".as_ref(),
-            &ARGS[..],
-            plusplus,
-            CCompilerKind::Clang,
-        )
+    fn parse_gcc(args: &[&str]) -> CompilerArguments<ParsedArguments> {
+        parse_with(args, false, CCompilerKind::Gcc)
     }
 
-    #[test]
-    fn test_parse_arguments_simple() {
-        let args = stringvec!["-c", "foo.c", "-o", "foo.o"];
-        let ParsedArguments {
-            input,
-            language,
-            compilation_flag,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_eq!(Some("-c"), compilation_flag.to_str());
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert!(common_args.is_empty());
-    }
-
-
-    #[test]
-    fn test_parse_arguments_external_assembler() {
-        // GCC has no integrated assembler, so `as` is always part of what
-        // produced the object file.
-        let args = stringvec!["-c", "foo.c", "-o", "foo.o"];
-        match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => assert!(args.uses_external_assembler),
-            o => panic!("Got unexpected parse result: {:?}", o),
+    fn parse_ok(args: &[&str]) -> ParsedArguments {
+        match parse_gcc(args) {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("unexpected parse result for {args:?}: {other:?}"),
         }
     }
 
-
-    #[test]
-    fn test_parse_arguments_default_name() {
-        let args = stringvec!["-c", "foo.c"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert!(common_args.is_empty());
+    fn parse_ok_with(args: &[&str], plusplus: bool, kind: CCompilerKind) -> ParsedArguments {
+        match parse_with(args, plusplus, kind) {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("unexpected parse result for {args:?}: {other:?}"),
+        }
     }
 
-
-    #[test]
-    fn test_parse_arguments_default_outputdir() {
-        let args = stringvec!["-c", "/tmp/foo.c"];
-        let ParsedArguments { outputs, .. } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
+    fn req(path: &str) -> ArtifactDescriptor {
+        ArtifactDescriptor {
+            path: path.into(),
+            optional: false,
+        }
     }
 
+    fn opt(path: &str) -> ArtifactDescriptor {
+        ArtifactDescriptor {
+            path: path.into(),
+            optional: true,
+        }
+    }
 
     #[test]
-    fn test_parse_arguments_split_dwarf() {
-        let args = stringvec!["-gsplit-dwarf", "-c", "foo.cpp", "-o", "foo.o"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        let mut common_and_arch_args = common_args.clone();
-        common_and_arch_args.extend(common_args.clone());
-        debug!("common_and_arch_args: {:?}", common_and_arch_args);
-        assert_eq!(Some("foo.cpp"), input.to_str());
-        assert_eq!(Language::Cxx, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            ),
-            (
-                "dwo",
-                ArtifactDescriptor {
-                    path: "foo.dwo".into(),
-                    optional: true
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
+    fn test_parse_arguments_basic_and_defaults() {
+        let a = parse_ok(&["-c", "foo.c", "-o", "foo.o"]);
+        assert_eq!(Some("foo.c"), a.input.to_str());
+        assert_eq!(Language::C, a.language);
+        assert_eq!(Some("-c"), a.compilation_flag.to_str());
+        assert!(a.uses_external_assembler);
+        assert_map_contains!(a.outputs, ("obj", req("foo.o")));
+        assert!(a.preprocessor_args.is_empty());
+        assert!(a.common_args.is_empty());
+
+        let def_name = parse_ok(&["-c", "foo.c"]);
+        assert_eq!(Some("foo.c"), def_name.input.to_str());
+        assert_eq!(Language::C, def_name.language);
+        assert_map_contains!(def_name.outputs, ("obj", req("foo.o")));
+
+        let def_dir = parse_ok(&["-c", "/tmp/foo.c"]);
+        assert_map_contains!(def_dir.outputs, ("obj", req("foo.o")));
+
+        let plus = parse_ok_with(&["-c", "foo.c", "-o", "foo.o"], true, CCompilerKind::Gcc);
+        assert_eq!(Language::Cxx, plus.language);
+        assert_eq!(Some("-c"), plus.compilation_flag.to_str());
+        assert_map_contains!(plus.outputs, ("obj", req("foo.o")));
+    }
+
+    #[test]
+    fn test_parse_arguments_split_dwarf_and_linker_options() {
+        let dwarf = parse_ok(&["-gsplit-dwarf", "-c", "foo.cpp", "-o", "foo.o"]);
+        assert_eq!(Some("foo.cpp"), dwarf.input.to_str());
+        assert_eq!(Language::Cxx, dwarf.language);
+        assert_map_contains!(dwarf.outputs, ("obj", req("foo.o")), ("dwo", opt("foo.dwo")));
+        assert!(dwarf.preprocessor_args.is_empty());
         assert!(
-            common_args.contains(&"-gsplit-dwarf".into())
-                && common_args.contains(&"-D_gsplit_dwarf_path=foo.dwo".into())
+            dwarf.common_args.contains(&"-gsplit-dwarf".into())
+                && dwarf.common_args.contains(&"-D_gsplit_dwarf_path=foo.dwo".into())
         );
-    }
 
-
-    #[test]
-    fn test_parse_arguments_linker_options() {
-        let args = stringvec![
-            // is basically the same as `-z deps`
+        let linker = parse_ok(&[
             "-Wl,--unresolved-symbols=report-all",
             "-z",
             "call-nop=suffix-nop",
@@ -996,1048 +910,299 @@ use temp_env::{with_var,with_var_unset};
             "-c",
             "foo.c",
             "-o",
-            "foo.o"
-        ];
-
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert_eq!(3, common_args.len());
-    }
-
-
-    #[test]
-    fn test_parse_arguments_coverage_outputs_gcno() {
-        let args = stringvec!["--coverage", "-c", "foo.cpp", "-o", "foo.o"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            profile_generate,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.cpp"), input.to_str());
-        assert_eq!(Language::Cxx, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            ),
-            (
-                "gcno",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.gcno"),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert_eq!(ovec!["--coverage"], common_args);
-        assert!(profile_generate);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_depfile_for_raw_assembly_gcc() {
-        let args = stringvec!["-c", "foo.s", "-o", "foo.o", "-MD", "-MF", "foo.d"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.s"), input.to_str());
-        assert_eq!(Language::Assembler, language);
-        assert_equal(
-            outputs,
-            vec![(
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false,
-                },
-            )],
-        );
-        assert!(preprocessor_args.is_empty());
-    }
-
-
-    #[test]
-    fn test_parse_arguments_depfile_for_preprocessed_c_clang() {
-        let args = stringvec!["-c", "foo.i", "-o", "foo.o", "-MD", "-MF", "foo.d"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            ..
-        } = match parse_arguments_clang(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.i"), input.to_str());
-        assert_eq!(Language::CPreprocessed, language);
-        assert_equal(
-            outputs,
-            vec![(
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false,
-                },
-            )],
-        );
-        assert!(preprocessor_args.is_empty());
-    }
-
-
-    #[test]
-    fn test_parse_arguments_test_coverage_outputs_gcno() {
-        let args = stringvec!["-ftest-coverage", "-c", "foo.cpp", "-o", "foo.o"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            profile_generate,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.cpp"), input.to_str());
-        assert_eq!(Language::Cxx, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            ),
-            (
-                "gcno",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.gcno"),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert_eq!(ovec!["-ftest-coverage"], common_args);
-        assert!(profile_generate);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_profile_generate() {
-        let args = stringvec!["-fprofile-generate", "-c", "foo.cpp", "-o", "foo.o"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            profile_generate,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.cpp"), input.to_str());
-        assert_eq!(Language::Cxx, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert_eq!(ovec!["-fprofile-generate"], common_args);
-        assert!(profile_generate);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_extra() {
-        let args = stringvec!["-c", "foo.cc", "-fabc", "-o", "foo.o", "-mxyz"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.cc"), input.to_str());
-        assert_eq!(Language::Cxx, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert_eq!(ovec!["-fabc", "-mxyz"], common_args);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_values() {
-        let args = stringvec![
-            "-c", "foo.cxx", "-fabc", "-I", "include", "-o", "foo.o", "-include", "file"
-        ];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.cxx"), input.to_str());
-        assert_eq!(Language::Cxx, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(ovec!["-Iinclude", "-include", "file"], preprocessor_args);
-        assert_eq!(ovec!["-fabc"], common_args);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_preprocessor_args() {
-        let args = stringvec![
-            "-c",
-            "foo.c",
-            "-fabc",
-            "-MF",
-            "foo.o.d",
-            "-o",
             "foo.o",
-            "-MQ",
-            "abc",
-            "-nostdinc"
-        ];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            dependency_args,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            ),
-            (
-                "d",
-                ArtifactDescriptor {
-                    path: "foo.o.d".into(),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(ovec!["-MF", "foo.o.d"], dependency_args);
-        assert_eq!(ovec!["-nostdinc"], preprocessor_args);
-        assert_eq!(ovec!["-fabc"], common_args);
+        ]);
+        assert_eq!(Language::C, linker.language);
+        assert_map_contains!(linker.outputs, ("obj", req("foo.o")));
+        assert!(linker.preprocessor_args.is_empty());
+        assert_eq!(3, linker.common_args.len());
     }
 
-
     #[test]
-    fn test_parse_arguments_unhashed() {
-        let unhashed_flags = stringvec!["-pipe"];
-
-        for flag in unhashed_flags {
-            let args = stringvec!["-c", "foo.c", "-o", "foo.o", flag];
-
-            let a = match parse_arguments_(args, false) {
-                CompilerArguments::Ok(args) => args,
-                o => panic!("Got unexpected parse result: {:?} for flag: {:?}", o, flag),
-            };
-
-            assert_eq!(Language::C, a.language);
+    fn test_parse_arguments_coverage_and_profile_generate() {
+        for (flag, expects_gcno) in [
+            ("--coverage", true),
+            ("-ftest-coverage", true),
+            ("-fprofile-generate", false),
+        ] {
+            let a = parse_ok(&[flag, "-c", "foo.cpp", "-o", "foo.o"]);
+            assert_eq!(Some("foo.cpp"), a.input.to_str());
+            assert_eq!(Language::Cxx, a.language);
+            if expects_gcno {
+                assert_map_contains!(a.outputs, ("obj", req("foo.o")), ("gcno", req("foo.gcno")));
+            } else {
+                assert_map_contains!(a.outputs, ("obj", req("foo.o")));
+            }
             assert!(a.preprocessor_args.is_empty());
-            assert!(a.common_args.is_empty());
-            assert_eq!(ovec![flag], a.unhashed_args,);
+            assert_eq!(ovec![flag], a.common_args);
+            assert!(a.profile_generate);
         }
     }
 
+    #[test]
+    fn test_parse_arguments_depfile_skipped_for_non_preprocessed_inputs() {
+        let asm = parse_ok(&["-c", "foo.s", "-o", "foo.o", "-MD", "-MF", "foo.d"]);
+        assert_eq!(Some("foo.s"), asm.input.to_str());
+        assert_eq!(Language::Assembler, asm.language);
+        assert_equal(asm.outputs, vec![("obj", req("foo.o"))]);
+        assert!(asm.preprocessor_args.is_empty());
+
+        let pre = parse_ok_with(
+            &["-c", "foo.i", "-o", "foo.o", "-MD", "-MF", "foo.d"],
+            false,
+            CCompilerKind::Clang,
+        );
+        assert_eq!(Some("foo.i"), pre.input.to_str());
+        assert_eq!(Language::CPreprocessed, pre.language);
+        assert_equal(pre.outputs, vec![("obj", req("foo.o"))]);
+        assert!(pre.preprocessor_args.is_empty());
+    }
+
+    #[test]
+    fn test_parse_arguments_extra_values_and_unhashed() {
+        let extra = parse_ok(&["-c", "foo.cc", "-fabc", "-o", "foo.o", "-mxyz"]);
+        assert_eq!(Language::Cxx, extra.language);
+        assert_map_contains!(extra.outputs, ("obj", req("foo.o")));
+        assert!(extra.preprocessor_args.is_empty());
+        assert_eq!(ovec!["-fabc", "-mxyz"], extra.common_args);
+
+        let values = parse_ok(&[
+            "-c", "foo.cxx", "-fabc", "-I", "include", "-o", "foo.o", "-include", "file",
+        ]);
+        assert_eq!(Language::Cxx, values.language);
+        assert_eq!(ovec!["-Iinclude", "-include", "file"], values.preprocessor_args);
+        assert_eq!(ovec!["-fabc"], values.common_args);
+
+        let pipe = parse_ok(&["-c", "foo.c", "-o", "foo.o", "-pipe"]);
+        assert_eq!(Language::C, pipe.language);
+        assert!(pipe.preprocessor_args.is_empty());
+        assert!(pipe.common_args.is_empty());
+        assert_eq!(ovec!["-pipe"], pipe.unhashed_args);
+    }
+
+    #[test]
+    fn test_parse_arguments_dependency_flags() {
+        let preproc = parse_ok(&[
+            "-c", "foo.c", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MQ", "abc", "-nostdinc",
+        ]);
+        assert_map_contains!(preproc.outputs, ("obj", req("foo.o")), ("d", req("foo.o.d")));
+        assert_eq!(ovec!["-MF", "foo.o.d"], preproc.dependency_args);
+        assert_eq!(ovec!["-nostdinc"], preproc.preprocessor_args);
+        assert_eq!(ovec!["-fabc"], preproc.common_args);
+
+        let cases: &[(&[&str], &[&str], bool)] = &[
+            (
+                &["-c", "foo.c", "-MT", "depfile", "-fabc", "-MF", "foo.o.d", "-o", "foo.o"],
+                &["-MF", "foo.o.d"],
+                true,
+            ),
+            (
+                &["-c", "foo.c", "-MT", "depfile", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MD"],
+                &["-MF", "foo.o.d", "-MD", "-MT", "depfile"],
+                true,
+            ),
+            (
+                &["-c", "foo.c", "-MQ", "depfile", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MD"],
+                &["-MF", "foo.o.d", "-MD", "-MQ", "depfile"],
+                true,
+            ),
+            (
+                &["-c", "foo.c", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MD"],
+                &["-MF", "foo.o.d", "-MD", "-MT", "foo.o"],
+                true,
+            ),
+            (
+                &["-c", "foo/bar.c", "-fabc", "-o", "foo/bar.o", "-MMD"],
+                &["-MMD", "-MT", "foo/bar.o", "-MF", "foo/bar.d"],
+                false,
+            ),
+        ];
+        for (args, expected_dep, expect_d_output) in cases {
+            let parsed = parse_ok(args);
+            let expected: Vec<OsString> = expected_dep.iter().map(OsString::from).collect();
+            assert_eq!(expected, parsed.dependency_args, "{args:?}");
+            assert_eq!(ovec!["-fabc"], parsed.common_args, "{args:?}");
+            if *expect_d_output {
+                assert_map_contains!(parsed.outputs, ("obj", req("foo.o")), ("d", req("foo.o.d")));
+            } else {
+                assert_map_contains!(parsed.outputs, ("obj", req("foo/bar.o")));
+            }
+        }
+    }
 
     #[test]
     fn test_parse_arguments_double_dash() {
-        let args = stringvec!["-c", "-o", "foo.o", "--", "foo.c"];
-        let ParsedArguments {
-            input,
-            double_dash_input,
-            common_args,
-            ..
-        } = match parse_arguments_(args.clone(), false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        // GCC doesn't support double dashes. If we got one, we'll pass them
-        // through to GCC for it to error out.
-        assert!(!double_dash_input);
-        assert_eq!(ovec!["--"], common_args);
+        let gcc = parse_ok(&["-c", "-o", "foo.o", "--", "foo.c"]);
+        assert_eq!(Some("foo.c"), gcc.input.to_str());
+        assert!(!gcc.double_dash_input);
+        assert_eq!(ovec!["--"], gcc.common_args);
 
-        let ParsedArguments {
-            input,
-            double_dash_input,
-            common_args,
-            ..
-        } = match parse_arguments_clang(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert!(double_dash_input);
-        assert!(common_args.is_empty());
+        let clang = parse_ok_with(
+            &["-c", "-o", "foo.o", "--", "foo.c"],
+            false,
+            CCompilerKind::Clang,
+        );
+        assert_eq!(Some("foo.c"), clang.input.to_str());
+        assert!(clang.double_dash_input);
+        assert!(clang.common_args.is_empty());
 
-        let args = stringvec!["-c", "-o", "foo.o", "foo.c", "--"];
-        let ParsedArguments {
-            input,
-            double_dash_input,
-            common_args,
-            ..
-        } = match parse_arguments_clang(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        // Double dash after input file is ignored.
-        assert!(!double_dash_input);
-        assert!(common_args.is_empty());
+        let trailing = parse_ok_with(
+            &["-c", "-o", "foo.o", "foo.c", "--"],
+            false,
+            CCompilerKind::Clang,
+        );
+        assert!(!trailing.double_dash_input);
+        assert!(trailing.common_args.is_empty());
 
-        let args = stringvec!["-c", "-o", "foo.o", "foo.c", "--", "bar.c"];
         assert_eq!(
             CompilerArguments::CannotCache("multiple input files", Some("[\"bar.c\"]".to_string())),
-            parse_arguments_clang(args, false)
+            parse_with(&["-c", "-o", "foo.o", "foo.c", "--", "bar.c"], false, CCompilerKind::Clang)
         );
-
-        let args = stringvec!["-c", "-o", "foo.o", "foo.c", "--", "-fPIC"];
         assert_eq!(
             CompilerArguments::CannotCache("multiple input files", Some("[\"-fPIC\"]".to_string())),
-            parse_arguments_clang(args, false)
+            parse_with(&["-c", "-o", "foo.o", "foo.c", "--", "-fPIC"], false, CCompilerKind::Clang)
         );
     }
-
-
-    #[test]
-    fn test_parse_arguments_too_hard() {
-        let too_hard_flags = stringvec![
-            "-fstack-usage",
-            "-fcallgraph-info",
-            "-save-temps",
-            "-save-temps=cwd",
-            "-save-temps=obj",
-            "--save-temps",
-            "--save-temps=cwd",
-            "--save-temps=obj"
-        ];
-
-        for flag in too_hard_flags {
-            let args = stringvec!["-c", "foo.c", "-o", "foo.o", flag];
-
-            match parse_arguments_(args, false) {
-                CompilerArguments::CannotCache(reason, None) => {
-                    assert_eq!(reason, &flag);
-                }
-                o => {
-                    panic!("Got unexpected parse result: {:?} for flag: {:?}", o, flag);
-                }
-            }
-        }
-    }
-
-
-    #[test]
-    fn test_parse_arguments_explicit_dep_target() {
-        let args = stringvec![
-            "-c", "foo.c", "-MT", "depfile", "-fabc", "-MF", "foo.o.d", "-o", "foo.o"
-        ];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            dependency_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            ),
-            (
-                "d",
-                ArtifactDescriptor {
-                    path: "foo.o.d".into(),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(ovec!["-MF", "foo.o.d"], dependency_args);
-        assert_eq!(ovec!["-fabc"], common_args);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_explicit_dep_target_needed() {
-        let args = stringvec![
-            "-c", "foo.c", "-MT", "depfile", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MD"
-        ];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            dependency_args,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            ),
-            (
-                "d",
-                ArtifactDescriptor {
-                    path: "foo.o.d".into(),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(
-            ovec!["-MF", "foo.o.d", "-MD", "-MT", "depfile"],
-            dependency_args
-        );
-        assert!(preprocessor_args.is_empty());
-        assert_eq!(ovec!["-fabc"], common_args);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_explicit_mq_dep_target_needed() {
-        let args = stringvec![
-            "-c", "foo.c", "-MQ", "depfile", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MD"
-        ];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            dependency_args,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            ),
-            (
-                "d",
-                ArtifactDescriptor {
-                    path: "foo.o.d".into(),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(
-            ovec!["-MF", "foo.o.d", "-MD", "-MQ", "depfile"],
-            dependency_args
-        );
-        assert!(preprocessor_args.is_empty());
-        assert_eq!(ovec!["-fabc"], common_args);
-    }
-
 
     #[test]
     fn test_parse_arguments_diagnostics_color() {
-        fn get_color_mode(color_flag: &str) -> ColorMode {
-            let args = stringvec!["-c", "foo.c", color_flag];
-            match parse_arguments_(args, false) {
-                CompilerArguments::Ok(args) => args.color_mode,
-                o => panic!("Got unexpected parse result: {:?}", o),
-            }
+        for (flag, expected) in [
+            ("-fdiagnostics-color=always", ColorMode::On),
+            ("-fdiagnostics-color=never", ColorMode::Off),
+            ("-fdiagnostics-color=auto", ColorMode::Auto),
+            ("-fno-diagnostics-color", ColorMode::Off),
+            ("-fdiagnostics-color", ColorMode::On),
+        ] {
+            assert_eq!(parse_ok(&["-c", "foo.c", flag]).color_mode, expected, "{flag}");
+        }
+    }
+
+    #[test]
+    fn test_parse_arguments_not_compilation_and_cannot_cache() {
+        for args in [
+            &[][..],
+            &["-o", "foo"],
+            &["-shared", "foo.o", "-o", "foo.so", "bar.o"],
+        ] {
+            assert_eq!(CompilerArguments::NotCompilation, parse_gcc(args), "{args:?}");
         }
 
-        assert_eq!(get_color_mode("-fdiagnostics-color=always"), ColorMode::On);
-        assert_eq!(get_color_mode("-fdiagnostics-color=never"), ColorMode::Off);
-        assert_eq!(get_color_mode("-fdiagnostics-color=auto"), ColorMode::Auto);
-        assert_eq!(get_color_mode("-fno-diagnostics-color"), ColorMode::Off);
-        assert_eq!(get_color_mode("-fdiagnostics-color"), ColorMode::On);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_dep_target_needed() {
-        let args = stringvec![
-            "-c", "foo.c", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MD"
-        ];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            dependency_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
+        for (args, reason, detail) in [
             (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            ),
-            (
-                "d",
-                ArtifactDescriptor {
-                    path: "foo.o.d".into(),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(
-            ovec!["-MF", "foo.o.d", "-MD", "-MT", "foo.o"],
-            dependency_args
-        );
-        assert_eq!(ovec!["-fabc"], common_args);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_dep_target_and_file_needed() {
-        let args = stringvec!["-c", "foo/bar.c", "-fabc", "-o", "foo/bar.o", "-MMD"];
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            dependency_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo/bar.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo/bar.o"),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(
-            ovec!["-MMD", "-MT", "foo/bar.o", "-MF", "foo/bar.d"],
-            dependency_args
-        );
-        assert_eq!(ovec!["-fabc"], common_args);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_empty_args() {
-        assert_eq!(
-            CompilerArguments::NotCompilation,
-            parse_arguments_(vec!(), false)
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_not_compile() {
-        assert_eq!(
-            CompilerArguments::NotCompilation,
-            parse_arguments_(stringvec!["-o", "foo"], false)
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_too_many_inputs_single() {
-        assert_eq!(
-            CompilerArguments::CannotCache("multiple input files", Some("[\"bar.c\"]".to_string())),
-            parse_arguments_(stringvec!["-c", "foo.c", "-o", "foo.o", "bar.c"], false)
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_too_many_inputs_multiple() {
-        assert_eq!(
-            CompilerArguments::CannotCache(
+                &["-c", "foo.c", "-o", "foo.o", "bar.c"][..],
                 "multiple input files",
-                Some("[\"bar.c\", \"baz.c\"]".to_string())
+                Some("[\"bar.c\"]"),
             ),
-            parse_arguments_(
-                stringvec!["-c", "foo.c", "-o", "foo.o", "bar.c", "baz.c"],
-                false
-            )
-        );
+            (
+                &["-c", "foo.c", "-o", "foo.o", "bar.c", "baz.c"],
+                "multiple input files",
+                Some("[\"bar.c\", \"baz.c\"]"),
+            ),
+            (&["-c", "foo.c", "-fstack-usage", "-o", "foo.o"], "-fstack-usage", None),
+            (&["-c", "foo.c", "-fcallgraph-info", "-o", "foo.o"], "-fcallgraph-info", None),
+            (
+                &["-c", "foo.c", "-fcallgraph-info=su,da", "-o", "foo.o"],
+                "-fcallgraph-info",
+                None,
+            ),
+            (&["-c", "foo.c", "-save-temps", "-o", "foo.o"], "-save-temps", None),
+            (&["-c", "foo.c", "-save-temps=cwd", "-o", "foo.o"], "-save-temps=cwd", None),
+            (&["-c", "foo.c", "-save-temps=obj", "-o", "foo.o"], "-save-temps=obj", None),
+            (&["-c", "foo.c", "--save-temps", "-o", "foo.o"], "--save-temps", None),
+            (&["-c", "foo.c", "--save-temps=cwd", "-o", "foo.o"], "--save-temps=cwd", None),
+            (&["-c", "foo.c", "--save-temps=obj", "-o", "foo.o"], "--save-temps=obj", None),
+            (&["-c", "foo.c", "-fplugin=plugin.so", "-o", "foo.o"], "-fplugin", None),
+            (&["-c", "foo.c", "-fplugin=libcc1plugin", "-o", "foo.o"], "-fplugin", None),
+            (&["-c", "foo.c", "-fprofile-use", "-o", "foo.o"], "-fprofile-use", None),
+            (&["-c", "foo.c", "-fprofile-use=file", "-o", "foo.o"], "-fprofile-use", None),
+            (&["-c", "foo.cpp", "-fmodules-ts", "-o", "foo.o"], "-fmodules-ts", None),
+            (&["-c", "foo.cpp", "-fmodules", "-o", "foo.o"], "-fmodules", None),
+            (&["-c", "foo.c", "@foo", "-o", "foo.o"], "@", None),
+            (&["-c", "foo.c", "-o", "@foo"], "@", None),
+            (
+                &["-c", "foo.c", "-index-store-path", "index.store", "-o", "foo.o"],
+                "-index-store-path",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                CompilerArguments::CannotCache(reason, detail.map(str::to_string)),
+                parse_gcc(args),
+                "{args:?}"
+            );
+        }
     }
 
-
     #[test]
-    fn test_parse_arguments_link() {
-        assert_eq!(
-            CompilerArguments::NotCompilation,
-            parse_arguments_(
-                stringvec!["-shared", "foo.o", "-o", "foo.so", "bar.o"],
-                false
-            )
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_fplugin() {
-        assert_eq!(
-            CompilerArguments::CannotCache("-fplugin", None),
-            parse_arguments_(
-                stringvec!["-c", "foo.c", "-fplugin=plugin.so", "-o", "foo.o"],
-                false
-            )
-        );
-        assert_eq!(
-            CompilerArguments::CannotCache("-fplugin", None),
-            parse_arguments_(
-                stringvec!["-c", "foo.c", "-fplugin=libcc1plugin", "-o", "foo.o"],
-                false
-            )
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_fcallgraph_info_with_markers() {
-        assert_eq!(
-            CompilerArguments::CannotCache("-fcallgraph-info", None),
-            parse_arguments_(
-                stringvec!["-c", "foo.c", "-fcallgraph-info=su,da", "-o", "foo.o"],
-                false
-            )
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_pgo() {
-        assert_eq!(
-            CompilerArguments::CannotCache("-fprofile-use", None),
-            parse_arguments_(
-                stringvec!["-c", "foo.c", "-fprofile-use", "-o", "foo.o"],
-                false
-            )
-        );
-        assert_eq!(
-            CompilerArguments::CannotCache("-fprofile-use", None),
-            parse_arguments_(
-                stringvec!["-c", "foo.c", "-fprofile-use=file", "-o", "foo.o"],
-                false
-            )
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_cxx20_modules_unsupported() {
-        // C++20 modules are not yet supported in GCC mode
-
-        // -fmodules-ts - enables C++20 modules support in GCC
-        assert_eq!(
-            CompilerArguments::CannotCache("-fmodules-ts", None),
-            parse_arguments_(
-                stringvec!["-c", "foo.cpp", "-fmodules-ts", "-o", "foo.o"],
-                false
-            )
-        );
-
-        // -fmodules - older/clang-style modules flag
-        assert_eq!(
-            CompilerArguments::CannotCache("-fmodules", None),
-            parse_arguments_(
-                stringvec!["-c", "foo.cpp", "-fmodules", "-o", "foo.o"],
-                false
-            )
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_response_file() {
-        assert_eq!(
-            CompilerArguments::CannotCache("@", None),
-            parse_arguments_(stringvec!["-c", "foo.c", "@foo", "-o", "foo.o"], false)
-        );
-        assert_eq!(
-            CompilerArguments::CannotCache("@", None),
-            parse_arguments_(stringvec!["-c", "foo.c", "-o", "@foo"], false)
-        );
-    }
-
-
-    #[test]
-    fn test_parse_index_store_path() {
-        assert_eq!(
-            CompilerArguments::CannotCache("-index-store-path", None),
-            parse_arguments_(
-                stringvec![
-                    "-c",
-                    "foo.c",
-                    "-index-store-path",
-                    "index.store",
-                    "-o",
-                    "foo.o"
-                ],
-                false
-            )
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_multiarch_cache_disabled() {
+    fn test_parse_arguments_multiarch() {
         with_var_unset("SCCACHE_CACHE_MULTIARCH", || {
             assert_eq!(
                 CompilerArguments::CannotCache(
                     "multiple different -arch, and SCCACHE_CACHE_MULTIARCH not set",
                     None
                 ),
-                parse_arguments_(
-                    stringvec![
-                        "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"
-                    ],
-                    false
-                )
+                parse_gcc(&["-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"])
             );
         });
-    }
 
-
-    #[test]
-    fn test_parse_arguments_multiple_arch() {
-        match parse_arguments_(
-            stringvec!["-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"],
-            false,
-        ) {
-            CompilerArguments::Ok(_) => {}
-            o => panic!("Got unexpected parse result: {:?}", o),
-        }
+        parse_ok(&["-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"]);
 
         with_var("SCCACHE_CACHE_MULTIARCH", Some("1"), || {
-            match parse_arguments_(
-                stringvec![
-                    "-arch", "arm64", "-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"
-                ],
-                false,
-            ) {
-                CompilerArguments::Ok(_) => {}
-                o => panic!("Got unexpected parse result: {:?}", o),
-            }
-
-            let args = stringvec![
-                "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"
-            ];
-            let ParsedArguments {
-                input,
-                language,
-                compilation_flag,
-                outputs,
-                preprocessor_args,
-                common_args,
-                arch_args,
-                ..
-            } = match parse_arguments_(args, false) {
-                CompilerArguments::Ok(args) => args,
-                o => panic!("Got unexpected parse result: {:?}", o),
-            };
-            assert_eq!(Some("foo.cpp"), input.to_str());
-            assert_eq!(Language::Cxx, language);
-            assert_eq!(Some("-c"), compilation_flag.to_str());
-            assert_map_contains!(
-                outputs,
-                (
-                    "obj",
-                    ArtifactDescriptor {
-                        path: "foo.o".into(),
-                        optional: false
-                    }
-                )
-            );
-            assert!(preprocessor_args.is_empty());
-            assert_eq!(ovec!["-fPIC"], common_args);
-            assert_eq!(ovec!["-arch", "arm64", "-arch", "i386"], arch_args);
+            parse_ok(&["-arch", "arm64", "-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"]);
+            let a = parse_ok(&[
+                "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp",
+            ]);
+            assert_eq!(Some("foo.cpp"), a.input.to_str());
+            assert_eq!(Language::Cxx, a.language);
+            assert_map_contains!(a.outputs, ("obj", req("foo.o")));
+            assert!(a.preprocessor_args.is_empty());
+            assert_eq!(ovec!["-fPIC"], a.common_args);
+            assert_eq!(ovec!["-arch", "arm64", "-arch", "i386"], a.arch_args);
         });
     }
 
-
     #[test]
-    fn at_signs() {
-        let td = tempfile::Builder::new()
-            .prefix("sccache")
-            .tempdir()
-            .unwrap();
-        File::create(td.path().join("foo"))
-            .unwrap()
-            .write_all(
-                b"\
-            -c foo.c -o foo.o\
-        ",
-            )
-            .unwrap();
-        let arg = format!("@{}", td.path().join("foo").display());
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(vec![arg], false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert!(common_args.is_empty());
-    }
-
-
-    #[test]
-    fn test_split_gnu_response_file_args() {
-        // Plain whitespace separation, including newlines and tabs.
+    fn test_response_files_and_splitting() {
         assert_eq!(
             ovec!["-c", "foo.c", "-o", "foo.o"],
             split_gnu_response_file_args("-c foo.c\n\t-o  foo.o\n")
         );
-        // Quotes group an argument and are stripped.
         assert_eq!(
             ovec!["-I", "/a path/with spaces", "-DFOO=bar baz"],
             split_gnu_response_file_args("-I \"/a path/with spaces\" '-DFOO=bar baz'")
         );
-        // Quotes may abut unquoted text.
-        assert_eq!(
-            ovec!["-DA=a b c"],
-            split_gnu_response_file_args("-DA=\"a b c\"")
-        );
-        // Backslash escapes the next character outside quotes.
-        assert_eq!(
-            ovec!["a b", "c\\d"],
-            split_gnu_response_file_args("a\\ b c\\\\d")
-        );
-        // Backslash escapes inside double quotes but not single quotes.
+        assert_eq!(ovec!["-DA=a b c"], split_gnu_response_file_args("-DA=\"a b c\""));
+        assert_eq!(ovec!["a b", "c\\d"], split_gnu_response_file_args("a\\ b c\\\\d"));
         assert_eq!(
             ovec!["a\"b", "c\\d"],
             split_gnu_response_file_args("\"a\\\"b\" 'c\\d'")
         );
-        // Empty quoted strings produce no argument.
-        assert_eq!(
-            ovec!["-c", "foo.c"],
-            split_gnu_response_file_args("-c \"\" foo.c")
-        );
-        // Empty or whitespace-only input produces no arguments.
+        assert_eq!(ovec!["-c", "foo.c"], split_gnu_response_file_args("-c \"\" foo.c"));
         assert!(split_gnu_response_file_args("").is_empty());
         assert!(split_gnu_response_file_args("   \n\t").is_empty());
-        // A trailing backslash with nothing to escape is dropped.
         assert_eq!(ovec!["foo"], split_gnu_response_file_args("foo\\"));
-        // A trailing backslash at the end of a double-quoted string is dropped.
         assert_eq!(ovec!["x"], split_gnu_response_file_args("\"x\\"));
-        // An unterminated quote consumes the rest of the input as one argument.
         assert_eq!(ovec!["abc"], split_gnu_response_file_args("\"abc"));
         assert_eq!(ovec!["a b"], split_gnu_response_file_args("'a b"));
-    }
 
+        let td = tempfile::Builder::new().prefix("sccache").tempdir().unwrap();
+        let plain = td.path().join("foo");
+        File::create(&plain).unwrap().write_all(b"  -c foo.c -o foo.o  ").unwrap();
+        let a = parse_ok(&[&format!("@{}", plain.display())]);
+        assert_eq!(Some("foo.c"), a.input.to_str());
+        assert_eq!(Language::C, a.language);
+        assert_map_contains!(a.outputs, ("obj", req("foo.o")));
+        assert!(a.preprocessor_args.is_empty());
+        assert!(a.common_args.is_empty());
 
-    #[test]
-    fn test_parse_arguments_response_file_with_quotes() {
-        // A response file containing quoted arguments (common with Clang) must
-        // be expanded and remain cacheable.
-        let td = tempfile::Builder::new()
-            .prefix("sccache")
-            .tempdir()
-            .unwrap();
-        File::create(td.path().join("args"))
+        let quoted = td.path().join("args");
+        File::create(&quoted)
             .unwrap()
             .write_all(b"-c foo.c -o foo.o \"-DGREETING=hello world\"\n")
             .unwrap();
-        let arg = format!("@{}", td.path().join("args").display());
-        let ParsedArguments {
-            input,
-            language,
-            outputs,
-            common_args,
-            ..
-        } = match parse_arguments_(vec![arg], false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::C, language);
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(ovec!["-DGREETING=hello world"], common_args);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_plusplus() {
-        let args = stringvec!["-c", "foo.c", "-o", "foo.o"];
-        let ParsedArguments {
-            input,
-            language,
-            compilation_flag,
-            outputs,
-            preprocessor_args,
-            common_args,
-            ..
-        } = match parse_arguments_(args, true) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.c"), input.to_str());
-        assert_eq!(Language::Cxx, language);
-        assert_eq!(Some("-c"), compilation_flag.to_str());
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert!(common_args.is_empty());
+        let q = parse_ok(&[&format!("@{}", quoted.display())]);
+        assert_eq!(Some("foo.c"), q.input.to_str());
+        assert_map_contains!(q.outputs, ("obj", req("foo.o")));
+        assert_eq!(ovec!["-DGREETING=hello world"], q.common_args);
     }
 }

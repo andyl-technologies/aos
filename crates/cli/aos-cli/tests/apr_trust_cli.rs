@@ -1,7 +1,11 @@
+#[path = "support/cli_harness.rs"]
+mod cli_harness;
+
 use std::fs;
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+use cli_harness::run_apr;
 
 #[test]
 fn apr_trust_cli_pins_lists_replaces_and_removes_keys() -> Result<()> {
@@ -77,25 +81,4 @@ public_key = "core:Ed25519:YWJjZA=="
     );
 
     Ok(())
-}
-
-fn run_apr(home: &std::path::Path, args: &[&str]) -> Result<String> {
-    let output = Command::new(env!("CARGO_BIN_EXE_apr"))
-        .env("HOME", home)
-        .args(args)
-        .output()
-        .with_context(|| format!("running apr {}", args.join(" ")))?;
-    if !output.status.success() {
-        bail!(
-            "apr {} failed:\nstdout:\n{}\nstderr:\n{}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
-    Ok(format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    ))
 }

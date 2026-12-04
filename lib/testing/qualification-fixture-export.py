@@ -13,55 +13,20 @@ import hashlib
 import json
 import os
 import pathlib
-import re
-import struct
 import subprocess
 import sys
 from typing import Any, BinaryIO
 
+_SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
+if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SUPPORT_ROOT))
 
-EXPORT_MAGIC = 0x4558494E
-NIX_BASE32 = "0123456789abcdfghijklmnpqrsvwxyz"
-STORE_PATH = re.compile(
-    rf"^/nix/store/[{NIX_BASE32}]{{32}}-[A-Za-z0-9+._?=-]+$"
+from aos_qualification.nar import (
+    STORE_PATH,
+    decode_nix_base32,
+    write_export_trailer,
+    write_u64,
 )
-
-
-def write_u64(destination: BinaryIO, value: int) -> None:
-    """Writes one little-endian unsigned export field."""
-
-    destination.write(struct.pack("<Q", value))
-
-
-def write_nix_string(destination: BinaryIO, value: str) -> None:
-    """Writes one aligned string in the Nix wire representation."""
-
-    encoded = value.encode()
-    write_u64(destination, len(encoded))
-    destination.write(encoded)
-    destination.write(b"\0" * ((8 - len(encoded) % 8) % 8))
-
-
-def decode_nix_base32(encoded: str) -> bytes:
-    """Decodes Nix's reverse-digit, little-endian base32 representation."""
-
-    decoded = bytearray(len(encoded) * 5 // 8)
-    for index, character in enumerate(reversed(encoded)):
-        try:
-            digit = NIX_BASE32.index(character)
-        except ValueError as error:
-            raise RuntimeError("reference graph contains an invalid NAR hash") from error
-        bit = index * 5
-        byte_index, shift = divmod(bit, 8)
-        if byte_index >= len(decoded):
-            raise RuntimeError("reference graph contains an invalid NAR hash")
-        decoded[byte_index] |= (digit << shift) & 0xFF
-        carry = digit >> (8 - shift)
-        if byte_index + 1 < len(decoded):
-            decoded[byte_index + 1] |= carry
-        elif carry:
-            raise RuntimeError("reference graph contains a noncanonical NAR hash")
-    return bytes(decoded)
 
 
 def expected_sha256(value: str) -> bytes:
@@ -218,13 +183,7 @@ def export_fixture(
             for member in members:
                 write_u64(destination, 1)
                 dump_nar(destination, member, nix_store, environment, diagnostics)
-                write_u64(destination, EXPORT_MAGIC)
-                write_nix_string(destination, member["path"])
-                write_u64(destination, len(member["references"]))
-                for reference in member["references"]:
-                    write_nix_string(destination, reference)
-                write_nix_string(destination, "")
-                write_u64(destination, 0)
+                write_export_trailer(destination, member["path"], member["references"])
             write_u64(destination, 0)
     except BaseException:
         output.unlink(missing_ok=True)
