@@ -159,6 +159,12 @@ impl NativeDirectUploadAuthority {
                 );
             }
         }
+        let final_key = final_placement_key(
+            matches!(physical, DirectPhysicalContext::External { .. }),
+            binding.object_prefix.as_deref(),
+            &row.prefix,
+            path,
+        );
         let placement = DirectPlacement {
             placement_id: WireInteger::new(u64::try_from(row.id)?),
             placement_resource_version: WireInteger::new(u64::try_from(row.resource_version)?),
@@ -166,7 +172,7 @@ impl NativeDirectUploadAuthority {
             binding_id: WireInteger::new(u64::try_from(binding.id)?),
             binding_resource_version: WireInteger::new(u64::try_from(binding.resource_version)?),
             binding_write_revision: WireInteger::new(u64::try_from(revision)?),
-            final_key: keymap::r2_key(&row.prefix, path),
+            final_key,
             staging_prefix: prefix,
             private_stage_policy: policy,
             protected_profile_digest: selected.digest()?,
@@ -711,5 +717,59 @@ impl NativeDirectUploadAuthority {
         };
         capability.validate()?;
         Ok(capability)
+    }
+}
+
+/// Computes the physical object key for a direct-upload placement.
+///
+/// External S3 bindings root every placement and reader (`S3Surface`,
+/// indexing metadata inspection, and external object copies) under
+/// `binding.object_prefix`, whereas deployment R2 placements address
+/// `placement.prefix` directly.
+fn final_placement_key(
+    is_external: bool,
+    binding_object_prefix: Option<&str>,
+    placement_prefix: &str,
+    path: &str,
+) -> String {
+    let relative_key = keymap::r2_key(placement_prefix, path);
+    if is_external {
+        keymap::r2_key(binding_object_prefix.unwrap_or(""), &relative_key)
+    } else {
+        relative_key
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::final_placement_key;
+
+    #[test]
+    fn external_final_key_prepends_binding_object_prefix() {
+        assert_eq!(
+            final_placement_key(
+                true,
+                Some("tenant/prefix"),
+                "tenant/prefix/registry-a",
+                "HEAD",
+            ),
+            "tenant/prefix/tenant/prefix/registry-a/HEAD"
+        );
+        assert_eq!(
+            final_placement_key(true, Some("tenant/prefix/"), "/registry-a/", "/info/refs"),
+            "tenant/prefix/registry-a/info/refs"
+        );
+        assert_eq!(
+            final_placement_key(true, None, "registry-a", "HEAD"),
+            "registry-a/HEAD"
+        );
+    }
+
+    #[test]
+    fn managed_final_key_uses_placement_prefix_directly() {
+        assert_eq!(
+            final_placement_key(false, Some("ignored/binding"), "registry-a", "info/refs"),
+            "registry-a/info/refs"
+        );
     }
 }
