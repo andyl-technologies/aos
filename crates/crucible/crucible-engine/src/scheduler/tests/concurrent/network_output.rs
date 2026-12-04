@@ -208,7 +208,7 @@ fn omitted_producer_gets_a_fresh_ceiling_after_its_watermark_catchup() {
             .map(|name| {
                 test_scenario_node(
                     name,
-                    0,
+                    if name == "z-peer" { 1 } else { 0 },
                     SchedulerNodeActivity::Runnable,
                     if name == "z-peer" {
                         NetworkLookahead::Infinite

@@ -92,12 +92,23 @@ impl QemuLiveHostIoRuntime {
     pub(super) fn publish_device_completion_deadline(
         &self,
     ) -> Result<(), QemuAsyncDriverRuntimeError> {
+        let slot = self
+            .region
+            .node_slot(self.vm_slot)
+            .map_err(map_slot_error)?;
+        let current_slot_deadline = slot.device_completion_deadline_tick();
         let block = self
             .block
             .as_ref()
             .map(|block| {
                 if block.worker.work_in_flight() {
                     return Ok(block.worker.published_completion_deadline());
+                }
+                if !block.worker.worker_exited()
+                    && !block.worker.has_pending_completions()
+                    && current_slot_deadline == 0
+                {
+                    return Ok(None);
                 }
                 block
                     .lock_servicer("inspect block completion deadline")?
@@ -120,10 +131,10 @@ impl QemuLiveHostIoRuntime {
             .as_ref()
             .and_then(QemuLiveAcceleratorServicer::next_completion_icount);
         let deadline = [block, ninep, accelerator].into_iter().flatten().min();
-        self.region
-            .node_slot(self.vm_slot)
-            .map_err(map_slot_error)?
-            .store_device_completion_deadline_tick(deadline.unwrap_or(0));
+        let raw_deadline = deadline.unwrap_or(0);
+        if raw_deadline != current_slot_deadline {
+            slot.store_device_completion_deadline_tick(raw_deadline);
+        }
         self.wait_observation
             .host_published_device_deadline
             .set(deadline);

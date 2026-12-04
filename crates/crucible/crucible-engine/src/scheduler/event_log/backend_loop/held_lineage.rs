@@ -51,12 +51,12 @@ impl LineageContext {
     }
 
     pub(in crate::scheduler) fn matches_context(&self, other: &Self) -> bool {
-        self.configuration == other.configuration
+        self.topology_epoch == other.topology_epoch
             && self.event_log_offset == other.event_log_offset
-            && self.effective_topology == other.effective_topology
-            && self.topology_epoch == other.topology_epoch
-            && self.preemption_requests == other.preemption_requests
             && self.nodes.len() == other.nodes.len()
+            && self.configuration == other.configuration
+            && self.effective_topology == other.effective_topology
+            && self.preemption_requests == other.preemption_requests
             && self
                 .nodes
                 .iter()
@@ -65,12 +65,12 @@ impl LineageContext {
     }
 
     pub(in crate::scheduler) fn matches_scheduler(&self, scheduler: &SingleScheduler) -> bool {
-        self.configuration == scheduler.configuration
+        self.topology_epoch == scheduler.topology_epoch
             && self.event_log_offset == scheduler.event_log.offset()
-            && self.effective_topology == scheduler.effective_topology
-            && self.topology_epoch == scheduler.topology_epoch
-            && self.preemption_requests == scheduler.preemption_requests
             && self.nodes.len() == scheduler.nodes.len()
+            && self.configuration == scheduler.configuration
+            && self.effective_topology == scheduler.effective_topology
+            && self.preemption_requests == scheduler.preemption_requests
             && self
                 .nodes
                 .iter()

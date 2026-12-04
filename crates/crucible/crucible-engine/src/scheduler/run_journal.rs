@@ -162,6 +162,32 @@ pub struct RunJournal {
     open_tail_encoded_bytes: usize,
 }
 
+// Canonical `SegmentWire` framing overhead for a 1-entry segment excluding the
+// CBOR `first_sequence` integer value and the entry payload:
+// 24 (magic) + 1 (map(3)) + 15 ("schema_version") + 1 (version=1)
+// + 15 ("first_sequence") + 8 ("entries") + 1 (array(1)) = 65 bytes.
+const SINGLE_ENTRY_SEGMENT_FIXED_OVERHEAD: usize = 65;
+
+const fn cbor_uint_len(value: u64) -> usize {
+    if value <= 23 {
+        1
+    } else if value <= 0xff {
+        2
+    } else if value <= 0xffff {
+        3
+    } else if value <= 0xffff_ffff {
+        5
+    } else {
+        9
+    }
+}
+
+const fn single_entry_segment_len(first_sequence: u64, entry_footprint: usize) -> usize {
+    SINGLE_ENTRY_SEGMENT_FIXED_OVERHEAD
+        .saturating_add(cbor_uint_len(first_sequence))
+        .saturating_add(entry_footprint)
+}
+
 impl std::fmt::Debug for RunJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunJournal")
@@ -360,6 +386,17 @@ impl RunJournal {
         &mut self,
         entries: &[SchedulerEventLogEntry],
     ) -> Result<RunJournalAppendSummary, RunJournalError> {
+        self.append_entries_with_segment_summary(entries, None)
+    }
+
+    /// Appends a dense batch of entries, reusing a caller's pre-encoded binary
+    /// segment `(previous_prefix, segment_bytes_len, segment_hash)` when its
+    /// `previous_prefix` matches this journal's current `offset_prefix`.
+    pub(in crate::scheduler) fn append_entries_with_segment_summary(
+        &mut self,
+        entries: &[SchedulerEventLogEntry],
+        preencoded_segment: Option<(ContentHash, u64, ContentHash)>,
+    ) -> Result<RunJournalAppendSummary, RunJournalError> {
         if entries.is_empty() {
             return Ok(RunJournalAppendSummary {
                 sealed_segments: Vec::new(),
@@ -369,11 +406,9 @@ impl RunJournal {
             });
         }
 
-        // Validate dense sequencing and single-entry size up front so errors are atomic.
-        // Upper bound on the canonical segment envelope around one entry
-        // (24-byte magic + map/key/version/sequence/array headers).
-        const SINGLE_ENTRY_ENVELOPE_UPPER_BOUND: usize = 96;
-        let mut entry_footprints = Vec::with_capacity(entries.len());
+        // Validate dense sequencing and single-entry size up front so errors are atomic,
+        // measuring each entry's CBOR footprint once and reusing it during append.
+        let mut entry_sizes = Vec::with_capacity(entries.len());
         for (offset, entry) in entries.iter().enumerate() {
             let offset_u64 =
                 u64::try_from(offset).map_err(|_| RunJournalError::SequenceOverflow)?;
@@ -387,39 +422,32 @@ impl RunJournal {
                     actual: entry.sequence(),
                 });
             }
-            let footprint = encoded_entry_size(entry)?;
-            if footprint.saturating_add(SINGLE_ENTRY_ENVELOPE_UPPER_BOUND) >= self.seal_target_bytes
-            {
-                let single_bytes = match encode_segment(std::slice::from_ref(entry)) {
-                    Ok(encoded) => encoded.len(),
-                    Err(RunJournalError::SegmentExceedsHardLimit { encoded_bytes, .. }) => {
-                        return Err(RunJournalError::EntryExceedsSealTarget {
-                            entry_bytes: encoded_bytes,
-                            seal_target_bytes: self.seal_target_bytes,
-                        });
-                    }
-                    Err(other) => return Err(other),
-                };
-                if single_bytes > self.seal_target_bytes {
-                    return Err(RunJournalError::EntryExceedsSealTarget {
-                        entry_bytes: single_bytes,
-                        seal_target_bytes: self.seal_target_bytes,
-                    });
-                }
+            let entry_footprint = encoded_entry_size(entry)?;
+            let single_bytes = single_entry_segment_len(entry.sequence(), entry_footprint);
+            if single_bytes > self.seal_target_bytes {
+                return Err(RunJournalError::EntryExceedsSealTarget {
+                    entry_bytes: single_bytes,
+                    seal_target_bytes: self.seal_target_bytes,
+                });
             }
-            entry_footprints.push(footprint);
+            entry_sizes.push((entry_footprint, single_bytes));
         }
 
         let mut newly_sealed = Vec::new();
-        for (entry, entry_footprint) in entries.iter().zip(entry_footprints) {
+        for (entry, (entry_footprint, single_bytes)) in entries.iter().zip(entry_sizes) {
             let projected_size = if self.open_tail.is_empty() {
-                entry_footprint.saturating_add(SINGLE_ENTRY_ENVELOPE_UPPER_BOUND)
+                single_bytes
             } else {
-                self.open_tail_encoded_bytes.saturating_add(entry_footprint)
+                let current_len = self.open_tail.len() as u64;
+                let array_len_delta =
+                    cbor_uint_len(current_len.saturating_add(1)) - cbor_uint_len(current_len);
+                self.open_tail_encoded_bytes
+                    .saturating_add(entry_footprint)
+                    .saturating_add(array_len_delta)
             };
 
-            // Before sealing on the fast estimate, confirm with exact encoding when near the target
-            // so seal points are an exact pure function of canonical segment bytes.
+            // Before sealing on the incremental estimate, confirm with exact encoding when near
+            // the target so seal points remain an exact pure function of canonical segment bytes.
             if !self.open_tail.is_empty() && projected_size > self.seal_target_bytes {
                 let mut probe = self.open_tail.to_vec();
                 probe.push(entry.clone());
@@ -441,11 +469,9 @@ impl RunJournal {
             }
 
             if self.open_tail.is_empty() {
-                self.open_tail_encoded_bytes =
-                    entry_footprint.saturating_add(SINGLE_ENTRY_ENVELOPE_UPPER_BOUND);
+                self.open_tail_encoded_bytes = single_bytes;
             } else {
-                self.open_tail_encoded_bytes =
-                    self.open_tail_encoded_bytes.saturating_add(entry_footprint);
+                self.open_tail_encoded_bytes = projected_size;
             }
             self.open_tail.push(entry.clone());
             self.entry_prefix.advance(entry);
@@ -457,10 +483,20 @@ impl RunJournal {
         }
 
         // Maintain hash-only per-append EventLogOffset without storing per-append blobs.
-        let batch_bytes = scheduler_event_log_segment_bytes(self.offset_prefix, entries);
-        let batch_hash = ContentHash::from_bytes(&batch_bytes);
-        let appended_bytes =
-            u64::try_from(batch_bytes.len()).map_err(|_| RunJournalError::SequenceOverflow)?;
+        let (appended_bytes, batch_hash) = match preencoded_segment {
+            Some((previous_prefix, segment_bytes_len, segment_hash))
+                if previous_prefix == self.offset_prefix =>
+            {
+                (segment_bytes_len, segment_hash)
+            }
+            _ => {
+                let batch_bytes = scheduler_event_log_segment_bytes(self.offset_prefix, entries);
+                let batch_hash = ContentHash::from_bytes(&batch_bytes);
+                let appended_bytes = u64::try_from(batch_bytes.len())
+                    .map_err(|_| RunJournalError::SequenceOverflow)?;
+                (appended_bytes, batch_hash)
+            }
+        };
         let appended_events =
             u64::try_from(entries.len()).map_err(|_| RunJournalError::SequenceOverflow)?;
         let total_bytes = self
@@ -621,5 +657,132 @@ impl RunJournal {
 impl Default for RunJournal {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+    use crate::{AssertionId, AssertionPhase, VirtualTime};
+
+    fn sample_entry(sequence: u64) -> SchedulerEventLogEntry {
+        SchedulerEventLogEntry::assertion_state_observation(
+            sequence,
+            VirtualTime {
+                ticks: sequence.saturating_add(1),
+            },
+            AssertionId::from_name("framing-check"),
+            AssertionPhase::Satisfied,
+        )
+    }
+
+    #[test]
+    fn single_entry_segment_len_matches_exact_cbor_encoding_across_uint_boundaries() {
+        for sequence in [
+            0_u64,
+            23,
+            24,
+            255,
+            256,
+            65_535,
+            65_536,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+        ] {
+            let entry = sample_entry(sequence);
+            let footprint = encoded_entry_size(&entry)
+                .unwrap_or_else(|error| panic!("measure entry {sequence}: {error}"));
+            let predicted = single_entry_segment_len(sequence, footprint);
+            let actual = encode_segment(std::slice::from_ref(&entry))
+                .unwrap_or_else(|error| panic!("encode entry {sequence}: {error}"))
+                .len();
+            assert_eq!(predicted, actual, "mismatch at first_sequence={sequence}");
+        }
+    }
+
+    #[test]
+    fn incremental_open_tail_bytes_match_exact_cbor_across_array_len_boundaries() {
+        let mut journal = RunJournal::new();
+        let entries: Vec<SchedulerEventLogEntry> = (0..260).map(sample_entry).collect();
+        for (idx, entry) in entries.iter().enumerate() {
+            journal
+                .append_entries(std::slice::from_ref(entry))
+                .unwrap_or_else(|error| panic!("append {idx}: {error}"));
+            if matches!(idx + 1, 1 | 23 | 24 | 25 | 255 | 256 | 257 | 260) {
+                let exact = encode_segment(journal.open_tail())
+                    .unwrap_or_else(|error| panic!("encode tail at len {}: {error}", idx + 1))
+                    .len();
+                assert_eq!(
+                    journal.open_tail_encoded_bytes,
+                    exact,
+                    "incremental size drifted at open_tail len {}",
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cow_clone_shares_storage_and_isolates_mutations() {
+        let mut journal = RunJournal::new();
+        journal
+            .append_entries(&[sample_entry(0), sample_entry(1)])
+            .unwrap_or_else(|error| panic!("seed journal: {error}"));
+
+        let mut forked = journal.clone();
+        assert!(std::ptr::eq(
+            journal.open_tail().as_ptr(),
+            forked.open_tail().as_ptr()
+        ));
+        assert!(Arc::ptr_eq(
+            &journal.sealed_segments,
+            &forked.sealed_segments
+        ));
+
+        forked
+            .append_entries(&[sample_entry(2)])
+            .unwrap_or_else(|error| panic!("append to fork: {error}"));
+        assert_eq!(journal.open_tail().len(), 2);
+        assert_eq!(forked.open_tail().len(), 3);
+
+        let sealed = forked
+            .seal_at_modeled_stop()
+            .unwrap_or_else(|error| panic!("seal fork: {error}"));
+        assert!(sealed.is_some());
+        assert_eq!(journal.open_tail().len(), 2);
+        assert!(journal.sealed_segments().is_empty());
+        assert!(forked.open_tail().is_empty());
+        assert_eq!(forked.sealed_segments().len(), 1);
+    }
+
+    #[test]
+    fn preencoded_segment_summary_matches_fallback_and_guards_prefix_mismatch() {
+        let entries = [sample_entry(0), sample_entry(1)];
+
+        let mut fallback = RunJournal::new();
+        let fallback_summary = fallback
+            .append_entries(&entries)
+            .unwrap_or_else(|error| panic!("fallback append: {error}"));
+
+        let mut fast = RunJournal::new();
+        let bytes = scheduler_event_log_segment_bytes(fast.offset_prefix, &entries);
+        let hash = ContentHash::from_bytes(&bytes);
+        let len = u64::try_from(bytes.len()).unwrap_or_else(|error| panic!("u64 len: {error}"));
+        let fast_summary = fast
+            .append_entries_with_segment_summary(&entries, Some((fast.offset_prefix, len, hash)))
+            .unwrap_or_else(|error| panic!("fast append: {error}"));
+        assert_eq!(fast_summary, fallback_summary);
+
+        // A mismatched previous prefix must ignore the preencoded hint and recompute.
+        let mut guarded = RunJournal::new();
+        let wrong_prefix = ContentHash::from_bytes(b"wrong-prefix");
+        let wrong_hash = ContentHash::from_bytes(b"wrong-hash");
+        let guarded_summary = guarded
+            .append_entries_with_segment_summary(
+                &entries,
+                Some((wrong_prefix, 999_999, wrong_hash)),
+            )
+            .unwrap_or_else(|error| panic!("guarded append: {error}"));
+        assert_eq!(guarded_summary, fallback_summary);
     }
 }

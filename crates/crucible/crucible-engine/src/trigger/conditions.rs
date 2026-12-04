@@ -1239,8 +1239,8 @@ pub struct ConditionEventLogPrefix {
     pub(super) observable_events: crate::chunked_vec::ChunkedVec<ObservableEvent, 128>,
     pub(super) observable_tail_index: ObservableTimeTailIndex,
     pub(super) black_box_observation_kinds: BTreeSet<BlackBoxObservationKind>,
-    pub(super) event_firings: BTreeMap<EventId, VirtualTime>,
-    pub(super) timer_fires: BTreeMap<TimerId, VirtualTime>,
+    pub(super) event_firings: std::sync::Arc<BTreeMap<EventId, VirtualTime>>,
+    pub(super) timer_fires: std::sync::Arc<BTreeMap<TimerId, VirtualTime>>,
     pub(super) ordering_facts: crate::chunked_vec::ChunkedVec<ObservedOrderingFact, 128>,
 }
 
@@ -1258,8 +1258,8 @@ impl ConditionEventLogPrefix {
             observable_events: crate::chunked_vec::ChunkedVec::new(),
             observable_tail_index: ObservableTimeTailIndex::new(),
             black_box_observation_kinds: BTreeSet::new(),
-            event_firings: BTreeMap::new(),
-            timer_fires: BTreeMap::new(),
+            event_firings: std::sync::Arc::new(BTreeMap::new()),
+            timer_fires: std::sync::Arc::new(BTreeMap::new()),
             ordering_facts: crate::chunked_vec::ChunkedVec::new(),
         }
     }

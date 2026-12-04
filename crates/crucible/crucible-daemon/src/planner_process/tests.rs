@@ -155,6 +155,74 @@ fn canonical_worker_dispatches_the_puct_engine_version() {
     assert_eq!(proposal.usage_claim().fuel, 1);
 }
 
+#[test]
+fn persistent_worker_loop_serves_multiple_requests_until_clean_eof() {
+    let first = canonical_request(0x71);
+    let second = canonical_request_for(0x72, true);
+    let mut input = Vec::new();
+    write_frame(&mut input, REQUEST_KIND, &first.canonical_bytes()).expect("first request frame");
+    write_frame(&mut input, REQUEST_KIND, &second.canonical_bytes()).expect("second request frame");
+
+    let mut output = Vec::new();
+    serve_canonical_planner_process_persistent(Cursor::new(input), &mut output, 10, false)
+        .expect("serve persistent planner loop");
+
+    let mut reader = Cursor::new(output);
+    for expected in [&first, &second] {
+        let (kind, body) = read_frame(&mut reader).expect("proposal frame");
+        assert_eq!(kind, PROPOSAL_KIND);
+        let proposal = PlannerStepProposal::from_canonical_bytes(&body).expect("proposal");
+        assert_eq!(
+            proposal.invocation(),
+            expected.invocation_id().expect("invocation")
+        );
+        assert!(matches!(
+            proposal.disposition(),
+            PlannerProposalDisposition::NoWork
+        ));
+    }
+    assert!(
+        read_frame_or_eof(&mut reader)
+            .expect("eof after proposals")
+            .is_none()
+    );
+}
+
+#[test]
+fn persistent_worker_loop_stops_at_configured_request_limit() {
+    let first = canonical_request(0x81);
+    let second = canonical_request(0x82);
+    let mut input = Vec::new();
+    write_frame(&mut input, REQUEST_KIND, &first.canonical_bytes()).expect("first request frame");
+    write_frame(&mut input, REQUEST_KIND, &second.canonical_bytes()).expect("second request frame");
+
+    let mut output = Vec::new();
+    serve_canonical_planner_process_persistent(Cursor::new(input), &mut output, 1, false)
+        .expect("serve capped persistent planner loop");
+
+    let (kind, body) = parse_frame(&output).expect("exactly one proposal frame");
+    assert_eq!(kind, PROPOSAL_KIND);
+    let proposal = PlannerStepProposal::from_canonical_bytes(body).expect("proposal");
+    assert_eq!(
+        proposal.invocation(),
+        first.invocation_id().expect("invocation")
+    );
+}
+
+#[test]
+fn persistent_worker_loop_rejects_truncated_header() {
+    let mut output = Vec::new();
+    let error = serve_canonical_planner_process_persistent(
+        Cursor::new(&b"CRUCPP"[..]),
+        &mut output,
+        4,
+        false,
+    )
+    .expect_err("truncated header must fail");
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(output.is_empty());
+}
+
 fn canonical_request(byte: u8) -> PlannerRequest {
     canonical_request_for(byte, false)
 }

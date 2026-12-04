@@ -741,7 +741,7 @@ fn assert_peer_delivery_order(workers: usize, chain: bool, fail_stage: Option<us
                     configuration: scheduler.configuration().clone(),
                     control: Vec::new(),
                 },
-                usize::MAX,
+                1,
             )
             .expect("actual no-input PICK fixes original Run horizon");
         assert_eq!(prepared.runs.len(), 1);

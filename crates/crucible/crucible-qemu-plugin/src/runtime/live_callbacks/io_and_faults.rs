@@ -396,6 +396,14 @@ impl LiveVcpuTimeCallbackState {
         &self,
         raw_icount: u64,
     ) -> Result<u64, LiveVcpuTimeCallbackError> {
+        self.logical_icount_and_offset_for_raw(raw_icount)
+            .map(|(logical_icount, _offset)| logical_icount)
+    }
+
+    pub(super) fn logical_icount_and_offset_for_raw(
+        &self,
+        raw_icount: u64,
+    ) -> Result<(u64, u64), LiveVcpuTimeCallbackError> {
         if let Some(observe_tick) = self.sim_tick_observed {
             let observed_tick = observe_tick();
             let logical_icount = u64::try_from(observed_tick).map_err(|_error| {
@@ -409,30 +417,41 @@ impl LiveVcpuTimeCallbackState {
                     logical_icount,
                 })?;
             self.logical_icount_offset.store(offset, Ordering::Release);
-            return Ok(logical_icount);
+            return Ok((logical_icount, offset));
         }
         let offset = self.logical_icount_offset.load(Ordering::Acquire);
-        raw_icount
+        let logical_icount = raw_icount
             .checked_mul(crucible_qemu_shmem::TICKS_PER_INSTRUCTION)
             .and_then(|raw_tick| raw_tick.checked_add(offset))
-            .ok_or(LiveVcpuTimeCallbackError::LogicalIcountOverflow { raw_icount, offset })
+            .ok_or(LiveVcpuTimeCallbackError::LogicalIcountOverflow { raw_icount, offset })?;
+        Ok((logical_icount, offset))
     }
 
     pub(super) fn fault_offset_for_raw(
         &self,
         raw_icount: u64,
     ) -> Result<u64, crate::fault_command::FaultCommandBridgeError> {
+        self.fault_offset_and_logical_for_raw(raw_icount)
+            .map(|(_logical, offset)| offset)
+    }
+
+    fn fault_offset_and_logical_for_raw(
+        &self,
+        raw_icount: u64,
+    ) -> Result<(Option<u64>, u64), crate::fault_command::FaultCommandBridgeError> {
         let Some(observe_tick) = self.sim_tick_observed else {
-            return Ok(self.logical_icount_offset.load(Ordering::Acquire));
+            return Ok((None, self.logical_icount_offset.load(Ordering::Acquire)));
         };
         let observed_tick = observe_tick();
-        let offset = u64::try_from(observed_tick)
-            .ok()
-            .and_then(|tick| {
-                raw_icount
-                    .checked_mul(crucible_qemu_shmem::TICKS_PER_INSTRUCTION)
-                    .and_then(|raw_tick| tick.checked_sub(raw_tick))
-            })
+        let logical_icount = u64::try_from(observed_tick).map_err(|_error| {
+            crate::fault_command::FaultCommandBridgeError::InvalidSimTickObservation {
+                observed_tick,
+                raw_icount,
+            }
+        })?;
+        let offset = raw_icount
+            .checked_mul(crucible_qemu_shmem::TICKS_PER_INSTRUCTION)
+            .and_then(|raw_tick| logical_icount.checked_sub(raw_tick))
             .ok_or(
                 crate::fault_command::FaultCommandBridgeError::InvalidSimTickObservation {
                     observed_tick,
@@ -440,7 +459,7 @@ impl LiveVcpuTimeCallbackState {
                 },
             )?;
         self.logical_icount_offset.store(offset, Ordering::Release);
-        Ok(offset)
+        Ok((Some(logical_icount), offset))
     }
 
     pub(super) fn try_pending_idle_advance(
@@ -474,6 +493,22 @@ impl LiveVcpuTimeCallbackState {
         &self,
         raw_icount: u64,
     ) -> Result<bool, LiveVcpuTimeCallbackError> {
+        self.pump_fault_commands_observing_logical_icount(raw_icount)
+            .map(|(drained, _observed)| drained)
+    }
+
+    /// Pumps pending fault commands and returns the final `(logical_icount, offset)`
+    /// already observed from `sim_tick_observed()`, avoiding redundant FFI reads
+    /// in callers such as `max_advance_icount()`.
+    pub(super) fn pump_fault_commands_observing_logical_icount(
+        &self,
+        raw_icount: u64,
+    ) -> Result<(bool, Option<(u64, u64)>), LiveVcpuTimeCallbackError> {
+        if self.fault_command_pump_active.load(Ordering::Acquire) {
+            // Fast lock-free pre-check for nested QEMU queries while an outer
+            // pump already owns the command and result transports.
+            return Ok((true, None));
+        }
         if self
             .fault_command_pump_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -483,7 +518,7 @@ impl LiveVcpuTimeCallbackState {
             // simulator ceiling. The outer pump still owns the command and
             // result transports, so the nested query must use the already
             // published scheduling state without trying to dequeue again.
-            return Ok(true);
+            return Ok((true, None));
         }
         let _pump_active = FaultCommandPumpGuard(&self.fault_command_pump_active);
         let mut bridge = match self.fault_commands.try_lock() {
@@ -496,11 +531,21 @@ impl LiveVcpuTimeCallbackState {
             }
         };
         let bridge = &mut *bridge;
+        let observed_time = std::cell::Cell::new(None);
         let drained = bridge
-            .pump_with_offset_reader(raw_icount, &|| self.fault_offset_for_raw(raw_icount))
+            .pump_with_offset_reader(raw_icount, &|| {
+                let (logical_icount, offset) = self.fault_offset_and_logical_for_raw(raw_icount)?;
+                if let Some(logical_icount) = logical_icount {
+                    observed_time.set(Some((logical_icount, offset)));
+                }
+                Ok(offset)
+            })
             .map_err(|source| LiveVcpuTimeCallbackError::FaultCommands { source })?;
-        self.logical_icount_for_raw(raw_icount)?;
-        Ok(drained)
+        let observed = match observed_time.get() {
+            Some(observed) => observed,
+            None => self.logical_icount_and_offset_for_raw(raw_icount)?,
+        };
+        Ok((drained, Some(observed)))
     }
 
     pub(super) fn settle_fault_commands_at_control_boundary(
@@ -559,8 +604,8 @@ impl LiveVcpuTimeCallbackState {
             self.control_boundary_dispatch_generation
                 .store(control_request, Ordering::Release);
         }
-        self.logical_icount_for_raw(raw_icount)?;
-        let refreshed_offset = self.logical_icount_offset.load(Ordering::Acquire);
+        let (_logical_icount, refreshed_offset) =
+            self.logical_icount_and_offset_for_raw(raw_icount)?;
         if !bridge
             .drain_publications(refreshed_offset)
             .map_err(|source| LiveVcpuTimeCallbackError::FaultCommands { source })?

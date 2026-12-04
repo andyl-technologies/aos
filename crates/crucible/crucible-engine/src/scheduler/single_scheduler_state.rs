@@ -155,11 +155,13 @@ impl SingleScheduler {
         let frontier = frontier_for(&nodes, None)?;
         let trigger_actions = Arc::new(TriggerActionState::default());
 
-        let world_scheduling_nodes = scenario
-            .trigger_static_topology
-            .as_ref()
-            .map(|topology| topology.scheduling_nodes.iter().cloned().collect())
-            .unwrap_or_default();
+        let world_scheduling_nodes = Arc::new(
+            scenario
+                .trigger_static_topology
+                .as_ref()
+                .map(|topology| topology.scheduling_nodes.iter().cloned().collect())
+                .unwrap_or_default(),
+        );
         let decision_seed = configuration.def.seed();
         let scheduler = Self {
             configuration,
@@ -203,7 +205,7 @@ impl SingleScheduler {
             search_frontiers: crate::chunked_vec::ChunkedVec::new(),
             event_log,
             trigger_actions,
-            trigger_static_topology: scenario.trigger_static_topology,
+            trigger_static_topology: scenario.trigger_static_topology.map(Arc::new),
             world_scheduling_nodes,
             frontier,
             quanta: 0,
@@ -503,7 +505,29 @@ impl SingleScheduler {
     /// Returns [`SchedulerError::TimeConversion`] when a completion delivery
     /// icount cannot be converted under the timeline shift.
     pub fn refresh_device_horizons(&mut self) -> Result<(), SchedulerError> {
-        self.device_horizons = self.compute_device_horizons()?;
+        // Fast path: when no device sub-nodes are installed and no directed
+        // network link has an in-flight frame, avoid allocating or rebuilding
+        // the horizon table.
+        if self.device_sub_nodes.is_empty()
+            && self
+                .world_network_links
+                .values()
+                .all(|runtime| runtime.link.next_exact_local_event().is_none())
+        {
+            if !self.device_horizons.is_empty() {
+                self.device_horizons.clear();
+            }
+            return Ok(());
+        }
+
+        let horizons = self.compute_device_horizons()?;
+        if horizons.is_empty() {
+            if !self.device_horizons.is_empty() {
+                self.device_horizons.clear();
+            }
+            return Ok(());
+        }
+        self.device_horizons = horizons;
         for target in self.device_horizons.keys() {
             // Re-activate a parked requester so the next sequential completion is
             // observed; a `Runnable` node is left as-is.
@@ -524,6 +548,15 @@ impl SingleScheduler {
     pub(super) fn compute_device_horizons(
         &self,
     ) -> Result<BTreeMap<NodeId, SimInstant>, SchedulerError> {
+        if self.device_sub_nodes.is_empty()
+            && self
+                .world_network_links
+                .values()
+                .all(|runtime| runtime.link.next_exact_local_event().is_none())
+        {
+            return Ok(BTreeMap::new());
+        }
+
         // Recompute the earliest undelivered completion per target; the in-flight
         // queues are the single source of truth. Ordered by `NodeId` (BTreeMap
         // iteration) so the refresh is deterministic.
@@ -865,31 +898,30 @@ impl SingleScheduler {
         // the next in-flight head IMMEDIATELY (not wait for the next pre-PICK
         // refresh). Otherwise a stale term would keep the node non-quiescent and
         // distort its effective horizon after the completion was already resolved.
-        let next_head = self
-            .device_sub_nodes
-            .get(&node.node)
-            .into_iter()
-            .flatten()
-            .filter_map(|sub_node| sub_node.next_exact_local_event())
-            .map(|delivery_icount| {
-                self.vm_delivery_time_for_tick(
-                    &node.node,
-                    SimInstant {
-                        ticks: delivery_icount,
-                    },
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .chain(
-                self.world_network_links
-                    .values()
-                    .filter(|runtime| runtime.target() == &node.node)
-                    .filter_map(|runtime| runtime.link.next_exact_local_event())
-                    .map(|delivery_tick| self.network_time_for_tick(delivery_tick))
-                    .collect::<Vec<_>>(),
-            )
-            .min();
+        let mut next_head: Option<SimInstant> = None;
+        if let Some(sub_nodes) = self.device_sub_nodes.get(&node.node) {
+            for sub_node in sub_nodes {
+                if let Some(delivery_icount) = sub_node.next_exact_local_event() {
+                    let instant = self.vm_delivery_time_for_tick(
+                        &node.node,
+                        SimInstant {
+                            ticks: delivery_icount,
+                        },
+                    )?;
+                    next_head = Some(next_head.map_or(instant, |current| current.min(instant)));
+                }
+            }
+        }
+        for runtime in self
+            .world_network_links
+            .values()
+            .filter(|runtime| runtime.target() == &node.node)
+        {
+            if let Some(delivery_tick) = runtime.link.next_exact_local_event() {
+                let instant = self.network_time_for_tick(delivery_tick);
+                next_head = Some(next_head.map_or(instant, |current| current.min(instant)));
+            }
+        }
         match next_head {
             Some(instant) => {
                 self.device_horizons.insert(node.node.clone(), instant);
@@ -1053,7 +1085,7 @@ impl SingleScheduler {
     /// Returns the world-derived static topology used for trigger action validation.
     #[must_use]
     pub fn trigger_static_topology(&self) -> Option<&WorldStaticTopology> {
-        self.trigger_static_topology.as_ref()
+        self.trigger_static_topology.as_deref()
     }
 
     /// Returns the canonical World scheduler identities consumed at instantiation.
@@ -1177,7 +1209,7 @@ impl SingleScheduler {
             let mut path = Vec::new();
             apply_trigger_action(
                 Arc::make_mut(&mut trigger_actions),
-                self.trigger_static_topology.as_ref(),
+                self.trigger_static_topology.as_deref(),
                 firing,
                 firing.action(),
                 &mut path,

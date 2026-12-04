@@ -10,6 +10,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::Shutdown;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +21,9 @@ use std::time::Duration;
 use crucible_campaign::{
     CampaignOperationalStatusProvider, CampaignPrincipalAuthorizer, CampaignRepository,
 };
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
+use rustix::io::Errno;
+use rustix::time::Timespec;
 
 use crate::campaign_diagnostics::route_campaign_service_diagnostic;
 use crate::campaign_endpoint::{LocalEndpointGuard, ManagedCampaignLoopbackListener};
@@ -305,6 +309,7 @@ where
         config: CampaignLoopbackServerConfig,
     ) -> Result<Self, CampaignLoopbackListenerError> {
         listener.set_nonblocking(true)?;
+        let state = Arc::new(CampaignLoopbackServerState::new()?);
         Ok(Self {
             listener,
             _endpoint_guard: endpoint_guard,
@@ -316,7 +321,7 @@ where
             operational_status: None,
             diagnostic_sink: None,
             config,
-            state: Arc::new(CampaignLoopbackServerState::default()),
+            state,
         })
     }
 
@@ -460,7 +465,20 @@ where
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(self.config.accept_poll_interval);
+                    if let Err(error) = poll_listener_or_shutdown(
+                        &self.listener,
+                        &self.state.shutdown_wake,
+                        self.config.accept_poll_interval,
+                    ) {
+                        accept_error = Some(error);
+                        route_campaign_service_diagnostic(
+                            self.diagnostic_sink.as_deref(),
+                            CampaignServiceDiagnostic::ConnectionFailure(
+                                CampaignConnectionDiagnostic::ListenerFailed,
+                            ),
+                        );
+                        self.state.shutdown();
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
@@ -512,9 +530,9 @@ pub enum CampaignLoopbackListenerError {
     WorkerPanicked,
 }
 
-#[derive(Default)]
 struct CampaignLoopbackServerState {
     stopped: AtomicBool,
+    shutdown_wake: OwnedFd,
     connections: Mutex<Option<Arc<ConnectionQueue>>>,
     active: Mutex<BTreeMap<usize, UnixStream>>,
     accepted_connections: AtomicU64,
@@ -525,8 +543,25 @@ struct CampaignLoopbackServerState {
 }
 
 impl CampaignLoopbackServerState {
+    fn new() -> io::Result<Self> {
+        let shutdown_wake =
+            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).map_err(io::Error::from)?;
+        Ok(Self {
+            stopped: AtomicBool::new(false),
+            shutdown_wake,
+            connections: Mutex::new(None),
+            active: Mutex::new(BTreeMap::new()),
+            accepted_connections: AtomicU64::new(0),
+            capacity_rejections: AtomicU64::new(0),
+            completed_connections: AtomicU64::new(0),
+            peer_rejections: AtomicU64::new(0),
+            protocol_failures: AtomicU64::new(0),
+        })
+    }
+
     fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
+        let _ = rustix::io::write(&self.shutdown_wake, &1_u64.to_ne_bytes());
         if let Some(connections) = lock_recover(&self.connections).as_ref() {
             connections.close();
         }
@@ -794,6 +829,23 @@ impl ConnectionQueue {
 
     fn is_closed(&self) -> bool {
         lock_recover(&self.inner).closed
+    }
+}
+
+fn poll_listener_or_shutdown(
+    listener: &UnixListener,
+    shutdown_wake: &OwnedFd,
+    timeout: Duration,
+) -> io::Result<()> {
+    let timeout = Timespec::try_from(timeout)
+        .map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))?;
+    let mut descriptors = [
+        PollFd::new(listener, PollFlags::IN),
+        PollFd::new(shutdown_wake, PollFlags::IN),
+    ];
+    match poll(&mut descriptors, Some(&timeout)) {
+        Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(source) => Err(io::Error::from(source)),
     }
 }
 

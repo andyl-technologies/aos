@@ -604,3 +604,125 @@ fn arc_trait_object_backend_supports_page_granular_ram_store() {
         &bytes[PAGE_SIZE..2 * PAGE_SIZE]
     );
 }
+
+#[test]
+fn persist_sparse_snapshot_matches_dense_snapshot_bit_for_bit() {
+    let dense_backend = ObservingBlobBackend::new();
+    let sparse_backend = ObservingBlobBackend::new();
+    let dense_store = PageGranularRamStore::new(dense_backend.clone());
+    let sparse_store = PageGranularRamStore::new(sparse_backend.clone());
+
+    let main_pages = 64_usize;
+    let main_desc = RegionDescriptor::new(
+        "machine.ram",
+        RegionClass::MutableMain,
+        (main_pages * PAGE_SIZE) as u64,
+    )
+    .expect("main descriptor");
+    // Include a non-4KiB-aligned region whose tail page is omitted (all zero)
+    // and whose first page is non-zero.
+    let device_desc = RegionDescriptor::new("device.mmio", RegionClass::MutableDevice, 5000)
+        .expect("device descriptor");
+
+    let mut dense_main = vec![0_u8; main_pages * PAGE_SIZE];
+    let page_a = vec![0xAA_u8; PAGE_SIZE];
+    let page_b = vec![0x55_u8; PAGE_SIZE];
+    let device_page0 = vec![0xCC_u8; PAGE_SIZE];
+    dense_main[3 * PAGE_SIZE..4 * PAGE_SIZE].copy_from_slice(&page_a);
+    dense_main[29 * PAGE_SIZE..30 * PAGE_SIZE].copy_from_slice(&page_a);
+    dense_main[63 * PAGE_SIZE..64 * PAGE_SIZE].copy_from_slice(&page_b);
+
+    let mut dense_device = vec![0_u8; 5000];
+    dense_device[..PAGE_SIZE].copy_from_slice(&device_page0);
+
+    let dense_result = dense_store
+        .persist_snapshot(&[
+            RegionInput {
+                descriptor: main_desc.clone(),
+                bytes: &dense_main,
+            },
+            RegionInput {
+                descriptor: device_desc.clone(),
+                bytes: &dense_device,
+            },
+        ])
+        .expect("persist dense sparse-content snapshot");
+
+    let mut nonzero_pages: BTreeMap<String, BTreeMap<u64, &[u8]>> = BTreeMap::new();
+    nonzero_pages.insert(
+        "machine.ram".to_owned(),
+        BTreeMap::from([
+            (3_u64, page_a.as_slice()),
+            (29_u64, page_a.as_slice()),
+            (63_u64, page_b.as_slice()),
+        ]),
+    );
+    nonzero_pages.insert(
+        "device.mmio".to_owned(),
+        BTreeMap::from([(0_u64, device_page0.as_slice())]),
+    );
+
+    let sparse_result = sparse_store
+        .persist_sparse_snapshot(&[main_desc.clone(), device_desc.clone()], &nonzero_pages)
+        .expect("persist sparse snapshot");
+
+    assert_eq!(sparse_result.root_digest, dense_result.root_digest);
+    assert_eq!(sparse_result.root_record, dense_result.root_record);
+    assert_eq!(sparse_result.manifest_id, dense_result.manifest_id);
+    assert_eq!(sparse_result.manifest, dense_result.manifest);
+    assert_eq!(
+        sparse_result.manifest.encode().expect("encode sparse"),
+        dense_result.manifest.encode().expect("encode dense"),
+    );
+    assert_eq!(sparse_result.summary, dense_result.summary);
+    // 5 unique pages: 4 KiB zero, 904 B zero tail, page_a, page_b, device_page0.
+    assert_eq!(sparse_result.summary.unique_pages, 5);
+    assert_eq!(sparse_result.summary.pages_written, 5);
+
+    // Restoring omitted and non-zero pages from the sparse store matches dense bytes.
+    let mut budget = DecodeBudget::for_cbor_snapshot();
+    let restorer = sparse_store
+        .open_restorer(
+            sparse_result.manifest_id,
+            Some(sparse_result.root_digest),
+            &mut budget,
+        )
+        .expect("open sparse restorer");
+    assert_eq!(
+        restorer.read_page("machine.ram", 0).expect("zero page"),
+        vec![0_u8; PAGE_SIZE]
+    );
+    assert_eq!(
+        restorer.read_page("machine.ram", 29).expect("page_a"),
+        page_a
+    );
+    assert_eq!(
+        restorer.read_page("device.mmio", 1).expect("zero tail"),
+        vec![0_u8; 904]
+    );
+
+    // Unknown region or invalid page length fails closed without writing blobs.
+    let _ = sparse_backend.take_puts();
+    let mut bad_region = BTreeMap::new();
+    bad_region.insert(
+        "nonexistent.ram".to_owned(),
+        BTreeMap::from([(0_u64, page_a.as_slice())]),
+    );
+    assert!(matches!(
+        sparse_store.persist_sparse_snapshot(&[main_desc.clone()], &bad_region),
+        Err(RamStoreError::UnknownRegion { .. })
+    ));
+    let mut bad_length = BTreeMap::new();
+    bad_length.insert(
+        "machine.ram".to_owned(),
+        BTreeMap::from([(0_u64, &page_a[..128])]),
+    );
+    assert!(matches!(
+        sparse_store.persist_sparse_snapshot(&[main_desc], &bad_length),
+        Err(RamStoreError::InvalidPageLength {
+            expected: PAGE_SIZE,
+            observed: 128,
+        })
+    ));
+    assert!(sparse_backend.take_puts().is_empty());
+}

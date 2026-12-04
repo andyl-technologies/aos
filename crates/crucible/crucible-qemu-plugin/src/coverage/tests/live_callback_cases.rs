@@ -500,3 +500,64 @@ fn coverage_owner_unpublishes_callbacks_before_state_is_freed_and_can_reinstall(
     drop(second_owner);
     assert!(LIVE_COVERAGE_STATE.load(Ordering::Acquire).is_null());
 }
+
+#[test]
+fn already_seen_bucket_skips_metadata_and_exec_registration_until_restore_reset() {
+    let _callback_model_guard = crate::runtime::isolate_coverage_callback_model_for_test();
+    CALLBACK_MODEL_TRANSLATION_CALLBACK.store(0, Ordering::SeqCst);
+    CALLBACK_MODEL_EXEC_CALLBACK.store(0, Ordering::SeqCst);
+    CALLBACK_MODEL_ICOUNT.store(33, Ordering::SeqCst);
+    let callback = coverage_callback(PluginCoverage::new(PluginSwitch::On, 16));
+    let coverage_header = RingHeader::new();
+    let mut coverage_entries = vec![CoverageEntry::default(); 16];
+    let output = callback_model_shmem_producer(&coverage_header, &mut coverage_entries);
+    let mut owner = LiveBasicBlockCoverage::register(
+        0xC0DE,
+        callback,
+        callback_model_apis(),
+        output,
+        Arc::new(LiveCallbackQuiescence::new()),
+    )
+    .unwrap_or_else(|error| panic!("coverage callback model should register: {error}"));
+    let translate_address = CALLBACK_MODEL_TRANSLATION_CALLBACK.load(Ordering::SeqCst);
+    let translate =
+        // SAFETY: the registration stub stored this exact translation callback ABI.
+        unsafe { std::mem::transmute::<usize, QemuVcpuTbTransCbFn>(translate_address) };
+
+    let mut tb = TestTb {
+        guest_pc: 0x4010,
+        insns: vec![TestInsn { size: 4 }],
+    };
+    translate(
+        std::ptr::from_mut(&mut tb).cast::<QemuPluginTb>(),
+        CALLBACK_MODEL_TRANSLATION_USERDATA.load(Ordering::SeqCst) as *mut c_void,
+    );
+    assert_eq!(owner.translated_block_count(), 1);
+    let execute_address = CALLBACK_MODEL_EXEC_CALLBACK.swap(0, Ordering::SeqCst);
+    assert_ne!(execute_address, 0);
+    let execute =
+        // SAFETY: translation registered this exact execution callback ABI.
+        unsafe { std::mem::transmute::<usize, QemuVcpuTbExecCbFn>(execute_address) };
+    let userdata = CALLBACK_MODEL_EXEC_USERDATA.load(Ordering::SeqCst);
+    execute(0, userdata as *mut c_void);
+    assert_eq!(owner.drain_observations().len(), 1);
+
+    // Translating a block in the same already-seen bucket must skip metadata
+    // allocation and conditional execution callback registration.
+    translate(
+        std::ptr::from_mut(&mut tb).cast::<QemuPluginTb>(),
+        CALLBACK_MODEL_TRANSLATION_USERDATA.load(Ordering::SeqCst) as *mut c_void,
+    );
+    assert_eq!(owner.translated_block_count(), 1);
+    assert_eq!(CALLBACK_MODEL_EXEC_CALLBACK.load(Ordering::SeqCst), 0);
+
+    // After restore reset clears the novelty map, re-translation registers again.
+    reset_live_coverage_for_restore(1)
+        .unwrap_or_else(|error| panic!("restore reset should clear novelty map: {error}"));
+    translate(
+        std::ptr::from_mut(&mut tb).cast::<QemuPluginTb>(),
+        CALLBACK_MODEL_TRANSLATION_USERDATA.load(Ordering::SeqCst) as *mut c_void,
+    );
+    assert_eq!(owner.translated_block_count(), 2);
+    assert_ne!(CALLBACK_MODEL_EXEC_CALLBACK.load(Ordering::SeqCst), 0);
+}

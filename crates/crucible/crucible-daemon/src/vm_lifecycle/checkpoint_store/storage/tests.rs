@@ -146,3 +146,88 @@ fn interrupted_multichunk_authentication_does_not_install_a_retained_lease() {
         assert!(observed.get() < manifest.length);
     });
 }
+
+#[test]
+fn chunk_sequence_reader_authenticates_streaming_in_single_pass_and_fails_closed() {
+    let root = tempfile::tempdir()
+        .unwrap_or_else(|error| panic!("create streaming-chunk fixture: {error}"));
+    let first_payload = vec![0x42; ARTIFACT_CHUNK_BYTES];
+    let second_payload = b"streaming-authenticated-second-chunk";
+    let first_chunk = ContentHash::from_bytes(&first_payload);
+    let second_chunk = ContentHash::from_bytes(second_payload);
+    persist_object_with_durability_and_boundary(
+        root.path(),
+        first_chunk,
+        &first_payload,
+        DurabilityMode::EphemeralStaging,
+        &mut || Ok(()),
+    )
+    .unwrap_or_else(|error| panic!("stage first chunk: {error}"));
+    persist_object_with_durability_and_boundary(
+        root.path(),
+        second_chunk,
+        second_payload,
+        DurabilityMode::EphemeralStaging,
+        &mut || Ok(()),
+    )
+    .unwrap_or_else(|error| panic!("stage second chunk: {error}"));
+    let mut full = first_payload.clone();
+    full.extend_from_slice(second_payload);
+    let manifest = ArtifactManifest {
+        identity: ContentHash::from_bytes(&full),
+        length: full.len() as u64,
+        chunks: vec![first_chunk, second_chunk],
+        sparse: false,
+        extents: Vec::new(),
+    };
+
+    CHECKPOINT_PAYLOAD_BYTES_READ.with(|observed| observed.set(0));
+    validate_artifact_manifest_with_scheduler_boundary(root.path(), &manifest, &mut || Ok(()))
+        .unwrap_or_else(|error| panic!("validate streaming manifest: {error}"));
+    CHECKPOINT_PAYLOAD_BYTES_READ.with(|observed| assert_eq!(observed.get(), manifest.length));
+
+    let corrupt_path = object_path(root.path(), second_chunk);
+    let mut corrupted = second_payload.to_vec();
+    corrupted[0] ^= 0xff;
+    fs::write(&corrupt_path, &corrupted)
+        .unwrap_or_else(|error| panic!("corrupt second chunk: {error}"));
+    assert!(
+        validate_artifact_manifest_with_scheduler_boundary(root.path(), &manifest, &mut || Ok(()))
+            .is_err()
+    );
+}
+
+#[test]
+fn persist_file_object_hard_links_same_filesystem_and_survives_source_unlink() {
+    let parent =
+        tempfile::tempdir().unwrap_or_else(|error| panic!("create hard-link fixture: {error}"));
+    let staging = parent.path().join("staging");
+    let durable = parent.path().join("durable");
+    let payload = vec![0x77; 128 * 1024];
+    let identity = ContentHash::from_bytes(&payload);
+    persist_object_with_durability_and_boundary(
+        &staging,
+        identity,
+        &payload,
+        DurabilityMode::EphemeralStaging,
+        &mut || Ok(()),
+    )
+    .unwrap_or_else(|error| panic!("stage object for hard link: {error}"));
+    let source_path = object_path(&staging, identity);
+    let source_meta = fs::symlink_metadata(&source_path)
+        .unwrap_or_else(|error| panic!("inspect staged object: {error}"));
+
+    persist_file_object_with_boundary(&durable, identity, &source_path, &mut || Ok(()))
+        .unwrap_or_else(|error| panic!("publish file object via hard link: {error}"));
+
+    let dest_path = object_path(&durable, identity);
+    let dest_meta = fs::symlink_metadata(&dest_path)
+        .unwrap_or_else(|error| panic!("inspect durable object: {error}"));
+    assert_eq!(dest_meta.dev(), source_meta.dev());
+    assert_eq!(dest_meta.ino(), source_meta.ino());
+    assert!(dest_meta.nlink() >= 2);
+
+    fs::remove_file(&source_path).unwrap_or_else(|error| panic!("unlink staged object: {error}"));
+    validate_file_hash(&dest_path, identity)
+        .unwrap_or_else(|error| panic!("durable object survives source unlink: {error}"));
+}

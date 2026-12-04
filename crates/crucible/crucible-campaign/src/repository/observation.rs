@@ -44,39 +44,91 @@ impl CampaignRepository {
     ) -> Result<ObservationId, CampaignRepositoryError> {
         self.validate_observation_candidate(candidate)?;
 
+        // Stage every canonical bundle object in dependency order and verify
+        // all content identities before committing them in batched puts.
+        let mut staged_ids = BTreeSet::new();
+        let mut staged: Vec<(ContentId, BlobHandle)> = Vec::new();
+
         for discovery in candidate.discovered_choices() {
-            let domain = self.publish_choice_domain(discovery.domain())?;
-            let declaration = self.publish_selectable(discovery.declaration())?;
-            let opportunity = self.publish_choice_opportunity(discovery.opportunity())?;
-            if domain != discovery.domain().id()?
-                || declaration != discovery.declaration().id()?
-                || opportunity != discovery.opportunity().id()?
+            let domain = stage_choice_domain(discovery.domain(), &mut staged_ids, &mut staged)?;
+            let declaration =
+                stage_selectable(discovery.declaration(), &mut staged_ids, &mut staged)?;
+            let opportunity =
+                stage_choice_opportunity(discovery.opportunity(), &mut staged_ids, &mut staged)?;
+            if domain != discovery.domain().id()?.content_id()
+                || declaration != discovery.declaration().id()?.content_id()
+                || opportunity != discovery.opportunity().id()?.content_id()
             {
                 return Err(integrity("observation-choice-publication-id-mismatch"));
             }
         }
         for selection in candidate.produced_selections() {
-            if self.put_selection(selection)? != selection.id()?.content_id() {
+            let selection_id = stage_envelope(
+                ObjectEnvelope::for_record(
+                    crate::CampaignRecordKind::Selection,
+                    crate::object::content_children(selection.content_children())?,
+                    selection.canonical_bytes(),
+                )?,
+                &mut staged_ids,
+                &mut staged,
+            );
+            if selection_id != selection.id()?.content_id() {
                 return Err(integrity("observation-selection-publication-id-mismatch"));
             }
         }
-        let child = self.put_configuration_artifact(candidate.child())?;
-        let measurements = self.put_measurement_set(candidate.measurements())?;
-        let properties = self.put_property_verdict_set(candidate.properties())?;
-        let coverage = self.put_coverage_projection(candidate.coverage())?;
+        let child = stage_envelope(
+            ObjectEnvelope::for_record(
+                crate::CampaignRecordKind::ConfigurationArtifact,
+                crate::object::content_children(candidate.child().content_children())?,
+                candidate.child().canonical_bytes(),
+            )?,
+            &mut staged_ids,
+            &mut staged,
+        );
+        let measurements = stage_envelope(
+            ObjectEnvelope::for_measurement_set(candidate.measurements())?,
+            &mut staged_ids,
+            &mut staged,
+        );
+        let properties = stage_envelope(
+            ObjectEnvelope::for_record(
+                crate::CampaignRecordKind::PropertyVerdictSet,
+                crate::object::content_children(candidate.properties().content_children())?,
+                candidate.properties().canonical_bytes(),
+            )?,
+            &mut staged_ids,
+            &mut staged,
+        );
+        let coverage = stage_envelope(
+            ObjectEnvelope::for_record(
+                crate::CampaignRecordKind::CoverageProjection,
+                crate::object::content_children(candidate.coverage().content_children())?,
+                candidate.coverage().canonical_bytes(),
+            )?,
+            &mut staged_ids,
+            &mut staged,
+        );
+        let mut trace_id = None;
         if let Some(bytes) = candidate.resolved_effect_trace() {
             let trace = candidate
                 .observation()
                 .resolved_effect_trace()
                 .ok_or_else(|| integrity("observation-trace-identity-missing"))?;
-            let receipt = self
-                .blobs
-                .put_if_absent(trace, &BlobHandle::from_bytes(bytes.to_vec()))?;
-            if receipt.id != trace {
-                return Err(integrity("observation-trace-publication-id-mismatch"));
+            trace_id = Some(trace);
+            if staged_ids.insert(trace) {
+                staged.push((trace, BlobHandle::from_bytes(bytes.to_vec())));
             }
         }
-        let observation = self.put_observation(candidate.observation())?;
+        let observation = stage_envelope(
+            ObjectEnvelope::for_record_versioned(
+                crate::CampaignRecordKind::Observation,
+                candidate.observation().schema_version(),
+                crate::object::content_children(candidate.observation().content_children())?,
+                candidate.observation().canonical_bytes(),
+            )?,
+            &mut staged_ids,
+            &mut staged,
+        );
 
         if child != candidate.observation().child_content().content_id()
             || measurements != candidate.observation().measurements().content_id()
@@ -86,8 +138,64 @@ impl CampaignRepository {
         {
             return Err(integrity("observation-candidate-publication-id-mismatch"));
         }
+
+        self.put_observation_candidate_batch(&staged, trace_id)?;
         self.verify_campaign_closure(observation)?;
         ObservationId::from_content_id(observation).map_err(Into::into)
+    }
+
+    fn put_observation_candidate_batch(
+        &self,
+        objects: &[(ContentId, BlobHandle)],
+        trace_id: Option<ContentId>,
+    ) -> Result<(), CampaignRepositoryError> {
+        // Respect the SQLite leaf's 64-object / 4 MiB batch ceiling while
+        // committing an ordinary observation bundle in a single batch call.
+        const MAX_OBJECTS: usize = 64;
+        const MAX_BYTES: u64 = 1024 * 1024;
+
+        let mut chunk_start = 0;
+        let mut chunk_bytes = 0_u64;
+        for (index, (id, handle)) in objects.iter().enumerate() {
+            let len = handle.logical_length();
+            if len > MAX_BYTES {
+                self.commit_observation_batch(&objects[chunk_start..index], trace_id)?;
+                let receipt = self.blobs.put_if_absent(*id, handle)?;
+                if receipt.id != *id {
+                    return Err(observation_receipt_mismatch(*id, trace_id));
+                }
+                chunk_start = index + 1;
+                chunk_bytes = 0;
+                continue;
+            }
+            if index - chunk_start == MAX_OBJECTS || chunk_bytes.saturating_add(len) > MAX_BYTES {
+                self.commit_observation_batch(&objects[chunk_start..index], trace_id)?;
+                chunk_start = index;
+                chunk_bytes = 0;
+            }
+            chunk_bytes = chunk_bytes.saturating_add(len);
+        }
+        self.commit_observation_batch(&objects[chunk_start..], trace_id)
+    }
+
+    fn commit_observation_batch(
+        &self,
+        objects: &[(ContentId, BlobHandle)],
+        trace_id: Option<ContentId>,
+    ) -> Result<(), CampaignRepositoryError> {
+        if objects.is_empty() {
+            return Ok(());
+        }
+        let receipts = self.blobs.put_many_if_absent(objects)?;
+        if receipts.len() != objects.len() {
+            return Err(integrity("store-batch-receipt-mismatch"));
+        }
+        for (receipt, (id, _)) in receipts.iter().zip(objects) {
+            if receipt.id != *id {
+                return Err(observation_receipt_mismatch(*id, trace_id));
+            }
+        }
+        Ok(())
     }
 
     /// Publishes a canonical exact measurement set without advancing a campaign.
@@ -749,4 +857,100 @@ impl CampaignRepository {
             admission_ordinal,
         ))
     }
+}
+
+fn observation_receipt_mismatch(
+    expected: ContentId,
+    trace_id: Option<ContentId>,
+) -> CampaignRepositoryError {
+    if Some(expected) == trace_id {
+        integrity("observation-trace-publication-id-mismatch")
+    } else {
+        integrity("store-batch-receipt-mismatch")
+    }
+}
+
+fn stage_envelope(
+    envelope: ObjectEnvelope,
+    staged_ids: &mut BTreeSet<ContentId>,
+    staged: &mut Vec<(ContentId, BlobHandle)>,
+) -> ContentId {
+    let id = envelope.content_id();
+    if staged_ids.insert(id) {
+        staged.push((id, BlobHandle::from_bytes(envelope.canonical_bytes())));
+    }
+    id
+}
+
+fn stage_choice_group(
+    group: &ChoiceGroup,
+    staged_ids: &mut BTreeSet<ContentId>,
+    staged: &mut Vec<(ContentId, BlobHandle)>,
+) -> Result<ContentId, CampaignRepositoryError> {
+    for declaration in group.declarations().values() {
+        stage_selectable(declaration, staged_ids, staged)?;
+    }
+    Ok(stage_envelope(
+        ObjectEnvelope::for_record(
+            crate::CampaignRecordKind::ChoiceGroup,
+            crate::object::content_children(group.content_children())?,
+            crate::codec::encode(group),
+        )?,
+        staged_ids,
+        staged,
+    ))
+}
+
+fn stage_choice_domain(
+    domain: &ChoiceDomain,
+    staged_ids: &mut BTreeSet<ContentId>,
+    staged: &mut Vec<(ContentId, BlobHandle)>,
+) -> Result<ContentId, CampaignRepositoryError> {
+    if let ChoiceDomain::Group(group) = domain {
+        stage_choice_group(group, staged_ids, staged)?;
+    }
+    Ok(stage_envelope(
+        ObjectEnvelope::for_record(
+            crate::CampaignRecordKind::ChoiceDomain,
+            crate::object::content_children(domain.content_children()?)?,
+            domain.canonical_bytes(),
+        )?,
+        staged_ids,
+        staged,
+    ))
+}
+
+fn stage_selectable(
+    selectable: &SelectableDeclaration,
+    staged_ids: &mut BTreeSet<ContentId>,
+    staged: &mut Vec<(ContentId, BlobHandle)>,
+) -> Result<ContentId, CampaignRepositoryError> {
+    if let ChoiceDomain::Group(group) = selectable.domain() {
+        stage_choice_group(group, staged_ids, staged)?;
+    }
+    Ok(stage_envelope(
+        ObjectEnvelope::for_record(
+            crate::CampaignRecordKind::SelectableDeclaration,
+            crate::object::content_children(selectable.domain().content_children()?)?,
+            selectable.canonical_bytes(),
+        )?,
+        staged_ids,
+        staged,
+    ))
+}
+
+fn stage_choice_opportunity(
+    opportunity: &ChoiceOpportunity,
+    staged_ids: &mut BTreeSet<ContentId>,
+    staged: &mut Vec<(ContentId, BlobHandle)>,
+) -> Result<ContentId, CampaignRepositoryError> {
+    Ok(stage_envelope(
+        ObjectEnvelope::for_record(
+            crate::CampaignRecordKind::ChoiceOpportunity,
+            crate::object::content_children(opportunity.content_children())?,
+            crate::codec::encode(opportunity),
+        )?,
+        staged_ids,
+        staged,
+    ))
 }

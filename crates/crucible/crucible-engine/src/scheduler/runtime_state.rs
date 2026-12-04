@@ -525,10 +525,10 @@ pub struct SingleScheduler {
     pub(super) search_frontiers: crate::chunked_vec::ChunkedVec<SearchRuntimeFrontier, 64>,
     pub(super) event_log: EventLog,
     pub(super) trigger_actions: Arc<TriggerActionState>,
-    pub(super) trigger_static_topology: Option<WorldStaticTopology>,
+    pub(super) trigger_static_topology: Option<Arc<WorldStaticTopology>>,
     /// Canonical VM, device, and network-link scheduler identities consumed from
     /// the World projection at instantiation.
-    pub(super) world_scheduling_nodes: BTreeSet<SchedulerNodeId>,
+    pub(super) world_scheduling_nodes: Arc<BTreeSet<SchedulerNodeId>>,
     pub(super) frontier: VirtualTime,
     pub(super) quanta: u64,
     pub(super) topology_epoch: u64,

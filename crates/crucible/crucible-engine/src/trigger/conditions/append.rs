@@ -127,8 +127,35 @@ impl ConditionEventLogPrefix {
         if !ordering_facts.is_empty() {
             self.ordering_facts.extend(ordering_facts);
         }
-        for entry in &entries {
-            push_condition_runtime_facts(entry, &mut self.event_firings, &mut self.timer_fires);
+        let has_event_firings = entries
+            .iter()
+            .any(|entry| matches!(entry.payload(), SchedulerEventLogPayload::TriggerFired(_)));
+        let has_timer_mutations = entries.iter().any(|entry| {
+            matches!(
+                entry.payload(),
+                SchedulerEventLogPayload::TriggerActionApplied(application)
+                    if matches!(
+                        application.action,
+                        Action::ArmTimer { .. } | Action::CancelTimer { .. }
+                    )
+            )
+        });
+        if has_event_firings || has_timer_mutations {
+            let mut empty_firings = BTreeMap::new();
+            let mut empty_timers = BTreeMap::new();
+            let event_firings = if has_event_firings {
+                std::sync::Arc::make_mut(&mut self.event_firings)
+            } else {
+                &mut empty_firings
+            };
+            let timer_fires = if has_timer_mutations {
+                std::sync::Arc::make_mut(&mut self.timer_fires)
+            } else {
+                &mut empty_timers
+            };
+            for entry in &entries {
+                push_condition_runtime_facts(entry, event_firings, timer_fires);
+            }
         }
         self.scheduler_entries.extend(entries);
         Ok(())

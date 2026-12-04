@@ -693,3 +693,293 @@ fn window_includes_the_current_live_sample() {
         Ok(EvaluatedSignal::Value(SignalValue::I64(7)))
     ));
 }
+
+struct CountingDagStore {
+    inner: MemoryDagStore,
+    get_calls: std::sync::atomic::AtomicUsize,
+    exists_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingDagStore {
+    fn new() -> Self {
+        Self {
+            inner: MemoryDagStore::default(),
+            get_calls: std::sync::atomic::AtomicUsize::new(0),
+            exists_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn get_calls(&self) -> usize {
+        self.get_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn exists_calls(&self) -> usize {
+        self.exists_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl DagStore for CountingDagStore {
+    fn put(&self, bytes: &[u8]) -> Result<ContentHash, DagStoreError> {
+        self.inner.put(bytes)
+    }
+
+    fn get(&self, key: &ContentHash) -> Result<Vec<u8>, DagStoreError> {
+        self.get_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(key)
+    }
+
+    fn exists(&self, key: &ContentHash) -> Result<bool, DagStoreError> {
+        self.exists_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.exists(key)
+    }
+
+    fn delete(&self, key: &ContentHash) -> Result<bool, DagStoreError> {
+        self.inner.delete(key)
+    }
+}
+
+#[test]
+fn owned_artifact_provider_caches_validated_artifacts_without_rereading_store() {
+    let store = Arc::new(CountingDagStore::new());
+    let rate = match ExactRatio::new(1, 10) {
+        Ok(value) => value,
+        Err(error) => panic!("test rate must be valid: {error}"),
+    };
+    let table = match InverseCdfTable::new(
+        InverseCdfDistribution::Exponential { rate },
+        vec![
+            InverseCdfPoint {
+                quantile_upper: 9,
+                duration_nanos: 1,
+            },
+            InverseCdfPoint {
+                quantile_upper: u64::MAX,
+                duration_nanos: 2,
+            },
+        ],
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("test table must be valid: {error}"),
+    };
+    let table_hash = match store.put(&table.encode()) {
+        Ok(hash) => hash,
+        Err(error) => panic!("test table should store: {error}"),
+    };
+
+    let raw_provenance = match store.put(b"raw-trace-bytes") {
+        Ok(hash) => hash,
+        Err(error) => panic!("raw provenance should store: {error}"),
+    };
+    let channel_id = id("latency");
+    let channel_shape = shape(SignalValueType::I64, SignalUnit::Dimensionless);
+    let chunk = match SignalTraceChunk::new(
+        TRACE_CODEC_VERSION,
+        channel_id.clone(),
+        false,
+        vec![
+            TraceEntry {
+                coordinate: 100,
+                event_sequence: None,
+                value: SignalValue::I64(11),
+                validity: TraceValidity::Valid,
+            },
+            TraceEntry {
+                coordinate: 200,
+                event_sequence: None,
+                value: SignalValue::I64(22),
+                validity: TraceValidity::Valid,
+            },
+        ],
+    ) {
+        Ok(chunk) => chunk,
+        Err(error) => panic!("test chunk should build: {error}"),
+    };
+    let chunk_hash = match store.put(&chunk.encode()) {
+        Ok(hash) => hash,
+        Err(error) => panic!("test chunk should store: {error}"),
+    };
+    assert_eq!(chunk_hash, chunk.content);
+
+    let time_mapping = match NormalizedTraceTimeMapping::new(vec![TraceTimeSegment {
+        source_start: 0,
+        source_end: None,
+        source_epoch: 0,
+        virtual_epoch_ticks: 0,
+        numerator: match PositiveU64::new("num", 1) {
+            Ok(value) => value,
+            Err(error) => panic!("positive numerator: {error}"),
+        },
+        denominator: match PositiveU64::new("den", 1) {
+            Ok(value) => value,
+            Err(error) => panic!("positive denominator: {error}"),
+        },
+        rounding: SignalRounding::Floor,
+    }]) {
+        Ok(mapping) => mapping,
+        Err(error) => panic!("time mapping should build: {error}"),
+    };
+    let manifest = match SignalTraceManifest::new(
+        TRACE_CODEC_VERSION,
+        TraceTimeBasis::Nanoseconds,
+        time_mapping,
+        None,
+        None,
+        vec![TraceChannel {
+            id: channel_id.clone(),
+            shape: channel_shape.clone(),
+            event_channel: false,
+            chunks: vec![chunk.reference()],
+        }],
+        TraceProvenance {
+            raw_content: Some(raw_provenance),
+            raw_omission_reason: None,
+            importer: object_id("test-importer"),
+            importer_version: 1,
+            options: ContentHash::from_bytes(b"opts"),
+            source_alias: object_id("src"),
+            privacy_policy: ContentHash::from_bytes(b"policy"),
+        },
+    ) {
+        Ok(manifest) => manifest,
+        Err(error) => panic!("test manifest should build: {error}"),
+    };
+    let manifest_hash = match store.put(&manifest.encode()) {
+        Ok(hash) => hash,
+        Err(error) => panic!("test manifest should store: {error}"),
+    };
+    assert_eq!(manifest_hash, manifest.content);
+
+    let provider = OwnedDagSignalArtifactProvider::new(Arc::clone(&store) as Arc<dyn DagStore>);
+    let uncached = DagSignalArtifactProvider::new(store.as_ref());
+
+    let first_table = match provider.inverse_cdf_table(&table_hash) {
+        Ok(loaded) => loaded,
+        Err(error) => panic!("first inverse-CDF load should succeed: {error}"),
+    };
+    let second_table = match provider.inverse_cdf_table(&table_hash) {
+        Ok(loaded) => loaded,
+        Err(error) => panic!("cached inverse-CDF load should succeed: {error}"),
+    };
+    assert_eq!(first_table, table);
+    assert_eq!(second_table, table);
+    assert_eq!(store.get_calls(), 1);
+
+    let trace_source = SignalSourceSpecification::Trace {
+        artifact: manifest_hash,
+        raw_provenance,
+        channel: channel_id,
+        quality_channel: None,
+        quality_accept: None,
+        interpolation: SignalInterpolation::HoldPrevious,
+        before: SignalBoundaryBehavior::Hold,
+        after: SignalBoundaryBehavior::Hold,
+        missing: MissingSampleBehavior::Error,
+        time_mapping: None,
+    };
+    let node = SignalNode {
+        id: id("trace-node"),
+        domain: SignalDomain::VirtualTime,
+        output: channel_shape,
+        inputs: Vec::new(),
+        kind: SignalNodeKind::Source(trace_source.clone()),
+    };
+    let limits = FaultResourceLimits::default();
+    let coord_a = SignalCoordinate::VirtualTime { ticks: 100 };
+    let coord_b = SignalCoordinate::VirtualTime { ticks: 200 };
+
+    let first_a = match provider.evaluate_artifact_source(
+        &node,
+        &trace_source,
+        &coord_a,
+        0,
+        &choice(),
+        &[],
+        limits,
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("first trace sample should succeed: {error}"),
+    };
+    let gets_after_first = store.get_calls();
+    let exists_after_first = store.exists_calls();
+    assert_eq!(gets_after_first, 3); // table + manifest + chunk
+    assert_eq!(exists_after_first, 1); // raw provenance checked once
+
+    // Repeated samples at different coordinates hit the cache with zero store I/O.
+    for _ in 0..8 {
+        let sampled_a = match provider.evaluate_artifact_source(
+            &node,
+            &trace_source,
+            &coord_a,
+            0,
+            &choice(),
+            &[],
+            limits,
+        ) {
+            Ok(value) => value,
+            Err(error) => panic!("cached trace sample a should succeed: {error}"),
+        };
+        let sampled_b = match provider.evaluate_artifact_source(
+            &node,
+            &trace_source,
+            &coord_b,
+            0,
+            &choice(),
+            &[],
+            limits,
+        ) {
+            Ok(value) => value,
+            Err(error) => panic!("cached trace sample b should succeed: {error}"),
+        };
+        assert_eq!(sampled_a, first_a);
+        assert_eq!(sampled_a, EvaluatedSignal::Value(SignalValue::I64(11)));
+        assert_eq!(sampled_b, EvaluatedSignal::Value(SignalValue::I64(22)));
+    }
+    assert_eq!(store.get_calls(), gets_after_first);
+    assert_eq!(store.exists_calls(), exists_after_first);
+
+    // Results remain bit-identical to the uncached provider.
+    let uncached_a = match uncached.evaluate_artifact_source(
+        &node,
+        &trace_source,
+        &coord_a,
+        0,
+        &choice(),
+        &[],
+        limits,
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("uncached trace sample a should succeed: {error}"),
+    };
+    let uncached_b = match uncached.evaluate_artifact_source(
+        &node,
+        &trace_source,
+        &coord_b,
+        0,
+        &choice(),
+        &[],
+        limits,
+    ) {
+        Ok(value) => value,
+        Err(error) => panic!("uncached trace sample b should succeed: {error}"),
+    };
+    assert_eq!(first_a, uncached_a);
+    assert_eq!(uncached_b, EvaluatedSignal::Value(SignalValue::I64(22)));
+
+    // Stricter chunk limits still fail closed even when the manifest is cached.
+    let mut strict_limits = limits;
+    strict_limits.trace_chunks_total = 0;
+    assert!(matches!(
+        provider.evaluate_artifact_source(
+            &node,
+            &trace_source,
+            &coord_a,
+            0,
+            &choice(),
+            &[],
+            strict_limits,
+        ),
+        Err(SignalEvaluationError::Trace(TraceError::MalformedCodec))
+    ));
+}

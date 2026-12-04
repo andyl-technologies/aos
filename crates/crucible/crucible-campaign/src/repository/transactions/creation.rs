@@ -27,7 +27,7 @@ impl CampaignRepository {
             refs,
             merkle,
             mutation_lock: Mutex::new(()),
-            validated_heads: Mutex::new(BTreeMap::new()),
+            validated_heads: Mutex::new(closure::ValidatedHeadsCache::new()),
             beam_projection_cache: Mutex::new(None),
         }
     }

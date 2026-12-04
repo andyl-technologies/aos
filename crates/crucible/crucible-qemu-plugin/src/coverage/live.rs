@@ -362,6 +362,22 @@ extern "C" fn live_coverage_tb_translate(tb: *mut QemuPluginTb, userdata: *mut c
     if let Some(whitebox) = state.whitebox_translation {
         whitebox.dispatch(tb);
     }
+    let guest_pc = (state.apis.tb_vaddr)(tb.cast_const());
+    let map_index = fold_basic_block_pc(guest_pc, state.callback.map_entries());
+    // Skip TB instruction iteration, per-block metadata allocation, and
+    // conditional scoreboard IR once this bucket is already seen in the
+    // current generation. Checkpoint restore runs
+    // `tb_flush__exclusive_or_serial()` and resets `state.map`, so every
+    // post-restore block re-translates against a cleared map.
+    if state
+        .map
+        .entries()
+        .get(map_index)
+        .copied()
+        .is_some_and(|seen| seen != 0)
+    {
+        return;
+    }
     let instruction_count = (state.apis.tb_n_insns)(tb.cast_const());
     if instruction_count == 0 {
         abort_live_coverage_callback(CoverageError::EmptyTranslatedBlock);
@@ -372,8 +388,6 @@ extern "C" fn live_coverage_tb_translate(tb: *mut QemuPluginTb, userdata: *mut c
             abort_live_coverage_callback(CoverageError::TranslatedBlockInstructionCountOverflow)
         }
     };
-    let guest_pc = (state.apis.tb_vaddr)(tb.cast_const());
-    let map_index = fold_basic_block_pc(guest_pc, state.callback.map_entries());
     let block_len = (0..instruction_count).try_fold(0_usize, |length, index| {
         let insn = (state.apis.tb_get_insn)(tb.cast_const(), index);
         if insn.is_null() {

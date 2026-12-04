@@ -646,17 +646,11 @@ impl SingleScheduler {
                 .then_with(|| left.key.virtual_time.cmp(&right.key.virtual_time))
                 .then_with(|| left.index.cmp(&right.index))
         });
-        let mut run_set = next.concurrent_run_set_from_candidates(&candidates)?;
-        run_set.candidates.truncate(maximum_runs.max(1));
-        let selected_candidates = candidates
-            .into_iter()
-            .filter(|candidate| {
-                run_set
-                    .candidates
-                    .iter()
-                    .any(|run| run.node == next.nodes[candidate.index].id)
-            })
-            .collect::<Vec<_>>();
+        let (mut run_set, mut selected_candidates) =
+            next.select_concurrent_candidates(&candidates)?;
+        let limit = maximum_runs.max(1);
+        run_set.candidates.truncate(limit);
+        selected_candidates.truncate(limit);
         let mut runs = Vec::with_capacity(run_set.candidates.len());
         for candidate in selected_candidates {
             let plan = {
@@ -760,59 +754,115 @@ impl SingleScheduler {
         Ok(Some(candidate))
     }
 
-    pub(super) fn concurrent_run_set_from_candidates(
+    fn clamp_candidate_to_target(
+        &self,
+        candidate: &AdvanceCandidate,
+        target_time: SimInstant,
+    ) -> Result<Option<AdvanceCandidate>, SchedulerError> {
+        if candidate.target_time == target_time {
+            return Ok(Some(candidate.clone()));
+        }
+        if candidate.target_time < target_time {
+            return Ok(None);
+        }
+        let mut clamped = candidate.clone();
+        clamped.target_time = target_time;
+        clamped.icount_rounding = SchedulerIcountRounding::ConservativeFloor;
+        clamped.quiescent_horizon = None;
+        if !self.candidate_has_representable_advance(&clamped)? {
+            return Ok(None);
+        }
+        Ok(Some(clamped))
+    }
+
+    fn select_concurrent_candidates(
         &self,
         candidates: &[AdvanceCandidate],
-    ) -> Result<SchedulerConcurrentRunSet, SchedulerError> {
+    ) -> Result<(SchedulerConcurrentRunSet, Vec<AdvanceCandidate>), SchedulerError> {
         let mut selected = Vec::new();
+        let mut chosen_candidates = Vec::new();
         let frontier = SimInstant {
             ticks: self.frontier.ticks,
         };
-        let target_time = candidates.first().map(|candidate| candidate.target_time);
+
+        let Some(first) = candidates.first() else {
+            return Ok((
+                SchedulerConcurrentRunSet {
+                    candidates: selected,
+                },
+                chosen_candidates,
+            ));
+        };
 
         // A parked peer can hold the global frontier behind the canonical
         // global-minimum candidate. Batching frontier peers in that state would
         // reorder PICK relative to the authoritative serial path. Advance only
         // that canonical first candidate; normal independent batches resume
         // once the common frontier is restored.
-        if let Some(candidate) = candidates.first() {
-            let draft = self.advance_plan_draft(candidate)?;
-            let current_time =
-                self.node_time_for_counter(&self.nodes[draft.index], draft.before)?;
-            if current_time != frontier {
-                selected.push(SchedulerConcurrentRunCandidate {
-                    node: draft.node,
-                    current_time,
-                    target_time: candidate.target_time,
-                    max_advance_icount: draft.target_counter,
-                });
-                return Ok(SchedulerConcurrentRunSet {
+        let first_draft = self.advance_plan_draft(first)?;
+        let first_current =
+            self.node_time_for_counter(&self.nodes[first_draft.index], first_draft.before)?;
+        if first_current != frontier {
+            selected.push(SchedulerConcurrentRunCandidate {
+                node: first_draft.node,
+                current_time: first_current,
+                target_time: first.target_time,
+                max_advance_icount: first_draft.target_counter,
+            });
+            chosen_candidates.push(first.clone());
+            return Ok((
+                SchedulerConcurrentRunSet {
                     candidates: selected,
-                });
-            }
+                },
+                chosen_candidates,
+            ));
         }
 
+        // Clamp frontier peers with later target times down to the canonical
+        // minimum target so asymmetric timers or deliveries do not permanently
+        // serialize independent nodes onto distinct horizons.
+        let minimum_target = first.target_time;
         for candidate in candidates {
-            if Some(candidate.target_time) != target_time {
-                break;
-            }
-            let draft = self.advance_plan_draft(candidate)?;
-            let current_time =
-                self.node_time_for_counter(&self.nodes[draft.index], draft.before)?;
+            let node = &self.nodes[candidate.index];
+            let current_time = self.node_time_for_counter(node, node.counter)?;
             if current_time != frontier {
                 continue;
             }
+            let effective = if candidate.target_time == minimum_target {
+                candidate.clone()
+            } else if minimum_target > frontier {
+                let Some(clamped) = self.clamp_candidate_to_target(candidate, minimum_target)?
+                else {
+                    continue;
+                };
+                clamped
+            } else {
+                continue;
+            };
+            let draft = self.advance_plan_draft(&effective)?;
             selected.push(SchedulerConcurrentRunCandidate {
                 node: draft.node,
                 current_time,
-                target_time: candidate.target_time,
+                target_time: effective.target_time,
                 max_advance_icount: draft.target_counter,
             });
+            chosen_candidates.push(effective);
         }
 
-        Ok(SchedulerConcurrentRunSet {
-            candidates: selected,
-        })
+        Ok((
+            SchedulerConcurrentRunSet {
+                candidates: selected,
+            },
+            chosen_candidates,
+        ))
+    }
+
+    pub(super) fn concurrent_run_set_from_candidates(
+        &self,
+        candidates: &[AdvanceCandidate],
+    ) -> Result<SchedulerConcurrentRunSet, SchedulerError> {
+        self.select_concurrent_candidates(candidates)
+            .map(|(run_set, _)| run_set)
     }
 
     /// Returns the deterministic RUN set eligible for host-level concurrency.
@@ -829,5 +879,90 @@ impl SingleScheduler {
     pub fn concurrent_run_set(&self) -> Result<SchedulerConcurrentRunSet, SchedulerError> {
         let candidates = self.advance_candidates()?;
         self.concurrent_run_set_from_candidates(&candidates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm_node(name: &str) -> SchedulerNodeId {
+        SchedulerNodeId {
+            node: NodeId {
+                name: name.to_owned(),
+            },
+            kind: SchedulingNodeKind::Vm,
+        }
+    }
+
+    #[test]
+    fn asymmetric_frontier_peers_clamp_to_minimum_target_and_batch_together() {
+        let alpha = vm_node("alpha");
+        let beta = vm_node("beta");
+        let scenario = SchedulerLivenessScenario::from_canonical_material(
+            "asymmetric-timer-batch",
+            10_000_000,
+            SimInstant { ticks: 10_000_000 },
+            vec![
+                SchedulerScenarioNode {
+                    id: alpha.clone(),
+                    counter: NodeCounter { ticks: 0 },
+                    activity: SchedulerNodeActivity::Runnable,
+                    network_lookahead: NetworkLookahead::Infinite,
+                    exact_local_event: ExactLocalEvent::TimerDeadline {
+                        virtual_time: SimInstant { ticks: 50_000 },
+                    },
+                },
+                SchedulerScenarioNode {
+                    id: beta.clone(),
+                    counter: NodeCounter { ticks: 0 },
+                    activity: SchedulerNodeActivity::Runnable,
+                    network_lookahead: NetworkLookahead::Infinite,
+                    exact_local_event: ExactLocalEvent::TimerDeadline {
+                        virtual_time: SimInstant { ticks: 1_000_000 },
+                    },
+                },
+            ],
+            Vec::new(),
+        );
+        let scheduler = match SingleScheduler::new(scenario) {
+            Ok(scheduler) => scheduler,
+            Err(error) => panic!("asymmetric scenario should build: {error}"),
+        };
+
+        let run_set = match scheduler.concurrent_run_set() {
+            Ok(run_set) => run_set,
+            Err(error) => panic!("concurrent run set should compute: {error}"),
+        };
+        assert_eq!(run_set.candidates.len(), 2);
+        assert_eq!(run_set.candidates[0].node, alpha);
+        assert_eq!(
+            run_set.candidates[0].target_time,
+            SimInstant { ticks: 50_000 }
+        );
+        assert_eq!(run_set.candidates[0].max_advance_icount, 50_000);
+        assert_eq!(run_set.candidates[1].node, beta);
+        assert_eq!(
+            run_set.candidates[1].target_time,
+            SimInstant { ticks: 50_000 }
+        );
+        assert_eq!(run_set.candidates[1].max_advance_icount, 50_000);
+
+        let prepared = match scheduler.prepare_host_concurrent_quantum_limited(
+            QuantumRequest {
+                configuration: scheduler.configuration().clone(),
+                control: Vec::new(),
+            },
+            2,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => panic!("prepared concurrent quantum should succeed: {error}"),
+        };
+        assert_eq!(prepared.runs.len(), 2);
+        assert_eq!(prepared.runs[0].plan.node, alpha);
+        assert_eq!(prepared.runs[0].plan.target_counter, 50_000);
+        assert_eq!(prepared.runs[1].plan.node, beta);
+        assert_eq!(prepared.runs[1].plan.target_counter, 50_000);
+        assert_eq!(prepared.runs[1].plan.quiescent_horizon, None);
     }
 }

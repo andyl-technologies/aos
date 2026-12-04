@@ -17,6 +17,136 @@ pub struct CampaignValidationCheckpointMetrics {
     pub checkpoint_bytes: usize,
 }
 
+/// Bounded LRU cache of validated campaign snapshot heads.
+///
+/// Retains at most [`MAX_VALIDATED_HEADS`] entries and evicts only the
+/// least-recently-used entry when full so active campaign working sets stay
+/// warm across arbitrarily many commits. Stale recency-queue entries left by
+/// updates or removals are compacted whenever the queue reaches twice the
+/// capacity, keeping memory strictly bounded.
+pub(super) struct ValidatedHeadsCache {
+    entries: BTreeMap<ContentId, (ValidationCheckpoint, u64)>,
+    order: VecDeque<(ContentId, u64)>,
+    next_seq: u64,
+}
+
+impl ValidatedHeadsCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn contains_key(&self, key: &ContentId) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn get(&self, key: &ContentId) -> Option<&ValidationCheckpoint> {
+        self.entries.get(key).map(|(checkpoint, _)| checkpoint)
+    }
+
+    #[cfg(test)]
+    pub(super) fn get_mut(&mut self, key: &ContentId) -> Option<&mut ValidationCheckpoint> {
+        self.entries.get_mut(key).map(|(checkpoint, _)| checkpoint)
+    }
+
+    pub(super) fn get_and_touch(&mut self, key: &ContentId) -> Option<ValidationCheckpoint> {
+        let checkpoint = self.entries.get(key).map(|(cp, _)| *cp)?;
+        let seq = self.allocate_seq();
+        if let Some((_, entry_seq)) = self.entries.get_mut(key) {
+            *entry_seq = seq;
+            self.order.push_back((*key, seq));
+            self.compact_if_needed();
+        }
+        Some(checkpoint)
+    }
+
+    pub(super) fn insert(&mut self, key: ContentId, checkpoint: ValidationCheckpoint) {
+        let seq = self.allocate_seq();
+        self.entries.insert(key, (checkpoint, seq));
+        self.order.push_back((key, seq));
+
+        while self.entries.len() > MAX_VALIDATED_HEADS {
+            let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&oldest_key)
+                .is_some_and(|(_, current_seq)| *current_seq == oldest_seq)
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.compact_if_needed();
+    }
+
+    pub(super) fn remove(&mut self, key: &ContentId) -> Option<ValidationCheckpoint> {
+        let removed = self.entries.remove(key).map(|(checkpoint, _)| checkpoint);
+        if removed.is_some() {
+            // Single-campaign linear commits remove the most recently inserted
+            // parent immediately before inserting its child; pop O(1) directly.
+            if self.order.back().is_some_and(|(k, _)| k == key) {
+                self.order.pop_back();
+            } else if self.order.front().is_some_and(|(k, _)| k == key) {
+                self.order.pop_front();
+            }
+            self.compact_if_needed();
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn allocate_seq(&mut self) -> u64 {
+        if let Some(next) = self.next_seq.checked_add(1) {
+            let seq = self.next_seq;
+            self.next_seq = next;
+            return seq;
+        }
+        // Renumber live entries monotonically if the 64-bit counter ever
+        // approaches saturation, avoiding wraparound collisions without panic.
+        self.compact();
+        let mut seq = 0_u64;
+        for (key, entry_seq) in &mut self.order {
+            if let Some((_, map_seq)) = self.entries.get_mut(key) {
+                *map_seq = seq;
+                *entry_seq = seq;
+                seq += 1;
+            }
+        }
+        self.next_seq = seq + 1;
+        seq
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.order.len() > MAX_VALIDATED_HEADS * 2 {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        self.order.retain(|(key, seq)| {
+            self.entries
+                .get(key)
+                .is_some_and(|(_, current_seq)| *current_seq == *seq)
+        });
+    }
+}
+
 mod successors;
 
 impl CampaignRepository {
@@ -145,7 +275,7 @@ impl CampaignRepository {
         &self,
         head: ContentId,
     ) -> Result<ValidationCheckpoint, CampaignRepositoryError> {
-        if let Some(checkpoint) = self.validation_checkpoints().get(&head).copied() {
+        if let Some(checkpoint) = self.validation_checkpoints().get_and_touch(&head) {
             return Ok(checkpoint);
         }
 
@@ -266,9 +396,6 @@ impl CampaignRepository {
     ) {
         let mut checkpoints = self.validation_checkpoints();
         checkpoints.remove(&parent);
-        if checkpoints.len() >= MAX_VALIDATED_HEADS {
-            checkpoints.clear();
-        }
         checkpoints.insert(child, checkpoint);
     }
 
@@ -288,16 +415,10 @@ impl CampaignRepository {
     }
 
     fn remember_validation_checkpoint(&self, head: ContentId, checkpoint: ValidationCheckpoint) {
-        let mut checkpoints = self.validation_checkpoints();
-        if checkpoints.len() >= MAX_VALIDATED_HEADS {
-            checkpoints.clear();
-        }
-        checkpoints.insert(head, checkpoint);
+        self.validation_checkpoints().insert(head, checkpoint);
     }
 
-    fn validation_checkpoints(
-        &self,
-    ) -> std::sync::MutexGuard<'_, BTreeMap<ContentId, ValidationCheckpoint>> {
+    fn validation_checkpoints(&self) -> std::sync::MutexGuard<'_, ValidatedHeadsCache> {
         match self.validated_heads.lock() {
             Ok(checkpoints) => checkpoints,
             Err(poisoned) => poisoned.into_inner(),
@@ -765,3 +886,71 @@ impl CampaignRepository {
 }
 
 mod incremental;
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn test_id(index: usize) -> ContentId {
+        ContentId::for_bytes(ObjectKind::CampaignSnapshot, 1, &index.to_be_bytes())
+    }
+
+    fn test_checkpoint(depth: usize, genesis: ContentId) -> ValidationCheckpoint {
+        ValidationCheckpoint {
+            ancestry_depth: depth,
+            closure_objects: depth * 4,
+            lifecycle: ProjectedState::new(),
+            genesis,
+            derived_branch: None,
+        }
+    }
+
+    #[test]
+    fn validated_heads_cache_evicts_oldest_only_and_preserves_lru_hot_entries() {
+        let mut cache = ValidatedHeadsCache::new();
+        let genesis = test_id(0);
+
+        for index in 0..MAX_VALIDATED_HEADS {
+            cache.insert(test_id(index), test_checkpoint(index + 1, genesis));
+        }
+        assert_eq!(cache.len(), MAX_VALIDATED_HEADS);
+
+        // Touch the oldest entry (index 0) so it becomes hot under LRU.
+        let hot = cache.get_and_touch(&test_id(0));
+        assert!(hot.is_some());
+
+        // Insert 50 more entries; only entries 1..=50 should be evicted while
+        // the touched entry (0) and the newest entries remain cached.
+        for index in MAX_VALIDATED_HEADS..(MAX_VALIDATED_HEADS + 50) {
+            cache.insert(test_id(index), test_checkpoint(index + 1, genesis));
+        }
+        assert_eq!(cache.len(), MAX_VALIDATED_HEADS);
+        assert!(
+            cache.contains_key(&test_id(0)),
+            "recently touched entry must stay warm"
+        );
+        for evicted in 1..=50 {
+            assert!(
+                !cache.contains_key(&test_id(evicted)),
+                "oldest untouched entry {evicted} must be evicted"
+            );
+        }
+        for retained in 51..(MAX_VALIDATED_HEADS + 50) {
+            assert!(
+                cache.contains_key(&test_id(retained)),
+                "newer entry {retained} must remain cached"
+            );
+        }
+
+        // Linear remove+insert cycles keep recency queue strictly bounded.
+        let mut prev = test_id(MAX_VALIDATED_HEADS + 49);
+        for step in 0..(MAX_VALIDATED_HEADS * 4) {
+            let next = test_id(100_000 + step);
+            cache.remove(&prev);
+            cache.insert(next, test_checkpoint(step + 1, genesis));
+            assert!(cache.order.len() <= MAX_VALIDATED_HEADS * 2);
+            prev = next;
+        }
+        assert_eq!(cache.len(), MAX_VALIDATED_HEADS);
+    }
+}

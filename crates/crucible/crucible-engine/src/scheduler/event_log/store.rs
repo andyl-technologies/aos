@@ -5,21 +5,27 @@ use super::*;
 #[derive(Clone)]
 pub(in crate::scheduler) struct EventLogSegmentStore {
     pub(in crate::scheduler) store: Arc<dyn DagStore>,
+    /// True when `store` is our own `MemoryDagStore`, whose `put()` computes
+    /// `ContentHash::from_bytes(bytes)` directly and needs no second hash pass.
+    trusted_hash: bool,
 }
 
 impl EventLogSegmentStore {
     fn memory() -> Self {
         Self {
             store: Arc::new(MemoryDagStore::new()),
+            trusted_hash: true,
         }
     }
 
     fn from_store(store: Arc<dyn DagStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            trusted_hash: false,
+        }
     }
 
     fn put_segment(&self, bytes: &[u8]) -> Result<ContentHash, SchedulerError> {
-        let expected = ContentHash::from_bytes(bytes);
         let stored = self
             .store
             .put(bytes)
@@ -28,14 +34,17 @@ impl EventLogSegmentStore {
                     "event-log segment store rejected canonical segment bytes: {error}"
                 ),
             })?;
-        if stored != expected {
-            return Err(SchedulerError::BoundaryViolation {
-                message: format!(
-                    "event-log segment store returned {}, expected {}",
-                    stored.to_hex(),
-                    expected.to_hex()
-                ),
-            });
+        if !self.trusted_hash {
+            let expected = ContentHash::from_bytes(bytes);
+            if stored != expected {
+                return Err(SchedulerError::BoundaryViolation {
+                    message: format!(
+                        "event-log segment store returned {}, expected {}",
+                        stored.to_hex(),
+                        expected.to_hex()
+                    ),
+                });
+            }
         }
         Ok(stored)
     }
@@ -341,11 +350,14 @@ impl EventLog {
             .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("scheduler emitted invalid condition event-log prefix: {error:?}"),
             })?;
-        self.run_journal.append_entries(&entries).map_err(|error| {
-            SchedulerError::BoundaryViolation {
+        self.run_journal
+            .append_entries_with_segment_summary(
+                &entries,
+                Some((self.prefix, appended_bytes, segment_hash)),
+            )
+            .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("run journal rejected scheduler batch: {error}"),
-            }
-        })?;
+            })?;
 
         self.prefix = prefix;
         self.segment_dependencies.push(segment_hash);
@@ -392,4 +404,119 @@ fn validate_backend_input_stamps(entries: &[SchedulerEventLogEntry]) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_segment_text_matches_decoded_text_view_across_stamp_variants() {
+        let mut log = EventLog::new();
+        let entries = vec![
+            scheduler_event_log_entry(
+                0,
+                VirtualTime { ticks: 10 },
+                SchedulerEventLogPayload::EvaluationBoundary(
+                    SchedulerEvaluationBoundaryKind::Quantum,
+                ),
+            ),
+            scheduler_event_log_entry(
+                1,
+                VirtualTime { ticks: 20 },
+                SchedulerEventLogPayload::Observable(
+                    ObservableEvent::console_output(
+                        VirtualTime { ticks: 20 },
+                        NodeId {
+                            name: String::from("node-a"),
+                        },
+                        b"hello".to_vec(),
+                    )
+                    .payload()
+                    .clone(),
+                ),
+            ),
+            scheduler_event_log_entry_with_physical_icount(
+                2,
+                VirtualTime { ticks: 30 },
+                SchedulerEventLogPayload::ResolvedHappening(ScheduledEvent {
+                    key: ScheduledEventKey::new(
+                        SharedTimelineKey {
+                            virtual_time: SimInstant { ticks: 30 },
+                            node: SchedulerNodeId {
+                                node: NodeId {
+                                    name: String::from("node-b"),
+                                },
+                                kind: SchedulingNodeKind::Vm,
+                            },
+                            sequence: 0,
+                        },
+                        SchedulerNodeId {
+                            node: NodeId {
+                                name: String::from("node-a"),
+                            },
+                            kind: SchedulingNodeKind::Vm,
+                        },
+                    ),
+                    payload: ScheduledEventPayload::BackendInput(BackendInput {
+                        node: NodeId {
+                            name: String::from("node-b"),
+                        },
+                        payload: b"frame".to_vec(),
+                    }),
+                }),
+                NodeId {
+                    name: String::from("node-b"),
+                },
+                Icount { retired: 42 },
+            ),
+        ];
+
+        let append = log
+            .append_entries(entries)
+            .unwrap_or_else(|error| panic!("valid segment should append: {error}"));
+        let decoded = decode_scheduler_event_log_segment(&append.segment_bytes)
+            .unwrap_or_else(|error| panic!("encoded bytes should decode: {error:?}"));
+        assert_eq!(append.segment_text, decoded.text_view());
+        assert_eq!(log.offset(), log.run_journal.offset());
+    }
+
+    #[test]
+    fn backend_input_without_physical_retired_stamp_still_fails_closed() {
+        let mut log = EventLog::new();
+        let entry = scheduler_event_log_entry(
+            0,
+            VirtualTime { ticks: 10 },
+            SchedulerEventLogPayload::ResolvedHappening(ScheduledEvent {
+                key: ScheduledEventKey::new(
+                    SharedTimelineKey {
+                        virtual_time: SimInstant { ticks: 10 },
+                        node: SchedulerNodeId {
+                            node: NodeId {
+                                name: String::from("node-b"),
+                            },
+                            kind: SchedulingNodeKind::Vm,
+                        },
+                        sequence: 0,
+                    },
+                    SchedulerNodeId {
+                        node: NodeId {
+                            name: String::from("node-a"),
+                        },
+                        kind: SchedulingNodeKind::Vm,
+                    },
+                ),
+                payload: ScheduledEventPayload::BackendInput(BackendInput {
+                    node: NodeId {
+                        name: String::from("node-b"),
+                    },
+                    payload: b"unstamped".to_vec(),
+                }),
+            }),
+        );
+        let error = log
+            .append_entries(vec![entry])
+            .expect_err("unstamped backend_input must fail closed");
+        assert!(error.to_string().contains("InvalidBackendInputStamp"));
+    }
 }

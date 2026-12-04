@@ -967,8 +967,8 @@ pub struct ConditionEvaluation<O> {
     point: EventEvaluationPoint,
     event_log_offset: EventLogOffset,
     oracle: O,
-    event_firings: BTreeMap<EventId, VirtualTime>,
-    timer_fires: BTreeMap<TimerId, VirtualTime>,
+    event_firings: std::sync::Arc<BTreeMap<EventId, VirtualTime>>,
+    timer_fires: std::sync::Arc<BTreeMap<TimerId, VirtualTime>>,
     observable_events: crate::chunked_vec::ChunkedVec<ObservableEvent, 128>,
     observable_tail_index: ObservableTimeTailIndex,
     ordering_facts: crate::chunked_vec::ChunkedVec<ObservedOrderingFact, 128>,
@@ -1002,17 +1002,18 @@ impl<O> ConditionEvaluation<O> {
 
     /// Builds a condition evaluator from a borrowed deterministic prefix.
     ///
-    /// Copies the observable state used by evaluation without copying the
-    /// scheduler-entry history or its prefix-offset index. The evaluator owns
-    /// its projected state and does not retain a borrow of `prefix`.
+    /// Shares the prefix's immutable projected history in O(1) without copying
+    /// the scheduler-entry history, its prefix-offset index, or the projected
+    /// observable vectors. The evaluator retains shared ownership of that
+    /// snapshot and does not retain a borrow of `prefix`.
     #[must_use]
     pub fn from_log_prefix_ref(prefix: &ConditionEventLogPrefix, oracle: O) -> Self {
         Self {
             point: prefix.point,
             event_log_offset: prefix.event_log_offset,
             oracle,
-            event_firings: prefix.event_firings.clone(),
-            timer_fires: prefix.timer_fires.clone(),
+            event_firings: std::sync::Arc::clone(&prefix.event_firings),
+            timer_fires: std::sync::Arc::clone(&prefix.timer_fires),
             observable_events: prefix.observable_events.clone(),
             observable_tail_index: prefix.observable_tail_index,
             ordering_facts: prefix.ordering_facts.clone(),
@@ -1051,14 +1052,14 @@ impl<O> ConditionEvaluation<O> {
     /// Adds event firing history visible to `After` predicates.
     #[must_use]
     pub fn with_event_firings(mut self, event_firings: BTreeMap<EventId, VirtualTime>) -> Self {
-        self.event_firings = event_firings;
+        self.event_firings = std::sync::Arc::new(event_firings);
         self
     }
 
     /// Adds timer fire times visible to `Timer` predicates.
     #[must_use]
     pub fn with_timer_fires(mut self, timer_fires: BTreeMap<TimerId, VirtualTime>) -> Self {
-        self.timer_fires = timer_fires;
+        self.timer_fires = std::sync::Arc::new(timer_fires);
         self
     }
 
@@ -1312,7 +1313,7 @@ where
     }
 
     fn timer_fires(&self) -> BTreeMap<TimerId, VirtualTime> {
-        self.timer_fires.clone()
+        (*self.timer_fires).clone()
     }
 
     fn observable_events(&self) -> &[ObservableEvent] {

@@ -19,8 +19,8 @@ impl QemuPreparedRunDirectory {
     /// # Errors
     ///
     /// Returns an error if admission changed, either destination was consumed
-    /// or changed, or exclusive creation and synchronization fail. A failed
-    /// creation leaves the overlay unavailable for launch or another copy.
+    /// or changed, or exclusive creation fails. A failed creation leaves the
+    /// overlay unavailable for launch or another copy.
     pub fn provision_hot_fork_child_files(
         &mut self,
         process_contract: &QemuChildProcessContract,
@@ -50,16 +50,15 @@ impl QemuPreparedRunDirectory {
             });
         }
 
-        // Publish availability only after the original named inode is durable.
-        // Partial creation remains aggregate-owner cleanup debt, never a retry
-        // that reopens an arbitrary file under the destination name.
+        // Publish availability only after the original named inode is created
+        // and revalidated. These ephemeral attempt scratch files are removed on
+        // attempt teardown and reaped by crash recovery, so they do not require
+        // fsync barriers; partial creation still remains aggregate-owner
+        // cleanup debt, never a retry that reopens an arbitrary file under the
+        // destination name.
         if self.root_overlay_materialization == PreparedRootOverlayMaterialization::Absent {
             self.root_overlay_materialization = PreparedRootOverlayMaterialization::Updating;
             let _destination = self.create_root_overlay_destination()?;
-            fsync(&self.directory).map_err(|source| QemuSpawnError::Io {
-                operation: "synchronize hot-fork destination directory",
-                source: source.into(),
-            })?;
         }
         let root = self.revalidate_root_overlay_identity()?;
         if rustix::fs::FileType::from_raw_mode(root.st_mode) != rustix::fs::FileType::RegularFile

@@ -24,6 +24,18 @@ fn record_checkpoint_payload_read(bytes: usize) {
 #[cfg(not(test))]
 fn record_checkpoint_payload_read(_bytes: usize) {}
 
+/// Controls whether object persistence flushes file and directory metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DurabilityMode {
+    /// Ephemeral staging tempdir deleted immediately after capture publication.
+    ///
+    /// Content authentication still runs fail-closed, while durability fsyncs
+    /// are deferred to persistent object publication.
+    EphemeralStaging,
+    /// Persistent content-addressed object directory requiring crash-safe fsyncs.
+    Durable,
+}
+
 #[cfg(test)]
 pub(super) fn persist_object(
     directory: &Path,
@@ -33,14 +45,14 @@ pub(super) fn persist_object(
     persist_object_with_boundary(directory, expected, bytes, &mut || Ok(()))
 }
 
-#[cfg(test)]
-pub(super) fn persist_object_with_boundary(
-    directory: &Path,
-    expected: ContentHash,
-    bytes: &[u8],
-    boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
-) -> Result<(), SchedulerError> {
-    persist_object_inner(directory, expected, bytes, true, boundary)
+/// Returns the per-object durability mode when the caller issues
+/// [`sync_object_filesystem`] before publishing the referencing manifest.
+const fn deferred_durability_mode() -> DurabilityMode {
+    if cfg!(target_os = "linux") {
+        DurabilityMode::EphemeralStaging
+    } else {
+        DurabilityMode::Durable
+    }
 }
 
 /// Persists one content-addressed object while deferring per-file `fsync` on
@@ -52,20 +64,36 @@ pub(super) fn persist_object_deferred_sync_with_boundary(
     bytes: &[u8],
     boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
 ) -> Result<(), SchedulerError> {
-    persist_object_inner(
+    persist_object_with_durability_and_boundary(
         directory,
         expected,
         bytes,
-        !cfg!(target_os = "linux"),
+        deferred_durability_mode(),
         boundary,
     )
 }
 
-fn persist_object_inner(
+#[cfg(test)]
+pub(super) fn persist_object_with_boundary(
     directory: &Path,
     expected: ContentHash,
     bytes: &[u8],
-    sync_each: bool,
+    boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
+) -> Result<(), SchedulerError> {
+    persist_object_with_durability_and_boundary(
+        directory,
+        expected,
+        bytes,
+        DurabilityMode::Durable,
+        boundary,
+    )
+}
+
+pub(super) fn persist_object_with_durability_and_boundary(
+    directory: &Path,
+    expected: ContentHash,
+    bytes: &[u8],
+    durability: DurabilityMode,
     boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
 ) -> Result<(), SchedulerError> {
     if hash_bytes_with_boundary(bytes, boundary)? != expected {
@@ -75,10 +103,13 @@ fn persist_object_inner(
     }
     let destination = object_path(directory, expected);
     if destination.exists() {
-        return if sync_each {
-            sync_existing_object_with_boundary(&destination, expected, boundary)
-        } else {
-            validate_file_hash_with_boundary(&destination, expected, boundary)
+        return match durability {
+            DurabilityMode::Durable => {
+                sync_existing_object_with_boundary(&destination, expected, boundary)
+            }
+            DurabilityMode::EphemeralStaging => {
+                validate_file_hash_with_boundary(&destination, expected, boundary)
+            }
         };
     }
     let staging_directory = destination
@@ -97,27 +128,25 @@ fn persist_object_inner(
             .map_err(|error| store_error(format!("write staged checkpoint object: {error}")))?;
     }
     boundary()?;
-    if sync_each {
+    if durability == DurabilityMode::Durable {
         staging
             .as_file()
             .sync_all()
             .map_err(|error| store_error(format!("flush staged checkpoint object: {error}")))?;
     }
     match staging.persist_noclobber(&destination) {
-        Ok(_) => {
-            if sync_each {
-                sync_directory(staging_directory)
-            } else {
-                Ok(())
-            }
-        }
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if sync_each {
+        Ok(_) => match durability {
+            DurabilityMode::Durable => sync_directory(staging_directory),
+            DurabilityMode::EphemeralStaging => Ok(()),
+        },
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => match durability {
+            DurabilityMode::Durable => {
                 sync_existing_object_with_boundary(&destination, expected, boundary)
-            } else {
+            }
+            DurabilityMode::EphemeralStaging => {
                 validate_file_hash_with_boundary(&destination, expected, boundary)
             }
-        }
+        },
         Err(error) => Err(store_error(format!(
             "publish checkpoint object {}: {}",
             expected.to_hex(),
@@ -126,29 +155,51 @@ fn persist_object_inner(
     }
 }
 
-pub(super) fn persist_file_object_deferred_sync_with_boundary(
+fn is_hard_link_fallback_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::CrossesDevices | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    matches!(
+        rustix::io::Errno::from_io_error(error),
+        Some(
+            rustix::io::Errno::XDEV
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::NOSYS
+                | rustix::io::Errno::PERM
+                | rustix::io::Errno::MLINK
+        )
+    )
+}
+
+#[cfg(test)]
+pub(super) fn persist_file_object_with_boundary(
     directory: &Path,
     expected: ContentHash,
     source: &Path,
     boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
 ) -> Result<(), SchedulerError> {
-    persist_file_object_inner(
+    persist_file_object_with_verified_source_and_boundary(
         directory,
         expected,
         source,
-        !cfg!(target_os = "linux"),
+        None,
+        DurabilityMode::Durable,
         boundary,
     )
 }
 
-fn persist_file_object_inner(
+fn persist_file_object_with_verified_source_and_boundary(
     directory: &Path,
     expected: ContentHash,
     source: &Path,
-    sync_each: bool,
+    verified_source: Option<&RetainedCheckpointObject>,
+    durability: DurabilityMode,
     boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
 ) -> Result<(), SchedulerError> {
-    validate_file_hash_with_boundary(source, expected, boundary)?;
+    let sync_each = durability == DurabilityMode::Durable;
     let destination = object_path(directory, expected);
     if destination.exists() {
         return if sync_each {
@@ -157,11 +208,84 @@ fn persist_file_object_inner(
             validate_file_hash_with_boundary(&destination, expected, boundary)
         };
     }
+
+    let source_before = match (verified_source, retained_checkpoint_object(source)) {
+        (Some(verified), Ok(current)) if *verified == current => Some(current),
+        _ => {
+            let pre_hash = retained_checkpoint_object(source).ok();
+            validate_file_hash_with_boundary(source, expected, boundary)?;
+            match (pre_hash, retained_checkpoint_object(source)) {
+                (Some(before), Ok(after)) if before == after => Some(after),
+                _ => None,
+            }
+        }
+    };
+
     let staging_directory = destination
         .parent()
         .ok_or_else(|| store_error("checkpoint object path has no parent directory"))?;
     fs::create_dir_all(staging_directory)
         .map_err(|error| store_error(format!("create checkpoint object prefix: {error}")))?;
+
+    if let Some(before) = source_before
+        && let Ok(dest_dir_meta) = fs::metadata(staging_directory)
+        && before.device == dest_dir_meta.dev()
+    {
+        boundary()?;
+        if sync_each {
+            // Flush the source inode before exposing its name in the durable object
+            // directory so a crash never leaves a durable link to unsynced data.
+            File::open(source)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| store_error(format!("flush staged checkpoint object: {error}")))?;
+            boundary()?;
+        }
+        match fs::hard_link(source, &destination) {
+            Ok(()) => {
+                // Hard-linking increments nlink and updates ctime, so confirm
+                // device, inode, length, and mtime remain identical to the
+                // authenticated source; otherwise re-verify fail-closed.
+                let linked_unchanged =
+                    retained_checkpoint_object(&destination).is_ok_and(|after| {
+                        after.device == before.device
+                            && after.inode == before.inode
+                            && after.length == before.length
+                            && after.modified_seconds == before.modified_seconds
+                            && after.modified_nanoseconds == before.modified_nanoseconds
+                    });
+                if !linked_unchanged
+                    && let Err(error) =
+                        validate_file_hash_with_boundary(&destination, expected, boundary)
+                {
+                    let _ = fs::remove_file(&destination);
+                    return Err(error);
+                }
+                return if sync_each {
+                    sync_directory(staging_directory)
+                } else {
+                    Ok(())
+                };
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return if sync_each {
+                    sync_existing_object_with_boundary(&destination, expected, boundary)
+                } else {
+                    validate_file_hash_with_boundary(&destination, expected, boundary)
+                };
+            }
+            Err(error) if is_hard_link_fallback_error(&error) => {
+                // Fall back to authenticated sparse copy across filesystems or
+                // on filesystems where hard links are unavailable.
+            }
+            Err(error) => {
+                return Err(store_error(format!(
+                    "publish checkpoint object {}: {error}",
+                    expected.to_hex()
+                )));
+            }
+        }
+    }
+
     let mut staging = tempfile::Builder::new()
         .prefix(".object-")
         .tempfile_in(staging_directory)
@@ -355,32 +479,50 @@ pub(super) fn persist_chunked_artifact_with_boundary(
         }
         ProductionCheckpointArtifactSource::RetainedChunkStore(lease) => {
             let source = &lease.directory;
+            let before = snapshot_retained_objects(source, manifest, boundary)?;
             validate_artifact_manifest_with_scheduler_boundary(source, manifest, boundary)?;
+            let after = snapshot_retained_objects(source, manifest, boundary)?;
+            if before != after {
+                return Err(store_error(
+                    "checkpoint objects changed while validating staged source",
+                ));
+            }
             for chunk in artifact_object_identities(manifest) {
                 boundary()?;
                 let source_path = object_path(source, chunk);
                 let destination = object_path(directory, chunk);
                 if source_path != destination && !destination.exists() {
-                    persist_file_object_deferred_sync_with_boundary(
+                    persist_file_object_with_verified_source_and_boundary(
                         directory,
                         chunk,
                         &source_path,
+                        before.get(&chunk),
+                        deferred_durability_mode(),
                         boundary,
                     )?;
                 }
             }
         }
         ProductionCheckpointArtifactSource::ChunkStore(source) => {
+            let before = snapshot_retained_objects(source, manifest, boundary)?;
             validate_artifact_manifest_with_scheduler_boundary(source, manifest, boundary)?;
+            let after = snapshot_retained_objects(source, manifest, boundary)?;
+            if before != after {
+                return Err(store_error(
+                    "checkpoint objects changed while validating staged source",
+                ));
+            }
             for chunk in artifact_object_identities(manifest) {
                 boundary()?;
                 let source_path = object_path(source, chunk);
                 let destination = object_path(directory, chunk);
                 if source_path != destination && !destination.exists() {
-                    persist_file_object_deferred_sync_with_boundary(
+                    persist_file_object_with_verified_source_and_boundary(
                         directory,
                         chunk,
                         &source_path,
+                        before.get(&chunk),
+                        deferred_durability_mode(),
                         boundary,
                     )?;
                 }
@@ -414,10 +556,11 @@ pub(super) fn persist_chunked_artifact_with_boundary(
                         "checkpoint artifact chunk changed before persistence",
                     ));
                 }
-                persist_object_deferred_sync_with_boundary(
+                persist_object_with_durability_and_boundary(
                     directory,
                     *expected,
                     &buffer[..filled],
+                    deferred_durability_mode(),
                     boundary,
                 )?;
             }

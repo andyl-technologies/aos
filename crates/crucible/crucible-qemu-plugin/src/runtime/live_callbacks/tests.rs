@@ -1563,5 +1563,52 @@ fn live_state_rejects_bad_init_and_regressing_or_excess_progress() {
     ));
 }
 
+#[test]
+fn max_advance_deduplicates_sim_tick_observed_after_fault_pump() {
+    thread_local! {
+        static COUNTED_SIM_TICK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    extern "C" fn counting_sim_tick_observed() -> i64 {
+        COUNTED_SIM_TICK_CALLS.with(|calls| calls.set(calls.get() + 1));
+        TEST_SIM_TICK.get()
+    }
+
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 600, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut state = test_live_state_with_fault_commands(
+        52,
+        1,
+        0,
+        &slot,
+        Box::new(TestFaultCommandBridge::empty()),
+    )
+    .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    state.sim_tick_observed = Some(counting_sim_tick_observed);
+    TEST_ICOUNT_RAW.set(10);
+    TEST_SIM_TICK.set(500);
+
+    // TestFaultCommandBridge::pump_with_offset_reader invokes offset_reader
+    // twice; neither pump_fault_commands nor max_advance_icount should issue
+    // extra sim_tick_observed() FFI reads afterward.
+    COUNTED_SIM_TICK_CALLS.with(|calls| calls.set(0));
+    assert_eq!(state.max_advance_icount(), Ok(12));
+    assert_eq!(COUNTED_SIM_TICK_CALLS.with(std::cell::Cell::get), 2);
+
+    // When an outer pump is already active, max_advance_icount reads
+    // sim_tick_observed() exactly once via the lock-free re-entry fast path.
+    COUNTED_SIM_TICK_CALLS.with(|calls| calls.set(0));
+    state
+        .fault_command_pump_active
+        .store(true, Ordering::Release);
+    assert_eq!(state.max_advance_icount(), Ok(12));
+    state
+        .fault_command_pump_active
+        .store(false, Ordering::Release);
+    assert_eq!(COUNTED_SIM_TICK_CALLS.with(std::cell::Cell::get), 1);
+}
+
 mod registration_stubs;
 use registration_stubs::*;

@@ -68,15 +68,18 @@ impl LiveVcpuTimeCallbackState {
         if let Some(raw_icount_at_request) = self.pending_idle_advance_clamp(raw_icount)? {
             return Ok(raw_icount_at_request);
         }
-        let _fault_pump_drained = self.pump_fault_commands(raw_icount)?;
+        let (_fault_pump_drained, observed_time) =
+            self.pump_fault_commands_observing_logical_icount(raw_icount)?;
         let (ceiling, _) =
             PluginShmemOrdering::load_scheduler_advance(self.slot.get()).map_err(|source| {
                 LiveVcpuTimeCallbackError::IdleHotLoop {
                     source: IdleHotLoopError::AdvanceStopCondition { source },
                 }
             })?;
-        let current_icount = self.logical_icount_for_raw(raw_icount)?;
-        let offset = self.logical_icount_offset.load(Ordering::Acquire);
+        let (current_icount, offset) = match observed_time {
+            Some(observed) => observed,
+            None => self.logical_icount_and_offset_for_raw(raw_icount)?,
+        };
         if current_icount > ceiling {
             return Err(LiveVcpuTimeCallbackError::IcountBeyondCeiling {
                 current_icount,

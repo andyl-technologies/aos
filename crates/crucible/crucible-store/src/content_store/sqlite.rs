@@ -33,7 +33,7 @@ const METADATA_DOMAIN: &[u8] = b"crucible.content-store.sqlite-metadata.v1";
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_BATCH_OBJECTS: usize = 64;
 const MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
-const READ_STATEMENT_CACHE_CAPACITY: usize = 2;
+const READ_STATEMENT_CACHE_CAPACITY: usize = 3;
 
 /// SQLite-backed durable immutable object leaf.
 ///
@@ -158,8 +158,10 @@ impl SqliteBlobBackend {
         )
         .map_err(|source| database_error("open-sqlite-blob-reader", source))?;
         heap_policy.configure_connection(&read_connection)?;
-        // Retain only the two read query plans. Every execution still reads
-        // current rows and authenticates their bytes; no object data is cached.
+        // Retain only the three read query plans (inline full read, length
+        // lookup for ranged reads, and chunked streaming read). Every execution
+        // still reads current rows and authenticates their bytes; no object
+        // data is cached.
         read_connection.set_prepared_statement_cache_capacity(READ_STATEMENT_CACHE_CAPACITY);
 
         Ok(Self {
@@ -218,22 +220,56 @@ impl SqliteBlobBackend {
         &self,
         id: ContentId,
         range: Option<ByteRange>,
-    ) -> Result<BlobHandle, StoreError> {
+    ) -> Result<(BlobHandle, bool), StoreError> {
         let connection = self
             .read_connection
             .lock()
             .map_err(|_| StoreError::Poisoned {
                 operation: "lock-sqlite-blob-reader",
             })?;
-        let mut statement = connection
-            .prepare_cached("SELECT length(body) FROM objects WHERE id = ?1")
-            .map_err(|source| database_error("read-sqlite-blob-length", source))?;
-        let length: Option<i64> = statement
-            .query_row([id.encode()], |row| row.get(0))
-            .optional()
-            .map_err(|source| database_error("read-sqlite-blob-length", source))?;
-        let length = length.ok_or(StoreError::NotFound { id })?;
-        let logical_length = u64::try_from(length).map_err(|_| StoreError::Corrupt { id })?;
+
+        // Fetch length and inline body in a single query for whole-object reads
+        // up to 256 KiB, avoiding a second lock acquisition and SQL round-trip
+        // on the hot path while preserving bounded streaming for larger blobs.
+        let (logical_length, inline_body) = if range.is_none() {
+            let mut statement = connection
+                .prepare_cached(
+                    "SELECT length(body), CASE WHEN length(body) <= 262144 THEN body ELSE NULL END \
+                     FROM objects WHERE id = ?1",
+                )
+                .map_err(|source| database_error("read-sqlite-blob-inline", source))?;
+            let row: Option<(i64, Option<Vec<u8>>)> = statement
+                .query_row([id.encode()], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(|source| database_error("read-sqlite-blob-inline", source))?;
+            let (length, body) = row.ok_or(StoreError::NotFound { id })?;
+            let logical_length = u64::try_from(length).map_err(|_| StoreError::Corrupt { id })?;
+            (logical_length, body)
+        } else {
+            let mut statement = connection
+                .prepare_cached("SELECT length(body) FROM objects WHERE id = ?1")
+                .map_err(|source| database_error("read-sqlite-blob-length", source))?;
+            let length: Option<i64> = statement
+                .query_row([id.encode()], |row| row.get(0))
+                .optional()
+                .map_err(|source| database_error("read-sqlite-blob-length", source))?;
+            let length = length.ok_or(StoreError::NotFound { id })?;
+            let logical_length = u64::try_from(length).map_err(|_| StoreError::Corrupt { id })?;
+            (logical_length, None)
+        };
+        drop(connection);
+
+        if let Some(bytes) = inline_body {
+            if bytes.len() as u64 != logical_length {
+                return Err(StoreError::Corrupt { id });
+            }
+            validate_bytes(id, &bytes)?;
+            return Ok((
+                BlobHandle::from_authenticated_bytes(id, Arc::from(bytes)),
+                true,
+            ));
+        }
+
         let range = range.unwrap_or(ByteRange {
             offset: 0,
             length: logical_length,
@@ -246,11 +282,12 @@ impl SqliteBlobBackend {
             logical_length,
             range,
         });
-        if range.offset == 0 && range.length == logical_length {
-            Ok(BlobHandle::authenticated(id, source))
+        let handle = if range.offset == 0 && range.length == logical_length {
+            BlobHandle::authenticated(id, source)
         } else {
-            Ok(BlobHandle::integrity_checked(id, source))
-        }
+            BlobHandle::integrity_checked(id, source)
+        };
+        Ok((handle, false))
     }
 }
 
@@ -314,8 +351,10 @@ impl ImmutableBlobBackend for SqliteBlobBackend {
 
     fn contains(&self, id: ContentId) -> Result<bool, StoreError> {
         match self.read_handle(id, None) {
-            Ok(handle) => {
-                validate_source(id, &handle)?;
+            Ok((handle, already_authenticated)) => {
+                if !already_authenticated {
+                    validate_source(id, &handle)?;
+                }
                 Ok(true)
             }
             Err(StoreError::NotFound { .. }) => Ok(false),
@@ -324,7 +363,7 @@ impl ImmutableBlobBackend for SqliteBlobBackend {
     }
 
     fn read(&self, id: ContentId, range: Option<ByteRange>) -> Result<BlobHandle, StoreError> {
-        self.read_handle(id, range)
+        self.read_handle(id, range).map(|(handle, _)| handle)
     }
 
     fn put_if_absent(&self, id: ContentId, source: &BlobHandle) -> Result<PutReceipt, StoreError> {
@@ -1541,5 +1580,93 @@ mod tests {
         assert!(after_live_database_bytes < seeded_database_bytes / 2);
         assert_eq!(after_live_wal_bytes, 0);
         assert_eq!(after_cold_database_bytes, after_live_database_bytes);
+    }
+
+    #[test]
+    fn single_query_inline_and_streaming_threshold_reads_authenticate_identically() {
+        let root = tempfile::tempdir().expect("temporary database root");
+        let backend = SqliteBlobBackend::open("sqlite-inline", root.path()).expect("open database");
+
+        let empty_bytes: Vec<u8> = Vec::new();
+        let boundary_bytes = vec![0xA5_u8; 262_144];
+        let streaming_bytes = vec![0x5A_u8; 262_145];
+
+        let empty_id = ContentId::for_bytes(ObjectKind::Trace, 1, &empty_bytes);
+        let boundary_id = ContentId::for_bytes(ObjectKind::Trace, 1, &boundary_bytes);
+        let streaming_id = ContentId::for_bytes(ObjectKind::Trace, 1, &streaming_bytes);
+
+        for (id, bytes) in [
+            (empty_id, &empty_bytes),
+            (boundary_id, &boundary_bytes),
+            (streaming_id, &streaming_bytes),
+        ] {
+            backend
+                .put_if_absent(id, &BlobHandle::from_bytes(bytes.clone()))
+                .expect("put object");
+            assert!(backend.contains(id).expect("contains authentic"));
+            assert_eq!(
+                backend
+                    .read(id, None)
+                    .expect("read whole")
+                    .read_all(300_000)
+                    .expect("read all"),
+                *bytes
+            );
+        }
+
+        // Range read on boundary object uses ranged streaming path cleanly.
+        assert_eq!(
+            backend
+                .read(
+                    boundary_id,
+                    Some(ByteRange {
+                        offset: 100,
+                        length: 32,
+                    }),
+                )
+                .expect("range read")
+                .read_all(32)
+                .expect("range bytes"),
+            &boundary_bytes[100..132]
+        );
+
+        // Corrupt both an inline object and a streaming object and verify both fail closed.
+        let fault = Connection::open(root.path().join(DATABASE_FILE)).expect("open fault writer");
+        let mut corrupt_boundary = boundary_bytes.clone();
+        corrupt_boundary[1234] ^= 0x01;
+        fault
+            .execute(
+                "UPDATE objects SET body = ?1 WHERE id = ?2",
+                params![corrupt_boundary, boundary_id.encode()],
+            )
+            .expect("corrupt boundary object");
+        let mut corrupt_streaming = streaming_bytes.clone();
+        corrupt_streaming[200_000] ^= 0x01;
+        fault
+            .execute(
+                "UPDATE objects SET body = ?1 WHERE id = ?2",
+                params![corrupt_streaming, streaming_id.encode()],
+            )
+            .expect("corrupt streaming object");
+        drop(fault);
+
+        assert!(matches!(
+            backend.read(boundary_id, None),
+            Err(StoreError::Corrupt { id }) if id == boundary_id
+        ));
+        assert!(matches!(
+            backend.contains(boundary_id),
+            Err(StoreError::Corrupt { id }) if id == boundary_id
+        ));
+        assert!(matches!(
+            backend
+                .read(streaming_id, None)
+                .and_then(|handle| handle.read_all(300_000)),
+            Err(StoreError::Corrupt { id }) if id == streaming_id
+        ));
+        assert!(matches!(
+            backend.contains(streaming_id),
+            Err(StoreError::Corrupt { id }) if id == streaming_id
+        ));
     }
 }

@@ -383,9 +383,9 @@ impl<G: QemuAttemptProcessResourceGuard> GuardedReplayPhysicalNode
         ceiling: Icount,
     ) -> Result<ReplayPhysicalAdvance<Self::Observation>, QemuVmRealizationError> {
         self.guard.check_operational_boundary()?;
-        // Each call consumes one operational quantum. A longer parked ceiling
-        // authorizes no guest work before its observed wake deadline; runnable
-        // calls retain the original short ceiling and TX-drain cadence.
+        // Each call consumes one operational quantum. QEMU pauses early on
+        // guest TX output, selectable requests, and idle deadlines, while
+        // parked ceilings clip to the observed wake deadline.
         self.guard.charge_execution_quantum()?;
         let result = self
             .executor
