@@ -26,7 +26,7 @@ The SPA is built separately from the native workspace (Rust to wasm through
 
 The generator writes this tree under its output directory. Every file here is
 mutable (none is hash-named), so it is uploaded with the low-TTL class of the
-static-origin upload; see [`http-layout.md`](http-layout.md) §6.
+static-origin upload; see [`http-layout.md`](http-layout.md).
 
 ```text
 index.html                 registry home: packages table, channels, trust note

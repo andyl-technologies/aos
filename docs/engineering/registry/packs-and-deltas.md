@@ -79,7 +79,7 @@ Every **major or minor** release — any version whose patch component is `0`
 Patch releases (`X.Y.Z`, `Z>0`) deliberately ship **no full pack**; a stock
 client reconstructs them from the minor-base full pack plus the patch's new loose
 objects (from the central root `/objects/`, see
-[§6](#6-graceful-degradation-for-stock-git)).
+[graceful degradation for stock git](#6-graceful-degradation-for-stock-git)).
 
 ---
 
@@ -102,7 +102,7 @@ introduced **between** the base release commit and this release commit.
 
 ### 3.1 Why this exact shape
 
-Each rule pairs with a client retention guarantee (see [§5](#5-client-retention))
+Each rule pairs with a client retention guarantee (see [client retention](#5-client-retention))
 so a usable base is **always** present locally:
 
 - A client on the **current major** can land on any new major in one delta
@@ -143,9 +143,9 @@ mechanisms, cheapest first (`resolve_objects`,
 `crates/registry/aos-registry-client/src/registry/fetch.rs`):
 
 1. **Retained-base delta.** For each delta base the graph guarantees at `T`
-   ([§3](#3-the-guaranteed-delta-graph)), in order, use the first
+   ([the guaranteed delta graph](#3-the-guaranteed-delta-graph)), in order, use the first
    `delta-<B>.pack.zst` published *at T* whose base `B` the client **retains**
-   (per [§5](#5-client-retention)). One fetch, completed and indexed locally
+   (per [client retention](#5-client-retention)). One fetch, completed and indexed locally
    against the retained base. This is the common case.
 2. **Anchor full pack.** Otherwise fetch the self-contained
    `pack-<sha256>.pack` of `T`'s `X.Y.0` anchor. When `T` is a patch release,
@@ -227,7 +227,7 @@ Alternates serve **pack discovery** (where each release's `objects/pack/`
 lives) and the **release index** (the enumerable list of releases). Object
 completeness is the root `/objects/` store's job. The path depth, host
 independence, and HTTP/local-FS behavior of the file are described in
-[http-layout.md](http-layout.md) §4.3.
+[http-layout.md](http-layout.md).
 
 ---
 
@@ -335,8 +335,8 @@ the whole delta-encoded stream.
   beating zlib-9 because it operates over the full stream with a large window
   instead of zlib's per-object DEFLATE.
 
-The origin serves `.pack.zst`; the client decompresses it before indexing
-(§8.3). The intermediate `.pack` is always valid git. The static origin serves
+The origin serves `.pack.zst`; the client decompresses it before indexing.
+The intermediate `.pack` is always valid git. The static origin serves
 the compressed thin-delta transport form; clients that cannot handle it fall back
 to a full pack or the loose-object floor.
 
@@ -360,13 +360,13 @@ deltas; full packs are libgit2-generated plain `.pack` files.
 ```
 PRODUCER (pays once, expensively)              CONSUMER (cheap, every host)
 ┌──────────────────────────────────┐          ┌────────────────────────────────────┐
-│ commit metadata tree             │          │ resolve C → T (§4)                  │
+│ commit metadata tree             │          │ resolve C → T                       │
 │ tag + sign release (semver)      │          │  prefer retained-base delta         │
 │ libgit2 full pack + .idx         │   HTTP   │  else anchor full pack (+1 delta)   │
 │ thinpack delta + zstd            │  ──────▶ │  else loose from root /objects/     │
 │                                  │   .pack  │ fetch .pack.zst                     │
 │                                  │   .zst   │  decompress, local pack indexing    │
-│ zstd --ultra -22 the .pack       │          │ retain X.0.0 / X.Y.0 / X.Y.Z (§5)   │
+│ zstd --ultra -22 the .pack       │          │ retain X.0.0 / X.Y.0 / X.Y.Z        │
 │ write info/packs + info/alternates│          │ verify signed tag chain (separate)  │
 └──────────────────────────────────┘          └────────────────────────────────────┘
 ```

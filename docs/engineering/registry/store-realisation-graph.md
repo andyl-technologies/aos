@@ -4,8 +4,8 @@ A registry release authenticates package metadata through its signed tag,
 commit, and tree. The `store/` realisation graph extends that authentication
 from the *shape* of every closure to the exact *bytes* of every closure
 member, so the binary cache that serves NARs is only a transport. The
-on-disk format is summarized in [`repository-layout.md`](repository-layout.md)
-§5; this page explains why it is shaped the way it is and how producer and
+on-disk format is summarized in [`repository-layout.md`](repository-layout.md);
+this page explains why it is shaped the way it is and how producer and
 consumer use it.
 
 ## Why input-addressed hashes are not enough
