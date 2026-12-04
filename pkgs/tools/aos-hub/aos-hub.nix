@@ -26,6 +26,7 @@
   protobuf,
   sqlite,
   zlib,
+  zstd,
   aos-hub-console-dist,
   service-management,
   aos-filesystem-provider,
@@ -173,7 +174,7 @@
     cargoRoot = "crates";
     cargoFlags = "-p aos-hub-native --features postgres --bin aos-hub --bin aos-hub-egress --bin aos-hub-authority --bin aos-hub-authority-bootstrap --bin aos-hub-direct-review --bin aos-hub-provider-conformance";
     buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf aos-hub-console-dist];
-    runtimeDeps = [openssl sqlite libssh2 zlib];
+    runtimeDeps = [openssl sqlite libssh2 zlib zstd];
   };
   nativeSource =
     (aosWorkspaceSliceFor {
@@ -190,7 +191,7 @@ in
       packageLabel = "//crates/hub/aos-hub-native:postgres_package";
       packageName = "aos-hub-native";
       hubConsoleDist = aos-hub-console-dist;
-      runtimeDeps = [openssl sqlite libssh2 zlib];
+      runtimeDeps = [openssl sqlite libssh2 zlib zstd];
       module = ./_aos-hub;
       moduleDeps = [service-management aos-filesystem-provider];
       passthru = {
@@ -214,7 +215,7 @@ in
 
       buildDeps = [buildPerl buildPkgConfig openssl sqlite buildProtobuf];
       # libgit2 still links zlib for compressed Git objects.
-      runtimeDeps = [openssl sqlite libssh2 zlib];
+      runtimeDeps = [openssl sqlite libssh2 zlib zstd];
 
       module = ./_aos-hub;
       moduleDeps = [service-management aos-filesystem-provider];
