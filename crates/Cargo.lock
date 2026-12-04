@@ -8049,6 +8049,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-cache-core"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "terrane-format",
+ "terrane-mount",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "terrane-cached"
 version = "0.1.0"
 dependencies = [
@@ -8088,6 +8098,7 @@ dependencies = [
  "serde",
  "serde_json",
  "terrane-authz",
+ "terrane-cache-core",
  "terrane-cbor",
  "terrane-core",
  "terrane-format",
@@ -8096,9 +8107,11 @@ dependencies = [
  "terrane-host-model",
  "terrane-index",
  "terrane-mount",
+ "terrane-nar",
  "terrane-pack",
  "terrane-publish",
  "terrane-store",
+ "terrane-surfaces",
  "terrane-tiers",
  "terrane-trust",
  "terrane-wire",
@@ -8226,6 +8239,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-nar"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "terrane-pack"
 version = "0.1.0"
 dependencies = [
@@ -8295,6 +8316,25 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "terrane-surfaces"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "lzma-rs",
+ "prost",
+ "serde",
+ "serde_json",
+ "terrane-authz",
+ "terrane-cache-core",
+ "terrane-core",
+ "terrane-format",
+ "terrane-nar",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "zstd",
 ]
 
 [[package]]

@@ -110,6 +110,7 @@ members = [
     "sandbox/aos-sandbox-core",
 
     "terrane/terrane-authz",
+    "terrane/terrane-cache-core",
     "terrane/terrane-cached",
     "terrane/terrane-cbor",
     "terrane/terrane-conformance",
@@ -122,10 +123,12 @@ members = [
     "terrane/terrane-host-model",
     "terrane/terrane-index",
     "terrane/terrane-mount",
+    "terrane/terrane-nar",
     "terrane/terrane-pack",
     "terrane/terrane-publish",
     "terrane/terrane-seal",
     "terrane/terrane-store",
+    "terrane/terrane-surfaces",
     "terrane/terrane-tiers",
     "terrane/terrane-trust",
     "terrane/terrane-wire",
@@ -361,6 +364,7 @@ crucible-control-server = { path = "crucible/crucible-control-server" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
 aos-sandbox = { path = "sandbox/aos-sandbox" }
 terrane-authz = { path = "terrane/terrane-authz" }
+terrane-cache-core = { path = "terrane/terrane-cache-core" }
 terrane-cached = { path = "terrane/terrane-cached" }
 terrane-cbor = { path = "terrane/terrane-cbor" }
 terrane-conformance = { path = "terrane/terrane-conformance" }
@@ -373,10 +377,12 @@ terrane-host-ipc = { path = "terrane/terrane-host-ipc" }
 terrane-host-model = { path = "terrane/terrane-host-model" }
 terrane-index = { path = "terrane/terrane-index" }
 terrane-mount = { path = "terrane/terrane-mount" }
+terrane-nar = { path = "terrane/terrane-nar" }
 terrane-pack = { path = "terrane/terrane-pack", default-features = false }
 terrane-publish = { path = "terrane/terrane-publish" }
 terrane-seal = { path = "terrane/terrane-seal" }
 terrane-store = { path = "terrane/terrane-store" }
+terrane-surfaces = { path = "terrane/terrane-surfaces" }
 terrane-tiers = { path = "terrane/terrane-tiers" }
 terrane-trust = { path = "terrane/terrane-trust" }
 terrane-wire = { path = "terrane/terrane-wire" }
