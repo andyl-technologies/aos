@@ -1,10 +1,9 @@
 {"staging": [],
  "sealed":
  [{"verity": true,
-   "mode": "400",
+   "mode": "440",
    "inode": 10,
-   "id":
-   "blake3:ef4e167f8bfa7b7a45e6d9a6e43db8884e6f319ca234e6fb0c139be1cd33678a",
+   "id": "e8d65b40ccb9964f51f3de7ef0a8bda8e834724bb927b69b641b034e4f876a66",
    "durable": true,
    "content": "abc"}],
  "results":

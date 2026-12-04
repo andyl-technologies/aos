@@ -71,10 +71,30 @@ inductive Node where
   | dir (entries : List (Bytes × Node))
 
 /-- A valid entry name: 1 to 255 bytes, no `/`, no NUL, and neither `.` nor
-`..`. A name is therefore exactly one path component. -/
+`..`. A name is therefore exactly one path component. Filesystem tree entries
+may hold arbitrary POSIX bytes; protocol-level names (domains, refs, tokens,
+and leases) additionally satisfy `validUtf8`. -/
 def validName (name : Bytes) : Bool :=
   0 < name.length && name.length ≤ 255 && !name.contains 0x2F && !name.contains 0x00 &&
     name != [0x2E] && name != [0x2E, 0x2E]
+
+/-- Whether a byte string is valid UTF-8. Every protocol text field encoded in
+CBOR major type 3 (domains, refs, token subjects, lease holders, commit author
+and message) satisfies this predicate so every encoded object is valid
+RFC 8949 CBOR. -/
+def validUtf8 (bytes : Bytes) : Bool :=
+  (String.fromUTF8? ⟨bytes.toArray⟩).isSome
+
+/-- A valid protocol-level path component: a valid entry name whose bytes are
+valid UTF-8 with no ASCII control characters (`< 0x20` or `0x7F`). -/
+def validUtf8Name (name : Bytes) : Bool :=
+  validName name && validUtf8 name && name.all fun b => 0x20 ≤ b && b != 0x7F
+
+/-- Every valid protocol-level name is a valid entry name. -/
+theorem validName_of_validUtf8Name {name : Bytes} (h : validUtf8Name name = true) :
+    validName name = true := by
+  simp only [validUtf8Name, Bool.and_eq_true] at h
+  exact h.1.1
 
 /-- A path: entry names from the root down. The empty path is the root. -/
 abbrev Path := List Bytes

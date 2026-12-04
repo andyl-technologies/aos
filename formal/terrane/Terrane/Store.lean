@@ -38,13 +38,16 @@ class. One key, `PROBE`, belongs to no class: only the startup probe touches
 it.
 
 **Startup probe.** Some stores accept conditional writes and ignore the
-condition. Before a program opens a store for writing it runs `probe` on the
-`PROBE` key (`probeStore`): create it, create it again (must be
-refused), read it back, swap with a wrong tag (must be refused), swap with
-the right tag, swap again with the now stale tag (must be refused), delete
-it. Every answer must be the one `Bucket.apply` gives. A store that passes is
-opened `readWrite`; any other answer opens it `readOnly`, and a read-only
-store is only ever sent GET (`readOnly_only_reads`).
+condition. Before a program opens a store for writing it runs `probe` on a
+fresh per-invocation `PROBE/<nonce>` key (`probeStore`) with two distinct
+values `a ≠ b` (so content-hashed ETags such as S3 MD5 differ across the
+swap): create it, if `taken` fail immediately without deleting, otherwise
+create it again (must be refused), read it back, swap with a wrong tag (must
+be refused), swap with the right tag (producing a new tag `u ≠ t`), swap
+again with the now stale tag (must be refused), read it back, and delete our
+own key. Every answer must be the one `Bucket.apply` gives. A store that
+passes is opened `readWrite`; any other answer opens it `readOnly`, and a
+read-only store is only ever sent GET (`readOnly_only_reads`).
 
 **Packs.** Objects are stored many to a pack. A `Pack` here is what its index
 says: an identifier, the objects it holds, the store's modification time, and
@@ -77,12 +80,15 @@ commit its tree and parents, a node its children, a manifest its chunks).
 * `closure?_spec`: an answer of `closure?` is exactly the reachable set.
 * `create_once`: create-if-absent never replaces an existing entry.
 * `swap_excludes`: after a successful swap the same tag is refused.
+* `swap_preserves_created`: compare-and-swap keeps the entry's creation time.
 * `immutable_stable`: an entry of an `immutable` or `tombstone` key keeps its value.
 * `swap_persists`: a `swap` key that exists keeps existing.
-* `probe_faithful`: a bucket that implements the primitives passes the probe.
+* `probe_faithful`: a bucket that implements the primitives passes the probe for distinct `a ≠ b`.
+* `probe_requires_distinct`: passing identical values fails the probe without touching the store.
+* `probe_taken_preserves`: when the probe key is already taken, the probe never deletes it.
 * `probe_rejects_unconditional`: a bucket that ignores conditions fails it.
 * `readOnly_only_reads`: a read-only store is never changed.
-* `probeStore_clean`: the probe changes no key but `PROBE`, and leaves `PROBE` absent.
+* `probeStore_clean`: the probe leaves every key in the bucket unchanged, whether or not the probe key was vacant.
 * `Resolvable.readable`: what `has` reports can be read.
 * `Content.has_iff`: `has` answers resolvability.
 * `Content.put_idempotent`: storing the same bytes twice equals storing them once.
@@ -218,7 +224,11 @@ structure Entry (ν : Type) where
   value : ν
   /-- The entity tag. A swap names the tag it expects. -/
   tag : Nat
-  /-- The store's own clock when the entry was written. -/
+  /-- The store's own clock when the key was created. Preserved across
+  compare-and-swap updates so active keys keep their creation time for
+  `Listing`. -/
+  created : Nat
+  /-- The store's own clock when the entry was last written. -/
   modified : Nat
 
 /-- A bucket. -/
@@ -268,10 +278,13 @@ section Apply
 
 variable [DecidableEq κ]
 
-/-- The bucket after an unconditional write of `value` under `key`. -/
+/-- The bucket after an unconditional write of `value` under `key`. Preserves
+`created` when overwriting an existing entry; sets `created := b.now` when
+creating a new key. -/
 def Bucket.write (b : Bucket κ ν) (key : κ) (value : ν) : Bucket κ ν :=
+  let created := ((b.entries key).map Entry.created).getD b.now
   { b with
-    entries := fun k => if k = key then some ⟨value, b.nextTag, b.now⟩ else b.entries k
+    entries := fun k => if k = key then some ⟨value, b.nextTag, created, b.now⟩ else b.entries k
     nextTag := b.nextTag + 1 }
 
 /-- What each request answers and does. This is the behavior Terrane
@@ -350,6 +363,17 @@ theorem swap_excludes {b b' : Bucket κ ν} {key : κ} {tag tag' : Nat} {value :
       simp [Bucket.apply, Bucket.write, stale]
     · cases first
   · cases first
+
+/-- A successful swap preserves the entry's creation time. -/
+theorem swap_preserves_created {b b' : Bucket κ ν} {key : κ} {tag tag' : Nat} {value : ν}
+    {e : Entry ν} (before : b.entries key = some e)
+    (swapped : b.apply (.swap key tag value) = (.swapped tag', b')) :
+    ∃ e', b'.entries key = some e' ∧ e'.created = e.created := by
+  simp only [Bucket.apply, before] at swapped
+  split at swapped
+  · cases swapped
+    exact ⟨⟨value, b.nextTag, e.created, b.now⟩, by simp [Bucket.write, before], rfl⟩
+  · cases swapped
 
 end Apply
 
@@ -433,11 +457,14 @@ theorem swap_persists {b : Bucket κ ν} {cls : κ → KeyClass} {request : Requ
 
 end Classes
 
-/-- A LIST answer under a listing lag: it holds every key whose entry is at
-least `lag` old. It may hold or omit anything younger. A caller that needs a
-key it cannot wait for reads the key directly. -/
+/-- A LIST answer under a listing lag: it holds every key whose entry was
+created at least `lag` ago (matching `Collect.Complete`, which checks
+`x.created + listLag ≤ now`). Updating an existing key by compare-and-swap
+preserves `created`, so active refs never vanish from LIST. It may hold or
+omit anything younger. A caller that needs a key it cannot wait for reads the
+key directly. -/
 def Listing (b : Bucket κ ν) (lag : Nat) (keys : List κ) : Prop :=
-  ∀ k e, b.entries k = some e → e.modified + lag ≤ b.now → k ∈ keys
+  ∀ k e, b.entries k = some e → e.created + lag ≤ b.now → k ∈ keys
 
 /-! ## The startup probe -/
 
@@ -460,36 +487,45 @@ section Probe
 variable {σ : Type} [DecidableEq ν]
 
 /-- Sends the probe's requests to a store through `run` and compares each
-answer with the one the primitives require. `key` is a key of the probe's own
-that nothing else uses; `a` and `b` are any two values. The store passes only
-if all seven answers are right:
+answer with the one the primitives require. `key` is a per-invocation key of
+the probe's own (`PROBE/<nonce>`) that nothing else uses; `a` and `b` MUST be
+distinct (`a ≠ b`) so that stores using content hashes (such as S3 MD5 ETags)
+assign a distinct entity tag across the swap. If `a = b`, the probe fails
+immediately without touching the store.
 
-1. create `key` with `a`: `created t`;
+The store passes only if all seven answers are right:
+
+1. create `key` with `a`: `created t` (if `taken` or any other answer, fail
+   immediately and NEVER delete `key`, which may belong to another process);
 2. create `key` with `b`: `taken`;
 3. get `key`: `found a t`;
 4. swap `key` from tag `t + 1` to `b`: `mismatch`;
-5. swap `key` from tag `t` to `b`: `swapped u`;
+5. swap `key` from tag `t` to `b`: `swapped u` with `u ≠ t`;
 6. swap `key` from tag `t` to `a`: `mismatch`;
 7. get `key`: `found b u`.
 
-The probe then deletes `key`, whatever the result. -/
+Only when step 1 succeeded in creating `key` does the probe delete `key` at
+the end. -/
 def probe (run : σ → Request κ ν → Answer ν × σ) (s : σ) (key : κ) (a b : ν) : Bool × σ :=
-  let (r₁, s) := run s (.create key a)
-  let (r₂, s) := run s (.create key b)
-  let (r₃, s) := run s (.get key)
-  match r₁ with
-  | .created t =>
-    let (r₄, s) := run s (.swap key (t + 1) b)
-    let (r₅, s) := run s (.swap key t b)
-    let (r₆, s) := run s (.swap key t a)
-    let (r₇, s) := run s (.get key)
-    let passed :=
-      match r₅ with
-      | .swapped u => r₂ = .taken && r₃ = .found a t && r₄ = .mismatch && r₆ = .mismatch &&
-          r₇ = .found b u
-      | _ => false
-    (passed, (run s (.delete key)).2)
-  | _ => (false, (run s (.delete key)).2)
+  if a = b then (false, s)
+  else
+    let (r₁, s) := run s (.create key a)
+    match r₁ with
+    | .created t =>
+      let (r₂, s) := run s (.create key b)
+      let (r₃, s) := run s (.get key)
+      let (r₄, s) := run s (.swap key (t + 1) b)
+      let (r₅, s) := run s (.swap key t b)
+      let (r₆, s) := run s (.swap key t a)
+      let (r₇, s) := run s (.get key)
+      let passed :=
+        match r₅ with
+        | .swapped u =>
+          u != t && r₂ = .taken && r₃ = .found a t && r₄ = .mismatch && r₆ = .mismatch &&
+            r₇ = .found b u
+        | _ => false
+      (passed, (run s (.delete key)).2)
+    | _ => (false, s)
 
 /-- The mode a probe result opens the store in. -/
 def openMode (passed : Bool) : Mode :=
@@ -497,16 +533,35 @@ def openMode (passed : Bool) : Mode :=
 
 variable [DecidableEq κ]
 
-/-- A store that implements the primitives passes the probe. -/
-theorem probe_faithful (bucket : Bucket κ ν) (key : κ) (a b : ν)
+/-- A store that implements the primitives passes the probe when `a ≠ b` and
+the probe key is unused. -/
+theorem probe_faithful (bucket : Bucket κ ν) (key : κ) (a b : ν) (distinct : a ≠ b)
     (unused : bucket.entries key = none) : (probe Bucket.apply bucket key a b).1 = true := by
-  simp [probe, Bucket.apply, Bucket.write, unused]
+  simp [probe, distinct, Bucket.apply, Bucket.write, unused]
+
+omit [DecidableEq κ] in
+/-- Passing identical values `a = b` fails the probe immediately without
+touching the store (preventing identical MD5 ETag false-failures on S3). -/
+theorem probe_requires_distinct (run : σ → Request κ ν → Answer ν × σ) (s : σ) (key : κ) (a : ν) :
+    probe run s key a a = (false, s) := by
+  simp [probe]
+
+/-- When the probe key already exists (`create` returns `taken`), the probe
+fails without deleting the key or mutating the bucket. -/
+theorem probe_taken_preserves (bucket : Bucket κ ν) (key : κ) (a b : ν) {e : Entry ν}
+    (existing : bucket.entries key = some e) :
+    probe Bucket.apply bucket key a b = (false, bucket) := by
+  by_cases same : a = b
+  · simp [probe, same]
+  · simp [probe, same, Bucket.apply, existing]
 
 /-- A store that ignores the condition of a conditional write fails the
 probe and is opened read-only. -/
 theorem probe_rejects_unconditional (bucket : Bucket κ ν) (key : κ) (a b : ν) :
     openMode (probe Bucket.applyUnconditional bucket key a b).1 = .readOnly := by
-  simp [probe, openMode, Bucket.applyUnconditional, Bucket.apply, Bucket.write]
+  by_cases same : a = b
+  · simp [probe, openMode, same]
+  · simp [probe, openMode, same, Bucket.applyUnconditional, Bucket.apply, Bucket.write]
 
 omit [DecidableEq ν] in
 /-- A store opened read-only is never changed: the only request it is sent
@@ -523,15 +578,19 @@ end Probe
 
 /-! ## Keys -/
 
-/-- The keys of a store. `δ` names disclosure domains, `π` packs, and `ρ`
-refs. Their text forms are `STORE`, `PROBE`, `<domain>/packs/<aa>/<id>.pack`,
-`<domain>/packs/<aa>/<id>.idx`, `<domain>/refs/<name>`,
-`<domain>/logs/<name>/<seq>`, `gc/lease`, and `gc/trash/<domain>/<id>`. -/
+/-- The keys of a store. `δ` names disclosure domains, `π` unique
+non-reusable pack upload identifiers (`(id, nonce)`), and `ρ` refs. Their
+text forms (`Terrane.Format.Keys`) are `STORE`, `PROBE/<nonce>`,
+`<domain>/packs/<aa>/<id>-<nonce>.pack`,
+`<domain>/packs/<aa>/<id>-<nonce>.idx`, `<domain>/refs/<name>`,
+`<domain>/logs/<name>/<seq>`, `gc/lease`, and
+`gc/trash/<domain>/<id>-<nonce>`. -/
 inductive Key (δ π ρ : Type) where
   /-- The store descriptor: store identifier and format. -/
   | store
-  /-- The startup probe's key. Absent except while a probe runs. -/
-  | probe
+  /-- A per-invocation startup probe key (`PROBE/<nonce>`). Absent except
+  while that probe runs. -/
+  | probe (nonce : Bytes)
   /-- A pack. -/
   | pack (domain : δ) (id : π)
   /-- A pack's index. -/
@@ -546,30 +605,39 @@ inductive Key (δ π ρ : Type) where
   | trash (domain : δ) (id : π)
   deriving DecidableEq, Repr
 
-/-- The class of each key. `PROBE` has none: the probe sends it every kind of
-request, and nothing else sends it any. -/
+/-- The class of each key. `PROBE/<nonce>` has none: the probe sends it every
+kind of request, and nothing else sends it any. -/
 def Key.cls {δ π ρ : Type} : Key δ π ρ → Option KeyClass
   | .store | .pack _ _ | .index _ _ | .log _ _ _ => some .immutable
   | .ref _ _ | .lease => some .swap
   | .trash _ _ => some .tombstone
-  | .probe => none
+  | .probe _ => none
 
-/-- The startup probe of a store, run on the `PROBE` key. -/
+/-- The startup probe of a store, run on a per-invocation `PROBE/<nonce>` key
+so concurrent startups never collide. -/
 def probeStore {δ π ρ σ : Type} [DecidableEq ν]
-    (run : σ → Request (Key δ π ρ) ν → Answer ν × σ) (s : σ) (a b : ν) : Bool × σ :=
-  probe run s .probe a b
+    (run : σ → Request (Key δ π ρ) ν → Answer ν × σ) (s : σ) (nonce : Bytes) (a b : ν) :
+    Bool × σ :=
+  probe run s (.probe nonce) a b
 
-/-- A probe of a store that implements the primitives changes no key but
-`PROBE`, and leaves `PROBE` absent as it found it. It can run at every
-startup, beside running writers and the collector. -/
+/-- A probe of a store that implements the primitives leaves every key in the
+bucket as it found it — whether `PROBE/<nonce>` was absent (created and
+cleaned up) or already occupied (refused without deleting). It can run at
+every startup, beside concurrent startups, writers, and the collector. -/
 theorem probeStore_clean {δ π ρ : Type} [DecidableEq δ] [DecidableEq π] [DecidableEq ρ]
-    [DecidableEq ν] (bucket : Bucket (Key δ π ρ) ν) (a b : ν)
-    (unused : bucket.entries .probe = none) (key : Key δ π ρ) :
-    (probeStore Bucket.apply bucket a b).2.entries key = bucket.entries key := by
-  by_cases same : key = .probe
-  · subst same
-    simp [probeStore, probe, Bucket.apply, Bucket.write, unused]
-  · simp [probeStore, probe, Bucket.apply, Bucket.write, unused, same]
+    [DecidableEq ν] (bucket : Bucket (Key δ π ρ) ν) (nonce : Bytes) (a b : ν)
+    (key : Key δ π ρ) :
+    (probeStore Bucket.apply bucket nonce a b).2.entries key = bucket.entries key := by
+  by_cases eq : a = b
+  · simp [probeStore, probe, eq]
+  · cases existing : bucket.entries (.probe nonce) with
+    | some e =>
+      simp [probeStore, probe_taken_preserves bucket (.probe nonce) a b existing]
+    | none =>
+      by_cases same : key = .probe nonce
+      · subst same
+        simp [probeStore, probe, eq, Bucket.apply, Bucket.write, existing]
+      · simp [probeStore, probe, eq, Bucket.apply, Bucket.write, existing, same]
 
 /-! ## Packs -/
 
@@ -581,7 +649,9 @@ structure Pack (ι α : Type) where
   id : ι
   /-- The objects whose bodies the pack holds. -/
   members : List α
-  /-- The store's modification time of the pack object. -/
+  /-- The store's birth time for the pack: `max(pack.mtime, idx.mtime)`, the
+  later of the `.pack` and `.idx` modification times so a pack is never
+  tombstoned before `grace` has elapsed since it became resolvable. -/
   born : Nat
   /-- The store's modification time of the pack's tombstone, when it has one. -/
   tombstone : Option Nat

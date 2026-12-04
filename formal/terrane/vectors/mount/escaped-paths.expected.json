@@ -5,20 +5,22 @@
    ["lowerdir=/mnt/a\\,b\\:c\\\\d",
     "upperdir=/up\\,metacopy=on",
     "workdir=/w\\:/x",
-    "redirect_dir=off",
+    "redirect_dir=nofollow",
     "metacopy=off",
-    "index=off"],
+    "index=off",
+    "userxattr"],
    "fstype": "overlay",
    "flags": ["nosuid", "nodev"],
    "data":
-   "lowerdir=/mnt/a\\,b\\:c\\\\d,upperdir=/up\\,metacopy=on,workdir=/w\\:/x,redirect_dir=off,metacopy=off,index=off"},
+   "lowerdir=/mnt/a\\,b\\:c\\\\d,upperdir=/up\\,metacopy=on,workdir=/w\\:/x,redirect_dir=nofollow,metacopy=off,index=off,userxattr"},
   "config":
   [{"path": "/mnt/a,b:c\\d", "descriptor": "lowerdir+"},
    {"path": "/up,metacopy=on", "descriptor": "upperdir"},
    {"path": "/w:/x", "descriptor": "workdir"},
-   {"value": "off", "string": "redirect_dir"},
+   {"value": "nofollow", "string": "redirect_dir"},
    {"value": "off", "string": "metacopy"},
-   {"value": "off", "string": "index"}]},
+   {"value": "off", "string": "index"},
+   {"flag": "userxattr"}]},
  "image":
  {"fallback":
   {"source": "overlay",

@@ -6,7 +6,7 @@
   {"request": "delete", "key": "gc/lease"},
   {"request": "delete",
    "key":
-   "gc/trash/public/abababababababababababababababababababababababababababababababab"},
+   "gc/trash/public/abababababababababababababababababababababababababababababababab-101112131415161718191a1b1c1d1e1f"},
   {"request": "delete",
    "key":
-   "gc/trash/private/team/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}]}
+   "gc/trash/private/team/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd-202122232425262728292a2b2c2d2e2f"}]}

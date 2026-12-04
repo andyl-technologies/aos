@@ -120,33 +120,29 @@ open Mount (FileKind Attr)
 
 /-! ## Sealed-file ids -/
 
-/-- The domain string of a sealed file's id. -/
-def fileDomain : Bytes := Ident.ascii "terrane-file-v1"
+/-- The domain string of a sealed file's id (re-exported from `Terrane.Ident`). -/
+abbrev fileDomain : Bytes := Ident.fileDomain
 
 /-- The id of a sealed file: BLAKE3-256 of the domain string, a zero byte,
 and the whole file's bytes. It is the file's name under `sealed/`. -/
-def fileId (bytes : Bytes) : Digest :=
-  ⟨Blake3.hash256 (fileDomain ++ 0x00 :: bytes)⟩
+abbrev fileId (bytes : Bytes) : Digest :=
+  Ident.fileId bytes
 
 /-- A sealed-file id is 32 bytes. -/
 theorem fileId_length (bytes : Bytes) : (fileId bytes).bytes.length = 32 :=
-  Blake3.hash256_length _
+  Ident.fileId_length bytes
 
 /-- If BLAKE3 has no collisions, two files with one sealed-file id have the
 same bytes. -/
 theorem fileId_injective (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) {a b : Bytes}
-    (same : fileId a = fileId b) : a = b := by
-  have inputs := blake3 _ _ (congrArg Digest.bytes same)
-  exact (Ident.zero_terminated_injective (by decide) (by decide) inputs).2
+    (same : fileId a = fileId b) : a = b :=
+  Ident.fileId_injective blake3 same
 
 /-- If BLAKE3 has no collisions, a sealed-file id is never the id of a
 chunk, manifest, node, commit, pack, or token. -/
 theorem fileId_ne_id (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) (kind : Kind)
-    (file object : Bytes) : fileId file ≠ Ident.id kind object := by
-  intro same
-  have inputs := blake3 _ _ (congrArg Digest.bytes same)
-  have domains := (Ident.zero_terminated_injective (by decide) (Ident.domain_no_zero kind) inputs).1
-  cases kind <;> exact absurd domains (by decide)
+    (file object : Bytes) : fileId file ≠ Ident.id kind object :=
+  Ident.fileId_ne_id blake3 kind file object
 
 /-! ## Entries -/
 

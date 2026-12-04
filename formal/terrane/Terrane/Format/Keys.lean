@@ -1,3 +1,4 @@
+import Terrane.Cbor
 import Terrane.Ident
 import Terrane.Refs
 import Terrane.Store
@@ -13,39 +14,50 @@ any other way, and a key `parse` refuses is not part of the store.
 
 ```text
 STORE                                         the store record
-PROBE                                         the startup probe's scratch key
-<domain>/packs/<aa>/<id>.pack                 a pack
-<domain>/packs/<aa>/<id>.idx                  its index
+PROBE/<nonce>                                 a per-invocation startup probe key
+<domain>/packs/<aa>/<id>-<nonce>.pack         a pack
+<domain>/packs/<aa>/<id>-<nonce>.idx          its index
 <domain>/refs/<ref name>                      a ref record
 <domain>/logs/<ref name>/<seq>                one ref log entry
 gc/lease                                      the collector's lease
-gc/trash/<domain>/<id>                        a pack's tombstone
+gc/trash/<domain>/<id>-<nonce>                a pack's tombstone
 
-<domain>    public | private/<name>
+<domain>    public | private/<name>           (<name> is validUtf8Name)
 <id>        the pack identifier as 64 lowercase hexadecimal digits
 <aa>        the first two of those digits
+<nonce>     a 16-byte (128-bit) random nonce as 32 lowercase hexadecimal digits
 <ref name>  heads/... | tags/... | jobs/...   (Terrane.Refs.Name)
-<seq>       the record's seq as exactly 20 decimal digits
+<seq>       the record's seq (< 2^64) as exactly 20 decimal digits
 ```
 
 Components are joined with `/`. The name of a private domain is one valid
-entry name (`validName`), so it is exactly one component; that is what makes
-the text unambiguous. The pack identifier is written without the `blake3:`
-scheme so that a key holds only characters every object store and filesystem
-accepts in a name.
+UTF-8 protocol name (`validUtf8Name`), so it is valid UTF-8 with no ASCII
+control characters and exactly one component; that is what makes the text
+unambiguous. The pack identifier is written without the `blake3:` scheme so
+that a key holds only characters every object store and filesystem accepts in
+a name.
+
+**Non-reusable pack keys and per-invocation probe keys.** Every pack upload
+draws a fresh 128-bit random `<nonce>` shared by its `.pack`, `.idx`, and
+`gc/trash/` keys. Even if identical pack bytes are re-uploaded with the same
+content digest `<id>`, the new upload receives a distinct `<nonce>`, so an
+unconditional S3 `DELETE` from a stale or delayed collector targeting an old
+`<id>-<old_nonce>` can never delete the newly uploaded pack. Likewise, each
+startup probe uses a fresh `PROBE/<nonce>` key so concurrent startups never
+collide or delete each other's probe key.
 
 **One domain, one prefix.** Everything a domain owns, its packs, indexes,
 refs, and logs, lies under `public/` or `private/<name>/`, and nothing else
 does. Tombstones lie under `gc/`, outside every domain's prefix. A sequence
-number is 20 digits with leading zeros, which holds every number below 2^64,
-so one ref's log keys sort as text in numeric order.
+number is below `2^64` (`Cbor.limit`) and written as 20 digits with leading
+zeros, so one ref's log keys sort as text in numeric order.
 `Terrane.Format.KeyListing` defines the prefixes a program lists by and
 proves what each listing returns.
 
 **Key classes.** `Key.keyClass` gives the request discipline of
-`Terrane.Store.KeyClass` for every key but `PROBE`. `PROBE` has none: the
-startup probe creates it, swaps it, and deletes it, which no class permits,
-and nothing else ever touches it.
+`Terrane.Store.KeyClass` for every key but `PROBE/<nonce>`. `PROBE/<nonce>`
+has none: the startup probe creates it, swaps it, and deletes it, which no
+class permits, and nothing else ever touches it.
 
 `parse` reads a candidate key out of the components and accepts it only if
 the key is valid and renders to the input byte for byte. It therefore
@@ -131,10 +143,10 @@ theorem NoSlash.append {front back : List Bytes} (first : NoSlash front) (second
 /-! ## Domains -/
 
 /-- Whether a domain can be named in a key: a private domain's name is one
-valid entry name. -/
+valid UTF-8 protocol name (`validUtf8Name`). -/
 def domainValid : Domain → Bool
   | .public => true
-  | .private name => validName name
+  | .private name => validUtf8Name name
 
 /-- A domain's path: `public`, or `private` then the domain's name. -/
 def domainParts : Domain → List Bytes
@@ -150,7 +162,7 @@ theorem domainParts_noSlash {d : Domain} (valid : domainValid d = true) :
     NoSlash (domainParts d) := by
   cases d with
   | «public» => exact .cons (by decide) .nil
-  | «private» name => exact .cons (by decide) (.cons (Refs.validName_no_slash valid) .nil)
+  | «private» name => exact .cons (by decide) (.cons (Refs.validUtf8Name_no_slash valid) .nil)
 
 /-- Two paths that begin with a domain's path agree only for the same domain
 and the same remainder: no domain's path is the beginning of another's. -/
@@ -185,9 +197,13 @@ def number (text : Bytes) : Option Nat :=
 /-- The width of a sequence number in a log key. -/
 def seqWidth : Nat := 20
 
-/-- The bound on a sequence number in a log key: 10^20, above every 64-bit
-number. -/
-def seqLimit : Nat := 100000000000000000000
+/-- The bound on a sequence number in a log key: `2^64` (`Cbor.limit`),
+matching the CBOR unsigned integer bound of ref records. -/
+def seqLimit : Nat := Cbor.limit
+
+/-- Every valid sequence number fits in `seqWidth` decimal digits. -/
+theorem seqLimit_lt_pow : seqLimit < 10 ^ seqWidth := by
+  decide
 
 /-- The text of a sequence number in a log key. -/
 def seqText (seq : Nat) : Bytes :=
@@ -289,20 +305,27 @@ theorem order_iff {form : Nat → Bytes} {bound : Nat}
 /-- Sequence numbers sort as text in numeric order. -/
 theorem seq_order {a b : Nat} (ha : a < seqLimit) (hb : b < seqLimit) :
     seqText a < seqText b ↔ a < b :=
-  order_iff (bound := seqLimit) (fun a b ha hb lt => digits_lt seqWidth a b ha hb lt) ha hb
+  order_iff (bound := seqLimit)
+    (fun a b ha hb lt =>
+      digits_lt seqWidth a b (Nat.lt_trans ha seqLimit_lt_pow) (Nat.lt_trans hb seqLimit_lt_pow) lt)
+    ha hb
 
 /-! ## Keys -/
+
+/-- The byte length of a key nonce: 16 bytes (128 bits), rendered as 32
+lowercase hexadecimal digits. -/
+def nonceBytes : Nat := 16
 
 /-- A key of a store. -/
 inductive Key where
   /-- `STORE`: the store record. -/
   | store
-  /-- `PROBE`: the startup probe's scratch key. -/
-  | probe
-  /-- A pack of a domain, by pack identifier. -/
-  | pack (domain : Domain) (id : Digest)
+  /-- `PROBE/<nonce>`: a per-invocation startup probe key. -/
+  | probe (nonce : Bytes)
+  /-- A pack of a domain, by pack identifier and per-upload nonce. -/
+  | pack (domain : Domain) (id : Digest) (nonce : Bytes)
   /-- The index of a pack of a domain. -/
-  | index (domain : Domain) (id : Digest)
+  | index (domain : Domain) (id : Digest) (nonce : Bytes)
   /-- A ref of a domain. -/
   | ref (domain : Domain) (name : Refs.Name)
   /-- The log entry of a ref for the record with this `seq`. -/
@@ -310,14 +333,16 @@ inductive Key where
   /-- `gc/lease`: the collector's lease. -/
   | lease
   /-- The tombstone of a pack of a domain. -/
-  | tombstone (domain : Domain) (id : Digest)
+  | tombstone (domain : Domain) (id : Digest) (nonce : Bytes)
   deriving DecidableEq, Repr
 
 /-- Whether a key can be written: a valid domain, a 32-byte identifier, a
-valid ref name, a sequence number below 10^20. -/
+16-byte nonce, a valid ref name, a sequence number below `2^64`. -/
 def Key.valid : Key → Bool
-  | .store | .probe | .lease => true
-  | .pack d id | .index d id | .tombstone d id => domainValid d && id.bytes.length == 32
+  | .store | .lease => true
+  | .probe nonce => nonce.length == nonceBytes
+  | .pack d id nonce | .index d id nonce | .tombstone d id nonce =>
+    domainValid d && id.bytes.length == 32 && nonce.length == nonceBytes
   | .ref d name => domainValid d && name.valid
   | .log d name seq => domainValid d && name.valid && decide (seq < seqLimit)
 
@@ -325,6 +350,17 @@ def Key.valid : Key → Bool
 digits. -/
 def hexId (id : Digest) : Bytes :=
   Ident.hexEncode id.bytes
+
+/-- A nonce as it appears in a key: 32 lowercase hexadecimal digits. -/
+def hexNonce (nonce : Bytes) : Bytes :=
+  Ident.hexEncode nonce
+
+/-- The `<id>-<nonce>` stem shared by a pack, its index, and its tombstone. -/
+def packStem (id : Digest) (nonce : Bytes) : Bytes :=
+  hexId id ++ (0x2D :: hexNonce nonce)
+
+/-- The length of a valid `<id>-<nonce>` stem: 64 + 1 + 32 = 97 bytes. -/
+def packStemLength : Nat := 64 + 1 + 2 * nonceBytes
 
 /-- The fan-out directory of a pack: the first two digits of its identifier. -/
 def fan (id : Digest) : Bytes :=
@@ -337,34 +373,34 @@ def nameParts (name : Refs.Name) : List Bytes :=
 /-- The components of a key. -/
 def Key.parts : Key → List Bytes
   | .store => [storePart]
-  | .probe => [probePart]
-  | .pack d id => domainParts d ++ [packsPart, fan id, hexId id ++ packSuffix]
-  | .index d id => domainParts d ++ [packsPart, fan id, hexId id ++ indexSuffix]
+  | .probe nonce => [probePart, hexNonce nonce]
+  | .pack d id nonce => domainParts d ++ [packsPart, fan id, packStem id nonce ++ packSuffix]
+  | .index d id nonce => domainParts d ++ [packsPart, fan id, packStem id nonce ++ indexSuffix]
   | .ref d name => domainParts d ++ refsPart :: nameParts name
   | .log d name seq => domainParts d ++ logsPart :: (nameParts name ++ [seqText seq])
   | .lease => [gcPart, leasePart]
-  | .tombstone d id => gcPart :: trashPart :: (domainParts d ++ [hexId id])
+  | .tombstone d id nonce => gcPart :: trashPart :: (domainParts d ++ [packStem id nonce])
 
 /-- The text of a key: its components joined with `/`. -/
 def render (key : Key) : Bytes :=
   Refs.join key.parts
 
-/-- The request discipline of a key. `PROBE` has none: the startup probe
-sends it every kind of request and nothing else uses it. -/
+/-- The request discipline of a key. `PROBE/<nonce>` has none: the startup
+probe sends it every kind of request and nothing else uses it. -/
 def Key.keyClass : Key → Option Store.KeyClass
-  | .store | .pack _ _ | .index _ _ | .log _ _ _ => some .immutable
+  | .store | .pack _ _ _ | .index _ _ _ | .log _ _ _ => some .immutable
   | .ref _ _ | .lease => some .swap
-  | .tombstone _ _ => some .tombstone
-  | .probe => none
+  | .tombstone _ _ _ => some .tombstone
+  | .probe _ => none
 
-/-- The domain whose prefix a key lies under. The store record, the probe
-key, and the collector's keys, tombstones included, lie under none. -/
+/-- The domain whose prefix a key lies under. The store record, probe keys,
+and the collector's keys, tombstones included, lie under none. -/
 def Key.domain? : Key → Option Domain
-  | .pack d _ | .index d _ | .ref d _ | .log d _ _ => some d
-  | .store | .probe | .lease | .tombstone _ _ => none
+  | .pack d _ _ | .index d _ _ | .ref d _ | .log d _ _ => some d
+  | .store | .probe _ | .lease | .tombstone _ _ _ => none
 
-/-- `PROBE` is the only key outside the key classes. -/
-theorem keyClass_none_iff (key : Key) : key.keyClass = none ↔ key = .probe := by
+/-- `PROBE/<nonce>` keys are the only keys outside the key classes. -/
+theorem keyClass_none_iff (key : Key) : key.keyClass = none ↔ ∃ nonce, key = .probe nonce := by
   cases key <;> simp [Key.keyClass]
 
 /-! ## Parsing -/
@@ -372,6 +408,15 @@ theorem keyClass_none_iff (key : Key) : key.keyClass = none ↔ key = .probe := 
 /-- The digest a hexadecimal component denotes. -/
 def digest? (text : Bytes) : Option Digest :=
   (Ident.hexDecode text).map Digest.mk
+
+/-- Reads `<id>-<nonce>` from a pack stem: 64 lowercase hexadecimal digits,
+`-`, and lowercase hexadecimal nonce digits. -/
+def parsePackStem (stem : Bytes) : Option (Digest × Bytes) :=
+  match stem.drop 64 with
+  | 0x2D :: rest =>
+    (digest? (stem.take 64)).bind fun id =>
+      (Ident.hexDecode rest).map fun nonce => (id, nonce)
+  | _ => none
 
 /-- Reads a domain's path off the front of a component list. -/
 def domain? : List Bytes → Option (Domain × List Bytes)
@@ -396,8 +441,10 @@ def within (d : Domain) : List Bytes → Option Key
     if area = packsPart then
       match rest with
       | [_, file] =>
-        if file.drop 64 = packSuffix then (digest? (file.take 64)).map (.pack d)
-        else if file.drop 64 = indexSuffix then (digest? (file.take 64)).map (.index d)
+        if file.drop packStemLength = packSuffix then
+          (parsePackStem (file.take packStemLength)).map fun (id, nonce) => .pack d id nonce
+        else if file.drop packStemLength = indexSuffix then
+          (parsePackStem (file.take packStemLength)).map fun (id, nonce) => .index d id nonce
         else none
       | _ => none
     else if area = refsPart then (name? rest).map (.ref d)
@@ -413,7 +460,10 @@ def candidate : List Bytes → Option Key
   | [] => none
   | first :: rest =>
     if first = storePart then some .store
-    else if first = probePart then some .probe
+    else if first = probePart then
+      match rest with
+      | [nonce] => (Ident.hexDecode nonce).map .probe
+      | _ => none
     else if first = gcPart then
       match rest with
       | [] => none
@@ -421,7 +471,7 @@ def candidate : List Bytes → Option Key
         if second = leasePart then some .lease
         else
           match domain? rest with
-          | some (d, [id]) => (digest? id).map (.tombstone d)
+          | some (d, [stem]) => (parsePackStem stem).map fun (id, nonce) => .tombstone d id nonce
           | _ => none
     else
       match domain? (first :: rest) with
@@ -432,8 +482,8 @@ def candidate : List Bytes → Option Key
 valid keys: it splits the text at every `/`, reads a candidate key, and
 requires that the key is valid and renders to the input byte for byte. An
 empty component, a doubled or trailing slash, an uppercase digit, a sequence
-number that is not 20 digits, and a fan-out directory that does not match
-the identifier are all refused. -/
+number that is not 20 digits or is `>= 2^64`, a nonce that is not 32 digits,
+and a fan-out directory that does not match the identifier are all refused. -/
 def parse (text : Bytes) : Option Key :=
   (candidate (Refs.split text)).filter fun key => key.valid && decide (render key = text)
 
@@ -441,9 +491,23 @@ def parse (text : Bytes) : Option Key :=
 theorem hexId_length {id : Digest} (whole : id.bytes.length = 32) : (hexId id).length = 64 := by
   rw [hexId, Ident.hexEncode_length, whole]
 
+/-- A pack stem `<id>-<nonce>` is 97 bytes when the id is 32 bytes and the
+nonce is 16 bytes. -/
+theorem packStem_length {id : Digest} {nonce : Bytes} (whole : id.bytes.length = 32)
+    (sized : nonce.length = nonceBytes) : (packStem id nonce).length = packStemLength := by
+  simp [packStem, packStemLength, hexId_length whole, hexNonce, Ident.hexEncode_length, sized]
+  omega
+
 /-- A pack identifier is read back from its digits. -/
 theorem digest?_hexId (id : Digest) : digest? (hexId id) = some id := by
   simp [digest?, hexId, Ident.hexDecode_hexEncode]
+
+/-- A pack stem `<id>-<nonce>` is read back as `(id, nonce)`. -/
+theorem parsePackStem_packStem {id : Digest} (whole : id.bytes.length = 32) (nonce : Bytes) :
+    parsePackStem (packStem id nonce) = some (id, nonce) := by
+  have length := hexId_length whole
+  simp [parsePackStem, packStem, List.drop_left' length, List.take_left' length, digest?_hexId,
+    hexNonce, Ident.hexDecode_hexEncode]
 
 /-- No hexadecimal digit is a slash. -/
 theorem hexDigit_ne_slash : ∀ n, n < 16 → Ident.hexDigit n ≠ 0x2F := by
@@ -461,6 +525,15 @@ theorem hexEncode_no_slash : ∀ (bytes : Bytes), (0x2F : UInt8) ∉ Ident.hexEn
     · exact hexDigit_ne_slash _ (by omega) low.symm
     · exact hexEncode_no_slash rest mem
 
+/-- No pack stem `<id>-<nonce>` holds a slash. -/
+theorem packStem_no_slash (id : Digest) (nonce : Bytes) : (0x2F : UInt8) ∉ packStem id nonce := by
+  intro mem
+  simp only [packStem, List.mem_append, List.mem_cons] at mem
+  rcases mem with inId | dash | inNonce
+  · exact hexEncode_no_slash _ inId
+  · exact absurd dash (by decide)
+  · exact hexEncode_no_slash _ inNonce
+
 /-- A ref name is read back from its components. -/
 theorem name?_nameParts (name : Refs.Name) : name? (nameParts name) = some name := by
   simp [name?, nameParts, Refs.Space.parse_text]
@@ -471,7 +544,7 @@ theorem nameParts_noSlash {name : Refs.Name} (valid : name.valid = true) :
   simp only [Refs.Name.valid, Bool.and_eq_true, List.all_eq_true] at valid
   refine .cons (Refs.Space.no_slash _) ?_
   intro c mem
-  exact Refs.validName_no_slash (valid.2 c mem)
+  exact Refs.validUtf8Name_no_slash (valid.2 c mem)
 
 /-- A domain's path is read off the front of a component list. -/
 theorem domain?_parts (d : Domain) (rest : List Bytes) :
@@ -498,31 +571,36 @@ theorem candidate_parts {key : Key} (valid : key.valid = true) :
     candidate key.parts = some key := by
   cases key with
   | store => simp [Key.parts, candidate]
-  | probe => simp [Key.parts, candidate, (by decide : probePart ≠ storePart)]
+  | probe nonce =>
+    simp [Key.parts, candidate, (by decide : probePart ≠ storePart), hexNonce,
+      Ident.hexDecode_hexEncode]
   | lease =>
     simp [Key.parts, candidate, (by decide : gcPart ≠ storePart),
       (by decide : gcPart ≠ probePart)]
-  | tombstone d id =>
+  | tombstone d id nonce =>
+    simp only [Key.valid, Bool.and_eq_true, beq_iff_eq] at valid
     simp [Key.parts, candidate, (by decide : gcPart ≠ storePart),
       (by decide : gcPart ≠ probePart), (by decide : trashPart ≠ leasePart), domain?_parts,
-      digest?_hexId]
-  | pack d id =>
+      parsePackStem_packStem valid.1.2]
+  | pack d id nonce =>
     simp only [Key.valid, Bool.and_eq_true, beq_iff_eq] at valid
-    have length := hexId_length valid.2
+    have length := packStem_length valid.1.2 valid.2
     rw [Key.parts, candidate_domain]
-    simp [within, List.drop_left' length, List.take_left' length, digest?_hexId]
-  | index d id =>
+    simp [within, List.drop_left' length, List.take_left' length,
+      parsePackStem_packStem valid.1.2]
+  | index d id nonce =>
     simp only [Key.valid, Bool.and_eq_true, beq_iff_eq] at valid
-    have length := hexId_length valid.2
+    have length := packStem_length valid.1.2 valid.2
     rw [Key.parts, candidate_domain]
-    simp [within, List.drop_left' length, List.take_left' length, digest?_hexId,
-      (by decide : indexSuffix ≠ packSuffix)]
+    simp [within, List.drop_left' length, List.take_left' length,
+      parsePackStem_packStem valid.1.2, (by decide : indexSuffix ≠ packSuffix)]
   | ref d name =>
     rw [Key.parts, candidate_domain]
     simp [within, name?_nameParts, (by decide : refsPart ≠ packsPart)]
   | log d name seq =>
     simp only [Key.valid, Bool.and_eq_true, decide_eq_true_eq] at valid
-    have read : number (seqText seq) = some seq := number_digits valid.2
+    have read : number (seqText seq) = some seq :=
+      number_digits (Nat.lt_trans valid.2 seqLimit_lt_pow)
     rw [Key.parts, candidate_domain]
     simp [within, name?_nameParts, read, (by decide : logsPart ≠ packsPart),
       (by decide : logsPart ≠ refsPart)]
@@ -535,25 +613,25 @@ theorem parts_ne_nil (key : Key) : key.parts ≠ [] := by
 theorem parts_noSlash {key : Key} (valid : key.valid = true) : NoSlash key.parts := by
   have hex : ∀ id, (0x2F : UInt8) ∉ hexId id := fun id => hexEncode_no_slash _
   have short : ∀ id, (0x2F : UInt8) ∉ fan id := fun id mem => hex id (List.mem_of_mem_take mem)
-  have file : ∀ id (suffix : Bytes), (0x2F : UInt8) ∉ suffix →
-      (0x2F : UInt8) ∉ hexId id ++ suffix :=
-    fun id suffix clean mem => (List.mem_append.mp mem).elim (hex id) clean
+  have file : ∀ id nonce (suffix : Bytes), (0x2F : UInt8) ∉ suffix →
+      (0x2F : UInt8) ∉ packStem id nonce ++ suffix :=
+    fun id nonce suffix clean mem => (List.mem_append.mp mem).elim (packStem_no_slash id nonce) clean
   cases key with
   | store => exact .cons (by decide) .nil
-  | probe => exact .cons (by decide) .nil
+  | probe nonce => exact .cons (by decide) (.cons (hexEncode_no_slash nonce) .nil)
   | lease => exact .cons (by decide) (.cons (by decide) .nil)
-  | tombstone d id =>
+  | tombstone d id nonce =>
     simp only [Key.valid, Bool.and_eq_true] at valid
     exact .cons (by decide) (.cons (by decide)
-      ((domainParts_noSlash valid.1).append (.cons (hex id) .nil)))
-  | pack d id =>
+      ((domainParts_noSlash valid.1.1).append (.cons (packStem_no_slash id nonce) .nil)))
+  | pack d id nonce =>
     simp only [Key.valid, Bool.and_eq_true] at valid
-    exact (domainParts_noSlash valid.1).append
-      (.cons (by decide) (.cons (short id) (.cons (file id _ (by decide)) .nil)))
-  | index d id =>
+    exact (domainParts_noSlash valid.1.1).append
+      (.cons (by decide) (.cons (short id) (.cons (file id nonce _ (by decide)) .nil)))
+  | index d id nonce =>
     simp only [Key.valid, Bool.and_eq_true] at valid
-    exact (domainParts_noSlash valid.1).append
-      (.cons (by decide) (.cons (short id) (.cons (file id _ (by decide)) .nil)))
+    exact (domainParts_noSlash valid.1.1).append
+      (.cons (by decide) (.cons (short id) (.cons (file id nonce _ (by decide)) .nil)))
   | ref d name =>
     simp only [Key.valid, Bool.and_eq_true] at valid
     exact (domainParts_noSlash valid.1).append (.cons (by decide) (nameParts_noSlash valid.2))

@@ -21,14 +21,18 @@
      [{"node":
        {"type": "dir",
         "entries":
-        [{"node": {"type": "dir", "entries": []}, "name": "manifests"},
+        [{"node": {"type": "dir", "entries": []}, "name": "manifest-refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "manifests"},
+         {"node": {"type": "dir", "entries": []}, "name": "media-types"},
          {"node": {"type": "dir", "entries": []}, "name": "refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "subjects"},
          {"node": {"type": "dir", "entries": []}, "name": "tags"}]},
        "name": "library:app"},
       {"node":
        {"type": "dir",
         "entries":
-        [{"node":
+        [{"node": {"type": "dir", "entries": []}, "name": "manifest-refs"},
+         {"node":
           {"type": "dir",
            "entries":
            [{"node":
@@ -43,11 +47,21 @@
            "entries":
            [{"node":
              {"type": "file",
+              "contents": "application/vnd.oci.image.manifest.v1+json"},
+             "name":
+             "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"}]},
+          "name": "media-types"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
               "contents":
               "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\n27ffe7f82243f15bd00f786b37040508f7256ccd6d910b423bdf81680c280f76\n"},
              "name":
              "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"}]},
           "name": "refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "subjects"},
          {"node":
           {"type": "dir",
            "entries":
@@ -62,7 +76,7 @@
  "responses":
  [{"verb": "commit", "mounted": true},
   {"verb": "read", "blob": "layer one bytes"},
-  {"verb": "commit", "refused": "blobUnknown"},
+  {"verb": "commit", "uploadFallback": true},
   {"verb": "commit",
    "created":
    "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"},

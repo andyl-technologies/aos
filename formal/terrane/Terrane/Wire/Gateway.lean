@@ -47,9 +47,11 @@ Theorems:
 * `refPath_injective`, `lookup_commits`, `ref_observe`, `refGet_record`:
   ref GET serves the record whose commit `Domains.observe` answers for the
   ref query.
-* `writeRef_effects`, `refPut_effects`, `ref_put_checked`, `closed_commit`:
-  a ref is written only if `Refs.check` accepted the write and the closure
-  condition held.
+* `writeRef_effects`, `refPut_effects`, `ref_put_checked`, `closed_commit`,
+  `refPut_requires_valid_commit`, `decideRefPut_invalid_commit`: a ref is
+  written only if `Refs.check` accepted the write, the closure condition
+  held, and any commit target passed `config.commitValid` (otherwise
+  refused with `invalid`).
 * `apply_swapRef_packs`, `apply_appendLog_packs`: no other effect makes
   anything resolvable.
 * `decimalFrom_eq`, `etag_tag`: the entity tag is the record's tag in
@@ -288,7 +290,8 @@ theorem presign_issued {domain : Domain} {outcome : Outcome} {links : List (Opti
     {link : Link} (issued : some link ∈ links) :
     domain ∈ readable' ∧ link.expires = now + 900 ∧
       ∃ range : Range, ((shelves domain).members.lookup range.pack).isSome = true ∧
-        link.url = reader.sign (.pack domain range.pack) link.expires := by
+        link.url = reader.sign (.pack domain range.pack ((shelves domain).nonceOf range.pack))
+          link.expires := by
   simp only [serveRead] at answered
   split at answered
   · cases answered
@@ -359,15 +362,15 @@ theorem recent_young (timing : Collect.Timing) (now : Nat) (id : Digest) (member
   obtain ⟨value, modified⟩ := mark
   rfl
 
-/-- Every effect of a pack PUT is the storing of that pack, with the bytes
-uploaded and the index verification derived, or the removal of that pack's
-young tombstone. -/
+/-- Every effect of a pack PUT is the storing of that pack, with the fresh
+upload nonce, the bytes uploaded, and the index verification derived, or the
+removal of that pack's young tombstone. -/
 theorem packPut_effects {config : Config} {domain : Domain} {pack : Digest} {effect : Effect}
     (mem : effect ∈ (servePackPut config shelves now request domain pack).2) :
-    (∃ index, effect = .putPack domain pack request.body index ∧
+    (∃ index, effect = .putPack domain pack config.packNonce request.body index ∧
         verified config pack request.body = some index ∧
         (shelves domain).packs.lookup pack = none) ∨
-      (effect = .restore domain pack ∧
+      (effect = .restore domain pack ((shelves domain).nonceOf pack) ∧
         ∃ mark, (shelves domain).tombstones.lookup pack = some mark ∧
           recent config.timing now mark = true) := by
   unfold servePackPut at mem
@@ -398,8 +401,8 @@ tombstone, or the storing of the pack when it was not there. -/
 theorem packPut_cases {config : Config} {domain : Domain} {pack : Digest} {response : Response}
     {effects : List Effect}
     (served : servePackPut config shelves now request domain pack = (response, effects)) :
-    effects = [] ∨ effects = [.restore domain pack] ∨
-      ∃ index, effects = [.putPack domain pack request.body index] ∧
+    effects = [] ∨ effects = [.restore domain pack ((shelves domain).nonceOf pack)] ∨
+      ∃ index, effects = [.putPack domain pack config.packNonce request.body index] ∧
         (shelves domain).packs.lookup pack = none := by
   unfold servePackPut at served
   split at served
@@ -606,7 +609,8 @@ theorem writeRef_effects {config : Config} {current : Option Refs.Record} {domai
 
 /-- Every effect of a ref PUT is the swap or the log entry of a write that
 `Refs.check` accepted against the record read, for a record that was the
-request's body and passed the closure condition. -/
+request's body, passed the closure condition, and named a valid commit
+target. -/
 theorem refPut_effects {config : Config} {readable : List Domain} {domain : Domain}
     {name : Refs.Name} {effect : Effect}
     (mem : effect ∈ (serveRefPut config readable shelves now token request domain name).2) :
@@ -617,6 +621,7 @@ theorem refPut_effects {config : Config} {readable : List Domain} {domain : Doma
         ⟨name, expected, new, fence token (refPath name),
           ancestry config ((shelves domain).record name) new, now⟩ = .written ∧
       closed config.toReader readable shelves domain new.target = true ∧
+      validCommitTarget config new.target = true ∧
       RefRecord.decode request.body = some new := by
   unfold serveRefPut at mem
   split at mem
@@ -633,21 +638,24 @@ theorem refPut_effects {config : Config} {readable : List Domain} {domain : Doma
         · simp at mem
         · split at mem
           · simp at mem
-          · next isClosed =>
-            obtain ⟨written, which⟩ := writeRef_effects mem
-            exact ⟨expected, new, which, written, by simpa using isClosed, decoded⟩
+          · split at mem
+            · simp at mem
+            · next isClosed commitOk =>
+              obtain ⟨written, which⟩ := writeRef_effects mem
+              exact ⟨expected, new, which, written, by simpa using isClosed,
+                by simpa using commitOk, decoded⟩
 
 /-- A pack is stored only by a pack PUT, under the identifier of the URL,
-with the bytes uploaded, and only when `Format.Pack.verify` accepted those
-bytes with the index the gateway derived and stored. Every body of a stored
-pack therefore hashes to the identifier its index lists
-(`verified_sound`), and a pack that fails verification makes nothing
-resolvable. -/
+with the fresh upload nonce and the bytes uploaded, and only when
+`Format.Pack.verify` accepted those bytes with the index the gateway derived
+and stored. Every body of a stored pack therefore hashes to the identifier
+its index lists (`verified_sound`), and a pack that fails verification makes
+nothing resolvable. -/
 theorem pack_put_verified {config : Config} {readable : List Domain} {route : Route}
-    {domain : Domain} {pack : Digest} {bytes : Bytes} {index : Pack.Index}
-    (stored : .putPack domain pack bytes index ∈
+    {domain : Domain} {pack : Digest} {nonce bytes : Bytes} {index : Pack.Index}
+    (stored : .putPack domain pack nonce bytes index ∈
       (serve config readable shelves now token request route).2) :
-    route = .packPut domain pack ∧ bytes = request.body ∧
+    route = .packPut domain pack ∧ nonce = config.packNonce ∧ bytes = request.body ∧
       Pack.indexOf Ident.id bytes = some index ∧
       ∃ bodies, Pack.verify Ident.id config.decompress pack bytes (Pack.encodeIndex index) =
           .ok bodies ∧
@@ -658,7 +666,7 @@ theorem pack_put_verified {config : Config} {readable : List Domain} {route : Ro
   case packPut =>
     rcases packPut_effects stored with ⟨derived, same, passed, -⟩ | ⟨same, -⟩
     · cases same
-      exact ⟨rfl, rfl, verified_sound passed⟩
+      exact ⟨rfl, rfl, rfl, verified_sound passed⟩
     · cases same
   case refPut =>
     obtain ⟨_, _, which, -⟩ := refPut_effects stored
@@ -676,7 +684,8 @@ theorem closed_commit {readable : List Domain} {domain : Domain} {id : Digest}
 
 /-- A ref record is swapped only by a ref PUT, only for the name in the URL,
 only when `Refs.check` accepted the write against the record the gateway
-read, and only when the closure condition held. -/
+read, only when the closure condition held, and only when any commit target
+passed `config.commitValid`. -/
 theorem ref_put_checked {config : Config} {readable : List Domain} {route : Route}
     {domain : Domain} {name : Refs.Name} {expected : Option Refs.Record} {new : Refs.Record}
     (swapped : .swapRef domain name expected new ∈
@@ -686,14 +695,52 @@ theorem ref_put_checked {config : Config} {readable : List Domain} {route : Rout
         ⟨name, expected, new, fence token (refPath name),
           ancestry config ((shelves domain).record name) new, now⟩ = .written ∧
       closed config.toReader readable shelves domain new.target = true ∧
+      validCommitTarget config new.target = true ∧
       RefRecord.decode request.body = some new := by
   cases route <;> simp only [serve, List.not_mem_nil] at swapped
   case packPut =>
     rcases packPut_effects swapped with ⟨_, same, -⟩ | ⟨same, -⟩ <;> cases same
   case refPut =>
-    obtain ⟨_, _, which, written, isClosed, decoded⟩ := refPut_effects swapped
+    obtain ⟨_, _, which, written, isClosed, commitOk, decoded⟩ := refPut_effects swapped
     rcases which with same | same <;> cases same
-    exact ⟨rfl, written, isClosed, decoded⟩
+    exact ⟨rfl, written, isClosed, commitOk, decoded⟩
+
+/-- A ref PUT that targets a commit writes only when `config.commitValid`
+accepts that commit identifier (its stored object is a well-formed commit
+whose strict Ed25519 signature verifies). -/
+theorem refPut_requires_valid_commit {config : Config} {readable : List Domain} {route : Route}
+    {domain : Domain} {name : Refs.Name} {expected : Option Refs.Record} {new : Refs.Record}
+    {id : Digest}
+    (swapped : .swapRef domain name expected new ∈
+      (serve config readable shelves now token request route).2)
+    (target : new.target = .commit id) :
+    config.commitValid id = true := by
+  have valid := (ref_put_checked swapped).2.2.2.1
+  rw [target] at valid
+  exact valid
+
+/-- When condition, epoch-bump authorization, and closure all pass, a ref PUT
+targeting a forged or non-commit object (`config.commitValid id = false`) is
+refused with `invalid` (`400`) and writes nothing. -/
+theorem decideRefPut_invalid_commit {config : Config} {readable : List Domain}
+    {domain : Domain} {name : Refs.Name} {current : Option Refs.Record}
+    {condition : Condition} {expected : Option Refs.Record} {new : Refs.Record} {id : Digest}
+    (matched : Condition.expected current condition = some expected)
+    (epochOk : decide (Refs.epochOf current < new.epoch) = false ∨
+      token.scope.permits now (epochs shelves) ⟨domain, some (refPath name), .admin⟩ = true)
+    (isClosed : closed config.toReader readable shelves domain new.target = true)
+    (target : new.target = .commit id)
+    (invalid : config.commitValid id = false) :
+    decideRefPut config readable shelves now token domain name current condition new =
+      (⟨.invalid, .none⟩, []) := by
+  have noAdminBlock :
+      (decide (Refs.epochOf current < new.epoch) &&
+        !token.scope.permits now (epochs shelves) ⟨domain, some (refPath name), .admin⟩) = false := by
+    rcases epochOk with same | admin
+    · simp [same]
+    · simp [admin]
+  rw [target] at isClosed
+  simp [decideRefPut, matched, noAdminBlock, target, isClosed, validCommitTarget, invalid]
 
 /-- Swapping a ref record changes no pack and no tombstone, so it makes
 nothing resolvable. -/
@@ -746,27 +793,43 @@ theorem serve_effects_domain {config : Config} {readable : List Domain} {route :
     obtain ⟨_, _, which, -⟩ := refPut_effects mem
     rcases which with same | same <;> subst same <;> rfl
 
+/-- A shelf whose recorded nonces are all 16 bytes returns a 16-byte nonce
+for every pack (either its recorded nonce or `defaultNonce`). -/
+theorem Shelf.nonceOf_length {shelf : Shelf} (valid : shelf.noncesValid = true) (pack : Digest) :
+    (shelf.nonceOf pack).length = Keys.nonceBytes := by
+  unfold Shelf.nonceOf
+  cases found : shelf.packNonces.lookup pack with
+  | none => simp [defaultNonce]
+  | some nonce =>
+    have mem := mem_of_lookup found
+    simp only [Shelf.noncesValid, List.all_eq_true, beq_iff_eq] at valid
+    exact valid (pack, nonce) mem
+
 /-- Every key the gateway writes is a valid key, so `Format.Keys.render`
 gives its text and `Format.Keys.parse` reads it back. The route is
-well-formed because it was parsed (`Wire.parse_wellFormed`); the log key's
-number is below 10^20 because the record was decoded from the request body
-and so is representable. -/
+well-formed because it was parsed (`Wire.parse_wellFormed`); the upload and
+stored pack nonces are 16 bytes (`Keys.nonceBytes`); and the log key's
+sequence number is below `Keys.seqLimit` (`Cbor.limit`) because the record
+was decoded from the request body and so is representable. -/
 theorem serve_keys_valid {config : Config} {readable : List Domain} {route : Route}
     {effect : Effect} (wf : route.wellFormed = true)
+    (uploadNonce : config.packNonce.length = Keys.nonceBytes)
+    (storedNonces : ∀ domain, (shelves domain).noncesValid = true)
     (mem : effect ∈ (serve config readable shelves now token request route).2) :
     ∀ operation, operation ∈ effect.operations → operation.key.valid = true := by
   cases route <;> simp only [serve, List.not_mem_nil] at mem
   case packPut domain pack =>
     simp only [Route.wellFormed, Bool.and_eq_true] at wf
     have domainOk : Keys.domainValid domain = true := wf.1
+    have storedOk : ((shelves domain).nonceOf pack).length = Keys.nonceBytes :=
+      Shelf.nonceOf_length (storedNonces domain) pack
     rcases packPut_effects mem with ⟨_, same, -⟩ | ⟨same, -⟩ <;> subst same <;>
-      simp [Effect.operations, Operation.key, Keys.Key.valid, domainOk, wf.2]
+      simp [Effect.operations, Operation.key, Keys.Key.valid, domainOk, wf.2, uploadNonce, storedOk]
   case refPut domain name =>
     simp only [Route.wellFormed, Bool.and_eq_true] at wf
     have domainOk : Keys.domainValid domain = true := wf.1
-    obtain ⟨_, new, which, -, -, decoded⟩ := refPut_effects mem
-    have small : new.seq < Keys.seqLimit :=
-      Nat.lt_trans (RefRecord.encode_of_decode decoded).2.seq (by decide)
+    obtain ⟨_, new, which, -, -, -, decoded⟩ := refPut_effects mem
+    have small : new.seq < Keys.seqLimit := (RefRecord.encode_of_decode decoded).2.seq
     rcases which with same | same <;> subst same <;>
       simp [Effect.operations, Operation.key, Keys.Key.valid, Records.LogEntry.key, logEntry,
         domainOk, wf.2, small]
@@ -826,7 +889,9 @@ theorem conflict_disclosed {config : Config} {readable : List Domain} {domain : 
         · cases answered
         · split at answered
           · cases answered
-          · exact conflicted_outcome (writeRef_conflict answered)
+          · split at answered
+            · cases answered
+            · exact conflicted_outcome (writeRef_conflict answered)
 
 /-- The body of a ref PUT response is empty or the record the caller sent.
 The only stored state a ref PUT ever returns is therefore the record of
@@ -856,11 +921,13 @@ theorem refPut_body {config : Config} {readable : List Domain} {domain : Domain}
         · exact .inl rfl
         · split
           · exact .inl rfl
-          · unfold writeRef
-            split
-            · exact .inr ⟨new, decoded, rfl⟩
-            · exact .inl (lost _)
-            all_goals exact .inl rfl
+          · split
+            · exact .inl rfl
+            · unfold writeRef
+              split
+              · exact .inr ⟨new, decoded, rfl⟩
+              · exact .inl (lost _)
+              all_goals exact .inl rfl
 
 /-! ## Ref GET -/
 

@@ -1,6 +1,6 @@
 {"replies":
  [{"attr":
-   {"valid": "zero",
+   {"valid": "unlimited",
     "ino": 1,
     "attr":
     {"uid": 0,
@@ -12,7 +12,7 @@
      "gid": 0,
      "blocks": 0}}},
   {"entry":
-   {"valid": "zero",
+   {"valid": "unlimited",
     "ino": 16,
     "attr":
     {"uid": 0,
@@ -23,4 +23,4 @@
      "kind": "regular",
      "gid": 0,
      "blocks": 1}}},
-  {"opened": {"handle": 1, "backing": 100}}]}
+  {"opened": {"handle": 1, "backing": 1}}]}

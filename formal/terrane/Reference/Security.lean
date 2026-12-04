@@ -34,8 +34,12 @@ namespace Reference.Security
 /-- Text as bytes. -/
 def bytes (text : String) : Bytes := text.toUTF8.toList
 
-/-- ASCII bytes as text. -/
-def text (b : Bytes) : String := String.ofList (b.map fun byte => Char.ofNat byte.toNat)
+/-- UTF-8 bytes as text, falling back to Latin-1 byte mapping only on invalid
+UTF-8 sequences. -/
+def text (b : Bytes) : String :=
+  match String.fromUTF8? ⟨b.toArray⟩ with
+  | some s => s
+  | none => String.ofList (b.map fun byte => Char.ofNat byte.toNat)
 
 /-- A symbolic object identifier: the bytes of its name. -/
 def digest (name : String) : Digest := ⟨bytes name⟩
@@ -249,7 +253,7 @@ input:  {"commits": [{"id": ID, "signer": KEY, "parents": [ID, ...]}, ...],
          "refs": [{"name": NAME, "commit": ID}, ...],
          "head": ID,
          "selector": SELECTOR,
-         "entries": [{"name": TEXT, "introducedBy": ID}, ...]}
+         "entries": [{"name": TEXT, "introducedBy": ID, "carriedBy": [ID, ...]}, ...]}
 SELECTOR: {"kind": "any"}
         | {"kind": "introducedBy", "keys": [KEY, ...]}
         | {"kind": "acceptedBy", "keys": [KEY, ...], "baseline": NAME}
@@ -258,25 +262,27 @@ output: {"visible": [TEXT, ...]}       the names that pass, in input order
 
 `commits` is the history of `head`: every commit named anywhere in the input
 must be listed. A commit's first parent is the branch it was made on; later
-parents were folded in. `introducedBy` of an entry is its introducing
-commit. `refs` gives the head of each ref a selector may name as its
-baseline and may be omitted; `baseline` may be omitted, and then only folds
-count.
+parents were folded in. `introducedBy` of an entry is its introducing commit
+and `carriedBy` (optional, defaulting to `[]`) lists every merge commit that
+carried the entry through a second-or-later parent. `refs` gives the head of
+each ref a selector may name as its baseline and may be omitted; `baseline`
+may be omitted, and then only folds count.
 
 ## `trustview`: a tree seen through a selector
 
 ```text
 input:  {"commits": [...], "refs": [...], "head": ID, "selector": SELECTOR,
          "tree": NODE,
-         "introduced": [{"path": PATH, "commit": ID}, ...]}
+         "introduced": [{"path": PATH, "commit": ID, "carriedBy": [ID, ...]}, ...]}
 output: {"tree": NODE}
      or {"error": "notCanonical", "input": "tree"}
 ```
 
 `commits`, `refs`, `head`, and `SELECTOR` are as for `trust`. `NODE` and
 `PATH` are the forms of `Reference/Tree.lean`. `introduced` gives the
-introducing commit of each path of the tree, directories included; a path
-not listed has no known origin and fails every selector but `any`.
+introducing commit (and optional `carriedBy` merges) of each path of the
+tree, directories included; a path not listed has no known origin and fails
+every selector but `any`.
 -/
 
 namespace Trust
@@ -294,9 +300,12 @@ structure Setting where
 def parseSelector (j : Json) : Except String (Selector String) := do
   match ← j.getObjValAs? String "kind" with
   | "any" => pure .any
-  | "introducedBy" => return .introducedBy (← j.getObjValAs? (List String) "keys")
+  | "introducedBy" =>
+    let keys := (← j.getObjValAs? (List String) "keys").filter (!·.isEmpty)
+    return .introducedBy keys
   | "acceptedBy" =>
-    return .acceptedBy (← j.getObjValAs? (List String) "keys")
+    let keys := (← j.getObjValAs? (List String) "keys").filter (!·.isEmpty)
+    return .acceptedBy keys
       ((j.getObjValAs? String "baseline").toOption.map refName)
   | other => throw s!"unknown selector {other}"
 
@@ -336,11 +345,13 @@ def run (j : Json) : Except String Json := do
     let name ← row.getObjValAs? String "name"
     let commit ← row.getObjValAs? String "introducedBy"
     known setting.ids commit
-    pure (name, commit)
+    let carried ← fieldOr (List String) row "carriedBy" [] |> pure
+    carried.forM (known setting.ids)
+    pure (name, (⟨commit, carried⟩ : Origin String))
   -- A parent chain in an acyclic graph is no longer than the commit list.
   let passes := setting.selector.admits setting.history setting.ids.length setting.ids
     setting.resolve setting.head
-  let shown := viewItems passes (fun name => (entries.lookup name).getD "") entries
+  let shown := viewItems passes (fun name => (entries.lookup name).getD (Origin.direct "")) entries
   return Json.mkObj [("visible", toJson (shown.map (·.1)))]
 
 def runView (j : Json) : Except String Json := do
@@ -348,7 +359,10 @@ def runView (j : Json) : Except String Json := do
   let introduced ← (← j.getObjValAs? (List Json) "introduced").mapM fun row => do
     let commit ← row.getObjValAs? String "commit"
     known setting.ids commit
-    pure (← Reference.Tree.pathFromJson (← row.getObjVal? "path"), commit)
+    let carried ← fieldOr (List String) row "carriedBy" [] |> pure
+    carried.forM (known setting.ids)
+    pure (← Reference.Tree.pathFromJson (← row.getObjVal? "path"),
+      (⟨commit, carried⟩ : Origin String))
   match ← Reference.Tree.canonicalField j "tree" with
   | .error refusal => return refusal
   | .ok tree =>

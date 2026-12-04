@@ -13,6 +13,7 @@
   "accepted",
   "accepted"],
  "reservations": [],
+ "quarantined": [],
  "now": 7,
  "ledger": {"resident": 0, "reserved": 0, "pending": 0},
  "leases": [],

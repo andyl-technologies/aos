@@ -1,4 +1,5 @@
-{"probation": [],
+{"quarantined": [],
+ "probation": [],
  "outcome": "reserved",
  "now": 0,
  "main": [{"size": 2, "key": "cc", "accessed": false}],

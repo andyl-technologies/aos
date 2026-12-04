@@ -24,8 +24,34 @@ refuse a file whose sealed bytes do not match the digest in the image.
 
 The *writable mount* is overlayfs with the read-only mount below and a
 private upper and work directory, which must be two directories on one
-filesystem that supports `trusted.*` attributes. `Overlay` says how its
-upper directory becomes a commit.
+filesystem that supports `user.*` extended attributes (`userxattr`).
+`Overlay` says how its upper directory becomes a commit.
+
+Using `userxattr` is mandatory: without it, overlayfs records opaque
+directories and xwhiteouts in `trusted.overlay.*`, which the kernel hides
+with `-ENODATA` from any process lacking `CAP_SYS_ADMIN` in the initial
+user namespace — silently corrupting commits into treating opaque
+directories as merged directories and xwhiteouts as normal files. With
+`userxattr`, overlayfs uses `user.overlay.*` (readable by the unprivileged
+owner of the upper directory) and emits Linux 6.7+ `user.overlay.whiteout`
+xwhiteouts when `mknod` of char device `0:0` is unavailable.
+
+### Writable mount ownership and `MOUNT_ATTR_IDMAP`
+
+The read-only lower mount reports uid `0`, gid `0`, and non-writable modes
+(`0444`/`0555`, `no_write_bits`). To allow non-root build users to write to
+a writable overlayfs mount and commit safely without running as root or
+holding `CAP_SYS_ADMIN`:
+
+* `upperdir` and `workdir` MUST be owned by the unprivileged build/commit
+  user (or mapped to it) on a filesystem supporting `user.*` xattrs;
+* attach an idmapped mount via `mount_setattr` with `MOUNT_ATTR_IDMAP`
+  (Linux 5.12+, supported by overlayfs since Linux 5.19) on the detached
+  mount descriptor from `fsmount`, mapping the fixed lower uid/gid `0` to
+  the build user's uid/gid so the build user owns lower entries (enabling
+  `chmod`/copy-up and directory mutations under normal DAC checks) while
+  `userxattr` keeps all upper-layer overlayfs metadata readable without
+  `CAP_SYS_ADMIN`.
 
 The read-only mount is read by users other than the one the server runs
 as: build users, and the kernel acting for the overlayfs mounts above it. It
@@ -35,15 +61,20 @@ which makes the kernel check the reported modes itself. With the fixed
 attributes this gives one policy for every mount of every tree: anyone may
 read any file and enter any directory, and nobody may write.
 
-## How the overlay mounts are made
+## How the mounts are made
 
-The two overlay mounts are made with the new mount interface: `fsopen`, one
-`fsconfig` call per entry of `imageConfig` or `writableConfig`, `fsconfig`
-with `FSCONFIG_CMD_CREATE`, then `fsmount` and `move_mount`. Every layer is
-passed as an open directory descriptor (`FSCONFIG_SET_FD`), never as a path
-string. A descriptor carries no text for the kernel to parse, so no byte of
-a path can be read as a separator, there is nothing to escape, and no length
-limit applies (`config_layers`). This needs Linux 6.13 or later.
+The overlay mounts and the read-only FUSE mount are made with the new mount
+interface: `fsopen` (`"overlay"` or `"fuse"`), one `fsconfig` call per entry
+of `readOnlyConfig`, `imageConfig`, or `writableConfig`, `fsconfig` with
+`FSCONFIG_CMD_CREATE`, then `fsmount` and `move_mount`. Using `fsopen` +
+`fsconfig` + `fsmount` for the read-only FUSE mount (`readOnlyConfig`)
+produces a detached mount descriptor that `Realize.replace` can atomically
+install beneath an existing mount via `move_mount(..., MOVE_MOUNT_BENEATH)`.
+Every overlay layer is passed as an open directory descriptor
+(`FSCONFIG_SET_FD`), never as a path string. A descriptor carries no text
+for the kernel to parse, so no byte of a path can be read as a separator,
+there is nothing to escape, and no length limit applies (`config_layers`).
+This needs Linux 6.13 or later for descriptor-based overlayfs layers.
 
 Checked against the Linux 6.18 source (`fs/overlayfs/params.c`,
 `fs/fsopen.c`) and `Documentation/filesystems/overlayfs.rst`:
@@ -79,8 +110,9 @@ same test covers the descriptor form.
 * `copyUp_stable`: a file overlayfs copies up with its mode unchanged
   commits to the node it was.
 * `open_valid`, `lookup_valid`, `lookup_assigns`, `lookup_stable`,
-  `ino_distinct`: on one connection a node keeps its number, and two nodes
-  never share one.
+  `ino_distinct`, `ino_ne_unknown`: on one connection a node keeps its
+  number, two nodes never share one, and no node ever receives the
+  `unknownIno` (`0xFFFFFFFF`) sentinel.
 * `everyone_reaches`, `everyone_reads`, `everyone_traverses`,
   `nobody_writes`, `no_write_bits`: every user can read every file and list
   and enter every directory of the read-only mount, and no user can write.
@@ -171,6 +203,15 @@ def rootIno : Nat := 1
 /-- The first inode number given to a node other than the root. -/
 def firstIno : Nat := 16
 
+/-- The sentinel inode number reserved for unlooked-up directory entries
+(`FUSE_UNKNOWN_INO`, `0xFFFFFFFF`). `Conn.lookup` skips it so no live node
+can ever collide with the sentinel. -/
+def unknownIno : Nat := 0xFFFFFFFF
+
+/-- The next candidate inode number strictly above `n`, skipping `unknownIno`. -/
+def nextIno (n : Nat) : Nat :=
+  if n + 1 = unknownIno then n + 2 else n + 1
+
 /-- One connection's inode table. A node is known by its path from the
 mount's root: the tree never changes while mounted and has no hard links. -/
 structure Conn where
@@ -193,28 +234,36 @@ def Conn.ino (conn : Conn) (path : Path) : Option Nat :=
   if path = [] then some rootIno else assignedTo path conn.assigned
 
 /-- A lookup of an existing node: its inode number and the connection
-afterwards. The first lookup of a node gives it the next number. The entry
-stays for the life of the connection, also after the kernel forgets the
-inode, so a later lookup answers the same number. -/
+afterwards. The first lookup of a node gives it the next number, skipping
+`unknownIno` (`0xFFFFFFFF`) if ever reached. The entry stays for the life of
+the connection, also after the kernel forgets the inode, so a later lookup
+answers the same number. -/
 def Conn.lookup (conn : Conn) (path : Path) : Conn × Nat :=
   match conn.ino path with
   | some ino => (conn, ino)
-  | none => ({ next := conn.next + 1, assigned := (path, conn.next) :: conn.assigned }, conn.next)
+  | none =>
+    let ino := if conn.next = unknownIno then conn.next + 1 else conn.next
+    ({ next := nextIno ino, assigned := (path, ino) :: conn.assigned }, ino)
 
 /-- What holds of every connection: numbers given out lie between the first
-number and the next one, and no number was given to two paths. -/
+number and the next one, none equals the `unknownIno` sentinel, and no number
+was given to two paths. -/
 structure Valid (conn : Conn) : Prop where
   /-- Numbering starts at `firstIno`. -/
   floor : firstIno ≤ conn.next
-  /-- Every number given out is at least `firstIno` and below `next`. -/
-  range : ∀ path ino, assignedTo path conn.assigned = some ino → firstIno ≤ ino ∧ ino < conn.next
+  /-- The next candidate number is never `unknownIno`. -/
+  nextNotUnknown : conn.next ≠ unknownIno
+  /-- Every number given out is at least `firstIno`, below `next`, and never
+  `unknownIno`. -/
+  range : ∀ path ino, assignedTo path conn.assigned = some ino →
+    firstIno ≤ ino ∧ ino < conn.next ∧ ino ≠ unknownIno
   /-- No number was given out twice. -/
   distinct : ∀ first second ino, assignedTo first conn.assigned = some ino →
     assignedTo second conn.assigned = some ino → first = second
 
 /-- A new connection is valid. -/
 theorem open_valid : Valid Conn.open :=
-  ⟨Nat.le_refl _, fun _ _ found => by simp [Conn.open, assignedTo] at found,
+  ⟨Nat.le_refl _, by decide, fun _ _ found => by simp [Conn.open, assignedTo] at found,
     fun _ _ _ found => by simp [Conn.open, assignedTo] at found⟩
 
 /-- A lookup keeps a connection valid. -/
@@ -222,14 +271,22 @@ theorem lookup_valid {conn : Conn} (valid : Valid conn) (path : Path) : Valid (c
   unfold Conn.lookup
   split
   · exact valid
-  · show Valid { next := conn.next + 1, assigned := (path, conn.next) :: conn.assigned }
-    refine ⟨Nat.le_succ_of_le valid.floor, ?_, ?_⟩
+  · have notUnknown : conn.next ≠ unknownIno := valid.nextNotUnknown
+    have floor : firstIno ≤ conn.next := valid.floor
+    simp only [notUnknown, ↓reduceIte]
+    show Valid { next := nextIno conn.next, assigned := (path, conn.next) :: conn.assigned }
+    have stepGt : conn.next < nextIno conn.next := by
+      unfold nextIno
+      split <;> omega
+    have stepNotUnknown : nextIno conn.next ≠ unknownIno := by
+      unfold nextIno
+      split <;> omega
+    refine ⟨by show firstIno ≤ nextIno conn.next; omega, stepNotUnknown, ?_, ?_⟩
     · intro other ino found
-      show firstIno ≤ ino ∧ ino < conn.next + 1
+      show firstIno ≤ ino ∧ ino < nextIno conn.next ∧ ino ≠ unknownIno
       simp only [assignedTo] at found
       split at found
       · simp only [Option.some.injEq] at found
-        have := valid.floor
         omega
       · have := valid.range other ino found
         omega
@@ -280,6 +337,16 @@ theorem ino_distinct {conn : Conn} (valid : Valid conn) {first second : Path} {i
     simp only [Option.some.injEq, rootIno, firstIno] at two this
     omega
   · exact valid.distinct first second ino one two
+
+/-- No node on a valid connection ever receives the `unknownIno` sentinel. -/
+theorem ino_ne_unknown {conn : Conn} (valid : Valid conn) {path : Path} {ino : Nat}
+    (found : conn.ino path = some ino) : ino ≠ unknownIno := by
+  unfold Conn.ino at found
+  split at found
+  · simp only [Option.some.injEq] at found
+    rw [← found]
+    decide
+  · exact (valid.range path ino found).2.2
 
 /-- What `stat` reports. -/
 structure Stat where
@@ -537,12 +604,17 @@ def imageCall (image sealedDir : Bytes) : MountCall :=
       ascii "redirect_dir=follow", ascii "verity=require"] }
 
 /-- The writable mount. `lower` is where the read-only mount is mounted.
-`redirect_dir=off`, `metacopy=off`, and `index=off` keep the upper directory
-to the three forms `Overlay` reads. -/
+`redirect_dir=nofollow`, `metacopy=off`, and `index=off` keep the upper
+directory to the three forms `Overlay` reads while remaining compatible with
+`userxattr` (Linux overlayfs rejects `redirect_dir=off` with `userxattr`
+because `off` leaves `redirect_follow` enabled). `userxattr` stores overlayfs
+metadata in `user.overlay.*` so an unprivileged committer can read opaque and
+xwhiteout markers without `CAP_SYS_ADMIN` silent `-ENODATA` corruption. -/
 def writableCall (lower upper work : Bytes) : MountCall :=
   { fstype := ascii "overlay", source := ascii "overlay", flags := [.noSuid, .noDev],
     options := [ascii "lowerdir=" ++ escape lower, ascii "upperdir=" ++ escape upper,
-      ascii "workdir=" ++ escape work, ascii "redirect_dir=off", ascii "metacopy=off", ascii "index=off"] }
+      ascii "workdir=" ++ escape work, ascii "redirect_dir=nofollow", ascii "metacopy=off", ascii "index=off",
+      ascii "userxattr"] }
 
 /-- Whether a path can be passed to the kernel: absolute, and without a NUL
 byte. -/
@@ -573,7 +645,7 @@ theorem sealed_fixed (text : Bytes) (clean : plain comma text = true) : sealed c
   have := sealed_plain_append comma text [] clean
   rwa [List.append_nil] at this
 
-/-- The kernel reads the writable mount's data argument as exactly its six
+/-- The kernel reads the writable mount's data argument as exactly its seven
 options, whatever bytes the three paths hold. No path can end its option
 early, add an option, or change another. -/
 theorem writable_options (lower upper work : Bytes) :
@@ -581,10 +653,11 @@ theorem writable_options (lower upper work : Bytes) :
   refine split_join comma _ (by simp [writableCall]) ?_
   intro option member
   simp only [writableCall, List.mem_cons, List.not_mem_nil, or_false] at member
-  rcases member with h | h | h | h | h | h <;> subst h
+  rcases member with h | h | h | h | h | h | h <;> subst h
   · exact sealed_option _ _ (by decide)
   · exact sealed_option _ _ (by decide)
   · exact sealed_option _ _ (by decide)
+  · exact sealed_fixed _ (by decide)
   · exact sealed_fixed _ (by decide)
   · exact sealed_fixed _ (by decide)
   · exact sealed_fixed _ (by decide)
@@ -715,9 +788,10 @@ theorem no_write_bits (uid : Nat) (groups : List Nat) (node : Node) (notLink : (
   | symlink target => simp [attr] at notLink
   | dir entries => simp [attr, Access.bit]
 
-/-! ## Overlay mounts by descriptor -/
+/-! ## Mounts by the new mount interface (`fsopen` / `fsconfig`) -/
 
-/-- One `fsconfig` call on an overlayfs context. -/
+/-- One `fsconfig` call on a filesystem context (`fsopen("overlay")` or
+`fsopen("fuse")`). -/
 inductive Config where
   /-- `FSCONFIG_SET_FD`: the layer `key` is the directory at `path`, passed
   as a descriptor opened with `O_PATH | O_DIRECTORY | O_CLOEXEC`. -/
@@ -728,21 +802,37 @@ inductive Config where
   | flag (key : Bytes)
   deriving DecidableEq, Repr
 
-/-- The image mount's `fsconfig` calls, in order, before
-`FSCONFIG_CMD_CREATE`. The mount is then attached with `nosuid` and
+/-- The read-only FUSE mount's `fsconfig` calls on `fsopen("fuse")`, in order,
+before `FSCONFIG_CMD_CREATE` and `fsmount`. Using the new mount interface
+produces a detached mount descriptor that `Realize.replace` can install
+beneath an existing mount via `move_mount(..., MOVE_MOUNT_BENEATH)`. The
+detached mount is attached with `MOUNT_ATTR_RDONLY`, `MOUNT_ATTR_NOSUID`,
+and `MOUNT_ATTR_NODEV`. -/
+def readOnlyConfig (fd uid gid : Nat) : List Config :=
+  [.string (ascii "source") (ascii "terrane"), .string (ascii "subtype") (ascii "terrane"),
+    .string (ascii "fd") (decimal fd), .string (ascii "rootmode") (ascii "40000"),
+    .string (ascii "user_id") (decimal uid), .string (ascii "group_id") (decimal gid),
+    .flag (ascii "default_permissions"), .flag (ascii "allow_other"), .flag (ascii "ro")]
+
+/-- The image mount's `fsconfig` calls on `fsopen("overlay")`, in order,
+before `FSCONFIG_CMD_CREATE`. The mount is then attached with `nosuid` and
 `nodev`. -/
 def imageConfig (image sealedDir : Bytes) : List Config :=
   [.descriptor (ascii "lowerdir+") image, .descriptor (ascii "datadir+") sealedDir,
     .string (ascii "metacopy") (ascii "on"), .string (ascii "redirect_dir") (ascii "follow"),
     .string (ascii "verity") (ascii "require"), .flag (ascii "ro")]
 
-/-- The writable mount's `fsconfig` calls, in order, before
-`FSCONFIG_CMD_CREATE`. The mount is then attached with `nosuid` and
-`nodev`. -/
+/-- The writable mount's `fsconfig` calls on `fsopen("overlay")`, in order,
+before `FSCONFIG_CMD_CREATE`. `userxattr` keeps overlayfs metadata in
+`user.overlay.*` so unprivileged committers never hit silent `-ENODATA` on
+`trusted.overlay.*`. When exposing to a non-root build user, apply
+`mount_setattr` with `MOUNT_ATTR_IDMAP` on the detached mount descriptor
+from `fsmount` before `move_mount`, attaching with `nosuid` and `nodev`. -/
 def writableConfig (lower upper work : Bytes) : List Config :=
   [.descriptor (ascii "lowerdir+") lower, .descriptor (ascii "upperdir") upper,
-    .descriptor (ascii "workdir") work, .string (ascii "redirect_dir") (ascii "off"),
-    .string (ascii "metacopy") (ascii "off"), .string (ascii "index") (ascii "off")]
+    .descriptor (ascii "workdir") work, .string (ascii "redirect_dir") (ascii "nofollow"),
+    .string (ascii "metacopy") (ascii "off"), .string (ascii "index") (ascii "off"),
+    .flag (ascii "userxattr")]
 
 /-- The image mount's calls, or nothing when a path is not absolute or
 contains a NUL byte. -/

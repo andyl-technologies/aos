@@ -140,10 +140,12 @@ def pathOf (s : String) : Path :=
 def octal (n : Nat) : String :=
   "0" ++ String.ofList (Nat.toDigits 8 n)
 
-/-- The number an octal string denotes. -/
+/-- The number a non-empty octal string denotes. -/
 def unoctal (s : String) : Except String Nat :=
-  s.toList.foldlM (init := 0) fun value c =>
-    if '0' ≤ c ∧ c ≤ '7' then .ok (value * 8 + (c.toNat - 48)) else .error s!"not octal: {s}"
+  if s.isEmpty then .error "not octal: empty string"
+  else
+    s.toList.foldlM (init := 0) fun value c =>
+      if '0' ≤ c ∧ c ≤ '7' then .ok (value * 8 + (c.toNat - 48)) else .error s!"not octal: {s}"
 
 /-! ## `overlay`: committing an upper directory
 
@@ -153,6 +155,7 @@ UPPER = {"file": {"mode": OCTAL, "text": STRING}}        (or "hex")
       | {"symlink": STRING}
       | {"dir": {"opaque": BOOL, "entries": [[NAME, UPPER], ...]}}
       | {"whiteout": true}
+      | {"xwhiteout": true}
       | {"special": "fifo" | "socket" | {"char": [MAJOR, MINOR]} | {"block": [MAJOR, MINOR]}}
 output: {"edits": [EDIT, ...], "committed": TREE}
      or {"refused": [PATH, ...]}
@@ -160,7 +163,9 @@ EDIT  = {"remove": PATH} | {"mkdir": PATH} | {"put": PATH, "node": TREE}
 ```
 
 `upper` lists entries in the order the directory is read. `OCTAL` is a
-string such as `"0755"`. `{"whiteout": true}` is the character device 0:0. -/
+string such as `"0755"`. `{"whiteout": true}` is the character device 0:0
+and `{"xwhiteout": true}` is a Linux 6.7+ `user.overlay.whiteout` regular
+0-byte file. -/
 
 /-- Reads a device number pair. -/
 def deviceFromJson (j : Json) : Except String (Nat × Nat) := do
@@ -189,9 +194,15 @@ partial def upperFromJson (j : Json) : Except String Overlay.Upper :=
     | .error _ => do
       let (major, minor) ← deviceFromJson (← special.getObjVal? "block")
       return .special (.blockDevice major minor)
-  | _, _, _, _ => do
-    let _ ← j.getObjVal? "whiteout"
-    return .special .whiteout
+  | _, _, _, _ =>
+    match j.getObjVal? "whiteout", j.getObjVal? "xwhiteout" with
+    | .ok val, _ => do
+      if ← val.getBool? then return .special .whiteout
+      else throw "whiteout must be true"
+    | _, .ok val => do
+      if ← val.getBool? then return .xwhiteout
+      else throw "xwhiteout must be true"
+    | .error _, .error _ => throw "expected file, symlink, dir, special, whiteout, or xwhiteout"
 
 /-- Reads an upper directory's entries. -/
 partial def layerFromJson (j : Json) : Except String Overlay.Layer := do
@@ -250,7 +261,7 @@ input:  {"tree": TREE, "lookups": [PATH, ...], "list": PATH,
          "image": {"image": STRING, "sealed": STRING},
          "writable": {"lower": STRING, "upper": STRING, "work": STRING}}
 output: {"stats": [STAT | null, ...], "listing": [[NAME, KIND], ...],
-         "readOnly": CALL, "image": MOUNT, "writable": MOUNT}
+         "readOnly": MOUNT, "image": MOUNT, "writable": MOUNT}
 MOUNT = {"config": [CONFIG, ...] | null, "fallback": CALL | null}
 CONFIG = {"descriptor": KEY, "path": STRING} | {"string": KEY, "value": STRING} | {"flag": KEY}
 STAT  = {"ino": N, "kind": KIND, "mode": OCTAL, "uid": N, "gid": N, "nlink": N,
@@ -326,9 +337,11 @@ def mount (j : Json) : Except String Json := do
         | none => throw s!"nothing at {list}"
       fields := fields ++ [("listing", Json.arr entries.toArray)]
   if let .ok fuse := j.getObjVal? "readOnly" then
-    let call := Mount.readOnlyMount (← fuse.getObjValAs? Nat "fd") (← fuse.getObjValAs? Nat "uid")
-      (← fuse.getObjValAs? Nat "gid")
-    fields := fields ++ [("readOnly", ← callToJson call)]
+    let fd ← fuse.getObjValAs? Nat "fd"
+    let uid ← fuse.getObjValAs? Nat "uid"
+    let gid ← fuse.getObjValAs? Nat "gid"
+    fields := fields ++
+      [("readOnly", ← mountToJson (some (Mount.readOnlyConfig fd uid gid)) (some (Mount.readOnlyMount fd uid gid)))]
   if let .ok image := j.getObjVal? "image" then
     let layer := utf8 (← image.getObjValAs? String "image")
     let sealedDir := utf8 (← image.getObjValAs? String "sealed")

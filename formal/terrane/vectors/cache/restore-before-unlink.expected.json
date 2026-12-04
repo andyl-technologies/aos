@@ -8,6 +8,7 @@
   "refused",
   "served"],
  "reservations": [],
+ "quarantined": [],
  "now": 0,
  "ledger": {"resident": 3, "reserved": 0, "pending": 0},
  "leases": [{"released": false, "keys": ["aaa"], "id": 7, "expiry": 10}],

@@ -1,4 +1,5 @@
 import Terrane.Base
+import Terrane.Ident
 import Terrane.Relation
 
 /-!
@@ -11,9 +12,15 @@ chunk bodies, keeps the ledger and the leases, and decides what is deleted.
 turns a file the cache has verified into an immutable file under `sealed/`.
 It is the only writer of `sealed/`, `staging/`, and `pending/`, so a fault in
 the larger, network-facing cache cannot put a wrong byte under a sealed name.
+`sealed/` carries mode `0o2750` (setgid `terrane-cache`), and every sealed file
+carries mode `0o440` (`sealedMode`), so `terrane-cached` can open sealed files
+read-only while only `terrane-seal` can create, link, rename, or unlink names.
 
 This module fixes the directory layout (`Dir`, the path functions, the file
-modes) and specifies the sealer.
+modes) and specifies the sealer. A sealed file's content id is `Ident.fileId`
+(BLAKE3-256 over `"terrane-file-v1"`, a zero byte, and the file's bytes),
+written as 64 lowercase hexadecimal digits (`sealedHex`, `sealedPathOf`), the
+same identifier used by `Terrane.Format.Index` and `Terrane.Composefs`.
 
 ## Sealing
 
@@ -127,13 +134,20 @@ def Dir.writer : Dir → Program
   | .quarantine => .cached
   | .state => .cached
 
+/-- Mode of the `sealed/` directory: owned by `terrane-seal`, group
+`terrane-cache` with setgid (`0o2750`) so newly linked files inherit the
+`terrane-cache` group while only `terrane-seal` can modify the directory. -/
+def sealedDirMode : Nat := 0o2750
+
 /-- Mode of a file in `staging/` while it is written. -/
 def stagingMode : Nat := 0o600
 
-/-- Mode of a file in `sealed/`: readable by its owner, the sealer, and by no
-one else. Readers receive an open descriptor from the cache; they never open
-the path. -/
-def sealedMode : Nat := 0o400
+/-- Mode of a file in `sealed/`: readable by its owner (`terrane-seal`) and
+the `terrane-cache` group (via the setgid `0o2750` `sealed/` directory), and
+writable by no one (`0o440`). `terrane-cached` opens sealed files read-only
+to hand descriptors to readers and mount overlays; readers receive an open
+descriptor from the cache and never open the path directly. -/
+def sealedMode : Nat := 0o440
 
 /-- Mode of a chunk body in `chunks/`. -/
 def chunkMode : Nat := 0o400
@@ -142,11 +156,39 @@ def chunkMode : Nat := 0o400
 def fanout (hex : String) : String :=
   String.ofList (hex.toList.take 2)
 
+/-- The 64 lowercase hex digits of a file's sealed content id (`Ident.fileId`,
+domain `"terrane-file-v1"`, no `blake3:` prefix), matching `Format.Index.fileId`
+and `Composefs`. -/
+def sealedIdHex (bytes : Bytes) : Bytes :=
+  Ident.hexEncode (Ident.fileId bytes).bytes
+
+/-- The string form of `sealedIdHex`: 64 lowercase hexadecimal digits. -/
+def sealedHex (bytes : Bytes) : String :=
+  String.ofList ((sealedIdHex bytes).map fun b => Char.ofNat b.toNat)
+
 /-- Path of a sealed file, relative to the cache root: `sealed/<aa>/<hex>`,
-where `hex` is the 64 lowercase hex digits of the file's content id (no
-`blake3:` prefix) and `aa` its first two digits. -/
+where `hex` is the 64 lowercase hex digits of `Ident.fileId` (no `blake3:`
+prefix) and `aa` its first two digits. -/
 def sealedPath (hex : String) : String :=
   s!"{Dir.sealed.name}/{fanout hex}/{hex}"
+
+/-- Path of a sealed file for `bytes`, relative to the cache root:
+`sealed/<aa>/<64-hex>` using `Ident.fileId` (`"terrane-file-v1"`). -/
+def sealedPathOf (bytes : Bytes) : String :=
+  sealedPath (sealedHex bytes)
+
+/-- A sealed-file hex identifier is always 64 lowercase hex digits. -/
+theorem sealedIdHex_length (bytes : Bytes) : (sealedIdHex bytes).length = 64 := by
+  simp only [sealedIdHex, Ident.hexEncode_length, Ident.fileId_length]
+
+/-- If BLAKE3 has no collisions, two files with the same 64-hex sealed id have
+the same bytes. -/
+theorem sealedIdHex_injective
+    (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) {a b : Bytes}
+    (same : sealedIdHex a = sealedIdHex b) : a = b := by
+  have h := congrArg Ident.hexDecode same
+  simp only [sealedIdHex, Ident.hexDecode_hexEncode, Option.some.injEq] at h
+  exact Ident.fileId_injective blake3 (by cases ha : Ident.fileId a; cases hb : Ident.fileId b; simp_all)
 
 /-- Path of a chunk body: `chunks/<aa>/<hex>` for the chunk id's hex digits. -/
 def chunkPath (hex : String) : String :=
@@ -167,9 +209,11 @@ def chunkPendingPath (hex : String) : String :=
 def pendingPath (hex : String) : String :=
   s!"{Dir.pending.name}/{hex}"
 
-/-- Path of a quarantined entry: `quarantine/<hex>`. -/
-def quarantinePath (hex : String) : String :=
-  s!"{Dir.quarantine.name}/{hex}"
+/-- Path of a quarantined entry: `quarantine/<hex>-<qid>`, with a distinct
+quarantine id so re-fetching the same key never collides with an unpurged
+quarantined copy. -/
+def quarantinePath (hex : String) (qid : Nat) : String :=
+  s!"{Dir.quarantine.name}/{hex}-{qid}"
 
 /-- Path of the lease table, the one file recovery reads and trusts. -/
 def leaseTablePath : String :=
@@ -216,8 +260,8 @@ structure Claim (ι : Type) where
   /-- The file's length in bytes. -/
   length : Nat
 
-/-- The part of the filesystem the sealer acts on. `ι` is the type of content
-ids. -/
+/-- The part of the filesystem the sealer acts on (`staging/`, `sealed/`, and
+`pending/`). `ι` is the type of content ids. -/
 structure Fs (ι : Type) where
   /-- The files, by inode number. -/
   inode : Nat → Option File
@@ -227,10 +271,13 @@ structure Fs (ι : Type) where
   sealed : ι → Option Nat
   /-- Whether a sealed name was present at the last directory fsync. -/
   durable : ι → Bool
+  /-- `pending/`: content id to inode, for sealed files renamed out of `sealed/`
+  and awaiting unlink. -/
+  pending : ι → Option Nat
 
 /-- The empty cache directory. -/
 def Fs.empty {ι : Type} : Fs ι :=
-  ⟨fun _ => none, fun _ => none, fun _ => none, fun _ => false⟩
+  ⟨fun _ => none, fun _ => none, fun _ => none, fun _ => false, fun _ => none⟩
 
 variable {ι : Type} [DecidableEq ι]
 

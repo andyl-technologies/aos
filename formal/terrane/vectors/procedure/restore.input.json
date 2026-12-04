@@ -6,11 +6,13 @@
   "tombstones": [
    {
     "domain": "public",
-    "pack": "blake3:abababababababababababababababababababababababababababababababab"
+    "pack": "blake3:abababababababababababababababababababababababababababababababab",
+    "nonce": "101112131415161718191a1b1c1d1e1f"
    },
    {
     "domain": "team",
-    "pack": "blake3:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    "pack": "blake3:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "nonce": "202122232425262728292a2b2c2d2e2f"
    }
   ]
  }

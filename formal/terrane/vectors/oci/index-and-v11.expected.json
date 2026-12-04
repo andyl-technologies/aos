@@ -1,0 +1,157 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "file", "contents": "{\"architecture\":\"amd64\"}"},
+          "name":
+          "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"},
+         {"node": {"type": "file", "contents": "layer-amd64"},
+          "name":
+          "e9d326a28c1ed49efae7e1848c1a75724da2ddc498d883f242bdb8d3c0fd2fd7"}]},
+       "name": "sha256"}]},
+    "name": "blobs"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d\n"},
+             "name":
+             "sha256:2c8bf242766b896624097c674713d16d4402a7333b5878976160a76423903bed"}]},
+          "name": "manifest-refs"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[\"amd64\"]}"},
+             "name":
+             "sha256:2c8bf242766b896624097c674713d16d4402a7333b5878976160a76423903bed"},
+            {"node":
+             {"type": "file",
+              "contents":
+              "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":\"amd64\"}"},
+             "name":
+             "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"},
+            {"node":
+             {"type": "file",
+              "contents":
+              "{\"schemaVersion\":2,\"artifactType\":\"application/vnd.example.sig\",\"subject\":\"amd64\"}"},
+             "name":
+             "sha256:7b6b3e7f2180edb3de3423d5389ca748e111f2c6cb5c6e2ee474fab07a6aad15"}]},
+          "name": "manifests"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents": "application/vnd.oci.image.index.v1+json"},
+             "name":
+             "sha256:2c8bf242766b896624097c674713d16d4402a7333b5878976160a76423903bed"},
+            {"node":
+             {"type": "file",
+              "contents": "application/vnd.oci.image.manifest.v1+json"},
+             "name":
+             "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"},
+            {"node":
+             {"type": "file",
+              "contents": "application/vnd.oci.artifact.manifest.v1+json"},
+             "name":
+             "sha256:7b6b3e7f2180edb3de3423d5389ca748e111f2c6cb5c6e2ee474fab07a6aad15"}]},
+          "name": "media-types"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node": {"type": "file", "contents": ""},
+             "name":
+             "sha256:2c8bf242766b896624097c674713d16d4402a7333b5878976160a76423903bed"},
+            {"node":
+             {"type": "file",
+              "contents":
+              "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\ne9d326a28c1ed49efae7e1848c1a75724da2ddc498d883f242bdb8d3c0fd2fd7\n"},
+             "name":
+             "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"},
+            {"node": {"type": "file", "contents": ""},
+             "name":
+             "sha256:7b6b3e7f2180edb3de3423d5389ca748e111f2c6cb5c6e2ee474fab07a6aad15"}]},
+          "name": "refs"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"},
+             "name":
+             "sha256:7b6b3e7f2180edb3de3423d5389ca748e111f2c6cb5c6e2ee474fab07a6aad15"}]},
+          "name": "subjects"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "symlink",
+              "target":
+              "../manifests/sha256:2c8bf242766b896624097c674713d16d4402a7333b5878976160a76423903bed"},
+             "name": "latest"}]},
+          "name": "tags"}]},
+       "name": "library:app"}]},
+    "name": "repos"}]},
+ "responses":
+ [{"verb": "commit",
+   "created":
+   "sha256:7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"},
+  {"verb": "commit",
+   "created":
+   "sha256:e9d326a28c1ed49efae7e1848c1a75724da2ddc498d883f242bdb8d3c0fd2fd7"},
+  {"verb": "commit", "uploadFallback": true},
+  {"verb": "commit",
+   "created":
+   "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"},
+  {"verb": "commit", "refused": "manifestUnknown"},
+  {"verb": "commit",
+   "created":
+   "sha256:2c8bf242766b896624097c674713d16d4402a7333b5878976160a76423903bed"},
+  {"verb": "read",
+   "size": 95,
+   "mediaType": "application/vnd.oci.image.index.v1+json",
+   "digest":
+   "sha256:2c8bf242766b896624097c674713d16d4402a7333b5878976160a76423903bed"},
+  {"verb": "read",
+   "mediaType": "application/vnd.oci.image.index.v1+json",
+   "manifest":
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[\"amd64\"]}",
+   "digest":
+   "sha256:2c8bf242766b896624097c674713d16d4402a7333b5878976160a76423903bed"},
+  {"verb": "commit", "refused": "denied"},
+  {"verb": "commit",
+   "created":
+   "sha256:7b6b3e7f2180edb3de3423d5389ca748e111f2c6cb5c6e2ee474fab07a6aad15"},
+  {"verb": "read",
+   "referrers":
+   [{"size": 82,
+     "mediaType": "application/vnd.oci.artifact.manifest.v1+json",
+     "digest":
+     "sha256:7b6b3e7f2180edb3de3423d5389ca748e111f2c6cb5c6e2ee474fab07a6aad15"}]},
+  {"verb": "commit", "deleted": true},
+  {"verb": "read",
+   "mediaType": "application/vnd.oci.image.manifest.v1+json",
+   "manifest":
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":\"amd64\"}",
+   "digest":
+   "sha256:2d23d69e2c1145898a309439a7ea5c247c5564388e5ff9b45d1e9f92575ec27d"},
+  {"verb": "read", "refused": "digestInvalid"},
+  {"verb": "read", "refused": "digestInvalid"},
+  {"verb": "commit", "refused": "digestInvalid"}]}

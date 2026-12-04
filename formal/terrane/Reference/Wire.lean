@@ -414,12 +414,14 @@ end Status
 
 ```text
 input:  {"config": {"issuers": [KEY, ...], "info": TEXT, "writable": BOOL,
-                    "maxPack": NAT, "room": NAT, "delay": NAT, "skew": NAT},
+                    "maxPack": NAT, "room": NAT, "delay": NAT, "skew": NAT,
+                    "packNonce": HEX},
          "objects": [{"id": ID, "children": [ID, ...]}, ...],
          "descends": [{"new": ID, "old": ID}, ...],
          "stamps": [{"commit": ID, "token": ID, "time": NAT}, ...],
+         "invalidCommits": [ID, ...],
          "store": [{"domain": DOMAIN,
-                    "packs": [{"id": ID, "index": HEX}, ...],
+                    "packs": [{"id": ID, "index": HEX, "nonce": HEX}, ...],
                     "tombstones": [{"pack": ID, "epoch": NAT, "written": NAT,
                                     "modified": NAT}, ...],
                     "refs": [{"name": NAME, "record": RECORD}, ...],
@@ -503,16 +505,27 @@ def parseRows (j : Json) (key : String) : Except String (List (Refs.Name × Refs
     pure (← parseName (← row.getObjValAs? String "name"), ← parseRecord (← row.getObjVal? "record"))
 
 def parseShelf (j : Json) : Except String Shelf := do
-  let packs ← (fieldOr (List Json) j "packs" []).mapM fun row => do
+  let packRows ← (fieldOr (List Json) j "packs" []).mapM fun row => do
     match Format.Pack.decodeIndex (← unhex (← row.getObjValAs? String "index")) with
-    | some index => pure (← parseDigest (← row.getObjValAs? String "id"), index)
+    | some index =>
+      let id ← parseDigest (← row.getObjValAs? String "id")
+      let nonce ← match optional String row "nonce" with
+        | some value => unhex value
+        | none => pure defaultNonce
+      pure ((id, index), (id, nonce))
     | none => throw "not a pack index"
   let tombstones ← (fieldOr (List Json) j "tombstones" []).mapM fun row => do
     let value : Format.Records.Tombstone :=
       ⟨← row.getObjValAs? Nat "epoch", ← row.getObjValAs? Nat "written"⟩
     pure (← parseDigest (← row.getObjValAs? String "pack"), value,
       ← row.getObjValAs? Nat "modified")
-  return { packs, tombstones, refs := ← parseRows j "refs", logs := ← parseRows j "logs" }
+  return {
+    packs := packRows.map (·.1)
+    packNonces := packRows.map (·.2)
+    tombstones
+    refs := ← parseRows j "refs"
+    logs := ← parseRows j "logs"
+  }
 
 def parseShelves (rows : List Json) : Except String (Domains.Domain → Shelf) := do
   let shelves ← rows.mapM fun row => do pure (← domainField row "domain", ← parseShelf row)
@@ -533,6 +546,10 @@ def parseConfig (j : Json) : Except String Config := do
   let stamps ← (fieldOr (List Json) j "stamps" []).mapM fun row => do
     pure (← parseDigest (← row.getObjValAs? String "commit"),
       (← parseDigest (← row.getObjValAs? String "token"), ← row.getObjValAs? Nat "time"))
+  let invalidCommits ← digests j "invalidCommits"
+  let packNonce ← match optional String config "packNonce" with
+    | some value => unhex value
+    | none => pure defaultNonce
   let standard := Collect.Timing.standard
   return {
     verify := verify
@@ -552,6 +569,8 @@ def parseConfig (j : Json) : Except String Config := do
       skew := fieldOr Nat config "skew" standard.skew }
     descends := fun new old => ancestry.contains (new, old)
     stamp := fun commit => (stamps.lookup commit).getD (⟨[]⟩, 0)
+    packNonce := packNonce
+    commitValid := fun commit => !invalidCommits.contains commit
   }
 
 def parseBody (j : Json) : Except String Bytes := do
@@ -644,8 +663,8 @@ def operationJson : Operation → Json
   | .delete key => Json.mkObj [("delete", keyJson key)]
 
 def effectFields : Effect → List (String × Json)
-  | .putPack domain pack _ _ => [("putPack", digestJson pack), ("domain", domainJson domain)]
-  | .restore domain pack => [("restore", digestJson pack), ("domain", domainJson domain)]
+  | .putPack domain pack _ _ _ => [("putPack", digestJson pack), ("domain", domainJson domain)]
+  | .restore domain pack _ => [("restore", digestJson pack), ("domain", domainJson domain)]
   | .swapRef domain name expected new =>
     [("swapRef", Route.nameText name), ("domain", domainJson domain),
       ("expected", orNull recordJson expected), ("new", recordJson new)]

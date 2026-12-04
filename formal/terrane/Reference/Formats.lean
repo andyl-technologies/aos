@@ -44,11 +44,22 @@ def unhex (s : String) : Except String Bytes :=
   | some bytes => pure bytes
   | none => throw s!"not lowercase hexadecimal: {s}"
 
+/-- Structural equality on `Format.Commit.Commit` for round-trip checking in
+`encoded`. -/
+private instance : BEq Format.Commit.Commit where
+  beq a b :=
+    a.tree == b.tree && a.parents == b.parents && a.author == b.author && a.time == b.time &&
+      a.message == b.message && a.token == b.token && a.signer == b.signer &&
+      a.signature == b.signature
+
 /-- The answer for an encoded object: its bytes, and more fields. An object
-that cannot be written is refused. -/
-def encoded {α : Type} (layout : Layout α) (x : α) (more : Bytes → List (String × Json)) : Json :=
-  if (layout.toValue x).wellFormed && (layout.decode (layout.encode x)).isSome then
-    Json.mkObj (("hex", Json.str (hex (layout.encode x))) :: more (layout.encode x))
+that cannot be written, or whose encoded bytes do not decode back to the same
+object (for example `Stored.inner 0 []`), is refused. -/
+def encoded {α : Type} [BEq α] (layout : Layout α) (x : α)
+    (more : Bytes → List (String × Json)) : Json :=
+  let bytes := layout.encode x
+  if (layout.toValue x).wellFormed && (layout.decode bytes == some x) then
+    Json.mkObj (("hex", Json.str (hex bytes)) :: more bytes)
   else Json.mkObj [("error", "notRepresentable")]
 
 /-- The answer for a decoded object, or `null`. -/

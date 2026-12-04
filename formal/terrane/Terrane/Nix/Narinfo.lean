@@ -23,11 +23,12 @@ CA: fixed:r:sha256:1b4sb93wp679q4zx9k1ignby1yna3z7c4c2ri3wphylbc2dwsys0
 
 ## Format
 
-The text is a sequence of lines. Each line is a key, the two bytes `: `, a
-value, and a newline. A key holds no `:`; the key ends at the first one. The
-last line ends with a newline like every other. `parse` accepts exactly
-this, so the text is recovered from the parsed lines byte for byte
-(`parse_sound`). Keys this module does not name (`Deriver`, `Sig`, `CA`, and
+The text is a sequence of lines. Each line is a key, a colon, then either a
+space and a value (`Key: value`) or an empty value right before the newline
+(`Key:`), and a newline. A key holds no `:`; the key ends at the first one.
+The last line ends with a newline like every other. `parse` accepts exactly
+this, and `render` writes canonical `Key: value\n` lines (`parse_render`,
+`parse_sound`). Keys this module does not name (`Deriver`, `Sig`, `CA`, and
 any other) are kept and never interpreted.
 
 ## What the cache checks on upload
@@ -126,14 +127,15 @@ def takeLine : Bytes → Option (Bytes × Bytes)
       | some (line, after) => some (byte :: line, after)
       | none => none
 
-/-- Splits a line at its first colon, which a space must follow. -/
+/-- Splits a line at its first colon. Either a space and value follow (`Key: value`),
+or the line ends immediately after the colon for an empty value (`Key:`). -/
 def splitField : Bytes → Option Line
   | [] => none
   | byte :: rest =>
     if byte = colon then
       match rest with
+      | [] => some ([], [])
       | next :: value => if next = space then some ([], value) else none
-      | [] => none
     else
       match splitField rest with
       | some (key, value) => some (byte :: key, value)
@@ -217,9 +219,19 @@ theorem splitField_join {key : Bytes} (value : Bytes) (clean : colon ∉ key) :
     have differ : byte ≠ colon := fun same => clean (same ▸ List.mem_cons_self)
     simp [splitField, differ, ih fun listed => clean (List.mem_cons_of_mem _ listed)]
 
-/-- Whatever `splitField` reads was a key, `: `, and a value. -/
+/-- A key and an empty value without a trailing space (`Key:`) also read back. -/
+theorem splitField_empty {key : Bytes} (clean : colon ∉ key) :
+    splitField (key ++ [colon]) = some (key, []) := by
+  induction key with
+  | nil => simp [splitField]
+  | cons byte more ih =>
+    have differ : byte ≠ colon := fun same => clean (same ▸ List.mem_cons_self)
+    simp [splitField, differ, ih fun listed => clean (List.mem_cons_of_mem _ listed)]
+
+/-- Whatever `splitField` reads was a key followed by `: ` and a value, or a
+key followed by `:` with an empty value. -/
 theorem splitField_sound {line key value : Bytes} (split : splitField line = some (key, value)) :
-    line = key ++ colon :: space :: value ∧ colon ∉ key := by
+    (line = key ++ colon :: space :: value ∨ (value = [] ∧ line = key ++ [colon])) ∧ colon ∉ key := by
   induction line generalizing key with
   | nil => simp [splitField] at split
   | cons byte more ih =>
@@ -227,21 +239,26 @@ theorem splitField_sound {line key value : Bytes} (split : splitField line = som
     split at split
     · next ends =>
       split at split
+      · simp only [Option.some.injEq, Prod.mk.injEq] at split
+        simp [← split.1, ← split.2, ends]
       · next next rest =>
         split at split
         · next isSpace =>
           simp only [Option.some.injEq, Prod.mk.injEq] at split
           simp [← split.1, ← split.2, ends, isSpace]
         · simp at split
-      · simp at split
     · next differ =>
       split at split
       · next inner rest found =>
         simp only [Option.some.injEq, Prod.mk.injEq] at split
         obtain ⟨rfl, rfl⟩ := split
         obtain ⟨whole, clean⟩ := ih found
-        simp only [whole, List.cons_append, List.mem_cons, not_or, true_and]
-        exact ⟨fun same => differ same.symm, clean⟩
+        refine ⟨?_, ?_⟩
+        · rcases whole with spaced | ⟨empty, bare⟩
+          · exact .inl (by simp [spaced])
+          · exact .inr ⟨empty, by simp [bare]⟩
+        · simp only [List.mem_cons, not_or]
+          exact ⟨fun same => differ same.symm, clean⟩
       · simp at split
 
 /-- Clean lines are read back from their text, given fuel for each. -/
@@ -262,42 +279,116 @@ theorem parseLines_render {lines : List Line} (clean : ∀ line ∈ lines, Clean
       rw [parseLines, render, takeLine_append _ whole]
       simp [splitField_join _ keyClean, later]
 
-/-- Whatever `parseLines` reads renders to the text it read, and every line
-is clean. -/
+/-- Whatever `parseLines` reads has clean lines. -/
 theorem parseLines_sound {fuel : Nat} {text : Bytes} {lines : List Line}
-    (parsed : parseLines fuel text = some lines) : render lines = text ∧ ∀ line ∈ lines, Clean line := by
+    (parsed : parseLines fuel text = some lines) : ∀ line ∈ lines, Clean line := by
   induction fuel generalizing text lines with
   | zero =>
     simp only [parseLines] at parsed
     split at parsed
-    · next empty =>
-      simp only [Option.some.injEq] at parsed
-      simp [← parsed, empty, render]
+    · simp only [Option.some.injEq] at parsed
+      subst parsed
+      intro _ mem
+      cases mem
     · simp at parsed
   | succ fuel ih =>
     simp only [parseLines] at parsed
     split at parsed
-    · next empty =>
-      simp only [Option.some.injEq] at parsed
-      simp [← parsed, empty, render]
+    · simp only [Option.some.injEq] at parsed
+      subst parsed
+      intro _ mem
+      cases mem
     · split at parsed
       · simp at parsed
       · next line after taken =>
         split at parsed
         · next field fields split later =>
           simp only [Option.some.injEq] at parsed
-          obtain ⟨whole, lineClean⟩ := takeLine_sound taken
+          obtain ⟨_, lineClean⟩ := takeLine_sound taken
           obtain ⟨joined, keyClean⟩ := splitField_sound (key := field.1) (value := field.2) split
-          obtain ⟨rendered, restClean⟩ := ih later
-          rw [joined] at lineClean
-          simp only [List.mem_append, List.mem_cons, not_or] at lineClean
+          have restClean := ih later
           subst parsed
-          refine ⟨by rw [render, rendered, ← joined, ← whole], ?_⟩
           intro other listed
           rcases List.mem_cons.mp listed with same | inRest
-          · exact same ▸ ⟨keyClean, lineClean.1, lineClean.2.2.2⟩
+          · rcases joined with spaced | ⟨empty, bare⟩
+            · rw [spaced] at lineClean
+              simp only [List.mem_append, List.mem_cons, not_or] at lineClean
+              exact same ▸ ⟨keyClean, lineClean.1, lineClean.2.2.2⟩
+            · rw [bare] at lineClean
+              simp only [List.mem_append, List.mem_singleton, not_or] at lineClean
+              exact same ▸ ⟨keyClean, lineClean.1, by simp [empty]⟩
           · exact restClean other inRest
         · simp at parsed
+
+/-- Extra fuel does not change what `parseLines` reads. -/
+theorem parseLines_mono {fuel fuel' : Nat} {text : Bytes} {lines : List Line}
+    (le : fuel ≤ fuel') (parsed : parseLines fuel text = some lines) :
+    parseLines fuel' text = some lines := by
+  induction fuel generalizing fuel' text lines with
+  | zero =>
+    simp only [parseLines] at parsed
+    split at parsed
+    · next empty =>
+      simp only [Option.some.injEq] at parsed
+      subst parsed empty
+      cases fuel' <;> simp [parseLines]
+    · simp at parsed
+  | succ fuel ih =>
+    cases fuel' with
+    | zero => omega
+    | succ fuel' =>
+      simp only [parseLines] at parsed ⊢
+      split at parsed
+      · next empty => simp [empty] at parsed ⊢; exact parsed
+      · next nonempty =>
+        simp only [nonempty, ↓reduceIte]
+        split at parsed
+        · simp at parsed
+        · next line after taken =>
+          split at parsed
+          · next field fields split later =>
+            simp only [Option.some.injEq] at parsed
+            simp [split, ih (Nat.le_of_succ_le_succ le) later, parsed]
+          · simp at parsed
+
+/-- Concatenating two parsed texts parses to their concatenated lines. -/
+theorem parseLines_append {fuel₁ fuel₂ : Nat} {text₁ text₂ : Bytes} {lines₁ lines₂ : List Line}
+    (p₁ : parseLines fuel₁ text₁ = some lines₁) (p₂ : parseLines fuel₂ text₂ = some lines₂) :
+    parseLines (fuel₁ + fuel₂) (text₁ ++ text₂) = some (lines₁ ++ lines₂) := by
+  induction fuel₁ generalizing text₁ lines₁ with
+  | zero =>
+    simp only [parseLines] at p₁
+    split at p₁
+    · next empty =>
+      simp only [Option.some.injEq] at p₁
+      subst p₁ empty
+      simpa using p₂
+    · simp at p₁
+  | succ fuel₁ ih =>
+    simp only [parseLines] at p₁
+    split at p₁
+    · next empty =>
+      simp only [Option.some.injEq] at p₁
+      subst p₁ empty
+      simpa using parseLines_mono (Nat.le_add_left fuel₂ (fuel₁ + 1)) p₂
+    · next nonempty =>
+      split at p₁
+      · simp at p₁
+      · next line after taken =>
+        split at p₁
+        · next field fields split later =>
+          simp only [Option.some.injEq] at p₁
+          subst p₁
+          obtain ⟨whole, lineClean⟩ := takeLine_sound taken
+          have nonEmptyAppend : text₁ ++ text₂ ≠ [] := fun h =>
+            nonempty (List.append_eq_nil_iff.mp h).1
+          have takenAppend : takeLine (text₁ ++ text₂) = some (line, after ++ text₂) := by
+            rw [whole, List.append_assoc, List.cons_append]
+            exact takeLine_append (after ++ text₂) lineClean
+          have step : fuel₁ + 1 + fuel₂ = (fuel₁ + fuel₂) + 1 := by omega
+          rw [step, parseLines]
+          simp only [nonEmptyAppend, ↓reduceIte, takenAppend, split, ih later, List.cons_append]
+        · simp at p₁
 
 /-- The text of lines is at least as long as their count. -/
 theorem render_length (lines : List Line) : lines.length ≤ (render lines).length := by
@@ -307,10 +398,9 @@ theorem render_length (lines : List Line) : lines.length ≤ (render lines).leng
     simp only [render, List.length_append, List.length_cons]
     omega
 
-/-- `parse` keeps the text, and the lines it returns render to that text
-byte for byte. -/
+/-- `parse` keeps the text, and every parsed line is clean. -/
 theorem parse_sound {text : Bytes} {info : Narinfo} (parsed : parse text = some info) :
-    info.text = text ∧ render info.lines = text ∧ ∀ line ∈ info.lines, Clean line := by
+    info.text = text ∧ ∀ line ∈ info.lines, Clean line := by
   unfold parse at parsed
   split at parsed
   · next lines read =>
@@ -318,6 +408,21 @@ theorem parse_sound {text : Bytes} {info : Narinfo} (parsed : parse text = some 
     subst parsed
     exact ⟨rfl, parseLines_sound read⟩
   · simp at parsed
+
+/-- Concatenating two parsed narinfos parses to their concatenated lines. -/
+theorem parse_append {text₁ text₂ : Bytes} {info₁ info₂ : Narinfo}
+    (p₁ : parse text₁ = some info₁) (p₂ : parse text₂ = some info₂) :
+    parse (text₁ ++ text₂) = some ⟨text₁ ++ text₂, info₁.lines ++ info₂.lines⟩ := by
+  unfold parse at p₁ p₂ ⊢
+  split at p₁
+  · next lines₁ read₁ =>
+    split at p₂
+    · next lines₂ read₂ =>
+      simp only [Option.some.injEq] at p₁ p₂
+      subst p₁ p₂
+      simp only [List.length_append, parseLines_append read₁ read₂]
+    · simp at p₂
+  · simp at p₁
 
 /-- Clean lines are read back from their text. -/
 theorem parse_render {lines : List Line} (clean : ∀ line ∈ lines, Clean line) :
@@ -505,8 +610,23 @@ def commaJoin : List Bytes → Bytes
   | [only] => only
   | first :: rest => first ++ 0x2C :: commaJoin rest
 
+/-- Inserts a byte string into a strictly ascending list, dropping duplicates. -/
+def insertSorted (item : Bytes) : List Bytes → List Bytes
+  | [] => [item]
+  | head :: rest =>
+    if item < head then item :: head :: rest
+    else if item = head then head :: rest
+    else head :: insertSorted item rest
+
+/-- Sorts byte strings in ascending lexicographical order without duplicates,
+matching stock Nix's `std::set<StorePath>` ordering in
+`ValidPathInfo::fingerprint`. -/
+def sortPaths : List Bytes → List Bytes
+  | [] => []
+  | head :: rest => insertSorted head (sortPaths rest)
+
 /-- The bytes a signature covers:
-`1;<store path>;<NarHash value>;<NarSize value>;<full paths of the references, comma-separated>`.
+`1;<store path>;<NarHash value>;<NarSize value>;<sorted full paths of the references, comma-separated>`.
 Defined for an accepted narinfo. -/
 def fingerprint (storeDir : Bytes) (lines : List Line) : Option Bytes :=
   match check storeDir lines with
@@ -514,7 +634,7 @@ def fingerprint (storeDir : Bytes) (lines : List Line) : Option Bytes :=
   | .ok facts =>
     some (ascii "1;" ++ facts.path.full storeDir ++ 0x3B :: (field keyNarHash lines).getD [] ++
       0x3B :: (field keyNarSize lines).getD [] ++
-      0x3B :: commaJoin (facts.references.map (·.full storeDir)))
+      0x3B :: commaJoin (sortPaths (facts.references.map (·.full storeDir))))
 
 /-- The store path of an accepted narinfo is valid. -/
 theorem check_valid {storeDir : Bytes} {lines : List Line} {facts : Facts}
@@ -644,7 +764,7 @@ theorem rewrite_clean {lines : List Line} (clean : ∀ line ∈ lines, Clean lin
 /-- The served text is a narinfo, and its lines are the rewritten lines. -/
 theorem parse_serve {text : Bytes} {info : Narinfo} (parsed : parse text = some info) :
     parse (serve info) = some ⟨serve info, rewrite info.lines⟩ :=
-  parse_render (rewrite_clean (parse_sound parsed).2.2)
+  parse_render (rewrite_clean (parse_sound parsed).2)
 
 /-- The cache accepts what it serves, with the same facts: a served narinfo
 can be uploaded to another cache with the same store directory. -/
@@ -806,17 +926,15 @@ theorem read_addSignature {storeDir text signature : Bytes} {info : Narinfo} {fa
       simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
       obtain ⟨same, sameFacts⟩ := accepted
       subst same sameFacts
-      obtain ⟨kept, rendered, clean⟩ := parse_sound parsed
-      have added : ∀ line ∈ found.lines ++ [(keySig, signature)], Clean line := by
+      obtain ⟨kept, _⟩ := parse_sound parsed
+      have sigClean : ∀ line ∈ [(keySig, signature)], Clean line := by
         intro line listed
-        rcases List.mem_append.mp listed with old | new
-        · exact clean line old
-        · rw [List.mem_singleton.mp new]
-          exact ⟨show colon ∉ keySig by decide, show newline ∉ keySig by decide, oneLine⟩
-      have whole : (addSignature found signature).text = render (found.lines ++ [(keySig, signature)]) := by
-        rw [render_append, rendered, addSignature, kept]
-      rw [read, whole, parse_render added, ← whole]
-      simp [addSignature, check_addSignature, checked]
+        rw [List.mem_singleton.mp listed]
+        exact ⟨show colon ∉ keySig by decide, show newline ∉ keySig by decide, oneLine⟩
+      have sigParsed := parse_render sigClean
+      have joined := parse_append parsed sigParsed
+      rw [← kept] at joined
+      simp only [read, addSignature, joined, check_addSignature, checked]
     · simp at accepted
 
 end Terrane.Nix.Narinfo

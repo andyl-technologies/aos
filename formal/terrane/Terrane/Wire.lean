@@ -28,9 +28,10 @@ GET  /v1/<domain>/logs/<name>?from=<seq>  ref log entries from a seq on
 POST /v1/<domain>/presign                 ranges -> short-lived bucket URLs
 ```
 
-`<domain>` is `public` or `private/<name>`, where the name is a valid entry
-name: exactly the components a domain has in every store key
-(`Format.Keys.domainParts`), read by the same function (`Format.Keys.domain?`).
+`<domain>` is `public` or `private/<name>`, where the name is a valid UTF-8
+protocol name (`validUtf8Name`): exactly the components a domain has in every
+store key (`Format.Keys.domainParts`), read by the same function
+(`Format.Keys.domain?`).
 A URL path below `/v1/` and the key of the object it serves therefore begin
 with the same text (`Route.components_domain`, `key_domain`). `<id>` is an
 identifier's text, `blake3:<64 hex>`. `<name>` is a ref name, `heads/...`,
@@ -421,7 +422,8 @@ theorem parseEtag_etag (seq : Nat) : parseEtag (etag seq) = some seq := by
 /-! ## Domains in URLs -/
 
 /-- Whether a domain can be named in a URL or a key: a private domain's name
-is a valid entry name. This is `Format.Keys.domainValid`. -/
+is a valid UTF-8 protocol name (`validUtf8Name`). This is
+`Format.Keys.domainValid`. -/
 abbrev validDomain (domain : Domain) : Bool :=
   Keys.domainValid domain
 
@@ -431,7 +433,8 @@ def domainText (domain : Domain) : Bytes :=
   Refs.join (Keys.domainParts domain)
 
 /-- The domain a text denotes, read with the reader of store keys. Answers
-only for a valid domain and only when nothing follows it. -/
+only for a valid domain (`validUtf8Name` for private domains) and only when
+nothing follows it. -/
 def parseDomain (text : Bytes) : Option Domain :=
   match Keys.domain? (Refs.split text) with
   | some (domain, []) => if Keys.domainValid domain then some domain else none
@@ -555,7 +558,7 @@ def Route.wellFormed : Route → Bool
     validDomain domain && pack.bytes.length == 32
   | .refGet domain name | .refPut domain name | .log domain name _ =>
     validDomain domain && name.valid
-  | .refList domain pre => validDomain domain && pre.all validName
+  | .refList domain pre => validDomain domain && pre.all validUtf8Name
 
 /-- The method of a route. -/
 def Route.method : Route → Method
@@ -595,7 +598,7 @@ def parsePrefix (query : Bytes) : Option Path :=
     match each component (Refs.split (query.drop 7)) with
     | some components =>
       if components = [[]] then some []
-      else if components.all validName then some components
+      else if components.all validUtf8Name then some components
       else none
     | none => none
   else none
@@ -688,7 +691,7 @@ theorem refPath_no_slash {name : Refs.Name} (valid : name.valid = true) :
   rcases List.mem_cons.mp mem with rfl | inPath
   · exact name.space.no_slash
   · simp only [Refs.Name.valid, Bool.and_eq_true, List.all_eq_true] at valid
-    exact Refs.validName_no_slash (valid.2 c inPath)
+    exact Refs.validUtf8Name_no_slash (valid.2 c inPath)
 
 /-- No component of a well-formed route holds `/`. -/
 theorem Route.components_clean {route : Route} (wf : route.wellFormed = true) :
@@ -727,7 +730,7 @@ theorem route_domain (method : Method) (query : Bytes) {domain : Domain}
   simp [route, notStore, Keys.domain?_parts, valid, Collection.parse_text]
 
 /-- A listing prefix is read back from its query. -/
-theorem parsePrefix_query {pre : Path} (valid : pre.all validName = true) :
+theorem parsePrefix_query {pre : Path} (valid : pre.all validUtf8Name = true) :
     parsePrefix (prefixKey ++ Refs.join (pre.map pctEncode)) = some pre := by
   have length : prefixKey.length = 7 := by decide
   unfold parsePrefix
@@ -738,7 +741,7 @@ theorem parsePrefix_query {pre : Path} (valid : pre.all validName = true) :
     simp [Refs.join, empty]
   | cons first rest =>
     have clean : ∀ c, c ∈ first :: rest → 0x2F ∉ c := fun c mem =>
-      Refs.validName_no_slash (List.all_eq_true.mp valid c mem)
+      Refs.validUtf8Name_no_slash (List.all_eq_true.mp valid c mem)
     have split : Refs.split (Refs.join ((first :: rest).map pctEncode)) =
         (first :: rest).map pctEncode := by
       refine Refs.split_join (by simp) fun c mem => ?_
@@ -748,7 +751,7 @@ theorem parsePrefix_query {pre : Path} (valid : pre.all validName = true) :
       component_pctEncode (clean c mem)
     have named : first ≠ [] := by
       rintro rfl
-      simp [validName] at valid
+      simp [validUtf8Name, validName] at valid
     simp only [↓reduceIte, split, read, valid]
     simp [named]
 
@@ -818,9 +821,10 @@ theorem render_injective {a b : Route} (wa : a.wellFormed = true) (wb : b.wellFo
   rw [method, path, query, parse_render wb] at read
   exact (Option.some.inj read).symm
 
-/-- The prefix read from a listing's query is made of valid components. -/
+/-- The prefix read from a listing's query is made of valid UTF-8 protocol
+components. -/
 theorem parsePrefix_valid {query : Bytes} {pre : Path} (read : parsePrefix query = some pre) :
-    pre.all validName = true := by
+    pre.all validUtf8Name = true := by
   unfold parsePrefix at read
   split at read
   · split at read

@@ -6,7 +6,7 @@
    "blake3:64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5",
    "requests":
    [{"delete":
-     "gc/trash/public/64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5"}],
+     "gc/trash/public/64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5-00000000000000000000000000000000"}],
    "domain": "public"}],
  "detail": null,
  "bytes": "",

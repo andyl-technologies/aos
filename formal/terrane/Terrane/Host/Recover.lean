@@ -12,20 +12,36 @@ a state in which every invariant of `Terrane.Host.Seal` and
 shutdown marker; a start after a crash and a start after an orderly stop run
 the same code.
 
-The sealer, before it accepts a request (`recoverFs`):
+## Fast metadata startup vs full content audit
 
-1. unlinks everything in `staging/`: a file there was never linked or is a
-   second name of a file that was;
-2. checks every name in `sealed/` and unlinks it unless verity is enabled,
-   the mode is `sealedMode`, and the content id it measures by reading the
-   file equals the name (`sealedVerdict`); then fsyncs the directory.
+Multi-TiB host caches cannot re-hash every sealed file on startup. The sealer
+therefore splits verification into two modes:
+
+* **Fast startup recovery (`recoverFs`, `sealedVerdict`)** runs before
+  `terrane-seal` accepts requests and performs only O(N) metadata checks:
+  1. unlinks everything in `staging/`: residue of an interrupted seal;
+  2. unlinks everything in `pending/`: finishes interrupted sealed deletes;
+  3. checks every name in `sealed/` and unlinks it unless the name is a valid
+     64-lowercase-hex id (`validSealedHex`), the inode is readable, fs-verity
+     is enabled, the mode is `sealedMode` (`0o440`), and `writers = 0`; then
+     fsyncs the directory.
+  Fast startup does NOT read or re-hash file bytes: integrity at read time is
+  enforced by kernel fs-verity together with the sealer invariant
+  (`VeritySound`) that `terrane-seal` only links a name after enabling verity
+  and measuring `Ident.fileId`.
+* **Full content audit (`fullAuditFs`, `fullAuditVerdict`)** runs on
+  `--verify-full` or during background scrubbing: it performs every fast
+  metadata check and additionally reads and hashes each file to verify
+  `measure f.content = name`, re-establishing `Seal.Inv` even from an
+  untrusted disk without assuming `VeritySound`.
 
 The cache, before it answers a request (`recover`):
 
-1. finishes every delete: unlinks each entry in the first phase;
-2. reads every resident body and unlinks each one that does not measure to
-   its key;
-3. leaves `quarantine/` alone, still charged;
+1. finishes every delete: unlinks each active entry in the first phase;
+2. reads every resident chunk body and unlinks each one that does not measure
+   to its key;
+3. leaves `quarantine/` alone, still charged to `ledger.resident` and kept
+   separate from `entries` so keys are not wedged;
 4. forgets every reservation: the writes they covered died with the process;
 5. rebuilds the ledger by adding up what is left;
 6. keeps the lease table exactly as it was read.
@@ -38,6 +54,10 @@ not before.
 
 ## Facts relied on
 
+* `VeritySound`: on fast startup (`recoverFs_inv`), any file already linked in
+  `sealed/` with fs-verity enabled measures to its name (established by
+  `Seal.reachable_inv` and enforced on read by kernel fs-verity). Full audit
+  (`fullAuditFs_inv`) does not need this hypothesis.
 * `QuotaBounds`: the project quota kept what is on disk within the limit.
   It is a hypothesis only of `recover_inv`, which starts from an arbitrary
   disk; a disk left by the model's own steps satisfies it (`system_inv`).
@@ -48,12 +68,20 @@ not before.
 
 ## Theorems
 
-* `recoverFs_inv`: after the sealer's recovery, from any state whatever,
-  every sealed name denotes a good file, and `staging/` is empty.
-* `recoverFs_keeps`: a sealed name whose file is good is kept.
-* `recoverFs_idempotent`: recovering twice is recovering once.
+* `validSealedHex_sealedHex`: every `sealedHex bytes` passes `validSealedHex`.
+* `recoverFs_inv`: after fast startup recovery from any `VeritySound` state
+  (including any state reachable by sealer steps and crashes), every sealed
+  name denotes a good file, and both `staging/` and `pending/` are empty.
+* `fullAuditFs_inv`: after full content audit from any state whatever, every
+  sealed name denotes a good file, and both `staging/` and `pending/` are
+  empty.
+* `recoverFs_keeps`, `fullAuditFs_keeps`: a good sealed file with a valid
+  name is kept.
+* `recoverFs_idempotent`, `fullAuditFs_idempotent`: recovering twice is
+  recovering once.
 * `recover_inv`: after the cache's recovery, from any disk with distinct
-  names and within its quota, the cache invariant holds.
+  names, distinct quarantine ids, and within its quota, the cache invariant
+  holds.
 * `system_inv`: the cache invariant holds in every state reachable by cache
   operations and crashes followed by recovery.
 * `recover_idempotent`: recovering twice is recovering once.
@@ -72,13 +100,19 @@ namespace Terrane.Host.Recover
 inductive Reason where
   /-- A file in `staging/`: residue of an interrupted seal. -/
   | stagingResidue
+  /-- A file in `pending/`: a sealed delete interrupted before unlink. -/
+  | pendingResidue
+  /-- A sealed name that is not a valid 64-lowercase-hex content id. -/
+  | invalidName
   /-- A sealed name whose file cannot be opened or read. -/
   | unreadable
   /-- A sealed name whose file does not have fs-verity enabled. -/
   | verityMissing
   /-- A sealed name whose file's mode is not `sealedMode`. -/
   | wrongMode
-  /-- A sealed name whose file does not measure to the name. -/
+  /-- A sealed name whose file still has an open writer. -/
+  | openWriter
+  /-- A sealed name whose file does not measure to the name (full audit). -/
   | measurementMismatch
   /-- An entry in the first phase of delete: the delete is finished. -/
   | pendingDelete
@@ -86,107 +120,297 @@ inductive Reason where
   | digestMismatch
   deriving DecidableEq, Repr
 
+/-! ## Sealed filename validation -/
+
+/-- A sealed filename is valid iff it is 64 lowercase hexadecimal digits
+(a 32-byte `Ident.fileId` digest with no `blake3:` prefix). -/
+def validSealedHex (name : String) : Bool :=
+  match Ident.hexDecode (Ident.ascii name) with
+  | some bytes => bytes.length == 32
+  | none => false
+
+/-- `Ident.ascii` recovers the original byte list when every byte is ASCII. -/
+private theorem ascii_ofList_map_ofNat :
+    ∀ bs : Bytes, (∀ b ∈ bs, b.toNat < 128) →
+      Ident.ascii (String.ofList (bs.map fun b => Char.ofNat b.toNat)) = bs
+  | [], _ => rfl
+  | b :: rest, h => by
+    have hb : b.toNat < 128 := h b (List.mem_cons_self ..)
+    have hrest : ∀ x ∈ rest, x.toNat < 128 := fun x hx => h x (List.mem_cons_of_mem _ hx)
+    have ih := ascii_ofList_map_ofNat rest hrest
+    have hchar : (Char.ofNat b.toNat).toNat = b.toNat := by
+      simp [Char.ofNat, Char.ofNatAux, Char.toNat, Nat.isValidChar, show b.toNat < 0xd800 by omega]
+    have hbyte : UInt8.ofNat b.toNat = b := UInt8.ofNat_toNat
+    simp only [Ident.ascii, String.toList_ofList, List.map_cons, hchar, hbyte] at ih ⊢
+    exact congrArg (b :: ·) ih
+
+private theorem hexDigit_lt_128 {n : Nat} (h : n < 16) : (Ident.hexDigit n).toNat < 128 := by
+  unfold Ident.hexDigit
+  split
+  · rw [UInt8.toNat_ofNat']; omega
+  · rw [UInt8.toNat_ofNat']; omega
+
+private theorem hexEncode_lt_128 : ∀ bs : Bytes, ∀ b ∈ Ident.hexEncode bs, b.toNat < 128
+  | [], _, mem => by simp [Ident.hexEncode] at mem
+  | x :: xs, b, mem => by
+    simp only [Ident.hexEncode, List.mem_cons] at mem
+    rcases mem with rfl | rfl | tail
+    · exact hexDigit_lt_128 (by have := x.toNat_lt; omega)
+    · exact hexDigit_lt_128 (by have := x.toNat_lt; omega)
+    · exact hexEncode_lt_128 xs b tail
+
+/-- Every canonical sealed-file hex name (`sealedHex bytes`) passes
+`validSealedHex`. -/
+theorem validSealedHex_sealedHex (bytes : Bytes) : validSealedHex (sealedHex bytes) = true := by
+  have hascii : Ident.ascii (sealedHex bytes) = sealedIdHex bytes :=
+    ascii_ofList_map_ofNat (sealedIdHex bytes) (hexEncode_lt_128 _)
+  simp [validSealedHex, hascii, sealedIdHex, Ident.hexDecode_hexEncode, Ident.fileId_length]
+
 /-! ## The sealer's directories -/
 
 section Sealer
 
 variable {ι : Type} [DecidableEq ι]
 
-/-- Why a sealed name is removed, or `none` when it is kept. -/
-def sealedVerdict (measure : Bytes → ι) (s : Seal.Fs ι) (name : ι) (inode : Nat) :
+/-- What fast startup relies on from the sealer's invariant and kernel
+fs-verity: every file linked under `sealed/` with fs-verity enabled measures
+to its sealed name. -/
+def VeritySound (measure : Bytes → ι) (s : Seal.Fs ι) : Prop :=
+  ∀ n i f, s.sealed n = some i → s.inode i = some f → f.verity = true → measure f.content = n
+
+omit [DecidableEq ι] in
+/-- Every state satisfying `Seal.Inv` satisfies `VeritySound`. In particular,
+every state reachable by sealer operations and crashes satisfies it. -/
+theorem VeritySound.of_inv {measure : Bytes → ι} {s : Seal.Fs ι} (inv : Seal.Inv measure s) :
+    VeritySound measure s := by
+  intro n i f sealed present _
+  obtain ⟨g, found, good⟩ := inv n i sealed
+  rw [present] at found
+  cases found
+  exact good.2.2.2.2
+
+/-- Fast O(N) startup verdict for a name in `sealed/`: checks only the name
+validity and inode metadata (readable inode, fs-verity enabled, mode
+`sealedMode`, `writers = 0`). Never reads or re-hashes file content so
+multi-TiB caches start promptly. -/
+def sealedVerdict (validName : ι → Bool) (s : Seal.Fs ι) (name : ι) (inode : Nat) :
     Option Reason :=
-  match s.inode inode with
+  if validName name = false then some .invalidName
+  else match s.inode inode with
   | none => some .unreadable
   | some f =>
     if f.verity = false then some .verityMissing
     else if f.mode ≠ sealedMode then some .wrongMode
-    else if measure f.content ≠ name then some .measurementMismatch
+    else if f.writers ≠ 0 then some .openWriter
     else none
 
-/-- What a sealed name denotes after recovery: its file if it passed every
-check, else nothing. -/
-def sealedKept (measure : Bytes → ι) (s : Seal.Fs ι) (name : ι) : Option Nat :=
-  (s.sealed name).filter fun i => (sealedVerdict measure s name i).isNone
+/-- Full content-measuring audit verdict (`--verify-full` / background
+scrubbing): runs the fast metadata check (`sealedVerdict`) and additionally
+reads and hashes the file content to confirm `measure f.content = name`. -/
+def fullAuditVerdict (validName : ι → Bool) (measure : Bytes → ι) (s : Seal.Fs ι) (name : ι)
+    (inode : Nat) : Option Reason :=
+  match sealedVerdict validName s name inode with
+  | some reason => some reason
+  | none =>
+    match s.inode inode with
+    | none => some .unreadable
+    | some f => if measure f.content ≠ name then some .measurementMismatch else none
 
-/-- The sealer's recovery. No descriptor of the last run is open, so no file
-has a writer, and what recovery read is what the disk holds, so every file
-is durable; `staging/` is emptied; `sealed/` keeps the names that pass. -/
-def recoverFs (measure : Bytes → ι) (s : Seal.Fs ι) : Seal.Fs ι :=
+/-- What a sealed name denotes after fast startup recovery: its file if it
+passed the fast metadata check, else nothing. -/
+def sealedKept (validName : ι → Bool) (s : Seal.Fs ι) (name : ι) : Option Nat :=
+  (s.sealed name).filter fun i => (sealedVerdict validName s name i).isNone
+
+/-- What a sealed name denotes after a full content audit: its file if it
+passed both metadata and content-measurement checks, else nothing. -/
+def fullAuditKept (validName : ι → Bool) (measure : Bytes → ι) (s : Seal.Fs ι) (name : ι) :
+    Option Nat :=
+  (s.sealed name).filter fun i => (fullAuditVerdict validName measure s name i).isNone
+
+/-- The sealer's fast startup recovery. Unlinks all residue in `staging/` and
+`pending/`, checks `sealed/` metadata via `sealedVerdict`, marks surviving
+files durable with zero writers, and fsyncs the directory. -/
+def recoverFs (validName : ι → Bool) (s : Seal.Fs ι) : Seal.Fs ι :=
   { inode := fun i => (s.inode i).map fun f => { f with writers := 0, synced := true }
     staging := fun _ => none
-    sealed := sealedKept measure s
-    durable := fun n => (sealedKept measure s n).isSome }
+    sealed := sealedKept validName s
+    durable := fun n => (sealedKept validName s n).isSome
+    pending := fun _ => none }
 
-/-- A kept name passed every check. -/
-theorem sealedVerdict_none {measure : Bytes → ι} {s : Seal.Fs ι} {n : ι} {i : Nat}
-    (h : sealedVerdict measure s n i = none) :
-    ∃ f, s.inode i = some f ∧ f.verity = true ∧ f.mode = sealedMode ∧ measure f.content = n := by
+/-- The sealer's full content audit (`--verify-full` / background scrubbing).
+Unlinks `staging/` and `pending/` residue and re-measures every file in
+`sealed/` against its name. -/
+def fullAuditFs (validName : ι → Bool) (measure : Bytes → ι) (s : Seal.Fs ι) : Seal.Fs ι :=
+  { inode := fun i => (s.inode i).map fun f => { f with writers := 0, synced := true }
+    staging := fun _ => none
+    sealed := fullAuditKept validName measure s
+    durable := fun n => (fullAuditKept validName measure s n).isSome
+    pending := fun _ => none }
+
+omit [DecidableEq ι] in
+/-- A name that passed the fast startup check has a valid name and a readable,
+verity-enabled, read-only inode with zero writers. -/
+theorem sealedVerdict_none {validName : ι → Bool} {s : Seal.Fs ι} {n : ι} {i : Nat}
+    (h : sealedVerdict validName s n i = none) :
+    validName n = true ∧
+      ∃ f, s.inode i = some f ∧ f.verity = true ∧ f.mode = sealedMode ∧ f.writers = 0 := by
   unfold sealedVerdict at h
   split at h
   · simp at h
-  · next f present =>
-    refine ⟨f, present, ?_⟩
-    repeat' split at h
-    all_goals simp_all
+  · next valid =>
+    have hvalid : validName n = true := by
+      cases hv : validName n <;> simp_all
+    split at h
+    · simp at h
+    · next f present =>
+      refine ⟨hvalid, f, present, ?_⟩
+      repeat' split at h
+      all_goals simp_all
 
-/-- After the sealer's recovery, from any state at all, every name in
-`sealed/` denotes a verity-enabled, read-only, durable file without writers
-whose content measures to the name. -/
-theorem recoverFs_inv (measure : Bytes → ι) (s : Seal.Fs ι) :
-    Seal.Inv measure (recoverFs measure s) := by
+/-- A name that passed the full audit check additionally measures to its name. -/
+theorem fullAuditVerdict_none {validName : ι → Bool} {measure : Bytes → ι} {s : Seal.Fs ι}
+    {n : ι} {i : Nat} (h : fullAuditVerdict validName measure s n i = none) :
+    validName n = true ∧
+      ∃ f, s.inode i = some f ∧ f.verity = true ∧ f.mode = sealedMode ∧ f.writers = 0 ∧
+        measure f.content = n := by
+  unfold fullAuditVerdict at h
+  cases hv : sealedVerdict validName s n i with
+  | some reason => simp [hv] at h
+  | none =>
+    obtain ⟨valid, f, present, verity, mode, writers⟩ := sealedVerdict_none hv
+    simp only [hv, present] at h
+    split at h
+    · simp at h
+    · next eq =>
+      exact ⟨valid, f, present, verity, mode, writers, Classical.not_not.mp eq⟩
+
+omit [DecidableEq ι] in
+/-- After fast startup recovery from any `VeritySound` state (including any
+state reachable by sealer steps and crashes), every name in `sealed/` denotes
+a verity-enabled, read-only (`sealedMode`), durable file without writers whose
+content measures to the name. -/
+theorem recoverFs_inv {validName : ι → Bool} {measure : Bytes → ι} {s : Seal.Fs ι}
+    (veritySound : VeritySound measure s) : Seal.Inv measure (recoverFs validName s) := by
   intro n i sealed
   simp only [recoverFs, sealedKept, Option.filter_eq_some_iff, Option.isNone_iff_eq_none]
     at sealed
-  obtain ⟨f, present, verity, mode, content⟩ := sealedVerdict_none sealed.2
+  obtain ⟨_, f, present, verity, mode, _⟩ := sealedVerdict_none sealed.2
+  have content : measure f.content = n := veritySound n i f sealed.1 present verity
   exact ⟨{ f with writers := 0, synced := true }, by simp [recoverFs, present],
     verity, mode, rfl, rfl, content⟩
 
-/-- After the sealer's recovery `staging/` is empty. -/
-theorem recoverFs_staging (measure : Bytes → ι) (s : Seal.Fs ι) (name : Nat) :
-    (recoverFs measure s).staging name = none :=
+/-- After a full content audit (`--verify-full`), from ANY filesystem state at
+all (without assuming `VeritySound`), every name in `sealed/` denotes a good
+file. -/
+theorem fullAuditFs_inv (validName : ι → Bool) (measure : Bytes → ι) (s : Seal.Fs ι) :
+    Seal.Inv measure (fullAuditFs validName measure s) := by
+  intro n i sealed
+  simp only [fullAuditFs, fullAuditKept, Option.filter_eq_some_iff, Option.isNone_iff_eq_none]
+    at sealed
+  obtain ⟨_, f, present, verity, mode, _, content⟩ := fullAuditVerdict_none sealed.2
+  exact ⟨{ f with writers := 0, synced := true }, by simp [fullAuditFs, present],
+    verity, mode, rfl, rfl, content⟩
+
+omit [DecidableEq ι] in
+/-- After fast startup recovery `staging/` is empty. -/
+theorem recoverFs_staging (validName : ι → Bool) (s : Seal.Fs ι) (name : Nat) :
+    (recoverFs validName s).staging name = none :=
   rfl
 
-/-- A sealed name whose file is verity-enabled, has the sealed mode, and
-measures to the name is kept, with the same file. In particular recovery
-removes nothing from `sealed/` in a state the sealer's own steps and crashes
-can reach, because there every name is good. -/
-theorem recoverFs_keeps {measure : Bytes → ι} {s : Seal.Fs ι} {n : ι} {i : Nat} {f : Seal.File}
-    (sealed : s.sealed n = some i) (present : s.inode i = some f) (verity : f.verity = true)
-    (mode : f.mode = sealedMode) (content : measure f.content = n) :
-    (recoverFs measure s).sealed n = some i := by
-  simp [recoverFs, sealedKept, sealed, sealedVerdict, present, verity, mode, content]
+omit [DecidableEq ι] in
+/-- After fast startup recovery `pending/` is empty. -/
+theorem recoverFs_pending (validName : ι → Bool) (s : Seal.Fs ι) (name : ι) :
+    (recoverFs validName s).pending name = none :=
+  rfl
 
-/-- Recovery does not change what a name's verdict is. -/
-theorem sealedVerdict_recoverFs (measure : Bytes → ι) (s : Seal.Fs ι) (n : ι) (i : Nat) :
-    sealedVerdict measure (recoverFs measure s) n i = sealedVerdict measure s n i := by
-  cases present : s.inode i <;> simp [sealedVerdict, recoverFs, present]
+omit [DecidableEq ι] in
+/-- A sealed name with a valid name whose file is verity-enabled, has mode
+`sealedMode`, and has zero writers is kept by fast startup recovery. -/
+theorem recoverFs_keeps {validName : ι → Bool} {s : Seal.Fs ι} {n : ι} {i : Nat} {f : Seal.File}
+    (valid : validName n = true) (sealed : s.sealed n = some i) (present : s.inode i = some f)
+    (verity : f.verity = true) (mode : f.mode = sealedMode) (writers : f.writers = 0) :
+    (recoverFs validName s).sealed n = some i := by
+  simp [recoverFs, sealedKept, sealed, sealedVerdict, valid, present, verity, mode, writers]
 
-/-- The sealer's recovery is idempotent. -/
-theorem recoverFs_idempotent (measure : Bytes → ι) (s : Seal.Fs ι) :
-    recoverFs measure (recoverFs measure s) = recoverFs measure s := by
-  have sealed : ∀ n, sealedKept measure (recoverFs measure s) n = sealedKept measure s n := by
+/-- A sealed name with a valid name whose file is good is kept by a full audit. -/
+theorem fullAuditFs_keeps {validName : ι → Bool} {measure : Bytes → ι} {s : Seal.Fs ι} {n : ι}
+    {i : Nat} {f : Seal.File} (valid : validName n = true) (sealed : s.sealed n = some i)
+    (present : s.inode i = some f) (verity : f.verity = true) (mode : f.mode = sealedMode)
+    (writers : f.writers = 0) (content : measure f.content = n) :
+    (fullAuditFs validName measure s).sealed n = some i := by
+  simp [fullAuditFs, fullAuditKept, sealed, fullAuditVerdict, sealedVerdict, valid, present,
+    verity, mode, writers, content]
+
+omit [DecidableEq ι] in
+/-- Fast startup recovery is idempotent on every state. -/
+theorem recoverFs_idempotent (validName : ι → Bool) (s : Seal.Fs ι) :
+    recoverFs validName (recoverFs validName s) = recoverFs validName s := by
+  have sealed : ∀ n, sealedKept validName (recoverFs validName s) n = sealedKept validName s n := by
     intro n
-    show ((sealedKept measure s n).filter fun i =>
-      (sealedVerdict measure (recoverFs measure s) n i).isNone) = _
-    simp only [sealedVerdict_recoverFs, sealedKept]
-    cases s.sealed n with
+    show ((sealedKept validName s n).filter fun i =>
+      (sealedVerdict validName (recoverFs validName s) n i).isNone) = _
+    simp only [sealedKept]
+    cases hs : s.sealed n with
     | none => rfl
     | some i =>
-      cases verdict : (sealedVerdict measure s n i).isNone <;> simp [Option.filter, verdict]
-  have inode : ∀ i, (recoverFs measure (recoverFs measure s)).inode i =
-      (recoverFs measure s).inode i := by
+      cases hv : sealedVerdict validName s n i with
+      | some reason => simp [Option.filter, hv]
+      | none =>
+        obtain ⟨valid, f, present, verity, mode, writers⟩ := sealedVerdict_none hv
+        simp [Option.filter, sealedVerdict, recoverFs, valid, present, verity, mode, writers]
+  have inode : ∀ i, (recoverFs validName (recoverFs validName s)).inode i =
+      (recoverFs validName s).inode i := by
     intro i
     cases present : s.inode i <;> simp [recoverFs, present]
-  have sealed' : (recoverFs measure (recoverFs measure s)).sealed = (recoverFs measure s).sealed :=
+  have sealed' : (recoverFs validName (recoverFs validName s)).sealed =
+      (recoverFs validName s).sealed :=
     funext sealed
-  have durable : (recoverFs measure (recoverFs measure s)).durable =
-      (recoverFs measure s).durable :=
+  have durable : (recoverFs validName (recoverFs validName s)).durable =
+      (recoverFs validName s).durable :=
     funext fun n => congrArg Option.isSome (sealed n)
-  have fields : Seal.Fs.mk (recoverFs measure (recoverFs measure s)).inode (fun _ => none)
-        (recoverFs measure (recoverFs measure s)).sealed
-        (recoverFs measure (recoverFs measure s)).durable =
-      Seal.Fs.mk (recoverFs measure s).inode (fun _ => none) (recoverFs measure s).sealed
-        (recoverFs measure s).durable := by
+  have fields : Seal.Fs.mk (recoverFs validName (recoverFs validName s)).inode (fun _ => none)
+        (recoverFs validName (recoverFs validName s)).sealed
+        (recoverFs validName (recoverFs validName s)).durable (fun _ => none) =
+      Seal.Fs.mk (recoverFs validName s).inode (fun _ => none) (recoverFs validName s).sealed
+        (recoverFs validName s).durable (fun _ => none) := by
+    rw [funext inode, sealed', durable]
+  exact fields
+
+/-- Full content audit recovery is idempotent on every state. -/
+theorem fullAuditFs_idempotent (validName : ι → Bool) (measure : Bytes → ι) (s : Seal.Fs ι) :
+    fullAuditFs validName measure (fullAuditFs validName measure s) =
+      fullAuditFs validName measure s := by
+  have sealed : ∀ n, fullAuditKept validName measure (fullAuditFs validName measure s) n =
+      fullAuditKept validName measure s n := by
+    intro n
+    show ((fullAuditKept validName measure s n).filter fun i =>
+      (fullAuditVerdict validName measure (fullAuditFs validName measure s) n i).isNone) = _
+    simp only [fullAuditKept]
+    cases hs : s.sealed n with
+    | none => rfl
+    | some i =>
+      cases hv : fullAuditVerdict validName measure s n i with
+      | some reason => simp [Option.filter, hv]
+      | none =>
+        obtain ⟨valid, f, present, verity, mode, writers, content⟩ := fullAuditVerdict_none hv
+        simp [Option.filter, fullAuditVerdict, sealedVerdict, fullAuditFs, valid, present,
+          verity, mode, writers, content]
+  have inode : ∀ i, (fullAuditFs validName measure (fullAuditFs validName measure s)).inode i =
+      (fullAuditFs validName measure s).inode i := by
+    intro i
+    cases present : s.inode i <;> simp [fullAuditFs, present]
+  have sealed' : (fullAuditFs validName measure (fullAuditFs validName measure s)).sealed =
+      (fullAuditFs validName measure s).sealed :=
+    funext sealed
+  have durable : (fullAuditFs validName measure (fullAuditFs validName measure s)).durable =
+      (fullAuditFs validName measure s).durable :=
+    funext fun n => congrArg Option.isSome (sealed n)
+  have fields : Seal.Fs.mk (fullAuditFs validName measure (fullAuditFs validName measure s)).inode
+        (fun _ => none) (fullAuditFs validName measure (fullAuditFs validName measure s)).sealed
+        (fullAuditFs validName measure (fullAuditFs validName measure s)).durable (fun _ => none) =
+      Seal.Fs.mk (fullAuditFs validName measure s).inode (fun _ => none)
+        (fullAuditFs validName measure s).sealed (fullAuditFs validName measure s).durable
+        (fun _ => none) := by
     rw [funext inode, sealed', durable]
   exact fields
 
@@ -200,25 +424,25 @@ open Cache
 
 variable {κ : Type} [DecidableEq κ]
 
-/-- Why an entry is removed, or `none` when it is kept. -/
+/-- Why an active entry is removed, or `none` when it is kept. -/
 def verdict (measure : Bytes → κ) (e : Entry κ) : Option Reason :=
   match e.place with
   | .resident => if measure e.body = e.key then none else some .digestMismatch
   | .pending => some .pendingDelete
-  | .quarantined => none
 
 /-- The entries recovery keeps. -/
 def survivors (measure : Bytes → κ) (es : List (Entry κ)) : List (Entry κ) :=
   es.filter fun e => (verdict measure e).isNone
 
-/-- The cache's recovery. Of its argument it reads the entries, which are the
-directory listing, the lease table, the clock, and the configuration; the
-old counters and reservations are ignored. -/
+/-- The cache's recovery. Of its argument it reads the active entries, the
+quarantined objects (which stay on disk and stay charged without occupying
+active keys), the lease table, the clock, and the configuration; the old
+counters and reservations are ignored. -/
 def recover (measure : Bytes → κ) (s : State κ) : State κ :=
   { s with
     entries := survivors measure s.entries
     reservations := []
-    ledger := measured (survivors measure s.entries) [] }
+    ledger := measured (survivors measure s.entries) s.quarantined [] }
 
 /-- What recovery removed and why. -/
 def removals (measure : Bytes → κ) (s : State κ) : List (κ × Reason) :=
@@ -232,12 +456,13 @@ def missing (measure : Bytes → κ) (s : State κ) : List κ :=
     !(survivors measure s.entries).any fun e => e.key == k && e.place == .resident
 
 /-- Filesystem fact: the project quota bounds the bytes under the cache
-directory, so whatever a crash left on disk fits the limit. -/
+directory (active entries plus quarantined objects), so whatever a crash left
+on disk fits the limit. -/
 def QuotaBounds (s : State κ) : Prop :=
-  usage (fun _ => true) s.entries ≤ s.limit
+  usage (fun _ => true) s.entries + quarantinedBytes s.quarantined ≤ s.limit
 
 omit [DecidableEq κ] in
-/-- The two counted sums together are every byte. -/
+/-- The two counted sums together are every active byte. -/
 theorem usage_split :
     ∀ es : List (Entry κ),
       usage Place.charged es + usage Place.leaving es = usage (fun _ => true) es
@@ -259,14 +484,17 @@ theorem usage_survivors (measure : Bytes → κ) :
     simp only [List.filter_cons]
     split <;> simp only [usage, ↓reduceIte] <;> omega
 
-/-- After the cache's recovery, from any disk whose names are distinct and
-whose bytes the quota bounded, the cache invariant holds: the ledger is what
-is on disk, the charge is within the limit, and nothing is in the first
-phase of delete. -/
+/-- After the cache's recovery, from any disk whose names and quarantine ids
+are distinct and whose bytes the quota bounded, the cache invariant holds: the
+ledger is what is on disk, the charge is within the limit, and nothing is in
+the first phase of delete. -/
 theorem recover_inv (measure : Bytes → κ) {s : State κ}
-    (distinct : (s.entries.map (·.key)).Nodup) (quota : QuotaBounds s) :
+    (distinct : (s.entries.map (·.key)).Nodup)
+    (qDistinct : (s.quarantined.map (·.id)).Nodup)
+    (qBelow : ∀ q ∈ s.quarantined, q.id < s.nextQuarantine)
+    (quota : QuotaBounds s) :
     Inv (recover measure s) := by
-  refine ⟨rfl, rfl, rfl, ?_, ?_, ?_⟩
+  refine ⟨rfl, rfl, rfl, ?_, ?_, qDistinct, qBelow, ?_⟩
   · have split := usage_split (survivors measure s.entries)
     have fewer := usage_survivors measure s.entries
     simp only [QuotaBounds] at quota
@@ -277,11 +505,12 @@ theorem recover_inv (measure : Bytes → κ) {s : State κ}
     have kept : (verdict measure e).isNone = true := (List.mem_filter.mp mem).2
     simp [verdict, place] at kept
 
-/-- What a crash leaves of a state: the disk, the lease table, and the
-configuration. The counters, the reservations, and the clock are whatever
-the new process starts with. -/
+/-- What a crash leaves of a state: the disk (`entries`, `quarantined`,
+`nextQuarantine`), the lease table, and the configuration. The counters, the
+reservations, and the clock are whatever the new process starts with. -/
 def Crashed (s d : State κ) : Prop :=
-  d.entries = s.entries ∧ d.leases = s.leases ∧ d.limit = s.limit ∧ d.grace = s.grace
+  d.entries = s.entries ∧ d.quarantined = s.quarantined ∧ d.nextQuarantine = s.nextQuarantine ∧
+    d.leases = s.leases ∧ d.limit = s.limit ∧ d.grace = s.grace
 
 /-- One step of the cache across restarts: an accepted operation, or a crash
 followed by recovery. -/
@@ -300,12 +529,13 @@ theorem system_inv {measure : Bytes → κ} {limit grace : Nat} {s : State κ}
   cases step with
   | op op accepted => exact inv_step inv accepted
   | restart crashed =>
-    obtain ⟨entries, _, limit, _⟩ := crashed
-    refine recover_inv measure (entries ▸ inv.distinct) ?_
+    obtain ⟨entries, quarantined, nextQ, _, limit, _⟩ := crashed
+    refine recover_inv measure (entries ▸ inv.distinct) (quarantined ▸ inv.quarantinedDistinct)
+      (quarantined ▸ nextQ ▸ inv.quarantinedBelow) ?_
     have split := usage_split s.entries
     have within := inv.within
     rw [inv.resident, inv.pending] at within
-    simp only [QuotaBounds, entries, limit]
+    simp only [QuotaBounds, entries, quarantined, limit]
     omega
 
 /-- The cache's recovery is idempotent. -/

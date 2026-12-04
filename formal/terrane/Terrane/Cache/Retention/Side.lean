@@ -48,6 +48,33 @@ the gateway stopped before committing it, can only make an entry expire
 sooner than it would have. The cost is a cache miss and a rebuild, never a
 wrong answer.
 
+## Fail-closed parsing, sharding, and concurrency
+
+* **Fail-closed parsing**: When `.terrane/used` is absent, `sideOf` returns
+  `some []` (a fresh cache with no marks yet). When `.terrane/used` is present
+  but corrupt or unreadable (e.g., a truncated line without the second space
+  separator, an empty path component, or a non-file node), `sideOf` returns
+  `none` so retention aborts the sweep (`corrupt_side_aborts_sweep`) rather
+  than silently treating every entry's timestamp as `0` and wiping the cache.
+* **Sharded `.terrane/used/<prefix>` layout**: Production gateways serving
+  large caches may shard the logical `Side` table across 256 files under
+  `.terrane/used/<00..ff>` keyed by the first byte of the entry path's hash,
+  using the identical row grammar (`encodeRow` / `decodeRow`) per shard.
+  Flushing a batch of use marks then rewrites only the touched shards, and the
+  logical side file is the union of all shards (failing closed if any shard
+  fails to decode).
+* **Gateway CAS write-coalescing**: A gateway accumulates use marks in memory
+  and commits them periodically in a single ref compare-and-swap. On CAS
+  conflict with another writer, the gateway re-reads the new head's side file,
+  re-applies `record` (which is associative, commutative, and idempotent via
+  `max`), and retries with any newly accumulated marks coalesced into the same
+  batch.
+* **Rebase-safe retention**: Because retention publishes a parentless root
+  commit via ref CAS, any concurrent cache write advances the ref and causes
+  retention's CAS to fail rather than overwrite concurrent additions. The
+  retention job then re-reads the updated head (preserving all newly added
+  entries and merged use marks) before computing and committing a fresh sweep.
+
 ## Theorems
 
 * `timeOf_put`: writing a row raises that row's time and changes no other.
@@ -63,6 +90,9 @@ wrong answer.
 * `decodeRow_encodeRow`, `decodeSide_encodeSide`, `sideOf_setSide`,
   `sideOf_squashTree`: the file reads back as written, and the file a
   retention commit publishes always does.
+* `decodeRow_missing_space`, `sideOf_corrupt`, `corrupt_side_aborts_sweep`:
+  a malformed line or corrupt `.terrane/used` fails closed and aborts any
+  retention sweep.
 -/
 
 namespace Terrane.Cache.Retention
@@ -353,19 +383,31 @@ def encodeRow (row : Row) : Bytes :=
 def encodeSide (side : Side) : Bytes :=
   unlines (side.map encodeRow)
 
-/-- Splits text at its first space: what is before it and what is after. -/
-def cut : Bytes → Bytes × Bytes
-  | [] => ([], [])
-  | b :: rest => if b = 0x20 then ([], rest) else (b :: (cut rest).1, (cut rest).2)
+/-- Splits text at its first space (`0x20`): what is before it and what is
+after. Fails (`none`) when there is no space. -/
+def cutSpace : Bytes → Option (Bytes × Bytes)
+  | [] => none
+  | b :: rest =>
+    if b = 0x20 then some ([], rest)
+    else (cutSpace rest).map fun (first, after) => (b :: first, after)
 
-/-- Reads one line. Refuses any kind but `c` and `u`, a missing space, and a
-time that is not a decimal number without leading zeros. -/
+/-- Reads one line. Refuses any kind but `c` and `u`, a missing first or second
+space (`0x20`), a time that is not a canonical decimal number, an empty path,
+or any empty path component. -/
 def decodeRow (line : Bytes) : Option Row :=
   match line with
   | kind :: space :: rest =>
     if space = 0x20 ∧ (kind = 0x63 ∨ kind = 0x75) then
-      (Wire.parseDecimal (cut rest).1).map fun time =>
-        ⟨decide (kind = 0x63), Refs.split (cut rest).2, time⟩
+      match cutSpace rest with
+      | some (timeBytes, pathBytes) =>
+        if pathBytes.isEmpty then none
+        else
+          let parts := Refs.split pathBytes
+          if parts.all (!·.isEmpty) then
+            (Wire.parseDecimal timeBytes).map fun time =>
+              ⟨decide (kind = 0x63), parts, time⟩
+          else none
+      | none => none
     else none
   | _ => none
 
@@ -381,20 +423,42 @@ def decodeRows : List Bytes → Option Side
 def decodeSide (bytes : Bytes) : Option Side :=
   decodeRows (lines bytes)
 
-/-- A row that can be written on one line: its path has a name, and no name
-holds `/` or a line feed. Every path a cache surface gives an entry is such
-a path. -/
+/-- A row that can be written on one line: its path has at least one component,
+and every component is non-empty and holds no `/` or line feed. Every path a
+cache surface gives an entry is such a path. -/
 def Row.Clean (row : Row) : Prop :=
-  row.path ≠ [] ∧ ∀ name ∈ row.path, 0x2F ∉ name ∧ 0x0A ∉ name
+  row.path ≠ [] ∧ ∀ name ∈ row.path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name
 
 /-- Text without a space, then a space, is cut at that space. -/
-theorem cut_append (first rest : Bytes) (clean : 0x20 ∉ first) :
-    cut (first ++ 0x20 :: rest) = (first, rest) := by
+theorem cutSpace_append (first rest : Bytes) (clean : 0x20 ∉ first) :
+    cutSpace (first ++ 0x20 :: rest) = some (first, rest) := by
   induction first with
-  | nil => simp [cut]
+  | nil => simp [cutSpace]
   | cons b tail ih =>
     have differ : b ≠ 0x20 := fun eq => clean (eq ▸ List.mem_cons_self)
-    simp [cut, differ, ih fun mem => clean (List.mem_cons_of_mem _ mem)]
+    simp [cutSpace, differ, ih fun mem => clean (List.mem_cons_of_mem _ mem)]
+
+/-- A line without a second space separator (such as `u 12345`) is refused. -/
+theorem decodeRow_missing_space (kind : UInt8) (rest : Bytes) (noSpace : 0x20 ∉ rest) :
+    decodeRow (kind :: 0x20 :: rest) = none := by
+  have noneCut : cutSpace rest = none := by
+    induction rest with
+    | nil => rfl
+    | cons b tail ih =>
+      have differ : b ≠ 0x20 := fun eq => noSpace (eq ▸ List.mem_cons_self)
+      simp [cutSpace, differ, ih fun mem => noSpace (List.mem_cons_of_mem _ mem)]
+  simp [decodeRow, noneCut]
+
+/-- Joining a non-empty list of non-empty components gives non-empty bytes. -/
+theorem join_ne_nil {parts : List Bytes} (nonempty : parts ≠ [])
+    (each : ∀ name ∈ parts, name ≠ []) : Refs.join parts ≠ [] := by
+  cases parts with
+  | nil => exact absurd rfl nonempty
+  | cons first rest =>
+    cases rest with
+    | nil => exact each first List.mem_cons_self
+    | cons second tail =>
+      simp [Refs.join]
 
 /-- Text that reads as digits holds only digits. -/
 theorem digits_of_readDigits : ∀ (text : Bytes) (sofar : Nat) {n : Nat},
@@ -435,14 +499,19 @@ theorem mem_join {b : UInt8} : ∀ {parts : List Bytes}, b ∈ Refs.join parts �
 /-- A clean row is read back from its line. -/
 theorem decodeRow_encodeRow {row : Row} (clean : row.Clean) : decodeRow (encodeRow row) = some row := by
   obtain ⟨carried, path, time⟩ := row
-  have split := Refs.split_join clean.1 fun name mem => (clean.2 name mem).1
+  have split := Refs.split_join clean.1 fun name mem => (clean.2 name mem).2.1
+  have joinedNe : (Refs.join path).isEmpty = false :=
+    List.isEmpty_eq_false_iff.mpr (join_ne_nil clean.1 fun name mem => (clean.2 name mem).1)
+  have partsNe : path.all (fun p => !p.isEmpty) = true :=
+    List.all_eq_true.mpr fun name mem => by
+      simp [List.isEmpty_eq_false_iff.mpr (clean.2 name mem).1]
   have kind : (kindByte carried = 0x63 ∨ kindByte carried = 0x75) ∧
       decide (kindByte carried = 0x63) = carried := by
     cases carried <;> decide
-  simp only [decodeRow, encodeRow, cut_append _ _ (decimal_clean time).1, Wire.parseDecimal_decimal,
-    kind.1, and_self, ite_true, Option.map_some, kind.2]
+  simp only [decodeRow, encodeRow, cutSpace_append _ _ (decimal_clean time).1, Wire.parseDecimal_decimal,
+    kind.1, and_self, joinedNe, Bool.false_eq_true, ↓reduceIte, Option.map_some, kind.2]
   simp only at split
-  rw [split]
+  simp [split, partsNe]
 
 /-- A clean row's line holds no line feed. -/
 theorem encodeRow_clean {row : Row} (clean : row.Clean) : 0x0A ∉ encodeRow row := by
@@ -455,7 +524,7 @@ theorem encodeRow_clean {row : Row} (clean : row.Clean) : 0x0A ∉ encodeRow row
   · cases space
   · rcases mem_join path with slash | ⟨name, listed, inName⟩
     · cases slash
-    · exact (clean.2 name listed).2 inName
+    · exact (clean.2 name listed).2.2 inName
 
 /-- Clean rows are read back from their lines. -/
 theorem decodeRows_encode {side : Side} (clean : ∀ row ∈ side, row.Clean) :
@@ -476,24 +545,50 @@ theorem decodeSide_encodeSide {side : Side} (clean : ∀ row ∈ side, row.Clean
 
 /-! ## The file in a tree -/
 
-/-- The side file of a tree; no rows when the file is absent or does not
-read. -/
-def sideOf (contents : Contents) (tree : Node) : Side :=
-  ((fileAt contents tree [sideDir, usedFile]).bind decodeSide).getD []
+/-- Reads the side file of a tree. When `.terrane/used` is absent, there are
+no rows (`some []`). When `.terrane/used` is present, its bytes must decode
+cleanly (`decodeSide`); a corrupt or unreadable `.terrane/used` returns `none`
+so retention fails closed instead of treating every entry as having timestamp
+`0`. -/
+def sideOf (contents : Contents) (tree : Node) : Option Side :=
+  match Tree.lookup tree [sideDir, usedFile] with
+  | none => some []
+  | some (.file _ _ content) => (contents.read content).bind decodeSide
+  | some _ => none
+
+/-- A corrupt `.terrane/used` file fails closed (`none`). -/
+theorem sideOf_corrupt {contents : Contents} {tree : Node} {executable : Bool} {size : Nat}
+    {content : ContentRef} {bytes : Bytes}
+    (present : Tree.lookup tree [sideDir, usedFile] = some (.file executable size content))
+    (stored : contents.read content = some bytes) (corrupt : decodeSide bytes = none) :
+    sideOf contents tree = none := by
+  simp [sideOf, present, stored, corrupt]
+
+/-- Any retention commit that gates on `sideOf` aborts (`none`) when
+`.terrane/used` is corrupt, never wiping the cache. -/
+theorem corrupt_side_aborts_sweep {α : Type} {contents : Contents} {tree : Node}
+    {executable : Bool} {size : Nat} {content : ContentRef} {bytes : Bytes}
+    (present : Tree.lookup tree [sideDir, usedFile] = some (.file executable size content))
+    (stored : contents.read content = some bytes) (corrupt : decodeSide bytes = none)
+    (run : Side → α) :
+    (sideOf contents tree).map run = none := by
+  rw [sideOf_corrupt present stored corrupt]
+  rfl
 
 /-- The tree with its side file replaced. -/
 def setSide (contents : Contents) (tree : Node) (side : Side) : Node :=
   setEntry tree sideDir usedFile (contents.file (encodeSide side))
 
-/-- The tree after a gateway commits a batch of use marks. This is the only
-write a read ever causes. -/
-def recordUse (contents : Contents) (tree : Node) (batch : List (Path × Nat)) : Node :=
-  setSide contents tree (record (sideOf contents tree) batch)
+/-- The tree after a gateway commits a batch of use marks, failing closed
+(`none`) if the existing side file is corrupt. This is the only write a read
+ever causes. -/
+def recordUse (contents : Contents) (tree : Node) (batch : List (Path × Nat)) : Option Node :=
+  (sideOf contents tree).map fun side => setSide contents tree (record side batch)
 
 /-- A side file that was written is the side file that is read. -/
 theorem sideOf_setSide (contents : Contents) (tree : Node) {side : Side}
-    (clean : ∀ row ∈ side, row.Clean) : sideOf contents (setSide contents tree side) = side := by
-  simp [sideOf, setSide, fileAt_setEntry, decodeSide_encodeSide clean]
+    (clean : ∀ row ∈ side, row.Clean) : sideOf contents (setSide contents tree side) = some side := by
+  simp [sideOf, setSide, lookup_setEntry, Contents.file, contents.round, decodeSide_encodeSide clean]
 
 /-- Writing the side file keeps a tree canonical. -/
 theorem setSide_canonical {contents : Contents} {tree : Node} (canon : Canonical tree) (side : Side) :
@@ -502,7 +597,7 @@ theorem setSide_canonical {contents : Contents} {tree : Node} (canon : Canonical
 
 /-- Whether a path can be written on one line of the side file. -/
 def cleanPath (path : Path) : Bool :=
-  decide (path ≠ [] ∧ ∀ name ∈ path, 0x2F ∉ name ∧ 0x0A ∉ name)
+  decide (path ≠ [] ∧ ∀ name ∈ path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name)
 
 /-- The tree a retention commit publishes: the swept tree with the side file
 replaced by the survivors' rows. A survivor whose path cannot be written on
@@ -516,10 +611,10 @@ def squashTree (contents : Contents) (side : Side) (added : Path → Option Nat)
 theorem sideOf_squashTree (contents : Contents) (side : Side) (added : Path → Option Nat)
     (survivors : List Path) (tree : Node) :
     sideOf contents (squashTree contents side added survivors tree) =
-      squash side added (survivors.filter cleanPath) := by
+      some (squash side added (survivors.filter cleanPath)) := by
   refine sideOf_setSide contents tree fun row mem => ?_
   have listed := squash_paths side added _ row mem
-  have clean : row.path ≠ [] ∧ ∀ name ∈ row.path, 0x2F ∉ name ∧ 0x0A ∉ name :=
+  have clean : row.path ≠ [] ∧ ∀ name ∈ row.path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name :=
     of_decide_eq_true (List.mem_filter.mp listed).2
   exact clean
 

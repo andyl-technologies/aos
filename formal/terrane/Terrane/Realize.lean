@@ -53,14 +53,44 @@ computes and the dump cannot set. Block counts: the FUSE mount reports the
 size rounded up to 512-byte blocks and the image mount reports the sealed
 file's allocation. `portable` is `Mount.Attr` without the last two.
 
+## Symlink confinement on real mounts
+
+In the pure model, `Surface.View.resolve` confines absolute symbolic links
+and `..` components to the view's root directory. Linux VFS, however,
+resolves an absolute symlink (such as `/bin/sh`) or excessive `..` relative
+to the calling process's root directory, not the mount point. Both
+realizations serve the exact same verbatim symlink targets (`same_view`);
+any caller or sandbox that requires symlink confinement matching
+`Surface.View.resolve` on a real FUSE or image mount MUST run inside a
+`chroot` / `pivot_root` rooted at the mount point or resolve paths with
+`openat2` and `RESOLVE_IN_ROOT` (Linux 5.6+) anchored at the mount's root
+descriptor.
+
 ## Following a ref
 
 A pinned exposure is realized once. A following exposure is realized again
 for each commit its reader moves to (`Surface.Reader.observe`): the new tree
-is mounted beneath the current mount, then the current mount is detached
+is prepared as a detached mount descriptor (via `fsopen` / `fsconfig` /
+`fsmount` using `Mount.imageConfig` or `Mount.readOnlyConfig`), mounted
+beneath the current mount, and then the current mount is detached
 (`replace`). The mount point is never without a mount, and a reader
 resolving a path sees the old tree or the new one. A file already open keeps
-reading the tree it was opened in.
+reading the tree it was opened in, and when the detached mount's last
+reference drops, the kernel tears it down (sending `FUSE_DESTROY` to a
+detached FUSE server so it drains handles and releases its host-cache
+lease).
+
+### Per-mountpoint serialization
+
+An implementation MUST hold a per-mountpoint serialization lock across the
+entire `mountBeneath` + `unmountTop` pair (and the check that the target
+commit is newer than the currently installed one). Without serialization,
+two concurrent ref advances (`old -> v1` and `old -> v2`) can interleave:
+`v1` is mounted beneath `old`, `v2` is mounted beneath `old`, `v2`'s
+unmount detaches `old` revealing `v2`, and then `v1`'s unmount detaches
+`v2` revealing `v1` — a backwards transition. Serializing `replace` per
+mount point preserves monotonic visibility and guarantees `replace_visible`
+and `never_empty` under concurrent ref updates.
 
 ## Assumed of the kernel and the host
 
@@ -77,10 +107,14 @@ reading the tree it was opened in.
   names that are prefixes of one another; read every directory with
   `getdents64` under both mounts; drop `.` and `..`; require the two name
   sequences to be equal and equal to the tree's.
-* `move_mount` with `MOVE_MOUNT_BENEATH` (Linux 6.5) puts a mount under the
-  top mount of a mount point in one step, and `umount2` with `MNT_DETACH` on
-  the top mount reveals the one beneath in one step (`mountBeneath`,
-  `unmountTop`). Path resolution sees the top mount (`visible`).
+* `move_mount` with `MOVE_MOUNT_BENEATH` (Linux 6.5) puts a detached mount
+  (from `fsopen` / `fsconfig` / `fsmount`) under the top mount of a mount
+  point in one step, and `umount2` with `MNT_DETACH` on the top mount
+  reveals the one beneath in one step (`mountBeneath`, `unmountTop`),
+  serialized per mount point as required above. Path resolution sees the top
+  mount (`visible`).
+* Symlink confinement on real mounts relies on the caller using `chroot` /
+  `pivot_root` or `openat2(..., RESOLVE_IN_ROOT)` at the mount point.
 * The sealed directory holds the sealed file with an id at
   `Composefs.payloadPath` of the id (`Faithful.layout`), and the sealed file
   of an empty file is empty (`Faithful.empty`).
@@ -125,19 +159,24 @@ structure Host where
   imageSupported : Bool
   /-- Which sealed-file ids are resident. -/
   present : Digest → Bool
+  /-- Each sealed file's raw fs-verity digest (must be 32 bytes for the
+  image mount). -/
+  verity : Digest → Bytes
 
 /-- The image mount when the kernel supports it, every file with bytes is
-resident, and the builder accepts the tree; otherwise the FUSE mount. -/
+resident with a 32-byte fs-verity digest, and the builder accepts the tree;
+otherwise the FUSE mount. -/
 def choose (host : Host) (sealing : ContentRef → Digest) (tree : Node) : How :=
-  if host.imageSupported && Composefs.resident host.present sealing tree && Composefs.expressible tree then .image
+  if host.imageSupported && Composefs.resident host.present sealing host.verity tree && Composefs.expressible tree
+  then .image
   else .fuse
 
 /-- The image mount is chosen only when the kernel supports it and the
 tree's image exists. -/
 theorem choose_image {host : Host} {sealing : ContentRef → Digest} {tree : Node}
-    (chosen : choose host sealing tree = .image) (verity : Digest → Bytes) :
+    (chosen : choose host sealing tree = .image) :
     host.imageSupported = true ∧
-      Composefs.image host.present sealing verity tree = some (Composefs.dump sealing verity tree) := by
+      Composefs.image host.present sealing host.verity tree = some (Composefs.dump sealing host.verity tree) := by
   unfold choose at chosen
   split at chosen
   · next holds =>
