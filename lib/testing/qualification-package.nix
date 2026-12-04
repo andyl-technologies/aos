@@ -95,6 +95,7 @@
       packages = probes;
     };
   };
+  aosQualificationSupport = import ./aos_qualification {inherit pkgs;};
   scenario = pkgs.writeTextFile {
     name = "${name}-scenario";
     destination = "/share/aos-release/qualification-package.py";
@@ -128,6 +129,7 @@
     export AOS_PROFILE_ROOT=$PWD/profiles
     export APM_SYSTEM_CONFIG_DIR=$PWD/empty-system-config
     export LC_ALL=C
+    export PYTHONPATH=${lib.escapeShellArg "${aosQualificationSupport}/share/aos-release"}
 
     export AOS_QUALIFICATION_PLATFORM=${lib.escapeShellArg pkgs.stdenv.hostPlatform.system}
     export AOS_QUALIFICATION_IDENTITY=${lib.escapeShellArg identity}
