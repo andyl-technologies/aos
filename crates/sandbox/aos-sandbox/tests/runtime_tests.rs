@@ -553,3 +553,194 @@ fn net_helper_job_validation_and_script_formatting() {
     ));
     assert!(!is_conntrack_empty_error("permission denied"));
 }
+
+#[test]
+fn store_helper_job_parsing_and_mountinfo_scanning() {
+    use aos_sandbox::store_helper::{
+        parse_mounted_store_paths, parse_store_sync_job, root_link_name,
+    };
+    use std::path::Path;
+
+    let valid = json!({
+        "mode": "closure",
+        "desired": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7"],
+        "init": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sbx-init-0.1.0",
+        "base": "/nix/store/cccccccccccccccccccccccccccccccc-aos-sandbox-base-image-0.1.0",
+    });
+    let parsed = parse_store_sync_job(&valid).expect("valid store job");
+    assert_eq!(parsed.desired.len(), 1);
+    assert_eq!(
+        root_link_name(&parsed.desired[0]).expect("link name"),
+        "r-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7"
+    );
+
+    assert_eq!(
+        parse_store_sync_job(&json!({"mode": "closure", "desired": ["/etc/passwd"]}))
+            .unwrap_err()
+            .0,
+        2
+    );
+
+    let mountinfo = concat!(
+        "10 1 0:1 / /run/aos-sandbox/7/store rw,shared - tmpfs tmpfs rw\n",
+        "11 10 0:2 / /run/aos-sandbox/7/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7 ro - ext4 /dev/vda ro\n",
+        "12 10 0:2 / /run/aos-sandbox/7/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sbx-init-0.1.0 ro - ext4 /dev/vda ro\n",
+        "13 11 0:2 / /run/aos-sandbox/7/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7/nested ro - ext4 /dev/vda ro\n",
+    );
+    let mounted = parse_mounted_store_paths(
+        mountinfo,
+        Path::new("/run/aos-sandbox/7/store"),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sbx-init-0.1.0"),
+    );
+    assert_eq!(
+        mounted,
+        vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7".to_string()]
+    );
+}
+
+#[test]
+fn nix_proxy_sanitizes_set_options_syncs_realizations_and_refuses_admin_ops() {
+    use aos_sandbox::nix_proxy_server::{
+        MAX_PROTOCOL_VERSION, STDERR_ERROR, STDERR_LAST, WORKER_MAGIC_1, WORKER_MAGIC_2,
+        read_string, read_u64, serve_listener, write_string, write_string_list, write_u64,
+    };
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    let dir = tempdir().expect("nixproxy tempdir");
+    let upstream_path = dir.path().join("upstream.sock");
+    let proxy_path = dir.path().join("proxy.sock");
+
+    let upstream_listener = UnixListener::bind(&upstream_path).expect("bind upstream");
+    let proxy_listener = UnixListener::bind(&proxy_path).expect("bind proxy");
+
+    let upstream_seen_ops: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let upstream_seen_overrides: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let synced_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Mock Nix 2.24.12 (protocol 1.37) upstream daemon.
+    let seen_ops_srv = Arc::clone(&upstream_seen_ops);
+    let seen_ov_srv = Arc::clone(&upstream_seen_overrides);
+    let upstream_thread = thread::spawn(move || {
+        let (mut s, _) = upstream_listener.accept().expect("accept upstream");
+        assert_eq!(read_u64(&mut s).expect("magic1"), WORKER_MAGIC_1);
+        write_u64(&mut s, WORKER_MAGIC_2).expect("magic2");
+        write_u64(&mut s, MAX_PROTOCOL_VERSION).expect("server ver");
+        let _cver = read_u64(&mut s).expect("client ver");
+        let have_aff = read_u64(&mut s).expect("have_aff");
+        assert_eq!(have_aff, 0);
+        let _reserve = read_u64(&mut s).expect("reserve");
+        write_string(&mut s, "2.24.12").expect("daemon ver");
+        write_u64(&mut s, 2).expect("untrusted");
+        write_u64(&mut s, STDERR_LAST).expect("handshake last");
+
+        while let Ok(op) = read_u64(&mut s) {
+            seen_ops_srv.lock().expect("lock ops").push(op);
+            match op {
+                19 => {
+                    for _ in 0..12 {
+                        let _ = read_u64(&mut s).expect("opt");
+                    }
+                    let ov_count = read_u64(&mut s).expect("overrides count");
+                    *seen_ov_srv.lock().expect("lock ov") = Some(ov_count);
+                    write_u64(&mut s, STDERR_LAST).expect("opt last");
+                }
+                1 => {
+                    let path = read_string(&mut s).expect("query path");
+                    write_u64(&mut s, STDERR_LAST).expect("q last");
+                    write_u64(&mut s, u64::from(path.ends_with("-hello"))).expect("q res");
+                }
+                8 => {
+                    let _suffix = read_string(&mut s).expect("suffix");
+                    let _contents = read_string(&mut s).expect("contents");
+                    let _refs_count = read_u64(&mut s).expect("refs count");
+                    write_u64(&mut s, STDERR_LAST).expect("addtext last");
+                    write_string(&mut s, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello")
+                        .expect("addtext path");
+                }
+                other => panic!("unexpected op {other} reached upstream daemon!"),
+            }
+        }
+    });
+
+    // Launch proxy with sync callback.
+    let synced_cb = Arc::clone(&synced_paths);
+    let up_clone = upstream_path.clone();
+    thread::spawn(move || {
+        serve_listener(
+            proxy_listener,
+            up_clone,
+            Some(Arc::new(move |paths: &[String]| {
+                synced_cb
+                    .lock()
+                    .expect("lock sync")
+                    .extend(paths.iter().cloned());
+                Ok(())
+            })),
+        );
+    });
+
+    // Connect client to proxy.
+    let mut c = UnixStream::connect(&proxy_path).expect("connect proxy");
+    write_u64(&mut c, WORKER_MAGIC_1).expect("c magic1");
+    assert_eq!(read_u64(&mut c).expect("c magic2"), WORKER_MAGIC_2);
+    assert_eq!(read_u64(&mut c).expect("c sver"), MAX_PROTOCOL_VERSION);
+    write_u64(&mut c, MAX_PROTOCOL_VERSION).expect("c cver");
+    write_u64(&mut c, 0).expect("c no aff");
+    write_u64(&mut c, 0).expect("c reserve");
+    assert_eq!(read_string(&mut c).expect("c daemon ver"), "2.24.12");
+    assert_eq!(read_u64(&mut c).expect("c trusted"), 2);
+    assert_eq!(read_u64(&mut c).expect("c hs last"), STDERR_LAST);
+
+    // 1. SetOptions with untrusted overrides -> must be stripped to 0 upstream.
+    write_u64(&mut c, 19).expect("op 19");
+    for _ in 0..12 {
+        write_u64(&mut c, 0).expect("opt");
+    }
+    write_u64(&mut c, 2).expect("2 overrides");
+    write_string(&mut c, "substituters").expect("k1");
+    write_string(&mut c, "http://evil.invalid").expect("v1");
+    write_string(&mut c, "sandbox").expect("k2");
+    write_string(&mut c, "false").expect("v2");
+    assert_eq!(read_u64(&mut c).expect("setopts last"), STDERR_LAST);
+    assert_eq!(*upstream_seen_overrides.lock().expect("ov"), Some(0));
+
+    // 2. Query op (IsValidPath).
+    write_u64(&mut c, 1).expect("op 1");
+    write_string(&mut c, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello").expect("p");
+    assert_eq!(read_u64(&mut c).expect("q last"), STDERR_LAST);
+    assert_eq!(read_u64(&mut c).expect("q valid"), 1);
+
+    // 3. Realize op (AddTextToStore) -> must invoke sync_cb BEFORE returning STDERR_LAST.
+    write_u64(&mut c, 8).expect("op 8");
+    write_string(&mut c, "hello").expect("suffix");
+    write_string(&mut c, "payload").expect("contents");
+    write_string_list(&mut c, &[]).expect("refs");
+    assert_eq!(read_u64(&mut c).expect("r last"), STDERR_LAST);
+    let realized = read_string(&mut c).expect("r path");
+    assert_eq!(
+        realized,
+        "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello"
+    );
+    assert_eq!(
+        *synced_paths.lock().expect("synced"),
+        vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello".to_string()]
+    );
+
+    // 4. Refused admin op (CollectGarbage = 20) -> STDERR_ERROR, never reaches upstream!
+    write_u64(&mut c, 20).expect("op 20");
+    assert_eq!(read_u64(&mut c).expect("refuse err tag"), STDERR_ERROR);
+    let _err_type = read_string(&mut c).expect("err type");
+    let _err_lvl = read_u64(&mut c).expect("err lvl");
+    let _err_name = read_string(&mut c).expect("err name");
+    let err_msg = read_string(&mut c).expect("err msg");
+    assert!(
+        err_msg.contains("not permitted"),
+        "unexpected err: {err_msg}"
+    );
+    drop(c);
+
+    upstream_thread.join().expect("upstream exit cleanly");
+    assert_eq!(*upstream_seen_ops.lock().expect("ops"), vec![19, 1, 8]);
+}
