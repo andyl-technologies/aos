@@ -16,7 +16,6 @@ hex = { workspace = true }
 semver = { workspace = true }
 flate2 = { workspace = true }
 crc32fast = { workspace = true }
-ed25519-dalek = { workspace = true }
 serde = { workspace = true }
 # The committed-file TOML schemas (registry.toml root config, keys.toml trust
 # roster) and the package-TOML document parser used by the wasm-clean
@@ -26,6 +25,9 @@ toml = { workspace = true }
 # JSON (de)serialization for the cache-stack database storage form
 # (`stack::StackNode::to_json`). Pure-Rust and wasm32-clean.
 serde_json = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
 
 [lints.clippy]
 disallowed_methods = "allow"

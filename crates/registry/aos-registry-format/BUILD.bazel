@@ -27,7 +27,6 @@ rust_library(
         "anyhow",
         "base64",
         "crc32fast",
-        "ed25519-dalek",
         "flate2",
         "hex",
         "semver",
@@ -41,4 +40,5 @@ rust_library(
 rust_test(
     name = "aos_registry_format_test",
     crate = ":aos_registry_format",
+    deps = aos_crates_deps(["ed25519-dalek"]),
 )

@@ -20,7 +20,6 @@ rust_library(
     package = PACKAGE,
     deps = [
         "//crates/core/aos-core:aos_core",
-        "//crates/modules/aos-module-format:aos_module_format",
         "@aos_crates//:anyhow",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",

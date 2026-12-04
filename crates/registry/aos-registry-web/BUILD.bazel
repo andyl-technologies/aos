@@ -26,11 +26,9 @@ WEB_DEPS = [
     "gloo-net",
     "hex",
     "leptos",
-    "leptos_router",
     "serde",
     "serde_json",
     "wasm-bindgen",
-    "wasm-bindgen-futures",
 ])
 
 rust_library(

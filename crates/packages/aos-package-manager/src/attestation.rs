@@ -5,12 +5,11 @@
 //! expectations. [`QuoteChecker`] keeps TPM signature verification separate from
 //! source replay; quote records never provide their own trust anchors.
 
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use aos_fs::{AtomicWriteOptions, write_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -21,22 +20,6 @@ pub(crate) mod native_cli;
 pub const QUOTE_STATUS_UNQUOTED: &str = "unquoted-tpm-unavailable";
 /// Identifies a complete TPM quote over the canonical native record.
 pub const QUOTE_STATUS_QUOTED: &str = "quoted";
-
-/// Produces a TPM2 quote binding a record hash to PCR {7, 11, 12, 15}.
-///
-/// The production implementation extends `record_hash` into PCR 15 and runs
-/// `tpm2_quote` (reusing the
-/// [`crate::package_attestation`] machinery); tests inject a deterministic
-/// mock so the record/compute logic is exercised off-host.
-pub trait TpmQuoter {
-    /// Extend PCR 15 with `record_hash`, then quote PCR {7, 11, 12, 15} with
-    /// `nonce`. Returns the opaque quote blob.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the TPM cannot be driven (no device, tool failure).
-    fn quote(&self, record_hash: &[u8], nonce: &[u8]) -> anyhow::Result<Vec<u8>>;
-}
 
 /// The PCR values a verifier recovered from a checked quote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,25 +121,8 @@ fn read_hex(path: &Path) -> Result<String> {
 fn write_canonical_json_atomic<T: Serialize>(path: &Path, record: &T) -> Result<()> {
     let value = serde_json::to_value(record).context("serializing generation attestation")?;
     let bytes = aos_core::json::canonical_json(&value)?;
-    let parent = path
-        .parent()
-        .context("generation attestation path has no parent")?;
-    let temporary = parent.join(format!(".gen-attestation.json.tmp.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temporary)
-        .with_context(|| format!("creating {}", temporary.display()))?;
-    file.write_all(&bytes)
-        .with_context(|| format!("writing {}", temporary.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", temporary.display()))?;
-    std::fs::rename(&temporary, path).with_context(|| format!("publishing {}", path.display()))?;
-    File::open(parent)
-        .with_context(|| format!("opening {}", parent.display()))?
-        .sync_all()
-        .with_context(|| format!("syncing {}", parent.display()))
+    write_atomic(path, &bytes, AtomicWriteOptions::new())
+        .with_context(|| format!("publishing {}", path.display()))
 }
 
 // Authenticated dm-verity roots are canonical lowercase SHA-256 values.
@@ -203,5 +169,54 @@ fn strip_sha256(s: &str) -> &str {
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+
+    let mut diff = 0_u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        // Branchless ASCII uppercase -> lowercase normalization before XOR.
+        let l = lhs | (u8::from((lhs >= b'A') & (lhs <= b'Z')) * 0x20);
+        let r = rhs | (u8::from((rhs >= b'A') & (rhs <= b'Z')) * 0x20);
+        diff |= l ^ r;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ct_eq_matches_case_insensitively_and_rejects_mismatches() {
+        assert!(ct_eq("deadbeef0123", "DEADBEEF0123"));
+        assert!(ct_eq("abcXYZ", "ABCxyz"));
+        assert!(ct_eq("", ""));
+        assert!(!ct_eq("deadbeef0123", "deadbeef0124"));
+        assert!(!ct_eq("deadbeef0123", "eeadbeef0123"));
+        assert!(!ct_eq("deadbeef", "deadbee"));
+    }
+
+    #[test]
+    fn write_canonical_json_atomic_writes_0600_and_leaves_no_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("record.json");
+        let payload = serde_json::json!({ "b": 2, "a": 1 });
+
+        write_canonical_json_atomic(&path, &payload).expect("write");
+
+        let contents = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(contents, r#"{"a":1,"b":2}"#);
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .collect::<Result<_, _>>()
+            .expect("entries");
+        assert_eq!(entries.len(), 1);
+    }
 }

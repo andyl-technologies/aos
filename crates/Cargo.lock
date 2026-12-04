@@ -384,8 +384,6 @@ dependencies = [
  "connectrpc-build",
  "futures",
  "http-body",
- "prost",
- "prost-types",
  "serde",
 ]
 
@@ -398,10 +396,8 @@ dependencies = [
  "aos-nar",
  "aos-nix",
  "aos-transfer",
- "buffa",
  "connectrpc",
  "http",
- "prost",
  "rustls-pemfile",
  "rustls-webpki",
  "tokio",
@@ -419,24 +415,19 @@ dependencies = [
  "aos-fs",
  "aos-nar",
  "aos-nix",
- "async-trait",
  "axum",
  "base64 0.22.1",
  "buffa",
  "connectrpc",
- "ed25519-dalek",
  "futures",
  "futures-util",
- "glob",
  "hex",
  "humantime",
  "humantime-serde",
  "jsonwebtoken",
  "libc",
- "prost",
  "rand 0.9.4",
  "rcgen",
- "regex",
  "rusqlite",
  "rustls",
  "rustls-pemfile",
@@ -451,7 +442,6 @@ dependencies = [
  "tokio-util",
  "toml 0.8.23",
  "tower",
- "tower-http",
  "tracing",
  "uuid",
  "zstd",
@@ -507,7 +497,6 @@ dependencies = [
  "console",
  "crossterm",
  "ed25519-dalek",
- "flate2",
  "futures-util",
  "glob",
  "hex",
@@ -534,11 +523,9 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml 0.8.23",
- "tower",
  "tracing",
  "url",
  "uuid",
- "zeroize",
  "zstd",
 ]
 
@@ -559,10 +546,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-cli-ui",
- "aos-core",
  "aos-nix",
  "serde",
- "serde_json",
  "tempfile",
 ]
 
@@ -1046,13 +1031,11 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "hex",
- "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-util",
  "url",
  "zstd",
 ]
@@ -1065,8 +1048,6 @@ dependencies = [
  "aos-cli-ui",
  "aos-nix",
  "crossterm",
- "glob",
- "ignore",
  "ratatui",
  "regex",
  "serde",
@@ -1154,7 +1135,6 @@ dependencies = [
  "aos-transfer",
  "base64 0.22.1",
  "clap",
- "crc32fast",
  "ed25519-dalek",
  "hex",
  "libc",
@@ -1171,7 +1151,6 @@ dependencies = [
  "toml 0.8.23",
  "url",
  "xz2",
- "zbus",
  "zstd",
 ]
 
@@ -1191,8 +1170,6 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "hex",
- "rand 0.9.4",
- "reqwest",
  "rustix",
  "serde",
  "serde_json",
@@ -1339,11 +1316,9 @@ dependencies = [
  "gloo-net",
  "hex",
  "leptos",
- "leptos_router",
  "serde",
  "serde_json",
  "wasm-bindgen",
- "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -1387,8 +1362,6 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "tempfile",
 ]
 
 [[package]]
@@ -1427,7 +1400,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-core",
- "aos-module-format",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1443,7 +1415,6 @@ dependencies = [
  "serde",
  "thiserror 2.0.18",
  "tokio",
- "tracing",
  "zbus",
 ]
 
@@ -4933,42 +4904,6 @@ dependencies = [
  "server_fn_macro",
  "syn 2.0.118",
  "uuid",
-]
-
-[[package]]
-name = "leptos_router"
-version = "0.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4168ead6a9715daba953aa842795cb2ad81b6e011a15745bd3d1baf86f76de95"
-dependencies = [
- "any_spawner",
- "either_of",
- "futures",
- "gloo-net",
- "js-sys",
- "leptos",
- "leptos_router_macro",
- "once_cell",
- "or_poisoned",
- "reactive_graph",
- "send_wrapper",
- "tachys",
- "thiserror 2.0.18",
- "url",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
-name = "leptos_router_macro"
-version = "0.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31197af38d209ffc5d9f89715381c415a1570176f8d23455fbe00d148e79640"
-dependencies = [
- "proc-macro-error2",
- "proc-macro2",
- "quote",
- "syn 2.0.118",
 ]
 
 [[package]]

@@ -2,7 +2,7 @@
 //!
 //! These primitives decide *which GC roots to drop* when a view outgrows
 //! its retention policy; actually reclaiming store space is left to a
-//! later `nix-store --gc`. Three mechanisms are provided:
+//! later `nix-store --gc`. Two mechanisms are provided:
 //!
 //! - **TTL expiry** ([`expire_ttl_roots`]) — removes roots whose metadata
 //!   `expires_at` has passed.
@@ -11,8 +11,6 @@
 //!   where *unique size* counts only closure paths not shared with any
 //!   other root, then evicts highest-score-first until the view fits its
 //!   `max_store_size` budget.
-//! - **Source LRU** ([`evict_source_lru`]) — caps the number of `src/`
-//!   roots, dropping the least recently accessed first.
 //!
 //! Access recency comes from the metadata maintained by
 //! [`crate::access::update_access`].
@@ -331,88 +329,6 @@ pub fn score_candidates(store: &NixStore, roots: &[RootInfo]) -> Result<Vec<Evic
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     Ok(results)
-}
-
-/// Evicts least-recently-accessed source roots when they exceed a count
-/// limit.
-///
-/// If the view holds more than `max_sources` roots in the `src/`
-/// namespace, the oldest (by `last_accessed`, falling back to `pushed_at`)
-/// are removed until the count fits. Returns the list of evicted source
-/// hashes; with `dry_run` set, the same list is returned but nothing is
-/// deleted.
-///
-/// # Errors
-///
-/// Returns an error if the source root directory or a metadata file cannot
-/// be read or parsed.
-pub fn evict_source_lru(
-    views: &ViewManager,
-    view: &str,
-    max_sources: usize,
-    dry_run: bool,
-) -> Result<Vec<String>> {
-    let gcroot_dir = views.root().join("gcroots").join(view).join("src");
-    let meta_dir = views.root().join("meta").join(view).join("src");
-
-    if !gcroot_dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    // Collect source roots with their last_accessed timestamps.
-    let mut sources: Vec<(String, i64)> = Vec::new();
-
-    let entries =
-        fs::read_dir(&gcroot_dir).with_context(|| format!("reading {}", gcroot_dir.display()))?;
-
-    for entry in entries {
-        let entry = entry?;
-        let hash = entry.file_name().to_string_lossy().to_string();
-        if hash.starts_with('.') {
-            continue;
-        }
-
-        let meta_path = meta_dir.join(format!("{hash}.json"));
-        let last_accessed = if meta_path.exists() {
-            let meta_str = fs::read_to_string(&meta_path)?;
-            let meta: serde_json::Value = serde_json::from_str(&meta_str)?;
-            meta.get("last_accessed")
-                .or_else(|| meta.get("pushed_at"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-        } else {
-            0
-        };
-
-        sources.push((hash, last_accessed));
-    }
-
-    if sources.len() <= max_sources {
-        return Ok(Vec::new());
-    }
-
-    // Sort by last_accessed ascending (oldest first).
-    sources.sort_by_key(|&(_, ts)| ts);
-
-    let to_evict = sources.len() - max_sources;
-    tracing::info!(view = %view, total = sources.len(), max_sources, to_evict, dry_run, "evicting LRU source roots");
-    let mut evicted = Vec::new();
-
-    for (hash, _) in sources.into_iter().take(to_evict) {
-        if !dry_run {
-            let link = gcroot_dir.join(&hash);
-            let meta_path = meta_dir.join(format!("{hash}.json"));
-            if let Err(e) = fs::remove_file(&link) {
-                tracing::warn!(view = %view, hash = %hash, error = %e, "failed to remove source GC root symlink");
-            }
-            if let Err(e) = fs::remove_file(&meta_path) {
-                tracing::warn!(view = %view, hash = %hash, error = %e, "failed to remove source GC root metadata");
-            }
-        }
-        evicted.push(hash);
-    }
-
-    Ok(evicted)
 }
 
 /// Evicts roots until the view is under the given max size (bytes).
