@@ -1,11 +1,19 @@
 {"image":
- {"source": "overlay",
-  "options":
-  ["lowerdir=/run/terrane/images/3f::/var/cache/terrane/sealed",
-   "metacopy=on",
-   "redirect_dir=follow",
-   "verity=require"],
-  "fstype": "overlay",
-  "flags": ["ro", "nosuid", "nodev"],
-  "data":
-  "lowerdir=/run/terrane/images/3f::/var/cache/terrane/sealed,metacopy=on,redirect_dir=follow,verity=require"}}
+ {"fallback":
+  {"source": "overlay",
+   "options":
+   ["lowerdir=/run/terrane/images/3f::/var/cache/terrane/sealed",
+    "metacopy=on",
+    "redirect_dir=follow",
+    "verity=require"],
+   "fstype": "overlay",
+   "flags": ["ro", "nosuid", "nodev"],
+   "data":
+   "lowerdir=/run/terrane/images/3f::/var/cache/terrane/sealed,metacopy=on,redirect_dir=follow,verity=require"},
+  "config":
+  [{"path": "/run/terrane/images/3f", "descriptor": "lowerdir+"},
+   {"path": "/var/cache/terrane/sealed", "descriptor": "datadir+"},
+   {"value": "on", "string": "metacopy"},
+   {"value": "follow", "string": "redirect_dir"},
+   {"value": "require", "string": "verity"},
+   {"flag": "ro"}]}}

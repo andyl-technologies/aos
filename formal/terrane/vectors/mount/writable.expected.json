@@ -1,13 +1,21 @@
 {"writable":
- {"source": "overlay",
-  "options":
-  ["lowerdir=/run/terrane/ro/7",
-   "upperdir=/var/lib/terrane/w/7/upper",
-   "workdir=/var/lib/terrane/w/7/work",
-   "redirect_dir=off",
-   "metacopy=off",
-   "index=off"],
-  "fstype": "overlay",
-  "flags": ["nosuid", "nodev"],
-  "data":
-  "lowerdir=/run/terrane/ro/7,upperdir=/var/lib/terrane/w/7/upper,workdir=/var/lib/terrane/w/7/work,redirect_dir=off,metacopy=off,index=off"}}
+ {"fallback":
+  {"source": "overlay",
+   "options":
+   ["lowerdir=/run/terrane/ro/7",
+    "upperdir=/var/lib/terrane/w/7/upper",
+    "workdir=/var/lib/terrane/w/7/work",
+    "redirect_dir=off",
+    "metacopy=off",
+    "index=off"],
+   "fstype": "overlay",
+   "flags": ["nosuid", "nodev"],
+   "data":
+   "lowerdir=/run/terrane/ro/7,upperdir=/var/lib/terrane/w/7/upper,workdir=/var/lib/terrane/w/7/work,redirect_dir=off,metacopy=off,index=off"},
+  "config":
+  [{"path": "/run/terrane/ro/7", "descriptor": "lowerdir+"},
+   {"path": "/var/lib/terrane/w/7/upper", "descriptor": "upperdir"},
+   {"path": "/var/lib/terrane/w/7/work", "descriptor": "workdir"},
+   {"value": "off", "string": "redirect_dir"},
+   {"value": "off", "string": "metacopy"},
+   {"value": "off", "string": "index"}]}}

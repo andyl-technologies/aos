@@ -1,0 +1,21 @@
+{"replies":
+ [{"error": "ENOENT", "errno": 2},
+  {"entry":
+   {"valid": "unlimited",
+    "ino": 16,
+    "attr":
+    {"uid": 0,
+     "time": 1,
+     "size": 5,
+     "nlink": 1,
+     "mode": "0444",
+     "kind": "regular",
+     "gid": 0,
+     "blocks": 1}}},
+  {"error": "ENOTDIR", "errno": 20},
+  {"error": "EINVAL", "errno": 22},
+  {"error": "ENOTDIR", "errno": 20},
+  {"error": "ENOENT", "errno": 2},
+  {"error": "EBADF", "errno": 9},
+  {"error": "EBADF", "errno": 9},
+  {"error": "EBADF", "errno": 9}]}

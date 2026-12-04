@@ -1,0 +1,21 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "b",
+    "node": {
+     "type": "symlink",
+     "target": "x"
+    }
+   },
+   {
+    "name": "a",
+    "node": {
+     "type": "symlink",
+     "target": "x"
+    }
+   }
+  ]
+ }
+}

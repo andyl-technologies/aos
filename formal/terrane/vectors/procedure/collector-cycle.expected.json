@@ -1,0 +1,8 @@
+{"steps":
+ [{"live": ["c1", "t1", "f1"], "epoch": 7, "do": "mark"},
+  {"pack": "pack-a", "epoch": 7, "do": "tombstone"},
+  {"pack": "pack-b", "epoch": 7, "do": "tombstone"},
+  {"seconds": 28800, "do": "wait"},
+  {"live": ["c1", "t1", "f1", "c2", "t2", "f2"], "epoch": 7, "do": "mark"},
+  {"pack": "pack-a", "epoch": 7, "do": "delete"},
+  {"pack": "pack-b", "epoch": 7, "do": "restore"}]}

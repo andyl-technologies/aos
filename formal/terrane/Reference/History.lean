@@ -1,5 +1,4 @@
 import Lean.Data.Json
-import Terrane
 import Terrane.History
 import Terrane.Refs
 import Terrane.Jobs
@@ -146,9 +145,12 @@ def blame (j : Json) : Except String Json := do
 /-! ## `refs`
 
 ```text
-input:  {"refs": [{"name": N, "record": R}, ...],
-         "writes": [{"name": N, "expected": R | null, "new": R, "fence": n}, ...]}
-R:      {"target": D | null, "seq": n, "epoch": n}
+input:  {"delay": n,
+         "refs": [{"name": N, "record": R}, ...],
+         "writes": [{"name": N, "expected": R | null, "new": R, "fence": n,
+                     "descends": B, "now": n}, ...]}
+R:      {"target": D | null, "seq": n, "epoch": n,
+         "retired": [{"commit": D, "time": n}, ...]}
 output: {"outcomes": ["written" | "badName" | "fenced" | "conflict" | "invalid", ...],
          "refs": [{"name": N, "record": R}, ...]}
 ```
@@ -156,7 +158,10 @@ output: {"outcomes": ["written" | "badName" | "fenced" | "conflict" | "invalid",
 `refs` is the store before the writes; the writes are attempted in order.
 A `null` target is a deleted branch. `expected` is `null` or absent when the
 writer read that the ref does not exist. `fence` is optional: the epoch the
-writer's token names. The output lists one outcome per write, then the
+writer's token names. `descends` (default false) is the claim that the new
+commit descends from the replaced one, `now` (default 0) the store's time of
+the write, and `delay` (default 28800) how long a replaced commit is
+retained. `retired` may be left out of an input record when empty. The output lists one outcome per write, then the
 record of every valid name mentioned, in order of first mention; names with
 no record are left out. -/
 
@@ -165,7 +170,11 @@ def parseRecord (j : Json) : Except String Refs.Record := do
     | .ok (.str text) => Refs.Target.commit <$> parseDigest text
     | .ok .null => pure Refs.Target.deleted
     | _ => throw "target must be a digest or null"
-  pure ⟨target, ← j.getObjValAs? Nat "seq", ← j.getObjValAs? Nat "epoch"⟩
+  let retired ← match j.getObjValAs? (List Json) "retired" with
+    | .ok entries => entries.mapM fun entry => do
+        pure (← digestField entry "commit", ← entry.getObjValAs? Nat "time")
+    | .error _ => pure []
+  pure ⟨target, ← j.getObjValAs? Nat "seq", ← j.getObjValAs? Nat "epoch", retired⟩
 
 def parseRecordOpt (j : Json) (key : String) : Except String (Option Refs.Record) :=
   match j.getObjVal? key with
@@ -178,7 +187,9 @@ def recordJson (record : Refs.Record) : Json :=
       | .commit id => digestJson id
       | .deleted => Json.null),
     ("seq", toJson record.seq),
-    ("epoch", toJson record.epoch)]
+    ("epoch", toJson record.epoch),
+    ("retired", Json.arr (record.retired.map fun (commit, time) =>
+      Json.mkObj [("commit", digestJson commit), ("time", toJson time)]).toArray)]
 
 def outcomeName : Refs.Outcome → String
   | .written => "written"
@@ -188,6 +199,7 @@ def outcomeName : Refs.Outcome → String
   | .invalid => "invalid"
 
 def refs (j : Json) : Except String Json := do
+  let delay := (j.getObjValAs? Nat "delay").toOption.getD 28800
   let initial ← (← j.getObjValAs? (List Json) "refs").mapM fun item => do
     let text ← item.getObjValAs? String "name"
     match Refs.Name.parse (bytes text) with
@@ -195,12 +207,14 @@ def refs (j : Json) : Except String Json := do
     | none => throw s!"not a ref name: {text}"
   let writes ← (← j.getObjValAs? (List Json) "writes").mapM fun item => do
     let fence := (item.getObjValAs? Nat "fence").toOption
+    let descends := (item.getObjValAs? Bool "descends").toOption.getD false
+    let now := (item.getObjValAs? Nat "now").toOption.getD 0
     pure (bytes (← item.getObjValAs? String "name"), ← parseRecordOpt item "expected",
-      ← parseRecord (← item.getObjVal? "new"), fence)
+      ← parseRecord (← item.getObjVal? "new"), fence, descends, now)
   let start : Refs.State := ⟨fun name => initial.lookup name, []⟩
   let (outcomes, final) := writes.foldl (init := (#[], start)) fun (outcomes, state) write =>
-    let (name, expected, new, fence) := write
-    let (outcome, next) := Refs.attemptText state name expected new fence
+    let (name, expected, new, fence, descends, now) := write
+    let (outcome, next) := Refs.attemptText delay state name expected new fence descends now
     (outcomes.push (Json.str (outcomeName outcome)), next)
   let names := (initial.map (·.1) ++ writes.filterMap fun write => Refs.Name.parse write.1).eraseDups
   let records := names.filterMap fun name =>

@@ -64,6 +64,9 @@ content id function has no collisions.
   exception is a crash before the directory fsync, which removes the name.
 * `sealed_content_stable`: the bytes under a sealed name never change, when
   the content id has no collisions.
+* `good_stable`: a file that is good stays good with the same bytes through
+  every operation and crash, with or without a name: an open descriptor
+  outlives the name it was opened by.
 * `link_refuses_false_claim`: a claim that differs from the measured id or
   length never produces a name.
 * `link_succeeds`: a sealer whose file passes the checks always succeeds, and
@@ -529,6 +532,68 @@ theorem sealed_content_stable {measure : Bytes → ι} {s t : Fs ι} {op : Op ι
   cases present
   cases present'
   exact collisionFree _ _ (good'.2.2.2.2.trans good.2.2.2.2.symm)
+
+/-- A good file stays good, with the same bytes, through every operation and
+every crash, whether or not any name still denotes it. This is what a reader
+holding an open descriptor relies on: renaming or unlinking the name changes
+no inode, and nothing can write a verity-enabled file. -/
+theorem good_stable {measure : Bytes → ι} {s t : Fs ι} {op : Op ι} {n : ι} {i : Nat} {f : File}
+    (h : apply measure s op = some t) (present : s.inode i = some f) (good : Good measure n f) :
+    ∃ g, t.inode i = some g ∧ Good measure n g ∧ g.content = f.content := by
+  have set : ∀ {j : Nat} {g : File}, (j = i → Good measure n g ∧ g.content = f.content) →
+      ∃ g', (s.setInode j g).inode i = some g' ∧ Good measure n g' ∧ g'.content = f.content := by
+    intro j g keep
+    by_cases same : i = j
+    · exact ⟨g, by simp [Fs.setInode, same], keep same.symm⟩
+    · exact ⟨f, by simp [Fs.setInode, same, present], good, rfl⟩
+  have fileOf : ∀ {name j : Nat} {g : File}, s.file name = some (j, g) → j = i → g = f := by
+    intro name j g file same
+    have found := (Fs.file_some file).2
+    rw [same, present] at found
+    exact (Option.some.inj found).symm
+  cases op with
+  | create name j =>
+    accepted h
+    rename_i fresh
+    exact set fun same => by simp [same, present] at fresh
+  | write name bytes =>
+    accepted h
+    rename_i j g file ok
+    refine set fun same => ?_
+    obtain rfl := fileOf file same
+    simp [File.writable, good.1] at ok
+  | close name =>
+    accepted h
+    rename_i j g file ok
+    refine set fun same => ?_
+    obtain rfl := fileOf file same
+    have := good.2.2.2.1
+    omega
+  | enableVerity name =>
+    accepted h
+    rename_i j g file _
+    refine set fun same => ?_
+    obtain rfl := fileOf file same
+    exact ⟨⟨rfl, good.2.1, good.2.2.1, good.2.2.2.1, good.2.2.2.2⟩, rfl⟩
+  | chmod name =>
+    accepted h
+    rename_i j g file
+    refine set fun same => ?_
+    obtain rfl := fileOf file same
+    exact ⟨⟨good.1, rfl, good.2.2.1, good.2.2.2.1, good.2.2.2.2⟩, rfl⟩
+  | fsync name =>
+    accepted h
+    rename_i j g file
+    refine set fun same => ?_
+    obtain rfl := fileOf file same
+    exact ⟨⟨good.1, good.2.1, rfl, good.2.2.2.1, good.2.2.2.2⟩, rfl⟩
+  | crash garble keep =>
+    accepted h
+    exact ⟨{ f with writers := 0 }, by simp [present, good.2.2.1],
+      ⟨good.1, good.2.1, good.2.2.1, rfl, good.2.2.2.2⟩, rfl⟩
+  | _ =>
+    accepted h
+    all_goals exact ⟨f, present, good, rfl⟩
 
 /-- A crash adds no sealed name. With `inv_step`, the names that remain are
 good, so what a crash interrupts is visible only in `staging/`. -/

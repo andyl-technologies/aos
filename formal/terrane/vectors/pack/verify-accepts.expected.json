@@ -1,0 +1,17 @@
+{"bodies":
+ [{"stored": "68656c6c6f",
+   "kind": "chunk",
+   "id":
+   "blake3:0234e862ccc9d0e05e80d57535bfb0a9bf36a8fd3d62b6b038d21038b1e0df79",
+   "codec": 0},
+  {"stored": "776f726c64",
+   "kind": "chunk",
+   "id":
+   "blake3:277f67fb3962d94d29d637b90529f899dd36e1ab45a7ae8a9fba268e5684f03a",
+   "codec": 0},
+  {"stored": "",
+   "kind": "chunk",
+   "id":
+   "blake3:b8c424f844a636a1baddbc5fbc1fe533739c7399de74eae490e9f6d50a120dc0",
+   "codec": 0}],
+ "accepted": true}

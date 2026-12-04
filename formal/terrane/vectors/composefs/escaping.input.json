@@ -1,0 +1,82 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "-",
+    "node": {
+     "type": "symlink",
+     "target": "-"
+    }
+   },
+   {
+    "name": "a b",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 5,
+     "content": {
+      "inline": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   {
+    "name": "back\\slash",
+    "node": {
+     "type": "symlink",
+     "target": "x y\n-"
+    }
+   },
+   {
+    "name": "line\nbreak",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "tab\t",
+       "node": {
+        "type": "symlink",
+        "target": "../a b"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "\u00fcn\u00ef",
+    "node": {
+     "type": "symlink",
+     "target": "="
+    }
+   },
+   {
+    "name": {
+     "hex": "ff01"
+    },
+    "node": {
+     "type": "symlink",
+     "target": {
+      "hex": "80ff"
+     }
+    }
+   }
+  ]
+ },
+ "files": [
+  {
+   "content": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "bytes": "hello",
+   "verity": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  {
+   "content": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "bytes": "#!/bin/sh\n",
+   "verity": "2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  {
+   "content": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "bytes": "",
+   "verity": "3333333333333333333333333333333333333333333333333333333333333333"
+  }
+ ]
+}

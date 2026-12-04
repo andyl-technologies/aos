@@ -1,0 +1,13 @@
+{"status": 201,
+ "remembered": [{"timestamp": 1000, "nonce": "n-1"}],
+ "outcome": "created",
+ "effects":
+ [{"putPack":
+   "blake3:a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9",
+   "members":
+   ["blake3:0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    "blake3:0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"],
+   "domain": "public"}],
+ "detail": null,
+ "bytes": "",
+ "body": null}

@@ -1,0 +1,34 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "outputs": [
+  {
+   "result": "result-of-action-1",
+   "digests": [
+    {
+     "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+     "size": 0
+    }
+   ]
+  }
+ ],
+ "requests": [
+  {
+   "call": "updateActionResult",
+   "action": {
+    "hash": "bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6",
+    "size": 8
+   },
+   "result": "result-of-action-1"
+  },
+  {
+   "call": "getActionResult",
+   "action": {
+    "hash": "bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6",
+    "size": 8
+   }
+  }
+ ]
+}

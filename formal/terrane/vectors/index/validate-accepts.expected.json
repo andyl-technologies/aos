@@ -1,0 +1,15 @@
+{"valid": true,
+ "tree":
+ {"type": "dir",
+  "entries":
+  [{"node": {"type": "symlink", "target": "x"}, "name": "a"},
+   {"node": {"type": "symlink", "target": "y"}, "name": "b"}]},
+ "entries":
+ [{"parent": 0,
+   "name": "",
+   "links": 2,
+   "kind": "directory",
+   "first": 1,
+   "count": 2},
+  {"target": "x", "parent": 0, "name": "a", "kind": "symlink"},
+  {"target": "y", "parent": 0, "name": "b", "kind": "symlink"}]}

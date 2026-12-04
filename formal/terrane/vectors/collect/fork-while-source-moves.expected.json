@@ -1,0 +1,25 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "memberNeeded", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "memberNeeded", "accepted": false}],
+ "resolvable": ["c1", "t1", "c9", "t9"],
+ "refs":
+ [{"retired": [{"commit": "c1", "at": 200}],
+   "name": "heads/main",
+   "head": "c9",
+   "created": 0},
+  {"retired": [], "name": "heads/fork", "head": "c1", "created": 210}],
+ "readable": ["c1", "t1", "c9", "t9"],
+ "packs":
+ [{"tombstone": null, "members": ["c1", "t1"], "id": "p-live", "born": 0},
+  {"tombstone": null, "members": ["c9", "t9"], "id": "p-nine", "born": 0}],
+ "now": 230,
+ "lease": 0}

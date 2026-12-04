@@ -1,0 +1,15 @@
+{
+ "args": [
+  "job",
+  "run",
+  "reindex",
+  "heads/main",
+  "--shards=4",
+  "--shard",
+  "0",
+  "--",
+  "-n",
+  "--verbose",
+  "x"
+ ]
+}

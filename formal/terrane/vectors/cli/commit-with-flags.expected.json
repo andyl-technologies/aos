@@ -1,0 +1,7 @@
+{"words": ["commit"],
+ "flags":
+ [{"value": "first import", "name": "message"},
+  {"value": "file:///var/lib/terrane", "name": "store"},
+  {"value": "heads/main", "name": "ref"},
+  {"value": null, "name": "json"}],
+ "args": ["src"]}

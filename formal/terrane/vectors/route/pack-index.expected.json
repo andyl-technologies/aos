@@ -1,0 +1,10 @@
+{"route":
+ {"route": "index",
+  "pack":
+  "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "domain": "public"},
+ "required": {"verb": "read", "ref": null, "domain": "public"},
+ "rendered":
+ {"url":
+  "/v1/public/packs/blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.idx",
+  "method": "GET"}}

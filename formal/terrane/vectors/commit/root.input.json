@@ -1,0 +1,12 @@
+{
+ "encode": {
+  "tree": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+  "parents": [],
+  "author": "alice",
+  "time": 1700000000,
+  "message": "first",
+  "token": "blake3:7777777777777777777777777777777777777777777777777777777777777777",
+  "signer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "signature": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+ }
+}

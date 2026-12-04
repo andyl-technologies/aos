@@ -1,0 +1,4 @@
+{"tree": {"type": "dir", "entries": []},
+ "responses":
+ [{"verb": "commit", "refused": "invalidDigest"},
+  {"verb": "commit", "refused": "invalidDigest"}]}

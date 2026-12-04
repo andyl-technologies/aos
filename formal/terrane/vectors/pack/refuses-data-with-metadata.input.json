@@ -1,0 +1,16 @@
+{
+ "bodies": [
+  {
+   "kind": "chunk",
+   "id": "blake3:0234e862ccc9d0e05e80d57535bfb0a9bf36a8fd3d62b6b038d21038b1e0df79",
+   "codec": 0,
+   "stored": "68656c6c6f"
+  },
+  {
+   "kind": "manifest",
+   "id": "blake3:92d6bbcc4f559060d53bd44079dcfcfbcd3b267ba8a7549e822ddca44a939fb4",
+   "codec": 0,
+   "stored": "61206d616e6966657374"
+  }
+ ]
+}

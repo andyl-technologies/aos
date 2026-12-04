@@ -1,0 +1,3 @@
+{"route": {"route": "store"},
+ "required": null,
+ "rendered": {"url": "/v1/store", "method": "GET"}}
