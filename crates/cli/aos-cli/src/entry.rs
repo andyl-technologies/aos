@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser};
 
 use crate::cli::{
-    AbilityCommand, ApmCli, ApmCommand, AprCli, Cli, ColorChoice, Commands, CompletionCommand,
+    AbilityCommand, ApmCli, ApmCommand, AprCli, AprCommand, Cli, ColorChoice, Commands,
     DocCmd, GcCmd, MaintainCommand, ProgressChoice,
 };
 use crate::commands;
@@ -32,9 +32,7 @@ pub async fn aos_main() {
     // Keep diagnostics on stderr even when global JSON output was requested.
     let native_replay = matches!(
         &cli.command,
-        Commands::Ability {
-            command: AbilityCommand::Evaluate(_),
-        }
+        Commands::Ability { command } if matches!(command.as_ref(), AbilityCommand::Evaluate(_))
     );
     let printer = printer(
         cli.verbose,
@@ -146,7 +144,7 @@ pub async fn apm_main() {
         exit_surface_error("apm", "internal package runtime command");
     }
     if let ApmCommand::Completions { shell } = &cli.command {
-        commands::completions::run(*shell, CompletionCommand::Apm);
+        commands::completions::apm_completions(*shell);
         return;
     }
     let ApmCommand::Package(command) = &cli.command else {
@@ -232,6 +230,13 @@ fn selected_package_surface(args: &[OsString]) -> Option<bool> {
 pub async fn apr_main() {
     install_panic_hook("apr");
     let cli = AprCli::parse();
+    if let AprCommand::Completions { shell } = &cli.command {
+        commands::completions::apr_completions(*shell);
+        return;
+    }
+    let AprCommand::Registry(command) = &cli.command else {
+        unreachable!();
+    };
     crate::logging::try_init(crate::logging::LogConfig::for_cli(
         cli.verbose,
         cli.quiet,
@@ -241,7 +246,7 @@ pub async fn apr_main() {
     ));
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
     exit_with_result(
-        run_apr(&cli.command, cli.system, cli.dry_run, &printer).await,
+        run_apr(command, cli.system, cli.dry_run, &printer).await,
         &printer,
     );
 }
@@ -382,17 +387,15 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
     }
 
     // Remote GC talks directly to a build server -- no local repository or Nix needed.
-    if let Commands::Gc {
-        command:
-            GcCmd::Remote {
-                remote,
-                view,
-                token,
-                collect,
-                dry_run,
-                max_size,
-            },
-    } = &cli.command
+    if let Commands::Gc { command } = &cli.command
+        && let GcCmd::Remote {
+            remote,
+            view,
+            token,
+            collect,
+            dry_run,
+            max_size,
+        } = command.as_ref()
     {
         return commands::gc::run_remote(
             printer,
@@ -421,11 +424,19 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
         .await;
     }
 
-    if let Some(command) = cli
+    if let Some(mut command) = cli
         .command
         .documentation_command()
         .map_err(|err| CliError::invalid_argument(format!("{err:#}")))?
     {
+        if let aos_package_manager::DocumentationCommand::Search {
+            hub: Some(_),
+            ref mut token,
+            ..
+        } = command
+        {
+            *token = commands::auth::resolve_hub_token(token.as_deref());
+        }
         return aos_package_manager::run(
             &aos_package_manager::PackageCommand::Docs { command },
             false,
@@ -435,14 +446,12 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
         .await;
     }
 
-    if let Commands::Doc {
-        command:
-            DocCmd::Runtime {
-                path,
-                format,
-                output,
-            },
-    } = &cli.command
+    if let Commands::Doc { command } = &cli.command
+        && let DocCmd::Runtime {
+            path,
+            format,
+            output,
+        } = command.as_ref()
     {
         return commands::runtime_docs::run(path, *format, output.as_deref(), printer);
     }
@@ -544,17 +553,16 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
             .await
         }
         Commands::Maintain(_) => unreachable!(),
-        Commands::Doc {
-            command:
-                DocCmd::Repo {
-                    source,
-                    path,
-                    search,
-                    list,
-                    rebuild,
-                },
-        } => aos_nix_docs::run(&nix, printer, source, path, search, list, *rebuild).await,
-        Commands::Doc { .. } => unreachable!(),
+        Commands::Doc { command } => match command.as_ref() {
+            DocCmd::Repo {
+                source,
+                path,
+                search,
+                list,
+                rebuild,
+            } => aos_nix_docs::run(&nix, printer, source, path, search, list, *rebuild).await,
+            _ => unreachable!(),
+        },
         // These commands are handled in the early-return block above (before
         // NixRunner construction) and will never reach this match arm. The
         // arms exist only to satisfy exhaustiveness checking.

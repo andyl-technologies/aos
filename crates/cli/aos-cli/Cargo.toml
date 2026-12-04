@@ -30,10 +30,6 @@ name = "aos-boot-configuration"
 path = "src/boot_configuration.rs"
 
 [[bin]]
-name = "aos-provisioning-configuration-evaluator"
-path = "src/provisioning_configuration_evaluator.rs"
-
-[[bin]]
 name = "aos-release-fleet-fixture"
 path = "tests/support/release_fleet_fixture.rs"
 required-features = ["release-fleet-fixture"]
@@ -72,12 +68,14 @@ aos-build-server = { workspace = true }
 aos-nix-cache = { workspace = true }
 aos-build-client = { workspace = true }
 aos-hub-client = { workspace = true }
+aos-hub-cutover = { workspace = true }
 aos-hub-api = { workspace = true }
 aos-nix-docs = { workspace = true }
 aos-module-docs = { workspace = true }
 aos-package-manager = { workspace = true }
 aos-registry-format = { workspace = true }
 aos-package-maintenance = { workspace = true }
+aos-advisory = { workspace = true }
 aos-release-format = { workspace = true }
 aos-image-finalizer = { workspace = true }
 aos-closure-analysis = { workspace = true }

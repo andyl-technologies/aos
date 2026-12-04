@@ -169,7 +169,7 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
             .await
         }
         HubEndpointCmd::Add { command } => match command {
-            HubEndpointAddCmd::Plan {
+            HubEndpointAddCmd::Plan(crate::cli::HubEndpointAddPlanArgs {
                 request,
                 origin,
                 stable_id,
@@ -184,7 +184,7 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
                 probe_provider,
                 probe_signer_secret_ref,
                 probe_public_key,
-            } => {
+            }) => {
                 let (scheme, mut host, effective_port) = parse_delivery_origin(origin)?;
                 if scheme == "http" && !acknowledge_cleartext {
                     anyhow::bail!("http endpoints require --acknowledge-cleartext");
@@ -285,7 +285,7 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
             }
         },
         HubEndpointCmd::Stage { command } => match command {
-            HubEndpointStageCmd::Plan {
+            HubEndpointStageCmd::Plan(crate::cli::HubEndpointStagePlanArgs {
                 request,
                 endpoint,
                 ingress,
@@ -298,7 +298,7 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
                 probe_signer_secret_ref,
                 probe_public_key,
                 if_version,
-            } => {
+            }) => {
                 if ingress.is_none()
                     && boundary_revision.is_none()
                     && listener_provider.is_none()
@@ -404,12 +404,12 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
             }
         },
         HubEndpointCmd::Activate { command } => match command {
-            HubEndpointActivateCmd::Plan {
+            HubEndpointActivateCmd::Plan(crate::cli::HubEndpointActivatePlanArgs {
                 request,
                 endpoint,
                 generation,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(
@@ -445,13 +445,13 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
             }
         },
         HubEndpointCmd::Grant { command } => match command {
-            HubEndpointGrantCmd::Plan {
+            HubEndpointGrantCmd::Plan(crate::cli::HubEndpointGrantPlanArgs {
                 request,
                 endpoint,
                 consumer_scope,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 plan_consumer_scope_mutation(
                     printer,
                     request,
@@ -471,13 +471,13 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
             }
         },
         HubEndpointCmd::Revoke { command } => match command {
-            HubEndpointRevokeCmd::Plan {
+            HubEndpointRevokeCmd::Plan(crate::cli::HubEndpointRevokePlanArgs {
                 request,
                 endpoint,
                 consumer_scope,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 plan_consumer_scope_mutation(
                     printer,
                     request,
@@ -501,11 +501,11 @@ pub(super) async fn endpoint(printer: &Printer, command: &HubEndpointCmd) -> Res
             }
         },
         HubEndpointCmd::Remove { command } => match command {
-            HubEndpointRemoveCmd::Plan {
+            HubEndpointRemoveCmd::Plan(crate::cli::HubEndpointRemovePlanArgs {
                 request,
                 endpoint,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,

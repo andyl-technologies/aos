@@ -55,14 +55,14 @@ pub(super) async fn cache_root(printer: &Printer, command: &HubCacheRootCmd) -> 
             .await
         }
         HubCacheRootCmd::Create { command } => match command {
-            HubCacheRootCreateCmd::Plan {
+            HubCacheRootCreateCmd::Plan(crate::cli::HubCacheRootCreatePlanArgs {
                 request,
                 cache,
                 store_hash,
                 reason,
                 lease_until,
                 if_version,
-            } => {
+            }) => {
                 plan_cache_mutation(
                     printer,
                     request,
@@ -91,12 +91,12 @@ pub(super) async fn cache_root(printer: &Printer, command: &HubCacheRootCmd) -> 
             }
         },
         HubCacheRootCmd::Delete { command } => match command {
-            HubCacheRootDeleteCmd::Plan {
+            HubCacheRootDeleteCmd::Plan(crate::cli::HubCacheRootDeletePlanArgs {
                 request,
                 cache,
                 root_id,
                 if_version,
-            } => {
+            }) => {
                 plan_cache_mutation(
                     printer,
                     request,
@@ -130,13 +130,13 @@ pub(super) async fn cache_root(printer: &Printer, command: &HubCacheRootCmd) -> 
 pub(super) async fn cache_lease(printer: &Printer, command: &HubCacheLeaseCmd) -> Result<()> {
     match command {
         HubCacheLeaseCmd::Renew { command } => match command {
-            HubCacheLeaseRenewCmd::Plan {
+            HubCacheLeaseRenewCmd::Plan(crate::cli::HubCacheLeaseRenewPlanArgs {
                 request,
                 cache,
                 root_id,
                 expires,
                 if_version,
-            } => {
+            }) => {
                 plan_cache_mutation(
                     printer,
                     request,
@@ -162,12 +162,12 @@ pub(super) async fn cache_lease(printer: &Printer, command: &HubCacheLeaseCmd) -
             }
         },
         HubCacheLeaseCmd::Revoke { command } => match command {
-            HubCacheLeaseRevokeCmd::Plan {
+            HubCacheLeaseRevokeCmd::Plan(crate::cli::HubCacheLeaseRevokePlanArgs {
                 request,
                 cache,
                 lease_id,
                 if_version,
-            } => {
+            }) => {
                 plan_cache_mutation(
                     printer,
                     request,

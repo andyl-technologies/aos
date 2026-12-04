@@ -16,6 +16,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -24,18 +25,26 @@ use tokio::net::UnixListener;
 
 use crate::routes::AppState;
 
+/// Upper bound for a single bootstrap socket I/O operation (connect, request
+/// write, or response read) shared by the daemon and CLI client.
+pub const BOOTSTRAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Request sent over the bootstrap socket (one JSON line per request).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "action")]
-enum BootstrapRequest {
+pub enum BootstrapRequest {
     /// Create a new provisioning token for the given views/permissions.
     #[serde(rename = "create")]
     Create {
+        /// Views authorized for this token.
         views: Vec<String>,
+        /// Permissions granted (`read`, `build`).
         permissions: Vec<String>,
-        #[serde(default)]
+        /// Optional lifetime in seconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_in: Option<i64>,
-        #[serde(default)]
+        /// Optional human-readable operator comment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         comment: Option<String>,
     },
     /// List all non-revoked tokens (hashes are never returned).
@@ -43,21 +52,30 @@ enum BootstrapRequest {
     List,
     /// Permanently revoke a token by ID.
     #[serde(rename = "revoke")]
-    Revoke { token_id: String },
+    Revoke {
+        /// Identifier of the token to revoke.
+        token_id: String,
+    },
     /// Replace a token with a fresh secret, keeping views/permissions; the
     /// old token stays valid for a one-hour grace period.
     #[serde(rename = "rotate")]
-    Rotate { token_id: String },
+    Rotate {
+        /// Identifier of the token to rotate.
+        token_id: String,
+    },
 }
 
 /// Response sent back over the bootstrap socket.
-#[derive(Debug, Serialize)]
-struct BootstrapResponse {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<serde_json::Value>,
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BootstrapResponse {
+    /// Whether the bootstrap operation succeeded.
+    pub ok: bool,
+    /// Human-readable error message when `ok` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Operation-specific JSON payload when `ok` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 impl BootstrapResponse {
@@ -166,7 +184,13 @@ async fn handle_bootstrap_connection(
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let maybe_line = tokio::time::timeout(BOOTSTRAP_IO_TIMEOUT, lines.next_line())
+            .await
+            .context("timed out waiting for bootstrap socket request")??;
+        let Some(line) = maybe_line else {
+            break;
+        };
         let response = match serde_json::from_str::<BootstrapRequest>(&line) {
             Ok(req) => handle_request(req, state, caller_uid).await,
             Err(e) => BootstrapResponse::error(format!("invalid request: {e}")),
@@ -174,7 +198,9 @@ async fn handle_bootstrap_connection(
 
         let mut json = serde_json::to_string(&response)?;
         json.push('\n');
-        writer.write_all(json.as_bytes()).await?;
+        tokio::time::timeout(BOOTSTRAP_IO_TIMEOUT, writer.write_all(json.as_bytes()))
+            .await
+            .context("timed out writing bootstrap socket response")??;
     }
 
     Ok(())

@@ -1,0 +1,40 @@
+[package]
+name = "aos-advisory"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Dependency advisory inspection, live OSV/GHSA scanning, native-inventory refresh, and release disposition verification"
+
+[[bin]]
+name = "aos-advisory-gate"
+path = "src/bin/aos-advisory-gate.rs"
+
+[dependencies]
+anyhow.workspace = true
+aos-cli-ui.workspace = true
+aos-fs.workspace = true
+aos-package-maintenance.workspace = true
+aos-release-format.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+humantime.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rnix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+aos-core.workspace = true
+tempfile.workspace = true
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

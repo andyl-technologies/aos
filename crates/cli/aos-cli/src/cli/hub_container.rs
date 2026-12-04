@@ -615,13 +615,16 @@ mod tests {
             "25",
         ])
         .expect("container repository list command");
-        let Commands::Hub {
-            command:
-                HubCmd::Registry {
-                    command:
-                        HubRegistryCmd::Container {
-                            command:
-                                HubContainerCmd::Repository {
+        let Commands::Hub { command } = cli.command else {
+            panic!("expected Hub container repository list command");
+        };
+        let HubCmd::Registry { command } = *command else {
+            panic!("expected Hub container repository list command");
+        };
+        let HubRegistryCmd::Container { command } = *command else {
+            panic!("expected Hub container repository list command");
+        };
+        let HubContainerCmd::Repository {
                                     command:
                                         HubContainerRepositoryCmd::List {
                                             registry,
@@ -629,11 +632,7 @@ mod tests {
                                             pagination,
                                             ..
                                         },
-                                },
-                        },
-                },
-        } = cli.command
-        else {
+                                } = *command else {
             panic!("expected Hub container repository list command");
         };
         assert_eq!(registry, "andyl/main");
@@ -850,22 +849,21 @@ mod tests {
             "--retire-registry",
         ])
         .expect("GC plan accepts catalog retirement");
-        let Commands::Hub {
-            command:
-                HubCmd::Registry {
-                    command:
-                        HubRegistryCmd::Container {
-                            command:
-                                HubContainerCmd::Gc {
+        let Commands::Hub { command } = retiring.command else {
+            panic!("expected Hub container GC plan command");
+        };
+        let HubCmd::Registry { command } = *command else {
+            panic!("expected Hub container GC plan command");
+        };
+        let HubRegistryCmd::Container { command } = *command else {
+            panic!("expected Hub container GC plan command");
+        };
+        let HubContainerCmd::Gc {
                                     command:
                                         HubContainerGcCmd::Plan {
                                             retire_registry, ..
                                         },
-                                },
-                        },
-                },
-        } = retiring.command
-        else {
+                                } = *command else {
             panic!("expected Hub container GC plan command");
         };
         assert!(retire_registry);
@@ -933,13 +931,16 @@ mod tests {
             "cancel-1",
         ])
         .expect("GC cancel binds registry, run, CAS, and idempotency");
-        let Commands::Hub {
-            command:
-                HubCmd::Registry {
-                    command:
-                        HubRegistryCmd::Container {
-                            command:
-                                HubContainerCmd::Gc {
+        let Commands::Hub { command } = cancel.command else {
+            panic!("expected Hub container GC cancel command");
+        };
+        let HubCmd::Registry { command } = *command else {
+            panic!("expected Hub container GC cancel command");
+        };
+        let HubRegistryCmd::Container { command } = *command else {
+            panic!("expected Hub container GC cancel command");
+        };
+        let HubContainerCmd::Gc {
                                     command:
                                         HubContainerGcCmd::Cancel {
                                             registry,
@@ -948,11 +949,7 @@ mod tests {
                                             idempotency_key,
                                             ..
                                         },
-                                },
-                        },
-                },
-        } = cancel.command
-        else {
+                                } = *command else {
             panic!("expected Hub container GC cancel command");
         };
         assert_eq!(

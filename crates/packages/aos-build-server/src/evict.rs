@@ -522,6 +522,69 @@ pub fn evict_until_budget(
     Ok(evicted)
 }
 
+/// Outcome of bulk-removing all GC roots from a view.
+#[derive(Debug, Clone, Default)]
+pub struct RemoveAllRootsOutcome {
+    /// Number of roots whose symlink (and optional metadata) were removed.
+    pub removed: usize,
+    /// Number of roots for which removal encountered an I/O error.
+    pub failed: usize,
+    /// Human-readable warnings describing each removal failure.
+    pub warnings: Vec<String>,
+}
+
+/// Removes every GC root symlink and optional metadata file in `roots`.
+///
+/// Missing metadata files (`ErrorKind::NotFound`) are not treated as failures
+/// because roots may legitimately exist without a sidecar metadata file.
+pub fn remove_all_roots(
+    views: &ViewManager,
+    view: &str,
+    roots: &[RootInfo],
+) -> RemoveAllRootsOutcome {
+    let mut outcome = RemoveAllRootsOutcome::default();
+
+    for root_info in roots {
+        let link = views
+            .root()
+            .join("gcroots")
+            .join(view)
+            .join("bin")
+            .join(&root_info.hash);
+        let meta = views
+            .root()
+            .join("meta")
+            .join(view)
+            .join("bin")
+            .join(format!("{}.json", root_info.hash));
+
+        let mut root_failed = false;
+        if let Err(e) = fs::remove_file(&link) {
+            outcome
+                .warnings
+                .push(format!("failed to remove gc root {}: {e}", link.display()));
+            root_failed = true;
+        }
+        if let Err(e) = fs::remove_file(&meta)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            outcome.warnings.push(format!(
+                "failed to remove gc metadata {}: {e}",
+                meta.display()
+            ));
+            root_failed = true;
+        }
+
+        if root_failed {
+            outcome.failed += 1;
+        } else {
+            outcome.removed += 1;
+        }
+    }
+
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +650,51 @@ mod tests {
         assert_eq!(expired, vec![hash.as_str().to_string()]);
         assert!(link.symlink_metadata().is_err());
         assert!(!meta.exists());
+    }
+
+    #[test]
+    fn remove_all_roots_counts_removed_and_failed_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(dir.path().join("gcroots/prod/bin")).unwrap();
+        let views = make_view_manager(dir.path(), "prod");
+
+        let hash_ok: aos_nix::StoreHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
+        let hash_missing = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let target_ok = store.join(format!("{hash_ok}-ok"));
+        std::fs::write(&target_ok, b"payload").unwrap();
+        views
+            .create_gc_root("prod", "bin", &hash_ok, target_ok.to_str().unwrap())
+            .unwrap();
+
+        let roots = vec![
+            RootInfo {
+                hash: hash_ok.as_str().to_string(),
+                store_path: target_ok.to_string_lossy().into_owned(),
+                last_accessed: 0,
+                access_count: 0,
+                is_root: true,
+            },
+            RootInfo {
+                hash: hash_missing.to_string(),
+                store_path: format!("/nix/store/{hash_missing}-missing"),
+                last_accessed: 0,
+                access_count: 0,
+                is_root: true,
+            },
+        ];
+
+        let outcome = remove_all_roots(&views, "prod", &roots);
+        assert_eq!(outcome.removed, 1);
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.warnings.len(), 1);
+        assert!(
+            dir.path()
+                .join("gcroots/prod/bin")
+                .join(hash_ok.as_str())
+                .symlink_metadata()
+                .is_err()
+        );
     }
 }

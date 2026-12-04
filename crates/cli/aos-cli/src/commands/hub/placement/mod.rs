@@ -238,7 +238,7 @@ pub(in crate::commands::hub) async fn placement(
             .await
         }
         HubPlacementCmd::Add { command } => match command {
-            HubPlacementAddCmd::Plan {
+            HubPlacementAddCmd::Plan(crate::cli::HubPlacementAddPlanArgs {
                 request,
                 surface,
                 name,
@@ -250,7 +250,7 @@ pub(in crate::commands::hub) async fn placement(
                 read_order,
                 hash_range,
                 if_version,
-            } => {
+            }) => {
                 let surface: HubSurfaceRef = surface.parse()?;
                 let hash_range = hash_range
                     .as_deref()
@@ -316,7 +316,7 @@ pub(in crate::commands::hub) async fn placement(
             }
         },
         HubPlacementCmd::Update { command } => match command {
-            HubPlacementUpdateCmd::Plan {
+            HubPlacementUpdateCmd::Plan(crate::cli::HubPlacementUpdatePlanArgs {
                 request,
                 surface,
                 name,
@@ -324,7 +324,7 @@ pub(in crate::commands::hub) async fn placement(
                 read,
                 read_order,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "placement update requires a non-empty --if-version"
@@ -376,12 +376,12 @@ pub(in crate::commands::hub) async fn placement(
             }
         },
         HubPlacementCmd::Scan { command } => match command {
-            HubPlacementScanCmd::Plan {
+            HubPlacementScanCmd::Plan(crate::cli::HubPlacementScanPlanArgs {
                 request,
                 surface,
                 name,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "placement scan requires a non-empty --if-version"
@@ -412,13 +412,13 @@ pub(in crate::commands::hub) async fn placement(
             }
         },
         HubPlacementCmd::Replicate { command } => match command {
-            HubPlacementReplicateCmd::Plan {
+            HubPlacementReplicateCmd::Plan(crate::cli::HubPlacementReplicatePlanArgs {
                 request,
                 surface,
                 source,
                 destination,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "placement replication requires a non-empty --if-version"
@@ -455,13 +455,13 @@ pub(in crate::commands::hub) async fn placement(
             }
         },
         HubPlacementCmd::Repair { command } => match command {
-            HubPlacementRepairCmd::Plan {
+            HubPlacementRepairCmd::Plan(crate::cli::HubPlacementRepairPlanArgs {
                 request,
                 surface,
                 name,
                 source,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "placement repair requires a non-empty --if-version"
@@ -498,12 +498,12 @@ pub(in crate::commands::hub) async fn placement(
             }
         },
         HubPlacementCmd::Promote { command } => match command {
-            HubPlacementPromoteCmd::Plan {
+            HubPlacementPromoteCmd::Plan(crate::cli::HubPlacementPromotePlanArgs {
                 request,
                 surface,
                 name,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "placement promotion requires a non-empty --if-version"
@@ -540,12 +540,12 @@ pub(in crate::commands::hub) async fn placement(
         HubPlacementCmd::Promotion { command } => placement_promotion(printer, command).await,
         HubPlacementCmd::Drain { command } => placement_drain(printer, command).await,
         HubPlacementCmd::Remove { command } => match command {
-            HubPlacementRemoveCmd::Plan {
+            HubPlacementRemoveCmd::Plan(crate::cli::HubPlacementRemovePlanArgs {
                 request,
                 surface,
                 name,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "placement removal requires a non-empty --if-version"
@@ -586,11 +586,11 @@ pub(in crate::commands::hub) async fn placement(
 async fn placement_promotion(printer: &Printer, command: &HubPlacementPromotionCmd) -> Result<()> {
     let HubPlacementPromotionCmd::Cancel { command } = command;
     match command {
-        HubPlacementPromotionCancelCmd::Plan {
+        HubPlacementPromotionCancelCmd::Plan(crate::cli::HubPlacementPromotionCancelPlanArgs {
             request,
             surface,
             if_version,
-        } => {
+        }) => {
             anyhow::ensure!(
                 !if_version.is_empty(),
                 "placement promotion cancellation requires a non-empty --if-version"
@@ -659,12 +659,12 @@ async fn placement_drain(printer: &Printer, command: &HubPlacementDrainCmd) -> R
                 .await
         }
         HubPlacementDrainCmd::Cancel { command } => match command {
-            HubPlacementDrainCancelCmd::Plan {
+            HubPlacementDrainCancelCmd::Plan(crate::cli::HubPlacementDrainCancelPlanArgs {
                 request,
                 surface,
                 name,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "placement drain cancellation requires a non-empty --if-version"
@@ -703,12 +703,12 @@ async fn placement_drain(printer: &Printer, command: &HubPlacementDrainCmd) -> R
 
 async fn placement_eviction(printer: &Printer, command: &HubPlacementEvictionCmd) -> Result<()> {
     match command {
-        HubPlacementEvictionCmd::Plan {
+        HubPlacementEvictionCmd::Plan(crate::cli::HubPlacementEvictionPlanArgs {
             request,
             surface_ref,
             placement,
             if_version,
-        } => {
+        }) => {
             let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
             let surface: HubSurfaceRef = surface_ref.parse()?;
             topology_read::<_, hub_types::TopologyPlanResponse>(

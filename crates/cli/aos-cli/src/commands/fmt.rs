@@ -113,7 +113,10 @@ fn format_nix(root: Option<&Path>, printer: &Printer, check: bool, files: &[Stri
         {
             let entry = match entry {
                 Ok(e) => e,
-                Err(_) => continue,
+                Err(err) => {
+                    printer.warning(&format!("skipping unreadable entry while scanning .nix files: {err}"));
+                    continue;
+                }
             };
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "nix") && path.is_file() {

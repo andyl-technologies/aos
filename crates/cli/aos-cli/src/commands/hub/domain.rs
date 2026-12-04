@@ -52,12 +52,12 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
             .await
         }
         HubDomainCmd::Add { command } => match command {
-            HubDomainAddCmd::Plan {
+            HubDomainAddCmd::Plan(crate::cli::HubDomainAddPlanArgs {
                 request,
                 hostname,
                 org,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(
@@ -95,11 +95,11 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
         HubDomainCmd::Dns { command } => domain_dns(printer, command).await,
         HubDomainCmd::Certificate { command } => domain_certificate(printer, command).await,
         HubDomainCmd::Verify { command } => match command {
-            HubDomainVerifyCmd::Plan {
+            HubDomainVerifyCmd::Plan(crate::cli::HubDomainVerifyPlanArgs {
                 request,
                 hostname,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "domain verification requires a non-empty --if-version"
@@ -128,11 +128,11 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
             }
         },
         HubDomainCmd::Remove { command } => match command {
-            HubDomainRemoveCmd::Plan {
+            HubDomainRemoveCmd::Plan(crate::cli::HubDomainRemovePlanArgs {
                 request,
                 hostname,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,
@@ -168,7 +168,7 @@ async fn domain_stable_id(client: &HubClient, domain_ref: &str) -> Result<String
 async fn domain_dns(printer: &Printer, command: &HubDomainDnsCmd) -> Result<()> {
     let HubDomainDnsCmd::Configure { command } = command;
     match command {
-        HubDomainDnsConfigureCmd::Plan {
+        HubDomainDnsConfigureCmd::Plan(crate::cli::HubDomainDnsConfigurePlanArgs {
             request,
             hostname,
             mode,
@@ -177,7 +177,7 @@ async fn domain_dns(printer: &Printer, command: &HubDomainDnsCmd) -> Result<()> 
             record_ttl,
             expected_target,
             if_version,
-        } => {
+        }) => {
             let configuration = if mode == "external" {
                 if provider.is_some() || zone_id.is_some() || record_ttl.is_some() {
                     anyhow::bail!("external DNS rejects Hub-managed DNS options");
@@ -248,13 +248,13 @@ async fn domain_dns(printer: &Printer, command: &HubDomainDnsCmd) -> Result<()> 
 async fn domain_certificate(printer: &Printer, command: &HubDomainCertificateCmd) -> Result<()> {
     let HubDomainCertificateCmd::Configure { command } = command;
     match command {
-        HubDomainCertificateConfigureCmd::Plan {
+        HubDomainCertificateConfigureCmd::Plan(crate::cli::HubDomainCertificateConfigurePlanArgs {
             request,
             hostname,
             mode,
             certificate_ref,
             if_version,
-        } => {
+        }) => {
             let configuration = if mode == "external" {
                 hub_types::certificate_configuration::Configuration::External(
                     hub_types::ExternalCertificateConfiguration {

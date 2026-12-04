@@ -35,7 +35,7 @@ pub(super) async fn webhook(printer: &Printer, command: &HubWebhookCmd) -> Resul
             .await
         }
         HubWebhookCmd::Create { command } => match command {
-            HubWebhookCreateCmd::Plan {
+            HubWebhookCreateCmd::Plan(crate::cli::HubWebhookCreatePlanArgs {
                 request,
                 org,
                 url,
@@ -43,7 +43,7 @@ pub(super) async fn webhook(printer: &Printer, command: &HubWebhookCmd) -> Resul
                 secret_version_ref,
                 credential_fingerprint,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(
@@ -76,11 +76,11 @@ pub(super) async fn webhook(printer: &Printer, command: &HubWebhookCmd) -> Resul
             }
         },
         HubWebhookCmd::Delete { command } => match command {
-            HubWebhookDeleteCmd::Plan {
+            HubWebhookDeleteCmd::Plan(crate::cli::HubWebhookDeletePlanArgs {
                 request,
                 id,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(

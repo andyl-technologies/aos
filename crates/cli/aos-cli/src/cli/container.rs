@@ -228,17 +228,16 @@ mod tests {
             "https://build.example",
         ])
         .expect("container build command");
-        let Commands::Container {
-            command:
-                ContainerCommand::Build {
+        let Commands::Container { command } = cli.command else {
+            panic!("expected container build command");
+        };
+        let ContainerCommand::Build {
                     name,
                     platform,
                     format,
                     remote,
                     ..
-                },
-        } = cli.command
-        else {
+                } = *command else {
             panic!("expected container build command");
         };
         assert_eq!(name, "aos");
@@ -265,18 +264,17 @@ mod tests {
                 "aos.tar",
             ])
             .expect("container pull command");
-            let Commands::Container {
-                command:
-                    ContainerCommand::Pull {
+            let Commands::Container { command } = cli.command else {
+                panic!("expected container pull command");
+            };
+            let ContainerCommand::Pull {
                         reference,
                         hub,
                         token,
                         format,
                         output,
                         ..
-                    },
-            } = cli.command
-            else {
+                    } = *command else {
                 panic!("expected container pull command");
             };
             assert_eq!(reference, "registry.example/aos:latest");
@@ -301,10 +299,10 @@ mod tests {
             "team/runtime",
         ])
         .expect("container push command");
-        let Commands::Container {
-            command: ContainerCommand::Push { mount_from, .. },
-        } = cli.command
-        else {
+        let Commands::Container { command } = cli.command else {
+            panic!("expected container push command");
+        };
+        let ContainerCommand::Push { mount_from, .. } = *command else {
             panic!("expected container push command");
         };
         assert_eq!(mount_from, ["team/base", "team/runtime"]);
@@ -345,9 +343,10 @@ mod tests {
             "hub-secret",
         ])
         .expect("verified publish command");
-        let Commands::Container {
-            command:
-                ContainerCommand::Publish {
+        let Commands::Container { command } = cli.command else {
+            panic!("expected container publish command");
+        };
+        let ContainerCommand::Publish {
                     release,
                     release_layout,
                     signature_input,
@@ -362,9 +361,7 @@ mod tests {
                     hub,
                     token,
                     ..
-                },
-        } = cli.command
-        else {
+                } = *command else {
             panic!("expected container publish command");
         };
         assert_eq!(release, PathBuf::from("containers-v1-index.json"));
@@ -423,12 +420,10 @@ mod tests {
             "/var/tmp/container.pae",
         ])
         .expect("container prepare-signature command");
-        assert!(matches!(
-            prepare.command,
-            Commands::Container {
-                command: ContainerCommand::PrepareSignature { .. }
-            }
-        ));
+        let Commands::Container { command } = prepare.command else {
+            panic!("expected container prepare-signature command");
+        };
+        assert!(matches!(*command, ContainerCommand::PrepareSignature { .. }));
 
         let finalize = Cli::try_parse_from([
             "aos",
@@ -443,16 +438,15 @@ mod tests {
             "/var/tmp/final-container",
         ])
         .expect("container finalize-signature command");
-        let Commands::Container {
-            command:
-                ContainerCommand::FinalizeSignature {
+        let Commands::Container { command } = finalize.command else {
+            panic!("expected container finalize-signature command");
+        };
+        let ContainerCommand::FinalizeSignature {
                     inputs,
                     signer,
                     signature,
                     output,
-                },
-        } = finalize.command
-        else {
+                } = *command else {
             panic!("expected container finalize-signature command");
         };
         assert_eq!(inputs, PathBuf::from("/nix/store/publication-inputs"));

@@ -22,8 +22,8 @@ rust_library(
         "//crates/transfer/aos-transfer:aos_transfer",
         "@aos_crates//:console",
         "@aos_crates//:indicatif",
+        "@aos_crates//:serde",
         "@aos_crates//:serde_json",
-        "@aos_crates//:tokio",
     ],
 )
 

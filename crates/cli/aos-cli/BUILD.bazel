@@ -32,7 +32,6 @@ rust_library(
             "src/boot_configuration.rs",
             "src/main.rs",
             "src/package_runtime.rs",
-            "src/provisioning_configuration_evaluator.rs",
         ],
     ),
     crate_root = "src/lib.rs",
@@ -52,6 +51,7 @@ rust_library(
         "//crates/core/aos-sshsig:aos_sshsig",
         "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-client:aos_hub_client",
+        "//crates/hub/aos-hub-cutover:aos_hub_cutover",
         "//crates/modules/aos-module-docs:aos_module_docs",
         "//crates/modules/aos-module-format:aos_module_format",
         "//crates/nix/aos-nix:aos_nix",
@@ -64,6 +64,7 @@ rust_library(
         "//crates/registry/aos-registry-authoring:aos_registry_authoring",
         "//crates/registry/aos-registry-client:aos_registry_client",
         "//crates/registry/aos-registry-format:aos_registry_format",
+        "//crates/release/aos-advisory:aos_advisory",
         "//crates/release/aos-image-finalizer:aos_image_finalizer",
         "//crates/release/aos-package-maintenance:aos_package_maintenance",
         "//crates/release/aos-release-coordinator:aos_release_coordinator",
@@ -162,17 +163,6 @@ rust_binary(
     package = PACKAGE,
     deps = [
         ":aos_cli",
-        "@aos_crates//:tokio",
-    ],
-)
-
-rust_binary(
-    name = "aos-provisioning-configuration-evaluator",
-    srcs = ["src/provisioning_configuration_evaluator.rs"],
-    crate_root = "src/provisioning_configuration_evaluator.rs",
-    package = PACKAGE,
-    deps = [
-        "//crates/packages/aos-package-manager:aos_package_manager",
         "@aos_crates//:tokio",
     ],
 )
@@ -327,7 +317,6 @@ aos_package(
         ":aos-ability-interruption-audit": "bin/aos-ability-interruption-audit",
         ":aos-boot-configuration": "bin/aos-boot-configuration",
         ":aos-package-runtime": "bin/aos-package-runtime",
-        ":aos-provisioning-configuration-evaluator": "bin/aos-provisioning-configuration-evaluator",
         ":aos-release-fleet-fixture": "bin/aos-release-fleet-fixture",
         ":apm": "bin/apm",
         ":apr": "bin/apr",
@@ -336,6 +325,7 @@ aos_package(
         "//crates/packages/aos-package-manager:aos-image-rollout-observer": "bin/aos-image-rollout-observer",
         "//crates/packages/aos-package-manager:aos-image-rollout-provider": "bin/aos-image-rollout-provider",
         "//crates/packages/aos-package-manager:aos-package-attestation-provider": "bin/aos-package-attestation-provider",
+        "//crates/packages/aos-package-manager:aos-provisioning-configuration-evaluator": "bin/aos-provisioning-configuration-evaluator",
         "//crates/release/aos-image-finalizer:aos-image-metadata": "bin/aos-image-metadata",
     },
     executables = [

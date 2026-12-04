@@ -141,7 +141,7 @@ pub(super) async fn binding(printer: &Printer, command: &HubBindingCmd) -> Resul
             .await
         }
         HubBindingCmd::Create { command } => match command {
-            HubBindingCreateCmd::Plan {
+            HubBindingCreateCmd::Plan(crate::cli::HubBindingCreatePlanArgs {
                 request,
                 org,
                 name,
@@ -155,7 +155,7 @@ pub(super) async fn binding(printer: &Printer, command: &HubBindingCmd) -> Resul
                 prefix,
                 bucket_binding,
                 if_version,
-            } => {
+            }) => {
                 match kind.as_str() {
                     "local-fs" => {
                         if root.is_none() {
@@ -276,13 +276,13 @@ pub(super) async fn binding(printer: &Printer, command: &HubBindingCmd) -> Resul
         HubBindingCmd::Credential { command } => binding_credential(printer, command).await,
         HubBindingCmd::WriteRevision { command } => binding_write_revision(printer, command).await,
         HubBindingCmd::Grant { command } => match command {
-            HubBindingGrantCmd::Plan {
+            HubBindingGrantCmd::Plan(crate::cli::HubBindingGrantPlanArgs {
                 request,
                 binding_ref,
                 consumer_scope,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 let binding_stable_id = binding_grant_stable_id(&client, binding_ref).await?;
@@ -305,13 +305,13 @@ pub(super) async fn binding(printer: &Printer, command: &HubBindingCmd) -> Resul
             }
         },
         HubBindingCmd::Revoke { command } => match command {
-            HubBindingRevokeCmd::Plan {
+            HubBindingRevokeCmd::Plan(crate::cli::HubBindingRevokePlanArgs {
                 request,
                 binding_ref,
                 consumer_scope,
                 if_version,
                 pin_resolution_file,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 let binding_stable_id = binding_grant_stable_id(&client, binding_ref).await?;
@@ -334,11 +334,11 @@ pub(super) async fn binding(printer: &Printer, command: &HubBindingCmd) -> Resul
             }
         },
         HubBindingCmd::Delete { command } => match command {
-            HubBindingDeleteCmd::Plan {
+            HubBindingDeleteCmd::Plan(crate::cli::HubBindingDeletePlanArgs {
                 request,
                 binding_ref,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,
@@ -359,14 +359,14 @@ pub(super) async fn binding(printer: &Printer, command: &HubBindingCmd) -> Resul
 async fn binding_credential(printer: &Printer, command: &HubBindingCredentialCmd) -> Result<()> {
     match command {
         HubBindingCredentialCmd::Set { command } => match command {
-            HubBindingCredentialSetCmd::Plan {
+            HubBindingCredentialSetCmd::Plan(crate::cli::HubBindingCredentialSetPlanArgs {
                 request,
                 binding_ref,
                 purpose,
                 secret_version_ref,
                 credential_fingerprint,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(
@@ -405,7 +405,7 @@ async fn binding_credential(printer: &Printer, command: &HubBindingCredentialCmd
             }
         },
         HubBindingCredentialCmd::Rotate { command } => match command {
-            HubBindingCredentialRotateCmd::Plan {
+            HubBindingCredentialRotateCmd::Plan(crate::cli::HubBindingCredentialRotatePlanArgs {
                 request,
                 binding_ref,
                 purpose,
@@ -413,7 +413,7 @@ async fn binding_credential(printer: &Printer, command: &HubBindingCredentialCmd
                 secret_version_ref,
                 credential_fingerprint,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(
@@ -452,12 +452,12 @@ async fn binding_credential(printer: &Printer, command: &HubBindingCredentialCmd
             }
         },
         HubBindingCredentialCmd::Validate { command } => match command {
-            HubBindingCredentialValidateCmd::Plan {
+            HubBindingCredentialValidateCmd::Plan(crate::cli::HubBindingCredentialValidatePlanArgs {
                 request,
                 binding_ref,
                 purpose,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "binding credential validation requires a non-empty --if-version"

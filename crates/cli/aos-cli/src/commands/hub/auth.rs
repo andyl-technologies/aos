@@ -55,7 +55,7 @@ pub(super) async fn login(
             aos_hub_client::DeviceTokenPoll::Granted(grant) => break grant,
         }
     };
-    let access_expires_at = crate::commands::hub_auth::install_device_grant(hub, grant)?;
+    let access_expires_at = crate::commands::auth::install_device_grant(hub, grant)?;
     if print_hub_json(
         printer,
         "login",
@@ -80,7 +80,7 @@ pub(super) async fn login(
 pub(super) fn profile(printer: &Printer, command: &HubProfileCmd) -> Result<()> {
     match command {
         HubProfileCmd::List => {
-            let inventory = crate::commands::hub_auth::list_profiles()?;
+            let inventory = crate::commands::auth::list_profiles()?;
             if print_hub_json(printer, "profile_list", serde_json::to_value(&inventory)?) {
                 return Ok(());
             }
@@ -114,7 +114,7 @@ pub(super) fn profile(printer: &Printer, command: &HubProfileCmd) -> Result<()> 
             Ok(())
         }
         HubProfileCmd::Show { origin } => {
-            let summary = crate::commands::hub_auth::show_profile(origin.as_deref())?;
+            let summary = crate::commands::auth::show_profile(origin.as_deref())?;
             if print_hub_json(
                 printer,
                 "profile_show",
@@ -132,7 +132,7 @@ pub(super) fn profile(printer: &Printer, command: &HubProfileCmd) -> Result<()> 
             Ok(())
         }
         HubProfileCmd::Use { origin } => {
-            let summary = crate::commands::hub_auth::use_profile(origin)?;
+            let summary = crate::commands::auth::use_profile(origin)?;
             if print_hub_json(
                 printer,
                 "profile_use",
@@ -144,7 +144,7 @@ pub(super) fn profile(printer: &Printer, command: &HubProfileCmd) -> Result<()> 
             Ok(())
         }
         HubProfileCmd::Remove { origin } => {
-            let removed = crate::commands::hub_auth::remove_profile(origin)?;
+            let removed = crate::commands::auth::remove_profile(origin)?;
             if print_hub_json(
                 printer,
                 "profile_remove",

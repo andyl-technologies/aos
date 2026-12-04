@@ -1,16 +1,5 @@
-//! Live OSV/GHSA and offline advisory scanning for `aos maintain advisory`.
-//!
-//! This module implements:
-//!
-//! - `aos maintain advisory scan`: parses packages from an SPDX JSON SBOM
-//!   (or `security/advisories/native-inventory.json` when `--sbom` is omitted),
-//!   evaluates them against either offline OSV reports + local advisory files
-//!   or live OSV (`POST /v1/querybatch` + `GET /v1/vulns/<id>`) and optional
-//!   GitHub Advisory Database (`GET /advisories`) endpoints, matches local
-//!   bounded exceptions, renders a human table or `aos.maintain.advisory-scan/v1`
-//!   JSON output, and optionally writes an OSV report consumable by
-//!   `generate-disposition --osv-report`.
-//! - Live OSV/GHSA query execution shared with `generate-disposition --live`.
+//! Live OSV/GHSA and offline advisory scanning over SPDX SBOMs and native
+//! component inventories.
 //!
 //! # JSON output format (`aos.maintain.advisory-scan/v1`)
 //!
@@ -25,28 +14,22 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
-use aos_package_maintenance::presentation::{
-    CommandCompletion, CommandData, CommandDisposition, Diagnostic, DiagnosticSeverity,
-    PrimaryValue, escape_terminal,
-};
+use aos_package_maintenance::presentation::escape_terminal;
 use futures_util::StreamExt as _;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::cli::{Cli, MaintainAdvisoryScanArgs, MaintainArgs};
-
-use super::advisory::{
-    AdvisoryExceptionFile, AdvisorySnapshotFile, CalendarDate, MAX_EXCEPTION_DAYS,
-    NativeInventoryFile, OsvFinding, atomic_write_file, invalid_invocation, load_exceptions,
-    load_native_inventory, load_snapshot, locate_repository_root, operation_failed,
-    parse_osv_report, parse_today,
+use crate::advisory::inventory::{NativeInventoryFile, load_native_inventory};
+use crate::advisory::snapshot::{
+    AdvisoryExceptionFile, AdvisorySnapshotFile, OsvFinding, atomic_write_file, load_exceptions,
+    load_snapshot, parse_osv_report,
 };
-use super::{completion, write_json};
+use crate::advisory::{CalendarDate, MAX_EXCEPTION_DAYS};
 
-pub(super) const ADVISORY_SCAN_SCHEMA: &str = "aos.maintain.advisory-scan/v1";
-pub(super) const DEFAULT_OSV_API_URL: &str = "https://api.osv.dev";
-pub(super) const DEFAULT_GHSA_API_URL: &str = "https://api.github.com";
+pub const ADVISORY_SCAN_SCHEMA: &str = "aos.maintain.advisory-scan/v1";
+pub const DEFAULT_OSV_API_URL: &str = "https://api.osv.dev";
+pub const DEFAULT_GHSA_API_URL: &str = "https://api.github.com";
 
 const OSV_BATCH_CHUNK_SIZE: usize = 1000;
 const MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -59,28 +42,28 @@ const USER_AGENT_VALUE: &str =
 
 /// One normalized package target extracted from an SPDX SBOM or native inventory.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-pub(super) struct ScanPackage {
-    pub(super) name: String,
-    pub(super) version: String,
+pub struct ScanPackage {
+    pub name: String,
+    pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) ecosystem: Option<String>,
+    pub ecosystem: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) purl: Option<String>,
+    pub purl: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) cpe: Option<String>,
+    pub cpe: Option<String>,
 }
 
 /// Live query configuration shared by `advisory scan --live` and `generate-disposition --live`.
 #[derive(Clone, Debug)]
-pub(super) struct LiveQueryConfig {
-    pub(super) osv_base_url: String,
-    pub(super) query_ghsa: bool,
-    pub(super) ghsa_base_url: String,
-    pub(super) token_env: String,
+pub struct LiveQueryConfig {
+    pub osv_base_url: String,
+    pub query_ghsa: bool,
+    pub ghsa_base_url: String,
+    pub token_env: String,
 }
 
 impl LiveQueryConfig {
-    pub(super) fn new(
+    pub fn new(
         osv_url: Option<&str>,
         query_ghsa: bool,
         ghsa_url: Option<&str>,
@@ -98,7 +81,7 @@ impl LiveQueryConfig {
 /// Exception disposition status for one scanned vulnerability finding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum FindingExceptionStatus {
+pub enum FindingExceptionStatus {
     /// Covered by an active, non-expired exception within the 90-day policy.
     Active,
     /// Matched an exception that has expired or violates the 90-day ceiling.
@@ -109,203 +92,68 @@ pub(super) enum FindingExceptionStatus {
 
 /// Structured finding emitted by `aos maintain advisory scan`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub(super) struct AdvisoryScanFinding {
-    pub(super) id: String,
-    pub(super) aliases: Vec<String>,
-    pub(super) package: String,
-    pub(super) version: String,
-    pub(super) component: String,
-    pub(super) ecosystem: String,
+pub struct AdvisoryScanFinding {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub package: String,
+    pub version: String,
+    pub component: String,
+    pub ecosystem: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) fixed_version: Option<String>,
+    pub fixed_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) severity: Option<String>,
+    pub severity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) summary: Option<String>,
-    pub(super) source: String,
-    pub(super) exception_status: FindingExceptionStatus,
+    pub summary: Option<String>,
+    pub source: String,
+    pub exception_status: FindingExceptionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) exception_owner: Option<String>,
+    pub exception_owner: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) exception_expires_on: Option<String>,
-    pub(super) resolved_by_exception: bool,
+    pub exception_expires_on: Option<String>,
+    pub resolved_by_exception: bool,
 }
 
 impl AdvisoryScanFinding {
-    pub(super) fn format_unresolved(&self) -> String {
+    pub fn format_unresolved(&self) -> String {
         format!("{}:{}: {}", self.ecosystem, self.component, self.id)
     }
 }
 
 /// Complete report emitted by `aos maintain advisory scan`.
 #[derive(Clone, Debug, Serialize)]
-pub(super) struct AdvisoryScanReport {
-    pub(super) schema_version: &'static str,
-    pub(super) command: &'static str,
-    pub(super) today: String,
-    pub(super) mode: String,
-    pub(super) input_source: String,
-    pub(super) packages_scanned: usize,
-    pub(super) total_findings: usize,
-    pub(super) unresolved_count: usize,
-    pub(super) excepted_count: usize,
+pub struct AdvisoryScanReport {
+    pub schema_version: &'static str,
+    pub command: &'static str,
+    pub today: String,
+    pub mode: String,
+    pub input_source: String,
+    pub packages_scanned: usize,
+    pub total_findings: usize,
+    pub unresolved_count: usize,
+    pub excepted_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) output_report: Option<String>,
-    pub(super) findings: Vec<AdvisoryScanFinding>,
+    pub output_report: Option<String>,
+    pub findings: Vec<AdvisoryScanFinding>,
 }
 
 /// Raw vulnerability finding collected before exception evaluation.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct RawVulnerability {
-    pub(super) id: String,
-    pub(super) aliases: Vec<String>,
-    pub(super) package: String,
-    pub(super) version: String,
-    pub(super) ecosystem: String,
-    pub(super) fixed_version: Option<String>,
-    pub(super) severity: Option<String>,
-    pub(super) summary: Option<String>,
-    pub(super) source: String,
+pub struct RawVulnerability {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub package: String,
+    pub version: String,
+    pub ecosystem: String,
+    pub fixed_version: Option<String>,
+    pub severity: Option<String>,
+    pub summary: Option<String>,
+    pub source: String,
 }
 
-/// Dispatches `aos maintain advisory scan`.
-pub(super) async fn run_scan(
-    cli: &Cli,
-    args: &MaintainArgs,
-    sub: &MaintainAdvisoryScanArgs,
-    printer: &Printer,
-) -> Result<CommandCompletion> {
-    let today = match parse_today(sub.today.as_deref()) {
-        Ok(date) => date,
-        Err(error) => {
-            return invalid_invocation("advisory-scan", "maintain.advisory-invalid-date", &error);
-        }
-    };
-
-    let repo = locate_repository_root().ok();
-    if sub.sbom.is_none() && repo.is_none() {
-        return operation_failed(
-            cli,
-            args,
-            "advisory-scan",
-            "maintain.advisory-repo-not-found",
-            "cannot locate repository root containing security/advisories/ and no --sbom was provided",
-            Some("Pass --sbom <SPDX_JSON> or run from inside an AOS repository checkout"),
-            printer,
-        );
-    }
-
-    let live_config = sub.live.then(|| {
-        LiveQueryConfig::new(
-            sub.osv_url.as_deref(),
-            sub.ghsa,
-            sub.ghsa_url.as_deref(),
-            &sub.token_env,
-        )
-    });
-
-    let report = match evaluate_scan(
-        repo.as_deref(),
-        sub.sbom.as_deref(),
-        sub.osv_report.as_deref(),
-        live_config.as_ref(),
-        sub.output.as_deref(),
-        today,
-    )
-    .await
-    {
-        Ok(report) => report,
-        Err(error) => {
-            return operation_failed(
-                cli,
-                args,
-                "advisory-scan",
-                "maintain.advisory-scan-failed",
-                &format!("{error:#}"),
-                Some("Verify SBOM/report inputs, network reachability, or API URLs and retry"),
-                printer,
-            );
-        }
-    };
-
-    let mut values = BTreeMap::new();
-    values.insert("mode".to_string(), report.mode.clone());
-    values.insert(
-        "packagesScanned".to_string(),
-        report.packages_scanned.to_string(),
-    );
-    values.insert(
-        "totalFindings".to_string(),
-        report.total_findings.to_string(),
-    );
-    values.insert(
-        "unresolvedCount".to_string(),
-        report.unresolved_count.to_string(),
-    );
-    values.insert(
-        "exceptedCount".to_string(),
-        report.excepted_count.to_string(),
-    );
-    if let Some(output) = &report.output_report {
-        values.insert("outputReport".to_string(), output.clone());
-    }
-
-    if cli.json {
-        write_json(&report)?;
-        values.insert("interactiveRendered".to_string(), "true".to_string());
-    } else if !args.jsonl {
-        render_scan_human(&report, args.screen_reader, printer);
-        values.insert("interactiveRendered".to_string(), "true".to_string());
-    }
-
-    let primary = report
-        .output_report
-        .clone()
-        .map(|path| {
-            vec![PrimaryValue {
-                name: "osvReportPath".to_string(),
-                value: path,
-            }]
-        })
-        .unwrap_or_default();
-
-    let (disposition, diagnostics) = if report.unresolved_count > 0 {
-        (
-            CommandDisposition::OperationFailed,
-            vec![Diagnostic {
-                code: "maintain.advisory-unresolved-vulnerabilities".to_string(),
-                severity: DiagnosticSeverity::Error,
-                summary: format!(
-                    "advisory scan found {} unresolved vulnerabilities across {} scanned packages",
-                    report.unresolved_count, report.packages_scanned
-                ),
-                detail: None,
-                span: None,
-                remediation: Some(
-                    "Upgrade affected packages or record a bounded exception in security/advisories/exceptions.json after security review"
-                        .to_string(),
-                ),
-            }],
-        )
-    } else {
-        (CommandDisposition::Success, Vec::new())
-    };
-
-    completion(
-        "advisory-scan",
-        disposition,
-        CommandData {
-            values,
-            ..CommandData::default()
-        },
-        diagnostics,
-        primary,
-        Vec::new(),
-    )
-}
 
 /// Core evaluator for `aos maintain advisory scan`.
-pub(super) async fn evaluate_scan(
+pub async fn evaluate_scan(
     repo: Option<&Path>,
     sbom_path: Option<&Path>,
     osv_report_path: Option<&Path>,
@@ -404,13 +252,13 @@ pub(super) async fn evaluate_scan(
 /// Result of a live OSV + optional GHSA scan, separated by provider for
 /// provenance recording in release dispositions.
 #[derive(Clone, Debug, Default)]
-pub(super) struct LiveQueryOutcome {
-    pub(super) osv_findings: Vec<RawVulnerability>,
-    pub(super) ghsa_findings: Vec<RawVulnerability>,
+pub struct LiveQueryOutcome {
+    pub osv_findings: Vec<RawVulnerability>,
+    pub ghsa_findings: Vec<RawVulnerability>,
 }
 
 /// Queries live OSV (and optionally GHSA) databases for the given packages.
-pub(super) async fn query_live_advisories(
+pub async fn query_live_advisories(
     packages: &[ScanPackage],
     config: &LiveQueryConfig,
 ) -> Result<LiveQueryOutcome> {
@@ -435,13 +283,13 @@ pub(super) async fn query_live_advisories(
 
 /// Extracts scannable packages from an SPDX JSON file (supports both canonical
 /// AOS `SpdxDocument` and generic SPDX 2.3 JSON with PURL/CPE externalRefs).
-pub(super) fn extract_packages_from_sbom_file(path: &Path) -> Result<Vec<ScanPackage>> {
+pub fn extract_packages_from_sbom_file(path: &Path) -> Result<Vec<ScanPackage>> {
     let bytes = fs::read(path).with_context(|| format!("reading SPDX SBOM {}", path.display()))?;
     extract_packages_from_sbom_bytes(&bytes)
 }
 
 /// Extracts scannable packages from raw SPDX JSON bytes.
-pub(super) fn extract_packages_from_sbom_bytes(bytes: &[u8]) -> Result<Vec<ScanPackage>> {
+pub fn extract_packages_from_sbom_bytes(bytes: &[u8]) -> Result<Vec<ScanPackage>> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).context("parsing SPDX SBOM JSON")?;
     let packages = value
@@ -508,7 +356,7 @@ pub(super) fn extract_packages_from_sbom_bytes(bytes: &[u8]) -> Result<Vec<ScanP
 }
 
 /// Extracts scannable packages from `security/advisories/native-inventory.json`.
-pub(super) fn extract_packages_from_native_inventory(
+pub fn extract_packages_from_native_inventory(
     inventory: &NativeInventoryFile,
 ) -> Vec<ScanPackage> {
     let mut deduped = BTreeSet::new();
@@ -1054,7 +902,7 @@ fn collect_snapshot_native_findings(
     output
 }
 
-pub(super) fn evaluate_findings_with_exceptions(
+pub fn evaluate_findings_with_exceptions(
     raw: Vec<RawVulnerability>,
     exceptions: &[AdvisoryExceptionFile],
     today: CalendarDate,
@@ -1160,7 +1008,7 @@ pub(super) fn evaluate_findings_with_exceptions(
 
 /// Renders scan findings into standard OSV report JSON consumable by
 /// `aos maintain advisory generate-disposition --osv-report`.
-pub(super) fn render_osv_report_bytes(findings: &[AdvisoryScanFinding]) -> Result<Vec<u8>> {
+pub fn render_osv_report_bytes(findings: &[AdvisoryScanFinding]) -> Result<Vec<u8>> {
     let mut by_pkg = BTreeMap::<(String, String, String), Vec<&AdvisoryScanFinding>>::new();
     for finding in findings {
         by_pkg
@@ -1307,7 +1155,7 @@ fn read_optional_token(env_name: &str) -> Result<Option<String>> {
 // Human table renderer
 // ---------------------------------------------------------------------------
 
-fn render_scan_human(report: &AdvisoryScanReport, _screen_reader: bool, printer: &Printer) {
+pub fn render_scan_human(report: &AdvisoryScanReport, _screen_reader: bool, printer: &Printer) {
     printer.header("AOS Dependency Advisory Scan");
     printer.kv("Date (UTC)", &report.today);
     printer.kv("Mode", &report.mode);

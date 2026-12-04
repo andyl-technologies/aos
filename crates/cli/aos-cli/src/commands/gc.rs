@@ -87,9 +87,7 @@ pub async fn run_remote(
         return Err(CliError::invalid_argument("--view must not be empty"));
     }
 
-    let resolved_token = token
-        .map(str::to_owned)
-        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+    let resolved_token = crate::commands::auth::resolve_build_token(token);
     let token = resolved_token.as_deref().ok_or_else(|| {
         CliError::invalid_argument(
             "--token (or AOS_BUILD_TOKEN / AOS_TOKEN) is required for remote GC",
@@ -246,14 +244,21 @@ fn run_view_gc(
                 ));
             }
         } else {
-            let (removed, failed) = remove_all_view_roots(&view_mgr, view, &roots, printer);
-            removed_all = Some(removed);
-            failed_all = failed;
-            if failed == 0 {
-                printer.success(&format!("Removed {removed} roots from view '{view}'"));
+            let outcome = evict::remove_all_roots(&view_mgr, view, &roots);
+            for warning in &outcome.warnings {
+                printer.warning(warning);
+            }
+            removed_all = Some(outcome.removed);
+            failed_all = outcome.failed;
+            if outcome.failed == 0 {
+                printer.success(&format!(
+                    "Removed {} roots from view '{view}'",
+                    outcome.removed
+                ));
             } else {
                 printer.warning(&format!(
-                    "Removed {removed} roots from view '{view}' ({failed} failed)"
+                    "Removed {} roots from view '{view}' ({} failed)",
+                    outcome.removed, outcome.failed
                 ));
             }
         }
@@ -319,58 +324,6 @@ fn run_view_gc(
     }
 
     Ok(())
-}
-
-/// Removes every GC root symlink and optional metadata file in `roots`.
-///
-/// Returns `(removed, failed)`. Missing metadata files (`NotFound`) are not
-/// treated as failures because roots may legitimately exist without metadata.
-fn remove_all_view_roots(
-    view_mgr: &aos_build_server::views::ViewManager,
-    view: &str,
-    roots: &[aos_build_server::evict::RootInfo],
-    printer: &Printer,
-) -> (usize, usize) {
-    let mut removed = 0usize;
-    let mut failed = 0usize;
-
-    for root_info in roots {
-        let link = view_mgr
-            .root()
-            .join("gcroots")
-            .join(view)
-            .join("bin")
-            .join(&root_info.hash);
-        let meta = view_mgr
-            .root()
-            .join("meta")
-            .join(view)
-            .join("bin")
-            .join(format!("{}.json", root_info.hash));
-
-        let mut root_failed = false;
-        if let Err(e) = std::fs::remove_file(&link) {
-            printer.warning(&format!("failed to remove gc root {}: {e}", link.display()));
-            root_failed = true;
-        }
-        if let Err(e) = std::fs::remove_file(&meta)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            printer.warning(&format!(
-                "failed to remove gc metadata {}: {e}",
-                meta.display()
-            ));
-            root_failed = true;
-        }
-
-        if root_failed {
-            failed += 1;
-        } else {
-            removed += 1;
-        }
-    }
-
-    (removed, failed)
 }
 
 /// Host mode: local `nix-collect-garbage` with a configurable retention window.
@@ -493,75 +446,4 @@ fn show_generations(nix: &NixRunner, printer: &Printer) -> Result<()> {
     printer.plain(output.trim());
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use aos_build_server::config::ViewConfig;
-    use aos_build_server::evict;
-    use aos_build_server::views::ViewManager;
-
-    fn make_view_manager(root: &std::path::Path, view: &str) -> ViewManager {
-        ViewManager::new(
-            root.to_path_buf(),
-            vec![ViewConfig {
-                name: view.to_string(),
-                ttl: None,
-                source_ttl: None,
-                source_mirror: true,
-                anonymous_read: false,
-                max_concurrent_builds: 4,
-                max_store_size: None,
-                max_paths: None,
-            }],
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn remove_all_view_roots_counts_removed_and_failed_accurately() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join("store");
-        std::fs::create_dir_all(&store).unwrap();
-        std::fs::create_dir_all(dir.path().join("gcroots/prod/bin")).unwrap();
-        let views = make_view_manager(dir.path(), "prod");
-        let printer = Printer::new(0, true, false);
-
-        let hash_ok: aos_nix::StoreHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
-        let hash_missing = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let target_ok = store.join(format!("{hash_ok}-ok"));
-        std::fs::write(&target_ok, b"payload").unwrap();
-        views
-            .create_gc_root("prod", "bin", &hash_ok, target_ok.to_str().unwrap())
-            .unwrap();
-
-        let roots = vec![
-            evict::RootInfo {
-                hash: hash_ok.as_str().to_string(),
-                store_path: target_ok.to_string_lossy().into_owned(),
-                last_accessed: 0,
-                access_count: 0,
-                is_root: true,
-            },
-            evict::RootInfo {
-                hash: hash_missing.to_string(),
-                store_path: format!("/nix/store/{hash_missing}-missing"),
-                last_accessed: 0,
-                access_count: 0,
-                is_root: true,
-            },
-        ];
-
-        let (removed, failed) = remove_all_view_roots(&views, "prod", &roots, &printer);
-        assert_eq!(removed, 1);
-        assert_eq!(failed, 1);
-        assert!(
-            dir.path()
-                .join("gcroots/prod/bin")
-                .join(hash_ok.as_str())
-                .symlink_metadata()
-                .is_err()
-        );
-    }
 }

@@ -19,6 +19,7 @@ use tokio::net::UnixStream;
 
 use crate::cli::TokenCmd;
 use crate::error::CliError;
+use aos_build_server::bootstrap::{BOOTSTRAP_IO_TIMEOUT, BootstrapRequest, BootstrapResponse};
 use aos_cli_ui::output::Printer;
 
 const DEFAULT_SERVE_CONFIG: &str = "/etc/aos/serve.toml";
@@ -130,45 +131,54 @@ pub async fn run(printer: &Printer, command: &TokenCmd, socket_path: &Path) -> R
     }
 }
 
-/// Send one JSON request over the bootstrap socket and return the
-/// response's `data` field; a `{"ok": false}` response becomes an error
-/// carrying the server's message.
+/// Send one typed [`BootstrapRequest`] over the bootstrap socket with a
+/// bounded timeout and return the response's `data` field; an `ok: false`
+/// response becomes an error carrying the server's message.
 async fn send_request(
     socket_path: &Path,
-    request: &serde_json::Value,
+    request: &BootstrapRequest,
 ) -> Result<serde_json::Value> {
-    let stream = UnixStream::connect(socket_path).await.with_context(|| {
-        format!(
-            "connecting to bootstrap socket at {}",
-            socket_path.display()
-        )
-    })?;
+    let exchange = async {
+        let stream = UnixStream::connect(socket_path).await.with_context(|| {
+            format!(
+                "connecting to bootstrap socket at {}",
+                socket_path.display()
+            )
+        })?;
 
-    let (reader, mut writer) = stream.into_split();
+        let (reader, mut writer) = stream.into_split();
 
-    let mut json = serde_json::to_string(request)?;
-    json.push('\n');
-    writer.write_all(json.as_bytes()).await?;
-    writer.shutdown().await?;
+        let mut json = serde_json::to_string(request)?;
+        json.push('\n');
+        writer.write_all(json.as_bytes()).await?;
+        writer.shutdown().await?;
 
-    let mut lines = BufReader::new(reader).lines();
-    let line = lines
-        .next_line()
-        .await?
-        .context("no response from bootstrap socket")?;
+        let mut lines = BufReader::new(reader).lines();
+        let line = lines
+            .next_line()
+            .await?
+            .context("no response from bootstrap socket")?;
 
-    let resp: serde_json::Value =
-        serde_json::from_str(&line).context("invalid response from bootstrap socket")?;
+        let resp: BootstrapResponse =
+            serde_json::from_str(&line).context("invalid response from bootstrap socket")?;
 
-    if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        let err = resp
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown error");
-        anyhow::bail!("{err}");
-    }
+        if !resp.ok {
+            let err = resp.error.as_deref().unwrap_or("unknown error");
+            anyhow::bail!("{err}");
+        }
 
-    Ok(resp.get("data").cloned().unwrap_or(serde_json::Value::Null))
+        Ok(resp.data.unwrap_or(serde_json::Value::Null))
+    };
+
+    tokio::time::timeout(BOOTSTRAP_IO_TIMEOUT, exchange)
+        .await
+        .with_context(|| {
+            format!(
+                "timed out after {}s communicating with bootstrap socket at {}",
+                BOOTSTRAP_IO_TIMEOUT.as_secs(),
+                socket_path.display()
+            )
+        })?
 }
 
 /// `aos token create` — mint a token and print its id and secret (shown
@@ -228,17 +238,12 @@ async fn create(
         None => None,
     };
 
-    let mut req = serde_json::json!({
-        "action": "create",
-        "views": views,
-        "permissions": perms,
-    });
-    if let Some(ei) = expires_in {
-        req["expires_in"] = serde_json::json!(ei);
-    }
-    if let Some(c) = comment {
-        req["comment"] = serde_json::json!(c);
-    }
+    let req = BootstrapRequest::Create {
+        views: views.to_vec(),
+        permissions: perms.into_iter().map(str::to_owned).collect(),
+        expires_in,
+        comment: comment.map(str::to_owned),
+    };
 
     let data = send_request(socket_path, &req).await?;
 
@@ -261,8 +266,7 @@ async fn create(
 /// `aos token list` — print id, views, permissions, and comment for each
 /// active token (secrets are never shown).
 async fn list(printer: &Printer, socket_path: &Path) -> Result<()> {
-    let req = serde_json::json!({ "action": "list" });
-    let data = send_request(socket_path, &req).await?;
+    let data = send_request(socket_path, &BootstrapRequest::List).await?;
 
     if printer.json_if_active(&data) {
         return Ok(());
@@ -317,7 +321,9 @@ async fn revoke(printer: &Printer, socket_path: &Path, token_id: &str) -> Result
     if token_id.trim().is_empty() {
         return Err(CliError::invalid_argument("--token-id must not be empty"));
     }
-    let req = serde_json::json!({ "action": "revoke", "token_id": token_id });
+    let req = BootstrapRequest::Revoke {
+        token_id: token_id.to_owned(),
+    };
     let data = send_request(socket_path, &req).await?;
 
     if printer.json_if_active(&data) {
@@ -334,7 +340,9 @@ async fn rotate(printer: &Printer, socket_path: &Path, token_id: &str) -> Result
     if token_id.trim().is_empty() {
         return Err(CliError::invalid_argument("--token-id must not be empty"));
     }
-    let req = serde_json::json!({ "action": "rotate", "token_id": token_id });
+    let req = BootstrapRequest::Rotate {
+        token_id: token_id.to_owned(),
+    };
     let data = send_request(socket_path, &req).await?;
 
     if printer.json_if_active(&data) {

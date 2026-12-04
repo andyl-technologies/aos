@@ -31,7 +31,7 @@ pub enum MaintainCommand {
     /// Plan, build, verify, and publish canonical AOS releases
     Release {
         #[command(subcommand)]
-        command: super::ReleaseCommand,
+        command: Box<super::ReleaseCommand>,
     },
     /// Evaluate and validate the repository-bound maintenance inventory
     Inventory(MaintainInventoryArgs),
@@ -76,7 +76,7 @@ pub enum MaintainCommand {
     /// Record the observed protected merge as ready for release consumption
     Handoff(MaintainHandoffArgs),
     /// Inspect and verify dependency advisories, native inventory, and release dispositions
-    Advisory(MaintainAdvisoryArgs),
+    Advisory(Box<MaintainAdvisoryArgs>),
     /// Migrate legacy package recipes to `mkUpstream` or `mkGithubUpstream`
     Migrate(MaintainMigrateArgs),
 }
