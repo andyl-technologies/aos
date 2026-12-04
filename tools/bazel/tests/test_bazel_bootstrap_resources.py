@@ -8,7 +8,7 @@ from zipfile import ZipFile
 
 
 SCRIPT = (
-    Path(__file__).resolve().parents[2]
+    Path(__file__).resolve().parents[3]
     / "pkgs/toolchain/generate-bazel-bootstrap-resources.py"
 )
 SPEC = importlib.util.spec_from_file_location("generate_bazel_bootstrap_resources", SCRIPT)
@@ -34,7 +34,8 @@ class BazelBootstrapResourceTests(unittest.TestCase):
             "src/main/java/com/google/devtools/build/lib/bazel/rules/BUILD",
             'gen_workspace_stanza(out="coverage.WORKSPACE", repos=["fixture_repo"], '
             'preamble="load(\\"@fixture//:repo.bzl\\", \\"maybe\\")", use_maybe=1)\n'
-            'gen_workspace_stanza(out="rules_license.WORKSPACE", repos=["fixture_repo"])\n',
+            'gen_workspace_stanza(out="rules_license.WORKSPACE", repos=["fixture_repo"])\n'
+            'gen_workspace_stanza(out="rules_suffix.WORKSPACE", repos=["fixture_repo"])\n',
         )
         self.write(
             "src/main/java/com/google/devtools/build/lib/bazel/rules/cpp/BUILD",
