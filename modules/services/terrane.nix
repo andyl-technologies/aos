@@ -1,0 +1,991 @@
+##! Terrane content-addressed tree store daemon suite composition.
+##!
+##! Disabled by default. When enabled, provisions five distinct system accounts
+##! matching `Terrane.Programs` (`terraned`, `terrane-gc`, `terrane-cache`,
+##! `terrane-seal`, `terrane-fuse`), renders `/etc/terrane/config.toml`, and
+##! wires privilege-separated systemd services including root pre-start quota
+##! and directory setup (`terrane-cached --setup-root`) and `BindsTo=` /
+##! `PartOf=` coupling between `terrane-cached` and `terrane-seal`.
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
+  cfg = config.aos.terrane;
+
+  isCleanAbsolutePath = path:
+    lib.hasPrefix "/" path
+    && builtins.match "/([^/]+(/[^/]+)*)?" path != null
+    && !(lib.hasInfix "/./" path)
+    && !(lib.hasInfix "/../" path)
+    && !(lib.hasSuffix "/." path)
+    && !(lib.hasSuffix "/.." path);
+
+  isLowerHex64 = value: builtins.match "[0-9a-f]{64}" value != null;
+
+  isValidDomain = domain:
+    domain
+    == "public"
+    || (
+      builtins.stringLength domain
+      >= 1
+      && builtins.stringLength domain <= 63
+      && builtins.match "[a-z0-9.-]+" domain != null
+      && domain != "."
+      && domain != ".."
+    );
+
+  isMountedSurface = surface: surface == "mount" || surface == "image";
+
+  isExpiringSurface = surface:
+    surface == "reapi" || surface == "oci" || surface == "actions";
+
+  isCleanPrefix = prefix:
+    prefix
+    == ""
+    || (
+      let
+        parts = lib.splitString "/" prefix;
+      in
+        builtins.all (part: part != "" && part != "." && part != "..") parts
+    );
+
+  isValidBucketRest = rest: let
+    parts = lib.splitString "/" rest;
+    bucket = builtins.head parts;
+    prefix = lib.concatStringsSep "/" (builtins.tail parts);
+  in
+    bucket
+    != ""
+    && bucket != "."
+    && bucket != ".."
+    && builtins.match "[a-z0-9.-]+" bucket != null
+    && isCleanPrefix prefix;
+
+  isValidGatewayRest = rest: let
+    host = lib.removeSuffix "/" rest;
+  in
+    host != "" && builtins.match "[a-z0-9.:-]+" host != null;
+
+  isCommitView = view:
+    builtins.match "blake3:[0-9a-f]{64}(:.+)?" view != null;
+
+  isValidExposureView = view:
+    view
+    != ""
+    && !(lib.hasSuffix ":" view)
+    && (
+      isCommitView view
+      || lib.hasPrefix "heads/" view
+      || lib.hasPrefix "tags/" view
+      || lib.hasPrefix "jobs/" view
+    );
+
+  locationMatchesKind = kind: location: let
+    filePath = lib.removePrefix "file://" location;
+  in
+    if kind == "directory" || kind == "shared"
+    then lib.hasPrefix "file:///" location && filePath != "/" && isCleanAbsolutePath filePath
+    else if kind == "bucket"
+    then
+      (lib.hasPrefix "s3://" location && isValidBucketRest (lib.removePrefix "s3://" location))
+      || (lib.hasPrefix "gs://" location && isValidBucketRest (lib.removePrefix "gs://" location))
+    else
+      lib.hasPrefix "https://" location
+      && isValidGatewayRest (lib.removePrefix "https://" location);
+
+  localStorePath = lib.removePrefix "file://" cfg.storeLocation;
+
+  s3Rest = lib.removePrefix "s3://" cfg.storeLocation;
+  s3Parts = lib.splitString "/" s3Rest;
+  s3Bucket = builtins.head s3Parts;
+  s3Prefix = lib.concatStringsSep "/" (builtins.tail s3Parts);
+
+  gsRest = lib.removePrefix "gs://" cfg.storeLocation;
+  gsParts = lib.splitString "/" gsRest;
+  gsBucket = builtins.head gsParts;
+  gsPrefix = lib.concatStringsSep "/" (builtins.tail gsParts);
+
+  localExtraTierPaths = map (tier: lib.removePrefix "file://" tier.location) (
+    builtins.filter (
+      tier:
+        (tier.kind == "directory" || tier.kind == "shared")
+        && lib.hasPrefix "file:///" tier.location
+    )
+    cfg.extraTiers
+  );
+
+  extraTierArgs =
+    lib.concatMapStrings (
+      path: " \\\n  --tier ${lib.escapeShellArg path}"
+    )
+    localExtraTierPaths;
+
+  storeLocationMatchesKind = locationMatchesKind cfg.storeKind cfg.storeLocation;
+
+  tlsPaired = (cfg.gateway.tlsCert == null) == (cfg.gateway.tlsKey == null);
+
+  issuersToml =
+    "["
+    + lib.concatStringsSep ", " (map builtins.toJSON cfg.issuers)
+    + "]";
+
+  renderTier = home: tier: ''
+    [[tiers]]
+    kind = ${builtins.toJSON tier.kind}
+    location = ${builtins.toJSON tier.location}
+    home = ${
+      if home
+      then "true"
+      else "false"
+    }
+  '';
+
+  # `Terrane.Config.tierProblems` requires tiers in read order ending with the
+  # single `home = true` tier, so read-through `extraTiers` always precede it.
+  tiersBlocks = lib.concatStringsSep "\n" (
+    map (renderTier false) cfg.extraTiers
+    ++ [
+      (renderTier true {
+        kind = cfg.storeKind;
+        location = cfg.storeLocation;
+      })
+    ]
+  );
+
+  renderExposure = exp: ''
+    [[exposures]]
+    view = ${builtins.toJSON exp.view}
+    domain = ${builtins.toJSON exp.domain}
+    surface = ${builtins.toJSON exp.surface}
+    endpoint = ${builtins.toJSON exp.endpoint}
+    reader = ${builtins.toJSON exp.reader}
+    ${lib.optionalString (exp.writer != null) "writer = ${builtins.toJSON exp.writer}\n"}tokenFile = ${builtins.toJSON exp.tokenFile}
+    ${lib.optionalString (exp.retention != null) "retention = ${toString exp.retention}\n"}'';
+
+  exposuresBlocks = lib.optionalString (cfg.exposures != []) (
+    "\n" + lib.concatStringsSep "\n" (map renderExposure cfg.exposures)
+  );
+
+  tlsLines = lib.optionalString (cfg.gateway.tlsCert != null) ''
+    tlsCert = ${builtins.toJSON cfg.gateway.tlsCert}
+    tlsKey = ${builtins.toJSON cfg.gateway.tlsKey}
+  '';
+
+  cacheBlock = lib.optionalString cfg.cache.enable ''
+
+    [cache]
+    directory = ${builtins.toJSON cfg.cache.directory}
+    limit = ${toString cfg.cache.limit}
+    grace = ${toString cfg.cache.grace}
+  '';
+
+  gatewayBlock = lib.optionalString cfg.gateway.enable ''
+
+    [gateway]
+    address = ${builtins.toJSON cfg.gateway.address}
+    ${tlsLines}maxPack = ${toString cfg.gateway.maxPack}
+  '';
+
+  renderedConfig = ''
+    issuers = ${issuersToml}
+    ipcDir = ${builtins.toJSON cfg.ipcDir}
+
+    ${tiersBlocks}${exposuresBlocks}${cacheBlock}${gatewayBlock}
+  '';
+
+  environmentFileConfig = lib.optionalAttrs (cfg.environmentFile != null) {
+    EnvironmentFile = cfg.environmentFile;
+  };
+
+  # Hardening baseline for the privileged `terrane-cache-setup` pre-start unit,
+  # which must retain root capabilities, block-device visibility for `quotactl`,
+  # and SGID bit creation (`02700`/`02750`/`3770`).
+  setupHardening = {
+    NoNewPrivileges = "yes";
+    ProtectSystem = "strict";
+    ProtectHome = "yes";
+    PrivateTmp = "yes";
+    LockPersonality = "yes";
+    MemoryDenyWriteExecute = "yes";
+    ProtectKernelTunables = "yes";
+    ProtectKernelModules = "yes";
+    ProtectControlGroups = "yes";
+    ProtectKernelLogs = "yes";
+    ProtectClock = "yes";
+    ProtectHostname = "yes";
+    RestrictNamespaces = "yes";
+    RestrictRealtime = "yes";
+    SystemCallArchitectures = "native";
+  };
+
+  # Tightened hardening shared by the unprivileged long-running daemons
+  # (`terraned`, `terrane-gc`, `terrane-seal`, `terrane-cached`).
+  # Omit `RestrictSUIDSGID = "yes"`: `sealed/` (`02750`), `staging/` (`02700`),
+  # and shared directory stores (`02770`) intentionally inherit `S_ISGID` onto
+  # child subdirectories for cross-UID group sharing, which `RestrictSUIDSGID`
+  # blocks with `EPERM` on `mkdirat`.
+  commonHardening =
+    setupHardening
+    // {
+      CapabilityBoundingSet = "";
+      PrivateDevices = "yes";
+    };
+
+  runtimeDirConfig = lib.optionalAttrs (cfg.ipcDir == "/run/terrane") {
+    RuntimeDirectory = "terrane";
+    RuntimeDirectoryMode = "3770";
+    RuntimeDirectoryPreserve = "yes";
+  };
+
+  setupRootCommand =
+    "+${pkgs.terrane}/bin/terrane-cached --setup-root"
+    + " --root ${lib.escapeShellArg cfg.cache.directory}"
+    + " --project-id ${toString cfg.cache.projectId}"
+    + " --limit-bytes ${toString cfg.cache.limit}"
+    + " --seal-uid 423"
+    + " --cache-uid 422"
+    + " --cache-gid 422";
+
+  setupIpcDirCommand = "+${pkgs.coreutils}/bin/install -d -m 3770 -o 422 -g 422 ${lib.escapeShellArg cfg.ipcDir}";
+
+  collectorArgs =
+    if cfg.storeKind == "directory"
+    then "--fs-root ${lib.escapeShellArg localStorePath}"
+    else if lib.hasPrefix "gs://" cfg.storeLocation
+    then
+      "--gs-bucket ${lib.escapeShellArg gsBucket}"
+      + lib.optionalString (gsPrefix != "") " --gs-prefix ${lib.escapeShellArg gsPrefix}"
+    else
+      "--s3-bucket ${lib.escapeShellArg s3Bucket}"
+      + lib.optionalString (s3Prefix != "") " --s3-prefix ${lib.escapeShellArg s3Prefix}";
+
+  sysusersLines =
+    [
+      "g terraned 420"
+      "g terrane-gc 421"
+      "g terrane-cache 422"
+      "g terrane-seal 423"
+      "g terrane-fuse 424"
+      ''u terraned 420:420 "Terrane HTTP gateway daemon" / /sbin/nologin''
+      ''u terrane-gc 421:421 "Terrane garbage collector daemon" / /sbin/nologin''
+      ''u terrane-cache 422:422 "Terrane host cache daemon" / /sbin/nologin''
+      ''u terrane-seal 423:423 "Terrane fs-verity sealer daemon" / /sbin/nologin''
+      ''u terrane-fuse 424:424 "Terrane read-only FUSE server" / /sbin/nologin''
+      "m terrane-seal terrane-cache"
+      "m terrane-fuse terrane-cache"
+    ]
+    ++ lib.optionals (cfg.storeKind == "directory") [
+      "m terrane-gc terraned"
+      "m terrane-cache terraned"
+    ];
+
+  tmpfilesLines =
+    [
+      "d ${cfg.ipcDir} 3770 terrane-cache terrane-cache - -"
+    ]
+    ++ lib.optionals (cfg.storeKind == "directory") [
+      "d ${localStorePath} 2770 terraned terraned - -"
+    ]
+    ++ lib.optionals cfg.cache.enable [
+      # Keep the domain cache root empty until `terrane-cache-setup.service`
+      # runs `terrane-cached --setup-root`, which requires an empty root on
+      # first project-quota binding before creating subdirectories with
+      # inherited `project_id` and `FS_XFLAG_PROJINHERIT`.
+      "d ${cfg.cache.directory} 0750 terrane-cache terrane-cache - -"
+    ]
+    ++ lib.optionals (cfg.fuseMount.enable && cfg.fuseMount.mountpoint != null) [
+      "d ${cfg.fuseMount.mountpoint} 0755 terrane-fuse terrane-fuse - -"
+    ];
+in {
+  options.aos.terrane = {
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Enable the Terrane content-addressed tree store daemon suite.";
+    };
+
+    storeKind = lib.mkOption {
+      type = lib.types.enum ["directory" "bucket" "gateway"];
+      default = "directory";
+      description = "Home tier store kind written into `/etc/terrane/config.toml`.";
+    };
+
+    storeLocation = lib.mkOption {
+      type = lib.types.str;
+      default = "file:///var/lib/terrane/store";
+      description = "Home tier store URL matching `storeKind` (`file:///...`, `s3://...`/`gs://...`, or `https://...`).";
+    };
+
+    issuers = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [];
+      description = "Unique 64-character lowercase hexadecimal 32-byte Ed25519 issuer public keys.";
+    };
+
+    ipcDir = lib.mkOption {
+      type = lib.types.str;
+      default = "/run/terrane";
+      description = "Clean absolute directory for Unix-domain sockets shared by host daemons.";
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional clean absolute path to a systemd EnvironmentFile (for example S3/R2/GCS credentials) passed to `terraned`, `terrane-gc`, and `terrane-cached`.";
+    };
+
+    extraTiers = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          kind = lib.mkOption {
+            type = lib.types.enum ["directory" "shared" "bucket" "gateway"];
+            description = "Read-through tier store kind (`Terrane.Config.StoreKind`).";
+          };
+
+          location = lib.mkOption {
+            type = lib.types.str;
+            description = "Read-through tier store URL matching `kind` (`file:///...`, `s3://...`/`gs://...`, or `https://...`).";
+          };
+        };
+      });
+      default = [];
+      description = "Additional read-through `[[tiers]]` (`home = false`) ordered ahead of the `home = true` tier in `/etc/terrane/config.toml`.";
+    };
+
+    exposures = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options = {
+          surface = lib.mkOption {
+            type = lib.types.enum ["mount" "image" "nix" "reapi" "oci" "actions"];
+            description = "Exposure interface kind (`Terrane.Config.SurfaceKind`).";
+          };
+
+          view = lib.mkOption {
+            type = lib.types.str;
+            description = "View target (`REF[:SUBDIR]` or `COMMIT[:SUBDIR]`).";
+          };
+
+          domain = lib.mkOption {
+            type = lib.types.str;
+            default = "public";
+            description = "Disclosure domain served by this exposure (`public` or a private domain name).";
+          };
+
+          endpoint = lib.mkOption {
+            type = lib.types.str;
+            description = "Clean absolute mount point for `mount`/`image`, or listening address/endpoint for protocol surfaces.";
+          };
+
+          reader = lib.mkOption {
+            type = lib.types.enum ["pinned" "following"];
+            default = "following";
+            description = "Whether readers see one pinned commit or follow a moving ref (`Terrane.Surface.ReaderMode`).";
+          };
+
+          writer = lib.mkOption {
+            type = lib.types.nullOr (lib.types.enum ["manual" "onFsync"]);
+            default = null;
+            description = "Writer publication mode (`manual` or `onFsync`), or `null` for a read-only exposure.";
+          };
+
+          tokenFile = lib.mkOption {
+            type = lib.types.str;
+            description = "Clean absolute path to the mode-`0600` token+holder-key bundle file.";
+          };
+
+          retention = lib.mkOption {
+            type = lib.types.nullOr lib.types.int;
+            default = null;
+            description = "Optional positive retention age in seconds (valid only for expiring cache surfaces `reapi`, `oci`, and `actions`).";
+          };
+        };
+      });
+      default = [];
+      description = "Protocol and mount `[[exposures]]` rendered into `/etc/terrane/config.toml` matching `Terrane.Config.Exposure`.";
+    };
+
+    gateway = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Enable the `terraned` HTTP gateway service when `aos.terrane.enable` is true.";
+      };
+
+      address = lib.mkOption {
+        type = lib.types.str;
+        default = "127.0.0.1:8443";
+        description = "Listening address for `terraned`.";
+      };
+
+      tlsCert = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean absolute path to the gateway TLS certificate.";
+      };
+
+      tlsKey = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean absolute path to the gateway TLS private key.";
+      };
+
+      maxPack = lib.mkOption {
+        type = lib.types.int;
+        default = 134217728;
+        description = "Maximum accepted pack upload size in bytes.";
+      };
+    };
+
+    collector = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable the `terrane-gc` garbage collector service.";
+      };
+
+      intervalSecs = lib.mkOption {
+        type = lib.types.int;
+        default = 300;
+        description = "Sleep interval in seconds between `terrane-gc` collection cycles.";
+      };
+    };
+
+    cache = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable the paired `terrane-cached` and `terrane-seal` host cache daemons.";
+      };
+
+      directory = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/cache/terrane";
+        description = "Clean absolute host cache root directory.";
+      };
+
+      limit = lib.mkOption {
+        type = lib.types.int;
+        default = 68719476736;
+        description = "Maximum host cache size in bytes.";
+      };
+
+      grace = lib.mkOption {
+        type = lib.types.int;
+        default = 600;
+        description = "Seconds an unleased host cache entry is retained before eviction.";
+      };
+
+      projectId = lib.mkOption {
+        type = lib.types.int;
+        default = 422;
+        description = "Nonzero ext4 project quota identifier bound to `cache.directory` during root pre-start setup.";
+      };
+    };
+
+    fuseMount = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable the unprivileged network-less `terrane-fuse` read-only mount server.";
+      };
+
+      indexPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Clean absolute path to the validated binary structural index served by `terrane-fuse`.";
+      };
+
+      mountpoint = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Clean absolute mountpoint directory attached by `terrane-fuse`.";
+      };
+
+      mode = lib.mkOption {
+        type = lib.types.enum ["pinned" "following"];
+        default = "pinned";
+        description = "Reader mode for `terrane-fuse`: `pinned` serves one immutable index, while `following` reloads replacements on `SIGHUP` via atomic `MOVE_MOUNT_BENEATH` swap.";
+      };
+
+      leaseId = lib.mkOption {
+        type = lib.types.nullOr lib.types.int;
+        default = null;
+        description = "Optional explicit host-cache lease identifier; when null, `terrane-fuse` acquires and releases its own lease automatically.";
+      };
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = isCleanAbsolutePath cfg.ipcDir;
+        message = "aos.terrane.ipcDir must be a clean absolute path";
+      }
+      {
+        assertion = storeLocationMatchesKind;
+        message = "aos.terrane.storeLocation scheme must match aos.terrane.storeKind (directory -> file:///..., bucket -> s3://... or gs://..., gateway -> https://...)";
+      }
+      {
+        assertion = builtins.length cfg.issuers > 0;
+        message = "aos.terrane.issuers must contain at least one 32-byte Ed25519 issuer public key";
+      }
+      {
+        assertion = builtins.all isLowerHex64 cfg.issuers;
+        message = "every entry in aos.terrane.issuers must be 64 lowercase hexadecimal characters";
+      }
+      {
+        assertion = builtins.length (lib.unique cfg.issuers) == builtins.length cfg.issuers;
+        message = "aos.terrane.issuers entries must be unique";
+      }
+      {
+        assertion = !(cfg.storeKind == "gateway" && cfg.gateway.enable);
+        message = "aos.terrane.gateway.enable cannot be true when aos.terrane.storeKind = \"gateway\" (terraned cannot use another gateway as its home tier)";
+      }
+      {
+        assertion = !cfg.gateway.enable || cfg.gateway.address != "";
+        message = "aos.terrane.gateway.address must not be empty when the gateway is enabled";
+      }
+      {
+        assertion = tlsPaired;
+        message = "aos.terrane.gateway.tlsCert and tlsKey must be configured together";
+      }
+      {
+        assertion = cfg.gateway.tlsCert == null || isCleanAbsolutePath cfg.gateway.tlsCert;
+        message = "aos.terrane.gateway.tlsCert must be a clean absolute path";
+      }
+      {
+        assertion = cfg.gateway.tlsKey == null || isCleanAbsolutePath cfg.gateway.tlsKey;
+        message = "aos.terrane.gateway.tlsKey must be a clean absolute path";
+      }
+      {
+        assertion = cfg.gateway.maxPack > 0;
+        message = "aos.terrane.gateway.maxPack must be positive";
+      }
+      {
+        assertion = !cfg.collector.enable || cfg.collector.intervalSecs > 0;
+        message = "aos.terrane.collector.intervalSecs must be positive";
+      }
+      {
+        assertion =
+          !cfg.collector.enable
+          || cfg.storeKind == "directory"
+          || (cfg.storeKind == "bucket" && (lib.hasPrefix "s3://" cfg.storeLocation || lib.hasPrefix "gs://" cfg.storeLocation));
+        message = "aos.terrane.collector requires storeKind = \"directory\" or an s3:// or gs:// bucket storeLocation";
+      }
+      {
+        assertion =
+          !cfg.cache.enable
+          || (
+            isCleanAbsolutePath cfg.cache.directory
+            && cfg.cache.directory != "/"
+            && cfg.cache.limit > 0
+            && cfg.cache.grace >= 0
+            && cfg.cache.projectId > 0
+          );
+        message = "aos.terrane.cache requires a non-root clean absolute directory, positive limit, non-negative grace, and positive projectId";
+      }
+      {
+        assertion =
+          !cfg.cache.enable
+          || cfg.storeKind == "directory"
+          || (cfg.storeKind == "bucket" && (lib.hasPrefix "s3://" cfg.storeLocation || lib.hasPrefix "gs://" cfg.storeLocation));
+        message = "aos.terrane.cache requires storeKind = \"directory\" or an s3:// or gs:// bucket storeLocation";
+      }
+      {
+        assertion = !cfg.fuseMount.enable || cfg.cache.enable;
+        message = "aos.terrane.fuseMount.enable requires aos.terrane.cache.enable";
+      }
+      {
+        assertion =
+          !cfg.fuseMount.enable
+          || (cfg.fuseMount.indexPath != null && isCleanAbsolutePath cfg.fuseMount.indexPath);
+        message = "aos.terrane.fuseMount.indexPath must be a clean absolute path when fuseMount is enabled";
+      }
+      {
+        assertion =
+          !cfg.fuseMount.enable
+          || (cfg.fuseMount.mountpoint != null && isCleanAbsolutePath cfg.fuseMount.mountpoint);
+        message = "aos.terrane.fuseMount.mountpoint must be a clean absolute path when fuseMount is enabled";
+      }
+      {
+        assertion = cfg.environmentFile == null || isCleanAbsolutePath cfg.environmentFile;
+        message = "aos.terrane.environmentFile must be a clean absolute path";
+      }
+      {
+        assertion = builtins.all (tier: locationMatchesKind tier.kind tier.location) cfg.extraTiers;
+        message = "every entry in aos.terrane.extraTiers must have a location scheme matching its kind (directory/shared -> file:///..., bucket -> s3://... or gs://..., gateway -> https://...)";
+      }
+      {
+        assertion = builtins.all (exp: isValidExposureView exp.view) cfg.exposures;
+        message = "every entry in aos.terrane.exposures must have a non-empty view starting with heads/, tags/, jobs/, or blake3:<64-hex> without a trailing colon";
+      }
+      {
+        assertion = builtins.all (exp: !(isCommitView exp.view && exp.writer != null)) cfg.exposures;
+        message = "commit views (blake3:...) in aos.terrane.exposures must be read-only (writer = null)";
+      }
+      {
+        assertion = builtins.all (exp: !(isCommitView exp.view && exp.reader == "following")) cfg.exposures;
+        message = "commit views (blake3:...) in aos.terrane.exposures cannot use reader = \"following\"";
+      }
+      {
+        assertion = builtins.all (exp: isValidDomain exp.domain) cfg.exposures;
+        message = "every entry in aos.terrane.exposures must name `public` or a valid private domain (1-63 chars from [a-z0-9.-], not `.` or `..`)";
+      }
+      {
+        assertion =
+          builtins.all (
+            exp:
+              if isMountedSurface exp.surface
+              then isCleanAbsolutePath exp.endpoint
+              else exp.endpoint != ""
+          )
+          cfg.exposures;
+        message = "every entry in aos.terrane.exposures must have a clean absolute endpoint for mount/image surfaces or a non-empty endpoint for protocol surfaces";
+      }
+      {
+        assertion =
+          builtins.length (lib.unique (map (exp: exp.endpoint) cfg.exposures))
+          == builtins.length cfg.exposures;
+        message = "aos.terrane.exposures endpoints must be unique";
+      }
+      {
+        assertion = builtins.all (exp: isCleanAbsolutePath exp.tokenFile) cfg.exposures;
+        message = "every entry in aos.terrane.exposures must specify a clean absolute tokenFile path";
+      }
+      {
+        assertion = builtins.all (exp: exp.surface != "image" || exp.writer == null) cfg.exposures;
+        message = "image exposures in aos.terrane.exposures must be read-only (writer = null)";
+      }
+      {
+        assertion = builtins.all (exp: !(isMountedSurface exp.surface) || cfg.cache.enable) cfg.exposures;
+        message = "mount and image exposures in aos.terrane.exposures require aos.terrane.cache.enable";
+      }
+      {
+        assertion =
+          builtins.all (
+            exp:
+              exp.retention == null || (isExpiringSurface exp.surface && exp.retention > 0)
+          )
+          cfg.exposures;
+        message = "retention in aos.terrane.exposures must be positive and is only valid on reapi, oci, and actions surfaces";
+      }
+      {
+        assertion = !cfg.fuseMount.enable || cfg.fuseMount.leaseId == null || cfg.fuseMount.leaseId > 0;
+        message = "aos.terrane.fuseMount.leaseId must be null or positive when fuseMount is enabled";
+      }
+    ];
+
+    environment.systemPackages = [pkgs.terrane pkgs.composefs];
+
+    environment.etc."terrane/config.toml".text = renderedConfig;
+    environment.etc."sysusers.d/terrane.conf".text =
+      lib.concatStringsSep "\n" sysusersLines + "\n";
+    environment.etc."tmpfiles.d/terrane.conf".text =
+      lib.concatStringsSep "\n" tmpfilesLines + "\n";
+
+    aos.users.groups = {
+      terraned = {
+        gid = 420;
+        members = lib.optionals (cfg.storeKind == "directory") ["terrane-gc" "terrane-cache"];
+      };
+      terrane-gc = {
+        gid = 421;
+        members = [];
+      };
+      terrane-cache = {
+        gid = 422;
+        members = ["terrane-seal" "terrane-fuse"];
+      };
+      terrane-seal = {
+        gid = 423;
+        members = [];
+      };
+      terrane-fuse = {
+        gid = 424;
+        members = [];
+      };
+    };
+
+    aos.users.users = {
+      terraned = {
+        uid = 420;
+        group = "terraned";
+        home = "/";
+        shell = "/sbin/nologin";
+        description = "Terrane HTTP gateway daemon";
+        extraGroups = [];
+      };
+      terrane-gc = {
+        uid = 421;
+        group = "terrane-gc";
+        home = "/";
+        shell = "/sbin/nologin";
+        description = "Terrane garbage collector daemon";
+        extraGroups = lib.optionals (cfg.storeKind == "directory") ["terraned"];
+      };
+      terrane-cache = {
+        uid = 422;
+        group = "terrane-cache";
+        home = "/";
+        shell = "/sbin/nologin";
+        description = "Terrane host cache daemon";
+        extraGroups = lib.optionals (cfg.storeKind == "directory") ["terraned"];
+      };
+      terrane-seal = {
+        uid = 423;
+        group = "terrane-seal";
+        home = "/";
+        shell = "/sbin/nologin";
+        description = "Terrane fs-verity sealer daemon";
+        extraGroups = ["terrane-cache"];
+      };
+      terrane-fuse = {
+        uid = 424;
+        group = "terrane-fuse";
+        home = "/";
+        shell = "/sbin/nologin";
+        description = "Terrane read-only FUSE server";
+        extraGroups = ["terrane-cache"];
+      };
+    };
+
+    systemd.services = lib.mkMerge [
+      {
+        terrane-accounts = {
+          description = "Terrane system accounts and tmpfiles initialization";
+          wantedBy = ["multi-user.target"];
+          after = ["local-fs.target"];
+          before = [
+            "terraned.service"
+            "terrane-gc.service"
+            "terrane-cache-setup.service"
+            "terrane-seal.service"
+            "terrane-cached.service"
+            "terrane-fuse.service"
+          ];
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = "yes";
+          };
+          script = ''
+            set -eu
+            ${pkgs.systemd}/bin/systemd-sysusers /etc/sysusers.d/terrane.conf
+            ${pkgs.systemd}/bin/systemd-tmpfiles --create /etc/tmpfiles.d/terrane.conf
+          '';
+        };
+      }
+      (lib.mkIf cfg.gateway.enable {
+        terraned = {
+          description = "Terrane HTTP gateway and protocol surfaces";
+          wantedBy = ["multi-user.target"];
+          after = ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"];
+          requires = ["terrane-accounts.service"];
+          serviceConfig =
+            commonHardening
+            // environmentFileConfig
+            // {
+              Type = "simple";
+              User = "terraned";
+              Group = "terraned";
+              RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
+              Restart = "on-failure";
+              RestartSec = 2;
+            }
+            // lib.optionalAttrs (cfg.storeKind == "directory") {
+              UMask = "0007";
+              ReadWritePaths = [localStorePath];
+            };
+          script = ''
+            exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml
+          '';
+        };
+      })
+      (lib.mkIf cfg.collector.enable {
+        terrane-gc = {
+          description = "Terrane two-mark garbage collector";
+          wantedBy = ["multi-user.target"];
+          after =
+            ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"]
+            ++ lib.optionals cfg.gateway.enable ["terraned.service"];
+          requires = ["terrane-accounts.service"];
+          serviceConfig =
+            commonHardening
+            // environmentFileConfig
+            // {
+              Type = "simple";
+              User = "terrane-gc";
+              Group = "terrane-gc";
+              RestrictAddressFamilies = ["AF_INET" "AF_INET6" "AF_UNIX"];
+              Restart = "on-failure";
+              RestartSec = 5;
+            }
+            // lib.optionalAttrs (cfg.storeKind == "directory") {
+              SupplementaryGroups = ["terraned"];
+              UMask = "0007";
+              ReadWritePaths = [localStorePath];
+            };
+          script = ''
+            exec ${pkgs.terrane}/bin/terrane-gc ${collectorArgs} --interval-secs ${toString cfg.collector.intervalSecs}
+          '';
+        };
+      })
+      (lib.mkIf cfg.cache.enable {
+        terrane-cache-setup = {
+          description = "Terrane host cache project-quota and directory layout initialization";
+          wantedBy = ["multi-user.target"];
+          after = ["local-fs.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"];
+          requires = ["terrane-accounts.service"];
+          before = ["terrane-seal.service" "terrane-cached.service"];
+          serviceConfig =
+            setupHardening
+            // {
+              Type = "oneshot";
+              RemainAfterExit = "yes";
+              RestrictAddressFamilies = ["AF_UNIX"];
+              ReadWritePaths = [
+                "-${cfg.cache.directory}"
+                "-${cfg.ipcDir}"
+              ];
+              ExecStartPre = [
+                setupIpcDirCommand
+              ];
+              ExecStart = setupRootCommand;
+            };
+        };
+
+        terrane-seal = {
+          description = "Terrane network-less fs-verity file sealer";
+          wantedBy = ["multi-user.target"];
+          after = ["local-fs.target" "terrane-accounts.service" "terrane-cache-setup.service"];
+          requires = ["terrane-accounts.service" "terrane-cache-setup.service"];
+          partOf = ["terrane-cached.service"];
+          serviceConfig =
+            commonHardening
+            // {
+              Type = "simple";
+              User = "terrane-seal";
+              Group = "terrane-seal";
+              SupplementaryGroups = ["terrane-cache"];
+              PrivateNetwork = "yes";
+              RestrictAddressFamilies = ["AF_UNIX"];
+              # Mount the domain cache root as a single ReadWritePaths entry so
+              # atomic `linkat(staging -> sealed)` and `renameat(sealed -> pending)`
+              # stay on one VFS mount (separate subdirectory bind mounts trigger EXDEV).
+              # Unix DAC ownership (`423` vs `422`, mode `0700`/`2700`/`2750`)
+              # strictly prevents `terrane-seal` from writing `chunks/`, `quarantine/`,
+              # or `state/`.
+              ReadWritePaths = [
+                cfg.cache.directory
+                cfg.ipcDir
+              ];
+              Restart = "on-failure";
+              RestartSec = 2;
+            };
+          script = ''
+            exec ${pkgs.terrane}/bin/terrane-seal \
+              --socket ${lib.escapeShellArg "${cfg.ipcDir}/seal.sock"} \
+              --root ${lib.escapeShellArg cfg.cache.directory} \
+              --cache-uid 422
+          '';
+        };
+
+        terrane-cached = {
+          description = "Terrane host content cache daemon";
+          wantedBy = ["multi-user.target"];
+          after = ["local-fs.target" "terrane-accounts.service" "terrane-cache-setup.service" "terrane-seal.service"];
+          requires = ["terrane-accounts.service" "terrane-cache-setup.service"];
+          bindsTo = ["terrane-seal.service"];
+          partOf = ["terrane-seal.service"];
+          serviceConfig =
+            commonHardening
+            // environmentFileConfig
+            // runtimeDirConfig
+            // {
+              Type = "simple";
+              User = "terrane-cache";
+              Group = "terrane-cache";
+              UMask = "0007";
+              RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
+              # Mount the domain cache root as a single ReadWritePaths entry so
+              # atomic `renameat(chunks -> quarantine)` stays on one VFS mount
+              # while Unix DAC ownership prevents `terrane-cached` from writing
+              # sealer-owned `staging/`, `sealed/`, or `pending/`.
+              ReadWritePaths =
+                [
+                  cfg.cache.directory
+                  cfg.ipcDir
+                ]
+                ++ lib.optionals (cfg.storeKind == "directory") [localStorePath];
+              Restart = "on-failure";
+              RestartSec = 2;
+            }
+            // lib.optionalAttrs (localExtraTierPaths != []) {
+              ReadOnlyPaths = localExtraTierPaths;
+            }
+            // lib.optionalAttrs (cfg.storeKind == "directory") {
+              SupplementaryGroups = ["terraned"];
+            };
+          script = ''
+            exec ${pkgs.terrane}/bin/terrane-cached \
+              --socket ${lib.escapeShellArg "${cfg.ipcDir}/cache.sock"} \
+              --sealer-socket ${lib.escapeShellArg "${cfg.ipcDir}/seal.sock"} \
+              --root ${lib.escapeShellArg cfg.cache.directory} \
+              --limit-bytes ${toString cfg.cache.limit} \
+              --grace-secs ${toString cfg.cache.grace} \
+              --store ${lib.escapeShellArg cfg.storeLocation} \
+              --sealer-uid 423 \
+              --reader-uid 424${extraTierArgs}
+          '';
+        };
+      })
+      (lib.mkIf cfg.fuseMount.enable {
+        terrane-fuse = {
+          description = "Terrane read-only FUSE server";
+          wantedBy = ["multi-user.target"];
+          after = ["terrane-accounts.service" "terrane-cached.service"];
+          requires = ["terrane-accounts.service"];
+          bindsTo = ["terrane-cached.service"];
+          # Deliberately omit ALL systemd directives that create a private
+          # `CLONE_NEWNS` + `MS_SLAVE` mount namespace (`ProtectSystem`,
+          # `ProtectHome`, `PrivateTmp`, `ProtectKernelModules`,
+          # `ProtectControlGroups`, `PrivateDevices`, and `PrivateNetwork`,
+          # which creates a mount namespace to remount `/sys` for the netns):
+          # any private mount namespace prevents the FUSE mount (and
+          # following-mode `MOVE_MOUNT_BENEATH` swaps) from propagating into
+          # the host mount namespace. Network-less isolation is enforced via
+          # `RestrictAddressFamilies = ["AF_UNIX"]` (seccomp-bpf).
+          serviceConfig =
+            {
+              Type = "simple";
+              User = "terrane-fuse";
+              Group = "terrane-fuse";
+              SupplementaryGroups = ["terrane-cache"];
+              NoNewPrivileges = "yes";
+              LockPersonality = "yes";
+              MemoryDenyWriteExecute = "yes";
+              RestrictAddressFamilies = ["AF_UNIX"];
+              DevicePolicy = "closed";
+              DeviceAllow = ["/dev/fuse rw"];
+              AmbientCapabilities = ["CAP_SYS_ADMIN"];
+              CapabilityBoundingSet = ["CAP_SYS_ADMIN"];
+              Restart = "on-failure";
+              RestartSec = 2;
+            }
+            // lib.optionalAttrs (cfg.fuseMount.mode == "following") {
+              ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
+            };
+          script = ''
+            exec ${pkgs.terrane}/bin/terrane-fuse \
+              --index ${lib.escapeShellArg cfg.fuseMount.indexPath} \
+              --mountpoint ${lib.escapeShellArg cfg.fuseMount.mountpoint} \
+              --cache-socket ${lib.escapeShellArg "${cfg.ipcDir}/cache.sock"} \
+              --mode ${cfg.fuseMount.mode} \
+              --passthrough${lib.optionalString (cfg.fuseMount.leaseId != null) " --lease ${toString cfg.fuseMount.leaseId}"}
+          '';
+        };
+      })
+    ];
+  };
+}

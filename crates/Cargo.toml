@@ -113,6 +113,9 @@ members = [
     "terrane/terrane-cache-core",
     "terrane/terrane-cached",
     "terrane/terrane-cbor",
+    "terrane/terrane-checkout",
+    "terrane/terrane-cli",
+    "terrane/terrane-config",
     "terrane/terrane-conformance",
     "terrane/terrane-core",
     "terrane/terrane-edge",
@@ -122,9 +125,11 @@ members = [
     "terrane/terrane-host-ipc",
     "terrane/terrane-host-model",
     "terrane/terrane-index",
+    "terrane/terrane-jobs",
     "terrane/terrane-mount",
     "terrane/terrane-nar",
     "terrane/terrane-pack",
+    "terrane/terrane-procedure",
     "terrane/terrane-publish",
     "terrane/terrane-seal",
     "terrane/terrane-store",
@@ -132,6 +137,7 @@ members = [
     "terrane/terrane-tiers",
     "terrane/terrane-trust",
     "terrane/terrane-wire",
+    "terrane/terraned",
 
     "transfer/aos-transfer",
 ]
@@ -367,6 +373,9 @@ terrane-authz = { path = "terrane/terrane-authz" }
 terrane-cache-core = { path = "terrane/terrane-cache-core" }
 terrane-cached = { path = "terrane/terrane-cached" }
 terrane-cbor = { path = "terrane/terrane-cbor" }
+terrane-checkout = { path = "terrane/terrane-checkout" }
+terrane-cli = { path = "terrane/terrane-cli" }
+terrane-config = { path = "terrane/terrane-config" }
 terrane-conformance = { path = "terrane/terrane-conformance" }
 terrane-core = { path = "terrane/terrane-core" }
 terrane-edge = { path = "terrane/terrane-edge" }
@@ -376,9 +385,11 @@ terrane-gc = { path = "terrane/terrane-gc" }
 terrane-host-ipc = { path = "terrane/terrane-host-ipc" }
 terrane-host-model = { path = "terrane/terrane-host-model" }
 terrane-index = { path = "terrane/terrane-index" }
+terrane-jobs = { path = "terrane/terrane-jobs" }
 terrane-mount = { path = "terrane/terrane-mount" }
 terrane-nar = { path = "terrane/terrane-nar" }
 terrane-pack = { path = "terrane/terrane-pack", default-features = false }
+terrane-procedure = { path = "terrane/terrane-procedure" }
 terrane-publish = { path = "terrane/terrane-publish" }
 terrane-seal = { path = "terrane/terrane-seal" }
 terrane-store = { path = "terrane/terrane-store" }
@@ -386,6 +397,7 @@ terrane-surfaces = { path = "terrane/terrane-surfaces" }
 terrane-tiers = { path = "terrane/terrane-tiers" }
 terrane-trust = { path = "terrane/terrane-trust" }
 terrane-wire = { path = "terrane/terrane-wire" }
+terraned = { path = "terrane/terraned" }
 
 [patch.crates-io]
 libssh2-sys = { path = "bindings/libssh2-sys" }
