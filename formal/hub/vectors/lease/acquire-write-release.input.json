@@ -1,0 +1,27 @@
+{
+ "resource": "v0",
+ "steps": [
+  {
+   "op": "acquire",
+   "actor": "a",
+   "now": 0,
+   "token": "t1"
+  },
+  {
+   "op": "write",
+   "actor": "a",
+   "now": 10,
+   "value": "v1"
+  },
+  {
+   "op": "write",
+   "actor": "a",
+   "now": 20,
+   "value": "v2"
+  },
+  {
+   "op": "release",
+   "actor": "a"
+  }
+ ]
+}

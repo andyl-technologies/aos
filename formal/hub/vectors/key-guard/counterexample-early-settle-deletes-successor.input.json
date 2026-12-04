@@ -1,0 +1,58 @@
+{
+ "rules": "settleEarly",
+ "steps": [
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4
+  },
+  {
+   "op": "dispatch"
+  },
+  {
+   "op": "land",
+   "attempt": 0
+  },
+  {
+   "op": "acknowledge"
+  },
+  {
+   "op": "begin",
+   "id": 20,
+   "kind": "delete",
+   "reviewed": 1
+  },
+  {
+   "op": "dispatch"
+  },
+  {
+   "op": "crash"
+  },
+  {
+   "op": "settle"
+  },
+  {
+   "op": "begin",
+   "id": 30,
+   "kind": "put",
+   "digest": 22,
+   "size": 4
+  },
+  {
+   "op": "dispatch"
+  },
+  {
+   "op": "land",
+   "attempt": 2
+  },
+  {
+   "op": "acknowledge"
+  },
+  {
+   "op": "land",
+   "attempt": 1
+  }
+ ]
+}

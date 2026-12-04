@@ -1,0 +1,13 @@
+{"steps":
+ [{"reason": "notHolding", "accepted": false},
+  {"reason": "notHolding", "accepted": false},
+  {"reason": "notHolding", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "resource": "y",
+ "memory": [{"token": "t1", "expires": 300, "actor": "a"}],
+ "log": [{"value": "y", "token": "t1", "generation": 1, "actor": "a"}],
+ "holder": {"token": "t1", "expires": 300},
+ "generation": 1,
+ "answers": []}

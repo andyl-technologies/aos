@@ -1,0 +1,15 @@
+{"objects":
+ [{"object":
+   {"written": 0, "upload": 1, "stamp": 1, "size": 3, "etag": 8, "digest": 8},
+   "key": "k"},
+  {"object": null, "key": "gone"}],
+ "now": 0,
+ "nextUpload": 2,
+ "answers":
+ [{"upload": 0, "etag": 7, "answer": "stored"},
+  {"upload": 1, "etag": 8, "answer": "stored"},
+  {"answer": "preconditionFailed"},
+  {"answer": "absent"},
+  {"object":
+   {"written": 0, "upload": 1, "stamp": 1, "size": 3, "etag": 8, "digest": 8},
+   "answer": "found"}]}

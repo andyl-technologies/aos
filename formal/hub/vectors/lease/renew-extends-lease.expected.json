@@ -1,0 +1,14 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "held", "accepted": false},
+  {"reason": "held", "accepted": false},
+  {"accepted": true}],
+ "resource": "",
+ "memory":
+ [{"token": "t1", "expires": 500, "actor": "a"},
+  {"token": "t2", "expires": 800, "actor": "b"}],
+ "log": [],
+ "holder": {"token": "t2", "expires": 800},
+ "generation": 2,
+ "answers": []}

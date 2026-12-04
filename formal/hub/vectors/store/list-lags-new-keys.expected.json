@@ -1,0 +1,16 @@
+{"objects":
+ [{"object": null, "key": "a"},
+  {"object":
+   {"written": 5, "upload": 1, "stamp": 0, "size": 2, "etag": 8, "digest": 8},
+   "key": "b"}],
+ "now": 10,
+ "nextUpload": 2,
+ "answers":
+ [{"upload": 0, "etag": 7, "answer": "stored"},
+  {"advanced": 5},
+  {"upload": 1, "etag": 8, "answer": "stored"},
+  {"must": ["a"], "may": ["b"]},
+  {"advanced": 5},
+  {"must": ["a", "b"], "may": []},
+  {"answer": "deleted"},
+  {"must": ["b"], "may": []}]}

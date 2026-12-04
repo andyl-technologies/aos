@@ -1,0 +1,27 @@
+{
+ "rows": [
+  {
+   "table": "leases",
+   "key": "r1",
+   "version": 3,
+   "value": "alice"
+  }
+ ],
+ "statements": [
+  {
+   "op": "update",
+   "table": "leases",
+   "key": "r1",
+   "value": "bob",
+   "when": [
+    {
+     "is": "version",
+     "table": "leases",
+     "key": "r1",
+     "version": 3
+    }
+   ],
+   "expect": 1
+  }
+ ]
+}

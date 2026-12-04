@@ -1,0 +1,14 @@
+{"stored": ["a", "b"],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "staleEpoch", "accepted": false},
+  {"accepted": true},
+  {"reason": "planInvalid", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "referenced": ["b", "a"],
+ "epoch": 2,
+ "captures": [],
+ "applied": [{"valid": true, "plan": [], "epoch": 1, "collector": "gc"}]}

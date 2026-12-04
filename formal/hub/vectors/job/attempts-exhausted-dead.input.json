@@ -1,0 +1,50 @@
+{
+ "timing": {
+  "maxAttempts": 2,
+  "maxClaims": 4
+ },
+ "steps": [
+  {
+   "op": "submit",
+   "id": "d1",
+   "payload": "",
+   "needs": []
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w1",
+   "now": 0
+  },
+  {
+   "op": "fail",
+   "id": "d1",
+   "claim": 1,
+   "now": 1
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w1",
+   "now": 21
+  },
+  {
+   "op": "fail",
+   "id": "d1",
+   "claim": 2,
+   "now": 22
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w1",
+   "now": 1000
+  },
+  {
+   "op": "fail",
+   "id": "d1",
+   "claim": 2,
+   "now": 1000
+  }
+ ]
+}

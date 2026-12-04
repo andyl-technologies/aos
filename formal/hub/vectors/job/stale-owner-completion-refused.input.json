@@ -1,0 +1,54 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "id": "d1",
+   "payload": "",
+   "needs": []
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w1",
+   "now": 0
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w2",
+   "now": 10
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w2",
+   "now": 30
+  },
+  {
+   "op": "complete",
+   "id": "d1",
+   "claim": 1,
+   "result": "late",
+   "now": 31
+  },
+  {
+   "op": "fail",
+   "id": "d1",
+   "claim": 1,
+   "now": 31
+  },
+  {
+   "op": "heartbeat",
+   "id": "d1",
+   "claim": 1,
+   "now": 31
+  },
+  {
+   "op": "complete",
+   "id": "d1",
+   "claim": 2,
+   "result": "ok",
+   "now": 32
+  }
+ ]
+}

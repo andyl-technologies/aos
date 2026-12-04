@@ -1,0 +1,15 @@
+{"steps": [{"accepted": true}, {"accepted": true}, {"accepted": true}],
+ "jobs":
+ [{"result": "200",
+   "request": {"job": "d1", "attempt": 0},
+   "reason": null,
+   "phase": "succeeded",
+   "payload": "POST /hook",
+   "owner": null,
+   "needs": [],
+   "id": "d1",
+   "finished": 101,
+   "expires": null,
+   "claims": 1,
+   "attempt": 0,
+   "after": null}]}

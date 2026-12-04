@@ -1,0 +1,31 @@
+{
+ "class": "unsupported",
+ "steps": [
+  {
+   "op": "put",
+   "key": "k",
+   "digest": 7,
+   "size": 3,
+   "stamp": 0
+  },
+  {
+   "op": "splitDelete",
+   "key": "k",
+   "upload": 0,
+   "etag": 7,
+   "between": [
+    {
+     "op": "put",
+     "key": "k",
+     "digest": 7,
+     "size": 3,
+     "stamp": 1
+    }
+   ]
+  },
+  {
+   "op": "head",
+   "key": "k"
+  }
+ ]
+}

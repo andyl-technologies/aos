@@ -1,0 +1,67 @@
+import Hub.Relation
+
+/-!
+# Shared vocabulary
+
+The types every module uses for time, versions, and keyed state.
+
+* `Time` is seconds on one actor's wall clock. The Hub has no shared clock:
+  every lease expiry and grace comparison uses the clock of the process that
+  makes it, passed as a value. `Hub.Clock` bounds how far two clocks differ.
+* `Version` is a resource version: the counter a compare-and-swap write names
+  to prove it read the row it is replacing.
+* `Map κ ν` is keyed state as a function. A module whose state must be printed
+  by the reference executable keeps a list of records instead; a module that
+  only looks state up uses a `Map`.
+
+## Theorems
+
+* `Map.empty_get`, `Map.set_same`, `Map.set_other`, `Map.erase_same`, `Map.erase_other`: what a
+  lookup returns after a write or a delete.
+-/
+
+namespace Hub
+
+/-- Seconds on one actor's wall clock. -/
+abbrev Time := Nat
+
+/-- A resource version, compared for equality by compare-and-swap writes. -/
+abbrev Version := Nat
+
+/-- Keyed state as a function from key to the value held, if any. -/
+abbrev Map (κ ν : Type) := κ → Option ν
+
+namespace Map
+
+variable {κ ν : Type}
+
+/-- The map holding nothing. -/
+def empty : Map κ ν := fun _ => none
+
+@[simp] theorem empty_get (k : κ) : (empty : Map κ ν) k = none := rfl
+
+variable [DecidableEq κ]
+
+/-- The map after writing `v` at `k`. -/
+def set (m : Map κ ν) (k : κ) (v : ν) : Map κ ν :=
+  fun j => if j = k then some v else m j
+
+/-- The map after deleting `k`. -/
+def erase (m : Map κ ν) (k : κ) : Map κ ν :=
+  fun j => if j = k then none else m j
+
+@[simp] theorem set_same (m : Map κ ν) (k : κ) (v : ν) : m.set k v k = some v := by
+  simp [set]
+
+@[simp] theorem set_other (m : Map κ ν) {j k : κ} (v : ν) (h : j ≠ k) : m.set k v j = m j := by
+  simp [set, h]
+
+@[simp] theorem erase_same (m : Map κ ν) (k : κ) : m.erase k k = none := by
+  simp [erase]
+
+@[simp] theorem erase_other (m : Map κ ν) {j k : κ} (h : j ≠ k) : m.erase k j = m j := by
+  simp [erase, h]
+
+end Map
+
+end Hub

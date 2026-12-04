@@ -1,0 +1,187 @@
+{
+ "steps": [
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "acknowledged"
+  },
+  {
+   "op": "dispatch",
+   "key": "acknowledged"
+  },
+  {
+   "op": "land",
+   "attempt": 0,
+   "key": "acknowledged"
+  },
+  {
+   "op": "acknowledge",
+   "key": "acknowledged"
+  },
+  {
+   "op": "begin",
+   "id": 20,
+   "kind": "delete",
+   "reviewed": 0,
+   "key": "acknowledged"
+  },
+  {
+   "op": "begin",
+   "id": 20,
+   "kind": "delete",
+   "reviewed": 1,
+   "key": "acknowledged"
+  },
+  {
+   "op": "dispatch",
+   "key": "acknowledged"
+  },
+  {
+   "op": "land",
+   "attempt": 1,
+   "key": "acknowledged"
+  },
+  {
+   "op": "acknowledge",
+   "key": "acknowledged"
+  },
+  {
+   "op": "begin",
+   "id": 30,
+   "kind": "delete",
+   "reviewed": 2,
+   "key": "acknowledged"
+  },
+  {
+   "op": "begin",
+   "id": 30,
+   "kind": "delete",
+   "reviewed": 1,
+   "key": "acknowledged"
+  },
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "settled"
+  },
+  {
+   "op": "dispatch",
+   "key": "settled"
+  },
+  {
+   "op": "land",
+   "attempt": 0,
+   "key": "settled"
+  },
+  {
+   "op": "acknowledge",
+   "key": "settled"
+  },
+  {
+   "op": "begin",
+   "id": 20,
+   "kind": "delete",
+   "reviewed": 1,
+   "key": "settled"
+  },
+  {
+   "op": "dispatch",
+   "key": "settled"
+  },
+  {
+   "op": "land",
+   "attempt": 1,
+   "key": "settled"
+  },
+  {
+   "op": "crash",
+   "key": "settled"
+  },
+  {
+   "op": "advance",
+   "elapsed": 901,
+   "key": "settled"
+  },
+  {
+   "op": "settle",
+   "key": "settled"
+  },
+  {
+   "op": "replay",
+   "id": 20,
+   "kind": "delete",
+   "reviewed": 1,
+   "key": "settled"
+  },
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "lost"
+  },
+  {
+   "op": "dispatch",
+   "key": "lost"
+  },
+  {
+   "op": "land",
+   "attempt": 0,
+   "key": "lost"
+  },
+  {
+   "op": "acknowledge",
+   "key": "lost"
+  },
+  {
+   "op": "begin",
+   "id": 20,
+   "kind": "delete",
+   "reviewed": 1,
+   "key": "lost"
+  },
+  {
+   "op": "dispatch",
+   "key": "lost"
+  },
+  {
+   "op": "crash",
+   "key": "lost"
+  },
+  {
+   "op": "drop",
+   "attempt": 1,
+   "key": "lost"
+  },
+  {
+   "op": "advance",
+   "elapsed": 901,
+   "key": "lost"
+  },
+  {
+   "op": "settle",
+   "key": "lost"
+  },
+  {
+   "op": "replay",
+   "id": 20,
+   "kind": "delete",
+   "reviewed": 1,
+   "key": "lost"
+  },
+  {
+   "op": "begin",
+   "id": 21,
+   "kind": "delete",
+   "reviewed": 1,
+   "key": "lost"
+  }
+ ]
+}

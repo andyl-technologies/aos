@@ -1,0 +1,23 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "stillClaimed", "accepted": false},
+  {"accepted": true},
+  {"reason": "superseded", "accepted": false},
+  {"reason": "superseded", "accepted": false},
+  {"reason": "superseded", "accepted": false},
+  {"accepted": true}],
+ "jobs":
+ [{"result": "ok",
+   "request": {"job": "d1", "attempt": 0},
+   "reason": null,
+   "phase": "succeeded",
+   "payload": "",
+   "owner": null,
+   "needs": [],
+   "id": "d1",
+   "finished": 32,
+   "expires": null,
+   "claims": 2,
+   "attempt": 0,
+   "after": null}]}

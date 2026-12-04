@@ -1,0 +1,7 @@
+{"objects": [{"object": null, "key": "k"}],
+ "now": 0,
+ "nextUpload": 2,
+ "answers":
+ [{"upload": 0, "etag": 7, "answer": "stored"},
+  {"answer": "deleted"},
+  {"answer": "absent"}]}

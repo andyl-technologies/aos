@@ -1,0 +1,33 @@
+{
+ "steps": [
+  {
+   "op": "acquire",
+   "actor": "a",
+   "now": 0,
+   "token": "t1"
+  },
+  {
+   "op": "renew",
+   "actor": "a",
+   "now": 200
+  },
+  {
+   "op": "acquire",
+   "actor": "b",
+   "now": 300,
+   "token": "t2"
+  },
+  {
+   "op": "acquire",
+   "actor": "b",
+   "now": 499,
+   "token": "t2"
+  },
+  {
+   "op": "acquire",
+   "actor": "b",
+   "now": 500,
+   "token": "t2"
+  }
+ ]
+}

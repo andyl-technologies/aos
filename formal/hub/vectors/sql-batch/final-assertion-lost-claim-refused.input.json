@@ -1,0 +1,140 @@
+{
+ "rows": [
+  {
+   "table": "gc_state",
+   "key": "cache1",
+   "version": 6,
+   "value": "other"
+  },
+  {
+   "table": "plans",
+   "key": "p1",
+   "version": 1,
+   "value": "planned"
+  },
+  {
+   "table": "objects",
+   "key": "o1",
+   "version": 2,
+   "value": "active"
+  }
+ ],
+ "statements": [
+  {
+   "op": "insert",
+   "table": "claims",
+   "key": "p1",
+   "value": "claim-a",
+   "when": [
+    {
+     "is": "version",
+     "table": "gc_state",
+     "key": "cache1",
+     "version": 5
+    },
+    {
+     "is": "value",
+     "table": "plans",
+     "key": "p1",
+     "value": "planned"
+    }
+   ],
+   "expect": null
+  },
+  {
+   "op": "update",
+   "table": "gc_state",
+   "key": "cache1",
+   "value": "claim-a",
+   "when": [
+    {
+     "is": "version",
+     "table": "gc_state",
+     "key": "cache1",
+     "version": 5
+    },
+    {
+     "is": "value",
+     "table": "claims",
+     "key": "p1",
+     "value": "claim-a"
+    }
+   ],
+   "expect": null
+  },
+  {
+   "op": "update",
+   "table": "objects",
+   "key": "o1",
+   "value": "tombstoned",
+   "when": [
+    {
+     "is": "value",
+     "table": "gc_state",
+     "key": "cache1",
+     "value": "claim-a"
+    },
+    {
+     "is": "version",
+     "table": "objects",
+     "key": "o1",
+     "version": 2
+    }
+   ],
+   "expect": null
+  },
+  {
+   "op": "update",
+   "table": "plans",
+   "key": "p1",
+   "value": "applied",
+   "when": [
+    {
+     "is": "value",
+     "table": "gc_state",
+     "key": "cache1",
+     "value": "claim-a"
+    }
+   ],
+   "expect": null
+  },
+  {
+   "op": "assert",
+   "table": "assertions",
+   "key": "p1",
+   "when": [
+    {
+     "is": "value",
+     "table": "claims",
+     "key": "p1",
+     "value": "claim-a"
+    },
+    {
+     "is": "version",
+     "table": "gc_state",
+     "key": "cache1",
+     "version": 6
+    },
+    {
+     "is": "value",
+     "table": "gc_state",
+     "key": "cache1",
+     "value": "claim-a"
+    },
+    {
+     "is": "value",
+     "table": "objects",
+     "key": "o1",
+     "value": "tombstoned"
+    },
+    {
+     "is": "value",
+     "table": "plans",
+     "key": "p1",
+     "value": "applied"
+    }
+   ],
+   "expect": null
+  }
+ ]
+}

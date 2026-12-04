@@ -1,0 +1,180 @@
+{
+ "steps": [
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "fenced"
+  },
+  {
+   "op": "dispatch",
+   "key": "fenced"
+  },
+  {
+   "op": "land",
+   "attempt": 0,
+   "key": "fenced"
+  },
+  {
+   "op": "acknowledge",
+   "key": "fenced"
+  },
+  {
+   "op": "begin",
+   "id": 20,
+   "kind": "put",
+   "digest": 22,
+   "size": 4,
+   "key": "fenced"
+  },
+  {
+   "op": "dispatch",
+   "key": "fenced"
+  },
+  {
+   "op": "land",
+   "attempt": 1,
+   "key": "fenced"
+  },
+  {
+   "op": "acknowledge",
+   "key": "fenced"
+  },
+  {
+   "op": "begin",
+   "id": 30,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "fenced"
+  },
+  {
+   "op": "dispatch",
+   "key": "fenced"
+  },
+  {
+   "op": "crash",
+   "key": "fenced"
+  },
+  {
+   "op": "restoreSql",
+   "done": [],
+   "key": "fenced"
+  },
+  {
+   "op": "begin",
+   "id": 40,
+   "kind": "put",
+   "digest": 22,
+   "size": 4,
+   "key": "fenced"
+  },
+  {
+   "op": "begin",
+   "id": 41,
+   "kind": "delete",
+   "reviewed": 1,
+   "key": "fenced"
+  },
+  {
+   "op": "advance",
+   "elapsed": 901,
+   "key": "fenced"
+  },
+  {
+   "op": "settle",
+   "key": "fenced"
+  },
+  {
+   "op": "begin",
+   "id": 41,
+   "kind": "delete",
+   "reviewed": 1,
+   "key": "fenced"
+  },
+  {
+   "op": "begin",
+   "id": 41,
+   "kind": "delete",
+   "reviewed": 2,
+   "key": "fenced"
+  },
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "retired"
+  },
+  {
+   "op": "dispatch",
+   "key": "retired"
+  },
+  {
+   "op": "land",
+   "attempt": 0,
+   "key": "retired"
+  },
+  {
+   "op": "acknowledge",
+   "key": "retired"
+  },
+  {
+   "op": "finish",
+   "id": 10,
+   "key": "retired"
+  },
+  {
+   "op": "release",
+   "id": 10,
+   "key": "retired"
+  },
+  {
+   "op": "advance",
+   "elapsed": 900,
+   "key": "retired"
+  },
+  {
+   "op": "retire",
+   "id": 10,
+   "key": "retired"
+  },
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "retired"
+  },
+  {
+   "op": "restoreSql",
+   "done": [],
+   "key": "retired"
+  },
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "retired"
+  },
+  {
+   "op": "dispatch",
+   "key": "retired"
+  },
+  {
+   "op": "land",
+   "attempt": 1,
+   "key": "retired"
+  },
+  {
+   "op": "acknowledge",
+   "key": "retired"
+  }
+ ]
+}

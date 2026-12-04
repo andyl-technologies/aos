@@ -1,0 +1,6 @@
+{"statement": 0,
+ "rows": [{"version": 4, "value": "carol", "table": "leases", "key": "r1"}],
+ "reason": "row-count",
+ "expected": 1,
+ "committed": false,
+ "actual": 0}

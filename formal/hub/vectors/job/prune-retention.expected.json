@@ -1,0 +1,16 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "notTerminal", "accepted": false},
+  {"accepted": true},
+  {"reason": "retained", "accepted": false},
+  {"reason": "stillReferenced", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "retained", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "noSuchJob", "accepted": false}],
+ "jobs": []}

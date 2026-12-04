@@ -1,0 +1,36 @@
+{
+ "class": "conditional",
+ "steps": [
+  {
+   "op": "deleteIfMatch",
+   "key": "k",
+   "upload": 0,
+   "etag": 7
+  },
+  {
+   "op": "put",
+   "key": "k",
+   "digest": 7,
+   "size": 3,
+   "stamp": 0
+  },
+  {
+   "op": "deleteIfMatch",
+   "key": "k",
+   "upload": 0,
+   "etag": 8
+  },
+  {
+   "op": "deleteIfMatch",
+   "key": "k",
+   "upload": 0,
+   "etag": 7
+  },
+  {
+   "op": "deleteIfMatch",
+   "key": "k",
+   "upload": 0,
+   "etag": 7
+  }
+ ]
+}
