@@ -90,16 +90,38 @@ def Row.rank (row : Row) : Nat :=
   rankOf row.kind row.id
 
 /-- Whether a row can be written: a storable kind, a 32-byte identifier, and
-an offset and length below 2^32. -/
+non-overflowing frame bounds (`offset + frameHeaderSize + length < limit`). -/
 def Row.wellFormed (row : Row) : Bool :=
-  storable row.kind && row.id.bytes.length == 32 && decide (row.offset < limit) &&
-    decide (row.length < limit)
+  storable row.kind && row.id.bytes.length == 32 &&
+    decide (row.offset + frameHeaderSize + row.length < limit)
 
-/-- Whether an index can be written: a 32-byte pack identifier and
-well-formed rows in strictly ascending order. -/
+/-- The pack flag of an index's rows: that of its first row. -/
+def rowsFlag : List Row → Flag
+  | [] => .data
+  | row :: _ => flagOfKind row.kind
+
+/-- Whether rows describe contiguous, non-overflowing frames beginning at
+`expectedOffset`: each row starts at `expectedOffset`, its full frame
+(`row.offset + frameHeaderSize + row.length`) stays strictly below `limit`
+(2^32), and each subsequent row starts immediately where the previous frame
+ends. -/
+def rowsContiguousFrom : Nat → List Row → Bool
+  | _, [] => true
+  | expectedOffset, row :: rest =>
+    decide (row.offset = expectedOffset) &&
+      decide (row.offset + frameHeaderSize + row.length < limit) &&
+      rowsContiguousFrom (row.offset + frameHeaderSize + row.length) rest
+
+/-- Whether an index can be written: a 32-byte pack identifier, at least one
+well-formed row, uniform pack `Flag` across all rows, strictly ascending
+`(kind, id)` order, and contiguous non-overflowing frame bounds starting
+immediately after the 8-byte pack header (`packHeaderSize`). -/
 def Index.wellFormed (index : Index) : Bool :=
-  index.pack.bytes.length == 32 && index.rows.all Row.wellFormed &&
-    decide ((index.rows.map Row.rank).Pairwise (· < ·))
+  index.pack.bytes.length == 32 && !index.rows.isEmpty &&
+    index.rows.all Row.wellFormed &&
+    index.rows.all (fun row => decide (flagOfKind row.kind = rowsFlag index.rows)) &&
+    decide ((index.rows.map Row.rank).Pairwise (· < ·)) &&
+    rowsContiguousFrom packHeaderSize index.rows
 
 /-- The first 8 bytes of every index: `TRNPKIDX`. -/
 def indexMagic : Bytes := [0x54, 0x52, 0x4E, 0x50, 0x4B, 0x49, 0x44, 0x58]
@@ -127,7 +149,9 @@ theorem row?_rowBytes {row : Row} (wf : row.wellFormed = true) (rest : Bytes) :
     row? (rowBytes row ++ rest) = some (row, rest) := by
   obtain ⟨kind, ⟨id⟩, codec, offset, length⟩ := row
   simp only [Row.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at wf
-  obtain ⟨⟨⟨kindOk, idLength⟩, offsetSmall⟩, lengthSmall⟩ := wf
+  obtain ⟨⟨kindOk, idLength⟩, frameSmall⟩ := wf
+  have offsetSmall : offset < limit := by omega
+  have lengthSmall : length < limit := by omega
   have readId := take?_append (codec.byte :: (le32 offset ++ (le32 length ++ rest))) idLength
   have readOffset := take?_append (le32 length ++ rest) (le32_length offset)
   have readLength := take?_append rest (le32_length length)
@@ -142,8 +166,9 @@ def encodeIndex (index : Index) : Bytes :=
 /-- The index a byte string holds. Accepts exactly the bytes `encodeIndex`
 writes for a well-formed index: it reads the pack identifier and the rows,
 then requires that the index is well-formed and that encoding it gives back
-the input byte for byte. A wrong magic, a row cut short, an unknown kind or
-codec byte, and rows out of order are all refused. -/
+the input byte for byte. A wrong magic, an empty index, mixed data/metadata
+rows, a row cut short, an unknown kind or codec byte, rows out of order, and
+non-contiguous or overflowing frame bounds are all refused. -/
 def decodeIndex (bytes : Bytes) : Option Index :=
   ((many row? bytes.length (bytes.drop 40)).map fun rows =>
     Index.mk ⟨(bytes.drop 8).take 32⟩ rows).filter fun index =>
@@ -168,7 +193,7 @@ theorem decodeIndex_eq_some_iff (bytes : Bytes) (index : Index) :
     obtain ⟨⟨id⟩, rows⟩ := index
     have parts := wf
     simp only [Index.wellFormed, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at parts
-    obtain ⟨⟨idLength, each⟩, -⟩ := parts
+    obtain ⟨⟨⟨⟨⟨idLength, -⟩, each⟩, -⟩, -⟩, -⟩ := parts
     have nonempty : ∀ row ∈ rows, rowBytes row ≠ [] := fun row _ => by simp [rowBytes]
     have fuel : rows.length ≤ (encodeIndex ⟨⟨id⟩, rows⟩).length := by
       have := length_le_flatMap rows nonempty
@@ -447,6 +472,31 @@ theorem lookup_only (hash : Hash) {pack : Bytes} {bodies : List Body}
     rw [extract, fetched]
     exact extractFrame_frame (body_wellFormed scanned mem)
 
+/-- The pack flag of `rowsFrom offset bodies` is `flagOf bodies`. -/
+theorem rowsFlag_rowsFrom (offset : Nat) : ∀ bodies : List Body,
+    rowsFlag (rowsFrom offset bodies) = flagOf bodies
+  | [] => rfl
+  | _ :: _ => rfl
+
+/-- `rowsFrom` produces contiguous, non-overflowing frame bounds whenever
+the bodies are well-formed and their concatenated frames fit below `limit`
+starting at `offset`. -/
+theorem rowsContiguousFrom_rowsFrom : ∀ (offset : Nat) (bodies : List Body),
+    (∀ b ∈ bodies, b.wellFormed = true) →
+    offset + (bodies.flatMap frame).length < limit →
+    rowsContiguousFrom offset (rowsFrom offset bodies) = true
+  | _, [], _, _ => rfl
+  | offset, b :: rest, wf, bound => by
+    have bWf := wf b List.mem_cons_self
+    have bLen := frame_length bWf
+    simp only [List.flatMap_cons, List.length_append, bLen] at bound
+    have restBound : (offset + 38 + b.stored.length) + (rest.flatMap frame).length < limit := by
+      omega
+    have fits : offset + 38 + b.stored.length < limit := by omega
+    have tail := rowsContiguousFrom_rowsFrom (offset + 38 + b.stored.length) rest
+      (fun x mem => wf x (List.mem_cons_of_mem _ mem)) restBound
+    simp [rowsFrom, rowsContiguousFrom, frameHeaderSize, fits, tail]
+
 /-- The index of a scanned pack is well-formed, given that the hash writes
 32-byte digests. -/
 theorem indexFor_wellFormed {hash : Hash}
@@ -454,10 +504,15 @@ theorem indexFor_wellFormed {hash : Hash}
     {pack : Bytes} {bodies : List Body} (scanned : scan pack = some bodies) :
     (indexFor hash pack bodies).wellFormed = true := by
   have whole := wellFormed_of_scan scanned
-  simp only [wellFormed, Bool.and_eq_true, decide_eq_true_eq] at whole
+  simp only [wellFormed, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at whole
+  obtain ⟨⟨⟨⟨nonemptyBodies, eachWf⟩, uniformFlag⟩, _⟩, buildSmall⟩ := whole
   have short : pack.length < limit := by
     rw [← build_of_scan scanned]
-    exact whole.2
+    exact buildSmall
+  have nonemptyRows : !(indexFor hash pack bodies).rows.isEmpty = true := by
+    cases bodies with
+    | nil => simp at nonemptyBodies
+    | cons _ _ => rfl
   have rows : ∀ row ∈ (indexFor hash pack bodies).rows, row.wellFormed = true := by
     intro row inRows
     obtain ⟨b, mem, kind, id, -, length, fetched⟩ := (index_describes hash scanned).1 row inRows
@@ -466,10 +521,22 @@ theorem indexFor_wellFormed {hash : Hash}
     have taken := congrArg List.length fetched
     simp only [range, span, List.length_take, List.length_drop, width] at taken
     simp only [Body.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at wf
-    simp only [Row.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, kind, id, length]
-    exact ⟨⟨wf.1, by omega⟩, wf.2⟩
+    simp only [Row.wellFormed, frameHeaderSize, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
+      kind, id, length]
+    exact ⟨wf.1, by omega⟩
+  have uniformRows : ∀ row ∈ (indexFor hash pack bodies).rows,
+      flagOfKind row.kind = rowsFlag (indexFor hash pack bodies).rows := by
+    intro row inRows
+    obtain ⟨b, mem, kind, -⟩ := (index_describes hash scanned).1 row inRows
+    rw [kind, indexFor, rowsFlag_rowsFrom]
+    exact uniformFlag b mem
+  have contiguous : rowsContiguousFrom packHeaderSize (indexFor hash pack bodies).rows = true := by
+    have framesBound : packHeaderSize + (bodies.flatMap frame).length < limit := by
+      simp only [build, List.length_append, header_length] at buildSmall
+      simpa [packHeaderSize] using buildSmall
+    exact rowsContiguousFrom_rowsFrom packHeaderSize bodies eachWf framesBound
   simp only [Index.wellFormed, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq]
-  exact ⟨⟨sized _ _, rows⟩, index_sorted hash scanned⟩
+  exact ⟨⟨⟨⟨⟨sized _ _, nonemptyRows⟩, rows⟩, uniformRows⟩, index_sorted hash scanned⟩, contiguous⟩
 
 /-- A pack's index is read back from its bytes. -/
 theorem decodeIndex_indexOf {hash : Hash}
@@ -573,18 +640,38 @@ theorem verify_ok_iff {hash : Hash} {decompress : Bytes → Option Bytes} {claim
             cases same
             rfl
 
+/-- Every body of an accepted pack decodes to at most `maxDecompressed b.kind`
+bytes and hashes to its identifier under its kind. -/
+theorem verify_bounded {hash : Hash} {decompress : Bytes → Option Bytes} {claimed : Digest}
+    {pack index : Bytes} {bodies : List Body}
+    (accepted : verify hash decompress claimed pack index = .ok bodies) {b : Body}
+    (mem : b ∈ bodies) :
+    ∃ bytes, b.content decompress = some bytes ∧
+      bytes.length ≤ maxDecompressed b.kind ∧ hash b.kind bytes = b.id :=
+  Body.sound_bounded ((verify_ok_iff.mp accepted).2.1 b mem)
+
 /-- Every body of an accepted pack is what its frame says: it decodes, and
 the decoded bytes hash to its identifier under its kind. -/
 theorem verify_sound {hash : Hash} {decompress : Bytes → Option Bytes} {claimed : Digest}
     {pack index : Bytes} {bodies : List Body}
     (accepted : verify hash decompress claimed pack index = .ok bodies) {b : Body}
     (mem : b ∈ bodies) : ∃ bytes, b.content decompress = some bytes ∧ hash b.kind bytes = b.id := by
-  have sound := (verify_ok_iff.mp accepted).2.1 b mem
-  unfold Body.sound at sound
-  split at sound
-  · rename_i bytes decoded
-    exact ⟨bytes, decoded, of_decide_eq_true sound⟩
-  · cases sound
+  obtain ⟨bytes, decoded, -, hashed⟩ := verify_bounded accepted mem
+  exact ⟨bytes, decoded, hashed⟩
+
+/-- A pack containing any body whose decoded length exceeds
+`maxDecompressed b.kind` is refused by `verify` (decompression-bomb
+protection). -/
+theorem verify_refuses_oversized {hash : Hash} {decompress : Bytes → Option Bytes}
+    {claimed : Digest} {pack index : Bytes} {bodies : List Body}
+    (scanned : scan pack = some bodies) {b : Body} (mem : b ∈ bodies) {bytes : Bytes}
+    (decoded : b.content decompress = some bytes)
+    (oversized : maxDecompressed b.kind < bytes.length) :
+    verify hash decompress claimed pack index = .error .wrongBody := by
+  have bad : b.sound hash decompress = false := Body.sound_oversized_false decoded oversized
+  have notAll : bodies.all (Body.sound hash decompress) = false :=
+    List.all_eq_false.mpr ⟨b, mem, by simp [bad]⟩
+  simp [verify, scanned, notAll]
 
 /-- Under a collision-free hash, a body of an accepted pack that is listed
 under an object's identifier is that object: its kind is the object's kind

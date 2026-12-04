@@ -66,6 +66,36 @@ directory whose run holds the entry. Those are consequences
 (`Read.entry_shows`, `Read.row_run_in_table`, `Read.row_parent_in_table`),
 not further checks.
 
+## Mount-consumer root guard
+
+`validate` and `checks` accept any canonical `Node` at entry 0, including a
+lone file or symbolic link. Mount consumers (`terrane-fuse` and
+`Realize.expose`) require a directory root and MUST additionally enforce
+`isDirRoot` (`entry[0].kind = 3`, combined in `checksMount`), rejecting any
+index whose entry 0 is not a directory.
+
+## Implementation requirements
+
+* **Safe `mmap` (`fs-verity` or sealed `memfd`)**: treating an `mmap`
+  region as an immutable byte slice after validation requires the backing
+  file to be immutable; otherwise concurrent truncation or writes cause
+  `SIGBUS` or TOCTOU corruption (undefined behavior in Rust). An
+  implementation MUST either map a sealed cache file protected by kernel
+  `fs-verity` (`FS_IOC_ENABLE_VERITY`) or read the index into a `memfd`
+  sealed with `F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`
+  (or a private owned heap buffer) before running `checks` and serving from
+  it.
+* **Explicit heap DFS stack**: check 5 (`walkBelow`) traverses the tree
+  depth first and can reach depth `count - 1`. Implementations MUST use an
+  explicit heap-allocated work stack rather than call-stack recursion so
+  deeply nested valid or hostile indexes cannot overflow the thread stack.
+* **Checked arithmetic**: every offset, size, run-bound, and alignment
+  computation (`40 + 104 * count`, `arenaOffset + arenaLength`,
+  `nameOffset + nameLength`, `targetOffset + size`, `first + count`,
+  `next + count`, and 8-byte padding) MUST use checked overflow-safe
+  unsigned arithmetic (`checked_mul` / `checked_add`) so native fixed-width
+  integers cannot wrap and disagree with the model's `Nat` arithmetic.
+
 ## Theorems
 
 * `bytesExact_iff`: check 4 with check 3 holds exactly when the buffer is
@@ -75,6 +105,8 @@ not further checks.
   tree.
 * `checks_iff`: `checks` accepts a buffer exactly when `validate` does.
 * `checks_valid`: a buffer that passes `checks` has a valid index.
+* `isDirRoot_iff`, `checksMount_valid`: `isDirRoot` and `checksMount`
+  enforce that entry 0 is a directory (`kind = 3`).
 -/
 
 namespace Terrane.Format.Index
@@ -192,6 +224,13 @@ def Row.isDir (entry : Row) : Bool :=
   | .dir _ _ _ => true
   | _ => false
 
+/-- Whether entry 0 is a directory (`kind = 3`). Mount consumers
+(`terrane-fuse` and `Realize.expose`) reject any index for which this is
+false. -/
+def isDirRoot : List Row → Bool
+  | root :: _ => root.isDir
+  | [] => false
+
 /-- The checks on one directory entry's run. `self` is the entry's position
 and `first`, `count`, `links` its fields: the run lies inside the table,
 every entry of it names `self` as its parent and has a valid name, the names
@@ -244,6 +283,13 @@ def checks (bytes : Bytes) : Bool :=
   match decode bytes with
   | none => false
   | some table => bytesExact bytes table && laidOut table && sealedAgree table
+
+/-- The direct checks plus the mount-consumer root guard: entry 0 must be
+a directory (`kind = 3`). -/
+def checksMount (bytes : Bytes) : Bool :=
+  match decode bytes with
+  | none => false
+  | some table => bytesExact bytes table && laidOut table && sealedAgree table && isDirRoot table
 
 /-- Every entry of a run names the run's directory as its parent. -/
 theorem parent_run (sealing : ContentRef → Digest) (parent : Nat) :
@@ -578,5 +624,36 @@ theorem checks_valid {bytes : Bytes} (passed : checks bytes = true) :
     ∃ index, validate bytes = some index ∧ Valid index ∧ index.bytes = bytes := by
   obtain ⟨index, accepted⟩ := Option.isSome_iff_exists.mp ((checks_iff bytes).mp passed)
   exact ⟨index, accepted, validate_valid accepted⟩
+
+/-- For a valid index, entry 0 is a directory (`kind = 3`) if and only if
+the index's tree root is a directory. -/
+theorem isDirRoot_iff {index : Index} (valid : Valid index) :
+    isDirRoot index.table = true ↔ ∃ entries, index.tree = .dir entries := by
+  rw [valid.table]
+  cases index.tree with
+  | file executable size content => simp [flatten, isDirRoot, row, Row.isDir]
+  | symlink target => simp [flatten, isDirRoot, row, Row.isDir]
+  | dir entries => simp [flatten, isDirRoot, row, Row.isDir]
+
+/-- A buffer that passes `checksMount` has a valid index whose root is a
+directory (`entry[0].kind = 3`). -/
+theorem checksMount_valid {bytes : Bytes} (passed : checksMount bytes = true) :
+    ∃ index, validate bytes = some index ∧ Valid index ∧ index.bytes = bytes ∧
+      ∃ entries, index.tree = .dir entries := by
+  unfold checksMount at passed
+  cases decoded : decode bytes with
+  | none => simp [decoded] at passed
+  | some table =>
+    simp only [decoded, Bool.and_eq_true] at passed
+    have base : checks bytes = true := by
+      simp [checks, decoded, passed.1.1.1, passed.1.1.2, passed.1.2]
+    obtain ⟨index, accepted, valid, sameBytes⟩ := checks_valid base
+    have sameTable : index.table = table := by
+      have h := valid.decoded
+      rw [sameBytes, decoded] at h
+      exact (Option.some.inj h).symm
+    have dirRoot : ∃ entries, index.tree = .dir entries :=
+      (isDirRoot_iff valid).mp (sameTable ▸ passed.2)
+    exact ⟨index, accepted, valid, sameBytes, dirRoot⟩
 
 end Terrane.Format.Index

@@ -45,19 +45,25 @@ tie it to `Refs.check`.
 
 ## The commands
 
+* `init`: run the startup conditional-write probe (`PROBE/<nonce>`) and
+  create the `STORE` record (`StoreRecord`).
 * `commit`: import a directory, publish its objects, advance the branch.
-* `fork`: read the source ref and create the new ref at the commit read.
-  Two requests, no `has`, nothing uploaded. The commit was read from a ref
-  inside the session, which is all the evidence the swap needs
-  (`Collect.fork_allowed`); a ref retains a value it abandons for the
-  collector's whole delay, so the fork is safe even when the source ref is
-  moved or deleted between the read and the swap.
+* `fork`: read the source ref and the target ref (to discover any prior
+  deleted record's `seq`), then create the new ref at the commit read.
+  No `has`, nothing uploaded. The commit was read from a ref inside the
+  session, which is all the evidence the swap needs (`Collect.fork_allowed`);
+  a ref retains a value it abandons for the collector's whole delay, so the
+  fork is safe even when the source ref is moved or deleted between the read
+  and the swap.
 * `merge`: when the other commit is already an ancestor, nothing; when the
   branch's head is an ancestor of it, a bare swap to it; otherwise publish a
   merge commit.
 * `fold`: always a merge commit with parents target head, fork head.
 * `tag`: create a tag at an existing commit, once.
 * `delete`: swap a branch or job ref to the deleted record.
+* `fence`: read a branch or job ref and swap it to the same target with
+  `epoch := old.epoch + 1` and `descends := true`, permanently fencing out
+  writers whose tokens carry an older epoch caveat (`fenceWrite`).
 * `retain`: publish a cache's swept tree as a commit with no parents and
   swap the cache's ref to it without claiming descent.
 * `restore` (`restore`): give a copied bucket its own identity. It is the
@@ -69,6 +75,14 @@ tie it to `Refs.check`.
 * The collector's cycle (`cycle`): mark, tombstone, wait, mark again, then
   delete or restore every pack it tombstoned.
 
+## Direct vs gateway transport
+
+Direct clients (`Transport.direct`: `file://`, `s3://`, `gs://`) send every
+effect in the procedure, including `.putIndex` and `.writeLog`. Gateway
+clients (`Transport.gateway`: `https://`) strip `.putIndex` and `.writeLog`
+via `forTransport`, because `terraned` derives `.idx` server-side on
+`PUT /packs/<id>` and appends the ref log entry on `PUT /refs/<name>`.
+
 Theorems:
 
 * `procedure_after_swap`, `procedure_swap_once`: a procedure has at most one
@@ -77,7 +91,12 @@ Theorems:
 * `procedure_no_upload_after_swap`: nothing is uploaded after the swap.
 * `procedure_reads_before_has`: no ref is read after the first `has`.
 * `procedure_uploads_asked`: every uploaded object was in the `has` batch.
-* `fork_effects`: fork is one read, the swap, and the log entry.
+* `fork_effects`: fork reads source and target refs, swaps, and writes log.
+* `fence_effects`, `init_effects`: exact effect lists for `fence` and `init`.
+* `forTransport_preserves_order`, `forTransport_swap_once`,
+  `forTransport_no_upload_after_swap`, `forTransport_uploaded`: stripping
+  server-derived effects for gateway transport preserves order, single-swap,
+  upload-before-swap, and uploaded members.
 * `push_transfers`, `pull_transfers`: the objects uploaded are exactly those
   reachable from the commit that the destination lacks.
 * `commit_publishes`, `push_publishes`: the requests a commit or a push
@@ -93,11 +112,11 @@ Theorems:
 * `retain_plan`: a retention commit never claims descent.
 * `fork_collect`: the fork procedure is two allowed steps of the collector
   protocol.
-* `Effect.keys_domain`, `Effect.keys_class`: an effect touches only keys of
-  the command's domain, each with the request its key class permits.
+* `Effect.keys_domain`, `Effect.keys_class`: a domain effect touches only
+  keys of the command's domain, each with the request its key class permits.
 * `restore_keys`: a restore touches no key of any domain.
-* `write_accepted`, `write_stale`: the swap is accepted when the ref holds
-  the record read and refused as a conflict when it does not.
+* `write_accepted`, `write_stale`, `fenceWrite_accepted`, `fenceWrite_epoch`:
+  ref swaps and epoch-bumping fence swaps satisfy `Refs.check`.
 * `cycle_order`, `cycle_settles`: the collector deletes only packs it
   tombstoned before the wait and the second mark, and leaves no pack of its
   own tombstoned.
@@ -119,6 +138,12 @@ inductive Site where
 
 /-- One step of a procedure. -/
 inductive Effect (α : Type) where
+  /-- Run the conditional-write startup probe (`Store.probe`) on a fresh
+  per-invocation `PROBE/<nonce>` key. -/
+  | probe (site : Site)
+  /-- Create the store descriptor (`STORE`) with a fresh 16-byte UUID if
+  absent. -/
+  | createStore (site : Site)
   /-- Local work, no request: chunk the files, encode manifests and nodes.
   The objects are then held in memory or in the host cache. -/
   | prepare (objects : List α)
@@ -200,6 +225,10 @@ def Effect.toPublish (site : Site) : Effect α → Option (Publish.Effect α Nam
 
 /-- A step of the first phase. -/
 inductive Prep (α : Type) where
+  /-- `Effect.probe`. -/
+  | probe (site : Site)
+  /-- `Effect.createStore`. -/
+  | createStore (site : Site)
   /-- `Effect.prepare`. -/
   | prepare (objects : List α)
   /-- `Effect.readRef`. -/
@@ -212,6 +241,8 @@ inductive Prep (α : Type) where
 
 /-- A first-phase step as an effect. -/
 def Prep.effect : Prep α → Effect α
+  | .probe site => .probe site
+  | .createStore site => .createStore site
   | .prepare objects => .prepare objects
   | .readRef site ref => .readRef site ref
   | .fetch site objects => .fetch site objects
@@ -450,6 +481,8 @@ variable [DecidableEq α]
 
 /-- A mutating command, with what the client computed for it. -/
 inductive Command (α : Type) where
+  /-- `init`: run the conditional-write startup probe and create `STORE`. -/
+  | init
   /-- `commit DIR`: advance `ref` to the commit `new`, built from the
   directory on top of the ref's head. `objects` are the commit and every
   object of its tree. -/
@@ -467,6 +500,9 @@ inductive Command (α : Type) where
   | tag (name : Name) (commit : α)
   /-- `delete REF`. -/
   | delete (ref : Name)
+  /-- `fence [--ref REF]`: bump the ref's fencing epoch by one while keeping
+  its target unchanged. -/
+  | fence (ref : Name)
   /-- `retain CACHE`: replace the cache ref's head by the retention commit
   `new`, a commit with no parents whose tree is the swept tree
   (`Terrane.Cache.Retention`). `objects` are that commit and every object
@@ -527,6 +563,9 @@ def transfer (w : World α) (origin site : Site) (present : α → Bool) (ref : 
 
 /-- The steps of a command, or why it is not started. -/
 def plan (w : World α) : Command α → Except Refusal (Steps α)
+  | .init =>
+    .ok { before := [.probe .home, .createStore .home], site := .home, asked := [], origin := none,
+          packs := [], swap := none }
   | .commit ref new objects =>
     if ref.space = .tags then .error .tagFixed
     else
@@ -540,8 +579,8 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
       | some c =>
         if (w.refs new).isSome then .error .exists
         else
-          .ok { before := [.readRef .home source], site := .home, asked := [], origin := none,
-                packs := [], swap := some (new, none, some c, false) }
+          .ok { before := [.readRef .home source, .readRef .home new], site := .home, asked := [],
+                origin := none, packs := [], swap := some (new, none, some c, false) }
   | .merge ref theirs merged objects =>
     if ref.space = .tags then .error .tagFixed
     else
@@ -583,6 +622,14 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
       | some c =>
         .ok { before := [.readRef .home ref], site := .home, asked := [], origin := none,
               packs := [], swap := some (ref, some c, none, false) }
+  | .fence ref =>
+    if ref.space = .tags then .error .tagFixed
+    else
+      match w.refs ref with
+      | none => .error .notFound
+      | some head =>
+        .ok { before := [.readRef .home ref], site := .home, asked := [], origin := none,
+              packs := [], swap := some (ref, some head, some head, true) }
   | .retain ref new objects =>
     if ref.space = .tags then .error .tagFixed
     else
@@ -688,6 +735,10 @@ theorem procedure_uploads_asked (h : procedure w command = .ok effects) :
   obtain ⟨s, planned, rfl⟩ := procedure_steps h
   have covered : ∀ o ∈ s.packs.flatten, o ∈ s.asked := by
     cases command with
+    | init =>
+      simp only [plan, Except.ok.injEq] at planned
+      subst planned
+      simp
     | commit ref new objects =>
       simp only [plan] at planned
       split at planned
@@ -727,6 +778,12 @@ theorem procedure_uploads_asked (h : procedure w command = .ok effects) :
       all_goals first
         | (simp at planned; done)
         | (simp only [Except.ok.injEq] at planned; subst planned; simp)
+    | fence ref =>
+      simp only [plan] at planned
+      repeat' split at planned
+      all_goals first
+        | (simp at planned; done)
+        | (simp only [Except.ok.injEq] at planned; subst planned; simp)
     | retain ref new objects =>
       simp only [plan] at planned
       repeat' split at planned
@@ -758,19 +815,124 @@ theorem procedure_uploads_asked (h : procedure w command = .ok effects) :
   simp only [Steps.effects, Steps.rest, Steps.ask, nonempty, List.flatMap_append, List.mem_append]
   exact .inr (.inl (.inl (.inl (by simpa [Effect.asked] using inAsked))))
 
-/-! ## Fork -/
+/-! ## Fork, fence, and init -/
 
-/-- Fork reads the source ref, creates the new ref at the commit read, and
-writes the log entry. It asks nothing and uploads nothing: the read is the
+/-- Fork reads the source ref and the target ref (to discover any prior
+deleted record's `seq`), creates the new ref at the commit read, and writes
+the log entry. It asks nothing and uploads nothing: the source read is the
 session's evidence for the commit (`Collect.fork_allowed`), and the swap
 must land within the commit window of the read. -/
 theorem fork_effects {new source : Name} {c : α} (branch : new.space ≠ .tags)
     (found : w.refs source = some c) (free : w.refs new = none) :
     procedure w (.fork new source) =
-      .ok [.readRef .home source, .swapRef .home new none (some c) false,
-           .writeLog .home new] := by
+      .ok [.readRef .home source, .readRef .home new,
+           .swapRef .home new none (some c) false, .writeLog .home new] := by
   simp [procedure, plan, branch, found, free, Except.map, Steps.effects, Steps.rest, Steps.ask,
     Steps.copy, Steps.finish, uploads, Prep.effect]
+
+/-- Fence reads the ref, swaps it back to the same target with `descends := true`
+(bumping `epoch` via `fenceWrite`), and writes the log entry. -/
+theorem fence_effects {ref : Name} {head : α} (branch : ref.space ≠ .tags)
+    (found : w.refs ref = some head) :
+    procedure w (.fence ref) =
+      .ok [.readRef .home ref, .swapRef .home ref (some head) (some head) true,
+           .writeLog .home ref] := by
+  simp [procedure, plan, branch, found, Except.map, Steps.effects, Steps.rest, Steps.ask,
+    Steps.copy, Steps.finish, uploads, Prep.effect]
+
+/-- Init runs the conditional-write startup probe and creates `STORE`. -/
+theorem init_effects :
+    procedure w .init = .ok [.probe .home, .createStore .home] := by
+  simp [procedure, plan, Except.map, Steps.effects, Steps.rest, Steps.ask, Steps.copy,
+    Steps.finish, uploads, Prep.effect]
+
+/-! ## Direct vs gateway transport -/
+
+/-- How a client communicates with the store. -/
+inductive Transport where
+  /-- Direct object-store access (`file://`, `s3://`, `gs://`): the client
+  uploads pack indexes (`.idx`) and writes ref log entries itself. -/
+  | direct
+  /-- Through `terraned` (`https://`): the gateway derives `.idx` on
+  `PUT /packs/<id>` and appends the ref log entry on `PUT /refs/<name>`, so
+  the client sends neither. -/
+  | gateway
+  deriving DecidableEq, Repr
+
+/-- Whether an effect is sent by a client over the gateway transport. -/
+def gatewayEffect : Effect α → Bool
+  | .putIndex _ _ | .writeLog _ _ => false
+  | _ => true
+
+/-- Adapts a procedure's effect list to a transport. Direct clients send every
+effect unchanged; gateway clients strip client-side `putIndex` and `writeLog`
+effects. -/
+def forTransport (transport : Transport) (effects : List (Effect α)) : List (Effect α) :=
+  match transport with
+  | .direct => effects
+  | .gateway => effects.filter gatewayEffect
+
+omit [DecidableEq α] in
+/-- Adapting a procedure to a transport keeps all remaining effects in their
+exact original order. -/
+theorem forTransport_preserves_order (transport : Transport) (effects : List (Effect α)) :
+    (forTransport transport effects).Sublist effects := by
+  cases transport with
+  | direct => exact List.Sublist.refl _
+  | gateway => exact List.filter_sublist
+
+/-- Adapting any valid procedure to any transport swaps a ref at most once. -/
+theorem forTransport_swap_once (transport : Transport) (h : procedure w command = .ok effects) :
+    ((forTransport transport effects).filter (·.isSwap)).length ≤ 1 := by
+  have sub := (forTransport_preserves_order transport effects).filter (·.isSwap)
+  exact Nat.le_trans sub.length_le (procedure_swap_once h)
+
+omit [DecidableEq α] in
+/-- Over the gateway transport, the client never sends `putIndex` or
+`writeLog`. -/
+theorem forTransport_gateway_no_index_or_log (effects : List (Effect α)) :
+    ∀ e ∈ forTransport .gateway effects,
+      (∀ site members, e ≠ .putIndex site members) ∧ (∀ site ref, e ≠ .writeLog site ref) := by
+  intro e mem
+  have keep := (List.mem_filter.mp mem).2
+  cases e <;> simp [gatewayEffect] at keep ⊢
+
+omit [DecidableEq α] in
+/-- Adapting to either transport uploads the exact same pack members. -/
+theorem forTransport_uploaded (transport : Transport) (effects : List (Effect α)) :
+    uploaded (forTransport transport effects) = uploaded effects := by
+  cases transport with
+  | direct => rfl
+  | gateway =>
+    induction effects with
+    | nil => rfl
+    | cons e rest ih =>
+      simp only [forTransport, uploaded, List.filter_cons] at ih ⊢
+      cases e <;> simp [gatewayEffect, Effect.members, ih]
+
+/-- Adapting any valid procedure to any transport uploads nothing after the
+ref swap. -/
+theorem forTransport_no_upload_after_swap (transport : Transport)
+    (h : procedure w command = .ok effects) :
+    ∀ e ∈ (forTransport transport effects).dropWhile (fun e => !e.isSwap),
+      e.isUpload = false := by
+  cases transport with
+  | direct => exact procedure_no_upload_after_swap h
+  | gateway =>
+    obtain ⟨s, _, rfl⟩ := procedure_steps h
+    have front : ∀ e ∈ (s.before.map Prep.effect ++ (s.ask ++ s.copy ++ uploads s.site s.packs)).filter
+        gatewayEffect, (!e.isSwap) = true := by
+      intro e mem
+      simp [(Steps.mem_front (List.mem_filter.mp mem).1).1]
+    rw [forTransport, s.effects_split, List.filter_append, dropWhile_skip front]
+    unfold Steps.finish
+    split
+    · intro e mem
+      simp only [List.filter_cons, List.filter_nil, gatewayEffect, ↓reduceIte, Bool.false_eq_true,
+        List.dropWhile_cons, Effect.isSwap, Bool.not_true, List.mem_singleton] at mem
+      subst mem
+      rfl
+    · simp
 
 /-! ## Push and pull -/
 
@@ -906,24 +1068,30 @@ theorem fold_plan {source target : Name} {onto fork merged : α} {objects : List
 
 /-- What the client owes for the commit it built: a commit made on a head,
 a merge commit, and a fold's commit each have that head as a parent, so the
-head is an ancestor. A retention commit has no parents and owes nothing;
-the other commands build no commit. -/
+head is an ancestor; a fence keeps the same head, which is an ancestor of
+itself. A retention commit has no parents and owes nothing; the other
+commands build no commit. -/
 def Command.Built (w : World α) : Command α → Prop
   | .commit ref new _ => ∀ old, w.refs ref = some old → w.ancestor old new = true
   | .merge ref _ merged _ => ∀ old, w.refs ref = some old → w.ancestor old merged = true
   | .fold _ target merged _ => ∀ old, w.refs target = some old → w.ancestor old merged = true
+  | .fence ref => ∀ old, w.refs ref = some old → w.ancestor old old = true
   | _ => True
 
 /-- A swap that claims descent replaces a commit by a commit the old one is
 an ancestor of. The claim is made only where the procedure checked ancestry
-(a fast-forward merge, a push, a pull) or the client built the new commit on
-the old head. A creation, a delete, and a retention commit never claim it,
-so the head they replace is retained. -/
+(a fast-forward merge, a push, a pull), kept the head unchanged (a fence),
+or the client built the new commit on the old head. A creation, a delete,
+and a retention commit never claim it, so the head they replace is retained. -/
 theorem plan_descends {s : Steps α} {ref : Name} {expect new : Option α}
     (built : command.Built w) (planned : plan w command = .ok s)
     (swaps : s.swap = some (ref, expect, new, true)) :
     ∃ old head, expect = some old ∧ new = some head ∧ w.ancestor old head = true := by
   cases command with
+  | init =>
+    simp only [plan, Except.ok.injEq] at planned
+    subst planned
+    simp at swaps
   | commit target commit objects =>
     simp only [plan] at planned
     split at planned
@@ -989,6 +1157,18 @@ theorem plan_descends {s : Steps α} {ref : Name} {expect new : Option α}
     all_goals first
       | (simp at planned; done)
       | (simp only [Except.ok.injEq] at planned; subst planned; simp at swaps)
+  | fence target =>
+    simp only [plan] at planned
+    split at planned
+    · simp at planned
+    · split at planned
+      · simp at planned
+      · next head found =>
+        simp only [Except.ok.injEq] at planned
+        subst planned
+        simp only [Option.some.injEq, Prod.mk.injEq] at swaps
+        obtain ⟨_, rfl, rfl, _⟩ := swaps
+        exact ⟨head, head, rfl, rfl, built head found⟩
   | retain target commit objects =>
     simp only [plan] at planned
     repeat' split at planned
@@ -1063,35 +1243,37 @@ theorem fork_collect {new source : Name} {c : α} {tm : Collect.Timing} {g : Sto
       Collect.Allowed tm g state (.read writer source c) ∧
       Collect.Allowed tm g (Collect.apply tm state (.read writer source c))
         (.commit writer new none c false) :=
-  ⟨_, fork_effects branch found free, by simp [Effect.event, found], held,
+  ⟨_, fork_effects branch found free, by simp [Effect.event, found, free], held,
     Collect.fork_allowed fresh unused⟩
 
 end Fork
 
 /-! ## Keys -/
 
-/-- The store keys an effect reads or writes, in the store its site names.
-`domain` is the disclosure domain of the command, `packId` the identifier of
-the pack with given members (`Format.Pack.close`), and `seq` the `seq` of
-the record the swap of a ref stored. Local work touches no key; a `has` is
-answered from indexes and a `fetch` reads packs by range, and which packs
-those are is the store's affair, not the procedure's. -/
-def Effect.keys (domain : Domains.Domain) (packId : List α → Digest) (seq : Name → Nat) :
+/-- The store keys a domain effect reads or writes, in the store its site
+names. `domain` is the disclosure domain of the command, `packId` the
+identifier of the pack with given members (`Format.Pack.close`), `packNonce`
+the 16-byte per-upload nonce of that pack, and `seq` the `seq` of the record
+the swap of a ref stored. Local work and store-level init steps touch no
+domain key; a `has` is answered from indexes and a `fetch` reads packs by
+range, and which packs those are is the store's affair, not the procedure's. -/
+def Effect.keys (domain : Domains.Domain) (packId : List α → Digest)
+    (packNonce : List α → Bytes) (seq : Name → Nat) :
     Effect α → List Format.Keys.Key
   | .readRef _ ref => [.ref domain ref]
-  | .putPack _ members => [.pack domain (packId members)]
-  | .putIndex _ members => [.index domain (packId members)]
+  | .putPack _ members => [.pack domain (packId members) (packNonce members)]
+  | .putIndex _ members => [.index domain (packId members) (packNonce members)]
   | .swapRef _ ref _ _ _ => [.ref domain ref]
   | .writeLog _ ref => [.log domain ref (seq ref)]
   | _ => []
 
 omit [DecidableEq α] in
-/-- Every key a procedure's effect names lies under the command's domain. A
-command never touches the store record, the collector's lease, a tombstone,
-or a key of another domain. -/
+/-- Every key a procedure's domain effect names lies under the command's
+domain. A domain effect never touches the store record, the collector's
+lease, a tombstone, or a key of another domain. -/
 theorem Effect.keys_domain (domain : Domains.Domain) (packId : List α → Digest)
-    (seq : Name → Nat) (effect : Effect α) :
-    ∀ key ∈ effect.keys domain packId seq, key.domain? = some domain := by
+    (packNonce : List α → Bytes) (seq : Name → Nat) (effect : Effect α) :
+    ∀ key ∈ effect.keys domain packId packNonce seq, key.domain? = some domain := by
   cases effect <;> simp [Effect.keys, Format.Keys.Key.domain?]
 
 omit [DecidableEq α] in
@@ -1099,47 +1281,91 @@ omit [DecidableEq α] in
 indexes, and log entries are created once and never changed; a ref is read
 and swapped. -/
 theorem Effect.keys_class (domain : Domains.Domain) (packId : List α → Digest)
-    (seq : Name → Nat) (effect : Effect α) :
-    ∀ key ∈ effect.keys domain packId seq,
+    (packNonce : List α → Bytes) (seq : Name → Nat) (effect : Effect α) :
+    ∀ key ∈ effect.keys domain packId packNonce seq,
       key.keyClass = some (if effect.isUpload || effect.isLog then .immutable else .swap) := by
   cases effect <;>
     simp [Effect.keys, Format.Keys.Key.keyClass, Effect.isUpload, Effect.isLog]
 
-/-! ## Restore -/
+/-! ## Store-level init and restore -/
 
 /-- The requests of `terrane restore`, after it has read `STORE` (entity tag
-`tag`) and listed every tombstone: `Format.Records.restore`. It swaps the
-store record to one with a fresh UUID, deletes the collector's lease, and
-deletes every tombstone, in that order. -/
+`tag`) and listed every tombstone `(domain, packId, nonce)`:
+`Format.Records.restore`. It swaps the store record to one with a fresh UUID,
+deletes the collector's lease, and deletes every tombstone, in that order. -/
 def restore (fresh : Format.Records.StoreRecord) (tag : Nat)
-    (tombstones : List (Domains.Domain × Digest)) :
+    (tombstones : List (Domains.Domain × Digest × Bytes)) :
     List (Store.Request Format.Keys.Key Bytes) :=
   Format.Records.restore fresh tag tombstones
 
 /-- A restore addresses no key of any domain: no ref, log entry, pack, or
-index. It is the one procedure that works outside the domains, and no
-command's effect works there (`Effect.keys_domain`). -/
+index. It works outside the domains, and no domain effect works there
+(`Effect.keys_domain`). -/
 theorem restore_keys (fresh : Format.Records.StoreRecord) (tag : Nat)
-    (tombstones : List (Domains.Domain × Digest)) :
+    (tombstones : List (Domains.Domain × Digest × Bytes)) :
     ∀ request ∈ restore fresh tag tombstones, request.key.domain? = none := by
   intro request mem
   simp only [restore, Format.Records.restore, Format.Records.tombstoneKeys, List.mem_cons,
     List.mem_map] at mem
   rcases mem with rfl | ⟨key, rfl | ⟨entry, _, rfl⟩, rfl⟩ <;> rfl
 
+/-- Runs `terrane init` against a bucket: executes the conditional-write
+startup probe on `PROBE/<probeNonce>` with two distinct byte payloads, and
+only if the probe passes creates `STORE` with the encoded `fresh` store
+record. -/
+def initStore (bucket : Format.Records.Bucket) (probeNonce : Bytes)
+    (fresh : Format.Records.StoreRecord) :
+    Except Cli.Failure Format.Records.Bucket :=
+  let (passed, afterProbe) :=
+    Store.probe Store.Bucket.apply bucket (.probe probeNonce) [0x01] [0x02]
+  if !passed then .error .unavailable
+  else
+    match afterProbe.apply (.create .store (Format.Records.encodeStore fresh)) with
+    | (.created _, next) => .ok next
+    | _ => .error .refused
+
+/-- The non-domain keys touched by `initStore` (`PROBE/<nonce>` and `STORE`)
+lie outside every disclosure domain. -/
+theorem init_keys_outside_domains (probeNonce : Bytes) :
+    (Format.Keys.Key.probe probeNonce).domain? = none ∧
+      Format.Keys.Key.store.domain? = none :=
+  ⟨rfl, rfl⟩
+
 /-! ## The swap as a record write -/
 
 /-- The compare-and-swap of a `swapRef` effect: expect the record read, and
 store the next `seq`, the same epoch, and the retained commits `Refs`
-prescribes. An administrator's epoch bump is the one write that stores a
-higher epoch. `fence` is the epoch of the token's epoch caveat for this
-ref, when it has one; `descends` is the effect's own claim; `now` is the
-store's time, which the gateway supplies. -/
+prescribes. An administrator's epoch bump (`fenceWrite`) is the one write
+that stores a higher epoch. `fence` is the epoch of the token's epoch caveat
+for this ref, when it has one; `descends` is the effect's own claim; `now`
+is the store's time, which the gateway supplies. -/
 def write (delay : Nat) (name : Name) (read : Option Refs.Record) (target : Refs.Target)
     (fence : Option Nat) (descends : Bool) (now : Nat) : Refs.Write :=
   let draft : Refs.Write :=
     ⟨name, read, ⟨target, Refs.seqOf read + 1, Refs.epochOf read, []⟩, fence, descends, now⟩
   { draft with new := { draft.new with retired := Refs.retiredAfter delay read draft } }
+
+/-- The compare-and-swap of a `fence` command: expect the record read, keep its
+target, advance `seq` by one, bump `epoch` by one, and claim descent (the
+target does not change, so no commit is retired). -/
+def fenceWrite (delay : Nat) (name : Name) (read : Refs.Record) (now : Nat) : Refs.Write :=
+  let draft : Refs.Write :=
+    ⟨name, some read, ⟨read.target, read.seq + 1, read.epoch + 1, []⟩, none, true, now⟩
+  { draft with new := { draft.new with retired := Refs.retiredAfter delay (some read) draft } }
+
+/-- A fence write raises the ref's epoch by exactly one. -/
+theorem fenceWrite_epoch (delay : Nat) (name : Name) (read : Refs.Record) (now : Nat) :
+    (fenceWrite delay name read now).new.epoch = read.epoch + 1 :=
+  rfl
+
+/-- A fence write is accepted when the ref is a valid non-tag ref holding the
+record read. -/
+theorem fenceWrite_accepted {delay : Nat} {name : Name} {read : Refs.Record} {now : Nat}
+    (valid : name.valid = true) (mutable : name.space ≠ .tags) :
+    Refs.check delay (some read) (fenceWrite delay name read now) = .written := by
+  refine Refs.check_written.mpr ⟨valid, fun _ h => by simp [fenceWrite] at h, rfl, ?_, ?_⟩
+  · simp [fenceWrite, Refs.allowed, mutable]
+  · simp [fenceWrite, Refs.retiredAfter]
 
 /-- The swap is accepted when the ref still holds the record read, the name
 is valid, the token is not fenced out, a ref is not created deleted, and an

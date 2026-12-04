@@ -25,8 +25,9 @@ BODY:    {"kind": "chunk" | "manifest" | "node" | "commit", "id": D,
          or, to store bytes raw under their own identifier,
          {"kind": ..., "hex": HEX} or {"kind": ..., "text": STRING}
 DOMAIN:  "public" | {"private": NAME}
-KEY:     {"type": "store" | "probe" | "lease"}
-       | {"type": "pack" | "index" | "tombstone", "domain": DOMAIN, "id": D}
+KEY:     {"type": "store" | "lease"}
+       | {"type": "probe", "nonce": HEX}
+       | {"type": "pack" | "index" | "tombstone", "domain": DOMAIN, "id": D, "nonce": HEX}
        | {"type": "ref", "domain": DOMAIN, "name": STRING}
        | {"type": "log", "domain": DOMAIN, "name": STRING, "seq": N}
 LEASE:   {"store": HEX, "holder": STRING, "epoch": N, "expiry": N}
@@ -49,9 +50,12 @@ open Reference.Tree (digestToJson digestFromJson nameToJson nameFromJson)
 
 namespace Reference.Packs
 
-/-- Bytes that are ASCII, as a string. -/
+/-- UTF-8 bytes as a string, falling back to Latin-1 byte mapping only on
+invalid UTF-8 sequences. -/
 def ascii (bytes : Bytes) : String :=
-  String.ofList (bytes.map fun b => Char.ofNat b.toNat)
+  match String.fromUTF8? ⟨bytes.toArray⟩ with
+  | some s => s
+  | none => String.ofList (bytes.map fun b => Char.ofNat b.toNat)
 
 /-- A field that may be absent or `null`. -/
 def optional (j : Json) (key : String) : Option Json :=
@@ -248,27 +252,32 @@ def refNameFromJson (j : Json) : Except String Refs.Name := do
 def keyFromJson (j : Json) : Except String Keys.Key := do
   let domain := do domainFromJson (← j.getObjVal? "domain")
   let id := do digestFromJson (← j.getObjVal? "id")
+  let nonce := do unhex (← j.getObjValAs? String "nonce")
   let name := do refNameFromJson (← j.getObjVal? "name")
   match ← j.getObjValAs? String "type" with
   | "store" => return .store
-  | "probe" => return .probe
+  | "probe" => return .probe (← nonce)
   | "lease" => return .lease
-  | "pack" => return .pack (← domain) (← id)
-  | "index" => return .index (← domain) (← id)
-  | "tombstone" => return .tombstone (← domain) (← id)
+  | "pack" => return .pack (← domain) (← id) (← nonce)
+  | "index" => return .index (← domain) (← id) (← nonce)
+  | "tombstone" => return .tombstone (← domain) (← id) (← nonce)
   | "ref" => return .ref (← domain) (← name)
   | "log" => return .log (← domain) (← name) (← j.getObjValAs? Nat "seq")
   | other => throw s!"unknown key type: {other}"
 
 def keyToJson : Keys.Key → Json
   | .store => Json.mkObj [("type", "store")]
-  | .probe => Json.mkObj [("type", "probe")]
+  | .probe nonce => Json.mkObj [("type", "probe"), ("nonce", hex nonce)]
   | .lease => Json.mkObj [("type", "lease")]
-  | .pack d id => Json.mkObj [("type", "pack"), ("domain", domainToJson d), ("id", digestToJson id)]
-  | .index d id =>
-    Json.mkObj [("type", "index"), ("domain", domainToJson d), ("id", digestToJson id)]
-  | .tombstone d id =>
-    Json.mkObj [("type", "tombstone"), ("domain", domainToJson d), ("id", digestToJson id)]
+  | .pack d id nonce =>
+    Json.mkObj [("type", "pack"), ("domain", domainToJson d), ("id", digestToJson id),
+      ("nonce", hex nonce)]
+  | .index d id nonce =>
+    Json.mkObj [("type", "index"), ("domain", domainToJson d), ("id", digestToJson id),
+      ("nonce", hex nonce)]
+  | .tombstone d id nonce =>
+    Json.mkObj [("type", "tombstone"), ("domain", domainToJson d), ("id", digestToJson id),
+      ("nonce", hex nonce)]
   | .ref d name =>
     Json.mkObj [("type", "ref"), ("domain", domainToJson d), ("name", ascii name.render)]
   | .log d name seq =>
@@ -281,16 +290,25 @@ def classToJson : Option Store.KeyClass → Json
   | some .tombstone => "tombstone"
   | none => Json.null
 
-/-- The prefix a listing description names. -/
-def prefixFromJson (j : Json) : Except String Bytes :=
+/-- The prefix a listing description names, paired with whether the listing
+excludes keys whose remainder after the prefix contains `/` (true for `"logs"`,
+matching `Keys.list_logs` with delimiter `/`). -/
+def prefixFromJson (j : Json) : Except String (Bytes × Bool) :=
   match j with
-  | .str "trash" => pure Keys.trashPrefix
+  | .str "trash" => pure (Keys.trashPrefix, false)
   | _ =>
-    match j.getObjVal? "domain", j.getObjVal? "refs", j.getObjVal? "packs" with
-    | .ok d, _, _ => Keys.domainPrefix <$> domainFromJson d
-    | _, .ok d, _ => Keys.refsPrefix <$> domainFromJson d
-    | _, _, .ok d => Keys.packsPrefix <$> domainFromJson d
-    | _, _, _ => throw "a prefix is \"trash\", {\"domain\": D}, {\"refs\": D}, or {\"packs\": D}"
+    match j.getObjVal? "domain", j.getObjVal? "refs", j.getObjVal? "packs",
+        j.getObjVal? "logs" with
+    | .ok d, _, _, _ => return (Keys.domainPrefix (← domainFromJson d), false)
+    | _, .ok d, _, _ => return (Keys.refsPrefix (← domainFromJson d), false)
+    | _, _, .ok d, _ => return (Keys.packsPrefix (← domainFromJson d), false)
+    | _, _, _, .ok logs => do
+      let d ← domainFromJson (← logs.getObjVal? "domain")
+      let name ← refNameFromJson (← logs.getObjVal? "name")
+      return (Keys.logsPrefix d name, true)
+    | _, _, _, _ =>
+      throw ("a prefix is \"trash\", {\"domain\": D}, {\"refs\": D}, {\"packs\": D}, " ++
+        "or {\"logs\": {\"domain\": D, \"name\": NAME}}")
 
 /-- `keys`: renders a key, parses a key's text, or lists by prefix.
 
@@ -302,13 +320,15 @@ output: {"text": STRING, "class": "immutable" | "swap" | "tombstone" | null}
 input:  {"text": STRING}
 output: {"key": KEY}, or {"key": null} when the text is not a key
 
-input:  {"list": "trash" | {"domain": DOMAIN} | {"refs": DOMAIN} | {"packs": DOMAIN},
+input:  {"list": "trash" | {"domain": DOMAIN} | {"refs": DOMAIN} | {"packs": DOMAIN}
+               | {"logs": {"domain": DOMAIN, "name": STRING}},
          "among": [STRING, ...]}
 output: {"prefix": STRING, "listed": [STRING, ...]}
 ```
 
-`class` is `null` for `PROBE` alone. The third form returns the texts of
-`among` that begin with the prefix, as a LIST by that prefix would. -/
+`class` is `null` for `PROBE/<nonce>` alone. The third form returns the texts
+of `among` that begin with the prefix, as a LIST by that prefix would (with
+delimiter `/` filtering out nested ref subpaths for `"logs"`). -/
 def keys (j : Json) : Except String Json := do
   if let some described := optional j "key" then
     let key ← keyFromJson described
@@ -316,9 +336,12 @@ def keys (j : Json) : Except String Json := do
       return Json.mkObj [("text", ascii (Keys.render key)), ("class", classToJson key.keyClass)]
     else return Json.mkObj [("text", Json.null)]
   if let some described := optional j "list" then
-    let listPrefix ← prefixFromJson described
+    let (listPrefix, noSlashTail) ← prefixFromJson described
     let among ← j.getObjValAs? (List String) "among"
-    let listed := among.filter fun text => listPrefix.isPrefixOf (utf8 text)
+    let listed := among.filter fun text =>
+      let raw := utf8 text
+      listPrefix.isPrefixOf raw &&
+        (!noSlashTail || !(raw.drop listPrefix.length).contains 0x2F)
     return Json.mkObj [("prefix", ascii listPrefix), ("listed", toJson listed)]
   let text ← j.getObjValAs? String "text"
   match Keys.parse (utf8 text) with
@@ -410,7 +433,7 @@ def records (j : Json) : Except String Json := do
       | none => throw "the bucket has no STORE"
     let tombstones := items.filterMap fun (key, _) =>
       match key with
-      | .tombstone domain id => some (domain, id)
+      | .tombstone domain id nonce => some (domain, id, nonce)
       | _ => none
     let requests := Records.restore fresh current.tag tombstones
     let after := Records.run bucket requests

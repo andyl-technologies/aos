@@ -11,6 +11,7 @@
   "accepted",
   "accepted"],
  "reservations": [{"id": 2, "amount": 4}],
+ "quarantined": [],
  "now": 0,
  "ledger": {"resident": 0, "reserved": 4, "pending": 0},
  "leases": [{"released": false, "keys": ["aaa"], "id": 7, "expiry": 10}],

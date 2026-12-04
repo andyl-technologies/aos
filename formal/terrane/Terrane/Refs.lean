@@ -10,8 +10,9 @@ coordination between writers therefore happens here, and it happens through
 one primitive, the object store's compare-and-swap of a whole record.
 
 A ref name is `heads/<path>`, `tags/<path>`, or `jobs/<path>`, where the path
-is one or more valid entry names joined by `/`. Heads are branches, tags are
-permanent names for commits, and job refs hold the progress of tree jobs.
+is one or more valid UTF-8 protocol names (`validUtf8Name`) joined by `/`.
+Heads are branches, tags are permanent names for commits, and job refs hold
+the progress of tree jobs.
 
 A ref's value is a record `{target, seq, epoch}`:
 
@@ -25,10 +26,12 @@ A ref's value is a record `{target, seq, epoch}`:
 * `retired` lists the commits the ref stopped reaching within the last
   `delay` (the collector's wait, 8 hours), each with the time it was
   replaced. A write that moves the ref to a commit that does not descend
-  from the old one, and every delete, puts the old commit there; every write
-  drops the entries that are `delay` old. The collector counts retired
-  commits as roots. This is what makes a fork, which uploads nothing, safe
-  against a concurrent delete or reset of the ref it read.
+  from the old one, and every delete, puts the old commit there (replacing
+  any older entry for the same commit so each commit appears at most once
+  with its latest timestamp); every write drops the entries that are `delay`
+  old. The collector counts retired commits as roots. This is what makes a
+  fork, which uploads nothing, safe against a concurrent delete or reset of
+  the ref it read.
 * `epoch` fences writers. A token may carry a caveat naming a ref and an
   epoch `n`; such a write is accepted only while the record's epoch is `n`.
   The epoch never goes down, so an administrator who raises it cuts off every
@@ -59,8 +62,9 @@ Theorems:
 * `fenced_out`: once the epoch has passed `n`, no write fenced at `n` is
   accepted.
 * `tag_fixed`: a tag's record never changes.
-* `retired_young`: every retired entry is younger than `delay` at the write
-  that stored it, so the list stays short.
+* `retired_young`, `retired_nodup`, `reachable_retired_nodup`: every retired
+  entry is younger than `delay` at the write that stored it, and each commit
+  ID appears at most once, so the list stays short.
 * `replaced_retained`, `delete_retains`, `entry_kept`, `retained_until`,
   `held_stays_root`: a commit a ref stops reaching stays in the record for
   `delay`; only a write marked `descends` replaces a commit without
@@ -90,14 +94,14 @@ structure Name where
   /-- Which kind of ref. -/
   space : Space
   /-- The components after the first. A valid name has at least one, and
-  each is a valid entry name. -/
+  each is a valid UTF-8 protocol name (`validUtf8Name`). -/
   path : List Bytes
   deriving DecidableEq, Repr
 
 /-- Whether a name is well-formed. Every operation refuses a name that is
 not. -/
 def Name.valid (name : Name) : Bool :=
-  !name.path.isEmpty && name.path.all validName
+  !name.path.isEmpty && name.path.all validUtf8Name
 
 /-- The first component of a kind, in ASCII: `heads`, `tags`, `jobs`. -/
 def Space.text : Space → Bytes
@@ -213,6 +217,9 @@ theorem validName_no_slash {name : Bytes} (valid : validName name = true) : 0x2F
     decide_eq_false_iff_not] at valid
   exact valid.1.1.1.2
 
+theorem validUtf8Name_no_slash {name : Bytes} (valid : validUtf8Name name = true) : 0x2F ∉ name :=
+  validName_no_slash (validName_of_validUtf8Name valid)
+
 /-- Parsing the text of a valid name gives the name back, so different valid
 names have different texts. -/
 theorem Name.parse_render {name : Name} (valid : name.valid = true) :
@@ -222,7 +229,7 @@ theorem Name.parse_render {name : Name} (valid : name.valid = true) :
     rcases List.mem_cons.mp mem with rfl | inPath
     · exact name.space.no_slash
     · simp only [Name.valid, Bool.and_eq_true, List.all_eq_true] at valid
-      exact validName_no_slash (valid.2 c inPath)
+      exact validUtf8Name_no_slash (valid.2 c inPath)
   simp [Name.parse, Name.render, split_join (List.cons_ne_nil _ _) free, Space.parse_text, valid]
 
 /-- Whatever parses is valid and is rendered back to the same text, so a
@@ -314,14 +321,18 @@ structure Write where
 /-- The `retired` list a write must store. Nothing for a new name. Otherwise
 the old list without the entries that are `delay` old or older, and in front
 of it the replaced commit with the time of the write, unless the write
-descends from it. A delete never descends, so it always retains. -/
+descends from it. Prepending `(id, w.now)` filters out any older entry for
+the same commit `id`, so each commit appears at most once with its latest
+retirement timestamp. A delete never descends, so it always retains. -/
 def retiredAfter (delay : Nat) (current : Option Record) (w : Write) : List (Digest × Nat) :=
   match current with
   | none => []
   | some old =>
     let kept := old.retired.filter fun entry => decide (w.now < entry.2 + delay)
     match old.target with
-    | .commit id => if w.descends && w.new.target != .deleted then kept else (id, w.now) :: kept
+    | .commit id =>
+      if w.descends && w.new.target != .deleted then kept
+      else (id, w.now) :: kept.filter fun entry => entry.1 != id
     | .deleted => kept
 
 /-- The answer to an attempted write. -/
@@ -547,7 +558,8 @@ theorem retired_young (positive : 0 < delay) {current : Option Record} {w : Writ
       · exact (by simpa using mem : _ ∧ _).2
       · rcases List.mem_cons.mp mem with rfl | inKept
         · exact Nat.lt_add_of_pos_right positive
-        · exact (by simpa using inKept : _ ∧ _).2
+        · have inKept := (List.mem_filter.mp inKept).1
+          exact (by simpa using inKept : _ ∧ _).2
     · exact (by simpa using mem : _ ∧ _).2
 
 /-- A write that replaces a commit either is marked `descends` and stores a
@@ -570,58 +582,128 @@ theorem delete_retains {current : Record} {w : Write} {id : Digest}
     (delete : w.new.target = .deleted) : (id, w.now) ∈ w.new.retired :=
   (replaced_retained accepted held).resolve_left fun marked => marked.2 delete
 
-/-- A write keeps every retired entry that is still younger than `delay`. -/
+/-- A write keeps every retired entry that is still younger than `delay`,
+either unchanged or refreshed with `w.now` when the same commit is retired
+again. -/
 theorem entry_kept {current : Record} {w : Write} {entry : Digest × Nat}
     (accepted : check delay (some current) w = .written) (mem : entry ∈ current.retired)
-    (young : w.now < entry.2 + delay) : entry ∈ w.new.retired := by
+    (young : w.now < entry.2 + delay) :
+    entry ∈ w.new.retired ∨ (entry.1, w.now) ∈ w.new.retired := by
   obtain ⟨_, _, _, _, kept⟩ := check_written.mp accepted
   rw [kept]
   have inKept : entry ∈ current.retired.filter fun e => decide (w.now < e.2 + delay) := by
     simp [mem, young]
   unfold retiredAfter
-  cases target : current.target <;> simp only [target]
-  · split
-    · exact inKept
-    · exact List.mem_cons_of_mem _ inKept
-  · exact inKept
+  cases target : current.target with
+  | commit id =>
+    simp only [target]
+    split
+    · exact .inl inKept
+    · by_cases same : entry.1 = id
+      · exact .inr (same ▸ List.mem_cons_self)
+      · exact .inl (List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨inKept, by simp [same]⟩))
+  | deleted =>
+    simp only [target]
+    exact .inl inKept
 
-/-- A run in which every accepted write carries a time below `limit`. -/
-inductive RunBefore (delay limit : Nat) : State → State → Prop where
-  | refl (s : State) : RunBefore delay limit s s
-  | tail {s t : State} {w : Write} : RunBefore delay limit s t →
-    check delay (t.refs w.name) w = .written → w.now < limit →
-    RunBefore delay limit s (t.write w)
+/-- A run in which every accepted write carries a time in `[since, limit)`,
+reflecting a non-decreasing store clock after `since`. -/
+inductive RunBefore (delay since limit : Nat) : State → State → Prop where
+  | refl (s : State) : RunBefore delay since limit s s
+  | tail {s t : State} {w : Write} : RunBefore delay since limit s t →
+    check delay (t.refs w.name) w = .written → since ≤ w.now → w.now < limit →
+    RunBefore delay since limit s (t.write w)
 
-/-- A retired entry stays in the record through every write made less than
-`delay` after the entry's time. -/
+/-- A retired commit stays in the record (with its original timestamp or a
+newer one) through every write made less than `delay` after the entry's
+time. -/
 theorem retained_until {s t : State} {name : Name} {record : Record} {entry : Digest × Nat}
-    (run : RunBefore delay (entry.2 + delay) s t) (present : s.refs name = some record)
-    (mem : entry ∈ record.retired) : ∃ later, t.refs name = some later ∧ entry ∈ later.retired := by
+    (run : RunBefore delay entry.2 (entry.2 + delay) s t) (present : s.refs name = some record)
+    (mem : entry ∈ record.retired) :
+    ∃ later time, t.refs name = some later ∧ entry.2 ≤ time ∧ (entry.1, time) ∈ later.retired := by
   induction run with
-  | refl => exact ⟨record, present, mem⟩
-  | @tail t w _ accepted young ih =>
-    obtain ⟨later, current, inLater⟩ := ih
+  | refl => exact ⟨record, entry.2, present, Nat.le_refl _, mem⟩
+  | @tail t w _ accepted after young ih =>
+    obtain ⟨later, time, current, mono, inLater⟩ := ih
     by_cases here : name = w.name
     · subst here
       rw [current] at accepted
-      exact ⟨w.new, by simp [State.write], entry_kept accepted inLater young⟩
-    · exact ⟨later, by simpa [State.write, here] using current, inLater⟩
+      have stillYoung : w.now < time + delay := by omega
+      rcases entry_kept accepted inLater stillYoung with same | refreshed
+      · exact ⟨w.new, time, by simp [State.write], mono, same⟩
+      · exact ⟨w.new, w.now, by simp [State.write], after, refreshed⟩
+    · exact ⟨later, time, by simpa [State.write, here] using current, mono, inLater⟩
 
 /-- Every commit a ref held is, for `delay` after the write that replaced
-it, still in the record's `retired` list, unless that write was marked
-`descends` and stored a commit, in which case the commit is still reachable
-from the ref's new value. The collector, which walks from every current and
-retired value, therefore reaches the commit for the whole of that span. -/
+it, still in the record's `retired` list (with timestamp at least `w.now`),
+unless that write was marked `descends` and stored a commit, in which case
+the commit is still reachable from the ref's new value. The collector, which
+walks from every current and retired value, therefore reaches the commit for
+the whole of that span. -/
 theorem held_stays_root {s t : State} {w : Write} {current : Record} {id : Digest}
     (present : s.refs w.name = some current) (held : current.target = .commit id)
     (accepted : check delay (s.refs w.name) w = .written)
-    (run : RunBefore delay (w.now + delay) (s.write w) t) :
+    (run : RunBefore delay w.now (w.now + delay) (s.write w) t) :
     (w.descends = true ∧ w.new.target ≠ .deleted) ∨
-      ∃ later, t.refs w.name = some later ∧ (id, w.now) ∈ later.retired := by
+      ∃ later time, t.refs w.name = some later ∧ w.now ≤ time ∧ (id, time) ∈ later.retired := by
   rw [present] at accepted
   rcases replaced_retained accepted held with marked | retained
   · exact .inl marked
   · exact .inr (retained_until (entry := (id, w.now)) run (by simp [State.write]) retained)
+
+private theorem nodup_map_fst_filter {xs : List (Digest × Nat)} {p : Digest × Nat → Bool}
+    (nodup : (xs.map Prod.fst).Nodup) : ((xs.filter p).map Prod.fst).Nodup := by
+  induction xs with
+  | nil => exact .nil
+  | cons head tail ih =>
+    rw [List.map_cons, List.nodup_cons] at nodup
+    simp only [List.filter_cons]
+    split
+    · rw [List.map_cons, List.nodup_cons]
+      refine ⟨fun mem => ?_, ih nodup.2⟩
+      obtain ⟨e, he, eq⟩ := List.mem_map.mp mem
+      exact nodup.1 (List.mem_map.mpr ⟨e, (List.mem_filter.mp he).1, eq⟩)
+    · exact ih nodup.2
+
+/-- Deduplication preserves uniqueness of commit IDs in `retired`: if the
+previous record had no duplicate commit IDs, neither does the new one. -/
+theorem retired_nodup {current : Option Record} {w : Write}
+    (accepted : check delay current w = .written)
+    (before : ∀ r, current = some r → (r.retired.map Prod.fst).Nodup) :
+    (w.new.retired.map Prod.fst).Nodup := by
+  obtain ⟨_, _, _, _, kept⟩ := check_written.mp accepted
+  rw [kept]
+  cases current with
+  | none => exact .nil
+  | some old =>
+    have oldNodup := before old rfl
+    have keptNodup := nodup_map_fst_filter (p := fun e => decide (w.now < e.2 + delay)) oldNodup
+    unfold retiredAfter
+    cases target : old.target <;> simp only [target]
+    · split
+      · exact keptNodup
+      · rw [List.map_cons, List.nodup_cons]
+        refine ⟨fun mem => ?_, nodup_map_fst_filter keptNodup⟩
+        obtain ⟨e, he, eq⟩ := List.mem_map.mp mem
+        have ne := (List.mem_filter.mp he).2
+        simp [eq] at ne
+    · exact keptNodup
+
+/-- In every reachable state, each ref's `retired` list holds each commit ID
+at most once. -/
+theorem reachable_retired_nodup {s : State} (run : Star (Step delay) State.init s) :
+    ∀ name record, s.refs name = some record → (record.retired.map Prod.fst).Nodup := by
+  refine Star.invariant
+    (inv := fun s => ∀ name record, s.refs name = some record → (record.retired.map Prod.fst).Nodup)
+    ?_ run (fun _ _ absent => nomatch absent)
+  intro s _ inv step name record present
+  cases step with
+  | @write w ok =>
+    by_cases here : name = w.name
+    · subst here
+      simp only [State.write, ↓reduceIte, Option.some.injEq] at present
+      exact present ▸ retired_nodup ok (fun r hr => inv w.name r hr)
+    · exact inv name record (by simpa [State.write, here] using present)
 
 /-- A tag never has retired entries: it is created with none and never
 written again. -/

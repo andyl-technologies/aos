@@ -20,7 +20,7 @@ signerKey = bytes        the public key that signed: the token's holder key
 signature = bytes        the signature by signerKey
 ```
 
-## What is signed
+## What is signed and domain separation
 
 The signature covers every other field. The signed bytes are
 
@@ -30,9 +30,18 @@ The signature covers every other field. The signed bytes are
 
 which is the commit's array without its last item, under the commit domain
 (`preimage`). The signer's key is inside the signed bytes, so a signature
-cannot be moved to a commit that names another key. The signed array has
-seven items and a commit has eight, so the signed bytes are never the bytes
-a commit identifier is computed from (`preimage_ne_identity`).
+cannot be moved to a commit that names another key.
+
+Domain separation holds on two axes:
+
+* Against other object kinds: `Ident.preimage .commit` prefixes
+  `"terrane-commit-v1\0"`, which differs from every other `Kind`'s domain
+  prefix (`Ident.preimage_injective`).
+* Against commit identity (`Ident.id .commit (encode c)`): both begin with
+  `"terrane-commit-v1\0"`, followed immediately by a canonical CBOR array
+  header. `preimage` encodes a 7-item array (major type 4, count 7: byte
+  `0x87`), whereas `encode c` encodes an 8-item array (byte `0x88`). The two
+  byte strings therefore never coincide (`preimage_ne_identity`).
 
 ## The identifier
 
@@ -41,21 +50,43 @@ included (`id`). Two commits that differ only in the signature are different
 commits. A parent list names identifiers, so a commit fixes the signatures
 of its whole history.
 
-## What an implementer must do
-
-* To make a commit: fill every field but the signature, with `signerKey` the
-  holder key of the token; sign `preimage`; put the signature in; encode;
-  hash (`sign`, `encode`, `id`).
-* To accept a commit: decode it with `decode`, which refuses anything but
-  the canonical encoding of the layout above, including text that is not
-  UTF-8 and an identifier that is not 32 bytes. Check the signature with
-  `verify`. Whether the key was entitled to sign is the authorization
-  module's question, not this one's.
+## Strict Ed25519 verification and key/signature bounds
 
 The signature scheme is a parameter (`Scheme`). Two properties of it are
 used, each stated as a hypothesis where it is needed: a signature made with a
 key verifies under that key (`Scheme.Correct`), and one signature does not
 verify for two different messages under one key (`Scheme.Binding`).
+
+In production, `Scheme` MUST be instantiated with strict RFC 8032 Ed25519
+verification (`verify_strict`, modeled by `Scheme.Ed25519Strict`):
+
+* Public keys (`signer`) are strictly 32 bytes and signatures (`signature`)
+  are strictly 64 bytes (`ed25519Sized`).
+* Small-order public key points `A` and small-order signature points `R` MUST
+  be rejected.
+* Non-canonical compressed point encodings and non-canonical scalars MUST be
+  rejected, including any signature scalar `S ≥ L` (where `L` is the Ed25519
+  subgroup order).
+
+Relaxed or cofactored Ed25519 verifiers do not satisfy `Scheme.Binding`
+because small-order components allow distinct messages or malleable
+signatures to verify under the same `(key, signature)` pair.
+
+`Representable` captures the CBOR wire-layout bounds alone (keeping the
+`unsigned-fields-empty` serialization test vector valid); verifying and
+trusting a commit additionally requires `ed25519Sized` and `verify`.
+
+## What an implementer must do
+
+* To make a commit: fill every field but the signature, with `signerKey` the
+  32-byte Ed25519 holder key of the token; sign `preimage`; put the 64-byte
+  signature in; encode; hash (`sign`, `encode`, `id`).
+* To accept a commit: decode it with `decode`, which refuses anything but
+  the canonical encoding of the layout above, including text that is not
+  UTF-8 and an identifier that is not 32 bytes. Require `ed25519Sized` and
+  check the signature with strict RFC 8032 Ed25519 (`verify`). Whether the
+  key was entitled to sign is the authorization module's question, not this
+  one's.
 
 ## Theorems
 
@@ -69,6 +100,12 @@ verify for two different messages under one key (`Scheme.Binding`).
 * `preimage_ne_identity`: signed bytes are never identified bytes.
 * `verify_sign`: a commit signed with a key verifies.
 * `sign_fields`: signing changes only the signer key and the signature.
+* `ed25519Sized_sign`, `representable_sign`: signing under an Ed25519-sized
+  scheme produces a 32-byte signer key and 64-byte signature and preserves
+  representability.
+* `ed25519Sized_of_verify`, `signer_nonempty_of_verify`: any commit verified
+  under strict Ed25519 has 32-byte key and 64-byte signature (hence non-empty
+  signer).
 * `verify_binds`: two verifying commits with one key and one signature are
   the same commit, so a signature that verifies was made over exactly this
   commit's other fields.
@@ -275,10 +312,50 @@ def Scheme.Correct (scheme : Scheme) : Prop :=
 
 /-- One signature does not verify for two different messages under one key.
 For a scheme that hashes the message into the signature equation, two such
-messages are a collision of that hash. -/
+messages are a collision of that hash.
+
+In production, the concrete Ed25519 instantiation MUST use strict RFC 8032
+verification (`verify_strict`), rejecting small-order `A`/`R` points,
+non-canonical point/scalar encodings, and `S ≥ L`; relaxed or cofactored
+verifiers do not satisfy `Scheme.Binding`. -/
 def Scheme.Binding (scheme : Scheme) : Prop :=
   ∀ key first second signature, scheme.verify key first signature = true →
     scheme.verify key second signature = true → first = second
+
+/-- Whether a commit carries Ed25519-sized key and signature fields: a 32-byte
+public key and a 64-byte signature. `Representable` intentionally permits
+shorter lengths (including empty fields for the `unsigned-fields-empty`
+serialization vector), whereas production Ed25519 verification requires
+`ed25519Sized`. -/
+def ed25519Sized (c : Commit) : Bool :=
+  c.signer.length == 32 && c.signature.length == 64
+
+/-- `ed25519Sized` holds exactly when the signer key is 32 bytes and the
+signature is 64 bytes. -/
+theorem ed25519Sized_iff (c : Commit) :
+    ed25519Sized c = true ↔ c.signer.length = 32 ∧ c.signature.length = 64 := by
+  simp [ed25519Sized]
+
+/-- A signature scheme whose public keys are 32 bytes and whose signatures are
+64 bytes, as in Ed25519. -/
+def Scheme.Ed25519Sized (scheme : Scheme) : Prop :=
+  (∀ secret, (scheme.publicKey secret).length = 32) ∧
+    (∀ secret message, (scheme.sign secret message).length = 64)
+
+/-- Concrete contract for strict RFC 8032 Ed25519 (`verify_strict`):
+verification accepts only 32-byte public keys and 64-byte signatures, rejects
+small-order `A`/`R` points, non-canonical encodings, and `S ≥ L` (ensuring
+`Binding`), and accepts signatures produced by `sign` (`Correct`). -/
+structure Scheme.Ed25519Strict (scheme : Scheme) : Prop where
+  /-- Key generation and signing produce Ed25519-sized keys and signatures. -/
+  produced : scheme.Ed25519Sized
+  /-- Verification succeeds only for 32-byte public keys and 64-byte signatures. -/
+  sized : ∀ key message signature,
+    scheme.verify key message signature = true → key.length = 32 ∧ signature.length = 64
+  /-- Signatures made by `sign` verify. -/
+  correct : scheme.Correct
+  /-- Strict verification binds each verifying signature to a single message. -/
+  binding : scheme.Binding
 
 /-- Signs a commit: sets the signer key to the secret key's public key, then
 the signature to that key's signature over `preimage`. The signature already
@@ -309,6 +386,35 @@ theorem sign_fields (scheme : Scheme) (secret : Bytes) (c : Commit) :
 theorem verify_sign {scheme : Scheme} (correct : scheme.Correct) (secret : Bytes) (c : Commit) :
     verify scheme (sign scheme secret c) = true :=
   correct secret _
+
+/-- Signing a commit under an Ed25519-sized scheme always yields a 32-byte
+signer key and a 64-byte signature. -/
+theorem ed25519Sized_sign {scheme : Scheme} (sized : scheme.Ed25519Sized) (secret : Bytes)
+    (c : Commit) : ed25519Sized (sign scheme secret c) = true := by
+  simp [ed25519Sized, sign, sized.1, sized.2]
+
+/-- Signing a representable commit under an Ed25519-sized scheme preserves
+`Representable`. -/
+theorem representable_sign {scheme : Scheme} (sized : scheme.Ed25519Sized) {c : Commit}
+    (ok : Representable c) (secret : Bytes) : Representable (sign scheme secret c) :=
+  { ok with
+    signer := by rw [sign, sized.1]; exact lt_limit (by omega)
+    signature := by rw [sign, sized.2]; exact lt_limit (by omega) }
+
+/-- Any commit that passes strict Ed25519 verification has a 32-byte signer
+key and a 64-byte signature. -/
+theorem ed25519Sized_of_verify {scheme : Scheme} (strict : scheme.Ed25519Strict) {c : Commit}
+    (verified : verify scheme c = true) : ed25519Sized c = true := by
+  obtain ⟨keyLen, sigLen⟩ := strict.sized c.signer (preimage c) c.signature verified
+  exact (ed25519Sized_iff c).mpr ⟨keyLen, sigLen⟩
+
+/-- Any commit that passes strict Ed25519 verification has a non-empty signer
+key. -/
+theorem signer_nonempty_of_verify {scheme : Scheme} (strict : scheme.Ed25519Strict) {c : Commit}
+    (verified : verify scheme c = true) : c.signer ≠ [] := by
+  obtain ⟨keyLen, -⟩ := strict.sized c.signer (preimage c) c.signature verified
+  intro empty
+  simp [empty] at keyLen
 
 /-- The signed bytes determine every field but the signature: two
 representable commits with the same signed bytes differ at most in their

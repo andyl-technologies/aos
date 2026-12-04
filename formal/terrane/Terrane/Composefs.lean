@@ -69,11 +69,13 @@ which also accepts the builder's `\\`, `\n`, `\r`, and `\t`).
 
 ## What the image can hold
 
-`expressible` says which trees have an image: the root is a directory, and
-every link target is not empty, has no NUL byte, and is shorter than 4096
-bytes. The builder refuses anything else. `resident` says every file that
-needs bytes has its sealed file on the host. `image` gives the dump only
-when both hold.
+`expressible` says which trees have an image: the root is a directory, every
+file's size fits Linux's signed `loff_t` (`size < 2^63`), and every link
+target is not empty, has no NUL byte, and is shorter than 4096 bytes. The
+builder refuses anything else. `resident` says every file that needs bytes
+has its sealed file on the host with a 32-byte fs-verity digest, preventing
+empty or malformed eleventh fields. `image` gives the dump only when both
+hold.
 
 ## Theorems
 
@@ -95,8 +97,10 @@ when both hold.
   names a file inside the sealed directory and cannot leave it.
 * `payloadPath_sealedPath`: `sealed/` followed by a file's payload is the
   path the host cache seals the file at (`Host.sealedPath`).
-* `image_requires`, `payload_resident`: an image exists only when every
-  file is resident, and then every payload names a resident sealed file.
+* `image_requires`, `payload_resident`, `digest_resident`: an image exists
+  only when every file is resident with a 32-byte fs-verity digest, every
+  payload names a resident sealed file, and every non-empty file's digest
+  field is 64 lowercase hex digits.
 -/
 
 namespace Terrane.Composefs
@@ -735,38 +739,43 @@ theorem payloadPath_sealedPath (id : Digest) (hex : String) (digits : Ident.asci
 
 /-! ## When an image exists -/
 
-/-- Whether every file that needs bytes has its sealed file on the host.
-`present` says which sealed-file ids are resident. An empty file needs
-none. -/
-def resident (present : Digest → Bool) (sealing : ContentRef → Digest) (tree : Node) : Bool :=
+/-- Whether every file that needs bytes has its sealed file resident on the
+host with a 32-byte fs-verity digest. `present` says which sealed-file ids
+are resident and `verity` gives each sealed file's raw fs-verity digest.
+Requiring `(verity (sealing content)).length = 32` prevents an empty or
+wrong-length eleventh field in the dump. An empty file needs neither. -/
+def resident (present : Digest → Bool) (sealing : ContentRef → Digest) (verity : Digest → Bytes)
+    (tree : Node) : Bool :=
   (walk tree).all fun item =>
     match item.2 with
-    | .file _ size content => size == 0 || present (sealing content)
+    | .file _ size content => size == 0 || (present (sealing content) && (verity (sealing content)).length == 32)
     | _ => true
 
-/-- Whether the builder accepts a tree: the root is a directory, and every
-link target is not empty, has no NUL byte, and is shorter than 4096 bytes. -/
+/-- Whether the builder accepts a tree: the root is a directory, every file's
+size fits Linux's signed `loff_t` (`size < 2^63`), and every link target is
+not empty, has no NUL byte, and is shorter than 4096 bytes. -/
 def expressible (tree : Node) : Bool :=
   (match tree with
     | .dir _ => true
     | _ => false) &&
     (walk tree).all fun item =>
       match item.2 with
+      | .file _ size _ => decide (size < 2 ^ 63)
       | .symlink target => target != [] && !target.contains 0x00 && decide (target.length < 4096)
-      | _ => true
+      | .dir _ => true
 
 /-- The dump to build the image mount's image from, or nothing when a file
-is not resident or the tree has no image. The caller then serves the tree
-with the FUSE mount. -/
+is not resident with a 32-byte fs-verity digest or the tree has no image.
+The caller then serves the tree with the FUSE mount. -/
 def image (present : Digest → Bool) (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node) :
     Option Bytes :=
-  if resident present sealing tree && expressible tree then some (dump sealing verity tree) else none
+  if resident present sealing verity tree && expressible tree then some (dump sealing verity tree) else none
 
-/-- An image exists only for a tree whose files are all resident and which
-the builder accepts. -/
+/-- An image exists only for a tree whose files are all resident with valid
+32-byte fs-verity digests and which the builder accepts. -/
 theorem image_requires {present : Digest → Bool} {sealing : ContentRef → Digest} {verity : Digest → Bytes}
     {tree : Node} {text : Bytes} (built : image present sealing verity tree = some text) :
-    resident present sealing tree = true ∧ expressible tree = true ∧ text = dump sealing verity tree := by
+    resident present sealing verity tree = true ∧ expressible tree = true ∧ text = dump sealing verity tree := by
   unfold image at built
   split at built
   · next holds =>
@@ -775,20 +784,41 @@ theorem image_requires {present : Digest → Bool} {sealing : ContentRef → Dig
     exact ⟨holds.1, holds.2, built.symm⟩
   · cases built
 
+/-- Hex encoding doubles the byte length. -/
+theorem length_hexEncode : ∀ bytes : Bytes, (Ident.hexEncode bytes).length = 2 * bytes.length
+  | [] => rfl
+  | _ :: rest => by
+    simp only [Ident.hexEncode, List.length_cons, length_hexEncode rest]
+    omega
+
 /-- In the dump of a resident tree, every file line with a payload names a
-resident sealed file. -/
-theorem payload_resident {present : Digest → Bool} {sealing : ContentRef → Digest} (verity : Digest → Bytes)
-    {tree : Node} (all : resident present sealing tree = true) {path : Path} {executable : Bool} {size : Nat}
+resident sealed file with a 32-byte fs-verity digest. -/
+theorem payload_resident {present : Digest → Bool} {sealing : ContentRef → Digest} {verity : Digest → Bytes}
+    {tree : Node} (all : resident present sealing verity tree = true) {path : Path} {executable : Bool} {size : Nat}
     {content : ContentRef} {payload : Bytes} (member : (path, .file executable size content) ∈ walk tree)
     (written : (line sealing verity path (.file executable size content)).payload = some payload) :
-    payload = payloadPath (sealing content) ∧ present (sealing content) = true := by
+    payload = payloadPath (sealing content) ∧ present (sealing content) = true ∧
+      (verity (sealing content)).length = 32 := by
   have here := List.all_eq_true.mp all _ member
   simp only [line] at written
   split at written
   · cases written
   · next nonempty =>
     simp only [Option.some.injEq] at written
-    simp only [Bool.or_eq_true, beq_iff_eq] at here
-    exact ⟨written.symm, here.resolve_left nonempty⟩
+    simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at here
+    have ready := here.resolve_left nonempty
+    exact ⟨written.symm, ready.1, ready.2⟩
+
+/-- In the dump of a resident tree, every non-empty file line's fs-verity
+digest field is 64 lowercase hex digits (never empty or truncated). -/
+theorem digest_resident {present : Digest → Bool} {sealing : ContentRef → Digest} {verity : Digest → Bytes}
+    {tree : Node} (all : resident present sealing verity tree = true) {path : Path} {executable : Bool} {size : Nat}
+    {content : ContentRef} (member : (path, .file executable size content) ∈ walk tree) (nonempty : size ≠ 0) :
+    ∃ hex, (line sealing verity path (.file executable size content)).digest = some hex ∧ hex.length = 64 := by
+  have here := List.all_eq_true.mp all _ member
+  simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at here
+  have len := (here.resolve_left nonempty).2
+  refine ⟨Ident.hexEncode (verity (sealing content)), by simp [line, nonempty], ?_⟩
+  rw [length_hexEncode, len]
 
 end Terrane.Composefs

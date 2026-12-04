@@ -1,0 +1,62 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ],
+    "info": "store 6f1c format 1"
+  },
+  "objects": [
+    {
+      "id": "blake3:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "children": [
+        "blake3:d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+      ]
+    }
+  ],
+  "store": [
+    {
+      "domain": "public",
+      "packs": [
+        {
+          "id": "blake3:19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5",
+          "index": "54524e504b49445819994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b500c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c100080000000000000000d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1002e00000000000000"
+        }
+      ]
+    }
+  ],
+  "now": 1000,
+  "request": {
+    "method": "POST",
+    "url": "/v1/private/secret/has",
+    "body": {
+      "ids": [
+        "blake3:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    "token": {
+      "subject": "team-build",
+      "expiry": 100000,
+      "holder": "team-key",
+      "grants": [
+        {
+          "domain": "private:secret",
+          "pattern": "heads/**",
+          "verbs": [
+            "read"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      }
+    },
+    "proof": {
+      "timestamp": 1000,
+      "nonce": "n-1",
+      "signature": {
+        "key": "team-key"
+      }
+    }
+  },
+  "home": "https://home.example"
+}

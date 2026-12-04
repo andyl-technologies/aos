@@ -240,6 +240,8 @@ inductive Op where
 inductive Error where
   /-- The narinfo fails its check. -/
   | narinfo (problem : Narinfo.Problem)
+  /-- A compressed archive body failed to decompress. -/
+  | badCompression
   /-- The archive is not a canonical NAR. -/
   | notCanonical
   /-- The archive's SHA-256 is not the one named. -/

@@ -1,0 +1,82 @@
+{
+ "graph": [
+  {
+   "id": "c1",
+   "refs": []
+  },
+  {
+   "id": "c2",
+   "refs": []
+  }
+ ],
+ "timing": {
+  "window": 10,
+  "grace": 100,
+  "delay": 20,
+  "skew": 2,
+  "listLag": 5
+ },
+ "state": {
+  "now": 200,
+  "lease": 0,
+  "packs": [
+   {
+    "id": "p1",
+    "members": [
+     "c1",
+     "c2"
+    ],
+    "born": 0,
+    "tombstone": null
+   }
+  ],
+  "refs": [
+   {
+    "name": "heads/main",
+    "created": 0,
+    "head": "c1"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "has",
+   "writer": "w",
+   "object": "c2"
+  },
+  {
+   "op": "commit",
+   "writer": "w",
+   "ref": "heads/main",
+   "expect": "c1",
+   "commit": "c2"
+  },
+  {
+   "op": "tick",
+   "elapsed": 5
+  },
+  {
+   "op": "has",
+   "writer": "w",
+   "object": "c1"
+  },
+  {
+   "op": "commit",
+   "writer": "w",
+   "ref": "heads/main",
+   "expect": "c2",
+   "commit": "c1"
+  },
+  {
+   "op": "tick",
+   "elapsed": 5
+  },
+  {
+   "op": "commit",
+   "writer": "w",
+   "ref": "heads/main",
+   "expect": "c1",
+   "commit": "c2"
+  }
+ ]
+}

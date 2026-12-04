@@ -14,12 +14,12 @@ string, and a reader refuses every other.
 key                               value
 STORE                             [uuid, 1]
 gc/lease                          [store uuid, holder, epoch, expiry]
-gc/trash/<domain>/<pack id>       [epoch, written]
+gc/trash/<domain>/<id>-<nonce>    [epoch, written]
 <domain>/logs/<ref name>/<seq>    [record, []]               the record is a deletion
                                   [record, [token, time]]    the record names a commit
 
 uuid, store uuid   byte string, 16 bytes
-holder             text: the collector's name for itself, for operators
+holder             text (UTF-8): the collector's name for itself, for operators
 record             the ref record, as Terrane.Format.RefRecord writes it
 token              byte string, 32 bytes
 everything else    unsigned integer; times are seconds of the store's clock
@@ -187,18 +187,20 @@ structure Lease where
   expiry : Nat
   deriving DecidableEq, Repr
 
-/-- Whether a lease can be written: a 16-byte store UUID, and a name and
-numbers the encoding can hold. -/
+/-- Whether a lease can be written: a 16-byte store UUID, a valid UTF-8
+holder name, and lengths and numbers the encoding can hold. -/
 def Lease.wellFormed (r : Lease) : Bool :=
-  r.store.length == 16 && decide (r.holder.length < Cbor.limit) && decide (r.epoch < Cbor.limit) &&
-    decide (r.expiry < Cbor.limit)
+  r.store.length == 16 && validUtf8 r.holder && decide (r.holder.length < Cbor.limit) &&
+    decide (r.epoch < Cbor.limit) && decide (r.expiry < Cbor.limit)
 
 /-- How a lease is written: `[store uuid, holder, epoch, expiry]`. -/
 def leaseLayout : Layout Lease where
   toValue r := .array [.bytes r.store, .text r.holder, .uint r.epoch, .uint r.expiry]
   fromValue
     | .array [.bytes store, .text holder, .uint epoch, .uint expiry] =>
-      if store.length = 16 then some ⟨store, holder, epoch, expiry⟩ else none
+      if store.length = 16 ∧ validUtf8 holder = true then
+        some ⟨store, holder, epoch, expiry⟩
+      else none
     | _ => none
 
 /-- The lease's reader accepts only what its writer writes. -/
@@ -219,20 +221,21 @@ theorem leaseLayout_valid_iff (r : Lease) : leaseLayout.Valid r ↔ r.wellFormed
   · rintro ⟨canonical, back⟩
     simp only [leaseLayout, Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true, Cbor.limit]
       at canonical
-    have whole : r.store.length = 16 := by simpa [leaseLayout] using back
-    exact ⟨⟨⟨whole, canonical.2.2.1⟩, canonical.2.2.2.1⟩, canonical.2.2.2.2.1⟩
-  · rintro ⟨⟨⟨whole, holder⟩, epoch⟩, expiry⟩
+    have checked : r.store.length = 16 ∧ validUtf8 r.holder = true := by
+      simpa [leaseLayout] using back
+    exact ⟨⟨⟨⟨checked.1, checked.2⟩, canonical.2.2.1⟩, canonical.2.2.2.1⟩, canonical.2.2.2.2.1⟩
+  · rintro ⟨⟨⟨⟨whole, utf8Ok⟩, holder⟩, epoch⟩, expiry⟩
     constructor
     · simp [leaseLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit, whole, holder, epoch,
         expiry]
-    · simp [leaseLayout, whole]
+    · simp [leaseLayout, whole, utf8Ok]
 
 /-- The bytes of a lease. -/
 def encodeLease (r : Lease) : Bytes :=
   leaseLayout.encode r
 
 /-- The lease a byte string holds. Refuses a store UUID that is not 16
-bytes. -/
+bytes or a holder that is not valid UTF-8. -/
 def decodeLease (bytes : Bytes) : Option Lease :=
   leaseLayout.decode bytes
 
@@ -611,9 +614,9 @@ theorem packView_live {ι α : Type} (id : ι) (members : List α) (born : Nat) 
 /-- A bucket of store keys. -/
 abbrev Bucket := Store.Bucket Keys.Key Bytes
 
-/-- The key of each tombstone in a list of `(domain, pack id)`. -/
-def tombstoneKeys (tombstones : List (Domains.Domain × Digest)) : List Keys.Key :=
-  tombstones.map fun entry => .tombstone entry.1 entry.2
+/-- The key of each tombstone in a list of `(domain, pack id, nonce)`. -/
+def tombstoneKeys (tombstones : List (Domains.Domain × Digest × Bytes)) : List Keys.Key :=
+  tombstones.map fun entry => .tombstone entry.1 entry.2.1 entry.2.2
 
 /-- The requests of a restore, in order. `tag` is the entity tag of the
 `STORE` record as read; `tombstones` is every tombstone a LIST of
@@ -631,7 +634,8 @@ a pack, or an index. These requests are outside the key classes (`STORE` is
 never swapped and the lease never deleted in service), so a restore runs
 only on a bucket no other program has open, and the listing in step 3 must
 be complete (wait out the listing lag after the copy). -/
-def restore (fresh : StoreRecord) (tag : Nat) (tombstones : List (Domains.Domain × Digest)) :
+def restore (fresh : StoreRecord) (tag : Nat)
+    (tombstones : List (Domains.Domain × Digest × Bytes)) :
     List (Store.Request Keys.Key Bytes) :=
   .swap .store tag (encodeStore fresh) :: (Keys.Key.lease :: tombstoneKeys tombstones).map .delete
 
@@ -642,16 +646,18 @@ def run (bucket : Bucket) (requests : List (Store.Request Keys.Key Bytes)) : Buc
 /-- A pack's tombstone as a collector reads it from a bucket: the value,
 and the key's modification time. A tombstone whose value does not decode
 still counts, from its modification time: its presence is its meaning. -/
-def tombstoneAt (bucket : Bucket) (domain : Domains.Domain) (id : Digest) :
+def tombstoneAt (bucket : Bucket) (domain : Domains.Domain) (id : Digest) (nonce : Bytes) :
     Option (Tombstone × Nat) :=
-  (bucket.entries (.tombstone domain id)).map fun entry =>
+  (bucket.entries (.tombstone domain id nonce)).map fun entry =>
     ((decodeTombstone entry.value).getD ⟨0, 0⟩, entry.modified)
 
 /-- A pack of a bucket as the collector protocol sees it, given the pack's
-domain, identifier, members, and modification time. -/
-def view {α : Type} (bucket : Bucket) (pack : Domains.Domain × Digest × List α × Nat) :
-    Store.Pack Digest α :=
-  packView pack.2.1 pack.2.2.1 pack.2.2.2 (tombstoneAt bucket pack.1 pack.2.1)
+domain, identifier, upload nonce, members, and birth time. -/
+def view {α : Type} (bucket : Bucket)
+    (pack : Domains.Domain × Digest × Bytes × List α × Nat) :
+    Store.Pack (Digest × Bytes) α :=
+  packView (pack.2.1, pack.2.2.1) pack.2.2.2.1 pack.2.2.2.2
+    (tombstoneAt bucket pack.1 pack.2.1 pack.2.2.1)
 
 /-- Deleting a list of keys removes exactly those keys. -/
 theorem run_deletes : ∀ (keys : List Keys.Key) (bucket : Bucket) (key : Keys.Key),
@@ -666,14 +672,15 @@ theorem run_deletes : ∀ (keys : List Keys.Key) (bucket : Bucket) (key : Keys.K
       simp [Store.Bucket.apply, here, there]
 
 /-- What a restore leaves under every key: nothing under the lease and the
-listed tombstones, the fresh record under `STORE`, and everything else as it
-was. -/
+listed tombstones, the fresh record under `STORE` (preserving its creation
+time), and everything else as it was. -/
 theorem restore_entries {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) (fresh : StoreRecord)
-    (tombstones : List (Domains.Domain × Digest)) (key : Keys.Key) :
+    (tombstones : List (Domains.Domain × Digest × Bytes)) (key : Keys.Key) :
     (run bucket (restore fresh current.tag tombstones)).entries key =
       if key ∈ Keys.Key.lease :: tombstoneKeys tombstones then none
-      else if key = .store then some ⟨encodeStore fresh, bucket.nextTag, bucket.now⟩
+      else if key = .store then
+        some ⟨encodeStore fresh, bucket.nextTag, current.created, bucket.now⟩
       else bucket.entries key := by
   have deleted := run_deletes (Keys.Key.lease :: tombstoneKeys tombstones)
     (bucket.apply (.swap .store current.tag (encodeStore fresh))).2 key
@@ -684,7 +691,7 @@ theorem restore_entries {bucket : Bucket} {current : Store.Entry Bytes}
 /-- After a restore the bucket holds the fresh store record. -/
 theorem restore_store {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) {fresh : StoreRecord}
-    (whole : fresh.uuid.length = 16) (tombstones : List (Domains.Domain × Digest)) :
+    (whole : fresh.uuid.length = 16) (tombstones : List (Domains.Domain × Digest × Bytes)) :
     ((run bucket (restore fresh current.tag tombstones)).entries .store).bind
       (fun entry => decodeStore entry.value) = some fresh := by
   have record := (decodeStore_eq_some_iff _ fresh).mpr ⟨whole, rfl⟩
@@ -694,7 +701,7 @@ theorem restore_store {bucket : Bucket} {current : Store.Entry Bytes}
 creates one. -/
 theorem restore_lease {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) (fresh : StoreRecord)
-    (tombstones : List (Domains.Domain × Digest)) :
+    (tombstones : List (Domains.Domain × Digest × Bytes)) :
     (run bucket (restore fresh current.tag tombstones)).entries .lease = none := by
   simp [restore_entries read]
 
@@ -702,7 +709,7 @@ theorem restore_lease {bucket : Bucket} {current : Store.Entry Bytes}
 every ref, log entry, pack, and index is as it was. -/
 theorem restore_untouched {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) (fresh : StoreRecord)
-    (tombstones : List (Domains.Domain × Digest)) {key : Keys.Key}
+    (tombstones : List (Domains.Domain × Digest × Bytes)) {key : Keys.Key}
     (kept : key.domain?.isSome = true) :
     (run bucket (restore fresh current.tag tombstones)).entries key = bucket.entries key := by
   rw [restore_entries read]
@@ -712,28 +719,28 @@ theorem restore_untouched {bucket : Bucket} {current : Store.Entry Bytes}
 tombstone. -/
 theorem restore_live {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) (fresh : StoreRecord)
-    {tombstones : List (Domains.Domain × Digest)}
-    (complete : ∀ domain id, bucket.entries (.tombstone domain id) ≠ none →
-      (domain, id) ∈ tombstones)
-    (domain : Domains.Domain) (id : Digest) :
-    tombstoneAt (run bucket (restore fresh current.tag tombstones)) domain id = none := by
+    {tombstones : List (Domains.Domain × Digest × Bytes)}
+    (complete : ∀ domain id nonce, bucket.entries (.tombstone domain id nonce) ≠ none →
+      (domain, id, nonce) ∈ tombstones)
+    (domain : Domains.Domain) (id : Digest) (nonce : Bytes) :
+    tombstoneAt (run bucket (restore fresh current.tag tombstones)) domain id nonce = none := by
   rw [tombstoneAt, restore_entries read]
-  by_cases listed : (domain, id) ∈ tombstones
-  · have member : Keys.Key.tombstone domain id ∈ tombstoneKeys tombstones :=
-      List.mem_map.mpr ⟨(domain, id), listed, rfl⟩
+  by_cases listed : (domain, id, nonce) ∈ tombstones
+  · have member : Keys.Key.tombstone domain id nonce ∈ tombstoneKeys tombstones :=
+      List.mem_map.mpr ⟨(domain, id, nonce), listed, rfl⟩
     simp [member]
-  · have absent : bucket.entries (.tombstone domain id) = none :=
-      Classical.byContradiction fun present => listed (complete domain id present)
+  · have absent : bucket.entries (.tombstone domain id nonce) = none :=
+      Classical.byContradiction fun present => listed (complete domain id nonce present)
     simp [absent]
 
 /-- After a restore every pack is resolvable again: whatever a reader can
 read, `has` reports, and a writer may deduplicate against. -/
 theorem restore_resolvable {α : Type} {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) (fresh : StoreRecord)
-    {tombstones : List (Domains.Domain × Digest)}
-    (complete : ∀ domain id, bucket.entries (.tombstone domain id) ≠ none →
-      (domain, id) ∈ tombstones)
-    (packs : List (Domains.Domain × Digest × List α × Nat)) {object : α}
+    {tombstones : List (Domains.Domain × Digest × Bytes)}
+    (complete : ∀ domain id nonce, bucket.entries (.tombstone domain id nonce) ≠ none →
+      (domain, id, nonce) ∈ tombstones)
+    (packs : List (Domains.Domain × Digest × Bytes × List α × Nat)) {object : α}
     (readable : Store.Readable
       (packs.map (view (run bucket (restore fresh current.tag tombstones)))) object) :
     Store.Resolvable (packs.map (view (run bucket (restore fresh current.tag tombstones))))

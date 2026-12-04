@@ -30,10 +30,11 @@ The commands use a content store in which a content reference carries the
 file's bytes, so nothing has to be chunked or hashed to read a vector. The
 surfaces depend on the store only through `Terrane.Cache.Contents`. A file
 is written back as a string when its bytes are UTF-8 and as `{"hex": HEX}`
-otherwise. Every digest in a vector is a real SHA-256.
+otherwise. Every digest in a vector is a real SHA-256 or BLAKE3.
 
 A command given a tree that is not canonical, or that its surface's check
-rejects, answers `{"error": "notWellFormed"}`.
+rejects, answers `{"error": "notWellFormed"}`. A retention run whose
+`.terrane/used` side file is corrupt fails closed with `{"error": "corruptSide"}`.
 -/
 
 open Lean Terrane Terrane.Cache
@@ -78,6 +79,12 @@ partial def litToJson : Node → Json
 def textField (j : Json) (key : String) : Except String Bytes := do
   nameFromJson (← j.getObjVal? key)
 
+/-- An optional text field. -/
+def textFieldOr (j : Json) (key : String) (default : Bytes) : Except String Bytes :=
+  match j.getObjVal? key with
+  | .ok value => nameFromJson value
+  | .error _ => pure default
+
 /-- An array field, each element read by `read`. -/
 def listField {τ : Type} (j : Json) (key : String) (read : Json → Except String τ) :
     Except String (List τ) := do
@@ -97,6 +104,9 @@ def optionToJson : Option Bytes → Json
 
 /-- The answer for a tree a surface cannot present. -/
 def notWellFormed : Json := Json.mkObj [("error", "notWellFormed")]
+
+/-- The answer for a corrupt `.terrane/used` side file. -/
+def corruptSide : Json := Json.mkObj [("error", "corruptSide")]
 
 /-- A verb's name. -/
 def verbName : Authz.Verb → String
@@ -119,67 +129,81 @@ def play {Request : Type} (serve : Request → Node → Json × Node) (requests 
 def played (result : List Json × Node) : Json :=
   Json.mkObj [("responses", Json.arr result.1.toArray), ("tree", litToJson result.2)]
 
-/-! ## `reapi`
-
-```text
-input:   {"tree": LIT, "outputs": [{"result": TEXT, "digests": [DIGEST, ...]}, ...],
-          "requests": [REQUEST, ...]}
-DIGEST:  {"hash": STRING, "size": N}       hash is 64 lowercase hex digits
-REQUEST: {"call": "findMissing", "digests": [DIGEST, ...]}
-       | {"call": "readBlob", "digest": DIGEST}
-       | {"call": "writeBlob", "digest": DIGEST, "bytes": TEXT}
-       | {"call": "getActionResult", "action": DIGEST}
-       | {"call": "updateActionResult", "action": DIGEST, "result": TEXT}
-output:  {"responses": [RESPONSE, ...], "tree": LIT}
-      or {"error": "notWellFormed"}
-RESPONSE: {"verb": VERB, "missing": [DIGEST, ...]}
-        | {"verb": VERB, "blob": TEXT | null}
-        | {"verb": VERB, "result": TEXT | null}
-        | {"verb": VERB, "written": true}
-        | {"verb": VERB, "refused": "digestMismatch" | "invalidDigest" | "notFound"}
-```
-
-`outputs` stands for the gateway's parse of `ActionResult` messages: it
-lists, for a result's bytes, the digests that result names. A result not
-listed names none; `outputs` may be omitted. Each request is answered by
-`Terrane.Cache.Reapi.serve`; `verb` is the verb the call's token needs
-(`Call.verb`). The tree is checked with `Reapi.check`. -/
+/-! ## `reapi` -/
 
 namespace ReapiCommand
 
 open Terrane.Cache.Reapi
 
+/-- Reads a digest algorithm name. Defaults to `sha256`. -/
+def algFromJson (j : Json) : Except String DigestAlg :=
+  match j.getObjValAs? String "alg" with
+  | .ok "sha256" => pure .sha256
+  | .ok "blake3" => pure .blake3
+  | .ok other => throw s!"unknown digest algorithm {other}"
+  | .error _ => pure .sha256
+
+/-- Writes a digest algorithm name. -/
+def algName : DigestAlg → String
+  | .sha256 => "sha256"
+  | .blake3 => "blake3"
+
+/-- Writes a compressor name. -/
+def compressorName : Compressor → String
+  | .identity => "identity"
+  | .zstd => "zstd"
+
 /-- Reads a digest. -/
 def digestFromJson (j : Json) : Except String BlobDigest := do
-  return ⟨utf8 (← j.getObjValAs? String "hash"), ← j.getObjValAs? Nat "size"⟩
+  return ⟨← algFromJson j, utf8 (← j.getObjValAs? String "hash"), ← j.getObjValAs? Nat "size"⟩
 
-/-- Writes a digest. -/
+/-- Writes a digest. Omits `alg` when `sha256` for compactness; includes it
+when `blake3`. -/
 def digestToJson (digest : BlobDigest) : Json :=
-  Json.mkObj [("hash", nameToJson digest.hash), ("size", digest.size)]
+  let fields := [("hash", nameToJson digest.hash), ("size", digest.size)]
+  match digest.alg with
+  | .sha256 => Json.mkObj fields
+  | .blake3 => Json.mkObj (("alg", "blake3") :: fields)
 
 /-- Reads a request. -/
-def callFromJson (j : Json) : Except String Call := do
-  match ← j.getObjValAs? String "call" with
-  | "findMissing" => return .findMissing (← listField j "digests" digestFromJson)
-  | "readBlob" => return .readBlob (← digestFromJson (← j.getObjVal? "digest"))
-  | "writeBlob" =>
-    return .write (.writeBlob (← digestFromJson (← j.getObjVal? "digest")) (← textField j "bytes"))
-  | "getActionResult" => return .getActionResult (← digestFromJson (← j.getObjVal? "action"))
-  | "updateActionResult" =>
-    return .write (.updateActionResult (← digestFromJson (← j.getObjVal? "action"))
-      (← textField j "result"))
-  | other => throw s!"unknown call {other}"
+def requestFromJson (j : Json) : Except String Request := do
+  let instanceName ← textFieldOr j "instanceName" []
+  let call : Call ←
+    match ← j.getObjValAs? String "call" with
+    | "getCapabilities" => pure .getCapabilities
+    | "findMissing" => pure (.findMissing (← listField j "digests" digestFromJson))
+    | "readBlob" => pure (.readBlob (← digestFromJson (← j.getObjVal? "digest")))
+    | "writeBlob" =>
+      pure (.write (.writeBlob (← digestFromJson (← j.getObjVal? "digest")) (← textField j "bytes")))
+    | "getActionResult" => pure (.getActionResult (← digestFromJson (← j.getObjVal? "action")))
+    | "updateActionResult" =>
+      pure (.write (.updateActionResult (← digestFromJson (← j.getObjVal? "action"))
+        (← textField j "result")))
+    | other => throw s!"unknown call {other}"
+  return ⟨instanceName, call⟩
 
 /-- A refusal's name. -/
 def errorName : Error → String
   | .digestMismatch => "digestMismatch"
   | .invalidDigest => "invalidDigest"
   | .notFound => "notFound"
+  | .invalidInstance => "invalidInstance"
+  | .permissionDenied => "permissionDenied"
+
+/-- Writes `Capabilities`. -/
+def capabilitiesToJson (caps : Capabilities) : Json :=
+  Json.mkObj [
+    ("instanceName", nameToJson caps.instanceName),
+    ("digestFunctions", Json.arr (caps.digestFunctions.map fun a => (algName a : Json)).toArray),
+    ("supportedCompressors", Json.arr (caps.supportedCompressors.map fun c => (compressorName c : Json)).toArray),
+    ("actionCacheUpdateEnabled", caps.actionCacheUpdateEnabled)
+  ]
 
 /-- Writes a response. -/
 def responseToJson (verb : Authz.Verb) (response : Response) : Json :=
   let body : String × Json :=
     match response with
+    | .capabilities caps => ("capabilities", capabilitiesToJson caps)
     | .missing digests => ("missing", Json.arr (digests.map digestToJson).toArray)
     | .blob bytes => ("blob", optionToJson bytes)
     | .actionResult result => ("result", optionToJson result)
@@ -189,52 +213,39 @@ def responseToJson (verb : Authz.Verb) (response : Response) : Json :=
 
 /-- The `reapi` command. -/
 def run (j : Json) : Except String Json := do
+  let configJson := (j.getObjVal? "config").toOption.getD (Json.mkObj [])
+  let cfg : Config := {
+    instanceName := ← textFieldOr configJson "instanceName" []
+    actionCacheUpdateEnabled := (configJson.getObjValAs? Bool "actionCacheUpdateEnabled").toOption.getD true
+  }
   let tree ← litFromJson (← j.getObjVal? "tree")
   let table ← listFieldOr j "outputs" fun entry => do
     return (← textField entry "result", ← listField entry "digests" digestFromJson)
-  let outputs := fun result => (table.lookup result).getD []
-  let calls ← listField j "requests" callFromJson
+  let treeOutTable ← listFieldOr j "treeOutputs" fun entry => do
+    return (← textField entry "result",
+      (⟨← listFieldOr entry "directBlobs" digestFromJson,
+        ← listFieldOr entry "outputTrees" digestFromJson⟩ : ActionOutputs))
+  let childTable ← listFieldOr j "treeChildren" fun entry => do
+    return (← textField entry "bytes", ← listField entry "digests" digestFromJson)
+  let depth := (j.getObjValAs? Nat "treeDepth").toOption.getD 4
+  let calls ← listField j "requests" requestFromJson
   if !check contents tree then return notWellFormed
   return played <| play
-    (fun call current =>
-      let (response, next) := serve contents outputs call current
-      (responseToJson call.verb response, next))
+    (fun req current =>
+      let outputs : Bytes → List BlobDigest :=
+        if treeOutTable.isEmpty then fun result => (table.lookup result).getD []
+        else
+          let store := project contents current
+          let direct := fun result => (treeOutTable.lookup result).getD ⟨[], []⟩
+          let children := fun bytes => (childTable.lookup bytes).getD []
+          transitiveOutputs store direct children depth
+      let (response, next) := serve cfg contents outputs req current
+      (responseToJson req.call.verb response, next))
     calls tree
 
 end ReapiCommand
 
-/-! ## `oci`
-
-```text
-input:   {"tree": LIT, "requests": [REQUEST, ...]}
-REQUEST: {"repo": STRING, "call": "headBlob" | "getBlob" | "deleteBlob", "digest": STRING}
-       | {"repo": STRING, "call": "putBlob", "digest": STRING, "bytes": TEXT}
-       | {"repo": STRING, "call": "mountBlob", "from": STRING, "digest": STRING}
-       | {"repo": STRING, "call": "getManifest", "reference": REF}
-       | {"repo": STRING, "call": "putManifest", "reference": REF, "bytes": TEXT,
-          "refs": [STRING, ...]}
-       | {"repo": STRING, "call": "listTags"}
-       | {"repo": STRING, "call": "deleteManifest", "digest": STRING}
-REF:     {"tag": STRING} | {"digest": STRING}
-output:  {"responses": [RESPONSE, ...], "tree": LIT}
-      or {"error": "notWellFormed"}
-RESPONSE: {"verb": VERB, "found": N}
-        | {"verb": VERB, "blob": TEXT}
-        | {"verb": VERB, "manifest": TEXT, "digest": STRING}
-        | {"verb": VERB, "tags": [STRING, ...]}
-        | {"verb": VERB, "created": STRING}
-        | {"verb": VERB, "mounted": true}
-        | {"verb": VERB, "deleted": true}
-        | {"verb": VERB, "refused": CODE}
-CODE:    "digestInvalid" | "nameInvalid" | "tagInvalid" | "manifestBlobUnknown"
-       | "manifestUnknown" | "blobUnknown" | "denied"
-```
-
-Digests are `sha256:` and 64 hexadecimal digits. `refs` lists the digests of
-the blobs the manifest references, as the gateway would extract them. Each
-request is answered by `Terrane.Cache.Oci.serve`. The tree must pass
-`Terrane.Cache.Oci.check`: canonical, every tag naming a manifest of its
-repository, and every manifest's blobs present. -/
+/-! ## `oci` -/
 
 namespace OciCommand
 
@@ -250,6 +261,16 @@ def referenceFromJson (j : Json) : Except String Reference :=
 def stringField (j : Json) (key : String) : Except String Bytes := do
   return utf8 (← j.getObjValAs? String key)
 
+/-- An optional string field as `Option Bytes`. -/
+def optStringField (j : Json) (key : String) : Except String (Option Bytes) :=
+  match j.getObjVal? key with
+  | .ok Json.null => pure none
+  | .ok v =>
+    match v.getStr? with
+    | .ok s => pure (some (utf8 s))
+    | .error err => throw err
+  | .error _ => pure none
+
 /-- Reads a request. -/
 def callFromJson (j : Json) : Except String Call := do
   let repo ← stringField j "repo"
@@ -260,12 +281,22 @@ def callFromJson (j : Json) : Except String Call := do
     | "deleteBlob" => pure (.deleteBlob (← stringField j "digest"))
     | "putBlob" => pure (.putBlob (← stringField j "digest") (← textField j "bytes"))
     | "mountBlob" => pure (.mountBlob (← stringField j "from") (← stringField j "digest"))
+    | "headManifest" => pure (.headManifest (← referenceFromJson (← j.getObjVal? "reference")))
     | "getManifest" => pure (.getManifest (← referenceFromJson (← j.getObjVal? "reference")))
     | "putManifest" =>
+      let mediaType ← textFieldOr j "mediaType" defaultMediaType
+      let refs := ((← j.getObjValAs? (List String) "refs").map utf8)
+      let manifestRefs ← listFieldOr j "manifestRefs" fun v => do
+        match v.getStr? with
+        | .ok s => pure (utf8 s)
+        | .error err => throw err
+      let subject ← optStringField j "subject"
       pure (.putManifest (← referenceFromJson (← j.getObjVal? "reference")) (← textField j "bytes")
-        ((← j.getObjValAs? (List String) "refs").map utf8))
+        mediaType refs manifestRefs subject)
     | "listTags" => pure .listTags
+    | "referrers" => pure (.referrers (← stringField j "subject"))
     | "deleteManifest" => pure (.deleteManifest (← stringField j "digest"))
+    | "deleteTag" => pure (.deleteTag (← stringField j "tag"))
     | other => throw s!"unknown call {other}"
   return ⟨repo, request⟩
 
@@ -279,16 +310,27 @@ def errorName : Error → String
   | .blobUnknown => "blobUnknown"
   | .denied => "denied"
 
+/-- Writes a referrer descriptor. -/
+def referrerToJson (ref : Referrer) : Json :=
+  Json.mkObj [("digest", nameToJson ref.digest), ("size", ref.size),
+    ("mediaType", nameToJson ref.mediaType)]
+
 /-- Writes a response. -/
 def responseToJson (verb : Authz.Verb) (response : Response) : Json :=
   let body : List (String × Json) :=
     match response with
     | .found size => [("found", size)]
     | .blob bytes => [("blob", nameToJson bytes)]
-    | .manifest digest bytes => [("manifest", nameToJson bytes), ("digest", nameToJson digest)]
+    | .manifestHead digest size mediaType =>
+      [("digest", nameToJson digest), ("size", size), ("mediaType", nameToJson mediaType)]
+    | .manifest digest bytes mediaType =>
+      [("manifest", nameToJson bytes), ("digest", nameToJson digest),
+        ("mediaType", nameToJson mediaType)]
     | .tags names => [("tags", Json.arr (names.map nameToJson).toArray)]
+    | .referrers ds => [("referrers", Json.arr (ds.map referrerToJson).toArray)]
     | .created digest => [("created", nameToJson digest)]
     | .mounted => [("mounted", true)]
+    | .uploadFallback => [("uploadFallback", true)]
     | .deleted => [("deleted", true)]
     | .refused error => [("refused", errorName error)]
   Json.mkObj (("verb", verbName verb) :: body)
@@ -306,38 +348,7 @@ def run (j : Json) : Except String Json := do
 
 end OciCommand
 
-/-! ## `actions`
-
-```text
-input:   {"tree": LIT, "added": [{"version": STRING, "key": TEXT, "time": N}, ...],
-          "requests": [REQUEST, ...]}
-REQUEST: {"call": "save", "version": STRING, "key": TEXT, "chunks": [TEXT, ...],
-          "size": N, "time": N}
-       | {"call": "lookup", "version": STRING, "key": TEXT, "restoreKeys": [TEXT, ...]}
-       | {"call": "evict", "version": STRING, "key": TEXT}
-       | {"call": "path", "version": STRING, "key": TEXT}
-output:  {"responses": [RESPONSE, ...], "tree": LIT}
-      or {"error": "notWellFormed"}
-RESPONSE: {"saved": true}
-        | {"hit": {"key": TEXT, "archive": TEXT}}
-        | {"miss": true}
-        | {"evicted": true}
-        | {"path": PATH, "decoded": TEXT | null}
-        | {"refused": "invalidVersion" | "invalidKey" | "alreadyExists" | "notFound"
-                    | "sizeMismatch"}
-```
-
-`added` is what history says: the commit time of the commit that added each
-entry. An entry of the tree that is not listed has been there since the
-ref's first commit, and its stamp is its carried time in the tree's
-`.terrane/used`. A `save` is the whole client flow: `Actions.reserve`, one
-`Upload.append` per chunk at the offset where the previous chunk ended, then
-`Upload.commit` with the stated `size` (`"sizeMismatch"` when it is not the
-size received) and `Actions.apply`. An accepted save's entry is added at the
-request's `time`, standing for the commit that binds it. A `lookup` is
-`Terrane.Cache.Actions.lookup` with the stamps of
-`Terrane.Cache.Retention.stampOf`. A `path` answers `Actions.entryPath` and
-what `Actions.decodeKey` recovers from the part below the version. -/
+/-! ## `actions` -/
 
 namespace ActionsCommand
 
@@ -345,10 +356,13 @@ open Terrane.Cache.Actions
 
 /-- A request. -/
 inductive Request where
-  /-- Reserve, upload the chunks, and commit with a stated size; `time` is
-  the commit time the entry gets when the save is accepted. -/
+  /-- Reserve, stage chunks as sequential blocks, and commit with stated size. -/
   | save (version key : Bytes) (chunks : List Bytes) (size time : Nat)
-  /-- Look up a key with restore keys. -/
+  /-- Reserve, stage out-of-order blocks by `blockId`, and commit in `blockList`
+  order (with optional size check). -/
+  | saveBlocks (version key : Bytes) (blocks : List (Bytes × Bytes)) (blockList : List Bytes)
+      (size : Option Nat) (time : Nat)
+  /-- Look up a key with restore keys (case-insensitive). -/
   | lookup (version key : Bytes) (restoreKeys : List Bytes)
   /-- Remove an entry. -/
   | evict (version key : Bytes)
@@ -365,8 +379,17 @@ def requestFromJson (j : Json) : Except String Request := do
   let key ← textField j "key"
   match ← j.getObjValAs? String "call" with
   | "save" =>
-    return .save version key (← listField j "chunks" nameFromJson) (← j.getObjValAs? Nat "size")
-      (← j.getObjValAs? Nat "time")
+    match j.getObjVal? "blocks" with
+    | .ok _ =>
+      let blocks ← listField j "blocks" fun b => do
+        return (← textField b "id", ← textField b "bytes")
+      let blockList ← listField j "blockList" nameFromJson
+      let size := (j.getObjValAs? Nat "size").toOption
+      let time ← j.getObjValAs? Nat "time"
+      return .saveBlocks version key blocks blockList size time
+    | .error _ =>
+      return .save version key (← listField j "chunks" nameFromJson) (← j.getObjValAs? Nat "size")
+        (← j.getObjValAs? Nat "time")
   | "lookup" => return .lookup version key (← listField j "restoreKeys" nameFromJson)
   | "evict" => return .evict version key
   | "path" => return .path version key
@@ -385,6 +408,14 @@ def refused (error : Error) : Json :=
 /-- History's answers and the tree. -/
 abbrev State := List (Path × Nat) × Node
 
+/-- Assigns sequential block IDs `b0`, `b1`, ... to a list of chunks. -/
+def numberedBlocks : Nat → List Bytes → List (Bytes × Bytes) × List Bytes
+  | _, [] => ([], [])
+  | idx, chunk :: rest =>
+    let bid := utf8 s!"b{idx}"
+    let (moreBlocks, moreIds) := numberedBlocks (idx + 1) rest
+    ((bid, chunk) :: moreBlocks, bid :: moreIds)
+
 /-- Serves one request. -/
 def serve (request : Request) (state : State) : Json × State :=
   let (added, tree) := state
@@ -393,16 +424,33 @@ def serve (request : Request) (state : State) : Json × State :=
     match reserve (project contents tree) version key with
     | .error error => (refused error, state)
     | .ok upload =>
-      let received := chunks.foldl
-        (fun (current : Option Upload) chunk =>
-          current.bind fun upload => upload.append upload.received.length chunk)
-        (some upload)
-      match received.bind (·.commit size) with
+      let (blocks, blockList) := numberedBlocks 0 chunks
+      let staged := upload.stageAll blocks
+      match staged.commitBlocksSized blockList size with
       | none => (Json.mkObj [("refused", "sizeMismatch")], state)
       | some op =>
         match apply contents op tree with
         | .ok next => (Json.mkObj [("saved", true)], ((entryPath version key, time) :: added, next))
         | .error error => (refused error, state)
+  | .saveBlocks version key blocks blockList size time =>
+    match reserve (project contents tree) version key with
+    | .error error => (refused error, state)
+    | .ok upload =>
+      let staged := upload.stageAll blocks
+      match staged.assemble blockList with
+      | none => (Json.mkObj [("refused", "missingBlock")], state)
+      | some archive =>
+        let commitOp :=
+          match size with
+          | some declared => staged.commitBlocksSized blockList declared
+          | none => staged.commitBlocks blockList
+        match commitOp with
+        | none => (Json.mkObj [("refused", "sizeMismatch")], state)
+        | some op =>
+          let _ := archive
+          match apply contents op tree with
+          | .ok next => (Json.mkObj [("saved", true)], ((entryPath version key, time) :: added, next))
+          | .error error => (refused error, state)
   | .lookup version key restoreKeys =>
     let stamp := Retention.stampOf contents tree (fun path => List.lookup path added) version
     match lookup contents tree stamp version key restoreKeys with
@@ -416,7 +464,7 @@ def serve (request : Request) (state : State) : Json × State :=
     | .error error => (refused error, state)
   | .path version key =>
     (Json.mkObj [("path", pathToJson (entryPath version key)),
-      ("decoded", optionToJson (decodeKey (keyPath key)))], state)
+      ("decoded", optionToJson (decodeKey (keyPath (normalizeKey key))))], state)
 
 /-- The `actions` command. -/
 def run (j : Json) : Except String Json := do
@@ -435,29 +483,7 @@ def run (j : Json) : Except String Json := do
 
 end ActionsCommand
 
-/-! ## `retention`
-
-```text
-input:  {"surface": "reapi" | "oci" | "actions", "tree": LIT,
-         "added": [{"path": PATH, "time": N}, ...],
-         "record": [{"path": PATH, "time": N}, ...], "age": N, "now": N}
-output: {"removed": [PATH, ...], "tree": LIT, "side": [ROW, ...]}
-     or {"error": "notWellFormed"}
-ROW:    {"kind": "carried" | "used", "path": PATH, "time": N}
-```
-
-`added` is what history says: the commit time of the commit that added each
-entry, as blame over the ref's history would give it. A path not listed has
-been there since the ref's first commit. Carried times and use marks are
-read from the tree's own `.terrane/used`. `record`, when present, is a batch
-of use marks committed with `recordUse` before the job runs.
-
-The answer is `reapiCommit`, `ociCommit`, or `actionsCommit` of
-`Terrane.Cache.Retention`: the paths of the removed entries in the order
-they were removed and the tree to publish as a commit without parents.
-`side` is that tree's `.terrane/used` as `decodeSide` reads it. The tree
-must pass the surface's check: `Reapi.check`, `Oci.check`, or
-`Tree.canonical`. -/
+/-! ## `retention` -/
 
 namespace RetentionCommand
 
@@ -475,7 +501,7 @@ def rowToJson (row : Row) : Json :=
 /-- The answer: removed paths, the tree, and its side file. -/
 def answer (removed : List Path) (tree : Node) : Json :=
   Json.mkObj [("removed", Json.arr (removed.map pathToJson).toArray), ("tree", litToJson tree),
-    ("side", Json.arr ((sideOf contents tree).map rowToJson).toArray)]
+    ("side", Json.arr (((sideOf contents tree).getD []).map rowToJson).toArray)]
 
 /-- The `retention` command. -/
 def run (j : Json) : Except String Json := do
@@ -484,20 +510,28 @@ def run (j : Json) : Except String Json := do
   let batch ← listFieldOr j "record" timedFromJson
   let age ← j.getObjValAs? Nat "age"
   let now ← j.getObjValAs? Nat "now"
-  let tree := if batch.isEmpty then given else recordUse contents given batch
+  let tree ←
+    if batch.isEmpty then pure given
+    else
+      match recordUse contents given batch with
+      | some next => pure next
+      | none => return corruptSide
   match ← j.getObjValAs? String "surface" with
   | "reapi" =>
     if !Reapi.check contents tree then return notWellFormed
-    let (removed, final) := reapiCommit contents age now (fun path => List.lookup path added) tree
-    return answer (removed.map (·.path)) final
+    match reapiCommit contents age now (fun path => List.lookup path added) tree with
+    | some (removed, final) => return answer (removed.map (·.path)) final
+    | none => return corruptSide
   | "oci" =>
     if !Oci.check contents tree then return notWellFormed
-    let (removed, final) := ociCommit contents age now (fun path => List.lookup path added) tree
-    return answer (removed.map (·.path)) final
+    match ociCommit contents age now (fun path => List.lookup path added) tree with
+    | some (removed, final) => return answer (removed.map (·.path)) final
+    | none => return corruptSide
   | "actions" =>
     if !Tree.canonical tree then return notWellFormed
-    let (removed, final) := actionsCommit contents age now (fun path => List.lookup path added) tree
-    return answer (removed.map actionsPath) final
+    match actionsCommit contents age now (fun path => List.lookup path added) tree with
+    | some (removed, final) => return answer (removed.map actionsPath) final
+    | none => return corruptSide
   | other => throw s!"unknown surface {other}"
 
 end RetentionCommand

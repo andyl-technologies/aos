@@ -9,11 +9,11 @@ proves they are inverse.
 
 ## Checkout
 
-`materialize` is the directory a tree becomes: a regular file of mode 0444,
-or 0555 when executable; a symbolic link with the tree's target bytes; a
-directory. `checkout` is the ordered list of filesystem operations that
-builds it (`Op`): the creation of every node of `materialize tree`, parents
-before children, entries in name order.
+`materialize` is the directory a tree becomes: a regular file of mode 0644,
+or 0755 when executable (an editable working copy); a symbolic link with the
+tree's target bytes; a directory. `checkout` is the ordered list of filesystem
+operations that builds it (`Op`): the creation of every node of
+`materialize tree`, parents before children, entries in name order.
 
 What an implementer must do:
 
@@ -47,9 +47,12 @@ such entry. `readdir` order does not matter: entries are inserted by name.
 
 Theorems:
 
-* `ingest_materialize`: importing a checked-out tree gives the tree back.
-* `ingest_canonical`: every imported tree is canonical.
-* `ingest_other`: a node of another kind is refused with its own path.
+* `ingest_materialize`, `ingestRoot_materialize`: importing a checked-out tree
+  gives the tree back.
+* `ingest_canonical`, `ingestRoot_canonical`: every imported tree is canonical
+  (and `ingestRoot` always yields a directory).
+* `ingest_other`, `ingestRoot_not_dir`: a node of another kind is refused with
+  its own path, and a non-directory import root is refused at `[]`.
 * `executableBit_fileMode`: the mode checkout writes reads back as the
   executable bit.
 * `checkout_beneath`: every operation's path holds only valid entry names.
@@ -76,9 +79,10 @@ inductive Found where
   /-- Anything else: a device, a socket, a FIFO. -/
   | other
 
-/-- The mode of a checked-out file. -/
+/-- The mode of a checked-out file: `0644` for a regular file, `0755` when
+executable, so the working copy is editable by its owner. -/
 def fileMode (executable : Bool) : Nat :=
-  if executable then 0o555 else 0o444
+  if executable then 0o755 else 0o644
 
 /-- The mode of a checked-out directory. -/
 def dirMode : Nat := 0o755
@@ -432,5 +436,37 @@ theorem ingestEntries_canonical (base : Path) : ∀ (entries : List (Bytes × Fo
           (by simpa using valid) (ingest_canonical (base ++ [name]) found node first)
 
 end
+
+/-- Imports a checkout root directory into a tree, refusing any root that is
+not a directory (a regular file, symbolic link, or other special file). -/
+def ingestRoot : Found → Except Path Node
+  | .dir entries => ingest [] (.dir entries)
+  | _ => .error []
+
+/-- Importing a non-directory root is refused at the empty path `[]`. -/
+theorem ingestRoot_not_dir {found : Found} (notDir : ∀ entries, found ≠ .dir entries) :
+    ingestRoot found = .error [] := by
+  cases found with
+  | dir entries => exact absurd rfl (notDir entries)
+  | file _ _ _ | symlink _ | other => rfl
+
+/-- Every tree `ingestRoot` produces is a canonical directory. -/
+theorem ingestRoot_canonical {found : Found} {tree : Node}
+    (h : ingestRoot found = .ok tree) : Canonical tree ∧ ∃ entries, tree = .dir entries := by
+  cases found with
+  | dir entries =>
+    refine ⟨ingest_canonical [] (.dir entries) tree h, ?_⟩
+    simp only [ingestRoot, ingest] at h
+    split at h
+    · next read _ =>
+      simp only [Except.ok.injEq] at h
+      exact ⟨read, h.symm⟩
+    · simp at h
+  | file _ _ _ | symlink _ | other => simp [ingestRoot] at h
+
+/-- Importing a checked-out canonical directory tree gives the tree back. -/
+theorem ingestRoot_materialize {entries : Entries} (canon : Canonical (.dir entries)) :
+    ingestRoot (materialize (.dir entries)) = .ok (.dir entries) :=
+  ingest_materialize (.dir entries) canon []
 
 end Terrane.Checkout

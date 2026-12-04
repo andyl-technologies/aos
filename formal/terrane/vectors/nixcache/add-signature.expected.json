@@ -13,7 +13,7 @@
     {"1b9p07z77phvv2hf6gm9f28syp39f1ag":
      {"file":
       {"text":
-       "StorePath: /nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nURL: nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar\nCompression: none\nFileHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nFileSize: 472\nNarHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nNarSize: 472\nReferences: \nSig: cache.example.org-1:c2lnbmF0dXJlIGJ5dGVzIGFyZSBub3QgY2hlY2tlZCBieSB0aGUgY2FjaGUsIG9ubHkga2VwdC4uLi4uLi4uLi4uLi4uLg==\nSig: late.example.org-1:bGF0ZQ==\nSig: third.example.org-1:dGhpcmQ=\n",
+       "StorePath: /nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nURL: nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar\nCompression: none\nFileHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nFileSize: 472\nNarHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nNarSize: 472\nReferences: \nSig: cache.example.org-1:c2lnbmF0dXJlIGJ5dGVzIGFyZSBub3QgY2hlY2tlZCBieSB0aGUgY2FjaGUsIG9ubHkga2VwdC4uLi4uLi4uLi4uLi4uLg==\nSig: late.example.org-1:bGF0ZQ==\nSig: other.example.org-1:b3RoZXI=\nSig: third.example.org-1:dGhpcmQ=\n",
        "executable": false}}}}}},
  "staged": {"nars": [], "narinfos": []},
  "responses":
@@ -37,4 +37,4 @@
    "status": 200,
    "result": "ok",
    "body":
-   "StorePath: /nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nURL: nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar\nCompression: none\nFileHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nFileSize: 472\nNarHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nNarSize: 472\nReferences: \nSig: cache.example.org-1:c2lnbmF0dXJlIGJ5dGVzIGFyZSBub3QgY2hlY2tlZCBieSB0aGUgY2FjaGUsIG9ubHkga2VwdC4uLi4uLi4uLi4uLi4uLg==\nSig: late.example.org-1:bGF0ZQ==\nSig: third.example.org-1:dGhpcmQ=\n"}]}
+   "StorePath: /nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nURL: nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar\nCompression: none\nFileHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nFileSize: 472\nNarHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nNarSize: 472\nReferences: \nSig: cache.example.org-1:c2lnbmF0dXJlIGJ5dGVzIGFyZSBub3QgY2hlY2tlZCBieSB0aGUgY2FjaGUsIG9ubHkga2VwdC4uLi4uLi4uLi4uLi4uLg==\nSig: late.example.org-1:bGF0ZQ==\nSig: other.example.org-1:b3RoZXI=\nSig: third.example.org-1:dGhpcmQ=\n"}]}

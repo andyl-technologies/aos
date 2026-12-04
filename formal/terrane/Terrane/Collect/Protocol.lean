@@ -18,6 +18,9 @@ protocol and states what it guarantees; this module is its definition.
 ## Theorems
 
 * `Timing.standard_valid`: the deployed constants satisfy the inequalities.
+* `Timing.markBudget_pos`, `Timing.standard_markBudget`: every valid timing
+  has a strictly positive Phase 1 mark snapshot budget (3,300 seconds = 55
+  minutes for the deployed constants).
 -/
 
 namespace Terrane.Collect
@@ -60,6 +63,25 @@ def Timing.standard : Timing :=
 /-- The deployed constants satisfy the inequalities. -/
 theorem Timing.standard_valid : Timing.standard.Valid :=
   ⟨by decide, by decide⟩
+
+/-- The Phase 1 (Ref Snapshot) duration budget for Mark:
+`delay - (window + skew + listLag)`. Phase 1 (`LIST` + `GET` all refs) must
+finish in strictly less than `markBudget` seconds (else abort and restart);
+Phase 2 (walking the immutable content-addressed object graph from the
+snapshotted roots) is unbounded. -/
+def Timing.markBudget (tm : Timing) : Nat :=
+  tm.delay - (tm.window + tm.skew + tm.listLag)
+
+/-- Every valid timing has a strictly positive Phase 1 mark snapshot budget. -/
+theorem Timing.markBudget_pos {tm : Timing} (valid : tm.Valid) : 0 < tm.markBudget := by
+  have := valid.delay_long
+  simp only [Timing.markBudget]
+  omega
+
+/-- Under the deployed constants, the Phase 1 mark snapshot budget is
+3,300 seconds (55 minutes). -/
+theorem Timing.standard_markBudget : Timing.standard.markBudget = 3300 := by
+  decide
 
 /-! ## State -/
 
@@ -149,17 +171,20 @@ def Ref.values (tm : Timing) (time : Nat) (x : Ref ρ α) : List α :=
   x.head.toList ++ (x.retired.filter fun e => decide (time < e.2 + tm.delay)).map Prod.fst
 
 /-- The ref after its value becomes `head`. Unless the swap `descends`, the
-old value is retained with the time of the change. Entries retained `delay`
-or longer ago are dropped: they are no longer roots. -/
-def Ref.replace (tm : Timing) (now : Nat) (head : Option α) (descends : Bool) (x : Ref ρ α) :
-    Ref ρ α :=
+old value is retained with the time of the change, deduplicated by commit ID
+to keep only the latest timestamp (matching `Refs.retiredAfter`). Entries
+retained `delay` or longer ago are dropped: they are no longer roots. -/
+def Ref.replace [DecidableEq α] (tm : Timing) (now : Nat) (head : Option α) (descends : Bool)
+    (x : Ref ρ α) : Ref ρ α :=
+  let kept := x.retired.filter fun e => decide (now < e.2 + tm.delay)
   { x with
     head := head
     retired :=
-      (match x.head with
-        | some old => if descends then [] else [(old, now)]
-        | none => []) ++
-      x.retired.filter fun e => decide (now < e.2 + tm.delay) }
+      match x.head with
+      | some old =>
+        if descends then kept
+        else (old, now) :: kept.filter fun e => decide (e.1 ≠ old)
+      | none => kept }
 
 /-- An object some ref reaches. -/
 def Rooted (g : Graph α) (refs : List (Ref ρ α)) (o : α) : Prop :=

@@ -1,0 +1,117 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "contents":
+        "c 100 blobs/sha256/64414c33feefa5cd261cbd83b2877dbbb730926a3396487c3f2be24a738d4338\nu 0 blobs/sha256/64414c33feefa5cd261cbd83b2877dbbb730926a3396487c3f2be24a738d4338\nc 100 repos/library:app/manifests/sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062\nu 0 repos/library:app/manifests/sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062\nc 990 repos/library:app/manifests/sha256:b4e6d3e19ef478db55c3b7565b2d3f4d906516c07608fa5425975feab1d978e5\nu 0 repos/library:app/manifests/sha256:b4e6d3e19ef478db55c3b7565b2d3f4d906516c07608fa5425975feab1d978e5\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node": {"type": "file", "contents": "blob-kept-by-live-index"},
+          "name":
+          "64414c33feefa5cd261cbd83b2877dbbb730926a3396487c3f2be24a738d4338"}]},
+       "name": "sha256"}]},
+    "name": "blobs"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "dir",
+        "entries":
+        [{"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062\n"},
+             "name":
+             "sha256:b4e6d3e19ef478db55c3b7565b2d3f4d906516c07608fa5425975feab1d978e5"}]},
+          "name": "manifest-refs"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node": {"type": "file", "contents": "{\"manifest\":\"child-a\"}"},
+             "name":
+             "sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062"},
+            {"node": {"type": "file", "contents": "{\"index\":\"live\"}"},
+             "name":
+             "sha256:b4e6d3e19ef478db55c3b7565b2d3f4d906516c07608fa5425975feab1d978e5"}]},
+          "name": "manifests"},
+         {"node": {"type": "dir", "entries": []}, "name": "media-types"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents":
+              "64414c33feefa5cd261cbd83b2877dbbb730926a3396487c3f2be24a738d4338\n"},
+             "name":
+             "sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062"}]},
+          "name": "refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "subjects"},
+         {"node": {"type": "dir", "entries": []}, "name": "tags"}]},
+       "name": "library:app"}]},
+    "name": "repos"}]},
+ "side":
+ [{"time": 100,
+   "path":
+   ["blobs",
+    "sha256",
+    "64414c33feefa5cd261cbd83b2877dbbb730926a3396487c3f2be24a738d4338"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["blobs",
+    "sha256",
+    "64414c33feefa5cd261cbd83b2877dbbb730926a3396487c3f2be24a738d4338"],
+   "kind": "used"},
+  {"time": 100,
+   "path":
+   ["repos",
+    "library:app",
+    "manifests",
+    "sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["repos",
+    "library:app",
+    "manifests",
+    "sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062"],
+   "kind": "used"},
+  {"time": 990,
+   "path":
+   ["repos",
+    "library:app",
+    "manifests",
+    "sha256:b4e6d3e19ef478db55c3b7565b2d3f4d906516c07608fa5425975feab1d978e5"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["repos",
+    "library:app",
+    "manifests",
+    "sha256:b4e6d3e19ef478db55c3b7565b2d3f4d906516c07608fa5425975feab1d978e5"],
+   "kind": "used"}],
+ "removed":
+ [["repos",
+   "library:app",
+   "manifests",
+   "sha256:4fb61b4b0809517772e0c2702a50f35c1a3e07e6d71f61e4cba419f026c735ab"],
+  ["repos",
+   "library:app",
+   "manifests",
+   "sha256:5e8cf5d1f776ae60d56faf1d9ba638a330162c1fa7fcdccb9a8888c760e9d075"],
+  ["blobs",
+   "sha256",
+   "6e0819073b6efa496a480fa31e5a75b603880aada28042ce3fec034fac698a5c"]]}

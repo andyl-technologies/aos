@@ -10,4 +10,5 @@
    {"path": "/w", "descriptor": "workdir"},
    {"value": "off", "string": "redirect_dir"},
    {"value": "off", "string": "metacopy"},
-   {"value": "off", "string": "index"}]}}
+   {"value": "off", "string": "index"},
+   {"flag": "userxattr"}]}}

@@ -192,7 +192,7 @@ REQUEST = {"op": "lookup", "parent": N, "name": NAME}
            "offset": N, "size": N}
         | {"op": "releasedir" | "release", "ino": N, "handle": N}
         | {"op": "open", "ino": N, "writing": BOOL}
-        | {"op": "statfs"} | {"op": "other"}
+        | {"op": "statfs"} | {"op": "destroy"} | {"op": "other"}
         | {"op": "write", "kind": WRITE, "ino": N}
 WRITE   = "setattr" | "mknod" | "mkdir" | "unlink" | "rmdir" | "symlink"
         | "rename" | "link" | "write" | "create" | "setxattr"
@@ -232,7 +232,8 @@ def envOf (files : List FileSpec) (lease : Nat) : Fuse.Env :=
           (held.find? fun entry => entry.2.1 = inode).map fun entry => ⟨entry.2.2, 0, true, Host.sealedMode, true⟩
         staging := fun _ => none
         sealed := descriptorOf
-        durable := fun id => (descriptorOf id).isSome }
+        durable := fun id => (descriptorOf id).isSome
+        pending := fun _ => none }
     obtain := fun asked id => if asked = lease then descriptorOf id else none }
 
 /-- Reads a `WRITE`. -/
@@ -270,6 +271,7 @@ def requestFromJson (j : Json) : Except String Fuse.Request := do
   | "read" => return .read (← nat "ino") (← nat "handle") (← nat "offset") (← nat "size")
   | "release" => return .release (← nat "ino") (← nat "handle")
   | "statfs" => return .statfs
+  | "destroy" => return .destroy
   | "write" => return .write (← writeOpFromJson (← j.getObjValAs? String "kind")) (← nat "ino")
   | "other" => return .other
   | other => throw s!"unknown request {other}"
@@ -368,7 +370,7 @@ def composefs (j : Json) : Except String Json := do
         ("lines", Json.arr ((Composefs.lines (sealingOf files) verity tree).map fun entry =>
           nameToJson entry.text).toArray)]
     | none =>
-      let reason := if Composefs.resident present (sealingOf files) tree then "notExpressible" else "notResident"
+      let reason := if Composefs.resident present (sealingOf files) verity tree then "notExpressible" else "notResident"
       return Json.mkObj [("error", reason)]
 
 /-! ## `realize`
@@ -425,7 +427,8 @@ def realize (j : Json) : Except String Json := do
   let verity (id : Digest) : Bytes := ((fileOf files id).map (·.verity)).getD []
   let host : Realize.Host :=
     { imageSupported := (j.getObjValAs? Bool "imageSupported").toOption.getD true
-      present := fun id => ((fileOf files id).map (·.resident)).getD false }
+      present := fun id => ((fileOf files id).map (·.resident)).getD false
+      verity := verity }
   let paths ← match j.getObjVal? "paths" with
     | .ok value => do (← value.getArr?).toList.mapM pathFromJson
     | .error _ => pure []

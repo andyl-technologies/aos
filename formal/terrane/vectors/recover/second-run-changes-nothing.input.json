@@ -8,7 +8,7 @@
       "id": "good",
       "content": "good",
       "verity": true,
-      "mode": "400"
+      "mode": "440"
     }
   ],
   "entries": [
@@ -18,14 +18,16 @@
       "place": "resident"
     },
     {
-      "key": "ddd",
-      "body": "dXd",
-      "place": "quarantined"
-    },
-    {
       "key": "eee",
       "body": "eee",
       "place": "resident"
+    }
+  ],
+  "quarantined": [
+    {
+      "id": 0,
+      "key": "ddd",
+      "size": 3
     }
   ],
   "leases": [
