@@ -1,0 +1,21 @@
+[package]
+name = "terrane-publish"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Crash-safe commit publication planner, bounded multi-pack sharding, and suspend-aware publish sessions for Terrane"
+
+[dependencies]
+bytes.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-pack = { path = "../terrane-pack" }
+terrane-store = { path = "../terrane-store" }
+terrane-wire.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
