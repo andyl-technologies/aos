@@ -1,12 +1,11 @@
 //! Transfer engine -- the main public API.
 //!
 //! Orchestrates downloads/uploads using the connection pool, protocol layer,
-//! retry logic, hash verification, progress tracking, and bandwidth limiting.
-//! All transfers use a streaming/chunked architecture: hash verification,
-//! bandwidth limiting, and progress tracking happen per-chunk during the
-//! transfer rather than after it completes.
+//! retry logic, hash verification, and progress tracking.
+//! All transfers use a streaming/chunked architecture: hash verification
+//! and progress tracking happen per-chunk during the transfer rather than
+//! after it completes.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,12 +14,9 @@ use futures_util::{stream, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::auth::AuthStore;
-use crate::bandwidth::BandwidthLimiter;
 use crate::hash::StreamingHasher;
 use crate::pool::{ConnectionPool, PoolConfig};
-use crate::progress::{
-    BatchProgressHandler, NoopProgress, ProgressHandler, TransferEvent, TransferObserver,
-};
+use crate::progress::{NoopObserver, TransferEvent, TransferObserver};
 use crate::protocol::{self, Protocol};
 use crate::retry::{self, classify_error, ErrorClass, RetryConfig};
 use crate::types::{Method, TransferOutput, TransferRequest, TransferResult};
@@ -32,8 +28,6 @@ pub struct TransferEngineConfig {
     pub pool: PoolConfig,
     /// Retry configuration.
     pub retry: RetryConfig,
-    /// Maximum bandwidth in bytes/sec. `None` means unlimited.
-    pub max_bandwidth: Option<u64>,
     /// Minimum speed in bytes/sec. Abort transfer if below this for too long.
     /// `None` disables the check.
     pub min_speed: Option<u64>,
@@ -53,7 +47,6 @@ impl Default for TransferEngineConfig {
         Self {
             pool: PoolConfig::default(),
             retry: RetryConfig::default(),
-            max_bandwidth: None,
             min_speed: None,
             min_speed_duration: Duration::from_secs(30),
             follow_http_redirects: true,
@@ -63,18 +56,16 @@ impl Default for TransferEngineConfig {
 
 /// The transfer engine -- primary interface for all network operations.
 ///
-/// Manages connection pooling, retry logic, hash verification, progress
-/// reporting, and bandwidth limiting. All transfers use streaming I/O:
-/// hash, bandwidth, and progress are applied per-chunk.
+/// Manages connection pooling, retry logic, hash verification, and progress
+/// reporting. All transfers use streaming I/O: hash and progress are applied
+/// per-chunk.
 pub struct TransferEngine {
     pool: ConnectionPool,
     http: Arc<dyn Protocol>,
     auth: AuthStore,
-    bandwidth: Option<BandwidthLimiter>,
     retry: RetryConfig,
     min_speed: Option<u64>,
     min_speed_duration: Duration,
-    progress: Box<dyn ProgressHandler>,
 }
 
 impl TransferEngine {
@@ -86,11 +77,8 @@ impl TransferEngine {
     /// Create a new transfer engine with the given configuration.
     ///
     /// The engine starts with an empty [`AuthStore`] (add credentials
-    /// via [`auth`](TransferEngine::auth)) and a no-op progress
-    /// handler (replace it with
-    /// [`set_progress`](TransferEngine::set_progress)).
+    /// via [`auth`](TransferEngine::auth)).
     pub fn new(config: TransferEngineConfig) -> Self {
-        let bandwidth = config.max_bandwidth.map(BandwidthLimiter::new);
         let http = Arc::new(
             protocol::http::HttpProtocol::with_pool_config_and_redirects(
                 &config.pool,
@@ -102,11 +90,9 @@ impl TransferEngine {
             pool: ConnectionPool::new(config.pool),
             http,
             auth: AuthStore::new(),
-            bandwidth,
             retry: config.retry,
             min_speed: config.min_speed,
             min_speed_duration: config.min_speed_duration,
-            progress: Box::new(NoopProgress),
         }
     }
 
@@ -119,11 +105,6 @@ impl TransferEngine {
         engine
     }
 
-    /// Set the progress handler for single transfers.
-    pub fn set_progress(&mut self, handler: Box<dyn ProgressHandler>) {
-        self.progress = handler;
-    }
-
     /// Get a reference to the auth store for adding credentials.
     pub fn auth(&self) -> &AuthStore {
         &self.auth
@@ -134,14 +115,13 @@ impl TransferEngine {
         &self.pool
     }
 
-    /// Execute a single transfer with streaming hash, bandwidth, progress, and retry.
+    /// Execute a single transfer with streaming hash and retry.
     ///
     /// GET requests use the streaming path: the response body is
-    /// processed chunk-by-chunk, with hash updates, bandwidth-limiter
-    /// consumption, progress callbacks, and minimum-speed enforcement
-    /// applied per chunk as it is written to the request's output.
-    /// Other methods go through the protocol's buffered `execute`
-    /// path, with hashing and bandwidth applied afterwards.
+    /// processed chunk-by-chunk, with hash updates and minimum-speed
+    /// enforcement applied per chunk as it is written to the request's
+    /// output. Other methods go through the protocol's buffered `execute`
+    /// path, with hashing applied afterwards.
     ///
     /// Transient failures are retried per the engine's [`RetryConfig`]
     /// with exponential backoff. A 401 response additionally triggers
@@ -162,17 +142,13 @@ impl TransferEngine {
     /// - writing to the output destination fails.
     #[allow(clippy::disallowed_methods)]
     pub async fn execute(&self, request: TransferRequest) -> Result<TransferResult> {
-        let observer = ProgressObserver {
-            handler: self.progress.as_ref(),
-        };
-        self.execute_observed(request, &observer).await
+        self.execute_observed(request, &NoopObserver).await
     }
 
     /// Executes one transfer and reports its structured lifecycle events.
     ///
-    /// Unlike [`set_progress`](Self::set_progress), the observer belongs only
-    /// to this operation. Concurrent callers can therefore share one engine
-    /// without sharing UI state.
+    /// The observer belongs only to this operation, so concurrent callers can
+    /// share one engine without sharing UI state.
     ///
     /// # Errors
     ///
@@ -252,11 +228,6 @@ impl TransferEngine {
                                 });
                                 return Err(error);
                             }
-                        }
-
-                        // Apply bandwidth limiting for the bytes transferred.
-                        if let Some(ref limiter) = self.bandwidth {
-                            limiter.consume(result.bytes_transferred).await;
                         }
 
                         // Hash verification on body if available.
@@ -403,11 +374,6 @@ impl TransferEngine {
                         // Hash update.
                         if let Some(ref mut h) = hasher {
                             h.update(&chunk);
-                        }
-
-                        // Bandwidth limiting (may block).
-                        if let Some(ref limiter) = self.bandwidth {
-                            limiter.consume(chunk.len() as u64).await;
                         }
 
                         // Write to output.
@@ -594,11 +560,6 @@ impl TransferEngine {
 
         let mut result = proto.execute(request, credential.as_ref()).await?;
 
-        // Bandwidth limiting.
-        if let Some(ref limiter) = self.bandwidth {
-            limiter.consume(result.bytes_transferred).await;
-        }
-
         // Hash verification on body if available.
         if let (Some(spec), Some(body)) = (&request.hash, &result.body) {
             let mut hasher = StreamingHasher::with_expected(spec.algorithm, &spec.expected);
@@ -623,41 +584,22 @@ impl TransferEngine {
     ///
     /// Every entry runs through [`execute_observed`](Self::execute_observed),
     /// so batch operation preserves request bodies, destinations, integrity
-    /// checks, streaming progress, retry, and resume semantics. Concurrency is
-    /// bounded by the connection pool's global limit, with the pool applying
-    /// its per-host limit to actual protocol requests.
+    /// checks, retry, and resume semantics. Concurrency is bounded by the
+    /// connection pool's global limit, with the pool applying its per-host
+    /// limit to actual protocol requests.
     pub async fn execute_batch(
         &self,
         requests: Vec<TransferRequest>,
-        progress: Option<Box<dyn BatchProgressHandler>>,
     ) -> Vec<Result<TransferResult>> {
         if requests.is_empty() {
             return Vec::new();
         }
 
-        let total = requests.len();
-        let progress: Arc<dyn BatchProgressHandler> =
-            Arc::from(progress.unwrap_or_else(|| Box::new(NoopProgress)));
-        let completed = Arc::new(AtomicUsize::new(0));
-        let total_bytes = Arc::new(AtomicU64::new(0));
-
         let concurrency = self.pool.config().max_total_connections.max(1);
         let mut unordered = stream::iter(requests.into_iter().enumerate())
-            .map(|(index, request)| {
-                let progress = Arc::clone(&progress);
-                let completed = Arc::clone(&completed);
-                let total_bytes = Arc::clone(&total_bytes);
-                async move {
-                    let observer = BatchObserver {
-                        index,
-                        handler: progress,
-                        completed,
-                        total,
-                        total_bytes,
-                    };
-                    let result = self.execute_observed(request, &observer).await;
-                    (index, result)
-                }
+            .map(|(index, request)| async move {
+                let result = self.execute_observed(request, &NoopObserver).await;
+                (index, result)
             })
             .buffer_unordered(concurrency)
             .collect::<Vec<_>>()
@@ -690,7 +632,7 @@ impl TransferEngine {
     pub async fn head_batch(&self, urls: &[&str]) -> Vec<Result<TransferResult>> {
         let requests: Vec<TransferRequest> =
             urls.iter().map(|url| TransferRequest::head(url)).collect();
-        self.execute_batch(requests, None).await
+        self.execute_batch(requests).await
     }
 
     /// Selects the engine-owned HTTP client or a shared non-HTTP protocol.
@@ -703,84 +645,6 @@ impl TransferEngine {
             return Ok(Arc::clone(&self.http));
         }
         protocol::for_url(url)
-    }
-}
-
-/// Compatibility adapter from structured events to the original callback API.
-struct ProgressObserver<'a> {
-    handler: &'a dyn ProgressHandler,
-}
-
-impl TransferObserver for ProgressObserver<'_> {
-    fn observe(&self, event: TransferEvent<'_>) {
-        match event {
-            TransferEvent::Started {
-                url, total_bytes, ..
-            } => self.handler.on_start(url, total_bytes),
-            TransferEvent::Progress {
-                url,
-                transferred_bytes,
-                total_bytes,
-            } => self
-                .handler
-                .on_progress(url, transferred_bytes, total_bytes),
-            TransferEvent::Completed {
-                url,
-                transferred_bytes,
-            } => self.handler.on_complete(url, transferred_bytes),
-            TransferEvent::Failed { url, error } => self.handler.on_error(url, error),
-            TransferEvent::Retrying { .. } | TransferEvent::Verifying { .. } => {}
-        }
-    }
-}
-
-/// Maps one operation's structured events into the legacy batch callbacks.
-struct BatchObserver {
-    index: usize,
-    handler: Arc<dyn BatchProgressHandler>,
-    completed: Arc<AtomicUsize>,
-    total: usize,
-    total_bytes: Arc<AtomicU64>,
-}
-
-impl TransferObserver for BatchObserver {
-    fn observe(&self, event: TransferEvent<'_>) {
-        match event {
-            TransferEvent::Started {
-                url, total_bytes, ..
-            } => self.handler.on_transfer_start(self.index, url, total_bytes),
-            TransferEvent::Progress {
-                transferred_bytes,
-                total_bytes,
-                ..
-            } => self
-                .handler
-                .on_transfer_progress(self.index, transferred_bytes, total_bytes),
-            TransferEvent::Completed {
-                transferred_bytes, ..
-            } => {
-                self.handler
-                    .on_transfer_complete(self.index, transferred_bytes);
-                self.total_bytes
-                    .fetch_add(transferred_bytes, Ordering::Relaxed);
-                let done = self.completed.fetch_add(1, Ordering::Relaxed) + 1;
-                self.handler.on_batch_progress(
-                    done,
-                    self.total,
-                    self.total_bytes.load(Ordering::Relaxed),
-                );
-            }
-            TransferEvent::Failed { error, .. } => {
-                self.handler.on_transfer_error(self.index, error);
-                let done = self.completed.fetch_add(1, Ordering::Relaxed) + 1;
-                self.handler.on_batch_progress(
-                    done,
-                    self.total,
-                    self.total_bytes.load(Ordering::Relaxed),
-                );
-            }
-            TransferEvent::Retrying { .. } | TransferEvent::Verifying { .. } => {}
-        }
     }
 }
 
@@ -815,7 +679,6 @@ impl std::fmt::Debug for TransferEngine {
             .field("pool", &self.pool)
             .field("http", &"HttpProtocol")
             .field("auth", &self.auth)
-            .field("bandwidth", &self.bandwidth)
             .field("retry", &self.retry)
             .finish()
     }
@@ -855,7 +718,6 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = TransferEngineConfig::default();
-        assert_eq!(config.max_bandwidth, None);
         assert_eq!(config.min_speed, None);
         assert_eq!(config.min_speed_duration, Duration::from_secs(30));
     }
@@ -863,8 +725,7 @@ mod tests {
     #[test]
     fn test_engine_creation() {
         let engine = TransferEngine::new(TransferEngineConfig::default());
-        let stats = engine.pool().stats();
-        assert_eq!(stats.total_active, 0);
+        assert_eq!(engine.pool().config().max_total_connections, 64);
     }
 
     #[tokio::test]
@@ -920,16 +781,6 @@ mod tests {
     }
 
     #[test]
-    fn test_engine_with_bandwidth() {
-        let config = TransferEngineConfig {
-            max_bandwidth: Some(1024 * 1024),
-            ..Default::default()
-        };
-        let engine = TransferEngine::new(config);
-        assert!(engine.bandwidth.is_some());
-    }
-
-    #[test]
     fn test_engine_with_min_speed() {
         let config = TransferEngineConfig {
             min_speed: Some(1024),
@@ -967,7 +818,7 @@ mod tests {
     #[tokio::test]
     async fn test_execute_batch_empty() {
         let engine = TransferEngine::new(TransferEngineConfig::default());
-        let results = engine.execute_batch(Vec::new(), None).await;
+        let results = engine.execute_batch(Vec::new()).await;
         assert!(results.is_empty());
     }
 
@@ -1001,7 +852,7 @@ mod tests {
         ];
 
         let engine = TransferEngine::new(TransferEngineConfig::default());
-        let results = engine.execute_batch(requests, None).await;
+        let results = engine.execute_batch(requests).await;
 
         assert!(results.iter().all(Result::is_ok));
         assert_eq!(std::fs::read(first_destination).unwrap(), b"hello");
@@ -1187,22 +1038,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_with_bandwidth() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let file_path = dir.path().join("test.txt");
-        std::fs::write(&file_path, "bandwidth test data").unwrap();
-
-        let config = TransferEngineConfig {
-            max_bandwidth: Some(1024 * 1024), // 1MB/s (fast enough to not slow test)
-            ..Default::default()
-        };
-        let engine = TransferEngine::new(config);
-        let url = format!("file://{}", file_path.display());
-        let result = engine.execute(TransferRequest::get(&url)).await.unwrap();
-        assert_eq!(result.body.unwrap(), b"bandwidth test data");
-    }
-
-    #[tokio::test]
     async fn test_progress_fires_per_chunk() {
         let dir = tempfile::TempDir::new().unwrap();
         let file_path = dir.path().join("test.txt");
@@ -1211,28 +1046,35 @@ mod tests {
         let progress_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let calls = Arc::clone(&progress_calls);
 
-        struct TestProgress {
+        struct TestObserver {
             calls: Arc<std::sync::Mutex<Vec<(String, u64)>>>,
         }
-        impl crate::progress::ProgressHandler for TestProgress {
-            fn on_start(&self, _url: &str, _total: Option<u64>) {}
-            fn on_progress(&self, url: &str, bytes: u64, _total: Option<u64>) {
-                self.calls.lock().unwrap().push((url.to_string(), bytes));
+        impl TransferObserver for TestObserver {
+            fn observe(&self, event: TransferEvent<'_>) {
+                if let TransferEvent::Progress {
+                    url,
+                    transferred_bytes,
+                    ..
+                } = event
+                {
+                    self.calls
+                        .lock()
+                        .unwrap()
+                        .push((url.to_string(), transferred_bytes));
+                }
             }
-            fn on_complete(&self, _url: &str, _bytes: u64) {}
-            fn on_error(&self, _url: &str, _error: &anyhow::Error) {}
         }
 
-        let mut engine = TransferEngine::new(TransferEngineConfig::default());
-        engine.set_progress(Box::new(TestProgress { calls }));
-
+        let engine = TransferEngine::new(TransferEngineConfig::default());
+        let observer = TestObserver { calls };
         let url = format!("file://{}", file_path.display());
-        let _result = engine.execute(TransferRequest::get(&url)).await.unwrap();
+        let _result = engine
+            .execute_observed(TransferRequest::get(&url), &observer)
+            .await
+            .unwrap();
 
         let calls = progress_calls.lock().unwrap();
-        // At least one progress call should have been made.
         assert!(!calls.is_empty());
-        // The last call should have the total bytes.
-        assert_eq!(calls.last().unwrap().1, 13); // "progress data" = 13 bytes
+        assert_eq!(calls.last().unwrap().1, 13);
     }
 }

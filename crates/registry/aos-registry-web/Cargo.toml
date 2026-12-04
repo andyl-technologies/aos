@@ -18,12 +18,10 @@ path = "src/main.rs"
 aos-registry-format = { workspace = true }
 
 leptos = { version = "0.7", features = ["csr"] }
-leptos_router = { version = "0.7" }
 
 # Same-origin fetches and the optional hub ConnectRPC POST.
 gloo-net = { version = "0.6", default-features = false, features = ["http"] }
 wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
 
 serde = { workspace = true }
 serde_json = { workspace = true }

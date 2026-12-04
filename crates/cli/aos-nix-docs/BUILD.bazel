@@ -23,8 +23,6 @@ rust_library(
         "//crates/nix/aos-nix:aos_nix",
         "@aos_crates//:anyhow",
         "@aos_crates//:crossterm",
-        "@aos_crates//:glob",
-        "@aos_crates//:ignore",
         "@aos_crates//:ratatui",
         "@aos_crates//:regex",
         "@aos_crates//:serde",

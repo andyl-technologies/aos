@@ -53,32 +53,6 @@ pub fn verify_timestamp(
     Ok(())
 }
 
-/// Verifies a prior timestamp for monotonic refresh even after its expiry.
-///
-/// This is [`verify_prior_timestamp_for_continuity`] in
-/// [`TimestampContinuity::SameSnapshot`] mode. The prior envelope is checked
-/// at its own issuance instant, including its signature threshold, 48-hour
-/// validity window, and exact snapshot binding. This permits recovery from an
-/// expired freshness pointer without permitting rollback or authorizing a
-/// different snapshot.
-///
-/// # Errors
-///
-/// Returns an error for malformed time, signature or role-policy failure, or
-/// when the prior timestamp does not name `snapshot` exactly.
-pub fn verify_prior_timestamp_for_refresh(
-    timestamp: &TufEnvelopeV1<TimestampMetadataV1>,
-    root: &RootMetadataV1,
-    snapshot: &TufEnvelopeV1<SnapshotMetadataV1>,
-) -> Result<()> {
-    verify_prior_timestamp_for_continuity(
-        timestamp,
-        root,
-        snapshot,
-        TimestampContinuity::SameSnapshot,
-    )
-}
-
 /// How a new timestamp continues the timestamp a surface currently serves.
 ///
 /// The mode is selected by [`TimestampContinuity::between`] from the prior

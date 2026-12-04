@@ -8,7 +8,7 @@
 //!   Privileged AOS management retains its local export-format import.
 //! - [`filter_missing`] checks which closure members still need downloading
 //!   (`nix-store --check-validity`).
-//! - [`create_gc_roots`] / [`remove_gc_roots`] maintain the per-generation
+//! - [`create_gc_roots`] maintains the per-generation
 //!   symlink farms (`gen-N/usr/<hash>` for package outputs, `gen-N/src/<hash>`
 //!   for source derivations) that keep installed paths alive across GC.
 //! - [`closure_paths`] / [`direct_references`] query the on-disk reference
@@ -515,35 +515,6 @@ fn sync_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("syncing directory {}", path.display()))
 }
 
-/// Remove GC roots for the given store path hashes from a generation.
-///
-/// Removes `gen_dir/usr/{hash}` and `gen_dir/src/{hash}` symlinks.  Silently
-/// ignores hashes for which the symlinks do not exist (idempotent).
-///
-/// # Errors
-///
-/// Returns an error if an existing symlink cannot be removed.
-pub fn remove_gc_roots(gen_dir: &Path, hashes: &[String]) -> Result<()> {
-    let usr_dir = gen_dir.join("usr");
-    let src_dir = gen_dir.join("src");
-
-    for hash in hashes {
-        let usr_link = usr_dir.join(hash);
-        if usr_link.symlink_metadata().is_ok() {
-            std::fs::remove_file(&usr_link)
-                .with_context(|| format!("removing {}", usr_link.display()))?;
-        }
-
-        let src_link = src_dir.join(hash);
-        if src_link.symlink_metadata().is_ok() {
-            std::fs::remove_file(&src_link)
-                .with_context(|| format!("removing {}", src_link.display()))?;
-        }
-    }
-
-    Ok(())
-}
-
 /// Create a symlink atomically by writing to a temp name and renaming.
 ///
 /// On Unix, `std::os::unix::fs::symlink` itself is atomic, but if the link
@@ -893,89 +864,6 @@ mod tests {
         let usr_link = gen_dir.join("usr/abc123");
         let target = std::fs::read_link(&usr_link).unwrap();
         assert_eq!(target.to_string_lossy(), "/var/lib/store/abc123-curl-1.0.0");
-    }
-
-    // -----------------------------------------------------------------------
-    // remove_gc_roots tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn remove_gc_roots_removes_symlinks() {
-        let tmp = TempDir::new().unwrap();
-        let gen_dir = tmp.path().join("gen-1");
-
-        let packages = vec![test_package(
-            "curl",
-            "abc123",
-            "/var/lib/store/def456-curl-1.0.0.drv",
-        )];
-
-        create_gc_roots(&gen_dir, &packages).unwrap();
-
-        // Verify links exist before removal.
-        assert!(gen_dir.join("usr/abc123").symlink_metadata().is_ok());
-        assert!(gen_dir.join("src/def456").symlink_metadata().is_ok());
-
-        // Remove using the package hash.
-        remove_gc_roots(&gen_dir, &["abc123".into()]).unwrap();
-
-        assert!(gen_dir.join("usr/abc123").symlink_metadata().is_err());
-        // src/def456 was created with the drv hash, not the package hash,
-        // so it should still exist.
-        assert!(gen_dir.join("src/def456").symlink_metadata().is_ok());
-    }
-
-    #[test]
-    fn remove_gc_roots_removes_src_by_drv_hash() {
-        let tmp = TempDir::new().unwrap();
-        let gen_dir = tmp.path().join("gen-1");
-
-        let packages = vec![test_package(
-            "curl",
-            "abc123",
-            "/var/lib/store/def456-curl-1.0.0.drv",
-        )];
-
-        create_gc_roots(&gen_dir, &packages).unwrap();
-
-        // Remove the src symlink using the drv hash.
-        remove_gc_roots(&gen_dir, &["def456".into()]).unwrap();
-
-        assert!(gen_dir.join("src/def456").symlink_metadata().is_err());
-        // usr/abc123 should still exist since we only removed by drv hash.
-        assert!(gen_dir.join("usr/abc123").symlink_metadata().is_ok());
-    }
-
-    #[test]
-    fn remove_gc_roots_idempotent() {
-        let tmp = TempDir::new().unwrap();
-        let gen_dir = tmp.path().join("gen-1");
-
-        // Create the directory structure but no symlinks.
-        std::fs::create_dir_all(gen_dir.join("usr")).unwrap();
-        std::fs::create_dir_all(gen_dir.join("src")).unwrap();
-
-        // Removing non-existent hashes should not error.
-        remove_gc_roots(&gen_dir, &["nonexistent".into()]).unwrap();
-    }
-
-    #[test]
-    fn remove_gc_roots_multiple_hashes() {
-        let tmp = TempDir::new().unwrap();
-        let gen_dir = tmp.path().join("gen-1");
-
-        let packages = vec![
-            test_package("curl", "abc123", "/var/lib/store/def456-curl-1.0.0.drv"),
-            test_package("zlib", "ghi789", "/var/lib/store/jkl012-zlib-1.0.0.drv"),
-        ];
-
-        create_gc_roots(&gen_dir, &packages).unwrap();
-
-        // Remove both package hashes.
-        remove_gc_roots(&gen_dir, &["abc123".into(), "ghi789".into()]).unwrap();
-
-        assert!(gen_dir.join("usr/abc123").symlink_metadata().is_err());
-        assert!(gen_dir.join("usr/ghi789").symlink_metadata().is_err());
     }
 
     // -----------------------------------------------------------------------

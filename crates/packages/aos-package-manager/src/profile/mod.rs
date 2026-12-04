@@ -373,15 +373,6 @@ impl Profile {
 // ---------------------------------------------------------------------------
 
 impl Generation {
-    /// Check if this generation has a `usr/` directory with at least one root.
-    pub fn has_roots(&self) -> bool {
-        let usr_dir = self.path.join("usr");
-        match std::fs::read_dir(&usr_dir) {
-            Ok(mut entries) => entries.next().is_some(),
-            Err(_) => false,
-        }
-    }
-
     /// List all `usr/{hash}` roots in this generation.
     ///
     /// Returns `Vec<(hash, symlink_target_path)>`.
@@ -652,16 +643,6 @@ mod tests {
         let state = profile.state().unwrap();
         assert_eq!(state.current_generation, 1);
         assert_eq!(state.next_generation, 2);
-    }
-
-    // 11. Generation::has_roots returns false for empty gen
-    #[test]
-    fn has_roots_empty_generation() {
-        let tmp = TempDir::new().unwrap();
-        let profile = test_profile(&tmp);
-        let g1 = profile.new_generation().unwrap();
-
-        assert!(!g1.has_roots());
     }
 
     // 12. Generation::roots lists usr/ entries

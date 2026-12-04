@@ -8,7 +8,6 @@ description = "Validated storage provisioning intent, block topology, and canoni
 [dependencies]
 aos-core.workspace = true
 anyhow.workspace = true
-aos-module-format.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

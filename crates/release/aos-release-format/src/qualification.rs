@@ -509,21 +509,6 @@ impl QualificationContract {
             .ok_or_else(|| anyhow::anyhow!("unknown fitness kind {kind}"))
     }
 
-    /// Returns the requirement ids every profile requires: the destination-
-    /// independent baseline used for build evidence and snapshots.
-    #[must_use]
-    pub fn baseline_requirements(&self) -> BTreeSet<&str> {
-        let mut profiles = self.profiles.iter();
-        let Some(first) = profiles.next() else {
-            return BTreeSet::new();
-        };
-        let mut baseline: BTreeSet<&str> = first.requirements.iter().map(String::as_str).collect();
-        for profile in profiles {
-            baseline.retain(|id| profile.requires(id));
-        }
-        baseline
-    }
-
     /// Derives the gate identity of one requirement.
     ///
     /// # Errors

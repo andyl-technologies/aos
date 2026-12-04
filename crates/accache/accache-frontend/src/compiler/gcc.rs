@@ -202,8 +202,6 @@ where
     let mut compilation = false;
     let mut multiple_input = false;
     let mut multiple_input_files = Vec::new();
-    let mut pedantic_flag = false;
-    let mut language_extensions = true; // by default, GCC allows extensions
     let mut split_dwarf = false;
     let mut need_explicit_dep_target = false;
     let mut dep_path = None;
@@ -229,8 +227,6 @@ where
     // Custom iterator to expand `@` arguments which stand for reading a file
     // and interpreting it as a list of more arguments.
     let it = ExpandIncludeFile::new(cwd, arguments);
-
-    let mut too_hard_for_preprocessor_cache_mode = None;
 
     let mut args_iter = ArgsIter::new(it, arg_info);
     if kind == CCompilerKind::Clang {
@@ -263,9 +259,7 @@ where
                 cannot_cache!(arg.flag_str().expect("Can't be Argument::Raw/UnknownFlag",))
             }
             Some(ModuleOnlyFlag) => module_only_flag = true,
-            Some(PedanticFlag) => pedantic_flag = true,
-            // standard values vary, but extension values all start with "gnu"
-            Some(Standard(version)) => language_extensions = version.starts_with("gnu"),
+            Some(PedanticFlag) | Some(Standard(_)) => {}
             Some(SplitDwarf) => split_dwarf = true,
             Some(DoCompilation) => {
                 compilation = true;
@@ -343,14 +337,7 @@ where
                     "c++" => Some(Language::Cxx),
                     "c++-header" => Some(Language::CxxHeader),
                     "c++-module" => Some(Language::CxxModule),
-                    "objective-c" => Some(Language::ObjectiveC),
-                    "objective-c-header" => Some(Language::ObjectiveCHeader),
-                    "objective-c++" => Some(Language::ObjectiveCxx),
-                    "objective-c++-header" => Some(Language::ObjectiveCxxHeader),
-                    "cu" => Some(Language::Cuda),
                     "rs" => Some(Language::Rust),
-                    "cuda" => Some(Language::Cuda),
-                    "hip" => Some(Language::Hip),
                     _ => cannot_cache!("-x"),
                 };
             }
@@ -418,16 +405,9 @@ where
                 extra_hash_files.push(cwd.join(path));
                 &mut common_args
             }
-            Some(PreprocessorArgument(_)) => {
-                too_hard_for_preprocessor_cache_mode = match arg.flag_str() {
-                    Some(s) if s == "-Xpreprocessor" || s == "-Wp" => Some(arg.to_os_string()),
-                    _ => None,
-                };
-                &mut preprocessor_args
-            }
-            Some(PreprocessorArgumentFlag) | Some(PreprocessorArgumentPath(_)) => {
-                &mut preprocessor_args
-            }
+            Some(PreprocessorArgument(_))
+            | Some(PreprocessorArgumentFlag)
+            | Some(PreprocessorArgumentPath(_)) => &mut preprocessor_args,
             Some(DepArgumentPath(_)) | Some(NeedDepTarget) => &mut dependency_args,
             Some(DoCompilation)
             | Some(Language(_))
@@ -595,10 +575,6 @@ where
             },
         );
     }
-    let suppress_rewrite_includes_only = match kind {
-        CCompilerKind::Gcc => language_extensions && pedantic_flag,
-        _ => false,
-    };
     if outputs_gcno {
         let gcno = output.with_extension("gcno");
         outputs.insert(
@@ -674,14 +650,10 @@ where
         common_args,
         arch_args,
         unhashed_args,
-        extra_dist_files: vec![],
         extra_hash_files,
         uses_external_assembler: !integrated_assembler,
-        msvc_show_includes: false,
         profile_generate,
         color_mode,
-        suppress_rewrite_includes_only,
-        too_hard_for_preprocessor_cache_mode,
     })
 }
 
@@ -881,7 +853,6 @@ use temp_env::{with_var,with_var_unset};
             compilation_flag,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -903,7 +874,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
-        assert!(!msvc_show_includes);
     }
 
 
@@ -927,7 +897,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -948,7 +917,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
-        assert!(!msvc_show_includes);
     }
 
 
@@ -973,41 +941,6 @@ use temp_env::{with_var,with_var_unset};
 
 
     #[test]
-    fn test_parse_arguments_objc_header_language() {
-        let args = stringvec!["-x", "objective-c-header", "-c", "foo.h", "-o", "foo.o"];
-        let ParsedArguments {
-            input,
-            language,
-            compilation_flag,
-            outputs,
-            preprocessor_args,
-            msvc_show_includes,
-            common_args,
-            ..
-        } = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(Some("foo.h"), input.to_str());
-        assert_eq!(Language::ObjectiveCHeader, language);
-        assert_eq!(Some("-c"), compilation_flag.to_str());
-        assert_map_contains!(
-            outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: "foo.o".into(),
-                    optional: false
-                }
-            )
-        );
-        assert!(preprocessor_args.is_empty());
-        assert!(common_args.is_empty());
-        assert!(!msvc_show_includes);
-    }
-
-
-    #[test]
     fn test_parse_arguments_split_dwarf() {
         let args = stringvec!["-gsplit-dwarf", "-c", "foo.cpp", "-o", "foo.o"];
         let ParsedArguments {
@@ -1015,7 +948,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1049,7 +981,6 @@ use temp_env::{with_var,with_var_unset};
             common_args.contains(&"-gsplit-dwarf".into())
                 && common_args.contains(&"-D_gsplit_dwarf_path=foo.dwo".into())
         );
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1073,7 +1004,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1094,7 +1024,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert_eq!(3, common_args.len());
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1106,7 +1035,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             profile_generate,
             ..
@@ -1135,7 +1063,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert_eq!(ovec!["--coverage"], common_args);
-        assert!(!msvc_show_includes);
         assert!(profile_generate);
     }
 
@@ -1206,7 +1133,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             profile_generate,
             ..
@@ -1235,7 +1161,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert_eq!(ovec!["-ftest-coverage"], common_args);
-        assert!(!msvc_show_includes);
         assert!(profile_generate);
     }
 
@@ -1248,7 +1173,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             profile_generate,
             ..
@@ -1270,7 +1194,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert_eq!(ovec!["-fprofile-generate"], common_args);
-        assert!(!msvc_show_includes);
         assert!(profile_generate);
     }
 
@@ -1283,7 +1206,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1304,7 +1226,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert_eq!(ovec!["-fabc", "-mxyz"], common_args);
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1318,7 +1239,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1339,7 +1259,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert_eq!(ovec!["-Iinclude", "-include", "file"], preprocessor_args);
         assert_eq!(ovec!["-fabc"], common_args);
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1363,7 +1282,6 @@ use temp_env::{with_var,with_var_unset};
             outputs,
             dependency_args,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1392,7 +1310,6 @@ use temp_env::{with_var,with_var_unset};
         assert_eq!(ovec!["-MF", "foo.o.d"], dependency_args);
         assert_eq!(ovec!["-nostdinc"], preprocessor_args);
         assert_eq!(ovec!["-fabc"], common_args);
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1514,7 +1431,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             dependency_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1542,7 +1458,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert_eq!(ovec!["-MF", "foo.o.d"], dependency_args);
         assert_eq!(ovec!["-fabc"], common_args);
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1557,7 +1472,6 @@ use temp_env::{with_var,with_var_unset};
             outputs,
             dependency_args,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1589,7 +1503,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert_eq!(ovec!["-fabc"], common_args);
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1604,7 +1517,6 @@ use temp_env::{with_var,with_var_unset};
             outputs,
             dependency_args,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1636,7 +1548,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert_eq!(ovec!["-fabc"], common_args);
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1668,7 +1579,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             dependency_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1699,7 +1609,6 @@ use temp_env::{with_var,with_var_unset};
             dependency_args
         );
         assert_eq!(ovec!["-fabc"], common_args);
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1711,7 +1620,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             dependency_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, false) {
@@ -1735,7 +1643,6 @@ use temp_env::{with_var,with_var_unset};
             dependency_args
         );
         assert_eq!(ovec!["-fabc"], common_args);
-        assert!(!msvc_show_includes);
     }
 
 
@@ -1948,7 +1855,6 @@ use temp_env::{with_var,with_var_unset};
                 compilation_flag,
                 outputs,
                 preprocessor_args,
-                msvc_show_includes,
                 common_args,
                 arch_args,
                 ..
@@ -1972,7 +1878,6 @@ use temp_env::{with_var,with_var_unset};
             assert!(preprocessor_args.is_empty());
             assert_eq!(ovec!["-fPIC"], common_args);
             assert_eq!(ovec!["-arch", "arm64", "-arch", "i386"], arch_args);
-            assert!(!msvc_show_includes);
         });
     }
 
@@ -1997,7 +1902,6 @@ use temp_env::{with_var,with_var_unset};
             language,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(vec![arg], false) {
@@ -2018,7 +1922,6 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
-        assert!(!msvc_show_includes);
     }
 
 
@@ -2115,7 +2018,6 @@ use temp_env::{with_var,with_var_unset};
             compilation_flag,
             outputs,
             preprocessor_args,
-            msvc_show_includes,
             common_args,
             ..
         } = match parse_arguments_(args, true) {
@@ -2137,38 +2039,5 @@ use temp_env::{with_var,with_var_unset};
         );
         assert!(preprocessor_args.is_empty());
         assert!(common_args.is_empty());
-        assert!(!msvc_show_includes);
     }
-
-
-    #[test]
-    fn test_too_hard_for_preprocessor_cache_mode() {
-        let args = stringvec!["-c", "foo.c", "-o", "foo.o"];
-        let parsed_args = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert!(parsed_args.too_hard_for_preprocessor_cache_mode.is_none());
-
-        let args = stringvec!["-c", "foo.c", "-o", "foo.o", "-Xpreprocessor", "-M"];
-        let parsed_args = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(
-            parsed_args.too_hard_for_preprocessor_cache_mode,
-            Some("-Xpreprocessor".into())
-        );
-
-        let args = stringvec!["-c", "foo.c", "-o", "foo.o", r#"-Wp,-DFOO="something""#];
-        let parsed_args = match parse_arguments_(args, false) {
-            CompilerArguments::Ok(args) => args,
-            o => panic!("Got unexpected parse result: {:?}", o),
-        };
-        assert_eq!(
-            parsed_args.too_hard_for_preprocessor_cache_mode,
-            Some("-Wp".into())
-        );
-    }
-
 }

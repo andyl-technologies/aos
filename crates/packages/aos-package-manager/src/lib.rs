@@ -25,7 +25,7 @@ pub mod clean;
 pub(crate) mod confirm;
 use aos_registry_client::config;
 pub mod config_eval;
-pub mod config_trust;
+pub use aos_platform_metadata::trust as config_trust;
 mod container_environment;
 pub mod container_init_sync;
 mod container_runtime;

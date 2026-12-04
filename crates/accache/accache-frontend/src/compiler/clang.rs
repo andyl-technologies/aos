@@ -26,11 +26,8 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("--dependent-lib", OsString, Concatenated(b'='), PassThrough),
     take_arg!("--embed-dir", OsString, Concatenated(b'='), TooHard),
     take_arg!("--extract-api-ignores", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("--hip-device-lib-path", PathBuf, Concatenated(b'='), PassThroughPath),
-    take_arg!("--hip-path", PathBuf, Concatenated(b'='), PassThroughPath),
     flag!("--precompile", ModuleOnlyFlag),
     flag!("--precompile-reduced-bmi", ModuleOnlyFlag),
-    take_arg!("--rocm-path", PathBuf, Concatenated(b'='), PassThroughPath),
     take_arg!("--save-stats", OsString, Concatenated(b'='), TooHard),
     take_arg!("--serialize-diagnostics", OsString, Separated, PassThrough),
     take_arg!("--symbol-graph-dir", OsString, Concatenated(b'='), TooHard),
@@ -42,7 +39,6 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     take_arg!("-MJ", OsString, CanBeSeparated, TooHard),
     take_arg!("-MQ", OsString, CanBeSeparated, DepTarget),
     take_arg!("-MT", OsString, CanBeSeparated, DepTarget),
-    flag!("-Wno-unknown-cuda-version", PassThroughFlag),
     flag!("-Wno-unused-parameter", PassThroughFlag),
     take_arg!("-Xclang", OsString, Separated, XClang),
     take_arg!("-add-plugin", OsString, Separated, PassThrough),
@@ -55,7 +51,6 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("-fbuiltin-module-map", TooHardFlag),
     take_arg!("-fcodegen-data-generate", OsString, Concatenated(b'='), TooHard),
     flag!("-fcolor-diagnostics", DiagnosticsColorFlag),
-    flag!("-fcuda-allow-variadic-functions", PassThroughFlag),
     flag!("-fcxx-modules", TooHardFlag),
     take_arg!("-fdebug-compilation-dir", OsString, Separated, PassThrough),
     take_arg!("-fembed-offload-object", PathBuf, Concatenated(b'='), ExtraHashFile),
@@ -114,8 +109,6 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("-mrelax-all", PassThroughFlag),
     flag!("-no-integrated-as", NoIntegratedAs),
     flag!("-no-opaque-pointers", PreprocessorArgumentFlag),
-    // Note: this is ROCm clang specific. Parallelism level shouldn't affect output.
-    take_arg!("-parallel-jobs", OsString, Concatenated(b'='), Unhashed),
     take_arg!("-plugin-arg", OsString, Concatenated(b'-'), PassThrough),
     take_arg!("-save-stats", OsString, Concatenated(b'='), TooHard),
     take_arg!("-target", OsString, Separated, PassThrough),
@@ -123,7 +116,6 @@ counted_array!(pub static ARGS: [ArgInfo<gcc::ArgData>; _] = [
     flag!("-verify-pch", PassThroughFlag),
     take_arg!("-vfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath), // same as -ivfsoverlay
     take_arg!("-working-directory", OsString, CanBeSeparated(b'='), TooHard),
-    take_arg!("/winsysroot", PathBuf, CanBeSeparated, PassThroughPath),
 ]);
 
 // Maps the `-fprofile-use` argument to the actual path of the
@@ -200,8 +192,7 @@ use std::io::Write;
             "-o",
             "foo.o",
             "-include",
-            "file",
-            "/winsysroot../some/dir"
+            "file"
         );
         assert_eq!(Some("foo.cxx"), a.input.to_str());
         assert_eq!(Language::Cxx, a.language);
@@ -216,244 +207,9 @@ use std::io::Write;
             )
         );
         assert_eq!(ovec!["-Iinclude", "-include", "file"], a.preprocessor_args);
-        assert_eq!(ovec!["-fabc", "/winsysroot", "../some/dir"], a.common_args);
+        assert_eq!(ovec!["-fabc"], a.common_args);
         assert_eq!(ovec!["-arch", "xyz"], a.arch_args);
     }
-
-
-    #[test]
-    fn test_parse_arguments_cuda() {
-        let a = parses!("-c", "foo.cu", "-o", "foo.o");
-        assert_eq!(Some("foo.cu"), a.input.to_str());
-        assert_eq!(Language::Cuda, a.language);
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
-        assert!(a.preprocessor_args.is_empty());
-        assert!(a.common_args.is_empty());
-    }
-
-
-    #[test]
-    fn test_parse_arguments_cuda_flags() {
-        let a = parses!(
-            "-c",
-            "foo.cpp",
-            "-x",
-            "cuda",
-            "--cuda-gpu-arch=sm_50",
-            "-o",
-            "foo.o"
-        );
-        assert_eq!(Some("foo.cpp"), a.input.to_str());
-        assert_eq!(Language::Cuda, a.language);
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
-        assert!(a.preprocessor_args.is_empty());
-        assert_eq!(ovec!["--cuda-gpu-arch=sm_50"], a.common_args);
-
-        let b = parses!(
-            "-c",
-            "foo.cpp",
-            "-x",
-            "cu",
-            "--cuda-gpu-arch=sm_50",
-            "--no-cuda-include-ptx=sm_50",
-            "-o",
-            "foo.o"
-        );
-        assert_eq!(Some("foo.cpp"), b.input.to_str());
-        assert_eq!(Language::Cuda, b.language);
-        assert_map_contains!(
-            b.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
-        assert!(b.preprocessor_args.is_empty());
-        assert_eq!(
-            ovec!["--cuda-gpu-arch=sm_50", "--no-cuda-include-ptx=sm_50"],
-            b.common_args
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_hip() {
-        let a = parses!("-c", "foo.hip", "-o", "foo.o");
-        assert_eq!(Some("foo.hip"), a.input.to_str());
-        assert_eq!(Language::Hip, a.language);
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
-        assert!(a.preprocessor_args.is_empty());
-        assert!(a.common_args.is_empty());
-    }
-
-
-    #[test]
-    fn test_parse_arguments_hip_flags() {
-        let a = parses!(
-            "-c",
-            "foo.cpp",
-            "-x",
-            "hip",
-            "--offload-arch=gfx900",
-            "-o",
-            "foo.o"
-        );
-        assert_eq!(Some("foo.cpp"), a.input.to_str());
-        assert_eq!(Language::Hip, a.language);
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
-        assert!(a.preprocessor_args.is_empty());
-        assert_eq!(ovec!["--offload-arch=gfx900"], a.common_args);
-
-        let b = parses!(
-            "-c",
-            "foo.cpp",
-            "-x",
-            "hip",
-            "--offload-arch=gfx900",
-            "-o",
-            "foo.o"
-        );
-        assert_eq!(Some("foo.cpp"), b.input.to_str());
-        assert_eq!(Language::Hip, b.language);
-        assert_map_contains!(
-            b.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
-        assert!(b.preprocessor_args.is_empty());
-        assert_eq!(ovec!["--offload-arch=gfx900"], b.common_args);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_hip_paths() {
-        let a = parses!(
-            "-c",
-            "foo.cpp",
-            "-x",
-            "hip",
-            "--offload-arch=gfx900",
-            "-o",
-            "foo.o",
-            "--hip-path=/usr"
-        );
-        assert_eq!(Some("foo.cpp"), a.input.to_str());
-        assert_eq!(Language::Hip, a.language);
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
-        assert!(a.preprocessor_args.is_empty());
-        assert_eq!(
-            ovec!["--offload-arch=gfx900", "--hip-path=/usr"],
-            a.common_args
-        );
-
-        let b = parses!(
-            "-c",
-            "foo.cpp",
-            "-x",
-            "hip",
-            "--offload-arch=gfx900",
-            "-o",
-            "foo.o",
-            "--hip-device-lib-path=/usr/lib64/amdgcn/bitcode"
-        );
-        assert_eq!(Some("foo.cpp"), b.input.to_str());
-        assert_eq!(Language::Hip, b.language);
-        assert_map_contains!(
-            b.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
-        assert!(b.preprocessor_args.is_empty());
-        assert_eq!(
-            ovec![
-                "--offload-arch=gfx900",
-                "--hip-device-lib-path=/usr/lib64/amdgcn/bitcode"
-            ],
-            b.common_args
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_hip_unhash_parallel_jobs() {
-        let a = parses!(
-            "-c",
-            "foo.cpp",
-            "-x",
-            "hip",
-            "--offload-arch=gfx900",
-            "-parallel-jobs=5",
-            "-o",
-            "foo.o",
-            "--hip-path=/usr"
-        );
-        assert_eq!(Language::Hip, a.language);
-        assert!(a.preprocessor_args.is_empty());
-        assert_eq!(
-            ovec!["--offload-arch=gfx900", "--hip-path=/usr"],
-            a.common_args
-        );
-        assert_eq!(ovec!["-parallel-jobs=5"], a.unhashed_args,);
-    }
-
 
     #[test]
     fn test_parse_arguments_others() {
@@ -462,7 +218,7 @@ use std::io::Write;
             "-c",
             "foo.c",
             "-target",
-            "x86_64-apple-darwin11",
+            "x86_64-unknown-linux-gnu",
             "-o",
             "foo.o"
         );

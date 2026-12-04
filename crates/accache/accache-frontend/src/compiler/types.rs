@@ -57,18 +57,7 @@ pub enum Language {
     CPreprocessed,
     CxxHeader,
     CxxPreprocessed,
-    ObjectiveC,
-    ObjectiveCHeader,
-    ObjectiveCPreprocessed,
-    ObjectiveCxx,
-    ObjectiveCxxPreprocessed,
-    ObjectiveCxxHeader,
-    Cuda,
-    CudaFE,
-    Ptx,
-    Cubin,
     Rust,
-    Hip,
     CxxModule,
 }
 
@@ -88,16 +77,7 @@ impl Language {
             Some("H") | Some("hh") | Some("hp") | Some("hpp") | Some("HPP") | Some("hxx")
             | Some("h++") | Some("tcc") => Some(Language::CxxHeader),
             Some("cppm") | Some("ixx") => Some(Language::CxxModule),
-            Some("m") => Some(Language::ObjectiveC),
-            Some("mi") => Some(Language::ObjectiveCPreprocessed),
-            Some("M") | Some("mm") => Some(Language::ObjectiveCxx),
-            Some("mii") => Some(Language::ObjectiveCxxPreprocessed),
-            Some("cu") => Some(Language::Cuda),
-            Some("ptx") => Some(Language::Ptx),
-            Some("cubin") => Some(Language::Cubin),
-            // TODO cy
             Some("rs") => Some(Language::Rust),
-            Some("hip") => Some(Language::Hip),
             e => {
                 trace!("Unknown source extension: {}", e.unwrap_or("(None)"));
                 None
@@ -116,16 +96,7 @@ impl Language {
             Language::CxxHeader => "c++Header",
             Language::CxxPreprocessed => "c++Preprocessed",
             Language::GenericHeader => "c/c++",
-            Language::ObjectiveC | Language::ObjectiveCHeader => "objc",
-            Language::ObjectiveCPreprocessed => "objcPreprocessed",
-            Language::ObjectiveCxx | Language::ObjectiveCxxHeader => "objc++",
-            Language::ObjectiveCxxPreprocessed => "objc++Preprocessed",
-            Language::Cuda => "cuda",
-            Language::CudaFE => "cuda",
-            Language::Ptx => "ptx",
-            Language::Cubin => "cubin",
             Language::Rust => "rust",
-            Language::Hip => "hip",
             Language::CxxModule => "c++-module",
         }
     }
@@ -136,8 +107,6 @@ impl Language {
             Language::Assembler
                 | Language::CPreprocessed
                 | Language::CxxPreprocessed
-                | Language::ObjectiveCPreprocessed
-                | Language::ObjectiveCxxPreprocessed
                 | Language::Rust
         )
     }
@@ -145,11 +114,7 @@ impl Language {
     pub fn is_c_like_header(self) -> bool {
         matches!(
             self,
-            Language::CHeader
-                | Language::CxxHeader
-                | Language::ObjectiveCHeader
-                | Language::ObjectiveCxxHeader
-                | Language::GenericHeader
+            Language::CHeader | Language::CxxHeader | Language::GenericHeader
         )
     }
 
@@ -158,14 +123,12 @@ impl Language {
             Language::AssemblerToPreprocess => Some(Language::Assembler),
             Language::C => Some(Language::CPreprocessed),
             Language::Cxx => Some(Language::CxxPreprocessed),
-            Language::ObjectiveC => Some(Language::ObjectiveCPreprocessed),
-            Language::ObjectiveCxx => Some(Language::ObjectiveCxxPreprocessed),
             _ => None,
         }
     }
 
-    /// Common implementation for GCC and Clang language argument mapping
-    fn to_compiler_arg(self, cuda_arg: &'static str) -> Option<&'static str> {
+    /// Common implementation for GCC and Clang language argument mapping.
+    fn to_compiler_arg(self) -> Option<&'static str> {
         match self {
             Language::AssemblerToPreprocess => Some("assembler-with-cpp"),
             Language::Assembler => Some("assembler"),
@@ -175,18 +138,7 @@ impl Language {
             Language::Cxx => Some("c++"),
             Language::CxxHeader => Some("c++-header"),
             Language::CxxPreprocessed => Some("c++-cpp-output"),
-            Language::ObjectiveC => Some("objective-c"),
-            Language::ObjectiveCHeader => Some("objective-c-header"),
-            Language::ObjectiveCPreprocessed => Some("objective-c-cpp-output"),
-            Language::ObjectiveCxx => Some("objective-c++"),
-            Language::ObjectiveCxxHeader => Some("objective-c++-header"),
-            Language::ObjectiveCxxPreprocessed => Some("objective-c++-cpp-output"),
-            Language::Cuda => Some(cuda_arg),
-            Language::CudaFE => None,
-            Language::Ptx => None,
-            Language::Cubin => None,
             Language::Rust => None, // Let the compiler decide
-            Language::Hip => Some("hip"),
             Language::GenericHeader => None, // Let the compiler decide
             Language::CxxModule => Some("c++-module"),
         }
@@ -195,13 +147,13 @@ impl Language {
     /// Returns the GCC-specific language argument for the `-x` flag
     /// https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html
     pub fn to_gcc_arg(self) -> Option<&'static str> {
-        self.to_compiler_arg("cu")
+        self.to_compiler_arg()
     }
 
     /// Returns the Clang-specific language argument for the `-x` flag
     /// https://github.com/llvm/llvm-project/blob/main/clang/include/clang/Driver/Types.def
     pub fn to_clang_arg(self) -> Option<&'static str> {
-        self.to_compiler_arg("cuda")
+        self.to_compiler_arg()
     }
 }
 

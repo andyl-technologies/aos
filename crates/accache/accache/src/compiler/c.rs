@@ -767,10 +767,7 @@ pub(super) fn configure(
         ensure!(
             matches!(
                 parsed.language,
-                Language::CPreprocessed
-                    | Language::CxxPreprocessed
-                    | Language::ObjectiveCPreprocessed
-                    | Language::ObjectiveCxxPreprocessed
+                Language::CPreprocessed | Language::CxxPreprocessed
             ),
             "unsupported GCC/Clang language driver"
         );

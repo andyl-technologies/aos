@@ -66,7 +66,7 @@ fn verified_release_inventory_is_closed_sorted_and_rejects_missing_layers() {
     let release = support::add_signed_release_graph(&fixture);
     let graph = aos_oci::registry::verified_release_graph(fixture.root(), &release)
         .expect("complete graph inventory");
-    assert_eq!(graph.len(), 18);
+    assert_eq!(graph.len(), 20);
     assert!(graph.windows(2).all(|pair| pair[0].digest < pair[1].digest));
     assert!(
         graph
@@ -150,7 +150,7 @@ async fn interrupted_signed_release_graph_resumes_offsets_and_withholds_all_tags
         .await
         .expect("resume the exact immutable graph");
     assert_eq!(pushed.root_index_digest, release.oci.index.digest);
-    assert_eq!(pushed.object_count, 18);
+    assert_eq!(pushed.object_count, 20);
     assert!(
         registry
             .state
@@ -183,13 +183,11 @@ async fn signed_release_push_uploads_every_evidence_object_by_digest_only() {
     .expect("immutable release reference");
     let client =
         RegistryClient::new(&reference, Some(&registry.origin), None).expect("registry client");
+    let state_parent = tempfile::tempdir().expect("state parent");
     let options = PushOptions {
         source: fixture.root().to_path_buf(),
         platform: PlatformSelector::native(),
-        state_directory: tempfile::tempdir()
-            .expect("state parent")
-            .path()
-            .join("state"),
+        state_directory: state_parent.path().join("state"),
         chunk_bytes: 17,
         cancellation: CancellationToken::new(),
         events: None,
@@ -240,10 +238,8 @@ async fn interrupted_pull_resumes_by_range_and_verifies_the_layout() {
         Some("hub-seed-secret".to_string()),
     )
     .expect("registry client");
-    let destination = tempfile::tempdir()
-        .expect("pull parent")
-        .path()
-        .join("layout");
+    let pull_parent = tempfile::tempdir().expect("pull parent");
+    let destination = pull_parent.path().join("layout");
     let (event_sender, mut event_receiver) = mpsc::unbounded_channel();
     let options = PullOptions {
         destination: destination.clone(),
@@ -378,11 +374,9 @@ async fn cancellation_is_observed_before_network_or_pointer_effects() {
         .expect("registry client");
     let cancellation = CancellationToken::new();
     cancellation.cancel();
+    let pull_root = tempfile::tempdir().expect("pull root");
     let options = PullOptions {
-        destination: tempfile::tempdir()
-            .expect("pull root")
-            .path()
-            .join("layout"),
+        destination: pull_root.path().join("layout"),
         platform: PlatformSelector::parse("linux/amd64").expect("platform"),
         cancellation,
         events: None,
@@ -435,12 +429,8 @@ async fn manifest_redirect_does_not_forward_credentials_or_follow_the_body() {
         Some("credential-that-must-not-be-forwarded".to_string()),
     )
     .expect("redirect client");
-    let options = PullOptions::native(
-        tempfile::tempdir()
-            .expect("redirect output")
-            .path()
-            .join("layout"),
-    );
+    let redirect_output = tempfile::tempdir().expect("redirect output");
+    let options = PullOptions::native(redirect_output.path().join("layout"));
     client
         .pull(&reference, &options)
         .await
@@ -534,11 +524,9 @@ async fn in_flight_manifest_wait_is_cancellable_and_clients_are_authority_bound(
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         cancel.cancel();
     });
+    let stall_output = tempfile::tempdir().expect("stall output");
     let options = PullOptions {
-        destination: tempfile::tempdir()
-            .expect("stall output")
-            .path()
-            .join("layout"),
+        destination: stall_output.path().join("layout"),
         platform: PlatformSelector::parse("linux/amd64").expect("platform"),
         cancellation,
         events: None,
@@ -587,11 +575,9 @@ async fn in_flight_blob_and_upload_waits_are_cancellable() {
             tokio::task::yield_now().await;
         }
     });
+    let pull_parent = tempfile::tempdir().expect("pull parent");
     let pull_options = PullOptions {
-        destination: tempfile::tempdir()
-            .expect("pull parent")
-            .path()
-            .join("layout"),
+        destination: pull_parent.path().join("layout"),
         platform: PlatformSelector::parse("linux/amd64").expect("platform"),
         cancellation: pull_cancellation,
         events: None,
@@ -684,12 +670,8 @@ async fn oversized_manifest_bodies_are_rejected_before_buffering() {
         );
     let client = RegistryClient::new(&registry.reference, Some(&registry.origin), None)
         .expect("registry client");
-    let options = PullOptions::native(
-        tempfile::tempdir()
-            .expect("pull parent")
-            .path()
-            .join("layout"),
-    );
+    let pull_parent = tempfile::tempdir().expect("pull parent");
+    let options = PullOptions::native(pull_parent.path().join("layout"));
     let error = client
         .pull(&registry.reference, &options)
         .await
@@ -1307,12 +1289,8 @@ async fn nested_multi_platform_index_selects_the_matching_branch() {
     }
     let client = RegistryClient::new(&registry.reference, Some(&registry.origin), None)
         .expect("registry client");
-    let options = PullOptions::native(
-        tempfile::tempdir()
-            .expect("nested pull")
-            .path()
-            .join("layout"),
-    );
+    let nested_pull = tempfile::tempdir().expect("nested pull");
+    let options = PullOptions::native(nested_pull.path().join("layout"));
     let verified = client
         .pull(&registry.reference, &options)
         .await
@@ -1334,12 +1312,8 @@ async fn child_manifest_media_type_must_match_its_descriptor() {
         .0 = MediaType::DockerImageManifest.as_str().to_string();
     let client = RegistryClient::new(&registry.reference, Some(&registry.origin), None)
         .expect("registry client");
-    let options = PullOptions::native(
-        tempfile::tempdir()
-            .expect("media mismatch pull")
-            .path()
-            .join("layout"),
-    );
+    let media_mismatch_pull = tempfile::tempdir().expect("media mismatch pull");
+    let options = PullOptions::native(media_mismatch_pull.path().join("layout"));
     let error = client
         .pull(&registry.reference, &options)
         .await
@@ -1622,10 +1596,8 @@ async fn bearer_failures_never_render_seed_credentials() {
         Some(secret.to_string()),
     )
     .expect("registry client");
-    let destination = tempfile::tempdir()
-        .expect("pull parent")
-        .path()
-        .join("layout");
+    let pull_parent = tempfile::tempdir().expect("pull parent");
+    let destination = pull_parent.path().join("layout");
     let options = PullOptions::native(destination);
     let error = client
         .pull(&registry.reference, &options)

@@ -1949,6 +1949,3 @@ mod tests {
         assert_eq!(file.cache_control, cache_control, "{relative_path}");
     }
 }
-
-/// Re-exports the immutable-only persistent draft uploader.
-pub use super::static_stage::stage_static_origin_to_all;

@@ -29,9 +29,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aos_boot_identity::BootSlot;
+use aos_boot_media::device::InstalledLayout;
 use aos_boot_media::{MediaError, Tools, digest};
 
-use crate::device::{HostLayout, discover_host_layout, discover_recovery_media};
+use crate::device::{discover_host_layout, discover_recovery_media};
 use crate::maintenance::RestoreAuthorization;
 use crate::status::RecoveryCopy;
 
@@ -98,7 +99,7 @@ pub struct VerifiedBundle {
     /// Signed release identity displayed before destructive confirmation.
     pub release: String,
     components: BTreeMap<String, Component>,
-    host: HostLayout,
+    host: InstalledLayout,
 }
 
 impl VerifiedBundle {

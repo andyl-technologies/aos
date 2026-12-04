@@ -9,7 +9,6 @@ pub mod objectstore;
 pub mod pack;
 pub mod release;
 pub mod staging;
-pub mod static_stage;
 pub mod static_upload;
 mod thinpack;
 pub mod transport;

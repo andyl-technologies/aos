@@ -13,7 +13,7 @@ use crate::identity::RunId;
 use crate::plan::PackageUpdatePlanV1;
 use crate::remote::{PullRequestObservationV1, PullRequestPublicationV2};
 use crate::run::{GateResultsV1, PackageUpdateRunV1, RepairAttemptV1};
-use crate::workflow::{DiscoveryDecision, GateOutcome, RunState, TaskStatus};
+use crate::workflow::TaskStatus;
 
 /// Classifies the outcome of the requested command independently of run state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -424,32 +424,6 @@ pub struct TaskView {
     /// Child tasks in deterministic display order.
     #[serde(default)]
     pub children: Vec<TaskView>,
-}
-
-/// Reduces durable and transient state into one renderer-neutral view.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct MaintenanceView {
-    /// Human title for the current durable object.
-    pub title: String,
-    /// Upstream-evidence axis, when the view concerns discovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discovery: Option<DiscoveryDecision>,
-    /// Durable run-state axis, when a run exists.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_state: Option<RunState>,
-    /// Gate-outcome axis, when a gate is selected.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate: Option<GateOutcome>,
-    /// Controller-owned task tree.
-    #[serde(default)]
-    pub tasks: Vec<TaskView>,
-    /// Structured warnings and errors.
-    #[serde(default)]
-    pub diagnostics: Vec<Diagnostic>,
-    /// Exact actions available from the verified state.
-    #[serde(default)]
-    pub actions: Vec<NextAction>,
 }
 
 /// Escapes untrusted text before terminal measurement, styling, or layout.

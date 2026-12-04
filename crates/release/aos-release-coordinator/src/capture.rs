@@ -159,20 +159,6 @@ pub fn control_file(path: &Path, label: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Copies a no-follow payload tree into a new private destination.
-///
-/// Every source file is held open while it is copied, hashed, and checked for
-/// metadata changes. Directory membership and the root identity are rechecked
-/// after traversal. Release control filenames are reserved for the caller.
-///
-/// # Errors
-///
-/// Returns an error for links, aliases, special files, unstable input,
-/// reserved control paths, excessive depth/count, or destination collisions.
-pub fn copy_payload_tree(source: &Path, destination: &Path) -> Result<Vec<CapturedFile>> {
-    copy_tree(source, destination, true, true, TreeStageMode::CopyAll)
-}
-
 /// Stages a no-follow payload tree into a new private destination, hardlinking
 /// read-only immutable artifacts when the filesystem permits it.
 ///
@@ -846,7 +832,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::{bundle, copy_payload_tree, copy_surface_tree};
+    use super::{bundle, copy_surface_tree, stage_payload_tree};
 
     fn control_files(root: &Path) -> Result<()> {
         fs::write(root.join("release-plan.json"), b"{}")?;
@@ -902,7 +888,7 @@ mod tests {
         fs::write(source.path().join("nested/artifact"), b"payload")?;
 
         let destination = parent.path().join("bundle");
-        let files = copy_payload_tree(source.path(), &destination)?;
+        let files = stage_payload_tree(source.path(), &destination)?;
 
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path.as_str(), "nested/artifact");
@@ -915,12 +901,12 @@ mod tests {
         let source = tempdir()?;
         let parent = tempdir()?;
         fs::write(source.path().join("release-manifest.json"), b"{}")?;
-        assert!(copy_payload_tree(source.path(), &parent.path().join("reserved")).is_err());
+        assert!(stage_payload_tree(source.path(), &parent.path().join("reserved")).is_err());
 
         fs::remove_file(source.path().join("release-manifest.json"))?;
         fs::write(source.path().join("artifact"), b"payload")?;
         symlink("artifact", source.path().join("alias"))?;
-        assert!(copy_payload_tree(source.path(), &parent.path().join("linked")).is_err());
+        assert!(stage_payload_tree(source.path(), &parent.path().join("linked")).is_err());
         Ok(())
     }
 

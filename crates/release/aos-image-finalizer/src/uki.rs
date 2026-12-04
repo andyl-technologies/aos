@@ -714,7 +714,8 @@ async fn extract_section(
     output: &Path,
 ) -> Result<()> {
     // Native binutils need not recognize the target architecture's PE format.
-    crate::pe_sections::extract_section(uki, section, output)
+    aos_boot_identity::pe::copy_section(uki, section, output)
+        .context("extracting image-owned PE section")
 }
 
 fn verify_pe_machine(path: &Path, expected: &str) -> Result<()> {

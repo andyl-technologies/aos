@@ -589,71 +589,6 @@ fn parse_revoked_line(line: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// TOFU decision
-// ---------------------------------------------------------------------------
-
-/// Outcome of a Trust-On-First-Use check.
-#[derive(Debug)]
-pub enum TofuDecision {
-    /// The received key matches a key we already trust.
-    AlreadyTrusted(TrustedKey),
-    /// No key is on file — the caller should prompt the user.
-    NewKey {
-        /// The received key, ready to persist once the user accepts it.
-        key: TrustedKey,
-        /// Whether the caller must obtain confirmation before trusting.
-        needs_confirmation: bool,
-    },
-    /// A different key is already trusted for this registry.
-    KeyMismatch {
-        /// The key currently on file.
-        stored: TrustedKey,
-        /// The conflicting key received from the registry.
-        received: TrustedKey,
-    },
-}
-
-/// Perform a Trust-On-First-Use check.
-///
-/// 1. Parse the `received_key` string (`registry:algorithm:base64key`).
-/// 2. Look up any existing key in `key_store`.
-/// 3. Return the appropriate [`TofuDecision`].
-///
-/// # Errors
-///
-/// Returns an error if `received_key` is malformed or uses an algorithm
-/// other than Ed25519 (see [`parse_signing_key`]).
-pub fn tofu_check(
-    key_store: &KeyStore,
-    registry: &str,
-    received_key: &str,
-) -> Result<TofuDecision> {
-    let (reg, algo, pubkey) = parse_signing_key(received_key)?;
-
-    let received = TrustedKey {
-        registry: reg.clone(),
-        algorithm: algo,
-        public_key: pubkey.clone(),
-        fingerprint: key_fingerprint(&pubkey),
-        source: KeySource::Tofu,
-    };
-
-    match key_store.lookup(registry) {
-        None => Ok(TofuDecision::NewKey {
-            key: received,
-            needs_confirmation: true,
-        }),
-        Some(existing) if existing.public_key == received.public_key => {
-            Ok(TofuDecision::AlreadyTrusted(existing))
-        }
-        Some(existing) => Ok(TofuDecision::KeyMismatch {
-            stored: existing,
-            received,
-        }),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Commit signature verification
 // ---------------------------------------------------------------------------
 
@@ -1226,67 +1161,6 @@ mod tests {
 
         assert!(!store.bootstrap_disabled("core").unwrap());
         assert_eq!(store.lookup_all("core").len(), 1);
-    }
-
-    // -- tofu_check ---------------------------------------------------------
-
-    #[test]
-    fn tofu_new_key() {
-        let tmp = TempDir::new().unwrap();
-        let store = KeyStore::new(vec![tmp.path().to_path_buf()]);
-
-        let decision = tofu_check(&store, "aos-core", "aos-core:Ed25519:Xk9m2base64Qp4=").unwrap();
-        match decision {
-            TofuDecision::NewKey {
-                key,
-                needs_confirmation,
-            } => {
-                assert!(needs_confirmation);
-                assert_eq!(key.registry, "aos-core");
-                assert_eq!(key.public_key, "Xk9m2base64Qp4=");
-            }
-            other => panic!("expected NewKey, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tofu_already_trusted() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("keys");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("aos-core.pub"),
-            "aos-core:Ed25519:Xk9m2base64Qp4=\n",
-        )
-        .unwrap();
-
-        let store = KeyStore::new(vec![dir]);
-        let decision = tofu_check(&store, "aos-core", "aos-core:Ed25519:Xk9m2base64Qp4=").unwrap();
-        match decision {
-            TofuDecision::AlreadyTrusted(key) => {
-                assert_eq!(key.registry, "aos-core");
-                assert_eq!(key.public_key, "Xk9m2base64Qp4=");
-            }
-            other => panic!("expected AlreadyTrusted, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn tofu_key_mismatch() {
-        let tmp = TempDir::new().unwrap();
-        let dir = tmp.path().join("keys");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("aos-core.pub"), "aos-core:Ed25519:AAAAAAAAAA==\n").unwrap();
-
-        let store = KeyStore::new(vec![dir]);
-        let decision = tofu_check(&store, "aos-core", "aos-core:Ed25519:BBBBBBBBBB==").unwrap();
-        match decision {
-            TofuDecision::KeyMismatch { stored, received } => {
-                assert_eq!(stored.public_key, "AAAAAAAAAA==");
-                assert_eq!(received.public_key, "BBBBBBBBBB==");
-            }
-            other => panic!("expected KeyMismatch, got {other:?}"),
-        }
     }
 
     // -- multi-key verification ----------------------------------------------

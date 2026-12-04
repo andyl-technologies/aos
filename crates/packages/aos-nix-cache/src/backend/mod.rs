@@ -601,7 +601,6 @@ pub(crate) fn add_static_metadata_headers(
 /// All fields are optional; which subset is consulted depends on the URL
 /// scheme of the cache (see [`from_url`]).
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
 pub struct AuthOptions {
     // HTTP
     /// AOS provisioning token. Presence marks the target as an AOS

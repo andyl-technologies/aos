@@ -10,8 +10,7 @@ use crate::signing::{SignatureResponse, SignerRole, SigningRequest, TrustedEd255
 
 use super::timestamp::validate_timestamp_freshness;
 use super::verify::{
-    parse_utc, require_valid_expiry, validate_common, validate_delegated, validate_root,
-    validate_targets,
+    parse_utc, require_valid_expiry, validate_common, validate_delegated, validate_targets,
 };
 
 /// TUF specification profile implemented by canonical AOS releases.
@@ -232,17 +231,6 @@ pub fn timestamp_metadata(
     let issued = parse_utc(&metadata.issued_at, "TUF timestamp issuance")?;
     validate_timestamp_freshness(&metadata, issued)?;
     Ok(metadata)
-}
-
-/// Validates a production-strength unsigned root policy before signing.
-///
-/// # Errors
-///
-/// Returns an error for malformed metadata, collapsed authorities, missing
-/// roles, weak thresholds, invalid keys, or malformed/non-UTC expiry.
-pub fn validate_root_metadata(root: &RootMetadataV1) -> Result<()> {
-    validate_root(root)?;
-    require_valid_expiry(&root.expires)
 }
 
 /// Computes the role-domain digest an external signer must authorize.
