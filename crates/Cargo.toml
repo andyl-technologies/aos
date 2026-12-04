@@ -69,7 +69,9 @@ members = [
     "hub/aos-hub-ui",
     "hub/aos-hub-worker",
 
+    "linux/aos-linux-fsverity",
     "linux/aos-linux-project-quota",
+    "linux/aos-linux-seccomp",
     "linux/aos-systemd-client",
 
     "modules/aos-module-docs",
@@ -278,7 +280,9 @@ aos-assessment = { path = "release/aos-assessment" }
 aos-package-maintenance = { path = "release/aos-package-maintenance" }
 aos-maintain-engine = { path = "release/aos-maintain-engine" }
 crucible-store = { path = "crucible/crucible-store" }
+aos-linux-fsverity = { path = "linux/aos-linux-fsverity" }
 aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }
+aos-linux-seccomp = { path = "linux/aos-linux-seccomp" }
 crucible-store-s3 = { path = "crucible/crucible-store-s3" }
 crucible-campaign = { path = "crucible/crucible-campaign" }
 aos-core = { path = "core/aos-core" }

@@ -38,12 +38,12 @@ pub fn validate_project_quota_root(
 /// Pinned authority for one operator-installed ext4 project quota.
 #[derive(Debug)]
 pub struct LinuxProjectQuotaBinding {
-    directory: OwnedFd,
-    path: PathBuf,
-    device: u64,
-    inode: u64,
-    project_id: u32,
-    limits: LinuxProjectQuotaLimits,
+    pub(crate) directory: OwnedFd,
+    pub(crate) path: PathBuf,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) project_id: u32,
+    pub(crate) limits: LinuxProjectQuotaLimits,
 }
 
 impl LinuxProjectQuotaBinding {

@@ -53,7 +53,7 @@ crates/
   core/       portable primitives
   crucible/   deterministic execution, QEMU integration, control, and storage
   hub/        Hub domain, persistence, services, clients, and deployments
-  linux/      Linux project quotas and systemd clients
+  linux/      Linux fs-verity, project quotas, seccomp filters, and systemd clients
   modules/    module formats and documentation
   nix/        Nix process and store-tool integration
   packages/   package consumption and deployment
@@ -148,7 +148,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 90 member packages. Packages inherit the workspace
+The workspace has 92 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -212,7 +212,9 @@ The workspace has 90 member packages. Packages inherit the workspace
 | `aos-hub-service` | [hub/aos-hub-service](../../crates/hub/aos-hub-service/Cargo.toml) | Runtime-neutral Hub application services, authorization, and transport adapters |
 | `aos-hub-ui` | [hub/aos-hub-ui](../../crates/hub/aos-hub-ui/Cargo.toml) | Shared Hub navigation, routes, and presentation values |
 | `aos-hub-worker` | [hub/aos-hub-worker](../../crates/hub/aos-hub-worker/Cargo.toml) | Cloudflare Worker deployment with SQLite and R2 adapters |
+| `aos-linux-fsverity` | [linux/aos-linux-fsverity](../../crates/linux/aos-linux-fsverity/Cargo.toml) | Safe Linux fs-verity ioctl wrappers for enabling, measuring, and checking file verity |
 | `aos-linux-project-quota` | [linux/aos-linux-project-quota](../../crates/linux/aos-linux-project-quota/Cargo.toml) | Pinned ext4 project-quota installation, verification, and release |
+| `aos-linux-seccomp` | [linux/aos-linux-seccomp](../../crates/linux/aos-linux-seccomp/Cargo.toml) | Pure-Rust classic BPF seccomp filter builder and Terrane syscall profiles |
 | `aos-systemd-client` | [linux/aos-systemd-client](../../crates/linux/aos-systemd-client/Cargo.toml) | Typed asynchronous client for the systemd D-Bus interface |
 | `aos-module-docs` | [modules/aos-module-docs](../../crates/modules/aos-module-docs/Cargo.toml) | Native module documentation, search, comparison, and safe renderers |
 | `aos-module-format` | [modules/aos-module-format](../../crates/modules/aos-module-format/Cargo.toml) | Portable module options, declarations, and checked activation graphs |

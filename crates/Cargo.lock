@@ -1008,11 +1008,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-linux-fsverity"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "aos-linux-project-quota"
 version = "0.1.0"
 dependencies = [
  "libc",
  "rustix",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aos-linux-seccomp"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "thiserror 2.0.18",
 ]
 
