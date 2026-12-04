@@ -795,11 +795,7 @@ fn delegated_role_matches(role: SignerRole, metadata_role: &str) -> bool {
 }
 
 fn require_utc(value: &str, label: &str) -> Result<()> {
-    if !value.ends_with('Z') {
-        bail!("{label} must be RFC 3339 UTC");
-    }
-    humantime::parse_rfc3339(value).with_context(|| format!("parsing {label}"))?;
-    Ok(())
+    crate::validation::require_utc_rfc3339(value, label)
 }
 
 #[cfg(test)]

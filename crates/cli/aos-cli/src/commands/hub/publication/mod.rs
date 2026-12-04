@@ -9,8 +9,8 @@ use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 use aos_registry_authoring::registry::hub_publication::{
     self, PublicationAccess, begin_registry_publication_chunked,
+    inventory::publication_manifest_request,
 };
-use inventory::publication_manifest_request;
 
 /// Handles the hub publish command family through the public API.
 ///
@@ -135,31 +135,3 @@ pub(crate) async fn upload_registry_publication(
     )
     .await
 }
-
-/// Delegates exact publication transfer to the shared registry adapter.
-///
-/// # Errors
-///
-/// Returns an error for credential, inventory, transfer, or publication failures.
-pub(crate) async fn prepare_registry_publication(
-    access: &HubAccessArgs,
-    registry: &str,
-    manifest: Option<&std::path::Path>,
-    root: &std::path::Path,
-    printer: &Printer,
-) -> Result<hub_types::RegistryPublication> {
-    hub_publication::prepare_registry_publication(
-        &PublicationAccess {
-            hub: access.hub.clone(),
-            token: access.token.clone(),
-        },
-        registry,
-        manifest,
-        root,
-        printer,
-    )
-    .await
-}
-
-/// Re-exports shared descriptor-pinned inventory helpers for command consumers.
-pub(crate) use aos_registry_authoring::registry::hub_publication::inventory;

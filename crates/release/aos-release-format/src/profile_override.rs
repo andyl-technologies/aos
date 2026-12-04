@@ -102,20 +102,23 @@ impl ProfileOverride {
     /// overridable, a soak below [`MINIMUM_QUALIFIED_SOAK_SECONDS`], or rings
     /// that are not strictly increasing to 256.
     pub fn validate(&self, profile: &QualificationProfile) -> Result<()> {
-        if self.schema_version != PROFILE_OVERRIDE {
-            bail!("unsupported profile override schema");
-        }
+        crate::validation::require_schema(
+            &self.schema_version,
+            PROFILE_OVERRIDE,
+            "profile override",
+        )?;
         registry_policy(&self.registry)?;
         require_identifier(&self.release_id, "override release id")?;
         require_identifier(&self.authority_id, "override authority id")?;
         parse_destination_name(&self.destination)?;
-        if self.incident_reference.trim().is_empty() {
-            bail!("profile override must reference an incident record");
-        }
-        if !self.approved_at.ends_with('Z') || humantime::parse_rfc3339(&self.approved_at).is_err()
-        {
-            bail!("profile override approval time must be RFC 3339 UTC");
-        }
+        crate::validation::require_non_empty_trimmed(
+            &self.incident_reference,
+            "profile override incident reference",
+        )?;
+        crate::validation::require_utc_rfc3339(
+            &self.approved_at,
+            "profile override approval time",
+        )?;
         if self.soak_seconds.is_none() && self.rings.is_none() {
             bail!("profile override relaxes nothing");
         }

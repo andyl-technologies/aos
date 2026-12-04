@@ -94,8 +94,10 @@ members = [
     "release/aos-advisory",
     "release/aos-assessment",
     "release/aos-image-finalizer",
+    "release/aos-maintain-engine",
     "release/aos-package-maintenance",
     "release/aos-release-coordinator",
+    "release/aos-release-engine",
     "release/aos-release-format",
     "release/aos-release-signer",
 
@@ -268,6 +270,7 @@ aos-activation = { path = "activation/aos-activation" }
 aos-activation-crucible = { path = "activation/aos-activation-crucible" }
 aos-assessment = { path = "release/aos-assessment" }
 aos-package-maintenance = { path = "release/aos-package-maintenance" }
+aos-maintain-engine = { path = "release/aos-maintain-engine" }
 crucible-store = { path = "crucible/crucible-store" }
 aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }
 crucible-store-s3 = { path = "crucible/crucible-store-s3" }
@@ -311,6 +314,7 @@ aos-nix = { path = "nix/aos-nix" }
 aos-cli-ui = { path = "cli/aos-cli-ui" }
 aos-boot-runtime = { path = "boot/aos-boot-runtime" }
 aos-release-coordinator = { path = "release/aos-release-coordinator" }
+aos-release-engine = { path = "release/aos-release-engine" }
 aos-deployment-format = { path = "packages/aos-deployment-format" }
 aos-deployment = { path = "packages/aos-deployment" }
 aos-registry-client = { path = "registry/aos-registry-client" }

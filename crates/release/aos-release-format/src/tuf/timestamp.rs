@@ -1,6 +1,6 @@
 //! Timestamp freshness, continuity, and snapshot-binding verification.
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 
 use super::metadata::{
     RootMetadataV1, SnapshotMetadataV1, TimestampMetadataV1, TufEnvelopeV1,
@@ -211,13 +211,9 @@ pub(super) fn validate_timestamp_freshness(
     timestamp: &TimestampMetadataV1,
     now: std::time::SystemTime,
 ) -> Result<()> {
-    if !timestamp.issued_at.ends_with('Z') || !timestamp.expires.ends_with('Z') {
-        bail!("TUF timestamp times must be RFC 3339 UTC");
-    }
-    let issued = humantime::parse_rfc3339(&timestamp.issued_at)
-        .context("parsing TUF timestamp issuance time")?;
-    let expiry =
-        humantime::parse_rfc3339(&timestamp.expires).context("parsing TUF timestamp expiry")?;
+    let issued =
+        crate::validation::parse_utc_rfc3339(&timestamp.issued_at, "TUF timestamp issuance time")?;
+    let expiry = crate::validation::parse_utc_rfc3339(&timestamp.expires, "TUF timestamp expiry")?;
     if issued > now
         || expiry <= issued
         || expiry.duration_since(issued)? > std::time::Duration::from_secs(48 * 60 * 60)

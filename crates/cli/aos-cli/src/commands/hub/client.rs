@@ -5,19 +5,6 @@ use crate::commands::auth;
 use anyhow::Result;
 use aos_hub_client::HubClient;
 
-/// Resolves authenticated renewable credentials for a pinned release destination.
-///
-/// # Errors
-///
-/// Returns an error when no explicit token or matching profile is available,
-/// or when credential refresh or client configuration fails.
-pub(in crate::commands) async fn release_hub_client(
-    origin: &str,
-    token: Option<&str>,
-) -> Result<HubClient> {
-    auth::resolve_authenticated_hub_client(origin, token).await
-}
-
 /// Builds a hub client: token-authenticated when a JWT is supplied, else
 /// anonymous (public reads only).
 pub(super) trait HubArgument {

@@ -81,21 +81,6 @@ pub(crate) async fn resolve_hub_client(
     aos_registry_client::hub_auth::hub_client(hub, resolved.as_deref()).await
 }
 
-/// Resolves authenticated renewable credentials for a pinned release
-/// destination origin.
-///
-/// # Errors
-///
-/// Returns an error when no explicit token or matching profile is available,
-/// or when credential refresh or client configuration fails.
-pub(crate) async fn resolve_authenticated_hub_client(
-    origin: &str,
-    token: Option<&str>,
-) -> Result<HubClient> {
-    let resolved = resolve_hub_token(token);
-    aos_registry_client::hub_auth::authenticated_hub_client(origin, resolved.as_deref()).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::resolve_token_precedence;

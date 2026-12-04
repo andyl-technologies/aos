@@ -35,11 +35,9 @@ use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 pub(super) use client::container_hub_client;
-pub(super) use client::release_hub_client;
 pub(super) use input::parse_duration_seconds;
 pub(super) use mutation::{confirm_destructive, topology_apply, topology_plan, topology_read};
 pub(super) use output::print_topology_message;
-pub(crate) use publication::{prepare_registry_publication, upload_registry_publication};
 
 mod access_policy;
 mod access_token;
