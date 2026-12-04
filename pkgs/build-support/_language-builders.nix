@@ -1,0 +1,721 @@
+##! pkgs/build-support/_language-builders.nix — Language-specific package builders and dependency fetchers.
+{
+  lib,
+  stdenv,
+  self,
+  resolvedBuildPackages,
+  ordinaryToolchainPackages,
+  mkDerivation,
+  rawMkDerivation,
+  bootstrapTools,
+  phases,
+  packageVersions,
+  runtimeDependencySupport,
+  spliceBuildDependency,
+  isToolchainName,
+  aosWorkspaceSliceFor,
+  sharedGoCacheDir,
+  sharedBazelCacheDir,
+  sharedBazelRemoteSocket,
+  sharedBazelRemoteExec,
+  sharedRustTargetDir,
+  sharedRustIncremental,
+  sharedAccacheDir,
+  sharedAccacheStateDir,
+}: let
+  # Wire fetchers with AOS toolchains (using lazy self-reference).
+  fetchCargoDeps = args:
+    lib.fetchCargoDeps (
+      args
+      // {
+        cargo = resolvedBuildPackages.rust;
+        inherit bootstrapTools;
+        extraPaths = [
+          stdenv.coreutils
+          stdenv.tar
+          stdenv.gzip
+          resolvedBuildPackages.xz
+          stdenv.patch
+          stdenv.bash
+        ];
+        # Packaged fetch tools resolve their own runtime libraries. Retain an
+        # explicit caller override without imposing one on every subprocess.
+        extraLibPaths = args.extraLibPaths or [];
+      }
+    );
+
+  fetchCargoVendor = args:
+    lib.fetchCargoVendor (
+      args
+      // {
+        cargo = resolvedBuildPackages.rust;
+        python3 = resolvedBuildPackages.python3;
+        git = resolvedBuildPackages.git;
+        caCertificates = resolvedBuildPackages.ca-certificates;
+        inherit bootstrapTools;
+        extraPaths = [
+          stdenv.coreutils
+          stdenv.tar
+          stdenv.gzip
+          stdenv.sed
+          resolvedBuildPackages.xz
+          stdenv.bash
+        ];
+        extraLibPaths = args.extraLibPaths or [];
+      }
+    );
+
+  fetchGoModules = args:
+    lib.fetchGoModules (
+      args
+      // {
+        go = resolvedBuildPackages.go;
+        inherit bootstrapTools;
+        extraPaths = [
+          stdenv.coreutils
+          stdenv.tar
+          stdenv.gzip
+          stdenv.bash
+        ];
+      }
+    );
+
+  fetchNpmDeps = args:
+    lib.fetchNpmDeps (
+      args
+      // {
+        nodejs = resolvedBuildPackages.nodejs;
+        python3 = resolvedBuildPackages.python3;
+        caCertificates = resolvedBuildPackages.ca-certificates;
+        inherit bootstrapTools;
+        extraPaths =
+          [
+            stdenv.coreutils
+            stdenv.tar
+            stdenv.gzip
+            stdenv.bash
+            stdenv.gnumake
+            stdenv.sed
+            stdenv.grep
+            stdenv.gawk
+            stdenv.findutils
+          ]
+          ++ lib.optional (args.requiresGit or true) resolvedBuildPackages.git;
+        extraLibPaths = args.extraLibPaths or [];
+      }
+    );
+
+  # Explicit application opt-in for C/C++ builders. mkCargoPackage uses the
+  # same manifest primitive below; toolchain packages never acquire a wrapper.
+  mkAccacheEnvironment = import ./_accache.nix {
+    inherit lib;
+    mkDerivation = rawMkDerivation;
+    jq = resolvedBuildPackages.jq;
+    accache =
+      if ordinaryToolchainPackages != null
+      then ordinaryToolchainPackages.accache
+      else resolvedBuildPackages.accache;
+  };
+
+  cargoSpecificAttrs = [
+    "cargoDeps"
+    "cargoArtifacts"
+    "cargoRoot"
+    "cargoWorkspaceMembers"
+    "cargoEnv"
+    "cargoBuildCommands"
+    "installCargoArtifacts"
+    "cargoArtifactContract"
+    "cargoNextest"
+    "cargoNextestProfile"
+    "cargoNextestOpenFilesLimit"
+    "cargoNextestMaxTestThreads"
+    "nextestFlags"
+    "cargoFlags"
+    "buildType"
+    "checkType"
+    "cargoTestFlags"
+    "buildFeatures"
+    "buildNoDefaultFeatures"
+    "installBins"
+    "installLibs"
+    "doCheck"
+    "doParallelCheck"
+    "gitDeps"
+  ];
+
+  goSpecificAttrs = [
+    "goModules"
+    "goPackage"
+    "goOutput"
+    "cgoEnabled"
+    "ldflags"
+    "tags"
+    "doCheck"
+    "goTestFlags"
+    "doParallelCheck"
+  ];
+
+  bazelSpecificAttrs = [
+    "bazelDeps"
+    "bazel"
+    "jdk"
+    "tools"
+    "caCertificates"
+    "bazelTarget"
+    "bazelFlags"
+    "bazelBuildFlags"
+    "bazelFetchFlags"
+    "scrubMap"
+    "depsHash"
+    "fetchPostPatch"
+    "fetchEnv"
+    "postFetch"
+    "removeRepos"
+    "populateBCR"
+    "captureModuleLock"
+    "installPhase"
+    "preBazelBuild"
+    "bazelShellExtraLibDirs"
+  ];
+
+  # Re-thread `overrideAttrs` (and `override`) through a language wrapper so
+  # wrapper-level args take effect when overridden (`doCheck`, `cargoTestFlags`,
+  # `goTestFlags`, `bazelTarget`, etc.).
+  addBuilderOverrides = builder: args: drv:
+    drv
+    // {
+      override = f:
+        builder (
+          if builtins.isFunction f
+          then f args
+          else args // f
+        );
+      overrideAttrs = f:
+        builder (
+          args
+          // (
+            if builtins.isFunction f
+            then f args
+            else f
+          )
+        );
+    };
+
+  # Language builders consume dependency source bundles in addition to the
+  # package's primary source. Keep both in the release evidence contract even
+  # though these evaluation-only attributes do not enter the runtime closure.
+  appendEvidenceSources = passthru: sources:
+    passthru
+    // {
+      evidenceSources = (passthru.evidenceSources or []) ++ sources;
+    };
+
+  mkCargoPackage = args: let
+    # Cross-building a Rust package needs a compiler that executes on the
+    # Linux builder while carrying the selected target standard library.
+    cargoBuildTool =
+      if stdenv.isCross
+      then
+        if self.rust ? passthru && self.rust.passthru ? buildTool
+        then self.rust.passthru.buildTool
+        else throw "mkCargoPackage: cross Rust package does not expose passthru.buildTool"
+      else resolvedBuildPackages.rust;
+    cargoBuildTargetPrefix =
+      lib.toUpper (builtins.replaceStrings ["-"] ["_"] stdenv.buildPlatform.config);
+    cargoBuildCcPrefix = builtins.replaceStrings ["-"] ["_"] stdenv.buildPlatform.config;
+    cargoTargetPrefix =
+      lib.toUpper (builtins.replaceStrings ["-"] ["_"] stdenv.hostPlatform.config);
+    cargoTargetRustflagsName = "CARGO_TARGET_${cargoTargetPrefix}_RUSTFLAGS";
+    cargoEffectiveEnv =
+      (args.cargoEnv or {})
+      // lib.optionalAttrs (stdenv.isCross && stdenv.hostPlatform.isDarwin) {
+        "${cargoTargetRustflagsName}" = builtins.concatStringsSep " " (
+          builtins.filter
+          (flag: flag != "")
+          [
+            (args.${cargoTargetRustflagsName} or "")
+            ((args.cargoEnv or {}).${cargoTargetRustflagsName} or "")
+            (args.RUSTFLAGS or "")
+            "--remap-path-prefix=/build=."
+          ]
+        );
+      };
+    cargoBuildToolchain =
+      if stdenv.isCross
+      then
+        resolvedBuildPackages.mkDerivation {
+          pname = "cargo-native-build-toolchain";
+          version = "0";
+          src = null;
+          runtimeDeps = [resolvedBuildPackages.cc];
+          phases = [
+            {
+              name = "install";
+              script = ''
+                mkdir -p "$out/bin"
+
+                write_wrapper() {
+                  tool=$1
+                  wrapper=$2
+                  {
+                    printf '%s\n' '#!${resolvedBuildPackages.bash}/bin/bash'
+                    printf '%s\n' \
+                      'unset AOS_CROSS_COMPILING AOS_GOARCH AOS_GOOS' \
+                      'unset AOS_HARDENING_DISABLE AOS_HARDENING_ENABLE' \
+                      'unset AOS_OBJECT_FORMAT AOS_RUST_TARGET' \
+                      'unset AOS_TARGET_ARCH AOS_TARGET_PLATFORM' \
+                      'unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH' \
+                      'unset LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET SDKROOT' \
+                      'unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS'
+                    printf 'exec %s "$@"\n' "$tool"
+                  } > "$out/bin/$wrapper"
+                  chmod +x "$out/bin/$wrapper"
+                }
+
+                write_wrapper ${resolvedBuildPackages.cc}/bin/cc cc
+                write_wrapper ${resolvedBuildPackages.cc}/bin/c++ c++
+                write_wrapper ${resolvedBuildPackages.cc}/bin/ar ar
+                write_wrapper ${resolvedBuildPackages.cc}/bin/ranlib ranlib
+              '';
+            }
+          ];
+        }
+      else resolvedBuildPackages.cc;
+    # Cargo build scripts and proc macros execute on buildPlatform even when
+    # their package is compiled for hostPlatform. Give the `cc` crate explicit
+    # native tools for that role; the target-specific linker variables exported
+    # by the cross stdenv continue to select the cross compiler for host output.
+    cargoBuildToolchainEnv = lib.optionalAttrs stdenv.isCross {
+      "CARGO_TARGET_${cargoBuildTargetPrefix}_LINKER" = "${cargoBuildToolchain}/bin/cc";
+      "CARGO_TARGET_${cargoBuildTargetPrefix}_AR" = "${cargoBuildToolchain}/bin/ar";
+      "CC_${cargoBuildCcPrefix}" = "${cargoBuildToolchain}/bin/cc";
+      "CXX_${cargoBuildCcPrefix}" = "${cargoBuildToolchain}/bin/c++";
+      "AR_${cargoBuildCcPrefix}" = "${cargoBuildToolchain}/bin/ar";
+      "RANLIB_${cargoBuildCcPrefix}" = "${cargoBuildToolchain}/bin/ranlib";
+    };
+    cargoArtifactContract =
+      {
+        schema = "aos.cargo-artifact-contract/v1";
+        system = stdenv.hostPlatform.system;
+        rust = builtins.unsafeDiscardStringContext (toString cargoBuildTool);
+        buildType = args.buildType or "release";
+        checkType = args.checkType or (args.buildType or "release");
+        buildFeatures = args.buildFeatures or [];
+        buildNoDefaultFeatures = args.buildNoDefaultFeatures or false;
+        cargoEnv = cargoEffectiveEnv;
+        nativeInputs =
+          map
+          (dep: builtins.unsafeDiscardStringContext (toString dep))
+          (
+            builtins.map spliceBuildDependency (args.buildDeps or [])
+            ++ runtimeDependencySupport.inputs (args.runtimeDeps or [])
+          );
+      }
+      // (args.cargoArtifactContract or {});
+    inheritedArtifacts = args.cargoArtifacts or null;
+    sharedCargoTarget =
+      sharedRustTargetDir
+      != null
+      && (args.sharedBuildCache or true)
+      && !(args.installCargoArtifacts or false)
+      && !isToolchainName (args.pname or args.name or "");
+    cargoTargetKey = builtins.hashString "sha256" (builtins.toJSON {
+      cachePermissionsVersion = 1;
+      inherit cargoArtifactContract;
+      cargoDeps = toString args.cargoDeps;
+      cargoRoot = args.cargoRoot or ".";
+      cargoFlags = args.cargoFlags or "";
+      cargoBuildCommands = args.cargoBuildCommands or [];
+      gitDeps = args.gitDeps or [];
+      rustFlags = args.RUSTFLAGS or "";
+      cc = toString stdenv.cc;
+      inherit cargoBuildToolchainEnv;
+    });
+    cargoTargetDir = "${sharedRustTargetDir}/${args.pname or args.name or "cargo"}-${builtins.substring 0 20 cargoTargetKey}";
+    cargoSourceId = builtins.hashString "sha256" (builtins.toJSON {
+      source = toString args.src;
+      patches = map toString (args.patches or []);
+      postUnpack = args.postUnpack or "";
+      prePatch = args.prePatch or "";
+      postPatch = args.postPatch or "";
+      preConfigure = args.preConfigure or "";
+      postConfigure = args.postConfigure or "";
+      preBuild = args.preBuild or "";
+    });
+    incrementalCargoBuild =
+      sharedRustIncremental
+      && (args.sharedBuildCache or true)
+      && !(args.installCargoArtifacts or false)
+      && !isToolchainName (args.pname or args.name or "");
+    effectiveArtifacts =
+      if sharedCargoTarget
+      then null
+      else inheritedArtifacts;
+    cacheRustActions =
+      sharedAccacheDir
+      != null
+      && sharedAccacheStateDir != null
+      && (args.sharedBuildCache or true)
+      && !isToolchainName (args.pname or args.name or "")
+      && (args.pname or "") != "accache";
+    rustActionEnvironment = mkAccacheEnvironment {
+      compilers = {"${builtins.unsafeDiscardStringContext (toString cargoBuildTool)}/bin/rustc" = "rust";};
+      roots =
+        [cargoBuildTool]
+        ++ builtins.map spliceBuildDependency (args.buildDeps or [])
+        ++ runtimeDependencySupport.inputs (args.runtimeDeps or []);
+      cacheDir = sharedAccacheDir;
+      stateDir = sharedAccacheStateDir;
+      llvmOptions = args.accacheLlvmOptions or {};
+    };
+    cargoBuildOnlyReferences =
+      [args.cargoDeps cargoBuildTool]
+      ++ lib.optional stdenv.isCross cargoBuildToolchain
+      ++ lib.optional (effectiveArtifacts != null) effectiveArtifacts;
+    artifactsCompatible =
+      inheritedArtifacts
+      == null
+      || !(inheritedArtifacts ? passthru.cargoArtifactContract)
+      || inheritedArtifacts.passthru.cargoArtifactContract == cargoArtifactContract;
+    incompatibleArtifactFields =
+      if inheritedArtifacts == null || !(inheritedArtifacts ? passthru.cargoArtifactContract)
+      then []
+      else let
+        inheritedContract = inheritedArtifacts.passthru.cargoArtifactContract;
+        fields = lib.unique (builtins.attrNames inheritedContract ++ builtins.attrNames cargoArtifactContract);
+      in
+        builtins.filter (field:
+          !(builtins.hasAttr field inheritedContract)
+          || !(builtins.hasAttr field cargoArtifactContract)
+          || inheritedContract.${field} != cargoArtifactContract.${field})
+        fields;
+    cargoArgs =
+      builtins.intersectAttrs (builtins.listToAttrs (
+        map (n: {
+          name = n;
+          value = true;
+        })
+        cargoSpecificAttrs
+      ))
+      (args
+        // {
+          inherit cargoArtifactContract;
+          cargoEnv = cargoEffectiveEnv;
+          cargoArtifacts = effectiveArtifacts;
+        })
+      // lib.optionalAttrs sharedCargoTarget {
+        inherit cargoSourceId;
+        cargoCacheLock = resolvedBuildPackages.util-linux;
+      };
+    restArgs = removeAttrs args cargoSpecificAttrs;
+  in
+    if !artifactsCompatible
+    then throw "mkCargoPackage (${args.pname or args.name or "unnamed"}): cargoArtifacts compatibility contract does not match the consumer (differing fields: ${builtins.concatStringsSep ", " incompatibleArtifactFields})"
+    else
+      addBuilderOverrides mkCargoPackage args (
+        mkDerivation (
+          restArgs
+          // cargoBuildToolchainEnv
+          // lib.optionalAttrs cacheRustActions rustActionEnvironment
+          // lib.optionalAttrs sharedCargoTarget {
+            CARGO_TARGET_DIR = cargoTargetDir;
+          }
+          // lib.optionalAttrs incrementalCargoBuild {
+            CARGO_INCREMENTAL = "1";
+          }
+          // {
+            buildDeps =
+              [cargoBuildTool resolvedBuildPackages.jq]
+              ++ lib.optional sharedCargoTarget resolvedBuildPackages.util-linux
+              ++ (
+                if args.cargoNextest or false
+                then [resolvedBuildPackages.cargo-nextest]
+                else []
+              )
+              ++ (args.buildDeps or []);
+            phases = phases.cargoPhases cargoArgs;
+            passthru =
+              appendEvidenceSources (args.passthru or {}) [
+                args.src
+                args.cargoDeps
+              ]
+              // {inherit cargoArtifactContract;};
+            disallowedReferences =
+              (args.disallowedReferences or [])
+              ++ lib.optionals (!(args.installCargoArtifacts or false)) cargoBuildOnlyReferences;
+          }
+        )
+      );
+
+  mkAosCargoPackage = args:
+    if args ? src
+    then throw "mkAosCargoPackage derives src from its Cargo package selectors"
+    else
+      addBuilderOverrides mkAosCargoPackage args (
+        mkCargoPackage (
+          (removeAttrs args ["aosWorkspaceIntegrationInputs"])
+          // (removeAttrs (aosWorkspaceSliceFor args) ["configureWorkspace"])
+        )
+      );
+
+  mkCargoArtifacts = args:
+    mkCargoPackage (
+      args
+      // {
+        pname = args.pname or "cargo-artifacts";
+        installBins = false;
+        installLibs = false;
+        installCargoArtifacts = true;
+        sharedBuildCache = false;
+        passthru = (args.passthru or {}) // {isCargoArtifacts = true;};
+        doCheck = false;
+        dontStrip = true;
+        dontPatchELF = true;
+        dontNukeRefs = true;
+      }
+    );
+
+  mkCargoNextestCheck = args:
+    mkCargoPackage (
+      args
+      // {
+        pname = args.pname or "cargo-nextest-check";
+        cargoNextest = true;
+        installBins = false;
+        installLibs = false;
+        doCheck = true;
+        buildDeps = args.buildDeps or [];
+      }
+    );
+
+  mkGoPackage = args: let
+    sharedGoBuild =
+      sharedGoCacheDir
+      != null
+      && (args.sharedBuildCache or true)
+      && !isToolchainName (args.pname or args.name or "");
+    goArgs =
+      builtins.intersectAttrs (builtins.listToAttrs (
+        map (n: {
+          name = n;
+          value = true;
+        })
+        goSpecificAttrs
+      ))
+      args;
+    goArgsWithDefaults =
+      goArgs
+      // {
+        goOutput = args.goOutput or args.pname or (throw "mkGoPackage: goOutput or pname required");
+      };
+    restArgs = removeAttrs args goSpecificAttrs;
+  in
+    addBuilderOverrides mkGoPackage args (
+      mkDerivation (
+        restArgs
+        // lib.optionalAttrs sharedGoBuild {
+          GOCACHE = sharedGoCacheDir;
+        }
+        // {
+          buildDeps = [resolvedBuildPackages.go] ++ (args.buildDeps or []);
+          phases = phases.goPhases goArgsWithDefaults;
+          passthru = appendEvidenceSources (args.passthru or {}) (
+            [args.src]
+            ++ lib.optional ((args.goModules or null) != null) args.goModules
+          );
+          disallowedReferences = args.disallowedReferences or [resolvedBuildPackages.go];
+        }
+      )
+    );
+
+  # Bazel repository helpers and downloaded executable repair always run on the
+  # build machine.
+  bazelBootstrapTools =
+    if stdenv.isCross
+    then resolvedBuildPackages.cc
+    else bootstrapTools;
+
+  bazelBuildStdenv =
+    if stdenv.isCross
+    then resolvedBuildPackages.stdenv
+    else stdenv;
+
+  # Immutable store directory with legacy glibc soname symlinks for Bazel Rust
+  # link actions.
+  bazelRustLinkLibs =
+    resolvedBuildPackages.runCommand "bazel-rust-link-libs"
+    {
+      allowSubstitutes = false;
+      preferLocalBuild = true;
+    }
+    ''
+      mkdir -p "$out"
+      INTERP=$(cat "${bazelBootstrapTools}/nix-support/dynamic-linker")
+      BT_LIB=$(dirname "$INTERP")
+      for compat_lib in util:1 rt:1 dl:2 pthread:0; do
+        compat_name="''${compat_lib%%:*}"
+        compat_soname="''${compat_lib##*:}"
+        if [ -e "$BT_LIB/lib$compat_name.so.$compat_soname" ]; then
+          ln -sf "$BT_LIB/lib$compat_name.so.$compat_soname" "$out/lib$compat_name.so"
+        fi
+      done
+    '';
+
+  fetchBazelDeps = args:
+    lib.fetchBazelDeps (
+      args
+      // {
+        bootstrapTools = bazelBootstrapTools;
+        caCertificates = args.caCertificates or resolvedBuildPackages.ca-certificates;
+      }
+    );
+
+  mkBazelPackage = args: let
+    allowSharedBazel =
+      (args.sharedBuildCache or true)
+      && !isToolchainName (args.pname or args.name or "");
+    sharedBazelBuild = sharedBazelCacheDir != null && allowSharedBazel;
+    sharedBazelRemote = sharedBazelRemoteSocket != null && allowSharedBazel;
+    bazel = args.bazel or resolvedBuildPackages.bazel;
+    jdk = args.jdk or resolvedBuildPackages.openjdk;
+    tools = args.tools or [];
+    caCerts = args.caCertificates or resolvedBuildPackages.ca-certificates;
+    bazelTarget = args.bazelTarget or (throw "mkBazelPackage: bazelTarget required");
+    bazelFlags = args.bazelFlags or [];
+    bazelBuildFlags = args.bazelBuildFlags or [];
+    scrubMap = args.scrubMap or {};
+    installPhase = args.installPhase or (throw "mkBazelPackage: installPhase required");
+    bazelShellExtraLibDirs = args.bazelShellExtraLibDirs or [];
+    bazelActionTools = lib.unique (
+      tools
+      ++ bazelBuildStdenv.initialPath
+      ++ [bazelBootstrapTools]
+    );
+    bazelActionPath = builtins.concatStringsSep ":" (
+      builtins.map (d: "${builtins.toString d}/bin") bazelActionTools
+    );
+    bazelBuildTools = lib.unique (
+      bazelActionTools
+      ++ [
+        jdk
+        bazel
+        resolvedBuildPackages.patchelf
+        resolvedBuildPackages.nuke-references
+      ]
+      ++ stdenv.initialPath
+      ++ builtins.map spliceBuildDependency (args.buildDeps or [])
+    );
+    bazelBashWrapper =
+      resolvedBuildPackages.runCommand "${args.pname or "bazel"}-bash-with-path"
+      {
+        allowSubstitutes = false;
+        preferLocalBuild = true;
+      }
+      ''
+        mkdir -p "$out/bin"
+        INTERP=$(cat "${bazelBootstrapTools}/nix-support/dynamic-linker")
+        BT_LIB=$(dirname "$INTERP")
+        LIB_DIRS="${lib.concatMapStrings (d: "${toString d}:") bazelShellExtraLibDirs}$BT_LIB"
+        {
+          printf '#!%s\n' "${bazelBuildStdenv.bash}/bin/bash"
+          printf "export PATH='%s'\n" ${lib.escapeShellArg bazelActionPath}
+          printf 'export LD_LIBRARY_PATH="%s''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n' "$LIB_DIRS"
+          printf 'exec %s "$@"\n' "${bazelBuildStdenv.bash}/bin/bash"
+        } > "$out/bin/bash-with-path"
+        chmod +x "$out/bin/bash-with-path"
+        "${bazelBuildStdenv.bash}/bin/bash" -n "$out/bin/bash-with-path"
+      '';
+
+    deps =
+      args.bazelDeps
+      or (fetchBazelDeps {
+        name = "${args.pname or "bazel"}-deps-${(packageVersions.normalize (args.version or "0")).version}";
+        inherit (args) src;
+        hash = args.depsHash or lib.fakeHash;
+        inherit bazel jdk tools;
+        caCertificates = caCerts;
+        postPatch = args.postPatch or "";
+        fetchPostPatch = args.fetchPostPatch or "";
+        inherit bazelTarget bazelFlags;
+        bazelFetchFlags = args.bazelFetchFlags or [];
+        env = args.fetchEnv or {};
+        inherit scrubMap;
+        postFetch = args.postFetch or "";
+        removeRepos =
+          args.removeRepos
+          or [
+            "bazel_tools"
+            "embedded_jdk"
+            "local_config_cc"
+            "local_jdk"
+          ];
+        populateBCR = args.populateBCR or true;
+        captureModuleLock = args.captureModuleLock or false;
+      });
+
+    restArgs = removeAttrs args bazelSpecificAttrs;
+  in
+    addBuilderOverrides mkBazelPackage args (
+      mkDerivation (
+        restArgs
+        // lib.optionalAttrs sharedBazelBuild {
+          AOS_BAZEL_DISK_CACHE = sharedBazelCacheDir;
+        }
+        // lib.optionalAttrs sharedBazelRemote (
+          {
+            AOS_BAZEL_REMOTE_SOCKET = sharedBazelRemoteSocket;
+          }
+          // lib.optionalAttrs sharedBazelRemoteExec {
+            AOS_BAZEL_REMOTE_EXEC = "1";
+          }
+        )
+        // {
+          buildDeps =
+            [
+              bazel
+              jdk
+              resolvedBuildPackages.patchelf
+            ]
+            ++ tools
+            ++ (args.buildDeps or []);
+          passthru = appendEvidenceSources (args.passthru or {}) [
+            args.src
+            deps
+          ];
+          phases = phases.bazelPhases {
+            bazelDeps = deps;
+            inherit bazel jdk;
+            tools = bazelActionTools;
+            buildPathTools = bazelBuildTools;
+            bashWrapper = bazelBashWrapper;
+            rustLinkLibs = bazelRustLinkLibs;
+            bootstrapTools = bazelBootstrapTools;
+            patchelf = resolvedBuildPackages.patchelf;
+            bash = bazelBuildStdenv.bash;
+            caCertificates = caCerts;
+            inherit bazelTarget bazelFlags bazelBuildFlags;
+            inherit scrubMap;
+            preBuild = args.preBazelBuild or "";
+            inherit installPhase;
+          };
+        }
+      )
+    );
+in {
+  inherit
+    fetchCargoDeps
+    fetchCargoVendor
+    fetchGoModules
+    fetchNpmDeps
+    fetchBazelDeps
+    mkAccacheEnvironment
+    addBuilderOverrides
+    mkCargoPackage
+    mkAosCargoPackage
+    mkCargoArtifacts
+    mkCargoNextestCheck
+    mkGoPackage
+    mkBazelPackage
+    ;
+}

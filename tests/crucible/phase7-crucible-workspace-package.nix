@@ -7,7 +7,7 @@
 
   packagingDoc = builtins.readFile ../../docs/engineering/crucible/packaging.md;
   cruciblePackageNix = builtins.readFile ../../pkgs/tools/crucible/crucible.nix;
-  packageSetNix = builtins.readFile ../../pkgs/default.nix;
+  packageSetNix = builtins.readFile ../../pkgs/build-support/_language-builders.nix;
   phaseTemplatesNix = builtins.readFile ../../stdenv/phases.nix;
   phaseTemplates = import ../../stdenv/phases.nix;
   cargoDepsHash = import ../../pkgs/tools/crucible/_cargo-deps-hash.nix {cargoDeps = pkgs.crucible-controller.passthru.cargoDeps;};

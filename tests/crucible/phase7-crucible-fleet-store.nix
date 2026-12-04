@@ -19,7 +19,7 @@
     if fleetStoreBuildDeps == null
     then false
     else hasInfix " buildPackages.grep " (" " + builtins.head fleetStoreBuildDeps + " ");
-  rootDefault = builtins.readFile ../../default.nix;
+  rootDefault = builtins.readFile ./_fleet-checks.nix;
   defaultChecks = builtins.readFile ./default.nix;
   gateCiWiring = builtins.readFile ./phase7-crucible-gate-ci-wiring.nix;
 

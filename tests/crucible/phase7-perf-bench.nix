@@ -37,7 +37,7 @@
   gateCatalog = builtins.readFile ../../crates/crucible/crucible-test-support/tests/gate_catalog.rs;
   libRs = builtins.readFile ../../crates/crucible/crucible-test-support/src/lib.rs;
   defaultChecks = builtins.readFile ./default.nix;
-  rootChecks = builtins.readFile ../../default.nix;
+  rootChecks = builtins.readFile ./_fleet-checks.nix;
   gateTargetMapping = builtins.readFile ./phase1-gate-target-mapping.nix;
   performanceDoc = builtins.readFile ../../docs/engineering/crucible/performance.md;
   liveCoverageGate = builtins.readFile ./phase6-basic-block-coverage.nix;
