@@ -24,6 +24,8 @@ rust_library(
     deps = [
         "//crates/terrane/terrane-cbor:terrane_cbor",
         "//crates/terrane/terrane-core:terrane_core",
+        "//crates/terrane/terrane-format:terrane_format",
+        "//crates/terrane/terrane-pack:terrane_pack",
     ] + aos_crates_deps([
         "serde",
         "serde_json",

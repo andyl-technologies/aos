@@ -8051,6 +8051,8 @@ dependencies = [
  "serde_json",
  "terrane-cbor",
  "terrane-core",
+ "terrane-format",
+ "terrane-pack",
  "thiserror 2.0.18",
 ]
 
@@ -8063,6 +8065,27 @@ dependencies = [
  "sha2 0.10.9",
  "terrane-cbor",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-format"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "terrane-cbor",
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-pack"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "terrane-format",
+ "thiserror 2.0.18",
+ "zstd",
 ]
 
 [[package]]
