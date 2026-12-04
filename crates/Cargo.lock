@@ -723,6 +723,8 @@ name = "aos-hub-db"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-assessment",
+ "aos-core",
  "aos-hub-model",
  "aos-module-docs",
  "aos-oci-types",
@@ -788,6 +790,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "aos-assessment",
  "aos-core",
  "aos-hub-api",
  "aos-hub-client",
@@ -851,6 +854,7 @@ name = "aos-hub-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-assessment",
  "aos-core",
  "aos-hub-api",
  "aos-hub-db",

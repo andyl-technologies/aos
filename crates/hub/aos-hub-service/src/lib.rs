@@ -6,6 +6,7 @@
 //! and backend implementations live in `aos-hub-db`. This crate orchestrates
 //! those libraries through runtime ports without owning their implementations.
 
+pub mod assessment;
 pub mod auth;
 pub mod binding_provision;
 pub mod cache;
