@@ -1,0 +1,18 @@
+[package]
+name = "terrane-authz"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Ref-name patterns, attenuated capability tokens, proof-of-possession codecs, and replay protection for Terrane"
+
+[dependencies]
+ed25519-dalek.workspace = true
+sha2.workspace = true
+terrane-cbor.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

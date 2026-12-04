@@ -1,0 +1,15 @@
+[package]
+name = "terrane-trust"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Disclosure domain isolation, commit trust selectors, verified commit stores, and filtered tree views for Terrane"
+
+[dependencies]
+terrane-core.workspace = true
+terrane-format.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
