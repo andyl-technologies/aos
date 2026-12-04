@@ -66,6 +66,7 @@ COMMON_DEPS = [
     "base64",
     "ciborium",
     "ed25519-dalek",
+    "futures-channel",
     "futures-util",
     "hex",
     "hmac",
