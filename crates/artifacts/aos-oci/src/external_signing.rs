@@ -24,9 +24,8 @@ use base64::Engine as _;
 use serde_json::Value;
 use tar::{Builder, EntryType, Header};
 
-use crate::layout::{open_verified_blob, read_root_file, read_verified_blob};
+use crate::layout::{OCI_LAYOUT_MARKER, open_verified_blob, read_root_file, read_verified_blob};
 
-const OCI_LAYOUT_MARKER: &[u8] = br#"{"imageLayoutVersion":"1.0.0"}"#;
 const MAX_GRAPH_OBJECTS: usize = 100_000;
 const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
 

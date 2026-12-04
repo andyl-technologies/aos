@@ -106,14 +106,6 @@ pub(in crate::registry_ops) fn registry_content_addressed(dir: &Path) -> bool {
     }
 }
 
-pub(in crate::registry_ops) fn configured_registry_names(config: &ApmConfig) -> Vec<String> {
-    config
-        .registries
-        .iter()
-        .map(|(registry, _)| registry.name.clone())
-        .collect()
-}
-
 pub(in crate::registry_ops) fn registry_upload_auth_config<'a>(
     config: &'a ApmConfig,
     registry_name: &str,

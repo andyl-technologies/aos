@@ -6,7 +6,13 @@ license.workspace = true
 
 [features]
 default = ["transfer"]
+tls = [
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:webpki-roots",
+]
 transfer = [
+    "tls",
     "dep:aos-fs",
     "dep:async-trait",
     "dep:aws-config",
@@ -32,8 +38,11 @@ transfer = [
 [dependencies]
 aos-fs = { workspace = true, optional = true }
 
-# HTTP
+# HTTP / TLS
 reqwest = { workspace = true, features = ["stream"], optional = true }
+rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 

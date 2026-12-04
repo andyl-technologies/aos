@@ -9,7 +9,6 @@ aos-deployment.workspace = true
 aos-deployment-format.workspace = true
 thiserror.workspace = true
 aos-registry-client.workspace = true
-aos-registry-authoring.workspace = true
 aos-nar = { workspace = true, features = ["compression"] }
 aos-nix.workspace = true
 aos-cli-ui.workspace = true
@@ -46,6 +45,7 @@ ssh-key = { workspace = true }
 rustix = { workspace = true, features = ["event", "net", "process"] }
 
 [dev-dependencies]
+aos-registry-authoring = { workspace = true }
 aos-registry-client = { workspace = true, features = ["test-support"] }
 crc32fast = { workspace = true }
 zbus = { version = "5", default-features = false, features = ["tokio", "p2p", "bus-impl"] }

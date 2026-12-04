@@ -12,11 +12,7 @@ use anyhow::{Result, bail};
 
 use crate::{
     ApmRegistryCommand, AttestCommand, CredentialCommand, DocumentationCacheCommand,
-    DocumentationCommand, ImageCommand, PackageCommand, RuntimeConfigCommand,
-};
-use aos_registry_authoring::{
-    BranchCommand, CacheCommand, ChangeCommand, ChannelCommand, KeysCommand, OriginCommand,
-    RegistryCommand, RegistryStageCommand, StoreCommand, TrustCommand,
+    DocumentationCommand, ImageCommand, PackageCommand, RuntimeConfigCommand, TrustCommand,
 };
 
 const RUNTIME_ENV: &str = "AOS_RUNTIME";
@@ -68,8 +64,8 @@ impl RuntimeBoundary {
         Ok(())
     }
 
-    fn validate_registry(self, command: &RegistryCommand, _system: bool) -> Result<()> {
-        if self.read_only && !registry_is_read_only(command) {
+    fn validate_read_only(self, command_is_read_only: bool) -> Result<()> {
+        if self.read_only && !command_is_read_only {
             bail!(READ_ONLY_MUTATION_ERROR);
         }
         Ok(())
@@ -77,7 +73,8 @@ impl RuntimeBoundary {
 }
 
 /// Returns whether the process runs in the official container environment.
-pub(crate) fn is_container() -> bool {
+#[must_use]
+pub fn is_container() -> bool {
     RuntimeBoundary::from_env().container
 }
 
@@ -86,7 +83,8 @@ pub(crate) fn is_container() -> bool {
 /// Container package and registry operations share the user profile seeded by
 /// their image. `--system` aliases that same profile rather than creating a
 /// separate namespace that container startup cannot recover or activate.
-pub(crate) fn profile_scope(system: bool) -> aos_registry_client::types::ProfileScope {
+#[must_use]
+pub fn profile_scope(system: bool) -> aos_registry_client::types::ProfileScope {
     RuntimeBoundary::from_env().profile_scope(system)
 }
 
@@ -107,13 +105,13 @@ pub(crate) fn validate_environment(command: &PackageCommand) -> Result<()> {
     RuntimeBoundary::from_env().validate(command)
 }
 
-/// Rejects explicitly read-only registry mutations before image setup.
+/// Rejects explicitly read-only mutations before container environment setup.
 ///
 /// # Errors
 ///
-/// Returns an error when the read-only environment prohibits the mutation.
-pub(crate) fn validate_registry_environment(command: &RegistryCommand, system: bool) -> Result<()> {
-    RuntimeBoundary::from_env().validate_registry(command, system)
+/// Returns an error when the read-only environment prohibits a mutating command.
+pub fn validate_read_only_environment(command_is_read_only: bool) -> Result<()> {
+    RuntimeBoundary::from_env().validate_read_only(command_is_read_only)
 }
 
 /// Checks the process runtime markers against one parsed package command.
@@ -142,20 +140,21 @@ pub(crate) fn validate(command: &PackageCommand) -> Result<()> {
     boundary.validate(command)
 }
 
-/// Checks runtime markers for one parsed registry-authoring command.
+/// Checks runtime and container-init markers for a non-APM command classified
+/// by `command_is_read_only` (for example `apr` registry authoring commands).
 ///
 /// # Errors
 ///
-/// Returns an error when read-only container mode prohibits the requested
-/// authoring mutation.
-pub(crate) fn validate_registry(command: &RegistryCommand, system: bool) -> Result<()> {
+/// Returns an error when read-only container mode prohibits the mutation or
+/// when container init synchronization fails.
+pub fn validate_read_only_runtime(command_is_read_only: bool) -> Result<()> {
     let mut boundary = RuntimeBoundary::from_env();
     if boundary.container && !crate::container_environment::package_state_writable() {
         boundary.read_only = true;
     } else if let Some(state) = crate::container_init_sync::synchronize()? {
         boundary.read_only |= state.is_read_only();
     }
-    boundary.validate_registry(command, system)
+    boundary.validate_read_only(command_is_read_only)
 }
 
 /// Returns whether a command requires AOS host facilities unavailable in OCI.
@@ -260,99 +259,6 @@ fn apm_registry_is_read_only(command: &ApmRegistryCommand) -> bool {
     )
 }
 
-fn registry_is_read_only(command: &RegistryCommand) -> bool {
-    match command {
-        RegistryCommand::Stage { command } => matches!(
-            command,
-            RegistryStageCommand::List { .. } | RegistryStageCommand::Show { .. }
-        ),
-        RegistryCommand::List
-        | RegistryCommand::Show { .. }
-        | RegistryCommand::Packages { .. }
-        | RegistryCommand::Diff { .. }
-        | RegistryCommand::Status { .. }
-        | RegistryCommand::Log { .. }
-        | RegistryCommand::Store {
-            command: StoreCommand::Verify { .. },
-        }
-        | RegistryCommand::Trust {
-            command: TrustCommand::List { .. },
-        }
-        | RegistryCommand::Keys {
-            command: KeysCommand::List { .. },
-        }
-        | RegistryCommand::Branch {
-            command: BranchCommand::List { .. },
-        }
-        | RegistryCommand::Channel {
-            command: ChannelCommand::Status { .. },
-        }
-        | RegistryCommand::Change {
-            command: ChangeCommand::List { .. } | ChangeCommand::Show { .. },
-        } => true,
-        RegistryCommand::Verify { fix, .. } | RegistryCommand::Validate { fix, .. } => !*fix,
-        RegistryCommand::Cache {
-            command: CacheCommand::Gc { dry_run, .. },
-        }
-        | RegistryCommand::Release { dry_run, .. } => *dry_run,
-        RegistryCommand::Origin {
-            command:
-                OriginCommand::Config {
-                    upload_urls,
-                    token,
-                    view,
-                    http_user,
-                    http_password,
-                    header,
-                    s3_region,
-                    s3_profile,
-                    s3_endpoint,
-                    ssh_key,
-                    ssh_password,
-                    ssh_ask_pass,
-                    unset,
-                    ..
-                },
-        } => {
-            upload_urls.is_empty()
-                && token.is_none()
-                && view.is_none()
-                && http_user.is_none()
-                && http_password.is_none()
-                && header.is_empty()
-                && s3_region.is_none()
-                && s3_profile.is_none()
-                && s3_endpoint.is_none()
-                && ssh_key.is_none()
-                && ssh_password.is_none()
-                && !*ssh_ask_pass
-                && unset.is_empty()
-        }
-        RegistryCommand::Create { .. }
-        | RegistryCommand::Add { .. }
-        | RegistryCommand::Remove { .. }
-        | RegistryCommand::Enable { .. }
-        | RegistryCommand::Disable { .. }
-        | RegistryCommand::Trust { .. }
-        | RegistryCommand::Keys { .. }
-        | RegistryCommand::Publish { .. }
-        | RegistryCommand::Unpublish { .. }
-        | RegistryCommand::Commit { .. }
-        | RegistryCommand::Branch { .. }
-        | RegistryCommand::Push { .. }
-        | RegistryCommand::Pull { .. }
-        | RegistryCommand::Merge { .. }
-        | RegistryCommand::Channel { .. }
-        | RegistryCommand::Change { .. }
-        | RegistryCommand::Cache { .. }
-        | RegistryCommand::Store { .. }
-        | RegistryCommand::Origin { .. }
-        | RegistryCommand::Web { .. }
-        | RegistryCommand::Tag { .. }
-        | RegistryCommand::Sign { .. } => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -365,21 +271,9 @@ mod tests {
         command: PackageCommand,
     }
 
-    #[derive(Parser)]
-    struct TestRegistryCli {
-        #[command(subcommand)]
-        command: RegistryCommand,
-    }
-
     fn command(arguments: &[&str]) -> PackageCommand {
         TestCli::try_parse_from(std::iter::once("apm").chain(arguments.iter().copied()))
             .expect("test command parses")
-            .command
-    }
-
-    fn registry_command(arguments: &[&str]) -> RegistryCommand {
-        TestRegistryCli::try_parse_from(std::iter::once("apr").chain(arguments.iter().copied()))
-            .expect("test registry command parses")
             .command
     }
 
@@ -652,44 +546,26 @@ mod tests {
     }
 
     #[test]
-    fn read_only_container_classifies_registry_authoring_commands() {
+    fn read_only_container_enforces_generic_read_only_boundary() {
         let boundary = RuntimeBoundary {
             container: true,
             read_only: true,
         };
-
-        for arguments in [
-            &["list"][..],
-            &["verify"][..],
-            &["branch", "list"][..],
-            &["cache", "gc", "--dry-run"][..],
-            &["stage", "list"][..],
-            &["stage", "show", "candidate-1"][..],
-        ] {
-            boundary
-                .validate_registry(&registry_command(arguments), false)
-                .expect("registry query remains admitted");
-        }
+        boundary
+            .validate_read_only(true)
+            .expect("read-only operations remain admitted");
 
         let error = boundary
-            .validate_registry(
-                &registry_command(&["stage", "discard", "candidate-1", "--stage-revision", "1"]),
-                false,
-            )
-            .expect_err("candidate discard is a mutation");
-        assert_eq!(error.to_string(), READ_ONLY_MUTATION_ERROR);
-
-        let error = boundary
-            .validate_registry(&registry_command(&["create", "example"]), false)
-            .expect_err("registry mutation is rejected");
+            .validate_read_only(false)
+            .expect_err("mutating operations are rejected");
         assert_eq!(error.to_string(), READ_ONLY_MUTATION_ERROR);
 
         RuntimeBoundary {
             container: true,
             read_only: false,
         }
-        .validate_registry(&registry_command(&["list"]), true)
-        .expect("system registry state is supported");
+        .validate_read_only(false)
+        .expect("writable container admits mutations");
     }
 
     #[test]

@@ -24,7 +24,6 @@ use bytes::Bytes;
 use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
-use reqwest::redirect::Policy;
 use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -232,13 +231,7 @@ impl RegistryClient {
             None => reference.default_origin()?,
         };
         validate_origin(&origin, reference.authority())?;
-        let http = http_client_builder()
-            .user_agent(concat!("aos-oci/", env!("CARGO_PKG_VERSION")))
-            .redirect(Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(5 * 60))
-            .build()
-            .context("building OCI HTTP client")?;
+        let http = build_http_client(None).context("building OCI HTTP client")?;
         Ok(Self {
             inner: Arc::new(ClientInner {
                 http,
@@ -808,34 +801,16 @@ async fn external_client(url: &Url, cancellation: &CancellationToken) -> Result<
 }
 
 fn build_http_client(resolution: Option<(&str, &[SocketAddr])>) -> Result<reqwest::Client> {
-    let mut builder = http_client_builder()
-        .user_agent(concat!("aos-oci/", env!("CARGO_PKG_VERSION")))
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(5 * 60));
+    let mut config = aos_transfer::http_client::HttpClientConfig::default()
+        .with_user_agent(concat!("aos-oci/", env!("CARGO_PKG_VERSION")))
+        .with_redirect_policy(aos_transfer::http_client::RedirectPolicy::None)
+        .with_connect_timeout(Duration::from_secs(10))
+        .with_read_timeout(None)
+        .with_timeout(Some(Duration::from_secs(5 * 60)));
     if let Some((domain, addresses)) = resolution {
-        builder = builder.resolve_to_addrs(domain, addresses);
+        config = config.with_resolve_to_addrs(domain, addresses);
     }
-    builder.build().context("building confined OCI HTTP client")
-}
-
-fn http_client_builder() -> reqwest::ClientBuilder {
-    let native_roots = rustls_native_certs::load_native_certs()
-        .certs
-        .into_iter()
-        .filter_map(|certificate| reqwest::Certificate::from_der(certificate.as_ref()).ok())
-        .collect::<Vec<_>>();
-    let mut builder = reqwest::Client::builder();
-    if !native_roots.is_empty() {
-        // AOS-managed trust is authoritative when the platform publishes it.
-        // Minimal environments without native roots retain reqwest's bundled
-        // WebPKI roots as a bootstrap fallback.
-        builder = builder.tls_built_in_root_certs(false);
-        for certificate in native_roots {
-            builder = builder.add_root_certificate(certificate);
-        }
-    }
-    builder
+    aos_transfer::http_client::build_client(&config).context("building confined OCI HTTP client")
 }
 
 fn validate_remote_ip(address: IpAddr) -> Result<()> {

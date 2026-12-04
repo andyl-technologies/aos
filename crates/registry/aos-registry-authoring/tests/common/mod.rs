@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_registry_client::registry::channel;
-use aos_registry_client::registry::objectstore;
+use aos_registry_authoring::registry::objectstore;
 use aos_registry_format::consumer::{RegistryConfig, RegistryState, SigningConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

@@ -16,6 +16,8 @@ pub mod auth;
 pub mod bandwidth;
 #[cfg(feature = "transfer")]
 pub mod hash;
+#[cfg(any(feature = "tls", feature = "transfer"))]
+pub mod http_client;
 #[cfg(feature = "transfer")]
 pub mod managed;
 #[cfg(feature = "transfer")]

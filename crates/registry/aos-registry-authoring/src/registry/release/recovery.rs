@@ -40,7 +40,7 @@ pub(super) struct SignedFinalizationReceipt {
 fn receipt_path(directory: &Path, release: &str) -> Result<PathBuf> {
     semver::Version::parse(release)?;
     Ok(
-        aos_registry_client::registry::objectstore::repo_git_dir(directory)?
+        crate::registry::objectstore::repo_git_dir(directory)?
             .join("apr/finalizations")
             .join(format!("{release}.json")),
     )
@@ -350,7 +350,7 @@ mod tests {
             .find(|file| file.path.ends_with(".pack"))
             .context("optimized full pack")?;
         fs::remove_file(
-            aos_registry_client::registry::objectstore::repo_git_dir(&directory)?.join(&pack.path),
+            crate::registry::objectstore::repo_git_dir(&directory)?.join(&pack.path),
         )?;
 
         let recovered = complete(receipt).await?;
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(recovered.signer_key_ids, finalized.signer_key_ids);
         assert_eq!(recovered.full_pack, finalized.full_pack);
         assert!(
-            aos_registry_client::registry::objectstore::repo_git_dir(&directory)?
+            crate::registry::objectstore::repo_git_dir(&directory)?
                 .join(&pack.path)
                 .is_file()
         );

@@ -6,6 +6,7 @@
 
 pub mod cleanup;
 pub mod config;
+pub mod consumer_ops;
 pub mod dry_run;
 #[cfg(any(test, feature = "test-support"))]
 pub mod gitcmd;

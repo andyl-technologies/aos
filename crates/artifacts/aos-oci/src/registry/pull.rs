@@ -21,11 +21,10 @@ use super::{
     PullOptions, RegistryClient, TransferEvent, build_headers, check_response, emit,
     ensure_not_cancelled, header, repository_path,
 };
-use crate::layout::verify_layout;
-use crate::reference::{PlatformSelector, RegistryReference};
+use crate::layout::{MAX_INDEX_DEPTH, selector_platform, verify_layout};
+use crate::reference::RegistryReference;
 
 const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
-const MAX_INDEX_DEPTH: usize = 8;
 const PULL_STATE_SCHEMA: &str = "aos.oci.pull-state/v1";
 
 pub(super) async fn run(
@@ -723,16 +722,5 @@ mod tests {
                 "expected Content-Range {bad:?} to be rejected"
             );
         }
-    }
-}
-
-fn selector_platform(selector: &PlatformSelector) -> Platform {
-    Platform {
-        architecture: selector.architecture.clone(),
-        os: selector.os.clone(),
-        os_version: None,
-        os_features: Vec::new(),
-        variant: selector.variant.clone(),
-        features: Vec::new(),
     }
 }

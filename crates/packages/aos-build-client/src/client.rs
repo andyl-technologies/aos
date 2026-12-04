@@ -12,13 +12,12 @@
 //! (view names, store hashes, filenames) are validated locally before
 //! being sent, primarily to reject path-traversal sequences.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use connectrpc::client::{ClientConfig, HttpClient};
-use connectrpc::rustls;
 use http::Uri;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use aos_build_api::aos::auth::v1::*;
 use aos_build_api::aos::build::v1::*;
@@ -88,34 +87,10 @@ pub(crate) fn validate_base_url(base_url: &str) -> Result<Uri> {
 /// Uses TLS + HTTP/2 for `https://`, plaintext for `http://`.
 pub(crate) fn make_http_client(base_url: &str) -> HttpClient {
     if base_url.starts_with("https://") {
-        let tls_config = Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(default_root_store())
-                .with_no_client_auth(),
-        );
-        HttpClient::with_tls(tls_config)
+        HttpClient::with_tls(aos_transfer::http_client::default_tls_client_config())
     } else {
         HttpClient::plaintext()
     }
-}
-
-/// Build a `RootCertStore` from the platform's native certificate store,
-/// falling back to the bundled webpki roots.
-fn default_root_store() -> rustls::RootCertStore {
-    let mut roots = rustls::RootCertStore::empty();
-
-    // Try loading native certs; ignore individual failures.
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(cert);
-    }
-
-    // If we got nothing from the OS, fall back to the compiled-in
-    // Mozilla root set so TLS still works in minimal containers.
-    if roots.is_empty() {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
-
-    roots
 }
 
 impl AosClient {
@@ -263,66 +238,91 @@ impl AosClient {
         Ok(resp.into_owned().missing)
     }
 
-    /// Upload a single store path as a NAR export via client streaming.
+    /// Streams a single store path as a NAR export from an async reader.
     ///
-    /// Chunks are produced lazily via an iterator to avoid buffering the
-    /// entire payload in a separate `Vec`. Returns the resulting store
-    /// path on the server.
+    /// Reads in 1 MiB chunks with bounded channel backpressure so large NARs
+    /// never need to be buffered completely in memory. Returns the resulting
+    /// store path on the server.
     ///
     /// # Errors
     ///
-    /// Returns an error if `store_hash` is not a canonical Nix store hash,
-    /// or if the streaming
-    /// `CacheService.Upload` RPC fails.
-    pub async fn upload(&self, store_hash: &str, nar_data: &[u8]) -> Result<String> {
+    /// Returns an error if `store_hash` is not a canonical Nix store hash, if
+    /// reading from `reader` fails, or if the streaming `CacheService.Upload`
+    /// RPC fails.
+    pub async fn upload_from_reader<R: AsyncRead + Unpin>(
+        &self,
+        store_hash: &str,
+        mut reader: R,
+    ) -> Result<String> {
         validate_store_hash(store_hash)?;
 
         // Leave room for protobuf metadata below the RPC message-size limit.
         const CHUNK_SIZE: usize = 1024 * 1024;
 
         let view = &self.view;
-        let total_len = nar_data.len();
-
-        let chunks = (0..total_len).step_by(CHUNK_SIZE).map(move |offset| {
-            let end = std::cmp::min(offset + CHUNK_SIZE, total_len);
-            UploadChunk {
-                view: view.clone(),
-                store_hash: store_hash.into(),
-                data: nar_data[offset..end].to_vec(),
-                offset: offset as i64,
-                is_final: end == total_len,
-                ..Default::default()
-            }
-        });
-
-        // The RPC stream owns its channel while the producer borrows the input.
-        // Backpressure limits queued data without copying the entire payload.
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
+
         let produce = async move {
-            for chunk in chunks {
-                if sender.send(chunk).await.is_err() {
+            let mut offset = 0_i64;
+            let mut current = read_chunk(&mut reader, CHUNK_SIZE).await?;
+            while !current.is_empty() {
+                let next = read_chunk(&mut reader, CHUNK_SIZE).await?;
+                let chunk_len = current.len() as i64;
+                let is_final = next.is_empty();
+                let message = UploadChunk {
+                    view: view.clone(),
+                    store_hash: store_hash.into(),
+                    data: current,
+                    offset,
+                    is_final,
+                    ..Default::default()
+                };
+                if sender.send(message).await.is_err() {
                     break;
                 }
+                offset += chunk_len;
+                current = next;
             }
+            Result::<()>::Ok(())
         };
+
         let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
-        let (_, response) = tokio::join!(produce, self.cache.upload(stream));
+        let (read_result, response) = tokio::join!(produce, self.cache.upload(stream));
+        read_result?;
         let resp = response.map_err(|e| anyhow::anyhow!("upload failed: {e}"))?;
 
         Ok(resp.into_owned().store_path)
     }
 
-    /// Download a NAR file via server streaming.
+    /// Upload a single store path as a NAR export via client streaming.
+    ///
+    /// Thin wrapper over [`Self::upload_from_reader`]. Returns the resulting
+    /// store path on the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `store_hash` is not a canonical Nix store hash,
+    /// or if the streaming `CacheService.Upload` RPC fails.
+    pub async fn upload(&self, store_hash: &str, nar_data: &[u8]) -> Result<String> {
+        self.upload_from_reader(store_hash, nar_data).await
+    }
+
+    /// Streams a NAR file from the server directly into `writer`.
     ///
     /// `offset` specifies the byte offset to resume from (0 for a fresh
-    /// download). The full body is buffered in memory and returned.
+    /// download). Returns the number of bytes written.
     ///
     /// # Errors
     ///
     /// Returns an error if `filename` is empty or contains path-traversal
-    /// characters, or if the `CacheService.Download` RPC or its response
-    /// stream fails.
-    pub async fn download(&self, filename: &str, offset: i64) -> Result<Vec<u8>> {
+    /// characters, if the `CacheService.Download` RPC or its response stream
+    /// fails, or if writing to `writer` fails.
+    pub async fn download_to_writer<W: AsyncWrite + Unpin>(
+        &self,
+        filename: &str,
+        offset: i64,
+        writer: &mut W,
+    ) -> Result<u64> {
         validate_filename(filename)?;
 
         let mut stream = self
@@ -336,16 +336,39 @@ impl AosClient {
             .await
             .map_err(|e| anyhow::anyhow!("download failed: {e}"))?;
 
-        let mut all_data = Vec::new();
+        let mut written = 0_u64;
         while let Some(chunk) = stream
             .message()
             .await
             .map_err(|e| anyhow::anyhow!("download stream error: {e}"))?
         {
             let data: &[u8] = chunk.data();
-            all_data.extend_from_slice(data);
+            writer
+                .write_all(data)
+                .await
+                .context("writing downloaded NAR chunk")?;
+            written += data.len() as u64;
         }
+        writer.flush().await.context("flushing downloaded NAR")?;
 
+        Ok(written)
+    }
+
+    /// Download a NAR file via server streaming.
+    ///
+    /// `offset` specifies the byte offset to resume from (0 for a fresh
+    /// download). Thin wrapper over [`Self::download_to_writer`] that buffers
+    /// the full body in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `filename` is empty or contains path-traversal
+    /// characters, or if the `CacheService.Download` RPC or its response
+    /// stream fails.
+    pub async fn download(&self, filename: &str, offset: i64) -> Result<Vec<u8>> {
+        let mut all_data = Vec::new();
+        self.download_to_writer(filename, offset, &mut all_data)
+            .await?;
         Ok(all_data)
     }
 
@@ -540,4 +563,23 @@ impl AosClient {
 
         Ok(resp.into_owned())
     }
+}
+
+/// Reads up to `max_bytes` from `reader`, returning an empty vector only at EOF.
+async fn read_chunk<R: AsyncRead + Unpin>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut chunk = Vec::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    while chunk.len() < max_bytes {
+        let remaining = max_bytes - chunk.len();
+        let to_read = remaining.min(buffer.len());
+        let n = reader
+            .read(&mut buffer[..to_read])
+            .await
+            .context("reading upload payload")?;
+        if n == 0 {
+            break;
+        }
+        chunk.extend_from_slice(&buffer[..n]);
+    }
+    Ok(chunk)
 }
