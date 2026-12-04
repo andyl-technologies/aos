@@ -142,302 +142,157 @@ pub(crate) fn resolve_profile_use_path(arg: &Path, cwd: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod test {
+    use super::super::c::{ArtifactDescriptor, CCompilerKind, ParsedArguments};
+    use super::super::{ColorMode, CompilerArguments, Language};
     use super::*;
-use super::super::{ColorMode,CompilerArguments,Language};
-use super::super::c::{ParsedArguments,CCompilerKind,ArtifactDescriptor};
-use std::collections::HashMap;
-use std::io::Write;
-    fn parse_arguments_(arguments: Vec<String>) -> CompilerArguments<ParsedArguments> {
-        let arguments = arguments.iter().map(OsString::from).collect::<Vec<_>>();
-        gcc::parse_arguments(&arguments, &std::env::current_dir().unwrap(), (&gcc::ARGS[..], &ARGS[..]), false, CCompilerKind::Clang)
+    use std::path::PathBuf;
+
+    fn parse_clang(args: &[&str]) -> CompilerArguments<ParsedArguments> {
+        let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let cwd = std::env::current_dir().unwrap_or_else(|e| panic!("current_dir failed: {e}"));
+        gcc::parse_arguments(
+            &os_args,
+            &cwd,
+            (&gcc::ARGS[..], &ARGS[..]),
+            false,
+            CCompilerKind::Clang,
+        )
     }
-    macro_rules! parses {
-        ($($arg:expr),* $(,)?) => {
-            match parse_arguments_(vec![$($arg.to_string()),*]) {
-                CompilerArguments::Ok(parsed) => parsed,
-                other => panic!("Unexpected parse result: {:?}",other),
-            }
-        };
+
+    fn parse_ok(args: &[&str]) -> ParsedArguments {
+        match parse_clang(args) {
+            CompilerArguments::Ok(parsed) => parsed,
+            other => panic!("unexpected parse result for {args:?}: {other:?}"),
+        }
     }
+
+    fn parse_c(extra: &[&str]) -> ParsedArguments {
+        let mut args = vec!["-c", "foo.c", "-o", "foo.o"];
+        args.extend_from_slice(extra);
+        parse_ok(&args)
+    }
+
+    fn assert_cannot_cache(extra: &[&str], reason: &'static str, detail: Option<&str>) {
+        let mut args = vec!["-c", "foo.c", "-o", "foo.o"];
+        args.extend_from_slice(extra);
+        assert_eq!(
+            CompilerArguments::CannotCache(reason, detail.map(str::to_string)),
+            parse_clang(&args),
+            "{extra:?}"
+        );
+    }
+
+    fn req(path: &str) -> ArtifactDescriptor {
+        ArtifactDescriptor {
+            path: PathBuf::from(path),
+            optional: false,
+        }
+    }
+
+    fn cwd_paths(rel: &[&str]) -> Vec<PathBuf> {
+        let cwd = std::env::current_dir().unwrap_or_else(|e| panic!("current_dir failed: {e}"));
+        rel.iter().map(|p| cwd.join(p)).collect()
+    }
+
     #[test]
-    fn test_parse_arguments_simple() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o");
+    fn test_parse_arguments_simple_and_values() {
+        let a = parse_ok(&["-c", "foo.c", "-o", "foo.o"]);
         assert_eq!(Some("foo.c"), a.input.to_str());
         assert_eq!(Language::C, a.language);
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
+        assert_map_contains!(a.outputs, ("obj", req("foo.o")));
         assert!(a.preprocessor_args.is_empty());
         assert!(a.common_args.is_empty());
+
+        let v = parse_ok(&[
+            "-c", "foo.cxx", "-arch", "xyz", "-fabc", "-I", "include", "-o", "foo.o", "-include",
+            "file",
+        ]);
+        assert_eq!(Some("foo.cxx"), v.input.to_str());
+        assert_eq!(Language::Cxx, v.language);
+        assert_map_contains!(v.outputs, ("obj", req("foo.o")));
+        assert_eq!(ovec!["-Iinclude", "-include", "file"], v.preprocessor_args);
+        assert_eq!(ovec!["-fabc"], v.common_args);
+        assert_eq!(ovec!["-arch", "xyz"], v.arch_args);
+
+        for extra in [
+            &["-B", "somewhere"][..],
+            &["-target", "x86_64-unknown-linux-gnu"],
+            &["-gcc-toolchain", "somewhere"],
+        ] {
+            parse_c(extra);
+        }
     }
-
-
-    #[test]
-    fn test_parse_arguments_values() {
-        let a = parses!(
-            "-c",
-            "foo.cxx",
-            "-arch",
-            "xyz",
-            "-fabc",
-            "-I",
-            "include",
-            "-o",
-            "foo.o",
-            "-include",
-            "file"
-        );
-        assert_eq!(Some("foo.cxx"), a.input.to_str());
-        assert_eq!(Language::Cxx, a.language);
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("foo.o"),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(ovec!["-Iinclude", "-include", "file"], a.preprocessor_args);
-        assert_eq!(ovec!["-fabc"], a.common_args);
-        assert_eq!(ovec!["-arch", "xyz"], a.arch_args);
-    }
-
-    #[test]
-    fn test_parse_arguments_others() {
-        parses!("-c", "foo.c", "-B", "somewhere", "-o", "foo.o");
-        parses!(
-            "-c",
-            "foo.c",
-            "-target",
-            "x86_64-unknown-linux-gnu",
-            "-o",
-            "foo.o"
-        );
-        parses!("-c", "foo.c", "-gcc-toolchain", "somewhere", "-o", "foo.o");
-    }
-
 
     #[test]
     fn test_parse_clang_short_dependency_arguments_can_be_separated() {
-        let args = vec!["-MF", "-MT", "-MQ"];
-        let formats = vec![
+        let formats = [
             "foo.c.d",
             "\"foo.c.d\"",
             "=foo.c.d",
             "./foo.c.d",
             "/somewhere/foo.c.d",
         ];
-
-        for arg in args {
-            for format in &formats {
-                let parsed_separated = parses!("-c", "foo.c", "-MD", arg, format);
-                let parsed = parses!("-c", "foo.c", "-MD", format!("{arg}{format}"));
-                assert_eq!(parsed.dependency_args, parsed_separated.dependency_args);
+        for arg in ["-MF", "-MT", "-MQ"] {
+            for format in formats {
+                let joined = format!("{arg}{format}");
+                let separated = parse_ok(&["-c", "foo.c", "-MD", arg, format]);
+                let combined = parse_ok(&["-c", "foo.c", "-MD", &joined]);
+                assert_eq!(combined.dependency_args, separated.dependency_args);
             }
         }
     }
 
-
     #[test]
     fn test_parse_arguments_integrated_as() {
-        assert!(!parses!("-c", "foo.c", "-o", "foo.o").uses_external_assembler);
+        assert!(!parse_c(&[]).uses_external_assembler);
         for flag in ["-fno-integrated-as", "-no-integrated-as"] {
-            let a = parses!("-c", "foo.c", "-o", "foo.o", flag);
+            let a = parse_c(&[flag]);
             assert!(a.uses_external_assembler);
             assert_eq!(ovec![flag], a.common_args);
         }
         for flag in ["-fintegrated-as", "-integrated-as"] {
-            let a = parses!("-c", "foo.c", "-o", "foo.o", "-fno-integrated-as", flag);
+            let a = parse_c(&["-fno-integrated-as", flag]);
             assert!(!a.uses_external_assembler);
             assert_eq!(ovec!["-fno-integrated-as", flag], a.common_args);
         }
-        // We don't track what the flag does when it comes through -Xclang.
-        assert_eq!(
-            CompilerArguments::CannotCache("-no-integrated-as", None),
-            parse_arguments_(stringvec![
-                "-c",
-                "foo.c",
-                "-o",
-                "foo.o",
-                "-Xclang",
-                "-no-integrated-as"
-            ])
-        );
+        assert_cannot_cache(&["-Xclang", "-no-integrated-as"], "-no-integrated-as", None);
     }
 
-
     #[test]
-    fn test_parse_arguments_clangmodules() {
-        assert_eq!(
-            CompilerArguments::CannotCache("-fcxx-modules", None),
-            parse_arguments_(stringvec!["-c", "foo.c", "-fcxx-modules", "-o", "foo.o"])
+    fn test_parse_xclang_flags() {
+        assert_cannot_cache(
+            &["-Xclang", "broken"],
+            "Can't handle Raw arguments with -Xclang",
+            Some("broken"),
         );
-        assert_eq!(
-            CompilerArguments::CannotCache("-fmodules", None),
-            parse_arguments_(stringvec!["-c", "foo.c", "-fmodules", "-o", "foo.o"])
+        assert_cannot_cache(
+            &["-Xclang", "-broken"],
+            "Can't handle UnknownFlag arguments with -Xclang",
+            Some("-broken"),
         );
-    }
+        assert_cannot_cache(
+            &["-Xclang", "-load"],
+            "argument parse",
+            Some("Unexpected end of args"),
+        );
 
+        let load = parse_c(&["-Xclang", "-load", "-Xclang", "plugin.so"]);
+        assert_eq!(ovec!["-Xclang", "-load", "-Xclang", "plugin.so"], load.common_args);
+        assert_eq!(cwd_paths(&["plugin.so"]), load.extra_hash_files);
 
-    #[test]
-    fn test_parse_xclang_invalid() {
-        assert_eq!(
-            CompilerArguments::CannotCache(
-                "Can't handle Raw arguments with -Xclang",
-                Some("broken".to_string())
-            ),
-            parse_arguments_(stringvec![
-                "-c", "foo.c", "-o", "foo.o", "-Xclang", "broken"
-            ])
-        );
-        assert_eq!(
-            CompilerArguments::CannotCache(
-                "Can't handle UnknownFlag arguments with -Xclang",
-                Some("-broken".to_string())
-            ),
-            parse_arguments_(stringvec![
-                "-c", "foo.c", "-o", "foo.o", "-Xclang", "-broken"
-            ])
-        );
-        assert_eq!(
-            CompilerArguments::CannotCache(
-                "argument parse",
-                Some("Unexpected end of args".to_string())
-            ),
-            parse_arguments_(stringvec!["-c", "foo.c", "-o", "foo.o", "-Xclang", "-load"])
-        );
-    }
-
-
-    #[test]
-    fn test_parse_xclang_load() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-Xclang",
-            "-load",
-            "-Xclang",
-            "plugin.so"
-        );
-        println!("A {:#?}", a);
-        assert_eq!(
-            ovec!["-Xclang", "-load", "-Xclang", "plugin.so"],
-            a.common_args
-        );
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("plugin.so")],
-            a.extra_hash_files
-        );
-    }
-
-
-    #[test]
-    fn test_parse_xclang_add_plugin() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-Xclang",
-            "-add-plugin",
-            "-Xclang",
-            "foo"
-        );
-        assert_eq!(
-            ovec!["-Xclang", "-add-plugin", "-Xclang", "foo"],
-            a.common_args
-        );
-    }
-
-
-    #[test]
-    fn test_parse_xclang_llvm_stuff() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-Xclang",
-            "-mllvm",
-            "-Xclang",
-            "-instcombine-lower-dbg-declare=0",
-            "-Xclang",
-            "-debug-info-kind=constructor"
-        );
-        assert_eq!(
-            ovec![
+        for common in [
+            &["-Xclang", "-add-plugin", "-Xclang", "foo"][..],
+            &[
                 "-Xclang",
                 "-mllvm",
                 "-Xclang",
                 "-instcombine-lower-dbg-declare=0",
                 "-Xclang",
-                "-debug-info-kind=constructor"
+                "-debug-info-kind=constructor",
             ],
-            a.common_args
-        );
-    }
-
-
-    #[test]
-    fn test_parse_xclang_fexperimental_assignment_tracking() {
-        // Test via -Xclang (internal clang flag)
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-Xclang",
-            "-fexperimental-assignment-tracking=disabled"
-        );
-        assert_eq!(
-            ovec!["-Xclang", "-fexperimental-assignment-tracking=disabled"],
-            a.common_args
-        );
-
-        // Also works as a direct flag
-        let b = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-fexperimental-assignment-tracking=disabled"
-        );
-        assert_eq!(
-            ovec!["-fexperimental-assignment-tracking=disabled"],
-            b.common_args
-        );
-    }
-
-
-    #[test]
-    fn test_parse_xclang_plugin_arg_blink_gc_plugin() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-Xclang",
-            "-add-plugin",
-            "-Xclang",
-            "blink-gc-plugin",
-            "-Xclang",
-            "-plugin-arg-blink-gc-plugin",
-            "-Xclang",
-            "no-members-in-stack-allocated"
-        );
-        assert_eq!(
-            ovec![
+            &["-Xclang", "-fexperimental-assignment-tracking=disabled"],
+            &["-fexperimental-assignment-tracking=disabled"],
+            &[
                 "-Xclang",
                 "-add-plugin",
                 "-Xclang",
@@ -445,31 +300,9 @@ use std::io::Write;
                 "-Xclang",
                 "-plugin-arg-blink-gc-plugin",
                 "-Xclang",
-                "no-members-in-stack-allocated"
+                "no-members-in-stack-allocated",
             ],
-            a.common_args
-        );
-    }
-
-
-    #[test]
-    fn test_parse_xclang_plugin_arg_find_bad_constructs() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-Xclang",
-            "-add-plugin",
-            "-Xclang",
-            "find-bad-constructs",
-            "-Xclang",
-            "-plugin-arg-find-bad-constructs",
-            "-Xclang",
-            "check-ipc"
-        );
-        assert_eq!(
-            ovec![
+            &[
                 "-Xclang",
                 "-add-plugin",
                 "-Xclang",
@@ -477,284 +310,96 @@ use std::io::Write;
                 "-Xclang",
                 "-plugin-arg-find-bad-constructs",
                 "-Xclang",
-                "check-ipc"
+                "check-ipc",
             ],
-            a.common_args
-        );
-    }
+            &["-Xclang", "-fno-pch-timestamp"],
+            &["-Xclang", "-fuse-ctor-homing"],
+            &["-Xclang", "-mconstructor-aliases"],
+            &["-Xclang", "-mrelax-all"],
+        ] {
+            let parsed = parse_c(common);
+            let expected: Vec<OsString> = common.iter().map(OsString::from).collect();
+            assert_eq!(expected, parsed.common_args, "{common:?}");
+        }
 
+        for preproc in [
+            &["-Xclang", "-verify"][..],
+            &["-Xclang", "-no-opaque-pointers"],
+            &["-vfsoverlay", "overlay.yaml", "--vfsoverlay", "overlay2.yaml"],
+        ] {
+            let parsed = parse_c(preproc);
+            let expected: Vec<OsString> = preproc.iter().map(OsString::from).collect();
+            assert_eq!(expected, parsed.preprocessor_args, "{preproc:?}");
+        }
+    }
 
     #[test]
-    fn test_parse_xclang_verify() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-Xclang", "-verify");
-        assert_eq!(ovec!["-Xclang", "-verify"], a.preprocessor_args);
+    fn test_parse_plugins_sanitizers_and_profiles() {
+        let cases: &[(&[&str], &[&str], &[&str])] = &[
+            (&["-fplugin", "plugin.so"], &["-fplugin", "plugin.so"], &["plugin.so"]),
+            (&["-fplugin=plugin.so"], &["-fplugin", "plugin.so"], &["plugin.so"]),
+            (
+                &["-fsanitize-blacklist=list.txt"],
+                &["-fsanitize-blacklist=list.txt"],
+                &["list.txt"],
+            ),
+            (
+                &["-fsanitize-ignorelist=list.txt"],
+                &["-fsanitize-ignorelist=list.txt"],
+                &["list.txt"],
+            ),
+            (
+                &["-fprofile-instr-use=foo.profdata"],
+                &["-fprofile-instr-use=foo.profdata"],
+                &["foo.profdata"],
+            ),
+            (
+                &["-fprofile-use=xyz.profdata"],
+                &["-fprofile-use=xyz.profdata"],
+                &["xyz.profdata"],
+            ),
+            (&["-fprofile-use=."], &["-fprofile-use=."], &["default.profdata"]),
+            (&["-fprofile-use"], &["-fprofile-use"], &["default.profdata"]),
+        ];
+        for (extra, expected_common, expected_files) in cases {
+            let parsed = parse_c(extra);
+            let common: Vec<OsString> = expected_common.iter().map(OsString::from).collect();
+            assert_eq!(common, parsed.common_args, "{extra:?}");
+            assert_eq!(cwd_paths(expected_files), parsed.extra_hash_files, "{extra:?}");
+        }
     }
-
-
-    #[test]
-    fn test_parse_xclang_no_opaque_pointers() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-Xclang",
-            "-no-opaque-pointers"
-        );
-        assert_eq!(ovec!["-Xclang", "-no-opaque-pointers"], a.preprocessor_args);
-    }
-
-
-    #[test]
-    fn test_parse_xclang_fno_pch_timestamp() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-Xclang",
-            "-fno-pch-timestamp"
-        );
-        assert_eq!(ovec!["-Xclang", "-fno-pch-timestamp"], a.common_args);
-    }
-
-
-    #[test]
-    fn test_parse_xclang_use_ctor_homing() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-Xclang", "-fuse-ctor-homing");
-        assert_eq!(ovec!["-Xclang", "-fuse-ctor-homing"], a.common_args);
-    }
-
-
-    #[test]
-    fn test_parse_xclang_mconstructor_aliases_all() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-Xclang",
-            "-mconstructor-aliases"
-        );
-        assert_eq!(ovec!["-Xclang", "-mconstructor-aliases"], a.common_args);
-    }
-
-
-    #[test]
-    fn test_parse_xclang_mrelax_all() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-Xclang", "-mrelax-all");
-        assert_eq!(ovec!["-Xclang", "-mrelax-all"], a.common_args);
-    }
-
-
-    #[test]
-    fn test_parse_fplugin() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-fplugin", "plugin.so");
-        println!("A {:#?}", a);
-        assert_eq!(ovec!["-fplugin", "plugin.so"], a.common_args);
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("plugin.so")],
-            a.extra_hash_files
-        );
-    }
-
-
-    #[test]
-    fn test_parse_fplugin_concatenated() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-fplugin=plugin.so");
-        println!("A {:#?}", a);
-        assert_eq!(ovec!["-fplugin", "plugin.so"], a.common_args);
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("plugin.so")],
-            a.extra_hash_files
-        );
-    }
-
-
-    #[test]
-    fn test_parse_fsanitize_blacklist() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-fsanitize-blacklist=list.txt"
-        );
-        assert_eq!(ovec!["-fsanitize-blacklist=list.txt"], a.common_args);
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("list.txt")],
-            a.extra_hash_files
-        );
-    }
-
-
-    #[test]
-    fn test_parse_fsanitize_ignorelist() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-fsanitize-ignorelist=list.txt"
-        );
-        assert_eq!(ovec!["-fsanitize-ignorelist=list.txt"], a.common_args);
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("list.txt")],
-            a.extra_hash_files
-        );
-    }
-
 
     #[test]
     fn test_parse_color_diags() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-fcolor-diagnostics");
-        assert_eq!(a.color_mode, ColorMode::On);
-
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-fno-color-diagnostics");
-        assert_eq!(a.color_mode, ColorMode::Off);
-
-        let a = parses!("-c", "foo.c", "-o", "foo.o");
-        assert_eq!(a.color_mode, ColorMode::Auto);
+        assert_eq!(parse_c(&["-fcolor-diagnostics"]).color_mode, ColorMode::On);
+        assert_eq!(parse_c(&["-fno-color-diagnostics"]).color_mode, ColorMode::Off);
+        assert_eq!(parse_c(&[]).color_mode, ColorMode::Auto);
     }
 
-
     #[test]
-    fn test_parse_arguments_profile_instr_use() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-fprofile-instr-use=foo.profdata"
-        );
-        assert_eq!(ovec!["-fprofile-instr-use=foo.profdata"], a.common_args);
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("foo.profdata")],
-            a.extra_hash_files
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_profile_use() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-fprofile-use=xyz.profdata");
-
-        assert_eq!(ovec!["-fprofile-use=xyz.profdata"], a.common_args);
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("xyz.profdata")],
-            a.extra_hash_files
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_profile_use_with_directory() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-fprofile-use=.");
-
-        assert_eq!(ovec!["-fprofile-use=."], a.common_args);
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("default.profdata")],
-            a.extra_hash_files
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_profile_use_with_no_argument() {
-        let a = parses!("-c", "foo.c", "-o", "foo.o", "-fprofile-use");
-
-        assert_eq!(ovec!["-fprofile-use"], a.common_args);
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("default.profdata")],
-            a.extra_hash_files
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_pgo_cancellation() {
-        assert_eq!(
-            CompilerArguments::CannotCache("-fno-profile-use", None),
-            parse_arguments_(stringvec![
-                "-c",
-                "foo.c",
-                "-o",
-                "foo.o",
-                "-fprofile-use",
-                "-fno-profile-use"
-            ])
-        );
-
-        assert_eq!(
-            CompilerArguments::CannotCache("-fno-profile-instr-use", None),
-            parse_arguments_(stringvec![
-                "-c",
-                "foo.c",
-                "-o",
-                "foo.o",
-                "-fprofile-instr-use",
-                "-fno-profile-instr-use"
-            ])
-        );
-
-        assert_eq!(
-            CompilerArguments::CannotCache("-fno-profile-generate", None),
-            parse_arguments_(stringvec![
-                "-c",
-                "foo.c",
-                "-o",
-                "foo.o",
-                "-fprofile-generate",
-                "-fno-profile-generate"
-            ])
-        );
-
-        assert_eq!(
-            CompilerArguments::CannotCache("-fno-profile-instr-generate", None),
-            parse_arguments_(stringvec![
-                "-c",
-                "foo.c",
-                "-o",
-                "foo.o",
-                "-fprofile-instr-generate",
-                "-fno-profile-instr-generate"
-            ])
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_cxx20_modules_unsupported() {
-        // -fprebuilt-implicit-modules is not supported (implicit module discovery)
-        assert_eq!(
-            CompilerArguments::CannotCache("-fprebuilt-implicit-modules", None),
-            parse_arguments_(stringvec![
-                "-c",
-                "foo.c",
-                "-fprebuilt-implicit-modules",
-                "-o",
-                "foo.o"
-            ])
-        );
-
-        // -fprebuilt-module-path is not supported (implicit module path discovery)
-        assert_eq!(
-            CompilerArguments::CannotCache("-fprebuilt-module-path", None),
-            parse_arguments_(stringvec![
-                "-c",
-                "foo.c",
-                "-fprebuilt-module-path=/path/to/modules",
-                "-o",
-                "foo.o"
-            ])
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_too_hard() {
+    fn test_parse_arguments_too_hard_and_unsupported() {
         for (extra, reason) in [
-            (&["--analyze"][..], "--analyze"),
+            (&["-fcxx-modules"][..], "-fcxx-modules"),
+            (&["-fmodules"], "-fmodules"),
+            (&["-fprofile-use", "-fno-profile-use"], "-fno-profile-use"),
+            (
+                &["-fprofile-instr-use", "-fno-profile-instr-use"],
+                "-fno-profile-instr-use",
+            ),
+            (
+                &["-fprofile-generate", "-fno-profile-generate"],
+                "-fno-profile-generate",
+            ),
+            (
+                &["-fprofile-instr-generate", "-fno-profile-instr-generate"],
+                "-fno-profile-instr-generate",
+            ),
+            (&["-fprebuilt-implicit-modules"], "-fprebuilt-implicit-modules"),
+            (
+                &["-fprebuilt-module-path=/path/to/modules"],
+                "-fprebuilt-module-path",
+            ),
+            (&["--analyze"], "--analyze"),
             (&["--analyzer-output", "html"], "--analyzer-output"),
             (&["--config", "clang.cfg"], "--config"),
             (&["--config=clang.cfg"], "--config"),
@@ -768,19 +413,13 @@ use std::io::Write;
             (&["-dumpdir", "/tmp/dumps"], "-dumpdir"),
             (&["-fbuiltin-module-map"], "-fbuiltin-module-map"),
             (&["-fcodegen-data-generate"], "-fcodegen-data-generate"),
-            (
-                &["-fcodegen-data-generate=/tmp/cg"],
-                "-fcodegen-data-generate",
-            ),
+            (&["-fcodegen-data-generate=/tmp/cg"], "-fcodegen-data-generate"),
             (&["-fimplicit-modules"], "-fimplicit-modules"),
             (&["-fmemory-profile"], "-fmemory-profile"),
             (&["-fmemory-profile=/tmp/memprof"], "-fmemory-profile="),
             (&["-fmodule-header"], "-fmodule-header"),
             (&["-fmodule-header=user"], "-fmodule-header"),
-            (
-                &["-fmodules-cache-path=/tmp/modules"],
-                "-fmodules-cache-path",
-            ),
+            (&["-fmodules-cache-path=/tmp/modules"], "-fmodules-cache-path"),
             (
                 &["-fmodules-user-build-path", "/tmp/mods"],
                 "-fmodules-user-build-path",
@@ -789,10 +428,7 @@ use std::io::Write;
                 &["-foptimization-record-file=opt.yaml"],
                 "-foptimization-record-file",
             ),
-            (
-                &["-fsave-optimization-record"],
-                "-fsave-optimization-record",
-            ),
+            (&["-fsave-optimization-record"], "-fsave-optimization-record"),
             (
                 &["-fsave-optimization-record=yaml"],
                 "-fsave-optimization-record",
@@ -810,25 +446,13 @@ use std::io::Write;
             (&["-working-directory", "/tmp"], "-working-directory"),
             (&["-working-directory=/tmp"], "-working-directory"),
         ] {
-            let mut args = stringvec!["-c", "foo.c", "-o", "foo.o"];
-            args.extend(extra.iter().copied().map(str::to_string));
-            assert_eq!(
-                CompilerArguments::CannotCache(reason, None),
-                parse_arguments_(args),
-                "{extra:?}"
-            );
+            assert_cannot_cache(extra, reason, None);
         }
     }
 
-
     #[test]
-    fn test_parse_arguments_extra_hash_files() {
-        let cwd = std::env::current_dir().unwrap();
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
+    fn test_parse_arguments_extra_hash_files_and_passthrough() {
+        let extra_flags = [
             "--extract-api-ignores=ignores.txt",
             "--warning-suppression-mappings=map.txt",
             "-fmemory-profile-use=memprof.prof",
@@ -840,279 +464,136 @@ use std::io::Write;
             "-fsanitize-system-ignorelist=list.txt",
             "-fxray-always-instrument=always.txt",
             "-fxray-attr-list=xray.txt",
-            "-fxray-never-instrument=never.txt"
-        );
+            "-fxray-never-instrument=never.txt",
+        ];
+        let a = parse_c(&extra_flags);
+        let expected_common: Vec<OsString> = extra_flags.iter().map(OsString::from).collect();
+        assert_eq!(expected_common, a.common_args);
         assert_eq!(
-            ovec![
-                "--extract-api-ignores=ignores.txt",
-                "--warning-suppression-mappings=map.txt",
-                "-fmemory-profile-use=memprof.prof",
-                "-fmodule-map-file=module.modulemap",
-                "-fms-secure-hotpatch-functions-file=hotpatch.txt",
-                "-fpass-plugin=plugin.so",
-                "-fprofile-remapping-file=remap.txt",
-                "-frandomize-layout-seed-file=seed.txt",
-                "-fsanitize-system-ignorelist=list.txt",
-                "-fxray-always-instrument=always.txt",
-                "-fxray-attr-list=xray.txt",
-                "-fxray-never-instrument=never.txt"
-            ],
-            a.common_args
-        );
-        assert_eq!(
-            ovec![
-                cwd.join("ignores.txt"),
-                cwd.join("map.txt"),
-                cwd.join("memprof.prof"),
-                cwd.join("module.modulemap"),
-                cwd.join("hotpatch.txt"),
-                cwd.join("plugin.so"),
-                cwd.join("remap.txt"),
-                cwd.join("seed.txt"),
-                cwd.join("list.txt"),
-                cwd.join("always.txt"),
-                cwd.join("xray.txt"),
-                cwd.join("never.txt")
-            ],
+            cwd_paths(&[
+                "ignores.txt",
+                "map.txt",
+                "memprof.prof",
+                "module.modulemap",
+                "hotpatch.txt",
+                "plugin.so",
+                "remap.txt",
+                "seed.txt",
+                "list.txt",
+                "always.txt",
+                "xray.txt",
+                "never.txt",
+            ]),
             a.extra_hash_files
         );
-    }
 
-
-    #[test]
-    fn test_parse_arguments_passthrough() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
+        let passthrough = [
             "-foptimization-record-passes=inline",
             "-mmlir",
             "-allow-unregistered-dialect",
-            "-verify-pch"
-        );
-        assert_eq!(
-            ovec![
-                "-foptimization-record-passes=inline",
-                "-mmlir",
-                "-allow-unregistered-dialect",
-                "-verify-pch"
-            ],
-            a.common_args
-        );
+            "-verify-pch",
+        ];
+        let p = parse_c(&passthrough);
+        let expected_pass: Vec<OsString> = passthrough.iter().map(OsString::from).collect();
+        assert_eq!(expected_pass, p.common_args);
     }
 
-
     #[test]
-    fn test_parse_arguments_vfsoverlay() {
-        let a = parses!(
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-            "-vfsoverlay",
-            "overlay.yaml",
-            "--vfsoverlay",
-            "overlay2.yaml"
-        );
-        assert_eq!(
-            ovec![
-                "-vfsoverlay",
-                "overlay.yaml",
-                "--vfsoverlay",
-                "overlay2.yaml"
-            ],
-            a.preprocessor_args
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_precompile_reduced_bmi() {
-        let a = parses!(
+    fn test_parse_arguments_cxx20_modules() {
+        let reduced = parse_ok(&[
             "-c",
             "module.cppm",
             "-o",
             "module.pcm",
             "--precompile-reduced-bmi",
             "-x",
-            "c++-module"
-        );
-        assert_eq!(Some("module.cppm"), a.input.to_str());
-        assert_eq!(Language::CxxModule, a.language);
-        assert_eq!(ovec!["--precompile-reduced-bmi"], a.common_args);
-    }
+            "c++-module",
+        ]);
+        assert_eq!(Some("module.cppm"), reduced.input.to_str());
+        assert_eq!(Language::CxxModule, reduced.language);
+        assert_eq!(ovec!["--precompile-reduced-bmi"], reduced.common_args);
 
-
-    #[test]
-    fn test_parse_arguments_cxx20_module_precompile() {
-        // Test --precompile flag for creating module interface units
-        let a = parses!(
+        let precompile = parse_ok(&[
             "-c",
             "module.cppm",
             "-o",
             "module.pcm",
             "--precompile",
             "-x",
-            "c++-module"
-        );
-        assert_eq!(Some("module.cppm"), a.input.to_str());
-        assert_eq!(Language::CxxModule, a.language);
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("module.pcm"),
-                    optional: false
-                }
-            )
-        );
-    }
+            "c++-module",
+        ]);
+        assert_eq!(Language::CxxModule, precompile.language);
+        assert_map_contains!(precompile.outputs, ("obj", req("module.pcm")));
 
+        let unnamed = parse_ok(&["-c", "foo.cpp", "-o", "foo.o", "-fmodule-file=mymodule.pcm"]);
+        assert_eq!(ovec!["-fmodule-file=mymodule.pcm"], unnamed.common_args);
+        assert_eq!(cwd_paths(&["mymodule.pcm"]), unnamed.extra_hash_files);
 
-    #[test]
-    fn test_parse_arguments_cxx20_module_fmodule_file() {
-        // Test -fmodule-file= for importing precompiled modules
-        let a = parses!("-c", "foo.cpp", "-o", "foo.o", "-fmodule-file=mymodule.pcm");
-        assert_eq!(Some("foo.cpp"), a.input.to_str());
-        assert_eq!(ovec!["-fmodule-file=mymodule.pcm"], a.common_args);
-        assert_eq!(
-            ovec![std::env::current_dir().unwrap().join("mymodule.pcm")],
-            a.extra_hash_files
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_cxx20_module_fmodule_file_with_name() {
-        // Test -fmodule-file=name=path syntax
-        let a = parses!(
+        let named = parse_ok(&[
             "-c",
             "foo.cpp",
             "-o",
             "foo.o",
-            "-fmodule-file=mymodule=path/to/mymodule.pcm"
-        );
-        assert_eq!(Some("foo.cpp"), a.input.to_str());
+            "-fmodule-file=mymodule=path/to/mymodule.pcm",
+        ]);
         assert_eq!(
             ovec!["-fmodule-file=mymodule=path/to/mymodule.pcm"],
-            a.common_args
+            named.common_args
         );
-        assert_eq!(
-            ovec![
-                std::env::current_dir()
-                    .unwrap()
-                    .join("path/to/mymodule.pcm")
-            ],
-            a.extra_hash_files
-        );
-    }
+        assert_eq!(cwd_paths(&["path/to/mymodule.pcm"]), named.extra_hash_files);
 
-
-    #[test]
-    fn test_parse_arguments_cxx20_module_fmodule_output() {
-        // Test -fmodule-output= for generating module output alongside object file
-        let a = parses!(
-            "-c",
-            "module.cppm",
-            "-o",
-            "module.o",
-            "-fmodule-output=module.pcm"
-        );
-        assert_eq!(Some("module.cppm"), a.input.to_str());
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("module.o"),
-                    optional: false
-                }
-            ),
-            (
-                "module",
-                ArtifactDescriptor {
-                    path: PathBuf::from("module.pcm"),
-                    optional: false
-                }
-            )
-        );
-        assert_eq!(ovec!["-fmodule-output=module.pcm"], a.common_args);
-    }
-
-
-    #[test]
-    fn test_parse_arguments_cxx20_module_fmodule_output_implicit_path() {
-        // Test -fmodule-output without explicit path (uses input name + .pcm)
-        let a = parses!("-c", "mymodule.cppm", "-o", "mymodule.o", "-fmodule-output");
-        assert_eq!(Some("mymodule.cppm"), a.input.to_str());
-        assert_map_contains!(
-            a.outputs,
-            (
-                "obj",
-                ArtifactDescriptor {
-                    path: PathBuf::from("mymodule.o"),
-                    optional: false
-                }
-            ),
-            (
-                "module",
-                ArtifactDescriptor {
-                    path: PathBuf::from("mymodule.cppm.pcm"),
-                    optional: false
-                }
-            )
-        );
-    }
-
-
-    #[test]
-    fn test_parse_arguments_cxx20_module_fmodules_reduced_bmi() {
-        // Test -fmodules-reduced-bmi flag (Clang 18+)
-        let a = parses!(
+        let explicit_out = parse_ok(&[
             "-c",
             "module.cppm",
             "-o",
             "module.o",
             "-fmodule-output=module.pcm",
-            "-fmodules-reduced-bmi"
+        ]);
+        assert_map_contains!(
+            explicit_out.outputs,
+            ("obj", req("module.o")),
+            ("module", req("module.pcm"))
         );
-        assert_eq!(Some("module.cppm"), a.input.to_str());
+        assert_eq!(ovec!["-fmodule-output=module.pcm"], explicit_out.common_args);
+
+        let implicit_out = parse_ok(&["-c", "mymodule.cppm", "-o", "mymodule.o", "-fmodule-output"]);
+        assert_map_contains!(
+            implicit_out.outputs,
+            ("obj", req("mymodule.o")),
+            ("module", req("mymodule.cppm.pcm"))
+        );
+
+        let reduced_bmi = parse_ok(&[
+            "-c",
+            "module.cppm",
+            "-o",
+            "module.o",
+            "-fmodule-output=module.pcm",
+            "-fmodules-reduced-bmi",
+        ]);
         assert_eq!(
             ovec!["-fmodule-output=module.pcm", "-fmodules-reduced-bmi"],
-            a.common_args
+            reduced_bmi.common_args
         );
-    }
 
-
-    #[test]
-    fn test_parse_arguments_cxx20_module_combined_flags() {
-        // Test combination of module flags as typically used in practice
-        let a = parses!(
+        let combined = parse_ok(&[
             "-c",
             "consumer.cpp",
             "-o",
             "consumer.o",
             "-fmodule-file=mymodule=mymodule.pcm",
-            "-fmodule-file=othermodule=other.pcm"
-        );
-        assert_eq!(Some("consumer.cpp"), a.input.to_str());
+            "-fmodule-file=othermodule=other.pcm",
+        ]);
         assert_eq!(
             ovec![
                 "-fmodule-file=mymodule=mymodule.pcm",
                 "-fmodule-file=othermodule=other.pcm"
             ],
-            a.common_args
+            combined.common_args
         );
         assert_eq!(
-            vec![
-                std::env::current_dir().unwrap().join("mymodule.pcm"),
-                std::env::current_dir().unwrap().join("other.pcm"),
-            ],
-            a.extra_hash_files
+            cwd_paths(&["mymodule.pcm", "other.pcm"]),
+            combined.extra_hash_files
         );
     }
-
-
 }
