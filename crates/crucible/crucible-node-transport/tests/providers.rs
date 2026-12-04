@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 
 use crucible_node_format::{
     CaptureCheckpointRequest, CaptureOwnerId, CnpErrorCode, ExactTiming, ExecutionOwnerId, Id,
-    NodeId, Position, QuantizedTiming, QuantumGridSpec, RestoreCheckpointRequest, ShutdownRequest,
-    StepRequest, StepStopReason, U64, WorldActivationRequest,
+    NodeId, PauseRequest, Position, QuantizedTiming, QuantumGridSpec, RestoreCheckpointRequest,
+    ShutdownRequest, StepRequest, U64, WorldActivationRequest,
 };
 use crucible_node_transport::providers::{
-    Gem5DmtcpBinaries, Gem5DmtcpConfig, Gem5DmtcpProvider, Gem5TargetProfile,
+    Gem5DmtcpBinaries, Gem5DmtcpConfig, Gem5DmtcpProvider, Gem5ProcessDriver, Gem5TargetProfile,
     KVM_CRUCIBLE_CLOCK_STAGE1_COVERAGE, KVM_CRUCIBLE_CLOCK_STAGE2_COVERAGE, KvmClockCapabilities,
     KvmControllerClockProbe, KvmQuantizedConfig, KvmQuantizedProvider, LoopbackGem5DmtcpDriver,
+    RealGem5DmtcpDriver,
 };
 use crucible_node_transport::{
     CnpClient, CnpServer, CnpServiceHandler, PeerCredPolicy, TransportError, TransportLimits,
@@ -221,16 +222,47 @@ fn kvm_quantized_fails_closed_when_capability_absent_and_aligns_when_present() -
         .ok_or("expected TimingMismatch error")?;
     assert_eq!(misaligned.code, CnpErrorCode::TimingMismatch);
 
-    let ok = available
+    let unimplemented = available
         .step(StepRequest {
-            node_id,
+            node_id: node_id.clone(),
             target_ceiling: Position::at_ps(3_000_000),
             max_quantum_ps: None,
         })
-        .map_err(|err| err.message)?;
-    assert_eq!(ok.reached.time_ps.get(), 3_000_000);
-    assert_eq!(ok.stop_reason, StepStopReason::WindowBudgetExhausted);
-    assert_eq!(ok.steps_executed.get(), 3);
-    assert_eq!(available.window_generation(), 3);
+        .err()
+        .ok_or("expected CapabilityUnavailable error for unimplemented KVM step driver")?;
+    assert_eq!(unimplemented.code, CnpErrorCode::CapabilityUnavailable);
+    assert_eq!(available.window_generation(), 0);
+
+    let pause_err = available
+        .pause(PauseRequest { node_id })
+        .err()
+        .ok_or("expected CapabilityUnavailable error for unimplemented KVM pause driver")?;
+    assert_eq!(pause_err.code, CnpErrorCode::CapabilityUnavailable);
+    Ok(())
+}
+
+#[test]
+fn real_gem5_dmtcp_driver_fails_closed_for_unimplemented_operations() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let cfg = gem5_config(dir.path(), Gem5TargetProfile::X86_64Se)?;
+    let mut driver = RealGem5DmtcpDriver::new();
+    let ckpt_id = Id::new("ckpt/real-test")?;
+
+    assert!(matches!(
+        driver.advance_to(&cfg, 0, 10_000),
+        Err(TransportError::CapabilityUnavailable { .. })
+    ));
+    assert!(matches!(
+        driver.pause(&cfg, 0),
+        Err(TransportError::CapabilityUnavailable { .. })
+    ));
+    assert!(matches!(
+        driver.capture_checkpoint(&cfg, &ckpt_id, Position::ZERO),
+        Err(TransportError::CapabilityUnavailable { .. })
+    ));
+    assert!(matches!(
+        driver.restore_checkpoint(&cfg, &ckpt_id, b"unverified-bytes"),
+        Err(TransportError::CapabilityUnavailable { .. })
+    ));
     Ok(())
 }

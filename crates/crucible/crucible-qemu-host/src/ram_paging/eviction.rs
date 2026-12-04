@@ -10,7 +10,9 @@ use thiserror::Error;
 
 use crate::ram_policy::{MemoryBudget, MemoryBudgetError, MemoryBudgetPermit};
 
-use super::bitset::{HOST_PAGE_SIZE, PageResidencyBitset, checked_page_end};
+use super::bitset::{
+    HOST_PAGE_SIZE, PageResidencyBitset, checked_page_end, validate_host_page_size,
+};
 
 /// Errors produced by paused-boundary host RAM paging operations.
 #[derive(Debug, Error)]
@@ -18,6 +20,14 @@ pub enum RamPagingError {
     /// Requested page count was zero or overflowed addressable memory.
     #[error("paged RAM region page count must be nonzero and representable")]
     InvalidSize,
+    /// Host kernel page size does not match the 4 KiB paging ABI.
+    #[error("unsupported host page size {actual_bytes} B (expected {expected_bytes} B)")]
+    UnsupportedHostPageSize {
+        /// Actual host page size reported by `sysconf(_SC_PAGESIZE)`.
+        actual_bytes: usize,
+        /// Expected page size ([`HOST_PAGE_SIZE`]).
+        expected_bytes: usize,
+    },
     /// A requested page range fell outside the mapped region.
     #[error(
         "page range {start_page}..+({page_count}) exceeds mapped region of {total_pages} pages"
@@ -33,8 +43,8 @@ pub enum RamPagingError {
     /// Cold-page eviction was requested while the guest boundary was not paused.
     #[error("cold-page eviction requires a paused guest boundary")]
     NotPaused,
-    /// Attempting to write directly into an evicted page before restoring it.
-    #[error("page {page_index} is evicted and must be restored before direct write")]
+    /// Attempting to read or write directly into an evicted page before restoring it.
+    #[error("page {page_index} is evicted and must be restored before direct access")]
     PageEvicted {
         /// Index of the evicted page.
         page_index: usize,
@@ -131,6 +141,7 @@ impl PagedRamRegion {
         backing_path: &Path,
         budget: &MemoryBudget,
     ) -> Result<Self, RamPagingError> {
+        validate_host_page_size()?;
         if page_count == 0 {
             return Err(RamPagingError::InvalidSize);
         }
@@ -253,17 +264,20 @@ impl PagedRamRegion {
         Ok(())
     }
 
-    /// Reads the current 4 KiB bytes directly from the mapped region.
+    /// Reads the current 4 KiB bytes directly from a resident page slot.
     ///
-    /// Note that reading an evicted `MAP_PRIVATE | MAP_ANONYMOUS` page returns
-    /// freshly zero-filled bytes from the kernel unless restored first via
-    /// [`Self::restore_page_range`].
+    /// Reading an evicted page is rejected so callers cannot silently fault a
+    /// zero-filled kernel page without charging host RSS and [`MemoryBudget`].
     ///
     /// # Errors
     ///
-    /// Returns [`RamPagingError::OutOfRange`] when `page_index >= page_count`.
+    /// Returns [`RamPagingError::OutOfRange`] when `page_index >= page_count`,
+    /// or [`RamPagingError::PageEvicted`] when the page is currently evicted.
     pub fn read_page(&self, page_index: usize) -> Result<[u8; HOST_PAGE_SIZE], RamPagingError> {
         let _ = checked_page_end(page_index, 1, self.page_count)?;
+        if !self.residency.is_resident(page_index) {
+            return Err(RamPagingError::PageEvicted { page_index });
+        }
         let byte_offset = page_index * HOST_PAGE_SIZE;
         let mut out = [0_u8; HOST_PAGE_SIZE];
         // SAFETY: `byte_offset + HOST_PAGE_SIZE <= self.total_bytes` and

@@ -21,12 +21,16 @@ impl MappedSetupRegion {
                 direction: GuestIntrospectionRingDirection::Request,
                 header: request.header,
                 entries: request.entries,
+                capacity: request.capacity,
+                _marker: core::marker::PhantomData,
             },
             responses: MappedGuestIntrospectionConsumerRingMut {
                 vm_slot,
                 direction: GuestIntrospectionRingDirection::Response,
                 header: response.header,
                 entries: response.entries,
+                capacity: response.capacity,
+                _marker: core::marker::PhantomData,
             },
         })
     }
@@ -49,12 +53,16 @@ impl MappedSetupRegion {
                 direction: GuestIntrospectionRingDirection::Request,
                 header: request.header,
                 entries: request.entries,
+                capacity: request.capacity,
+                _marker: core::marker::PhantomData,
             },
             responses: MappedGuestIntrospectionProducerRingMut {
                 vm_slot,
                 direction: GuestIntrospectionRingDirection::Response,
                 header: response.header,
                 entries: response.entries,
+                capacity: response.capacity,
+                _marker: core::marker::PhantomData,
             },
         })
     }
@@ -69,20 +77,26 @@ impl MappedSetupRegion {
         &mut self,
         vm_slot: u32,
     ) -> Result<MappedPluginAcceleratorRingsMut<'_>, MappedSetupRegionAccessError> {
-        let (request_header, request_entries, completion_header, completion_entries) =
-            self.accelerator_ring_pair_mut(vm_slot)?;
+        let AcceleratorRingPairMut {
+            request,
+            completion,
+        } = self.accelerator_ring_pair_mut(vm_slot)?;
         Ok(MappedPluginAcceleratorRingsMut {
             requests: MappedAcceleratorProducerRingMut {
                 vm_slot,
                 direction: AcceleratorRingDirection::Request,
-                header: request_header,
-                entries: request_entries,
+                header: request.header,
+                entries: request.entries,
+                capacity: request.capacity,
+                _marker: core::marker::PhantomData,
             },
             completions: MappedAcceleratorConsumerRingMut {
                 vm_slot,
                 direction: AcceleratorRingDirection::Completion,
-                header: completion_header,
-                entries: completion_entries,
+                header: completion.header,
+                entries: completion.entries,
+                capacity: completion.capacity,
+                _marker: core::marker::PhantomData,
             },
         })
     }
@@ -97,20 +111,26 @@ impl MappedSetupRegion {
         &mut self,
         vm_slot: u32,
     ) -> Result<MappedHostAcceleratorRingsMut<'_>, MappedSetupRegionAccessError> {
-        let (request_header, request_entries, completion_header, completion_entries) =
-            self.accelerator_ring_pair_mut(vm_slot)?;
+        let AcceleratorRingPairMut {
+            request,
+            completion,
+        } = self.accelerator_ring_pair_mut(vm_slot)?;
         Ok(MappedHostAcceleratorRingsMut {
             requests: MappedAcceleratorConsumerRingMut {
                 vm_slot,
                 direction: AcceleratorRingDirection::Request,
-                header: request_header,
-                entries: request_entries,
+                header: request.header,
+                entries: request.entries,
+                capacity: request.capacity,
+                _marker: core::marker::PhantomData,
             },
             completions: MappedAcceleratorProducerRingMut {
                 vm_slot,
                 direction: AcceleratorRingDirection::Completion,
-                header: completion_header,
-                entries: completion_entries,
+                header: completion.header,
+                entries: completion.entries,
+                capacity: completion.capacity,
+                _marker: core::marker::PhantomData,
             },
         })
     }
@@ -157,23 +177,41 @@ impl MappedSetupRegion {
             }
         })?;
         let base = self.base_ptr();
-        // SAFETY: both offset helpers validate complete aligned ranges. The
-        // request and completion indices are distinct and their fixed strides
-        // cannot overlap; the exclusive mapping borrow prevents aliasing.
-        Ok(unsafe {
-            (
-                &*base.add(request_header_offset).cast::<RingHeader>(),
-                core::slice::from_raw_parts_mut(
-                    base.add(request_entries_offset).cast::<AcceleratorEntry>(),
-                    count,
-                ),
-                &*base.add(completion_header_offset).cast::<RingHeader>(),
-                core::slice::from_raw_parts_mut(
-                    base.add(completion_entries_offset)
-                        .cast::<AcceleratorEntry>(),
-                    count,
-                ),
+        // SAFETY: both offset helpers validate complete aligned ranges within
+        // this live owned mapping. Retaining raw `NonNull<AcceleratorEntry>`
+        // pointers instead of `&mut [AcceleratorEntry]` avoids asserting
+        // whole-slice exclusivity across concurrent `MAP_SHARED` processes.
+        let request_entries = unsafe {
+            NonNull::new(base.add(request_entries_offset).cast::<AcceleratorEntry>()).ok_or(
+                MappedSetupRegionAccessError::SegmentOffsetOverflow {
+                    segment: "accelerator entry",
+                    index: vm_slot,
+                },
+            )?
+        };
+        let completion_entries = unsafe {
+            NonNull::new(
+                base.add(completion_entries_offset)
+                    .cast::<AcceleratorEntry>(),
             )
+            .ok_or(MappedSetupRegionAccessError::SegmentOffsetOverflow {
+                segment: "accelerator entry",
+                index: vm_slot,
+            })?
+        };
+        Ok(unsafe {
+            AcceleratorRingPairMut {
+                request: AcceleratorRawRing {
+                    header: &*base.add(request_header_offset).cast::<RingHeader>(),
+                    entries: request_entries,
+                    capacity: count,
+                },
+                completion: AcceleratorRawRing {
+                    header: &*base.add(completion_header_offset).cast::<RingHeader>(),
+                    entries: completion_entries,
+                    capacity: count,
+                },
+            }
         })
     }
 
@@ -229,27 +267,40 @@ impl MappedSetupRegion {
         }
         let base = self.base_ptr();
         // SAFETY: the offset helpers validate every complete aligned range in
-        // this owned mapping. Request and response indices are distinct and
-        // each fixed-size segment uses its ring index as a non-overlapping
-        // stride. The exclusive mapping borrow prevents any other safe mutable
-        // view for the lifetime of the returned role pair.
+        // this owned mapping. Retaining raw `NonNull<GuestIntrospectionEntry>`
+        // pointers instead of `&mut [GuestIntrospectionEntry]` avoids asserting
+        // whole-slice exclusivity across concurrent `MAP_SHARED` processes.
+        let request_entries = unsafe {
+            NonNull::new(
+                base.add(request_entries_offset)
+                    .cast::<GuestIntrospectionEntry>(),
+            )
+            .ok_or(MappedSetupRegionAccessError::SegmentOffsetOverflow {
+                segment: "guest-introspection entry",
+                index: request_index,
+            })?
+        };
+        let response_entries = unsafe {
+            NonNull::new(
+                base.add(response_entries_offset)
+                    .cast::<GuestIntrospectionEntry>(),
+            )
+            .ok_or(MappedSetupRegionAccessError::SegmentOffsetOverflow {
+                segment: "guest-introspection entry",
+                index: response_index,
+            })?
+        };
         let pair = unsafe {
             GuestIntrospectionRingPairMut {
                 request: GuestIntrospectionRawRingMut {
                     header: &*base.add(request_header_offset).cast::<RingHeader>(),
-                    entries: core::slice::from_raw_parts_mut(
-                        base.add(request_entries_offset)
-                            .cast::<GuestIntrospectionEntry>(),
-                        entry_count,
-                    ),
+                    entries: request_entries,
+                    capacity: entry_count,
                 },
                 response: GuestIntrospectionRawRingMut {
                     header: &*base.add(response_header_offset).cast::<RingHeader>(),
-                    entries: core::slice::from_raw_parts_mut(
-                        base.add(response_entries_offset)
-                            .cast::<GuestIntrospectionEntry>(),
-                        entry_count,
-                    ),
+                    entries: response_entries,
+                    capacity: entry_count,
                 },
             }
         };

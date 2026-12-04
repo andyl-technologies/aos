@@ -83,11 +83,98 @@ use worker_loop::*;
 /// Maximum execution threads accepted by one local executor pool.
 pub const MAX_LOCAL_EXECUTOR_WORKERS: usize = 256;
 const WORKER_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+const WORKER_RETRY_MAX_INTERVAL: Duration = Duration::from_millis(500);
+const WORKER_RETRY_CANCEL_POLL: Duration = Duration::from_millis(25);
+const WORKER_RETRY_MAX_ATTEMPTS: u32 = 16;
 pub(crate) const WORKER_SHUTDOWN_WAIT: Duration = Duration::from_secs(30);
 const POOL_RUNNING: u8 = 0;
 const POOL_SHUTTING_DOWN: u8 = 1;
 const POOL_POISONED: u8 = 2;
 const POOL_DRAINING: u8 = 3;
+
+/// Bounded exponential backoff for transient executor-pool reconciliation retries.
+///
+/// Caps both the per-attempt sleep duration and total retry count so persistent
+/// storage or ledger faults fail closed instead of pinning worker threads
+/// indefinitely.
+pub(super) struct RetryBackoff {
+    attempts: u32,
+    max_attempts: u32,
+    initial_delay: Duration,
+    next_delay: Duration,
+    max_delay: Duration,
+}
+
+impl RetryBackoff {
+    pub(super) const fn new() -> Self {
+        Self::with_limits(
+            WORKER_RETRY_MAX_ATTEMPTS,
+            WORKER_RETRY_INTERVAL,
+            WORKER_RETRY_MAX_INTERVAL,
+        )
+    }
+
+    pub(super) const fn with_limits(
+        max_attempts: u32,
+        initial_delay: Duration,
+        max_delay: Duration,
+    ) -> Self {
+        Self {
+            attempts: 0,
+            max_attempts,
+            initial_delay,
+            next_delay: initial_delay,
+            max_delay,
+        }
+    }
+
+    pub(super) fn next_delay(&mut self) -> Option<Duration> {
+        if self.attempts >= self.max_attempts {
+            return None;
+        }
+        let delay = self.next_delay;
+        self.attempts += 1;
+        self.next_delay = self.next_delay.saturating_mul(2).min(self.max_delay);
+        Some(delay)
+    }
+
+    /// Sleeps for the next backoff interval, returning `false` when the retry
+    /// budget has been exhausted.
+    pub(super) fn sleep_or_exhaust(&mut self) -> bool {
+        match self.next_delay() {
+            Some(delay) => {
+                thread::sleep(delay);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sleeps for the next backoff interval while polling `cancellation` at
+    /// short intervals, returning `false` when the retry budget is exhausted.
+    pub(super) fn sleep_or_exhaust_cancellable(
+        &mut self,
+        cancellation: &crate::ExecutionCancellation,
+    ) -> bool {
+        let Some(mut remaining) = self.next_delay() else {
+            return false;
+        };
+        while !remaining.is_zero() {
+            if cancellation.is_canceled() {
+                return true;
+            }
+            let step = remaining.min(WORKER_RETRY_CANCEL_POLL);
+            thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
+        }
+        true
+    }
+
+    pub(super) const fn reset(&mut self) {
+        self.attempts = 0;
+        self.next_delay = self.initial_delay;
+    }
+}
 
 /// Durable prepared-result location used by production semantic workers.
 #[derive(Clone, Debug)]

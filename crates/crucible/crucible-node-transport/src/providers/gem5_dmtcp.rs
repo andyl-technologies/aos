@@ -340,7 +340,7 @@ impl<D: Gem5ProcessDriver> CnpServiceHandler for Gem5DmtcpProvider<D> {
                 self.position.time_ps.get(),
                 request.target_ceiling.time_ps.get(),
             )
-            .map_err(|err| error_frame(CnpErrorCode::InternalError, err.to_string()))?;
+            .map_err(|err| err.to_error_frame())?;
         self.position = Position::new(
             Tick::new(reached_ps),
             request.target_ceiling.microstep,
@@ -370,7 +370,7 @@ impl<D: Gem5ProcessDriver> CnpServiceHandler for Gem5DmtcpProvider<D> {
         }
         self.driver
             .pause(&self.config, self.position.time_ps.get())
-            .map_err(|err| error_frame(CnpErrorCode::InternalError, err.to_string()))?;
+            .map_err(|err| err.to_error_frame())?;
         Ok(PauseResponse {
             node_id: request.node_id,
             position: self.position,
@@ -391,7 +391,7 @@ impl<D: Gem5ProcessDriver> CnpServiceHandler for Gem5DmtcpProvider<D> {
         let bytes = self
             .driver
             .capture_checkpoint(&self.config, &request.checkpoint_id, self.position)
-            .map_err(|err| error_frame(CnpErrorCode::InternalError, err.to_string()))?;
+            .map_err(|err| err.to_error_frame())?;
         let blob = content_ref(&bytes, "application/octet-stream")
             .map_err(|err| error_frame(CnpErrorCode::InternalError, err.to_string()))?;
         let manifest_hash = json_hash(
@@ -444,7 +444,7 @@ impl<D: Gem5ProcessDriver> CnpServiceHandler for Gem5DmtcpProvider<D> {
         let (expected_pos, bytes) = (stored.position, stored.bytes.clone());
         self.driver
             .restore_checkpoint(&self.config, &request.checkpoint_id, &bytes)
-            .map_err(|err| error_frame(CnpErrorCode::InternalError, err.to_string()))?;
+            .map_err(|err| err.to_error_frame())?;
         self.position = expected_pos;
         self.activated = true;
         Ok(RestoreCheckpointResponse {
@@ -460,7 +460,7 @@ impl<D: Gem5ProcessDriver> CnpServiceHandler for Gem5DmtcpProvider<D> {
         }
         self.driver
             .shutdown(&self.config)
-            .map_err(|err| error_frame(CnpErrorCode::InternalError, err.to_string()))?;
+            .map_err(|err| err.to_error_frame())?;
         self.activated = false;
         Ok(ShutdownResponse {
             node_id: request.node_id,

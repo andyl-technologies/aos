@@ -119,6 +119,13 @@ pub enum TransportError {
         /// Explains the provider failure.
         reason: String,
     },
+
+    /// Requested provider operation is not implemented or unavailable on this host.
+    #[error("capability unavailable: {reason}")]
+    CapabilityUnavailable {
+        /// Explains why the capability is unavailable.
+        reason: String,
+    },
 }
 
 impl TransportError {
@@ -157,6 +164,11 @@ impl TransportError {
             },
             Self::Provider { reason } => ErrorFrame {
                 code: CnpErrorCode::InternalError,
+                message: reason.clone(),
+                retryable: false,
+            },
+            Self::CapabilityUnavailable { reason } => ErrorFrame {
+                code: CnpErrorCode::CapabilityUnavailable,
                 message: reason.clone(),
                 retryable: false,
             },

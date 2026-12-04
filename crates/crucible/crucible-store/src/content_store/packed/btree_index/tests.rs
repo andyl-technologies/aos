@@ -163,3 +163,33 @@ fn btree_index_detects_page_tampering_and_enforces_decode_budget() {
         Err(StoreError::Incompatible)
     ));
 }
+
+#[test]
+fn build_compacted_cleans_up_temp_file_on_error() {
+    let temp = TempDir::new().expect("temp admin dir");
+    let admin = temp.path();
+    let instance = [0x33_u8; 32];
+
+    // Supply out-of-order keys so `build_compacted` fails mid-build.
+    let (id_a, entry_a) = synthetic_entry(1);
+    let (id_b, entry_b) = synthetic_entry(2);
+    let descending = if id_a > id_b {
+        vec![(id_a, entry_a), (id_b, entry_b)]
+    } else {
+        vec![(id_b, entry_b), (id_a, entry_a)]
+    };
+
+    assert!(matches!(
+        build_compacted(admin, instance, 1, None, 1, descending),
+        Err(StoreError::Incompatible)
+    ));
+
+    let leftovers: Vec<_> = fs::read_dir(admin)
+        .expect("read admin dir")
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed compaction must unlink its staging temp file"
+    );
+}

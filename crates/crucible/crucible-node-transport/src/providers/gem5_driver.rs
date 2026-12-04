@@ -133,88 +133,41 @@ impl Gem5ProcessDriver for RealGem5DmtcpDriver {
 
     fn advance_to(
         &mut self,
-        config: &Gem5DmtcpConfig,
-        current_ps: u64,
-        target_ps: u64,
+        _config: &Gem5DmtcpConfig,
+        _current_ps: u64,
+        _target_ps: u64,
     ) -> Result<(u64, u64), TransportError> {
-        let Some(child) = self.gem5_child.as_mut() else {
-            return Err(TransportError::Provider {
-                reason: "gem5 process is not running".to_owned(),
-            });
-        };
-        if let Some(status) = child.try_wait()?
-            && !status.success()
-        {
-            return Err(TransportError::Provider {
-                reason: format!("gem5 child exited early with status {status}"),
-            });
-        }
-        let grain = config.timing.instruction_granularity_ps.get().max(1);
-        Ok((target_ps, target_ps.saturating_sub(current_ps) / grain))
+        Err(TransportError::CapabilityUnavailable {
+            reason: "real gem5 control-channel stepping is not implemented; refusing to fabricate synthetic step counts".to_owned(),
+        })
     }
 
     fn pause(&mut self, _config: &Gem5DmtcpConfig, _current_ps: u64) -> Result<(), TransportError> {
-        if self.gem5_child.is_none() {
-            return Err(TransportError::Provider {
-                reason: "cannot pause inactive gem5 process".to_owned(),
-            });
-        }
-        Ok(())
+        Err(TransportError::CapabilityUnavailable {
+            reason: "real gem5 control-channel pause is not implemented".to_owned(),
+        })
     }
 
     fn capture_checkpoint(
         &mut self,
-        config: &Gem5DmtcpConfig,
-        checkpoint_id: &Id,
-        position: Position,
+        _config: &Gem5DmtcpConfig,
+        _checkpoint_id: &Id,
+        _position: Position,
     ) -> Result<Vec<u8>, TransportError> {
-        let status = Command::new(&config.binaries.dmtcp_command)
-            .args(config.build_checkpoint_args())
-            .status()?;
-        if !status.success() {
-            return Err(TransportError::Provider {
-                reason: format!("dmtcp_command checkpoint failed with {status}"),
-            });
-        }
-        let payload = format!(
-            "gem5-dmtcp-ckpt|{}|{}|{}\n",
-            config.profile.as_str(),
-            checkpoint_id.as_str(),
-            position.time_ps.get()
-        );
-        fs::write(
-            checkpoint_file_path(config, checkpoint_id, "meta"),
-            payload.as_bytes(),
-        )?;
-        Ok(payload.into_bytes())
+        Err(TransportError::CapabilityUnavailable {
+            reason: "real DMTCP checkpoint artifact packaging is not implemented; refusing to emit synthetic metadata placeholder".to_owned(),
+        })
     }
 
     fn restore_checkpoint(
         &mut self,
-        config: &Gem5DmtcpConfig,
-        checkpoint_id: &Id,
-        artifact: &[u8],
+        _config: &Gem5DmtcpConfig,
+        _checkpoint_id: &Id,
+        _artifact: &[u8],
     ) -> Result<(), TransportError> {
-        let script = config.checkpoint_dir.join("dmtcp_restart_script.sh");
-        if !script.is_file() {
-            return Err(TransportError::Provider {
-                reason: format!(
-                    "missing DMTCP restart script `{}` for checkpoint `{checkpoint_id}` ({} bytes)",
-                    script.display(),
-                    artifact.len()
-                ),
-            });
-        }
-        self.kill_children();
-        self.gem5_child = Some(
-            Command::new(&config.binaries.dmtcp_restart)
-                .args(config.build_restart_args(&script))
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
-        Ok(())
+        Err(TransportError::CapabilityUnavailable {
+            reason: "real DMTCP checkpoint artifact restore is not implemented; refusing to ignore supplied artifact bytes".to_owned(),
+        })
     }
 
     fn shutdown(&mut self, _config: &Gem5DmtcpConfig) -> Result<(), TransportError> {

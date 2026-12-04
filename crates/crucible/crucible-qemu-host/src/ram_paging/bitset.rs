@@ -180,3 +180,21 @@ pub(super) fn checked_page_end(
     }
     Ok(end)
 }
+
+pub(super) fn validate_host_page_size() -> Result<(), RamPagingError> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` queries the kernel page size with no
+    // pointer preconditions.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    validate_page_size_value(raw)
+}
+
+pub(super) fn validate_page_size_value(raw: libc::c_long) -> Result<(), RamPagingError> {
+    let actual_bytes = usize::try_from(raw).unwrap_or(0);
+    if actual_bytes != HOST_PAGE_SIZE {
+        return Err(RamPagingError::UnsupportedHostPageSize {
+            actual_bytes,
+            expected_bytes: HOST_PAGE_SIZE,
+        });
+    }
+    Ok(())
+}
