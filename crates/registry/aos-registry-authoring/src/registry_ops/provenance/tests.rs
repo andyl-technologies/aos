@@ -5,7 +5,7 @@ use super::{
     append_package_provenance_transparency_log, publish_provenance_ref,
     read_package_provenance_transparency_log_state,
 };
-use crate::registry_ops::git::{commit_registry_paths, git};
+use crate::registry_ops::git::{commit_index_unsigned, commit_registry_paths, stage_paths};
 use crate::registry_ops::provenance::staged::validate_staged_package_provenance_transparency_log;
 use crate::registry_ops::provenance::statement::package_provenance_transparency_entry_hash;
 use crate::registry_ops::sha256_hex;
@@ -231,16 +231,12 @@ fn append_package_provenance_transparency_log_rejects_head_rewrite() {
         &provenance_path,
     )
     .unwrap();
-    git(
+    stage_paths(
         &repo,
-        &[
-            "add",
-            PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
-            artifact.path.as_str(),
-        ],
+        &[PACKAGE_PROVENANCE_TRANSPARENCY_LOG, artifact.path.as_str()],
     )
     .unwrap();
-    git(&repo, &["commit", "-m", "publish webapp"]).unwrap();
+    commit_index_unsigned(&repo, "publish webapp").unwrap();
     fs::write(&log_path, "").unwrap();
 
     let err = append_package_provenance_transparency_log(
@@ -278,13 +274,9 @@ fn validate_staged_package_provenance_transparency_log_rejects_statement_digest_
     )
     .unwrap();
     fs::write(&provenance_path, "{}\n").unwrap();
-    git(
+    stage_paths(
         &repo,
-        &[
-            "add",
-            PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
-            artifact.path.as_str(),
-        ],
+        &[PACKAGE_PROVENANCE_TRANSPARENCY_LOG, artifact.path.as_str()],
     )
     .unwrap();
 
@@ -312,16 +304,12 @@ fn commit_registry_paths_rejects_prestaged_bad_transparency_log() {
         &provenance_path,
     )
     .unwrap();
-    git(
+    stage_paths(
         &repo,
-        &[
-            "add",
-            PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
-            artifact.path.as_str(),
-        ],
+        &[PACKAGE_PROVENANCE_TRANSPARENCY_LOG, artifact.path.as_str()],
     )
     .unwrap();
-    git(&repo, &["commit", "-m", "publish webapp"]).unwrap();
+    commit_index_unsigned(&repo, "publish webapp").unwrap();
 
     let content = fs::read_to_string(&log_path).unwrap();
     let mut entry: PackageProvenanceTransparencyLogEntry =
@@ -332,7 +320,7 @@ fn commit_registry_paths_rejects_prestaged_bad_transparency_log() {
         format!("{}\n", serde_json::to_string(&entry).unwrap()),
     )
     .unwrap();
-    git(&repo, &["add", PACKAGE_PROVENANCE_TRANSPARENCY_LOG]).unwrap();
+    stage_paths(&repo, &[PACKAGE_PROVENANCE_TRANSPARENCY_LOG]).unwrap();
     let registry_toml = repo.join("registry.toml");
     fs::write(&registry_toml, "[registry]\nname = \"test\"\n").unwrap();
 
@@ -370,13 +358,9 @@ fn validate_staged_package_provenance_transparency_log_rejects_statement_body_mi
         format!("{}\n", serde_json::to_string(&entry).unwrap()),
     )
     .unwrap();
-    git(
+    stage_paths(
         &repo,
-        &[
-            "add",
-            PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
-            artifact.path.as_str(),
-        ],
+        &[PACKAGE_PROVENANCE_TRANSPARENCY_LOG, artifact.path.as_str()],
     )
     .unwrap();
 
@@ -431,13 +415,9 @@ fn validate_staged_package_provenance_transparency_log_rejects_binding_measureme
         format!("{}\n", serde_json::to_string(&entry).unwrap()),
     )
     .unwrap();
-    git(
+    stage_paths(
         &repo,
-        &[
-            "add",
-            PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
-            artifact.path.as_str(),
-        ],
+        &[PACKAGE_PROVENANCE_TRANSPARENCY_LOG, artifact.path.as_str()],
     )
     .unwrap();
 
@@ -467,10 +447,9 @@ fn validate_staged_package_provenance_transparency_log_accepts_matching_package_
     .unwrap();
     let package_toml = write_sample_package_toml(&repo, &info, &source, &artifact, None);
     let store_record = write_sample_store_record(&repo, &info, None);
-    git(
+    stage_paths(
         &repo,
         &[
-            "add",
             PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
             artifact.path.as_str(),
             package_toml.strip_prefix(&repo).unwrap().to_str().unwrap(),
@@ -504,10 +483,9 @@ fn validate_staged_package_provenance_transparency_log_rejects_package_toml_mism
     let bad_measurement = format!("sha256:{}", "f".repeat(64));
     let package_toml =
         write_sample_package_toml(&repo, &info, &source, &artifact, Some(&bad_measurement));
-    git(
+    stage_paths(
         &repo,
         &[
-            "add",
             PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
             artifact.path.as_str(),
             package_toml.strip_prefix(&repo).unwrap().to_str().unwrap(),
@@ -542,10 +520,9 @@ fn commit_registry_paths_rejects_new_provenanced_root_unlogged_store_bytes() {
     let package_toml = write_sample_package_toml(&repo, &info, &source, &artifact, None);
     let bad_nar_hash = format!("sha256:{}", "e".repeat(64));
     let store_record = write_sample_store_record(&repo, &info, Some(&bad_nar_hash));
-    git(
+    stage_paths(
         &repo,
         &[
-            "add",
             PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
             artifact.path.as_str(),
             package_toml.strip_prefix(&repo).unwrap().to_str().unwrap(),
@@ -581,10 +558,9 @@ fn commit_registry_paths_rejects_new_provenanced_root_without_store_record() {
     )
     .unwrap();
     let package_toml = write_sample_package_toml(&repo, &info, &source, &artifact, None);
-    git(
+    stage_paths(
         &repo,
         &[
-            "add",
             PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
             artifact.path.as_str(),
             package_toml.strip_prefix(&repo).unwrap().to_str().unwrap(),
@@ -634,10 +610,9 @@ fn validate_staged_package_provenance_transparency_log_rejects_duplicate_package
               source_nar_hash = \"\"\n",
         )
         .unwrap();
-    git(
+    stage_paths(
         &repo,
         &[
-            "add",
             PACKAGE_PROVENANCE_TRANSPARENCY_LOG,
             artifact.path.as_str(),
             package_toml.strip_prefix(&repo).unwrap().to_str().unwrap(),

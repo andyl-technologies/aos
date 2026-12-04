@@ -4,7 +4,7 @@ use super::{
     executable_on_path, materialize_signing_key_command_with_path, resolve_producer_signing_key,
     resolve_signing_key_source,
 };
-use crate::registry_ops::git::git;
+use crate::registry_ops::git::{commit_index_unsigned, stage_paths};
 use crate::registry_ops::tags::sign_tag;
 use crate::registry_ops::test_support::{
     test_config_with_signing_key, test_registry_config, write_test_roster, write_test_signing_key,
@@ -108,19 +108,11 @@ fn producer_signing_key_id_rejects_revoked_key() {
 fn producer_signing_key_id_signs_verifiable_release_tag() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=main",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+    crate::registry_ops::test_support::init_test_sha256_repo(
+        &repo,
+        "AOS Registry",
+        "registry@example.com",
+    );
     fs::write(
         repo.join("registry.toml"),
         "[registry]\nname = \"aos-core\"\n",
@@ -129,8 +121,8 @@ fn producer_signing_key_id_signs_verifiable_release_tag() {
 
     let signing = write_test_signing_key(tmp.path(), "aos-core");
     write_test_roster(&repo, "initial", &signing.trusted_key, &[]).unwrap();
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init"]).unwrap();
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init").unwrap();
 
     let config = test_config_with_signing_key("aos-core", "initial", &signing.private_key);
     let resolved =
@@ -154,19 +146,11 @@ fn producer_signing_key_id_signs_verifiable_release_tag() {
 fn producer_signing_key_command_source_signs_verifiable_release_tag() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=main",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+    crate::registry_ops::test_support::init_test_sha256_repo(
+        &repo,
+        "AOS Registry",
+        "registry@example.com",
+    );
     fs::write(
         repo.join("registry.toml"),
         "[registry]\nname = \"aos-core\"\n",
@@ -175,8 +159,8 @@ fn producer_signing_key_command_source_signs_verifiable_release_tag() {
 
     let signing = write_test_signing_key(tmp.path(), "aos-core");
     write_test_roster(&repo, "initial", &signing.trusted_key, &[]).unwrap();
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init"]).unwrap();
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init").unwrap();
 
     // A command source: `cat` the key file just-in-time. This exercises
     // the materialize-to-tempfile path that `ssh-keygen`'s double-open

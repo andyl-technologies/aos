@@ -7,9 +7,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -1005,33 +1004,22 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), KubernetesPr
         .parent()
         .ok_or_else(|| invalid("receipt path has no parent"))?;
     fs::create_dir_all(parent)?;
-    let temporary = path.with_extension(format!("new-{}", std::process::id()));
-    match fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new().mode(0o600)).map_err(
+        |error| match error {
+            aos_fs::FsError::Io { source, .. } => KubernetesProviderError::Io(source),
+            other => invalid(other.to_string()),
+        },
+    )
 }
 
 pub(crate) fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, KubernetesProviderError> {
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(maximum + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > maximum {
-        return Err(invalid("file exceeds its declared byte bound"));
-    }
-    Ok(bytes)
+    let mut file = fs::File::open(path)?;
+    let max_bytes = usize::try_from(maximum).unwrap_or(usize::MAX);
+    aos_fs::read_bounded(&mut file, max_bytes).map_err(|error| match error {
+        aos_fs::FsError::ExceedsLimit { .. } => invalid("file exceeds its declared byte bound"),
+        aos_fs::FsError::Io { source, .. } => KubernetesProviderError::Io(source),
+        other => invalid(other.to_string()),
+    })
 }
 
 fn required_string(value: &Value, path: &[&str]) -> Result<String, KubernetesProviderError> {

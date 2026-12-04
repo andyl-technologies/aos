@@ -336,6 +336,20 @@ pub fn read_bounded(reader: &mut impl Read, max_bytes: usize) -> Result<Vec<u8>,
     Ok(output)
 }
 
+/// Opens `path` without following a final symlink and verifies it is a regular
+/// file.
+///
+/// When `require_single_link` is `true`, also rejects files whose hard-link
+/// count differs from 1.
+///
+/// # Errors
+///
+/// Returns [`FsError::NotRegularFile`], [`FsError::MultipleHardLinks`], or
+/// [`FsError::Io`] on failure.
+pub fn open_regular_nofollow(path: &Path, require_single_link: bool) -> Result<File, FsError> {
+    open_regular_nofollow_at(&CWD, path.as_os_str(), require_single_link)
+}
+
 /// Opens `name` inside `dir` without following symlinks and verifies it is a
 /// regular file.
 ///

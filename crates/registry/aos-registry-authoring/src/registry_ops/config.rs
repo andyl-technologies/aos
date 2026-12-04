@@ -190,21 +190,7 @@ pub(in crate::registry_ops) fn resolve_effective_release_cache_url(
     );
 }
 
-pub(in crate::registry_ops) fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let kib = bytes as f64 / 1024.0;
-    if kib < 1024.0 {
-        return format!("{kib:.1} KiB");
-    }
-    let mib = kib / 1024.0;
-    if mib < 1024.0 {
-        return format!("{mib:.1} MiB");
-    }
-    let gib = mib / 1024.0;
-    format!("{gib:.1} GiB")
-}
+pub(in crate::registry_ops) use aos_cli_ui::format_size;
 
 #[cfg(test)]
 mod tests;

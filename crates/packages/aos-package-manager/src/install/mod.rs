@@ -61,12 +61,12 @@ pub(crate) mod acquire;
 pub(crate) mod native;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SecondaryArtifactDownload {
-    registry_name: String,
-    store_path: String,
-    nar_hash: String,
-    trust_graph_root: bool,
-    requires_empty_references: bool,
+pub(crate) struct SecondaryArtifactDownload {
+    pub(crate) registry_name: String,
+    pub(crate) store_path: String,
+    pub(crate) nar_hash: String,
+    pub(crate) trust_graph_root: bool,
+    pub(crate) requires_empty_references: bool,
 }
 
 static ENFORCE_SYSROOT_LOCK: IgnoreSysrootLock = IgnoreSysrootLock::Enforce;
@@ -959,7 +959,7 @@ fn collect_secondary_artifacts(
     Ok(artifacts)
 }
 
-fn push_secondary_artifact(
+pub(crate) fn push_secondary_artifact(
     artifacts: &mut Vec<SecondaryArtifactDownload>,
     seen: &mut HashMap<String, usize>,
     registry_name: &str,
@@ -997,7 +997,7 @@ fn push_secondary_artifact(
     Ok(())
 }
 
-fn verify_secondary_artifact_downloads(
+pub(crate) fn verify_secondary_artifact_downloads(
     results: &[super::download::DownloadResult],
     artifacts: &[SecondaryArtifactDownload],
 ) -> Result<()> {
@@ -1318,7 +1318,7 @@ fn ensure_safe_provenance_ref(path: &str) -> Result<()> {
 }
 
 /// Build NAR download requests for missing secondary artifacts.
-fn build_secondary_artifact_download_requests(
+pub(crate) fn build_secondary_artifact_download_requests(
     registries: &RegistrySet,
     artifacts: &[SecondaryArtifactDownload],
     missing_store_paths: &[String],
@@ -1353,7 +1353,7 @@ fn build_secondary_artifact_download_requests(
 }
 
 /// Deduplicate download requests by store path while preserving first-seen order.
-fn dedupe_download_requests(requests: &mut Vec<DownloadRequest>) {
+pub(crate) fn dedupe_download_requests(requests: &mut Vec<DownloadRequest>) {
     let mut seen = HashSet::new();
     requests.retain(|request| seen.insert(request.store_path.clone()));
 }
@@ -1772,24 +1772,7 @@ pub(crate) fn copy_roots_except_hashes(
 }
 
 /// Format a byte size as a human-readable string.
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-
-    let kib = bytes as f64 / 1024.0;
-    if kib < 1024.0 {
-        return format!("{kib:.1} KiB");
-    }
-
-    let mib = kib / 1024.0;
-    if mib < 1024.0 {
-        return format!("{mib:.1} MiB");
-    }
-
-    let gib = mib / 1024.0;
-    format!("{gib:.1} GiB")
-}
+use aos_cli_ui::format_size;
 
 /// Print the install summary showing what will be installed.
 fn print_summary(

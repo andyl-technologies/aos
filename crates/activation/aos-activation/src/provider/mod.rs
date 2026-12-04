@@ -15,6 +15,7 @@
 //!   output capture.
 
 pub mod lock;
+pub mod marker;
 pub mod process;
 pub mod stdio;
 
@@ -24,6 +25,7 @@ use serde::Deserialize;
 use crate::activation::Action;
 
 pub use lock::{LockMode, StateDirLock};
+pub use marker::{JsonMarkerEncoding, JsonMarkerStore};
 pub use process::{
     CommandDeadlineExpired, run_command_bounded, run_store_executable, run_store_executable_in,
     validate_store_executable_path,

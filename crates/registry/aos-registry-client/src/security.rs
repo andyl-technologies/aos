@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use aos_sshsig::TrustedEd25519Key;
 use base64::Engine;
 use sha2::{Digest, Sha256};
-#[cfg(any(test, feature = "signing", feature = "test-support"))]
+#[cfg(test)]
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
 
 use crate::registry::repo;
@@ -676,50 +676,16 @@ pub fn verify_tag_signature(repo_path: &Path, tag: &str, trusted_keys: &[String]
 ///
 /// Returns an error when the file cannot be read or does not contain an
 /// unencrypted OpenSSH private key.
-#[cfg(any(test, feature = "signing", feature = "test-support"))]
-fn read_openssh_private_key(key_path: &Path) -> Result<PrivateKey> {
+#[cfg(test)]
+pub(crate) fn sign_payload_signature(
+    key_path: &Path,
+    namespace: &str,
+    payload: &[u8],
+) -> Result<String> {
     let contents = fs::read_to_string(key_path)
         .with_context(|| format!("reading signing key {}", key_path.display()))?;
-    PrivateKey::from_openssh(contents.trim())
-        .with_context(|| format!("reading signing key {}", key_path.display()))
-}
-
-/// Derives the base64 SSH wire-format public key of an OpenSSH Ed25519 private
-/// key — the `<base64>` field of a `ssh-ed25519 <base64>` line, which is the
-/// material a `registry:Ed25519:<base64>` trust line carries.
-///
-/// # Errors
-///
-/// Returns an error when the key cannot be read, is not Ed25519, or cannot be
-/// encoded.
-#[cfg(any(test, feature = "signing", feature = "test-support"))]
-pub fn public_ed25519_blob(key_path: &Path) -> Result<String> {
-    let key = read_openssh_private_key(key_path)?;
-    let public = key.public_key();
-    if public.algorithm() != ssh_key::Algorithm::Ed25519 {
-        anyhow::bail!("unsupported signing key type; registry keys must be Ed25519");
-    }
-    let openssh = public.to_openssh().context("encoding public key")?;
-    openssh
-        .split_whitespace()
-        .nth(1)
-        .map(ToString::to_string)
-        .context("public key has no key material")
-}
-
-/// Signs an arbitrary payload with an OpenSSH Ed25519 private key.
-///
-/// Produces an armored SSHSIG over `payload` in `namespace` — the same
-/// OpenSSH format (`-----BEGIN SSH SIGNATURE-----`) that `ssh-keygen -Y sign`
-/// emits and that the verification helpers above accept.
-///
-/// # Errors
-///
-/// Returns an error when the private key cannot be read, is not an unencrypted
-/// OpenSSH key, or signing fails.
-#[cfg(any(test, feature = "signing", feature = "test-support"))]
-pub fn sign_payload_signature(key_path: &Path, namespace: &str, payload: &[u8]) -> Result<String> {
-    let key = read_openssh_private_key(key_path)?;
+    let key = PrivateKey::from_openssh(contents.trim())
+        .with_context(|| format!("reading signing key {}", key_path.display()))?;
     let signature = key
         .sign(namespace, HashAlg::Sha512, payload)
         .context("creating SSH signature")?;

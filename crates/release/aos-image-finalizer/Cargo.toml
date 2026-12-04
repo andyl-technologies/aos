@@ -8,6 +8,7 @@ description = "External final-byte assembly and verification for AOS release ima
 [dependencies]
 anyhow = { workspace = true }
 aos-boot-identity = { workspace = true }
+aos-fs = { workspace = true }
 async-trait = { workspace = true }
 aos-deployment-format = { workspace = true }
 aos-release-format = { workspace = true }

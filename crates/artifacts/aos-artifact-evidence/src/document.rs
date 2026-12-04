@@ -11,14 +11,13 @@
 
 use std::collections::BTreeSet;
 
-use aos_core::Sha256Digest;
 use aos_core::limits::BoundedWriter;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::identity::LocalKey;
 use crate::limits::{EVIDENCE_LIMITS_V1, LimitProfile};
+use crate::model::{ARTIFACT_CONSUMPTION_EVIDENCE_SCHEMA, ArtifactConsumptionEvidenceDocument};
 
 /// Identifies one required format semantic understood by a consumer.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -115,61 +114,19 @@ impl DocumentError {
     }
 }
 
-/// Defines behavior shared by every versioned artifact evidence envelope.
-pub trait VersionedDocument: Serialize + DeserializeOwned {
-    /// Gives the exact versioned schema discriminator and digest domain.
-    const SCHEMA: &'static str;
-
-    /// Returns the schema discriminator carried by this document.
-    fn schema(&self) -> &str;
-
-    /// Returns required semantics in canonical order.
-    fn required_features(&self) -> &[RequiredFeature];
-
-    /// Returns the document's effective admission limit profile, when present.
-    fn limit_profile(&self) -> Option<&LimitProfile> {
-        None
-    }
-
-    /// Checks recursive in-memory structures before serde traverses them.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a recursive payload exceeds the
-    /// effective structural-depth limit.
-    fn validate_structure(&self, _limits: &LimitProfile) -> Result<(), DocumentError> {
-        Ok(())
-    }
-
-    /// Computes the exact domain-separated identity of the canonical document.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the document violates the canonical JSON dialect.
-    fn content_digest(&self) -> Result<Sha256Digest, DocumentError> {
-        Ok(Sha256Digest::separated(
-            Self::SCHEMA,
-            encode_canonical(self)?,
-        ))
-    }
-}
-
-/// Decodes one exact canonical document under explicit feature support.
+/// Decodes one exact canonical evidence document under explicit feature support.
 ///
 /// # Errors
 ///
 /// Returns an error for a size or structural bound violation, noncanonical or
 /// ambiguous JSON, a closed-schema violation, a discriminator mismatch, a
 /// noncanonical required-feature set, or an unsupported required feature.
-pub fn decode_canonical<T>(
+pub fn decode_canonical(
     bytes: &[u8],
     limits: LimitProfile,
     supported_features: &BTreeSet<RequiredFeature>,
-) -> Result<T, DocumentError>
-where
-    T: VersionedDocument,
-{
-    let label = T::SCHEMA;
+) -> Result<ArtifactConsumptionEvidenceDocument, DocumentError> {
+    let label = ARTIFACT_CONSUMPTION_EVIDENCE_SCHEMA;
     if !limits.is_admissible_v1() {
         return Err(DocumentError::InvalidLimitProfile);
     }
@@ -180,19 +137,12 @@ where
         });
     }
 
-    let json_limits = aos_core::limits::JsonLimits {
-        max_bytes: bounded_usize(limits.max_document_bytes),
-        max_depth: limits.max_structural_depth as usize,
-        max_items: bounded_usize(limits.max_collection_items),
-        max_string_bytes: bounded_usize(limits.max_string_bytes),
-    };
-    let document =
-        json_limits
-            .decode::<T>(bytes, label)
-            .map_err(|source| DocumentError::Decode {
-                label: label.to_string(),
-                source,
-            })?;
+    let document = json_limits(&limits)
+        .decode::<ArtifactConsumptionEvidenceDocument>(bytes, label)
+        .map_err(|source| DocumentError::Decode {
+            label: label.to_string(),
+            source,
+        })?;
 
     validate_envelope(&document, supported_features)?;
     let canonical = encode_canonical(&document)?;
@@ -207,66 +157,67 @@ where
     Ok(document)
 }
 
-/// Encodes one document into the exact canonical JSON dialect.
+/// Encodes one evidence document into the exact canonical JSON dialect.
 ///
 /// # Errors
 ///
 /// Returns an error for a discriminator mismatch, a noncanonical feature set,
-/// an invalid embedded limit profile, or a canonical encoding failure.
-pub fn encode_canonical<T>(document: &T) -> Result<Vec<u8>, DocumentError>
-where
-    T: VersionedDocument,
-{
-    validate_envelope(
-        document,
-        &document.required_features().iter().cloned().collect(),
-    )?;
-    let limits = document.limit_profile().unwrap_or(&EVIDENCE_LIMITS_V1);
-    document.validate_structure(limits)?;
+/// or a canonical encoding failure.
+pub fn encode_canonical(
+    document: &ArtifactConsumptionEvidenceDocument,
+) -> Result<Vec<u8>, DocumentError> {
+    let label = ARTIFACT_CONSUMPTION_EVIDENCE_SCHEMA;
+    let self_features: BTreeSet<_> = document.required_features.iter().cloned().collect();
+    validate_envelope(document, &self_features)?;
 
+    let limits = &EVIDENCE_LIMITS_V1;
     let max_bytes = limits.max_document_bytes;
     preflight_serialized_size(document, max_bytes)?;
 
     let bytes = aos_core::json::to_vec(document).map_err(|source| DocumentError::Decode {
-        label: T::SCHEMA.to_string(),
+        label: label.to_string(),
         source,
     })?;
     if bytes.len() as u64 > max_bytes {
         return Err(DocumentError::Limit {
-            label: T::SCHEMA.to_string(),
+            label: label.to_string(),
             limit: "document byte",
         });
     }
 
-    let json_limits = aos_core::limits::JsonLimits {
-        max_bytes: bounded_usize(limits.max_document_bytes),
-        max_depth: limits.max_structural_depth as usize,
-        max_items: bounded_usize(limits.max_collection_items),
-        max_string_bytes: bounded_usize(limits.max_string_bytes),
-    };
-    json_limits
-        .decode::<serde_json::Value>(&bytes, T::SCHEMA)
+    json_limits(limits)
+        .decode::<serde_json::Value>(&bytes, label)
         .map_err(|source| DocumentError::Decode {
-            label: T::SCHEMA.to_string(),
+            label: label.to_string(),
             source,
         })?;
     Ok(bytes)
 }
 
-fn preflight_serialized_size<T>(value: &T, max_bytes: u64) -> Result<(), DocumentError>
-where
-    T: VersionedDocument,
-{
+fn json_limits(limits: &LimitProfile) -> aos_core::limits::JsonLimits {
+    aos_core::limits::JsonLimits {
+        max_bytes: bounded_usize(limits.max_document_bytes),
+        max_depth: limits.max_structural_depth as usize,
+        max_items: bounded_usize(limits.max_collection_items),
+        max_string_bytes: bounded_usize(limits.max_string_bytes),
+    }
+}
+
+fn preflight_serialized_size(
+    value: &ArtifactConsumptionEvidenceDocument,
+    max_bytes: u64,
+) -> Result<(), DocumentError> {
+    let label = ARTIFACT_CONSUMPTION_EVIDENCE_SCHEMA;
     let mut writer = BoundedWriter::new(max_bytes, "serialized document exceeds its byte limit");
     serde_json::to_writer(&mut writer, value).map_err(|source| {
         if writer.exceeded() {
             DocumentError::Limit {
-                label: T::SCHEMA.to_string(),
+                label: label.to_string(),
                 limit: "document byte",
             }
         } else {
             DocumentError::Decode {
-                label: T::SCHEMA.to_string(),
+                label: label.to_string(),
                 source: source.into(),
             }
         }
@@ -283,34 +234,25 @@ pub struct PlatformIdentity {
     pub architecture: LocalKey,
 }
 
-fn validate_envelope<T>(
-    document: &T,
+fn validate_envelope(
+    document: &ArtifactConsumptionEvidenceDocument,
     supported_features: &BTreeSet<RequiredFeature>,
-) -> Result<(), DocumentError>
-where
-    T: VersionedDocument,
-{
-    if document.schema() != T::SCHEMA {
+) -> Result<(), DocumentError> {
+    if document.schema != ARTIFACT_CONSUMPTION_EVIDENCE_SCHEMA {
         return Err(DocumentError::Schema {
-            expected: T::SCHEMA,
-            actual: document.schema().to_string(),
+            expected: ARTIFACT_CONSUMPTION_EVIDENCE_SCHEMA,
+            actual: document.schema.clone(),
         });
     }
-    if !strictly_sorted(document.required_features()) {
+    if !strictly_sorted(&document.required_features) {
         return Err(DocumentError::RequiredFeatureOrder);
     }
-    for feature in document.required_features() {
+    for feature in &document.required_features {
         if !supported_features.contains(feature) {
             return Err(DocumentError::UnsupportedFeature {
                 feature: feature.as_str().to_string(),
             });
         }
-    }
-    if document
-        .limit_profile()
-        .is_some_and(|limits| !limits.is_admissible_v1())
-    {
-        return Err(DocumentError::InvalidLimitProfile);
     }
     Ok(())
 }

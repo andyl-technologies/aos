@@ -21,7 +21,6 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 
 use super::config::ApmConfig;
-use super::platform::native_platform;
 use super::profile::Profile;
 use super::profile::meta::{list_meta, orphaned_by_registry};
 use super::registry::{Registry, RegistrySet, store_path_hash};
@@ -870,10 +869,7 @@ pub async fn orphans(config: &ApmConfig, printer: &Printer) -> Result<()> {
 
 /// Load all enabled registries from the config.
 fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    let enabled = config.enabled_registries();
-    let cache_dir = config.cache_path();
-    let platform = native_platform();
-    RegistrySet::load_for_package_operations(&cache_dir, &enabled, &platform)
+    crate::install::load_registries(config)
 }
 
 /// Names of enabled registries that have never been synced in the current
@@ -1012,23 +1008,7 @@ pub fn resolve_dependency_names(meta: &PackageMeta, registry: &Registry) -> Vec<
 /// - 1536 -> "1.5 KiB"
 /// - 14_893_056 -> "14.2 MiB"
 /// - 1_073_741_824 -> "1.0 GiB"
-pub fn format_size(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-
-    let size = bytes as f64;
-
-    if size < KIB {
-        format!("{bytes} B")
-    } else if size < MIB {
-        format!("{:.1} KiB", size / KIB)
-    } else if size < GIB {
-        format!("{:.1} MiB", size / MIB)
-    } else {
-        format!("{:.1} GiB", size / GIB)
-    }
-}
+pub use aos_cli_ui::format_size;
 
 /// Build a human-readable status string for `apm list` output.
 fn build_status_string(

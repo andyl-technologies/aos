@@ -15,6 +15,7 @@ PACKAGE = aos_rust_package(
 
 COMMON_DEPS = [
     "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "//crates/core/aos-core:aos_core",
     "//crates/core/aos-fs:aos_fs",
     "//crates/release/aos-package-maintenance:aos_package_maintenance",
     "@aos_crates//:anyhow",
@@ -72,7 +73,6 @@ rust_test(
     crate_root = "src/lib.rs",
     edition = "2024",
     deps = COMMON_DEPS + [
-        "//crates/core/aos-core:aos_core",
         "//crates/release/aos-release-format:aos_release_format_test_support",
         "@aos_crates//:tempfile",
     ],

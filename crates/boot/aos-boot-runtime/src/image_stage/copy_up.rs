@@ -76,11 +76,7 @@ pub(super) fn store_root(value: &str) -> Result<PathBuf> {
     let name = relative.split('/').next().context("store root is absent")?;
     let (hash, label) = name.split_once('-').context("store root lacks its hash")?;
     ensure!(
-        hash.len() == 32
-            && hash
-                .bytes()
-                .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte))
-            && !label.is_empty(),
+        aos_core::nix_base32::is_store_hash(hash) && !label.is_empty(),
         "store root identity is malformed"
     );
     ensure!(

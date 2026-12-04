@@ -375,12 +375,12 @@ fn build_language_tree(entries: &[DocEntry]) -> TreeState {
             parent: None,
         });
 
-        for topic in chapter.topics {
+        for topic in &chapter.topics {
             let topic_idx = nodes.len();
             // Find matching DocEntry if it exists.
             let entry_idx = entries.iter().position(|entry| {
                 entry.category == DocCategory::LanguageRef
-                    && entry.section.as_deref() == Some(chapter.name)
+                    && entry.section.as_deref() == Some(chapter.name.as_str())
                     && entry.summary == topic.summary
             });
             nodes.push(TreeNode {
@@ -403,7 +403,7 @@ fn build_language_content() -> Vec<(String, String, String, String)> {
     use crate::data::language::chapters;
     let mut content = Vec::new();
     for chapter in chapters() {
-        for topic in chapter.topics {
+        for topic in &chapter.topics {
             content.push((
                 chapter.name.to_string(),
                 topic.name.to_string(),

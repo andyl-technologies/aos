@@ -1,9 +1,60 @@
 //! Loads producer signing keys and creates OpenSSH detached signatures.
-//!
-//! Delegates to `aos_registry_client::security` (compiled with its `signing`
-//! feature) so producer and test-fixture signing share one implementation.
 
-pub use aos_registry_client::security::{public_ed25519_blob, sign_payload_signature};
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use ssh_key::{HashAlg, LineEnding, PrivateKey};
+
+/// Reads an unencrypted OpenSSH private key from `key_path`.
+fn read_openssh_private_key(key_path: &Path) -> Result<PrivateKey> {
+    let contents = fs::read_to_string(key_path)
+        .with_context(|| format!("reading signing key {}", key_path.display()))?;
+    PrivateKey::from_openssh(contents.trim())
+        .with_context(|| format!("reading signing key {}", key_path.display()))
+}
+
+/// Derives the base64 SSH wire-format public key of an OpenSSH Ed25519 private
+/// key — the `<base64>` field of a `ssh-ed25519 <base64>` line, which is the
+/// material a `registry:Ed25519:<base64>` trust line carries.
+///
+/// # Errors
+///
+/// Returns an error when the key cannot be read, is not Ed25519, or cannot be
+/// encoded.
+pub fn public_ed25519_blob(key_path: &Path) -> Result<String> {
+    let key = read_openssh_private_key(key_path)?;
+    let public = key.public_key();
+    if public.algorithm() != ssh_key::Algorithm::Ed25519 {
+        bail!("unsupported signing key type; registry keys must be Ed25519");
+    }
+    let openssh = public.to_openssh().context("encoding public key")?;
+    openssh
+        .split_whitespace()
+        .nth(1)
+        .map(ToString::to_string)
+        .context("public key has no key material")
+}
+
+/// Signs an arbitrary payload with an OpenSSH Ed25519 private key.
+///
+/// Produces an armored SSHSIG over `payload` in `namespace` — the same
+/// OpenSSH format (`-----BEGIN SSH SIGNATURE-----`) that `ssh-keygen -Y sign`
+/// emits and that consumer verification accepts.
+///
+/// # Errors
+///
+/// Returns an error when the private key cannot be read, is not an unencrypted
+/// OpenSSH key, or signing fails.
+pub fn sign_payload_signature(key_path: &Path, namespace: &str, payload: &[u8]) -> Result<String> {
+    let key = read_openssh_private_key(key_path)?;
+    let signature = key
+        .sign(namespace, HashAlg::Sha512, payload)
+        .context("creating SSH signature")?;
+    signature
+        .to_pem(LineEnding::LF)
+        .context("encoding SSH signature")
+}
 
 #[cfg(test)]
 mod tests {

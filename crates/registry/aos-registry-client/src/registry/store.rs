@@ -44,8 +44,8 @@
 //! nixbase32 SHA-256; the path's own IA hash is the filename, not repeated.
 //!
 //! [`StoreMap`] is the consumer read model (loaded with the registry cache);
-//! [`upsert_realisation`] / [`remove_realisations`] are the producer mutators
-//! used by `apr publish` and `apr store`.
+//! producer mutators (`upsert_realisation` / `remove_realisations`) live in
+//! `aos-registry-authoring`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -344,140 +344,6 @@ impl<'a> TrustContext<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// Producer mutations
-// ---------------------------------------------------------------------------
-
-/// Outcome of [`upsert_realisation`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpsertOutcome {
-    /// The path had no record; one was created with this realisation.
-    Created,
-    /// An identical realisation was already present; nothing changed.
-    AlreadyPresent,
-    /// A new realisation was added alongside existing ones (`bless` set).
-    Blessed,
-    /// The path is mapped to different content and `bless` was not set;
-    /// nothing was written. Carries the existing realisations for diagnostics.
-    Conflict(Vec<Realisation>),
-}
-
-/// Insert a realisation for `ia_hash` into the registry's `store/` graph.
-///
-/// An identical realisation is a no-op. A realisation that differs from what
-/// is recorded is the signal this graph exists to catch, so it is only added
-/// when `bless` is explicitly set; otherwise the conflict is reported and the
-/// file is left untouched.
-///
-/// "Differs" is judged by the NAR bytes: a record may legitimately hold
-/// several realisations of the *same* bytes (e.g. adding a CA realisation to
-/// an existing IA-only record, or a new CA realisation of the same NAR), but
-/// a realisation whose NAR differs from every recorded one means the path's
-/// content changed — the mismatch to catch, regardless of whether either side
-/// carries a `ca`.
-///
-/// # Errors
-///
-/// Returns an error if the record file cannot be read, parsed, or written, or
-/// if `ia_hash` cannot be sharded.
-pub fn upsert_realisation(
-    registry_dir: &Path,
-    ia_hash: &str,
-    mut realisation: Realisation,
-    bless: bool,
-) -> Result<UpsertOutcome> {
-    let path = entry_path(registry_dir, ia_hash)?;
-    let mut entry = if path.exists() {
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading store record {}", path.display()))?;
-        parse_entry(&content).with_context(|| format!("parsing store record {}", path.display()))?
-    } else {
-        StoreEntry::default()
-    };
-
-    // Closure discovery does not promise a stable dependency traversal order.
-    // Normalize the set before comparing it with the canonical on-disk form;
-    // otherwise two packages sharing one closure member can append duplicate
-    // realizations merely because Nix returned the same edges in another order.
-    realisation.deps.sort();
-    realisation.deps.dedup();
-
-    if entry.realisations.contains(&realisation) {
-        return Ok(UpsertOutcome::AlreadyPresent);
-    }
-    let outcome = if entry.realisations.is_empty() {
-        UpsertOutcome::Created
-    } else {
-        // The path's bytes must not silently change. If the new realisation's
-        // NAR matches one already recorded, this is an additive refinement
-        // (e.g. attaching a CA realisation to the same bytes) — allow it. If
-        // the NAR differs from every recorded one, the content diverged — the
-        // mismatch this graph exists to catch — refuse unless `--bless`. This
-        // holds whether or not either side carries a `ca`, so an IA-only
-        // record re-published in CA mode with different bytes still conflicts.
-        let same_bytes = entry.realisations.iter().any(|r| r.nar == realisation.nar);
-        if !same_bytes && !bless {
-            return Ok(UpsertOutcome::Conflict(entry.realisations.clone()));
-        }
-        UpsertOutcome::Blessed
-    };
-    entry.realisations.push(realisation);
-
-    write_entry(&path, &entry)?;
-    Ok(outcome)
-}
-
-/// Remove one realisation (by CA hash, or all when `ca` is `None`).
-///
-/// Returns `true` when something was removed. Removing the last realisation
-/// removes the record file.
-///
-/// # Errors
-///
-/// Returns an error if the record file cannot be read, parsed, written, or
-/// removed, or if `ia_hash` cannot be sharded.
-pub fn remove_realisations(registry_dir: &Path, ia_hash: &str, ca: Option<&str>) -> Result<bool> {
-    let path = entry_path(registry_dir, ia_hash)?;
-    if !path.exists() {
-        return Ok(false);
-    }
-    let content = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading store record {}", path.display()))?;
-    let mut entry = parse_entry(&content)
-        .with_context(|| format!("parsing store record {}", path.display()))?;
-
-    let before = entry.realisations.len();
-    match ca {
-        None => entry.realisations.clear(),
-        Some(target) => {
-            // Accept a bare or `sha256:`-prefixed CA store hash.
-            let target = target.strip_prefix("sha256:").unwrap_or(target);
-            entry
-                .realisations
-                .retain(|r| r.ca.as_deref() != Some(target));
-        }
-    }
-    if entry.realisations.len() == before {
-        return Ok(false);
-    }
-
-    if entry.realisations.is_empty() {
-        std::fs::remove_file(&path)
-            .with_context(|| format!("removing empty store record {}", path.display()))?;
-    } else {
-        write_entry(&path, &entry)?;
-    }
-    Ok(true)
-}
-
-/// Write a record, creating its shard directory.
-fn write_entry(path: &Path, entry: &StoreEntry) -> Result<()> {
-    let parent = path.parent().context("store record path has no parent")?;
-    std::fs::create_dir_all(parent)?;
-    std::fs::write(path, serialize_entry(entry))
-        .with_context(|| format!("writing store record {}", path.display()))
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -562,135 +428,6 @@ mod tests {
     }
 
     #[test]
-    fn upsert_load_roundtrip_and_conflict() {
-        let tmp = TempDir::new().unwrap();
-        let ia = "r4q1m2kp8v3x";
-        let r1 = Realisation {
-            nar: nar(D_A, 10),
-            ca: Some(D_C.to_string()),
-            deps: vec![],
-        };
-
-        assert_eq!(
-            upsert_realisation(tmp.path(), ia, r1.clone(), false).unwrap(),
-            UpsertOutcome::Created
-        );
-        assert_eq!(
-            upsert_realisation(tmp.path(), ia, r1.clone(), false).unwrap(),
-            UpsertOutcome::AlreadyPresent
-        );
-
-        // Different bytes for the same path ⇒ conflict without bless.
-        let r1_bad = Realisation {
-            nar: nar(D_B, 11),
-            ca: Some(D_C.to_string()),
-            deps: vec![],
-        };
-        assert!(matches!(
-            upsert_realisation(tmp.path(), ia, r1_bad.clone(), false).unwrap(),
-            UpsertOutcome::Conflict(_)
-        ));
-        assert_eq!(
-            upsert_realisation(tmp.path(), ia, r1_bad, true).unwrap(),
-            UpsertOutcome::Blessed
-        );
-
-        // A new CA realisation of bytes ALREADY recorded (r1's nar) is an
-        // additive refinement — no bless needed.
-        let r2 = Realisation {
-            nar: nar(D_A, 10),
-            ca: Some(D_A.to_string()),
-            deps: vec![],
-        };
-        assert_eq!(
-            upsert_realisation(tmp.path(), ia, r2, false).unwrap(),
-            UpsertOutcome::Blessed
-        );
-
-        let map = StoreMap::load(tmp.path()).unwrap();
-        assert!(map.is_present());
-        assert_eq!(map.len(), 1);
-        assert!(tmp.path().join(STORE_DIR).join("r4").join(ia).exists());
-        // r1 (D_A/D_C), r1_bad (D_B/D_C), r2 (D_A/D_A) ⇒ 3 realisations.
-        assert_eq!(map.get(ia).unwrap().realisations.len(), 3);
-    }
-
-    #[test]
-    fn upsert_treats_reordered_dependency_edges_as_identical() {
-        let tmp = TempDir::new().unwrap();
-        let ia = "r4q1m2kp8v3x";
-        let dependency_a = DepEdge {
-            dep_ia: "a4q1m2kp8v3x".to_string(),
-            dep_ca: None,
-        };
-        let dependency_b = DepEdge {
-            dep_ia: "b4q1m2kp8v3x".to_string(),
-            dep_ca: Some(D_C.to_string()),
-        };
-        let first = Realisation {
-            nar: nar(D_A, 10),
-            ca: None,
-            deps: vec![dependency_b.clone(), dependency_a.clone()],
-        };
-
-        assert_eq!(
-            upsert_realisation(tmp.path(), ia, first, false).unwrap(),
-            UpsertOutcome::Created
-        );
-        let path = entry_path(tmp.path(), ia).unwrap();
-        let before = std::fs::read(&path).unwrap();
-
-        let reordered_with_duplicate = Realisation {
-            nar: nar(D_A, 10),
-            ca: None,
-            deps: vec![dependency_a.clone(), dependency_b, dependency_a],
-        };
-        assert_eq!(
-            upsert_realisation(tmp.path(), ia, reordered_with_duplicate, false).unwrap(),
-            UpsertOutcome::AlreadyPresent
-        );
-        assert_eq!(std::fs::read(path).unwrap(), before);
-    }
-
-    #[test]
-    fn remove_revokes_and_cleans_up() {
-        let tmp = TempDir::new().unwrap();
-        let ia = "r4q1m2kp8v3x";
-        upsert_realisation(
-            tmp.path(),
-            ia,
-            Realisation {
-                nar: nar(D_A, 10),
-                ca: Some(D_C.to_string()),
-                deps: vec![],
-            },
-            false,
-        )
-        .unwrap();
-        upsert_realisation(
-            tmp.path(),
-            ia,
-            Realisation {
-                nar: nar(D_B, 20),
-                ca: Some(D_A.to_string()),
-                deps: vec![],
-            },
-            true,
-        )
-        .unwrap();
-
-        // Revoke one realisation by CA.
-        assert!(remove_realisations(tmp.path(), ia, Some(&format!("sha256:{D_C}"))).unwrap());
-        let map = StoreMap::load(tmp.path()).unwrap();
-        assert_eq!(map.get(ia).unwrap().realisations.len(), 1);
-
-        // Revoke the rest ⇒ file gone.
-        assert!(remove_realisations(tmp.path(), ia, None).unwrap());
-        assert!(!tmp.path().join(STORE_DIR).join("r4").join(ia).exists());
-        assert!(!remove_realisations(tmp.path(), ia, None).unwrap());
-    }
-
-    #[test]
     fn load_rejects_misfiled_record() {
         let tmp = TempDir::new().unwrap();
         // Write a record under the wrong shard.
@@ -717,15 +454,17 @@ mod tests {
     #[test]
     fn trust_context_enforces_per_source_registry() {
         let mapped = TempDir::new().unwrap();
-        upsert_realisation(
-            mapped.path(),
-            "r4q1m2kp8v3x",
-            Realisation {
-                nar: nar(D_A, 10),
-                ca: None,
-                deps: vec![],
-            },
-            false,
+        let path = entry_path(mapped.path(), "r4q1m2kp8v3x").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serialize_entry(&StoreEntry {
+                realisations: vec![Realisation {
+                    nar: nar(D_A, 10),
+                    ca: None,
+                    deps: vec![],
+                }],
+            }),
         )
         .unwrap();
         let legacy = TempDir::new().unwrap();

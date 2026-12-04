@@ -5,7 +5,9 @@ use super::{
     retire_roster_key, verify_partition_signature,
 };
 use crate::registry_ops::channels::{channel_init_dir, read_channel_partition_map};
-use crate::registry_ops::git::git;
+use crate::registry_ops::git::{
+    commit_index_unsigned, config_set, init_repo, rev_parse_oid, stage_paths, status_entries,
+};
 use crate::registry_ops::tags::sign_tag;
 use crate::registry_ops::test_support::{
     TestSigningFixture, test_config_with_signing_key, write_seeded_signing_key,
@@ -49,34 +51,29 @@ fn retire_roster_key_preserves_provenance_key_cutoff() {
     assert_eq!(roster.revoked[0].provenance_before_sequence, Some(4));
 }
 
-#[test]
-fn retirement_resign_rejects_release_rewrite_before_partition_mutation() {
-    let tmp = TempDir::new().unwrap();
-    let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=stable",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+fn init_trust_repo(repo: &std::path::Path, branch: &str) {
+    init_repo(repo, true, false, Some(branch)).unwrap();
+    config_set(repo, "user.name", "AOS Registry").unwrap();
+    config_set(repo, "user.email", "registry@example.com").unwrap();
+    config_set(repo, "commit.gpgsign", "false").unwrap();
     fs::write(
         repo.join("registry.toml"),
         "[registry]\nname = \"aos-core\"\n",
     )
     .unwrap();
+}
+
+#[test]
+fn retirement_resign_rejects_release_rewrite_before_partition_mutation() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    init_trust_repo(&repo, "stable");
 
     // Maintainer A signs everything and then retires; B survives.
     let key_a = write_seeded_signing_key(tmp.path(), "aos-core", [9u8; 32], "key_a");
     let key_b = write_seeded_signing_key(tmp.path(), "aos-core", [10u8; 32], "key_b");
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init"]).unwrap();
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init").unwrap();
 
     let version = semver::Version::new(1, 0, 0);
     let key_a_path = key_a.private_key.to_str().unwrap();
@@ -103,9 +100,9 @@ fn retirement_resign_rejects_release_rewrite_before_partition_mutation() {
     assert_eq!(plan.affected_releases, vec![version.to_string()]);
     assert_eq!(plan.affected_partitions.len(), 256);
 
-    let release_before = git(&repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap();
+    let release_before = rev_parse_oid(&repo, "refs/tags/1.0.0").unwrap();
     let partition_before = fs::read(repo.join(".git/channels/prod/00")).unwrap();
-    let head_before = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+    let head_before = rev_parse_oid(&repo, "HEAD").unwrap();
     let index_before = fs::read(repo.join(".git/index")).unwrap();
 
     let error =
@@ -115,10 +112,10 @@ fn retirement_resign_rejects_release_rewrite_before_partition_mutation() {
     assert!(error.to_string().contains("immutable release tags (1.0.0)"));
     assert!(error.to_string().contains("--no-resign"));
     assert_eq!(
-        git(&repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap(),
+        rev_parse_oid(&repo, "refs/tags/1.0.0").unwrap(),
         release_before
     );
-    assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), head_before);
+    assert_eq!(rev_parse_oid(&repo, "HEAD").unwrap(), head_before);
     assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
     assert_eq!(
         fs::read(repo.join(".git/channels/prod/00")).unwrap(),
@@ -135,29 +132,12 @@ fn retirement_resign_rejects_release_rewrite_before_partition_mutation() {
 fn retirement_resigns_partitions_without_changing_release_identity() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=stable",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
-    fs::write(
-        repo.join("registry.toml"),
-        "[registry]\nname = \"aos-core\"\n",
-    )
-    .unwrap();
+    init_trust_repo(&repo, "stable");
 
     let key_a = write_seeded_signing_key(tmp.path(), "aos-core", [19u8; 32], "key_a");
     let key_b = write_seeded_signing_key(tmp.path(), "aos-core", [20u8; 32], "key_b");
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init"]).unwrap();
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init").unwrap();
 
     let version = semver::Version::new(1, 0, 0);
     sign_tag(
@@ -178,7 +158,7 @@ fn retirement_resigns_partitions_without_changing_release_identity() {
         &printer,
     )
     .unwrap();
-    let release_before = git(&repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap();
+    let release_before = rev_parse_oid(&repo, "refs/tags/1.0.0").unwrap();
     let survivors = vec![key_b.trusted_key.clone()];
     let plan = plan_retirement_resign(&repo, &survivors).unwrap();
 
@@ -188,7 +168,7 @@ fn retirement_resigns_partitions_without_changing_release_identity() {
     execute_retirement_resign(&repo, &plan, key_b.private_key.to_str().unwrap(), &printer).unwrap();
 
     assert_eq!(
-        git(&repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap(),
+        rev_parse_oid(&repo, "refs/tags/1.0.0").unwrap(),
         release_before
     );
     let payload = fs::read(repo.join(".git/channels/prod/00")).unwrap();
@@ -207,29 +187,12 @@ fn retirement_resigns_partitions_without_changing_release_identity() {
 fn retirement_resign_includes_release_tags_without_channels() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=stable",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
-    fs::write(
-        repo.join("registry.toml"),
-        "[registry]\nname = \"aos-core\"\n",
-    )
-    .unwrap();
+    init_trust_repo(&repo, "stable");
 
     let key_a = write_seeded_signing_key(tmp.path(), "aos-core", [11u8; 32], "key_a");
     let key_b = write_seeded_signing_key(tmp.path(), "aos-core", [12u8; 32], "key_b");
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init"]).unwrap();
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init").unwrap();
 
     let version = semver::Version::new(1, 0, 0);
     sign_tag(
@@ -260,24 +223,7 @@ struct RetirementFixture {
 fn retirement_fixture() -> RetirementFixture {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=main",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
-    fs::write(
-        repo.join("registry.toml"),
-        "[registry]\nname = \"aos-core\"\n",
-    )
-    .unwrap();
+    init_trust_repo(&repo, "main");
 
     let old = write_seeded_signing_key(tmp.path(), "aos-core", [31u8; 32], "old");
     let survivor = write_seeded_signing_key(tmp.path(), "aos-core", [32u8; 32], "survivor");
@@ -298,8 +244,8 @@ fn retirement_fixture() -> RetirementFixture {
         },
     )
     .unwrap();
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init roster"]).unwrap();
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init roster").unwrap();
     let config = test_config_with_signing_key("aos-core", "survivor", &survivor.private_key);
 
     RetirementFixture {
@@ -350,13 +296,13 @@ fn consumed_release_aliases_block_retirement_using_their_actual_refs() {
     }
     let roster_before = fs::read(fixture.repo.join("keys.toml")).unwrap();
     let index_before = fs::read(fixture.repo.join(".git/index")).unwrap();
-    let head_before = git(&fixture.repo, &["rev-parse", "HEAD"]).unwrap();
-    let tree_before = git(&fixture.repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
+    let head_before = rev_parse_oid(&fixture.repo, "HEAD").unwrap();
+    let tree_before = rev_parse_oid(&fixture.repo, "HEAD^{tree}").unwrap();
     let config_before = fs::read(fixture.repo.join(".git/config")).unwrap();
     let names = ["v1.2.3", "2026.02", "v01.02.03"];
     let identities: Vec<_> = names
         .iter()
-        .map(|name| git(&fixture.repo, &["rev-parse", &format!("refs/tags/{name}")]).unwrap())
+        .map(|name| rev_parse_oid(&fixture.repo, &format!("refs/tags/{name}")).unwrap())
         .collect();
 
     let plan =
@@ -387,17 +333,14 @@ fn consumed_release_aliases_block_retirement_using_their_actual_refs() {
         fs::read(fixture.repo.join(".git/config")).unwrap(),
         config_before
     );
+    assert_eq!(rev_parse_oid(&fixture.repo, "HEAD").unwrap(), head_before);
     assert_eq!(
-        git(&fixture.repo, &["rev-parse", "HEAD"]).unwrap(),
-        head_before
-    );
-    assert_eq!(
-        git(&fixture.repo, &["rev-parse", "HEAD^{tree}"]).unwrap(),
+        rev_parse_oid(&fixture.repo, "HEAD^{tree}").unwrap(),
         tree_before
     );
     for (name, identity) in names.iter().zip(identities) {
         assert_eq!(
-            git(&fixture.repo, &["rev-parse", &format!("refs/tags/{name}")]).unwrap(),
+            rev_parse_oid(&fixture.repo, &format!("refs/tags/{name}")).unwrap(),
             identity
         );
     }
@@ -418,9 +361,9 @@ fn rejected_retirement_leaves_roster_tree_index_head_and_tag_unchanged() {
     let roster_before = fs::read(fixture.repo.join("keys.toml")).unwrap();
     let config_before = fs::read(fixture.repo.join(".git/config")).unwrap();
     let index_before = fs::read(fixture.repo.join(".git/index")).unwrap();
-    let head_before = git(&fixture.repo, &["rev-parse", "HEAD"]).unwrap();
-    let tree_before = git(&fixture.repo, &["rev-parse", "HEAD^{tree}"]).unwrap();
-    let tag_before = git(&fixture.repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap();
+    let head_before = rev_parse_oid(&fixture.repo, "HEAD").unwrap();
+    let tree_before = rev_parse_oid(&fixture.repo, "HEAD^{tree}").unwrap();
+    let tag_before = rev_parse_oid(&fixture.repo, "refs/tags/1.0.0").unwrap();
 
     let error = retire_committed_key(
         &fixture.config,
@@ -444,23 +387,16 @@ fn rejected_retirement_leaves_roster_tree_index_head_and_tag_unchanged() {
         fs::read(fixture.repo.join(".git/index")).unwrap(),
         index_before
     );
+    assert_eq!(rev_parse_oid(&fixture.repo, "HEAD").unwrap(), head_before);
     assert_eq!(
-        git(&fixture.repo, &["rev-parse", "HEAD"]).unwrap(),
-        head_before
-    );
-    assert_eq!(
-        git(&fixture.repo, &["rev-parse", "HEAD^{tree}"]).unwrap(),
+        rev_parse_oid(&fixture.repo, "HEAD^{tree}").unwrap(),
         tree_before
     );
     assert_eq!(
-        git(&fixture.repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap(),
+        rev_parse_oid(&fixture.repo, "refs/tags/1.0.0").unwrap(),
         tag_before
     );
-    assert!(
-        git(&fixture.repo, &["status", "--porcelain"])
-            .unwrap()
-            .is_empty()
-    );
+    assert!(status_entries(&fixture.repo).unwrap().is_empty());
 }
 
 #[test]
@@ -475,7 +411,7 @@ fn explicit_revocation_preserves_release_identity_and_removes_trust() {
         false,
     )
     .unwrap();
-    let tag_before = git(&fixture.repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap();
+    let tag_before = rev_parse_oid(&fixture.repo, "refs/tags/1.0.0").unwrap();
 
     retire_committed_key(
         &fixture.config,
@@ -495,7 +431,7 @@ fn explicit_revocation_preserves_release_identity_and_removes_trust() {
         Some(fixture.old.trusted_key.as_str())
     );
     assert_eq!(
-        git(&fixture.repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap(),
+        rev_parse_oid(&fixture.repo, "refs/tags/1.0.0").unwrap(),
         tag_before
     );
     assert!(
@@ -515,7 +451,7 @@ fn retirement_without_impacted_release_commits_normally() {
         false,
     )
     .unwrap();
-    let tag_before = git(&fixture.repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap();
+    let tag_before = rev_parse_oid(&fixture.repo, "refs/tags/1.0.0").unwrap();
 
     retire_committed_key(
         &fixture.config,
@@ -530,7 +466,7 @@ fn retirement_without_impacted_release_commits_normally() {
     assert_eq!(roster.active.len(), 1);
     assert_eq!(roster.revoked[0].id, "old");
     assert_eq!(
-        git(&fixture.repo, &["rev-parse", "refs/tags/1.0.0"]).unwrap(),
+        rev_parse_oid(&fixture.repo, "refs/tags/1.0.0").unwrap(),
         tag_before
     );
     assert!(verify_tag_signature(&fixture.repo, "1.0.0", &[fixture.survivor.trusted_key]).unwrap());
