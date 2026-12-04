@@ -850,15 +850,17 @@ mod tests {
     /// fresh registry dir, returning its loaded `StoreMap`.
     fn store_with(ia: &str, nar_hash: &str, size: u64) -> (tempfile::TempDir, store::StoreMap) {
         let reg = tempfile::TempDir::new().unwrap();
-        store::upsert_realisation(
-            reg.path(),
-            ia,
-            Realisation {
-                nar: NarBytes::from_hash(nar_hash, size).unwrap(),
-                ca: None,
-                deps: vec![],
-            },
-            false,
+        let path = store::entry_path(reg.path(), ia).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            store::serialize_entry(&store::StoreEntry {
+                realisations: vec![Realisation {
+                    nar: NarBytes::from_hash(nar_hash, size).unwrap(),
+                    ca: None,
+                    deps: vec![],
+                }],
+            }),
         )
         .unwrap();
         let map = store::StoreMap::load(reg.path()).unwrap();

@@ -16,6 +16,10 @@ rust_library(
     name = "aos_nix_docs",
     crate_name = "aos_nix_docs",
     srcs = glob(["src/**/*.rs"]),
+    compile_data = [
+        "data/builtins.json",
+        "data/language.json",
+    ],
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = [

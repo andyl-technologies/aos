@@ -272,31 +272,18 @@ pub fn link_or_copy_payload_file(
     destination: &Path,
     relative: &str,
 ) -> Result<CapturedFile> {
-    let handle = open(
-        source,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening release payload file {}", source.display()))?;
-    let mut file = File::from(handle);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        bail!(
-            "release payload source is not a regular file: {}",
-            source.display()
-        );
-    }
+    let mut file = aos_fs::open_regular_nofollow(source, false)
+        .with_context(|| format!("opening release payload file {}", source.display()))?;
     let snapshot = FileSnapshot::of(&file)?;
     if snapshot.links != 1 && !is_read_only(snapshot.mode) {
         bail!("release payload contains a writable linked file: {relative}");
     }
 
-    let mut digest = Sha256::new();
-    let copied = std::io::copy(&mut file, &mut DigestWriter(&mut digest))?;
+    let (copied, core_digest) = aos_core::Sha256Digest::from_reader_counted(&mut file)?;
     if copied != snapshot.size || FileSnapshot::of(&file)? != snapshot {
         bail!("release payload file changed during capture: {relative}");
     }
-    let sha256 = Sha256Digest::parse(&format!("sha256:{:x}", digest.finalize()))?;
+    let sha256 = Sha256Digest::parse(&core_digest.to_string())?;
 
     link_or_copy(source, destination)?;
 

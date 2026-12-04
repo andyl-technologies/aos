@@ -155,6 +155,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "rustix",
  "serde",
@@ -227,6 +228,7 @@ version = "0.1.0"
 dependencies = [
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "serde",
  "serde_json",
  "tempfile",
@@ -923,6 +925,7 @@ dependencies = [
  "anyhow",
  "aos-boot-identity",
  "aos-deployment-format",
+ "aos-fs",
  "aos-release-format",
  "async-trait",
  "base64 0.22.1",
@@ -1183,6 +1186,7 @@ dependencies = [
 name = "aos-reapi-local"
 version = "0.1.0"
 dependencies = [
+ "aos-fs",
  "bytes",
  "clap",
  "h2",
@@ -1212,6 +1216,7 @@ dependencies = [
  "aos-core",
  "aos-deployment",
  "aos-deployment-format",
+ "aos-fs",
  "aos-hub-client",
  "aos-module-docs",
  "aos-nar",
@@ -1219,6 +1224,7 @@ dependencies = [
  "aos-nix-cache",
  "aos-oci",
  "aos-oci-types",
+ "aos-registry-authoring",
  "aos-registry-client",
  "aos-registry-format",
  "aos-release-format",
@@ -1326,6 +1332,8 @@ name = "aos-release-coordinator"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
+ "aos-fs",
  "aos-image-finalizer",
  "aos-nar",
  "aos-nix-cache",

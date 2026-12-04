@@ -17,7 +17,9 @@ use crate::registry_ops::config::{
     resolve_effective_release_cache_url, resolve_registry_name, resolve_upload_urls,
     warn_on_cache_gc,
 };
-use crate::registry_ops::git::{git, git_try, git2_identity};
+use crate::registry_ops::git::{
+    current_git_head, git2_identity, is_bare_repo, log_commits, rev_parse_optional, status_entries,
+};
 use crate::registry_ops::publish::{
     publish_to_registry_directory, validate_release_publish_metadata,
     validate_release_publish_signing_identity,
@@ -516,7 +518,7 @@ async fn stage_registry_release(
         let mut private_config = git2::Repository::open(&workspace)?.config()?;
         private_config.set_str("user.name", &checkpoint.author_name)?;
         private_config.set_str("user.email", &checkpoint.author_email)?;
-        if git(&workspace, &["rev-parse", "HEAD"])? != checkpoint.source_commit {
+        if current_git_head(&workspace)? != checkpoint.source_commit {
             bail!("source branch moved while creating the candidate workspace");
         }
         for relative in ["aos-image-staging", "channels"] {
@@ -668,7 +670,7 @@ impl PreparationCheckpoint {
         Ok(Self {
             registry: registry.to_string(),
             source_branch: source_branch.to_string(),
-            source_commit: git(directory, &["rev-parse", "HEAD"])?,
+            source_commit: current_git_head(directory)?,
             release_id: options.version.to_string(),
             input_digest,
             author_name: author
@@ -716,14 +718,10 @@ fn restore_preparation_checkpoint(
                 "candidate workspace exists without a preparation checkpoint; inspect it before reuse"
             );
         }
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(path.parent().context("checkpoint lacks a parent")?)?;
-        temporary.write_all(&serde_json::to_vec(checkpoint)?)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist_noclobber(&path)
-            .map_err(|error| error.error)?;
-        fs::File::open(path.parent().context("checkpoint lacks a parent")?)?.sync_all()?;
+        crate::registry::publication_surface::write_new_durable(
+            &path,
+            &serde_json::to_vec(checkpoint)?,
+        )?;
     }
 
     if !workspace.exists() {
@@ -947,7 +945,7 @@ async fn prepare_release_registry_tree(
     objectstore::assert_sha256(dir)?;
     ensure_release_worktree_clean(dir)?;
     ensure_release_tag_available(dir, &options.version, options.resume)?;
-    let base_commit = git(dir, &["rev-parse", "HEAD"])?;
+    let base_commit = current_git_head(dir)?;
     let predecessor_commit = if existing_release_tag_commit(dir, &options.version)?.is_none() {
         crate::registry::release::RegistryReleaseLifecycle::prepare_lineage(dir, &options.version)?
     } else {
@@ -1040,7 +1038,7 @@ async fn prepare_release_registry_tree(
     }
 
     let artifacts = if release_tag_exists {
-        let head = git(dir, &["rev-parse", "HEAD"])?;
+        let head = current_git_head(dir)?;
         ensure_resumed_release_tag(dir, options, &head, printer)?;
         crate::registry::release::RegistryReleaseLifecycle::complete_signed_release(
             dir,
@@ -1558,7 +1556,7 @@ fn attach_container_release(
                 options.version
             );
         }
-        let head = git(dir, &["rev-parse", "HEAD"])?;
+        let head = current_git_head(dir)?;
         if tagged_commit != head {
             bail!(
                 "release tag {} points at {}, but HEAD is {}; refusing to mutate a divergent resume",
@@ -1598,16 +1596,11 @@ fn attach_container_release(
         let existing_bytes =
             read_bounded_container_json(&path, "committed container release sidecar")?;
         if existing_bytes == attachment.canonical_bytes {
-            let path_commit = git(
-                dir,
-                &[
-                    "log",
-                    "-1",
-                    "--format=%H",
-                    "--",
-                    CONTAINER_RELEASE_SIDECAR_PATH,
-                ],
-            )?;
+            let path_commit = log_commits(dir, None, Some(CONTAINER_RELEASE_SIDECAR_PATH), Some(1))?
+                .into_iter()
+                .next()
+                .map(|commit| commit.hash)
+                .unwrap_or_default();
             if path_commit.is_empty() {
                 bail!(
                     "{} exists but is not committed; refusing container release retry",
@@ -1680,12 +1673,10 @@ fn attach_container_release(
 /// Require a clean working tree before releasing; bare repositories pass
 /// trivially.
 fn ensure_release_worktree_clean(dir: &Path) -> Result<()> {
-    let is_bare = git(dir, &["rev-parse", "--is-bare-repository"])? == "true";
-    if is_bare {
+    if is_bare_repo(dir)? {
         return Ok(());
     }
-    let status = git(dir, &["status", "--porcelain"])?;
-    if !status.is_empty() {
+    if !status_entries(dir)?.is_empty() {
         bail!("registry working tree has uncommitted changes; commit them or use --store-path");
     }
     Ok(())
@@ -1730,14 +1721,9 @@ fn ensure_resumed_release_tag(
 /// tag exists; a non-tag ref carrying the release name is an error.
 fn existing_release_tag_commit(dir: &Path, version: &semver::Version) -> Result<Option<String>> {
     let tag = version.to_string();
-    let (tag_ok, _, tag_stderr) = git_try(dir, &["rev-parse", &format!("{tag}^{{tag}}")])?;
-    if !tag_ok {
-        let commit_probe = git_try(dir, &["rev-parse", &format!("{tag}^{{commit}}")])?;
-        if commit_probe.0 {
+    if rev_parse_optional(dir, &format!("{tag}^{{tag}}"))?.is_none() {
+        if rev_parse_optional(dir, &format!("{tag}^{{commit}}"))?.is_some() {
             bail!("release name '{tag}' exists but is not an annotated tag object");
-        }
-        if !tag_stderr.is_empty() {
-            return Ok(None);
         }
         return Ok(None);
     }

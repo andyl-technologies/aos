@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
@@ -1126,61 +1125,19 @@ impl NativeImageRolloutBackend {
 }
 
 fn write_atomic_regular(path: &Path, contents: &[u8], replace: bool) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("durable rollout file has no parent")?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("durable rollout file has no UTF-8 name")?;
-    let temporary = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-    remove_stale_regular_temporary(&temporary)?;
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&temporary)?;
-    let written = (|| -> Result<()> {
-        file.write_all(contents)?;
-        file.flush()?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = written {
-        drop(file);
-        let _ = remove_file_durable(&temporary);
-        return Err(error);
-    }
-    drop(file);
-
-    let flags = if replace {
-        rustix::fs::RenameFlags::empty()
+    let overwrite = if replace {
+        aos_fs::OverwritePolicy::Replace
     } else {
-        rustix::fs::RenameFlags::NOREPLACE
+        aos_fs::OverwritePolicy::FailIfExists
     };
-    if let Err(error) =
-        rustix::fs::renameat_with(rustix::fs::CWD, &temporary, rustix::fs::CWD, path, flags)
-    {
-        let _ = remove_file_durable(&temporary);
-        return Err(error).with_context(|| format!("publishing rollout file {}", path.display()));
-    }
-    sync_directory(parent)
-}
-
-fn remove_stale_regular_temporary(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                metadata.file_type().is_file(),
-                "rollout temporary path contains a non-regular entry"
-            );
-            remove_file_durable(path)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    aos_fs::write_atomic(
+        path,
+        contents,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o600)
+            .overwrite(overwrite),
+    )
+    .with_context(|| format!("publishing rollout file {}", path.display()))
 }
 
 fn cleanup_stale_temporaries(directory: &Path, recognized: fn(&str) -> bool) -> Result<()> {
@@ -1204,6 +1161,17 @@ fn cleanup_stale_temporaries(directory: &Path, recognized: fn(&str) -> bool) -> 
 
 fn is_execution_temporary(name: &str) -> bool {
     numeric_suffix(name, ".state.json.tmp.")
+        || name
+            .strip_prefix(".state.json.")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|rest| {
+                rest.split_once('.').is_some_and(|(pid, seq)| {
+                    !pid.is_empty()
+                        && pid.bytes().all(|byte| byte.is_ascii_digit())
+                        && !seq.is_empty()
+                        && seq.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            })
 }
 
 fn numeric_suffix(name: &str, prefix: &str) -> bool {
@@ -1213,19 +1181,18 @@ fn numeric_suffix(name: &str, prefix: &str) -> bool {
 }
 
 fn read_regular_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
+    let mut file = aos_fs::open_regular_nofollow(path, false)
+        .context("opening rollout lease file without following symlinks")?;
+    let expected_len = file.metadata()?.len();
     ensure!(
-        metadata.is_file() && metadata.len() <= limit,
+        expected_len <= limit,
         "rollout lease file is not a bounded regular file"
     );
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len())?);
-    file.read_to_end(&mut bytes)?;
+    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    let bytes = aos_fs::read_bounded(&mut file, max_bytes)
+        .context("reading bounded rollout lease file")?;
     ensure!(
-        bytes.len() as u64 == metadata.len(),
+        bytes.len() as u64 == expected_len,
         "rollout lease file changed while reading"
     );
     Ok(bytes)

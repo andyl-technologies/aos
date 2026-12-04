@@ -28,7 +28,6 @@ use super::download::{
     fetch_narinfo_closure_for_trust, resolve_mirror_chain, resolved_downloads_json,
     split_mirror_chain,
 };
-use super::platform::native_platform;
 use super::profile::Profile;
 use super::profile::merge::build_generation_fhs_tree;
 use super::profile::meta::{delete_meta, list_meta, write_meta};
@@ -42,16 +41,14 @@ use aos_cli_ui::output::{OutputMode, Printer};
 use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
 use aos_registry_format::consumer::PackageMeta;
 
-mod module_upgrade;
+use crate::install::{
+    SecondaryArtifactDownload, build_secondary_artifact_download_requests,
+    dedupe_download_requests, load_registries, push_secondary_artifact,
+    verify_secondary_artifact_downloads,
+};
+use aos_cli_ui::format_size;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SecondaryArtifactDownload {
-    registry_name: String,
-    store_path: String,
-    nar_hash: String,
-    trust_graph_root: bool,
-    requires_empty_references: bool,
-}
+mod module_upgrade;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -343,6 +340,7 @@ pub async fn run(
         &registries,
         &secondary_artifacts,
         &missing,
+        false,
         config,
     )?);
     dedupe_download_requests(&mut requests);
@@ -830,32 +828,6 @@ fn upgrade_candidate_json(candidate: &UpgradeCandidate) -> serde_json::Value {
     })
 }
 
-/// Load registries from the config's cache directory.
-fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    let reg_configs = config.enabled_registries();
-    RegistrySet::load_for_package_operations(&config.cache_path(), &reg_configs, &native_platform())
-}
-
-/// Format a byte size as a human-readable string.
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-
-    let kib = bytes as f64 / 1024.0;
-    if kib < 1024.0 {
-        return format!("{kib:.1} KiB");
-    }
-
-    let mib = kib / 1024.0;
-    if mib < 1024.0 {
-        return format!("{mib:.1} MiB");
-    }
-
-    let gib = mib / 1024.0;
-    format!("{gib:.1} GiB")
-}
-
 /// Print upgrade summary.
 fn print_upgrade_summary(
     to_upgrade: &[UpgradeCandidate],
@@ -980,114 +952,6 @@ fn collect_closure_secondary_artifacts(
         }
     }
     Ok(())
-}
-
-fn push_secondary_artifact(
-    artifacts: &mut Vec<SecondaryArtifactDownload>,
-    seen: &mut HashMap<String, usize>,
-    registry_name: &str,
-    store_path: &str,
-    nar_hash: &str,
-    trust_graph_root: bool,
-    requires_empty_references: bool,
-) -> Result<()> {
-    if let Some(previous_index) = seen.get(store_path).copied() {
-        let previous = &artifacts[previous_index];
-        if previous.nar_hash != nar_hash {
-            anyhow::bail!(
-                "secondary artifact store path '{}' has conflicting signed NAR hashes",
-                store_path
-            );
-        }
-        if previous.trust_graph_root != trust_graph_root
-            || previous.requires_empty_references != requires_empty_references
-        {
-            anyhow::bail!(
-                "secondary artifact store path '{}' is declared with incompatible roles",
-                store_path
-            );
-        }
-        return Ok(());
-    }
-    seen.insert(store_path.to_string(), artifacts.len());
-    artifacts.push(SecondaryArtifactDownload {
-        registry_name: registry_name.to_string(),
-        store_path: store_path.to_string(),
-        nar_hash: nar_hash.to_string(),
-        trust_graph_root,
-        requires_empty_references,
-    });
-    Ok(())
-}
-
-fn verify_secondary_artifact_downloads(
-    results: &[super::download::DownloadResult],
-    artifacts: &[SecondaryArtifactDownload],
-) -> Result<()> {
-    let expected = artifacts
-        .iter()
-        .map(|artifact| (artifact.store_path.as_str(), artifact))
-        .collect::<HashMap<_, _>>();
-
-    for result in results {
-        let Some(artifact) = expected.get(result.store_path.as_str()) else {
-            continue;
-        };
-        if artifact.requires_empty_references && !result.references.is_empty() {
-            anyhow::bail!(
-                "secondary artifact '{}' must have an empty reference set",
-                result.store_path
-            );
-        }
-        crate::verify::verify_nar_hash_with_compression(
-            &result.local_path,
-            &artifact.nar_hash,
-            &result.compression,
-        )
-        .with_context(|| format!("verifying signed NAR for {}", result.store_path))?;
-    }
-
-    Ok(())
-}
-
-/// Build NAR download requests for missing package contract artifacts.
-fn build_secondary_artifact_download_requests(
-    registries: &RegistrySet,
-    artifacts: &[SecondaryArtifactDownload],
-    missing_store_paths: &[String],
-    config: &ApmConfig,
-) -> Result<Vec<DownloadRequest>> {
-    let missing = missing_store_paths
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    let mut requests = Vec::new();
-
-    for artifact in artifacts {
-        if !missing.contains(artifact.store_path.as_str()) {
-            continue;
-        }
-        let registry = registries
-            .get_registry(&artifact.registry_name)
-            .with_context(|| format!("registry '{}' not loaded", artifact.registry_name))?;
-        let chain = crate::download::resolve_mirror_chain(
-            &config.scope.registries_path(),
-            &registry.config,
-        );
-        requests.push(DownloadRequest {
-            store_path: artifact.store_path.clone(),
-            mirror_url: chain.first().cloned().unwrap_or_default(),
-            fallback_mirrors: chain.into_iter().skip(1).collect(),
-        });
-    }
-
-    Ok(requests)
-}
-
-/// Deduplicate download requests by store path while preserving first-seen order.
-fn dedupe_download_requests(requests: &mut Vec<DownloadRequest>) {
-    let mut seen = HashSet::new();
-    requests.retain(|request| seen.insert(request.store_path.clone()));
 }
 
 /// Format a Unix timestamp as ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).

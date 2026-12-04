@@ -5,7 +5,7 @@ use super::{
     ensure_release_tag_available, ensure_release_worktree_clean, existing_release_tag_commit,
     load_container_release_attachment, validate_release_options,
 };
-use crate::registry_ops::git::git;
+use crate::registry_ops::git::{commit_index_unsigned, current_git_head, stage_paths};
 use crate::registry_ops::tags::sign_tag;
 use crate::registry_ops::test_support::{
     container_release_inputs, test_release_options, write_test_signing_key,
@@ -167,19 +167,11 @@ async fn container_release_attachment_uses_the_shared_signed_finalizer() {
 
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=main",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+    crate::registry_ops::test_support::init_test_sha256_repo(
+        &repo,
+        "AOS Registry",
+        "registry@example.com",
+    );
     fs::write(
         repo.join("registry.toml"),
         "[registry]\nname = \"aos-core\"\n",
@@ -194,9 +186,9 @@ async fn container_release_attachment_uses_the_shared_signed_finalizer() {
         ),
     )
     .unwrap();
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init"]).unwrap();
-    let base_commit = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init").unwrap();
+    let base_commit = current_git_head(&repo).unwrap();
     let (release, _) = container_release_inputs("1.0.0");
     let attachment = ContainerReleaseAttachment {
         canonical_bytes: to_canonical_json(&release).unwrap(),
@@ -208,7 +200,7 @@ async fn container_release_attachment_uses_the_shared_signed_finalizer() {
     let printer = Printer::new(0, true, false);
 
     attach_container_release(&repo, "aos-core", &options, &printer).unwrap();
-    assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), base_commit);
+    assert_eq!(current_git_head(&repo).unwrap(), base_commit);
     assert!(
         existing_release_tag_commit(&repo, &options.version)
             .unwrap()
@@ -244,7 +236,7 @@ async fn container_release_attachment_uses_the_shared_signed_finalizer() {
 
     options.resume = true;
     attach_container_release(&repo, "aos-core", &options, &printer).unwrap();
-    assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), committed_head);
+    assert_eq!(current_git_head(&repo).unwrap(), committed_head);
     ensure_release_worktree_clean(&repo).unwrap();
 
     options
@@ -256,7 +248,7 @@ async fn container_release_attachment_uses_the_shared_signed_finalizer() {
     let error = attach_container_release(&repo, "aos-core", &options, &printer)
         .expect_err("same-release conflicting retry");
     assert!(format!("{error:#}").contains("contains different"));
-    assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), committed_head);
+    assert_eq!(current_git_head(&repo).unwrap(), committed_head);
     ensure_release_worktree_clean(&repo).unwrap();
 }
 
@@ -278,29 +270,19 @@ fn release_validation_rejects_cache_flags_when_publishing_without_roots() {
 fn release_tag_preflight_rejects_existing_tag_unless_resume() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=main",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "AOS Registry"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+    crate::registry_ops::test_support::init_test_sha256_repo(
+        &repo,
+        "AOS Registry",
+        "registry@example.com",
+    );
     fs::write(
         repo.join("registry.toml"),
         "[registry]\nname = \"aos-core\"\n",
     )
     .unwrap();
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init"]).unwrap();
-    // Create the annotated release tag the way production does, via
-    // `sign_tag` (libgit2). The `git()` porcelain dispatcher only supports
-    // `tag --list` / `tag -d`, so `git tag -a` is an unsupported invocation.
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init").unwrap();
+    // Create the annotated release tag the way production does, via `sign_tag`.
     let signing = write_test_signing_key(tmp.path(), "aos-core");
     sign_tag(
         &repo,

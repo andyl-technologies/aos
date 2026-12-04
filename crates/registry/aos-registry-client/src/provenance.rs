@@ -9,11 +9,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 #[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use aos_nar::cache::normalize_sha256_nix32;
 #[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use aos_registry_format::provenance::DsseSignature;
 use aos_registry_format::provenance::{
     DSSE_PAYLOAD_TYPE, DSSE_SIGNATURE_NAMESPACE, DsseEnvelope, dsse_pae,
@@ -78,8 +80,8 @@ pub fn builder_id(registry_name: &str, key_id: &str) -> String {
 /// Returns an error when the statement cannot be serialized, the key id is
 /// empty, the DSSE payload cannot be signed, or the envelope cannot be
 /// serialized.
-#[cfg(any(test, feature = "test-support"))]
-pub fn sign_statement_dsse_jsonl(
+#[cfg(test)]
+fn sign_statement_dsse_jsonl(
     statement: &serde_json::Value,
     key_id: &str,
     key_path: &Path,

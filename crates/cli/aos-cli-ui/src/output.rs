@@ -835,6 +835,12 @@ fn transfer_style(total_bytes: u64) -> ProgressStyle {
         .progress_chars("━━ ")
 }
 
+/// Formats a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+#[must_use]
+pub fn format_size(bytes: u64) -> String {
+    format_bytes(bytes)
+}
+
 fn format_bytes(bytes: u64) -> String {
     const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {

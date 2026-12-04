@@ -15,8 +15,8 @@ use crate::registry_ops::trust::load_committed_roster;
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_registry_client::config::ApmConfig;
-use aos_registry_client::registry::store;
-use aos_registry_client::registry::store::StoreMap;
+use crate::registry::store;
+use crate::registry::store::StoreMap;
 use std::collections::HashSet;
 use std::path::Path;
 

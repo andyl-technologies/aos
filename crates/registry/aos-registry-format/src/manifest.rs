@@ -1802,11 +1802,7 @@ impl NativeArtifactMeta {
             bail!("native artifact has invalid document or NAR bounds");
         }
         for reference in &self.references {
-            if reference.len() != 32
-                || !reference
-                    .bytes()
-                    .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte))
-            {
+            if !aos_core::nix_base32::is_store_hash(reference) {
                 bail!("native artifact has invalid store reference");
             }
         }

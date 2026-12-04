@@ -609,17 +609,9 @@ fn principal_shell<'a>(value: &'a Account, login: &'a str, nologin: &'a str) -> 
         "invalid login policy"
     );
     if let Some(shell) = &value.login_shell {
-        let path = normalized_path(shell)?;
-        let root = shell.split('/').nth(3).unwrap_or_default();
+        let _path = normalized_path(shell)?;
         ensure!(
-            path.starts_with("/nix/store")
-                && !shell.contains(':')
-                && root.len() > 33
-                && root.as_bytes()[32] == b'-'
-                && root.as_bytes()[..32]
-                    .iter()
-                    .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(byte))
-                && shell.split('/').count() >= 5,
+            !shell.contains(':') && aos_core::nix_base32::validate_store_subpath(shell),
             "explicit login shell is not a normalized immutable store executable"
         );
     }

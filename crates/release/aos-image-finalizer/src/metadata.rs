@@ -341,22 +341,18 @@ fn self_contained_uki(id: &str, source: &EfiSource) -> Result<UkiMetadata> {
 }
 
 fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)?;
-    let metadata = file.metadata()?;
+    let mut file = aos_fs::open_regular_nofollow(path, false)
+        .context("opening metadata input without following symlinks")?;
+    let expected_len = file.metadata()?.len();
     ensure!(
-        metadata.is_file() && metadata.len() <= limit,
+        expected_len <= limit,
         "metadata input is not a bounded regular file"
     );
-    let mut bytes = Vec::new();
-    file.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    let bytes = aos_fs::read_bounded(&mut file, max_bytes)
+        .context("reading bounded metadata input")?;
     ensure!(
-        bytes.len() as u64 == metadata.len(),
+        bytes.len() as u64 == expected_len,
         "metadata input changed during reading"
     );
     Ok(bytes)

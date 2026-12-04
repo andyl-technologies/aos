@@ -9,7 +9,7 @@
 //! ```
 
 use crate::provenance::{ProvenanceSignature, ProvenanceSigner};
-use crate::registry_ops::git::{git_try, registry_relative_path};
+use crate::registry_ops::git::{is_inside_work_tree, ref_exists, registry_relative_path};
 use crate::registry_ops::provenance::staged::git_tree_file_bytes;
 use crate::registry_ops::provenance::statement::{
     ensure_safe_package_provenance_statement_path, package_provenance_transparency_entry_hash,
@@ -539,12 +539,7 @@ pub(in crate::registry_ops) fn ensure_package_provenance_transparency_bytes_exte
 pub(in crate::registry_ops) fn head_package_provenance_transparency_log(
     dir: &Path,
 ) -> Result<Option<Vec<u8>>> {
-    let (is_repo, _, _) = git_try(dir, &["rev-parse", "--is-inside-work-tree"])?;
-    if !is_repo {
-        return Ok(None);
-    }
-    let (has_head, _, _) = git_try(dir, &["rev-parse", "--verify", "HEAD"])?;
-    if !has_head {
+    if !is_inside_work_tree(dir) || !ref_exists(dir, "HEAD")? {
         return Ok(None);
     }
     git_tree_file_bytes(dir, "HEAD", PACKAGE_PROVENANCE_TRANSPARENCY_LOG)

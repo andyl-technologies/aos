@@ -6,7 +6,7 @@ use crate::registry_ops::channels::{
     write_channel_partition_tag,
 };
 use crate::registry_ops::config::resolve_registry_name;
-use crate::registry_ops::git::{commit_registry, git, refresh_registry_object_store};
+use crate::registry_ops::git::{commit_registry, refresh_registry_object_store, tag_names};
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::keys::{KeysToml, RevokedKey, RosterKey};
 use aos_registry_client::registry::verify::parse_tag_object;
@@ -590,9 +590,9 @@ fn plan_retirement_resign(dir: &Path, survivors: &[String]) -> Result<ResignPlan
         }
     }
 
-    let names = git(dir, &["tag", "--list"])?;
+    let names = tag_names(dir)?;
     let mut affected_releases = Vec::new();
-    for name in names.lines() {
+    for name in &names {
         if release_tag_version(name).is_some() && !verify_tag_signature(dir, name, survivors)? {
             // Preserve the actual ref spelling: resolving a normalized alias
             // would inspect a different signed object or a nonexistent ref.

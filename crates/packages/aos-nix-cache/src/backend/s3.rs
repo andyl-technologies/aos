@@ -27,9 +27,9 @@ use super::conditional::{
     ConditionalResponse, read_small_object, send_conditional_put, validate_relative_path,
 };
 use super::{
-    CacheBackend, ConditionalObjectStore, ConditionalOutcome, Expectation, IMMUTABLE_CACHE_CONTROL,
-    MUTABLE_CACHE_CONTROL, NixBinaryCache, ObjectStore, ObjectVersion, StaticFileIdentity,
-    StreamingSha256Sink, TransferOptions, add_static_metadata_headers,
+    CacheBackend, ConditionalOutcome, Expectation, IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL,
+    ObjectVersion, StaticFileIdentity, StreamingSha256Sink, TransferOptions,
+    add_static_metadata_headers,
 };
 
 /// S3 cache backend.
@@ -148,7 +148,7 @@ fn classify_head_batch_missing(
 }
 
 #[async_trait]
-impl ObjectStore for S3Backend {
+impl CacheBackend for S3Backend {
     async fn exists(&self, relative_path: &str) -> Result<bool> {
         let url = self.s3_url(relative_path.trim_start_matches('/'));
         let result = self.engine.head(&url).await?;
@@ -207,10 +207,6 @@ impl ObjectStore for S3Backend {
             .with_context(|| format!("S3 PutObject {url}"))?;
         Ok(())
     }
-}
-
-#[async_trait]
-impl ConditionalObjectStore for S3Backend {
     async fn get_static_object(
         &self,
         relative_path: &str,
@@ -266,10 +262,6 @@ impl ConditionalObjectStore for S3Backend {
             }),
         }
     }
-}
-
-#[async_trait]
-impl NixBinaryCache for S3Backend {
     async fn has_narinfo(&self, store_hash: &str) -> Result<bool> {
         let url = self.s3_url(&format!("{store_hash}.narinfo"));
         let result = self.engine.head(&url).await?;
@@ -401,10 +393,6 @@ impl NixBinaryCache for S3Backend {
             .context("writing nix-cache-info to S3")?;
         Ok(())
     }
-}
-
-#[async_trait]
-impl CacheBackend for S3Backend {
     fn transfer_manager(&self) -> Option<&TransferEngine> {
         Some(self.engine.as_ref())
     }

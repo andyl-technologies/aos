@@ -7,27 +7,23 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::Action;
 use aos_activation::provider::{
-    NativeProvider, ProviderInvocation, StateDirLock, validate_purpose_action,
+    JsonMarkerStore, NativeProvider, ProviderInvocation, StateDirLock, validate_purpose_action,
 };
 use aos_core::Sha256Digest;
-use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const MARKER_SCHEMA: &str = "aos.kernel.tunables-native-state/v1";
 const PROC_ROOT: &str = "/proc/sys";
 const STATE_ROOT: &str = "/run/aos/kernel-tunables";
-const MAX_MARKER_BYTES: u64 = 256 * 1024;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const MAX_MARKER_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -190,7 +186,7 @@ impl KernelTunableProvider {
             {
                 continue;
             }
-            let Some(other) = read_marker_at(&path)? else {
+            let Some(other) = self.read_marker_at(&path)? else {
                 continue;
             };
             for key in desired.values.keys() {
@@ -284,45 +280,34 @@ impl KernelTunableProvider {
         self.proc_root.join(key.replace('.', "/"))
     }
 
+    fn marker_store(&self) -> JsonMarkerStore<StateMarker> {
+        JsonMarkerStore::new(&self.state_root, MAX_MARKER_BYTES, "kernel-tunable marker")
+    }
+
+    fn marker_name(target: &str) -> Result<String> {
+        Ok(Sha256Digest::of_canonical("aos.kernel.tunables-resource/v1", &target)?.hex())
+    }
+
     fn marker_path(&self, target: &str) -> Result<PathBuf> {
-        let digest = Sha256Digest::of_canonical("aos.kernel.tunables-resource/v1", &target)?;
-        Ok(self
-            .state_root
-            .join(digest.to_string().trim_start_matches("sha256:")))
+        Ok(self.marker_store().path(&Self::marker_name(target)?))
     }
 
     fn read_marker(&self, target: &str) -> Result<Option<StateMarker>> {
-        read_marker_at(&self.marker_path(target)?)
+        self.read_marker_at(&self.marker_path(target)?)
+    }
+
+    fn read_marker_at(&self, path: &Path) -> Result<Option<StateMarker>> {
+        let Some(marker) = self.marker_store().read_path(path)? else {
+            return Ok(None);
+        };
+        validate_marker(&marker)?;
+        Ok(Some(marker))
     }
 
     fn write_marker(&self, target: &str, marker: &StateMarker) -> Result<()> {
         validate_marker(marker)?;
-        fs::create_dir_all(&self.state_root)?;
-        ensure!(
-            !fs::symlink_metadata(&self.state_root)?
-                .file_type()
-                .is_symlink(),
-            "kernel-tunable state root is a symlink"
-        );
-        fs::set_permissions(&self.state_root, fs::Permissions::from_mode(0o700))?;
-        let path = self.marker_path(target)?;
-        let stem = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("kernel-tunable marker path has no UTF-8 file name")?;
-        let bytes = aos_core::json::canonical_json(&serde_json::to_value(marker)?)?;
-        let (temporary, mut file) = create_temporary(&self.state_root, stem)?;
-        let result = (|| -> Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &path)?;
-            fs::File::open(&self.state_root)?.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        self.marker_store()
+            .write(&Self::marker_name(target)?, marker)
     }
 }
 
@@ -330,54 +315,6 @@ impl NativeProvider for KernelTunableProvider {
     fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
         Self::handle(self, purpose, input)
     }
-}
-
-fn read_marker_at(path: &Path) -> Result<Option<StateMarker>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("reading kernel-tunable state marker"),
-    };
-    ensure!(
-        file.metadata()?.is_file(),
-        "kernel-tunable state marker is not a regular file"
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_MARKER_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("reading bounded kernel-tunable state marker")?;
-    ensure!(
-        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_MARKER_BYTES,
-        "kernel-tunable state marker exceeds its document bound"
-    );
-    let marker: StateMarker = aos_core::json::from_slice(&bytes, "kernel-tunable marker")?;
-    validate_marker(&marker)?;
-    Ok(Some(marker))
-}
-
-fn create_temporary(root: &Path, stem: &str) -> Result<(PathBuf, File)> {
-    for _ in 0..1024 {
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = root.join(format!(".{stem}.{}.{sequence}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&temporary)
-        {
-            Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).context("creating kernel-tunable marker temporary");
-            }
-        }
-    }
-    bail!("kernel-tunable marker temporary names exhausted")
 }
 
 fn write_tunable(path: &Path, value: &str) -> Result<()> {

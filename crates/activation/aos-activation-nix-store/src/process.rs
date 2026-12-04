@@ -1,24 +1,18 @@
 //! Bounded subprocess execution for the selected `nix-store` artifact.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::Duration;
+use std::process::Command;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
+use aos_activation::provider::run_command_bounded;
 
 use crate::artifact::ArtifactStoreCommands;
-use crate::handler::{
-    Executable, RegistrationRecord, StoreCommands, deadline, monotonic_now, parse_registration,
-    remaining,
-};
+use crate::handler::{Executable, RegistrationRecord, StoreCommands, deadline, parse_registration, remaining};
 
 const MAX_COMMAND_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARGUMENT_BYTES: usize = 96 * 1024;
 const MAX_ARGUMENTS_PER_COMMAND: usize = 512;
-const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub(super) struct ProcessStoreCommands;
 
@@ -161,60 +155,24 @@ fn run_path_command(
     remaining_millis: u64,
 ) -> Result<Vec<u8>> {
     ensure!(remaining_millis > 0, "Nix store command deadline expired");
-    let mut child = Command::new(executable)
-        .args(arguments)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting bundled Nix store executable")?;
-    collect_child(&mut child, input, remaining_millis)
-}
-
-fn collect_child(
-    child: &mut std::process::Child,
-    input: &[u8],
-    remaining_millis: u64,
-) -> Result<Vec<u8>> {
-    let mut stdin = child.stdin.take().context("capturing Nix store stdin")?;
-    let mut stdout = child.stdout.take().context("capturing Nix store stdout")?;
-    let mut stderr = child.stderr.take().context("capturing Nix store stderr")?;
-    let input = input.to_vec();
-    let input_thread = thread::spawn(move || -> io::Result<()> {
-        stdin.write_all(&input)?;
-        drop(stdin);
-        Ok(())
-    });
-    let stdout_thread = thread::spawn(move || read_bounded(&mut stdout));
-    let stderr_thread = thread::spawn(move || read_bounded(&mut stderr));
-    let deadline = deadline(remaining_millis)?;
-
-    let status = loop {
-        if let Some(status) = child.try_wait().context("waiting for Nix store command")? {
-            break status;
-        }
-        if monotonic_now() >= deadline {
-            child
-                .kill()
-                .context("terminating expired Nix store command")?;
-            let _ = child.wait();
-            bail!("Nix store command exceeded its attempt deadline");
-        }
-        thread::sleep(PROCESS_POLL_INTERVAL);
-    };
-    input_thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("Nix store stdin writer panicked"))?
-        .context("writing Nix store command input")?;
-    let stdout = join_reader(stdout_thread, "stdout")?;
-    let stderr = join_reader(stderr_thread, "stderr")?;
+    let mut command = Command::new(executable);
+    command.args(arguments);
+    let stdin = if input.is_empty() { None } else { Some(input) };
+    let output = run_command_bounded(
+        command,
+        stdin,
+        remaining_millis,
+        MAX_COMMAND_OUTPUT_BYTES,
+        MAX_COMMAND_OUTPUT_BYTES,
+    )
+    .context("running bundled Nix store executable")?;
     ensure!(
-        status.success(),
-        "Nix store command failed with {status}: {}",
-        String::from_utf8_lossy(&stderr)
+        output.status.success(),
+        "Nix store command failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
-    Ok(stdout)
+    Ok(output.stdout)
 }
 
 fn parse_one_path(output: &[u8], label: &str) -> Result<PathBuf> {
@@ -223,27 +181,6 @@ fn parse_one_path(output: &[u8], label: &str) -> Result<PathBuf> {
     let path = lines.next().with_context(|| format!("{label} is empty"))?;
     ensure!(lines.next().is_none(), "{label} contains multiple paths");
     Ok(PathBuf::from(path))
-}
-
-fn read_bounded(reader: &mut impl io::Read) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader
-        .take(MAX_COMMAND_OUTPUT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_COMMAND_OUTPUT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Nix store command output exceeds its bound",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn join_reader(reader: thread::JoinHandle<io::Result<Vec<u8>>>, stream: &str) -> Result<Vec<u8>> {
-    reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("Nix store {stream} reader panicked"))?
-        .with_context(|| format!("reading bounded Nix store {stream}"))
 }
 
 pub(super) fn argument_batches<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<Vec<&'a str>> {

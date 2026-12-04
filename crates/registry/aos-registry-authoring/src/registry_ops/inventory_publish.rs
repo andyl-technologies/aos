@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 
-use super::git::{commit_registry_paths, current_git_head, git, refresh_registry_object_store};
+use super::git::{
+    commit_registry_paths, current_git_head, refresh_registry_object_store,
+    reset_worktree_to_tree, status_entries, untracked_files,
+};
 use super::native_artifacts::publish_native_artifacts;
 use super::provenance::resolve_package_provenance_signer;
 use super::publication_inventory::{evaluate_package, publication_group};
@@ -220,18 +223,18 @@ pub(super) async fn publish_evaluated_package(
 }
 
 fn require_clean_publication_tree(dir: &Path) -> Result<()> {
-    if !git(dir, &["status", "--porcelain", "--untracked-files=all"])?.is_empty() {
+    if !status_entries(dir)?.is_empty() {
         bail!("atomic package publication requires a clean registry authoring tree");
     }
     Ok(())
 }
 
 fn rollback_publication_tree(dir: &Path) -> Result<()> {
-    git(dir, &["read-tree", "-u", "--reset", "HEAD"])
+    reset_worktree_to_tree(dir, "HEAD")
         .context("restoring tracked registry files after failed publication")?;
-    let untracked = git(dir, &["ls-files", "--others", "--exclude-standard"])?;
+    let untracked = untracked_files(dir)?;
     let mut parents = Vec::new();
-    for relative in untracked.lines().map(Path::new).filter(|relative| {
+    for relative in untracked.iter().map(Path::new).filter(|relative| {
         ["packages", "store", "provenance", "transparency"]
             .iter()
             .any(|root| relative.starts_with(root))

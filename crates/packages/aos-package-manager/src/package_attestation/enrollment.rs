@@ -187,8 +187,9 @@ pub(super) fn quote_identity_digests(dir: &Path) -> Result<PackageQuoteIdentityD
 }
 
 pub(super) fn file_sha256_digest(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(format!("sha256:{}", digest_hex(&bytes)))
+    let digest = aos_core::Sha256Digest::of_file(path)
+        .with_context(|| format!("hashing {}", path.display()))?;
+    Ok(digest.to_string())
 }
 
 pub(super) fn file_hex(path: &Path) -> Result<String> {

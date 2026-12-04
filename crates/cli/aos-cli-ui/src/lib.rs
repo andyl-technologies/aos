@@ -6,3 +6,5 @@
 
 pub mod invocation;
 pub mod output;
+
+pub use output::format_size;

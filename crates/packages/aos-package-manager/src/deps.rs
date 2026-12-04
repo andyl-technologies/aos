@@ -23,7 +23,6 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use super::config::ApmConfig;
-use super::platform::native_platform;
 use super::profile::Profile;
 use super::profile::meta;
 use super::registry::{RegistrySet, store_path_hash};
@@ -417,8 +416,7 @@ pub async fn files(config: &ApmConfig, package: &str, printer: &Printer) -> Resu
 
 /// Load enabled registries from config.
 fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    let reg_configs = config.enabled_registries();
-    RegistrySet::load_for_package_operations(&config.cache_path(), &reg_configs, &native_platform())
+    crate::install::load_registries(config)
 }
 
 /// Collect the store-path hashes identifying the rdepends target: every
@@ -943,21 +941,7 @@ fn walk_dir(root: &Path, current: &Path, files: &mut Vec<String>) -> Result<()> 
 }
 
 /// Format a byte size in human-readable form.
-fn format_size(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * KIB;
-    const GIB: u64 = 1024 * MIB;
-
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.0} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.0} KiB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
+use aos_cli_ui::format_size;
 
 // ---------------------------------------------------------------------------
 // Tests

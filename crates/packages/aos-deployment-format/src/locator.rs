@@ -27,17 +27,11 @@ pub fn store_root_and_suffix(path: &Path) -> Result<(PathBuf, PathBuf)> {
         .and_then(|(hash, suffix)| suffix.strip_prefix('-').map(|name| (hash, name)))
         .context("evaluator input has a malformed store object name")?;
     ensure!(
-        hash.bytes()
-            .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte)),
+        aos_core::nix_base32::is_store_hash(hash),
         "evaluator input has an invalid Nix store hash"
     );
     ensure!(
-        !name.is_empty()
-            && name.len() <= 211
-            && name.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
-            }),
+        aos_core::nix_base32::is_valid_store_name(name),
         "evaluator input has an invalid Nix store name"
     );
 

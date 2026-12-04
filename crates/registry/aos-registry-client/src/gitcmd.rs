@@ -14,10 +14,9 @@
 //! ([`transport`]): credential helpers, proxies, and `url.<base>.insteadOf`
 //! rewrites are host concerns apm must honor.
 //!
-//! This module is **test-only** (gated by `#[cfg(test)]`): production registry operations
-//! moved to libgit2 ([`crate::registry::repo`], [`crate::registry::porcelain`])
-//! and never exec `git`. It survives to build hermetic git fixtures in tests,
-//! so not every builder here is exercised.
+//! This module is **test-only** (gated by `#[cfg(any(test, feature = "test-support"))]`):
+//! production registry operations use libgit2 and never exec `git`. It survives
+//! to build hermetic git fixtures in tests.
 #![allow(dead_code)]
 
 use std::ffi::OsString;
@@ -42,16 +41,6 @@ pub fn hermetic() -> std::process::Command {
     cmd
 }
 
-/// Async variant of [`hermetic`].
-// Unused once the apm fetch + pack paths moved to libgit2; retained while the
-// apr write-side (registry_ops, lib) still shells out to git.
-#[allow(dead_code)]
-pub fn hermetic_async() -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.envs(HERMETIC_ENV);
-    cmd
-}
-
 /// Build a git command for network transport (push, pull, fetch).
 ///
 /// Deliberately inherits the host configuration network operations depend on:
@@ -67,18 +56,6 @@ pub fn hermetic_async() -> tokio::process::Command {
 /// untouched.
 pub fn transport() -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
-    if let Some(path) = transport_env_path() {
-        cmd.env("PATH", path);
-    }
-    cmd
-}
-
-/// Async variant of [`transport`].
-// Retained while the apr write-side still shells out to git; the apm fetch
-// path now uses libgit2 (`registry::repo`), leaving this temporarily unused.
-#[allow(dead_code)]
-pub fn transport_async() -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("git");
     if let Some(path) = transport_env_path() {
         cmd.env("PATH", path);
     }
@@ -141,7 +118,9 @@ pub fn ssh_keygen() -> std::process::Command {
     }
 }
 
-fn ssh_keygen_path() -> Option<&'static Path> {
+/// Returns the cached path to a working `ssh-keygen` binary capable of
+/// `ssh-keygen -Y sign`, if one was found in the environment.
+pub fn ssh_keygen_path() -> Option<&'static Path> {
     SSH_KEYGEN.get_or_init(find_working_ssh_keygen).as_deref()
 }
 
@@ -237,7 +216,6 @@ mod tests {
     #[test]
     fn hermetic_hides_host_config() {
         assert_hermetic_envs(hermetic().get_envs());
-        assert_hermetic_envs(hermetic_async().as_std().get_envs());
     }
 
     #[test]
@@ -249,13 +227,6 @@ mod tests {
             assert!(
                 transport().get_envs().all(|(k, _)| k != OsStr::new(key)),
                 "transport must not set {key}"
-            );
-            assert!(
-                transport_async()
-                    .as_std()
-                    .get_envs()
-                    .all(|(k, _)| k != OsStr::new(key)),
-                "transport_async must not set {key}"
             );
         }
     }

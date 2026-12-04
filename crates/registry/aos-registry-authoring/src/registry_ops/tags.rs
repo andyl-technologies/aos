@@ -2,7 +2,8 @@
 
 use crate::registry_ops::config::resolve_registry_name;
 use crate::registry_ops::git::{
-    ensure_commit_identity, git, git2_identity, refresh_registry_object_store,
+    current_git_head, ensure_commit_identity, git2_identity, refresh_registry_object_store,
+    resolve_commit_oid, rev_parse_oid,
 };
 use crate::registry_ops::signing::resolve_producer_signing_key;
 use anyhow::{Context, Result, bail};
@@ -41,7 +42,7 @@ pub async fn tag(
         printer.info(&format!(
             "Would create signed tag '{name}' on HEAD of registry '{registry_name}'"
         ));
-        printer.kv("Target", &git(&dir, &["rev-parse", "HEAD"])?);
+        printer.kv("Target", &current_git_head(&dir)?);
         printer.kv("Message", tag_message);
         printer.kv("Signing key", signing_key.path());
         printer.info("Dry run: no tag was created.");
@@ -59,9 +60,9 @@ pub async fn tag(
     refresh_registry_object_store(&dir).context("refreshing dumb-HTTP object store after tag")?;
 
     if printer.mode() == OutputMode::Json {
-        let tag_object = git(&dir, &["rev-parse", &format!("{name}^{{tag}}")])
+        let tag_object = rev_parse_oid(&dir, &format!("{name}^{{tag}}"))
             .with_context(|| format!("resolving tag object for '{name}'"))?;
-        let target = git(&dir, &["rev-parse", &format!("{name}^{{commit}}")])
+        let target = rev_parse_oid(&dir, &format!("{name}^{{commit}}"))
             .with_context(|| format!("resolving tag target for '{name}'"))?;
         printer.json(&serde_json::json!({
             "action": "tag",
@@ -106,9 +107,9 @@ pub async fn sign(
     validate_git_ref_name(tag_name)?;
     ensure_release_tag_absent(&dir, tag_name)?;
     let signing_key = resolve_producer_signing_key(config, &dir, &registry_name, key, key_id)?;
-    let previous_tag_object = git(&dir, &["rev-parse", &format!("{tag_name}^{{tag}}")])
+    let previous_tag_object = rev_parse_oid(&dir, &format!("{tag_name}^{{tag}}"))
         .with_context(|| format!("resolving existing tag object for '{tag_name}'"))?;
-    let target = git(&dir, &["rev-list", "-n", "1", tag_name])
+    let target = resolve_commit_oid(&dir, tag_name)
         .with_context(|| format!("resolving tag '{tag_name}' target commit"))?;
 
     if aos_registry_client::dry_run::active() {
@@ -135,7 +136,7 @@ pub async fn sign(
     )?;
     refresh_registry_object_store(&dir).context("refreshing dumb-HTTP object store after sign")?;
     if printer.mode() == OutputMode::Json {
-        let tag_object = git(&dir, &["rev-parse", &format!("{tag_name}^{{tag}}")])
+        let tag_object = rev_parse_oid(&dir, &format!("{tag_name}^{{tag}}"))
             .with_context(|| format!("resolving re-signed tag object for '{tag_name}'"))?;
         printer.json(&serde_json::json!({
             "action": "sign",
@@ -166,7 +167,7 @@ pub(in crate::registry_ops) fn assert_release_tag_exists(
     version: &semver::Version,
 ) -> Result<String> {
     let tag = version.to_string();
-    git(dir, &["rev-parse", &format!("{tag}^{{tag}}")])
+    rev_parse_oid(dir, &format!("{tag}^{{tag}}"))
         .with_context(|| format!("resolving signed release tag '{tag}'"))
 }
 
@@ -178,7 +179,7 @@ pub(in crate::registry_ops) fn assert_release_tag_exists(
 /// does not resolve to a commit.
 pub(crate) fn release_commit(dir: &Path, version: &semver::Version) -> Result<String> {
     let tag = version.to_string();
-    git(dir, &["rev-parse", &format!("{tag}^{{commit}}")])
+    rev_parse_oid(dir, &format!("{tag}^{{commit}}"))
         .with_context(|| format!("resolving release tag '{tag}' commit"))
 }
 

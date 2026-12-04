@@ -65,10 +65,7 @@ impl AdmissionCatalog {
             );
             for reference in &record.references {
                 ensure!(
-                    reference.len() == 32
-                        && reference
-                            .bytes()
-                            .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte)),
+                    aos_core::nix_base32::is_store_hash(reference),
                     "invalid admitted reference identity"
                 );
             }

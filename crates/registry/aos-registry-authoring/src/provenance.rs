@@ -3,10 +3,48 @@
 //! The producer signs the exact shared pre-authentication encoding; native
 //! consumers verify the resulting envelope through `aos_registry_client`.
 
+use std::path::Path;
+
 use anyhow::{Context, Result, bail};
-use aos_registry_format::provenance::{DSSE_PAYLOAD_TYPE, DsseEnvelope, DsseSignature, dsse_pae};
+use aos_registry_format::provenance::{
+    DSSE_PAYLOAD_TYPE, DSSE_SIGNATURE_NAMESPACE, DsseEnvelope, DsseSignature, dsse_pae,
+};
 use async_trait::async_trait;
 use base64::Engine as _;
+
+/// Signs a statement with a local OpenSSH private key and emits DSSE JSONL.
+///
+/// # Errors
+///
+/// Returns an error when the statement cannot be serialized, the key id is
+/// empty, the DSSE payload cannot be signed, or the envelope cannot be
+/// serialized.
+pub fn sign_statement_dsse_jsonl(
+    statement: &serde_json::Value,
+    key_id: &str,
+    key_path: &Path,
+) -> Result<String> {
+    if key_id.is_empty() {
+        bail!("package provenance DSSE key id cannot be empty");
+    }
+    let payload =
+        serde_json::to_vec(statement).context("serializing package provenance statement")?;
+    let pae = dsse_pae(DSSE_PAYLOAD_TYPE, &payload);
+    let signature = crate::security::sign_payload_signature(key_path, DSSE_SIGNATURE_NAMESPACE, &pae)
+        .with_context(|| format!("signing package provenance DSSE envelope with '{key_id}'"))?;
+    let envelope = DsseEnvelope {
+        payload_type: DSSE_PAYLOAD_TYPE.to_string(),
+        payload: base64::engine::general_purpose::STANDARD.encode(&payload),
+        signatures: vec![DsseSignature {
+            key_id: key_id.to_string(),
+            sig: base64::engine::general_purpose::STANDARD.encode(signature.as_bytes()),
+        }],
+    };
+    let mut jsonl =
+        serde_json::to_string(&envelope).context("serializing package provenance DSSE envelope")?;
+    jsonl.push('\n');
+    Ok(jsonl)
+}
 
 /// A verified, ASCII-armored SSHSIG returned by a provenance signing adapter.
 #[derive(Clone, Debug, Eq, PartialEq)]

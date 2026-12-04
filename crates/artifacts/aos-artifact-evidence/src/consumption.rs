@@ -194,12 +194,8 @@ impl CheckedArtifactConsumptionEvidence {
         .map(RequiredFeature::new)
         .collect::<Result<BTreeSet<_>, _>>()
         .map_err(ArtifactConsumptionEvidenceError::Feature)?;
-        let document = decode_canonical::<ArtifactConsumptionEvidenceDocument>(
-            bytes,
-            EVIDENCE_LIMITS_V1,
-            &supported_features,
-        )
-        .map_err(ArtifactConsumptionEvidenceError::Decode)?;
+        let document = decode_canonical(bytes, EVIDENCE_LIMITS_V1, &supported_features)
+            .map_err(ArtifactConsumptionEvidenceError::Decode)?;
 
         Self::check(document)
     }
@@ -597,42 +593,15 @@ fn validate_string_list(
 }
 
 fn valid_store_path(path: &str) -> bool {
-    let Some(name) = path.strip_prefix("/nix/store/") else {
-        return false;
-    };
-    let Some((hash, store_name)) = name.split_once('-') else {
-        return false;
-    };
-    hash.len() == 32
-        && hash
-            .bytes()
-            .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte))
-        && !store_name.is_empty()
-        && store_name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
-        })
+    aos_core::nix_base32::validate_store_path(path)
 }
 
 fn valid_store_file_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/nix/store/") else {
-        return false;
-    };
-    let Some((store_name, suffix)) = rest.split_once('/') else {
-        return false;
-    };
-    valid_store_path(&format!("/nix/store/{store_name}"))
-        && !suffix.is_empty()
-        && suffix
-            .split('/')
-            .all(|component| !component.is_empty() && component != "." && component != "..")
+    aos_core::nix_base32::validate_store_subpath(path)
 }
 
 fn valid_store_directory_path(path: &str) -> bool {
-    if valid_store_path(path) {
-        return true;
-    }
-
-    valid_store_file_path(path)
+    valid_store_path(path) || valid_store_file_path(path)
 }
 
 fn valid_artifact_path(path: &str) -> bool {
@@ -825,9 +794,7 @@ mod tests {
             ..EVIDENCE_LIMITS_V1
         };
 
-        let decoded =
-            decode_canonical::<ArtifactConsumptionEvidenceDocument>(&bytes, exact, &supported)
-                .unwrap();
+        let decoded = decode_canonical(&bytes, exact, &supported).unwrap();
 
         assert_eq!(decoded, document);
 
@@ -837,7 +804,7 @@ mod tests {
         };
 
         assert!(matches!(
-            decode_canonical::<ArtifactConsumptionEvidenceDocument>(&bytes, smaller, &supported),
+            decode_canonical(&bytes, smaller, &supported),
             Err(crate::document::DocumentError::Limit {
                 limit: "document byte",
                 ..
