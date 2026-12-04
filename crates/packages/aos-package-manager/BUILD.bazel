@@ -64,7 +64,6 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = COMMON_DEPS + [
-        "//crates/registry/aos-registry-authoring:aos_registry_authoring",
         "//crates/registry/aos-registry-client:aos_registry_client",
     ],
 )
@@ -165,7 +164,6 @@ rust_test(
     },
     tags = ["aos-license:apache-host"],
     deps = COMMON_DEPS + [
-        "//crates/registry/aos-registry-authoring:aos_registry_authoring_test_support",
         "//crates/registry/aos-registry-client:aos_registry_client_test_support",
         "@aos_crates//:crc32fast",
         "@aos_crates//:zbus",

@@ -241,9 +241,31 @@ pub async fn apr_main() {
     ));
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
     exit_with_result(
-        aos_package_manager::run_apr(&cli.command, cli.system, cli.dry_run, &printer).await,
+        run_apr(&cli.command, cli.system, cli.dry_run, &printer).await,
         &printer,
     );
+}
+
+/// Dispatches an `apr` registry workspace or authoring command after applying
+/// the shared container/read-only runtime boundary checks.
+async fn run_apr(
+    command: &aos_registry_authoring::RegistryCommand,
+    system: bool,
+    dry_run: bool,
+    printer: &Printer,
+) -> anyhow::Result<()> {
+    let read_only = aos_registry_authoring::is_read_only(command);
+    aos_package_manager::runtime_boundary::validate_read_only_environment(read_only)?;
+    aos_package_manager::prepare_container_environment()?;
+    aos_package_manager::runtime_boundary::validate_read_only_runtime(read_only)?;
+    if system {
+        aos_package_manager::environment::RuntimeRequirement::AosRoot.validate()?;
+    }
+    let scope = aos_package_manager::runtime_boundary::profile_scope(system);
+    let config = aos_registry_client::config::ApmConfig::load(scope)?;
+    let _dry_run_guard = dry_run.then(aos_registry_client::dry_run::ScopedDryRun::enter);
+
+    aos_registry_authoring::run(&config, command, dry_run, printer).await
 }
 
 /// Installs a concise process panic hook for a public CLI name.

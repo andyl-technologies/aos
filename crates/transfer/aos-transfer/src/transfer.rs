@@ -536,12 +536,12 @@ impl TransferEngine {
 
                         if is_401 {
                             if let Some(ref host_str) = extract_host(&url) {
-                                let http_client = reqwest::Client::new();
-                                if self
-                                    .auth
-                                    .refresh_token(host_str, &http_client)
-                                    .await
-                                    .unwrap_or(false)
+                                if let Ok(http_client) = crate::http_client::default_client()
+                                    && self
+                                        .auth
+                                        .refresh_token(host_str, &http_client)
+                                        .await
+                                        .unwrap_or(false)
                                 {
                                     tracing::info!("refreshed auth token for {host_str}, retrying");
                                     token_refreshed = true;

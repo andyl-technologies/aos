@@ -4,33 +4,9 @@ use crate::registry_ops::trust::{load_committed_roster, validate_roster_key_id};
 use anyhow::{Context, Result, bail};
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::keys;
-use aos_registry_client::security::{KeySource, TrustedKey, key_fingerprint, parse_signing_key};
+use aos_registry_client::security::parse_signing_key;
 use aos_registry_format::consumer::{RegistryConfig, SigningKeySource};
 use std::path::{Path, PathBuf};
-
-/// Parse a `registry:Algorithm:<base64>` line into a [`TrustedKey`] pinned
-/// via TOFU, verifying it belongs to `expected_registry`.
-pub(in crate::registry_ops) fn trusted_key_from_line(
-    expected_registry: &str,
-    key: &str,
-) -> Result<TrustedKey> {
-    let (registry, algorithm, public_key) = parse_signing_key(key)?;
-    if registry != expected_registry {
-        bail!(
-            "trust key belongs to registry '{}', expected '{}'",
-            registry,
-            expected_registry,
-        );
-    }
-    let fingerprint = key_fingerprint(&public_key);
-    Ok(TrustedKey {
-        registry,
-        algorithm,
-        public_key,
-        fingerprint,
-        source: KeySource::Tofu,
-    })
-}
 
 /// A producer signing key resolved to a filesystem path that git can open.
 ///

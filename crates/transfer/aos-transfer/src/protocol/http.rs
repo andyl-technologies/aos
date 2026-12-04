@@ -146,14 +146,19 @@ impl HttpProtocol {
         config: &PoolConfig,
         follow_redirects: bool,
     ) -> Result<Self> {
-        let mut builder = Client::builder()
-            .pool_max_idle_per_host(config.max_connections_per_host)
-            .pool_idle_timeout(config.idle_timeout)
-            .connect_timeout(config.connect_timeout);
-        if !follow_redirects {
-            builder = builder.redirect(reqwest::redirect::Policy::none());
-        }
-        let client = builder.build().context("building configured HTTP client")?;
+        let redirect_policy = if follow_redirects {
+            crate::http_client::RedirectPolicy::Follow
+        } else {
+            crate::http_client::RedirectPolicy::None
+        };
+        let http_config = crate::http_client::HttpClientConfig::default()
+            .with_pool_config(config)
+            .with_redirect_policy(redirect_policy)
+            // Streamed downloads and long-lived cache transfers manage their own
+            // retry/timeout cadence; keep read_timeout unconstrained on the
+            // pooled transfer client to avoid aborting slow server streams.
+            .with_read_timeout(None);
+        let client = crate::http_client::build_client(&http_config)?;
         Ok(Self { client: Ok(client) })
     }
 

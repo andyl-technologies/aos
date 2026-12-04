@@ -928,14 +928,30 @@ impl S3Protocol {
         let (bucket, key) = Self::parse_url(&request.url)?;
         let target = s3_target(auth);
 
-        let resp = client.head_object().bucket(&bucket).key(&key).send().await;
+        let resp = client
+            .head_object()
+            .bucket(&bucket)
+            .key(&key)
+            .checksum_mode(aws_sdk_s3::types::ChecksumMode::Enabled)
+            .send()
+            .await;
 
         match resp {
             Ok(output) => {
                 let content_length = output.content_length().map(|l| l as u64);
+                let mut headers = etag_header(output.e_tag());
+                if let Some(sha256) = output
+                    .metadata()
+                    .and_then(|metadata| metadata.get("aos-sha256"))
+                {
+                    headers.push(("x-amz-meta-aos-sha256".to_string(), sha256.clone()));
+                }
+                if let Some(checksum) = output.checksum_sha256() {
+                    headers.push(("x-amz-checksum-sha256".to_string(), checksum.to_string()));
+                }
                 Ok(TransferResult {
                     status: 200,
-                    headers: etag_header(output.e_tag()),
+                    headers,
                     bytes_transferred: 0,
                     content_length,
                     body: None,
@@ -1111,6 +1127,9 @@ fn apply_put_object_headers(
             "if-none-match" => {
                 builder = builder.if_none_match(value);
             }
+            "x-aos-sha256" => {
+                builder = builder.metadata("aos-sha256", value);
+            }
             _ => {}
         }
     }
@@ -1130,6 +1149,9 @@ fn apply_create_multipart_headers(
             }
             "cache-control" => {
                 builder = builder.cache_control(value);
+            }
+            "x-aos-sha256" => {
+                builder = builder.metadata("aos-sha256", value);
             }
             _ => {}
         }

@@ -55,6 +55,7 @@ pub mod drain;
 pub mod evict;
 pub mod gc;
 pub mod narinfo;
+pub mod ops;
 pub mod pack;
 pub mod routes;
 pub mod services;

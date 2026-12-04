@@ -33,6 +33,8 @@ rust_library(
         "@aos_crates//:hex",
         "@aos_crates//:rand",
         "@aos_crates//:reqwest",
+        "@aos_crates//:rustls",
+        "@aos_crates//:rustls-native-certs",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",
         "@aos_crates//:sha2",
@@ -42,6 +44,7 @@ rust_library(
         "@aos_crates//:tokio-util",
         "@aos_crates//:tracing",
         "@aos_crates//:url",
+        "@aos_crates//:webpki-roots",
         "@aos_crates//:zeroize",
     ],
 )

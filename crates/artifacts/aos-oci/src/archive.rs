@@ -11,13 +11,16 @@ use std::io::{BufReader, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use aos_oci_types::{ImageIndex, MediaType, RepositoryName, Tag, to_canonical_json};
+use aos_oci_types::{
+    ImageIndex, MediaType, RepositoryName, Sha256Digest, Tag, to_canonical_json,
+};
 use serde::Serialize;
 use tar::{Builder, EntryType, Header};
 use tempfile::{NamedTempFile, TempDir};
 
 use crate::layout::{
-    VerifiedImage, copy_uncompressed_layer, open_verified_blob, read_verified_blob,
+    OCI_LAYOUT_MARKER, VerifiedImage, copy_uncompressed_layer, copy_verified_blob,
+    open_verified_blob, read_verified_blob,
 };
 use crate::reference::PlatformSelector;
 use crate::verify_layout;
@@ -25,7 +28,6 @@ use crate::verify_layout;
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const NORMALIZED_MTIME: u64 = 1;
-const OCI_LAYOUT_MARKER: &[u8] = br#"{"imageLayoutVersion":"1.0.0"}"#;
 
 /// A directory-backed OCI layout, optionally owned by a temporary extraction.
 pub struct PreparedLayout {
@@ -171,7 +173,7 @@ pub fn write_oci_archive(root: &Path, output: &Path) -> Result<()> {
 /// Returns an error when verification fails, the destination is not an empty
 /// directory, a source changes, or any output cannot be created exclusively.
 pub fn write_oci_layout(root: &Path, output: &Path) -> Result<VerifiedImage> {
-    let verified = verify_layout(root, None)?;
+    let mut verified = verify_layout(root, None)?;
     ensure!(output.is_dir(), "OCI layout destination is not a directory");
     ensure!(
         fs::read_dir(output)
@@ -183,28 +185,27 @@ pub fn write_oci_layout(root: &Path, output: &Path) -> Result<VerifiedImage> {
     let blob_directory = output.join("blobs/sha256");
     fs::create_dir_all(&blob_directory).context("creating OCI blob destination")?;
 
+    let index_bytes = selected_index_bytes(&verified)?;
     write_new_file(&output.join("oci-layout"), OCI_LAYOUT_MARKER)?;
-    write_new_file(
-        &output.join("index.json"),
-        &selected_index_bytes(&verified)?,
-    )?;
+    write_new_file(&output.join("index.json"), &index_bytes)?;
+
     let mut descriptors = vec![verified.manifest.clone(), verified.config.clone()];
     descriptors.extend(verified.layers.clone());
     descriptors.sort_by_key(|descriptor| descriptor.digest);
     descriptors.dedup_by_key(|descriptor| descriptor.digest);
-    for descriptor in descriptors {
-        let mut source = open_verified_blob(root, &descriptor)?;
+
+    for descriptor in &descriptors {
         let path = blob_directory.join(descriptor.digest.encoded());
-        let mut destination = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .with_context(|| format!("creating OCI blob {}", path.display()))?;
-        let copied = std::io::copy(&mut source, &mut destination)?;
-        ensure!(copied == descriptor.size, "OCI blob changed while copying");
-        destination.sync_all()?;
+        copy_verified_blob(root, descriptor, &path)?;
     }
-    verify_layout(output, None)
+
+    // Source blobs and layer DiffIDs were verified above, and each copied blob
+    // was size- and SHA-256-verified in-flight while writing to `output`.
+    // Return the matching projection for the freshly written root index without
+    // re-reading and decompressing the output layout a third time.
+    verified.index_digest = Sha256Digest::digest(&index_bytes);
+    verified.manifest.platform = Some(verified.platform.clone());
+    Ok(verified)
 }
 
 fn selected_index_bytes(verified: &VerifiedImage) -> Result<Vec<u8>> {

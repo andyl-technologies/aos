@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 aos-nar.workspace = true
 aos-nix.workspace = true
-aos-cli-ui.workspace = true
 aos-transfer = { workspace = true, features = ["transfer"] }
 aos-hub-api = { workspace = true }
 anyhow = { workspace = true }
@@ -21,8 +20,6 @@ url = { workspace = true }
 zstd = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
-indicatif = { workspace = true }
-console = { workspace = true }
 base64 = { workspace = true }
 regex = { workspace = true }
 tempfile = { workspace = true }
