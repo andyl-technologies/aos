@@ -7844,8 +7844,11 @@ dependencies = [
  "terrane-cbor",
  "terrane-core",
  "terrane-format",
+ "terrane-fuse",
  "terrane-gc",
  "terrane-host-model",
+ "terrane-index",
+ "terrane-mount",
  "terrane-pack",
  "terrane-publish",
  "terrane-store",
@@ -7898,6 +7901,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-fuse"
+version = "0.1.0"
+dependencies = [
+ "aos-linux-fsverity",
+ "clap",
+ "libc",
+ "rustix",
+ "tempfile",
+ "terrane-core",
+ "terrane-host-ipc",
+ "terrane-host-model",
+ "terrane-index",
+ "terrane-mount",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "terrane-gc"
 version = "0.1.0"
 dependencies = [
@@ -7932,6 +7954,28 @@ version = "0.1.0"
 dependencies = [
  "terrane-core",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-index"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-mount"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "tempfile",
+ "terrane-core",
+ "terrane-host-model",
+ "terrane-index",
+ "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]

@@ -1,0 +1,27 @@
+[package]
+name = "terrane-fuse"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Read-only Linux FUSE 7.40 server over validated Terrane structural indexes with refcounted passthrough"
+
+[dependencies]
+aos-linux-fsverity.workspace = true
+clap.workspace = true
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "net"] }
+terrane-core.workspace = true
+terrane-host-ipc.workspace = true
+terrane-host-model.workspace = true
+terrane-index.workspace = true
+terrane-mount.workspace = true
+terrane-wire.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
