@@ -52,7 +52,7 @@
     },
     {
       "do": "purge",
-      "key": "aaa"
+      "id": 0
     },
     {
       "do": "reserve",

@@ -8,7 +8,7 @@
       "id": "file-one",
       "content": "file-one",
       "verity": true,
-      "mode": "400"
+      "mode": "440"
     }
   ],
   "entries": [

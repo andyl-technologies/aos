@@ -1,0 +1,211 @@
+{
+ "surface": "oci",
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "blobs",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "sha256",
+       "node": {
+        "type": "dir",
+        "entries": [
+         {
+          "name": "64414c33feefa5cd261cbd83b2877dbbb730926a3396487c3f2be24a738d4338",
+          "node": {
+           "type": "file",
+           "contents": "blob-kept-by-live-index"
+          }
+         },
+         {
+          "name": "6e0819073b6efa496a480fa31e5a75b603880aada28042ce3fec034fac698a5c",
+          "node": {
+           "type": "file",
+           "contents": "blob-swept-with-old-index"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "repos",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "library:app",
+       "node": {
+        "type": "dir",
+        "entries": [
+         {
+          "name": "manifest-refs",
+          "node": {
+           "type": "dir",
+           "entries": [
+            {
+             "name": "sha256:4fb61b4b0809517772e0c2702a50f35c1a3e07e6d71f61e4cba419f026c735ab",
+             "node": {
+              "type": "file",
+              "contents": "sha256:5e8cf5d1f776ae60d56faf1d9ba638a330162c1fa7fcdccb9a8888c760e9d075\n"
+             }
+            },
+            {
+             "name": "sha256:b4e6d3e19ef478db55c3b7565b2d3f4d906516c07608fa5425975feab1d978e5",
+             "node": {
+              "type": "file",
+              "contents": "sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062\n"
+             }
+            }
+           ]
+          }
+         },
+         {
+          "name": "manifests",
+          "node": {
+           "type": "dir",
+           "entries": [
+            {
+             "name": "sha256:4fb61b4b0809517772e0c2702a50f35c1a3e07e6d71f61e4cba419f026c735ab",
+             "node": {
+              "type": "file",
+              "contents": "{\"index\":\"old\"}"
+             }
+            },
+            {
+             "name": "sha256:5e8cf5d1f776ae60d56faf1d9ba638a330162c1fa7fcdccb9a8888c760e9d075",
+             "node": {
+              "type": "file",
+              "contents": "{\"manifest\":\"child-b\"}"
+             }
+            },
+            {
+             "name": "sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062",
+             "node": {
+              "type": "file",
+              "contents": "{\"manifest\":\"child-a\"}"
+             }
+            },
+            {
+             "name": "sha256:b4e6d3e19ef478db55c3b7565b2d3f4d906516c07608fa5425975feab1d978e5",
+             "node": {
+              "type": "file",
+              "contents": "{\"index\":\"live\"}"
+             }
+            }
+           ]
+          }
+         },
+         {
+          "name": "media-types",
+          "node": {
+           "type": "dir",
+           "entries": []
+          }
+         },
+         {
+          "name": "refs",
+          "node": {
+           "type": "dir",
+           "entries": [
+            {
+             "name": "sha256:5e8cf5d1f776ae60d56faf1d9ba638a330162c1fa7fcdccb9a8888c760e9d075",
+             "node": {
+              "type": "file",
+              "contents": "6e0819073b6efa496a480fa31e5a75b603880aada28042ce3fec034fac698a5c\n"
+             }
+            },
+            {
+             "name": "sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062",
+             "node": {
+              "type": "file",
+              "contents": "64414c33feefa5cd261cbd83b2877dbbb730926a3396487c3f2be24a738d4338\n"
+             }
+            }
+           ]
+          }
+         },
+         {
+          "name": "subjects",
+          "node": {
+           "type": "dir",
+           "entries": []
+          }
+         },
+         {
+          "name": "tags",
+          "node": {
+           "type": "dir",
+           "entries": []
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "added": [
+  {
+   "path": [
+    "repos",
+    "library:app",
+    "manifests",
+    "sha256:b4e6d3e19ef478db55c3b7565b2d3f4d906516c07608fa5425975feab1d978e5"
+   ],
+   "time": 990
+  },
+  {
+   "path": [
+    "repos",
+    "library:app",
+    "manifests",
+    "sha256:4fb61b4b0809517772e0c2702a50f35c1a3e07e6d71f61e4cba419f026c735ab"
+   ],
+   "time": 100
+  },
+  {
+   "path": [
+    "repos",
+    "library:app",
+    "manifests",
+    "sha256:8dc282210b713b5f22b621690f0ed10eab6f268bbd6217e04f5c444ca96bb062"
+   ],
+   "time": 100
+  },
+  {
+   "path": [
+    "repos",
+    "library:app",
+    "manifests",
+    "sha256:5e8cf5d1f776ae60d56faf1d9ba638a330162c1fa7fcdccb9a8888c760e9d075"
+   ],
+   "time": 100
+  },
+  {
+   "path": [
+    "blobs",
+    "sha256",
+    "64414c33feefa5cd261cbd83b2877dbbb730926a3396487c3f2be24a738d4338"
+   ],
+   "time": 100
+  },
+  {
+   "path": [
+    "blobs",
+    "sha256",
+    "6e0819073b6efa496a480fa31e5a75b603880aada28042ce3fec034fac698a5c"
+   ],
+   "time": 100
+  }
+ ],
+ "age": 100,
+ "now": 1000
+}

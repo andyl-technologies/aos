@@ -13,15 +13,20 @@ problem and exits; it never starts with part of a configuration.
 
 On disk the configuration is a TOML file whose tables and keys are the
 structures and fields below, with the same names: `[[tiers]]` with `kind`,
-`location`, `home`; `issuers` (an array of hexadecimal keys); `[cache]` with
-`directory`, `limit`, `grace`; `[[exposures]]` with `view`, `surface`,
-`endpoint`, `reader`, `writer`, `tokenFile`, `retention`; `stagingAge`; and
-`[timing]` with `window`, `grace`, `delay`, `skew`, `listLag`. `[timing]`
-and `stagingAge` may be left out and then have their defaults:
-`Collect.Timing.standard` (a 6 hour commit window, 24 hours of grace, an 8
-hour delay, 300 seconds of skew, a 1 hour listing lag) and one hour. An
-enumeration is written as the name of its case. An unknown key is an error.
-The reference executable reads the same structure from JSON.
+`location`, `home`; `issuers` (an array of 32-byte lowercase hexadecimal
+Ed25519 public keys); `[cache]` with `directory`, `limit`, `grace`; optional
+`[[caches]]` with per-domain `domain`, `directory`, `projectId`, `limit`,
+`grace`; `[[exposures]]` with `view`, optional `domain` (default `public`),
+`surface`, `endpoint`, `reader`, `writer`, `tokenFile`, `retention`;
+`stagingAge`; `[timing]` with `window`, `grace`, `delay`, `skew`, `listLag`;
+optional `[gateway]` with `address`, `tlsCert`, `tlsKey`, `maxPack`; and
+optional `ipcDir`. `[timing]`, `stagingAge`, `caches`, `gateway`, and `ipcDir`
+may be left out and then have their defaults: `Collect.Timing.standard` (a 6
+hour commit window, 24 hours of grace, an 8 hour delay, 300 seconds of skew,
+a 1 hour listing lag), one hour, no per-domain cache list, no gateway listen
+block, and no IPC directory override. An enumeration is written as the name
+of its case. An unknown key is an error. The reference executable reads the
+same structure from JSON and rejects unknown keys at every object level.
 
 ## What is configured
 
@@ -34,12 +39,21 @@ The reference executable reads the same structure from JSON.
   the gateway accepts.
 * **The host cache.** Its directory, its size limit in bytes, and the grace
   period in seconds an entry is kept after its last lease is released.
-  Mounts need it: a mount serves sealed files.
-* **Exposures.** Each exposes one view through one surface at one endpoint:
-  a mount point for a mount, a listening address for a protocol. A reader
-  shows one pinned commit or follows a ref; a writer, when there is one,
-  publishes on explicit commit or on `fsync`. A writable exposure moves a
-  ref, so its view must name a ref. So must one that follows.
+  Multi-domain deployments configure `[[caches]]` (`DomainCache`), assigning
+  each disclosure domain its own directory and unique non-zero filesystem
+  project quota ID (`Host.System.QuotaSetup`). Mounts need a host cache: a
+  mount serves sealed files.
+* **Gateway listener and IPC directory.** Optional `[gateway]` configures
+  `terraned`'s bind address, paired TLS certificate/key paths, and maximum
+  pack size. Optional `ipcDir` configures the clean absolute directory for
+  the Unix-domain sockets shared by `terrane-cached`, `terrane-seal`, and
+  `terrane-fuse`.
+* **Exposures.** Each exposes one view of one disclosure domain (default
+  `public`) through one surface at one endpoint: a mount point for a mount, a
+  listening address for a protocol. A reader shows one pinned commit or
+  follows a ref; a writer, when there is one, publishes on explicit commit or
+  on `fsync`. A writable exposure moves a ref, so its view must name a ref.
+  So must one that follows.
 * **Retention.** A cache surface (REAPI, OCI, GitHub Actions) may name a
   retention age in seconds: `terrane retain` removes entries not used for
   that long (`Terrane.Cache.Retention`). Without one the cache only grows.
@@ -60,10 +74,17 @@ Theorems:
 * `valid_home_not_shared`: the home store is not a shared directory.
 * `valid_located`: every tier's location is a URL of the form its kind
   requires.
+* `valid_issuers`: every issuer key is 32 bytes, non-empty, and unique.
 * `valid_endpoints_distinct`: no two exposures share an endpoint.
+* `valid_exposure_domains`: every exposure names a valid disclosure domain.
 * `valid_writable_ref`, `valid_following_ref`: a writable or following
   exposure's view names a ref, which is a valid ref name.
 * `valid_mount_cache`: a configuration with a mount has a host cache.
+* `valid_domain_caches`: per-domain caches have valid domains, clean absolute
+  directories, distinct non-zero project IDs, distinct domains, and positive
+  limits.
+* `valid_gateway`, `valid_ipcDir`: optional gateway listener and IPC socket
+  directory satisfy their well-formedness checks when present.
 * `valid_retention`: only a cache surface has a retention age, and it is
   not zero.
 * `valid_timing`, `valid_collector_safe`: valid timing satisfies the
@@ -109,6 +130,33 @@ structure Cache where
   limit : Nat
   /-- Seconds an entry is kept after its last lease is released. -/
   grace : Nat
+  deriving DecidableEq, Repr
+
+/-- Per-domain host cache configuration, matching `Host.System.QuotaSetup`. -/
+structure DomainCache where
+  /-- The disclosure domain this cache directory serves. -/
+  domain : Domains.Domain
+  /-- The cache root: an absolute, normal path on a filesystem with fs-verity
+  and project quotas. -/
+  directory : Text
+  /-- Non-zero filesystem project quota ID, unique across domains. -/
+  projectId : Nat
+  /-- Maximum bytes this domain's cache may hold, reservations included. -/
+  limit : Nat
+  /-- Seconds an entry is kept after its last lease is released. -/
+  grace : Nat
+  deriving DecidableEq, Repr
+
+/-- Listening configuration for the `terraned` HTTP gateway. -/
+structure GatewayListen where
+  /-- Listening address (for example `127.0.0.1:8443`). -/
+  address : Text
+  /-- Absolute path to the TLS certificate file, paired with `tlsKey`. -/
+  tlsCert : Option Text := none
+  /-- Absolute path to the TLS private key file, paired with `tlsCert`. -/
+  tlsKey : Option Text := none
+  /-- Maximum accepted pack upload size in bytes (must be positive). -/
+  maxPack : Nat := 134217728
   deriving DecidableEq, Repr
 
 /-- The interface an exposure presents. -/
@@ -157,15 +205,17 @@ structure Exposure where
   /-- For a cache surface, the seconds after its last use at which an entry
   expires; none to keep every entry. -/
   retention : Option Nat := none
+  /-- The disclosure domain this exposure serves (default `public`). -/
+  domain : Domains.Domain := .public
   deriving DecidableEq, Repr
 
 /-- The configuration. -/
 structure _root_.Terrane.Config where
   /-- The stores, in read order, ending with the home store. -/
   tiers : List Tier
-  /-- The issuer public keys. -/
+  /-- The 32-byte Ed25519 issuer public keys. -/
   issuers : List Authz.Key
-  /-- The host cache, on a machine that has one. -/
+  /-- The single-domain host cache, on a machine that has one. -/
   cache : Option Cache
   /-- The exposures. -/
   exposures : List Exposure
@@ -173,6 +223,13 @@ structure _root_.Terrane.Config where
   stagingAge : Nat := 3600
   /-- The collector's time constants. -/
   timing : Collect.Timing := Collect.Timing.standard
+  /-- Per-domain host caches with project quota IDs. -/
+  caches : List DomainCache := []
+  /-- Optional HTTP gateway listener configuration for `terraned`. -/
+  gateway : Option GatewayListen := none
+  /-- Optional clean absolute directory for host daemon Unix sockets
+  (`terrane-cached`, `terrane-seal`, `terrane-fuse`). -/
+  ipcDir : Option Text := none
 
 /-! ## Problems -/
 
@@ -193,14 +250,28 @@ inductive Problem where
   | noIssuers
   /-- An issuer key is empty. -/
   | emptyIssuer
+  /-- A non-empty issuer key is not a 32-byte Ed25519 public key. -/
+  | badIssuerLength
   /-- The same issuer key is listed twice. -/
   | duplicateIssuer
   /-- The cache directory is not an absolute, normal path. -/
   | badCacheDirectory (directory : Text)
   /-- The cache limit is zero. -/
   | zeroCacheLimit
+  /-- A per-domain cache names an invalid disclosure domain. -/
+  | badCacheDomain (directory : Text)
+  /-- A per-domain cache uses project quota ID 0. -/
+  | zeroProjectId (directory : Text)
+  /-- Two per-domain caches share a project quota ID. -/
+  | duplicateProjectId
+  /-- Two per-domain caches serve the same disclosure domain. -/
+  | duplicateCacheDomain
+  /-- Two per-domain caches share a directory. -/
+  | duplicateCacheDirectory (directory : Text)
   /-- An exposure's view does not parse. -/
   | badView (endpoint : Text)
+  /-- An exposure names an invalid disclosure domain. -/
+  | badExposureDomain (endpoint : Text)
   /-- A mount's endpoint is not an absolute, normal path, or a protocol's
   endpoint is empty. -/
   | badEndpoint (endpoint : Text)
@@ -226,6 +297,16 @@ inductive Problem where
   | delayTooShort
   /-- `window + skew ≤ grace` does not hold. -/
   | graceTooShort
+  /-- The gateway listening address is empty. -/
+  | badGatewayAddress
+  /-- Only one of `tlsCert` and `tlsKey` was provided. -/
+  | unpairedTls
+  /-- A gateway TLS certificate or key path is not an absolute, normal path. -/
+  | badTlsPath (path : Text)
+  /-- The gateway maximum pack size is zero. -/
+  | zeroMaxPack
+  /-- The IPC socket directory is not an absolute, normal path. -/
+  | badIpcDir (directory : Text)
   deriving DecidableEq, Repr
 
 /-- The name of a problem and the text it is about, for the message. -/
@@ -237,10 +318,17 @@ def Problem.code : Problem → Text × List Text
   | .badLocation location => (t!"badLocation", [location])
   | .noIssuers => (t!"noIssuers", [])
   | .emptyIssuer => (t!"emptyIssuer", [])
+  | .badIssuerLength => (t!"badIssuerLength", [])
   | .duplicateIssuer => (t!"duplicateIssuer", [])
   | .badCacheDirectory directory => (t!"badCacheDirectory", [directory])
   | .zeroCacheLimit => (t!"zeroCacheLimit", [])
+  | .badCacheDomain directory => (t!"badCacheDomain", [directory])
+  | .zeroProjectId directory => (t!"zeroProjectId", [directory])
+  | .duplicateProjectId => (t!"duplicateProjectId", [])
+  | .duplicateCacheDomain => (t!"duplicateCacheDomain", [])
+  | .duplicateCacheDirectory directory => (t!"duplicateCacheDirectory", [directory])
   | .badView endpoint => (t!"badView", [endpoint])
+  | .badExposureDomain endpoint => (t!"badExposureDomain", [endpoint])
   | .badEndpoint endpoint => (t!"badEndpoint", [endpoint])
   | .duplicateEndpoint endpoint => (t!"duplicateEndpoint", [endpoint])
   | .writableCommit endpoint => (t!"writableCommit", [endpoint])
@@ -253,6 +341,11 @@ def Problem.code : Problem → Text × List Text
   | .zeroStagingAge => (t!"zeroStagingAge", [])
   | .delayTooShort => (t!"delayTooShort", [])
   | .graceTooShort => (t!"graceTooShort", [])
+  | .badGatewayAddress => (t!"badGatewayAddress", [])
+  | .unpairedTls => (t!"unpairedTls", [])
+  | .badTlsPath path => (t!"badTlsPath", [path])
+  | .zeroMaxPack => (t!"zeroMaxPack", [])
+  | .badIpcDir directory => (t!"badIpcDir", [directory])
 
 /-- One problem for each item that fails a check, in order. -/
 def each {β : Type} (items : List β) (bad : β → Bool) (name : β → Problem) : List Problem :=
@@ -288,6 +381,12 @@ def absolute (path : Text) : Bool :=
   match path with
   | '/' :: rest => rest.isEmpty || cleanParts (splitOn '/' rest)
   | _ => false
+
+/-- Whether a disclosure domain is valid: `public`, or a private domain whose
+name is a valid UTF-8 protocol name (`validUtf8Name`). -/
+def domainValid : Domains.Domain → Bool
+  | .public => true
+  | .private name => validUtf8Name name
 
 /-- Whether a tier's location is a store URL of the form its kind requires:
 `file://` for both kinds of directory, `s3://` or `gs://` for a bucket,
@@ -325,6 +424,7 @@ def tierProblems (tiers : List Tier) : List Problem :=
 def issuerProblems (issuers : List Authz.Key) : List Problem :=
   (if issuers.isEmpty then [.noIssuers] else []) ++
   (if issuers.any (·.isEmpty) then [.emptyIssuer] else []) ++
+  (if issuers.any (fun k => !k.isEmpty && k.length != 32) then [.badIssuerLength] else []) ++
   (if issuers.Nodup then [] else [.duplicateIssuer])
 
 /-- What is wrong with the host cache. -/
@@ -333,6 +433,16 @@ def cacheProblems : Option Cache → List Problem
   | some cache =>
     (if absolute cache.directory then [] else [.badCacheDirectory cache.directory]) ++
     (if cache.limit = 0 then [.zeroCacheLimit] else [])
+
+/-- What is wrong with per-domain host caches. -/
+def domainCachesProblems (caches : List DomainCache) : List Problem :=
+  each caches (fun c => !domainValid c.domain) (fun c => .badCacheDomain c.directory) ++
+  each caches (fun c => !absolute c.directory) (fun c => .badCacheDirectory c.directory) ++
+  each caches (fun c => c.projectId == 0) (fun c => .zeroProjectId c.directory) ++
+  each caches (fun c => c.limit == 0) (fun _ => .zeroCacheLimit) ++
+  (if (caches.map (·.projectId)).Nodup then [] else [.duplicateProjectId]) ++
+  (if (caches.map (·.domain)).Nodup then [] else [.duplicateCacheDomain]) ++
+  (repeated (caches.map (·.directory))).map .duplicateCacheDirectory
 
 /-- What is wrong with the exposures. -/
 def exposureProblems (hasCache : Bool) (exposures : List Exposure) : List Problem :=
@@ -346,7 +456,8 @@ def exposureProblems (hasCache : Bool) (exposures : List Exposure) : List Proble
     (fun e => .writableImage e.endpoint) ++
   each exposures (fun e => e.surface.mounted && !hasCache)
     (fun e => .mountWithoutCache e.endpoint) ++
-  each exposures (fun e => !absolute e.tokenFile) (fun e => .badTokenFile e.endpoint)
+  each exposures (fun e => !absolute e.tokenFile) (fun e => .badTokenFile e.endpoint) ++
+  each exposures (fun e => !domainValid e.domain) (fun e => .badExposureDomain e.endpoint)
 
 /-- What is wrong with the retention ages. -/
 def retentionProblems (exposures : List Exposure) : List Problem :=
@@ -359,12 +470,33 @@ def timingProblems (timing : Collect.Timing) : List Problem :=
   (if timing.window + timing.skew + timing.listLag < timing.delay then [] else [.delayTooShort]) ++
   (if timing.window + timing.skew ≤ timing.grace then [] else [.graceTooShort])
 
+/-- What is wrong with the optional gateway listening configuration. -/
+def gatewayProblems : Option GatewayListen → List Problem
+  | none => []
+  | some gw =>
+    (if gw.address.isEmpty then [.badGatewayAddress] else []) ++
+    (if gw.tlsCert.isSome == gw.tlsKey.isSome then [] else [.unpairedTls]) ++
+    (match gw.tlsCert with
+      | some path => if absolute path then [] else [.badTlsPath path]
+      | none => []) ++
+    (match gw.tlsKey with
+      | some path => if absolute path then [] else [.badTlsPath path]
+      | none => []) ++
+    (if gw.maxPack = 0 then [.zeroMaxPack] else [])
+
+/-- What is wrong with the optional IPC socket directory. -/
+def ipcDirProblems : Option Text → List Problem
+  | none => []
+  | some dir => if absolute dir then [] else [.badIpcDir dir]
+
 /-- Everything wrong with a configuration, in a fixed order. -/
 def problems (config : Config) : List Problem :=
   tierProblems config.tiers ++ issuerProblems config.issuers ++ cacheProblems config.cache ++
-    exposureProblems config.cache.isSome config.exposures ++ timingProblems config.timing ++
-    retentionProblems config.exposures ++
-    (if config.stagingAge = 0 then [.zeroStagingAge] else [])
+    exposureProblems (config.cache.isSome || !config.caches.isEmpty) config.exposures ++
+    timingProblems config.timing ++ retentionProblems config.exposures ++
+    (if config.stagingAge = 0 then [.zeroStagingAge] else []) ++
+    domainCachesProblems config.caches ++ gatewayProblems config.gateway ++
+    ipcDirProblems config.ipcDir
 
 /-- A configuration a daemon will run with: one with no problem. -/
 def Valid (config : Config) : Prop := problems config = []
@@ -381,13 +513,33 @@ variable {config : Config}
 /-- A valid configuration has no tier problem. -/
 theorem Valid.tiers (valid : Valid config) : tierProblems config.tiers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1
+  exact valid.1.1.1.1.1.1.1.1.1
+
+/-- A valid configuration has no issuer problem. -/
+theorem Valid.issuers (valid : Valid config) : issuerProblems config.issuers = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no exposure problem. -/
 theorem Valid.exposures (valid : Valid config) :
-    exposureProblems config.cache.isSome config.exposures = [] := by
+    exposureProblems (config.cache.isSome || !config.caches.isEmpty) config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.2
+  exact valid.1.1.1.1.1.1.2
+
+/-- A valid configuration has no per-domain cache problem. -/
+theorem Valid.domainCaches (valid : Valid config) : domainCachesProblems config.caches = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.1.2
+
+/-- A valid configuration has no gateway listener problem. -/
+theorem Valid.gateway (valid : Valid config) : gatewayProblems config.gateway = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.2
+
+/-- A valid configuration has no IPC directory problem. -/
+theorem Valid.ipcDir (valid : Valid config) : ipcDirProblems config.ipcDir = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.2
 
 /-- The tiers of a valid configuration are caches followed by exactly one
 home store: the last tier is the home and no other tier is. -/
@@ -424,13 +576,49 @@ theorem valid_located (valid : Valid config) : ∀ tier ∈ config.tiers, tier.l
   intro tier mem
   simpa using each_nil clean.2 tier mem
 
+/-- Every issuer key in a valid configuration is a distinct 32-byte Ed25519
+public key, and there is at least one. -/
+theorem valid_issuers (valid : Valid config) :
+    config.issuers ≠ [] ∧ config.issuers.Nodup ∧
+      ∀ key ∈ config.issuers, key.length = 32 := by
+  have clean := valid.issuers
+  simp only [issuerProblems, List.append_eq_nil_iff] at clean
+  obtain ⟨⟨⟨nonempty, noEmpty⟩, lenOk⟩, nodup⟩ := clean
+  refine ⟨?_, ?_, ?_⟩
+  · intro empty
+    simp [empty] at nonempty
+  · by_cases h : config.issuers.Nodup
+    · exact h
+    · simp [h] at nodup
+  · intro key mem
+    have notEmpty : key.isEmpty = false := by
+      cases e : key.isEmpty with
+      | false => rfl
+      | true =>
+        have anyEmpty : config.issuers.any (·.isEmpty) = true :=
+          List.any_eq_true.mpr ⟨key, mem, e⟩
+        simp [anyEmpty] at noEmpty
+    by_cases h32 : key.length = 32
+    · exact h32
+    · have anyBad : config.issuers.any (fun k => !k.isEmpty && k.length != 32) = true :=
+        List.any_eq_true.mpr ⟨key, mem, by simp [notEmpty, h32]⟩
+      simp [anyBad] at lenOk
+
 /-- No two exposures share an endpoint, so a mount point or a listening
 address belongs to one view. -/
 theorem valid_endpoints_distinct (valid : Valid config) :
     (config.exposures.map (·.endpoint)).Nodup := by
   have clean := valid.exposures
   simp only [exposureProblems, List.append_eq_nil_iff, List.map_eq_nil_iff] at clean
-  exact repeated_nil clean.1.1.1.1.1.2
+  exact repeated_nil clean.1.1.1.1.1.1.2
+
+/-- Every exposure names a valid disclosure domain. -/
+theorem valid_exposure_domains (valid : Valid config) :
+    ∀ exposure ∈ config.exposures, domainValid exposure.domain = true := by
+  have clean := valid.exposures
+  simp only [exposureProblems, List.append_eq_nil_iff] at clean
+  intro exposure mem
+  simpa using each_nil clean.2 exposure mem
 
 /-- An exposure whose view parses and does not name a commit names a valid
 ref. -/
@@ -453,8 +641,8 @@ theorem valid_writable_ref (valid : Valid config) :
   have clean := valid.exposures
   simp only [exposureProblems, List.append_eq_nil_iff] at clean
   intro exposure mem writable
-  have parses := each_nil clean.1.1.1.1.1.1.1 exposure mem
-  have notCommit := each_nil clean.1.1.1.1.2 exposure mem
+  have parses := each_nil clean.1.1.1.1.1.1.1.1 exposure mem
+  have notCommit := each_nil clean.1.1.1.1.1.2 exposure mem
   simp only [writable, Bool.true_and] at notCommit
   exact ref_of_not_commit parses notCommit
 
@@ -465,27 +653,99 @@ theorem valid_following_ref (valid : Valid config) :
   have clean := valid.exposures
   simp only [exposureProblems, List.append_eq_nil_iff] at clean
   intro exposure mem following
-  have parses := each_nil clean.1.1.1.1.1.1.1 exposure mem
-  have notCommit := each_nil clean.1.1.1.2 exposure mem
+  have parses := each_nil clean.1.1.1.1.1.1.1.1 exposure mem
+  have notCommit := each_nil clean.1.1.1.1.2 exposure mem
   simp only [following, decide_true, Bool.true_and] at notCommit
   exact ref_of_not_commit parses notCommit
 
-/-- A configuration with a mount has a host cache to serve it from. -/
+/-- A configuration with a mount has a host cache to serve it from (either
+the single-domain `cache` or per-domain `caches`). -/
 theorem valid_mount_cache (valid : Valid config) :
     ∀ exposure ∈ config.exposures, exposure.surface.mounted = true →
-      config.cache.isSome = true := by
+      config.cache.isSome = true ∨ config.caches ≠ [] := by
   have clean := valid.exposures
   simp only [exposureProblems, List.append_eq_nil_iff] at clean
   intro exposure mem mounted
-  have ok := each_nil clean.1.2 exposure mem
-  simpa [mounted] using ok
+  have ok := each_nil clean.1.1.2 exposure mem
+  simp only [mounted, Bool.true_and, Bool.not_eq_false', Bool.or_eq_true, Bool.not_eq_true'] at ok
+  rcases ok with hasSingle | hasMany
+  · exact .inl hasSingle
+  · exact .inr fun empty => by simp [empty] at hasMany
+
+/-- Per-domain caches satisfy `Host.System.QuotaSetup`'s invariants: valid
+domains, clean absolute directories, distinct non-zero project IDs, distinct
+domains, distinct directories, and positive byte limits. -/
+theorem valid_domain_caches (valid : Valid config) :
+    (∀ c ∈ config.caches, domainValid c.domain = true ∧ absolute c.directory = true ∧
+      c.projectId ≠ 0 ∧ 0 < c.limit) ∧
+    (config.caches.map (·.projectId)).Nodup ∧
+    (config.caches.map (·.domain)).Nodup ∧
+    (config.caches.map (·.directory)).Nodup := by
+  have clean := valid.domainCaches
+  simp only [domainCachesProblems, List.append_eq_nil_iff, List.map_eq_nil_iff] at clean
+  obtain ⟨⟨⟨⟨⟨⟨doms, dirs⟩, projNz⟩, limNz⟩, projNodup⟩, domNodup⟩, dirNodup⟩ := clean
+  refine ⟨fun c mem => ?_, ?_, ?_, repeated_nil dirNodup⟩
+  · have hDom := each_nil doms c mem
+    have hDir := each_nil dirs c mem
+    have hProj := each_nil projNz c mem
+    have hLim := each_nil limNz c mem
+    simp only [Bool.not_eq_false', beq_eq_false_iff_ne] at hDom hDir hProj hLim
+    exact ⟨hDom, hDir, hProj, Nat.pos_of_ne_zero hLim⟩
+  · by_cases h : (config.caches.map (·.projectId)).Nodup
+    · exact h
+    · simp [h] at projNodup
+  · by_cases h : (config.caches.map (·.domain)).Nodup
+    · exact h
+    · simp [h] at domNodup
+
+/-- When configured, the gateway listener has a non-empty bind address,
+paired TLS paths that are clean absolute paths, and a positive maximum pack
+size. -/
+theorem valid_gateway (valid : Valid config) :
+    ∀ gw, config.gateway = some gw →
+      gw.address ≠ [] ∧ gw.tlsCert.isSome = gw.tlsKey.isSome ∧
+        (∀ p, gw.tlsCert = some p → absolute p = true) ∧
+        (∀ p, gw.tlsKey = some p → absolute p = true) ∧ 0 < gw.maxPack := by
+  have clean := valid.gateway
+  intro gw eq
+  rw [eq] at clean
+  simp only [gatewayProblems, List.append_eq_nil_iff] at clean
+  obtain ⟨⟨⟨⟨addrOk, paired⟩, certOk⟩, keyOk⟩, packOk⟩ := clean
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro empty
+    simp [empty] at addrOk
+  · by_cases h : gw.tlsCert.isSome = gw.tlsKey.isSome
+    · exact h
+    · simp [h] at paired
+  · intro p hp
+    rw [hp] at certOk
+    by_cases h : absolute p = true
+    · exact h
+    · simp [h] at certOk
+  · intro p hp
+    rw [hp] at keyOk
+    by_cases h : absolute p = true
+    · exact h
+    · simp [h] at keyOk
+  · exact Nat.pos_of_ne_zero fun zero => by simp [zero] at packOk
+
+/-- When configured, the IPC socket directory is a clean absolute path. -/
+theorem valid_ipcDir (valid : Valid config) :
+    ∀ dir, config.ipcDir = some dir → absolute dir = true := by
+  have clean := valid.ipcDir
+  intro dir eq
+  rw [eq] at clean
+  simp only [ipcDirProblems] at clean
+  by_cases h : absolute dir = true
+  · exact h
+  · simp [h] at clean
 
 /-- Only a cache surface has a retention age, and the age is not zero. -/
 theorem valid_retention (valid : Valid config) :
     ∀ exposure ∈ config.exposures, ∀ age, exposure.retention = some age →
       exposure.surface.expires = true ∧ 0 < age := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.2
+  have clean := valid.1.1.1.1.2
   simp only [retentionProblems, List.append_eq_nil_iff] at clean
   intro exposure mem age set
   have isCache := each_nil clean.1 exposure mem
@@ -497,7 +757,7 @@ theorem valid_retention (valid : Valid config) :
 /-- Valid timing satisfies the collector's inequalities. -/
 theorem valid_timing (valid : Valid config) : config.timing.Valid := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.1.2
+  have clean := valid.1.1.1.1.1.2
   simp only [timingProblems, List.append_eq_nil_iff] at clean
   constructor
   · apply Decidable.byContradiction
@@ -520,22 +780,24 @@ theorem valid_collector_safe {ι α ρ ω : Type} [DecidableEq ι] [DecidableEq 
 /-! ## An example -/
 
 /-- A gateway machine that also mounts its main branch: a local directory
-in front of a bucket, one issuer, a cache of 64 GiB, a read-only mount that
-follows `heads/main`, a Nix binary cache that publishes on commit, and a
-REAPI cache whose entries expire 30 days after their last use. The staging
-age and the collector's constants are the defaults. -/
+in front of a bucket, one 32-byte issuer key, a cache of 64 GiB, a read-only
+mount that follows `heads/main`, a Nix binary cache that publishes on commit,
+and a REAPI cache whose entries expire 30 days after their last use. The
+staging age and the collector's constants are the defaults. -/
 def standard : Config where
   tiers :=
     [⟨.directory, t!"file:///var/lib/terrane/store", false⟩,
      ⟨.bucket, t!"s3://terrane-home/store", true⟩]
-  issuers := [[1]]
+  issuers := [List.replicate 32 1]
   cache := some ⟨t!"/var/cache/terrane", 68719476736, 600⟩
   exposures :=
-    [⟨t!"heads/main", .mount, t!"/srv/main", .following, none, t!"/etc/terrane/mount.token", none⟩,
-     ⟨t!"heads/nix", .nix, t!"127.0.0.1:8080", .following, some .manual,
-        t!"/etc/terrane/nix.token", none⟩,
-     ⟨t!"heads/reapi", .reapi, t!"127.0.0.1:8980", .following, some .manual,
-        t!"/etc/terrane/reapi.token", some 2592000⟩]
+    [{ view := t!"heads/main", surface := .mount, endpoint := t!"/srv/main",
+       reader := .following, writer := none, tokenFile := t!"/etc/terrane/mount.token" },
+     { view := t!"heads/nix", surface := .nix, endpoint := t!"127.0.0.1:8080",
+       reader := .following, writer := some .manual, tokenFile := t!"/etc/terrane/nix.token" },
+     { view := t!"heads/reapi", surface := .reapi, endpoint := t!"127.0.0.1:8980",
+       reader := .following, writer := some .manual, tokenFile := t!"/etc/terrane/reapi.token",
+       retention := some 2592000 }]
 
 /-- The example configuration has no problems. -/
 theorem standard_valid : Valid standard := by decide

@@ -4,13 +4,12 @@ import Terrane.Wire.Gateway
 # The edge reader
 
 `terrane-edge` is the read subset of the gateway, built to run in a
-WebAssembly worker next to the bucket. It serves six routes and sends every
+WebAssembly worker next to the bucket. It serves five routes and sends every
 other request to the home gateway:
 
 ```text
 GET  /v1/store                     the store descriptor
 GET  /v1/<domain>/refs/<name>      the ref record
-POST /v1/<domain>/has              ids -> bitmap
 GET  /v1/<domain>/packs/<id>.idx   the pack's index
 POST /v1/<domain>/presign          ranges -> bucket URLs
 GET  /v1/<domain>/packs/<id>       307 to a presigned bucket URL
@@ -21,6 +20,13 @@ through itself. So the edge never proxies a pack: it answers a pack GET with
 a redirect to a presigned URL, valid for `presignLifetime`, and the client
 reads the bytes from the bucket and verifies them against the identifier as
 it does for every tier.
+
+**Why `POST /v1/<domain>/has` stays on `terraned`.** Raw object-store buckets
+have no global object-to-pack index: answering `has` requires consulting the
+index of every live pack in the domain (and `public`). A stateless WASM edge
+worker has no local disk or persistent in-memory index cache to maintain that
+mapping, so `POST /v1/<domain>/has` is not served by the edge and is answered
+with `421 notServed(home)` (`has_not_served`), routing callers to `terraned`.
 
 ## What the edge is allowed to use
 
@@ -51,8 +57,9 @@ looked at.
 
 Theorems:
 
-* `unserved_elsewhere`: a route the edge does not serve is answered with
-  the home gateway's address.
+* `unserved_elsewhere`, `has_not_served`: a route the edge does not serve
+  (including `POST /v1/<domain>/has`) is answered with the home gateway's
+  address.
 * `served_no_effect`: the home gateway writes nothing on a route the edge
   serves.
 * `matches_home`: on every served route but pack GET the edge's answer is
@@ -71,10 +78,12 @@ open Terrane.Format.Token (Replay)
 open Terrane.Wire
 open Terrane.Wire.Gateway
 
-/-- Whether the edge serves a route. -/
+/-- Whether the edge serves a route. `POST /v1/<domain>/has` is intentionally
+unserved: raw bucket storage has no global object-to-pack index, so `has`
+stays on `terraned` and the stateless edge answers `421 notServed(home)`. -/
 def served : Route → Bool
-  | .store | .refGet _ _ | .has _ | .index _ _ | .presign _ | .packGet _ _ => true
-  | .packPut _ _ | .refPut _ _ | .refList _ _ | .log _ _ _ => false
+  | .store | .refGet _ _ | .index _ _ | .presign _ | .packGet _ _ => true
+  | .has _ | .packPut _ _ | .refPut _ _ | .refList _ _ | .log _ _ _ => false
 
 /-- The answer for anything the edge does not serve: the home gateway's
 address. -/
@@ -87,7 +96,10 @@ def answer (reader : Reader) (readable : List Domain) (shelves : Domain → Shel
     (token : Authz.Token) (request : Request) : Route → Response
   | .packGet domain pack =>
     if (serveRead reader readable shelves now token request (.packGet domain pack)).outcome.success
-    then ⟨.redirect (reader.sign (.pack domain pack) (now + presignLifetime)), .none⟩
+    then
+      ⟨.redirect (reader.sign (.pack domain pack ((shelves domain).nonceOf pack))
+          (now + presignLifetime)),
+        .none⟩
     else absent
   | route => serveRead reader readable shelves now token request route
 
@@ -109,7 +121,7 @@ variable {reader : Reader} {home : Bytes} {shelves : Domain → Shelf} {now : Na
   {request : Request}
 
 /-- Anything the edge does not serve is answered with the home gateway's
-address: writes, listings, logs, and URLs that are no route. -/
+address: `has`, writes, listings, logs, and URLs that are no route. -/
 theorem unserved_elsewhere
     (unserved : ∀ route, parse request.method request.path request.query = some route →
       served route = false) :
@@ -118,6 +130,16 @@ theorem unserved_elsewhere
   cases parsed : parse request.method request.path request.query with
   | none => rfl
   | some route => simp [unserved route parsed]
+
+/-- `POST /v1/<domain>/has` is not served on the stateless WASM edge and is
+answered `421 notServed(home)` so callers route `has` to `terraned`. -/
+theorem has_not_served {domain : Domain}
+    (parsed : parse request.method request.path request.query = some (.has domain)) :
+    handle reader home shelves now request = elsewhere home :=
+  unserved_elsewhere fun route h => by
+    rw [parsed] at h
+    cases h
+    rfl
 
 /-- The home gateway writes nothing when it handles a route the edge
 serves: the edge loses no effect by having none. -/
@@ -156,16 +178,21 @@ theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
     (parsed : parse request.method request.path request.query = some (.packGet domain pack)) :
     handle config.toReader home shelves now request =
       if (Gateway.handle config ⟨shelves, Replay.empty⟩ now request).response.outcome.success then
-        ⟨.redirect (config.sign (.pack domain pack) (now + presignLifetime)), .none⟩
+        ⟨.redirect (config.sign (.pack domain pack ((shelves domain).nonceOf pack))
+            (now + presignLifetime)),
+          .none⟩
       else absent := by
   unfold handle Gateway.handle
   simp only [parsed, served, Bool.not_true, Bool.false_eq_true, ↓reduceIte, reduceCtorEq]
-  cases credentials config.toReader ⟨shelves, Replay.empty⟩ now request (.packGet domain pack) with
+  cases passed : credentials config.toReader ⟨shelves, Replay.empty⟩ now request (.packGet domain pack) with
   | none => simp [refusal, absent, Outcome.success]
   | some pair =>
     obtain ⟨token, proof⟩ := pair
+    obtain ⟨needed, req, -, -, -, -, known⟩ := credentials_sound passed
+    simp only [Route.required, Option.some.injEq] at req
+    subst req
     simp only [served_no_effect config token.readable token (route := .packGet domain pack) rfl,
-      answer]
+      answer, masked, known, ↓reduceIte]
 
 /-- Stores that agree on every domain the request's token may read get the
 same answer from the edge: it discloses nothing the gateway would not. -/

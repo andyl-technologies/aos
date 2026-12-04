@@ -296,9 +296,72 @@ theorem keyNames_prefix {first second : Bytes} (cleanFirst : 0x2E ∉ first)
 
 /-! ## Keys -/
 
-/-- A key the service accepts: 1 to 512 bytes. -/
+/-- Lowercases an ASCII uppercase byte (`A`-`Z` → `a`-`z`), leaving every
+other byte unchanged. -/
+def lowerAscii (b : UInt8) : UInt8 :=
+  if 0x41 ≤ b && b ≤ 0x5A then b + 0x20 else b
+
+/-- Normalizes a cache key or restore key for case-insensitive matching by
+lowercasing ASCII `A`-`Z` to `a`-`z`. -/
+def normalizeKey (key : Bytes) : Bytes :=
+  key.map lowerAscii
+
+/-- Lowercasing ASCII twice changes nothing after the first pass. -/
+theorem lowerAscii_idempotent (b : UInt8) : lowerAscii (lowerAscii b) = lowerAscii b := by
+  unfold lowerAscii
+  by_cases h : (0x41 ≤ b && b ≤ 0x5A) = true
+  · simp only [h, ↓reduceIte]
+    have h1 : 0x41 ≤ b.toNat := (Bool.and_eq_true _ _ ▸ h).1 |> of_decide_eq_true
+    have h2 : b.toNat ≤ 0x5A := (Bool.and_eq_true _ _ ▸ h).2 |> of_decide_eq_true
+    have hsum : (b + 0x20).toNat = b.toNat + 0x20 := by
+      simp [UInt8.toNat_add]
+      omega
+    have hnot : (0x41 ≤ b + 0x20 && b + 0x20 ≤ 0x5A) = false := by
+      have hgt : ¬ (b + 0x20 ≤ 0x5A) := by
+        rw [UInt8.le_iff_toNat_le, hsum]
+        have : (0x5A : UInt8).toNat = 0x5A := rfl
+        omega
+      simp [hgt]
+    simp [hnot]
+  · simp [h]
+
+/-- Lowercasing never creates or removes a comma (`0x2C`). -/
+theorem lowerAscii_eq_comma (b : UInt8) : (lowerAscii b = 0x2C) ↔ (b = 0x2C) := by
+  unfold lowerAscii
+  by_cases h : (0x41 ≤ b && b ≤ 0x5A) = true
+  · simp only [h, ↓reduceIte]
+    have h1 : 0x41 ≤ b.toNat := (Bool.and_eq_true _ _ ▸ h).1 |> of_decide_eq_true
+    have h2 : b.toNat ≤ 0x5A := (Bool.and_eq_true _ _ ▸ h).2 |> of_decide_eq_true
+    have hsum : (b + 0x20).toNat = b.toNat + 0x20 := by
+      simp [UInt8.toNat_add]
+      omega
+    constructor <;> intro eq <;> have hval := congrArg UInt8.toNat eq <;> simp [hsum] at hval <;> omega
+  · simp [h]
+
+/-- `normalizeKey` is idempotent. -/
+theorem normalizeKey_idempotent (key : Bytes) : normalizeKey (normalizeKey key) = normalizeKey key := by
+  simp [normalizeKey, List.map_map, Function.comp_def, lowerAscii_idempotent]
+
+/-- `normalizeKey` preserves byte length. -/
+theorem normalizeKey_length (key : Bytes) : (normalizeKey key).length = key.length := by
+  simp [normalizeKey]
+
+/-- A key the service accepts: 1 to 512 bytes, containing no comma (`,`,
+`0x2C`), per GitHub Actions Cache rules. -/
 def validKey (key : Bytes) : Bool :=
-  decide (0 < key.length) && decide (key.length ≤ 512)
+  decide (0 < key.length) && decide (key.length ≤ 512) && !key.contains 0x2C
+
+/-- Normalization preserves key validity. -/
+theorem validKey_normalizeKey (key : Bytes) : validKey (normalizeKey key) = validKey key := by
+  have noComma : (0x2C ∈ normalizeKey key) ↔ (0x2C ∈ key) := by
+    simp only [normalizeKey, List.mem_map]
+    constructor
+    · rintro ⟨b, mem, eq⟩
+      rw [(lowerAscii_eq_comma b).mp eq] at mem
+      exact mem
+    · intro mem
+      exact ⟨0x2C, mem, by decide⟩
+  simp [validKey, normalizeKey_length, noComma]
 
 /-- The path of a key's archive below its version directory. -/
 def keyPath (key : Bytes) : Path :=
@@ -347,28 +410,37 @@ theorem keyPath_length {key : Bytes} (valid : validKey key = true) :
   simp only [keyPath, maxNames, pieceSize] at *
   omega
 
-/-- No name of a key's path holds `/` or a line feed, so the path can be
-written on one line of a side file. -/
-theorem keyPath_clean (key : Bytes) : ∀ name ∈ keyPath key, 0x2F ∉ name ∧ 0x0A ∉ name := by
+/-- Every name of a key's path is non-empty and holds no `/` or line feed, so
+the path can be written on one line of a side file. -/
+theorem keyPath_clean (key : Bytes) :
+    ∀ name ∈ keyPath key, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name := by
   have general : ∀ text : Bytes, (∀ c ∈ text, c ≠ 0x2F ∧ c ≠ 0x0A) →
-      ∀ name ∈ keyNames text, 0x2F ∉ name ∧ 0x0A ∉ name := by
+      ∀ name ∈ keyNames text, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name := by
     intro text
     fun_induction keyNames text with
     | case1 text small =>
       intro clean name mem
       simp only [List.mem_singleton] at mem
       subst mem
-      constructor <;> intro inName <;> rcases List.mem_append.mp inName with inText | last
-      · exact (clean _ inText).1 rfl
-      · simp at last
-      · exact (clean _ inText).2 rfl
-      · simp at last
+      refine ⟨by simp, ?_, ?_⟩
+      · intro inName
+        rcases List.mem_append.mp inName with inText | last
+        · exact (clean _ inText).1 rfl
+        · simp at last
+      · intro inName
+        rcases List.mem_append.mp inName with inText | last
+        · exact (clean _ inText).2 rfl
+        · simp at last
     | case2 text large ih =>
       intro clean name mem
       rcases List.mem_cons.mp mem with first | later
       · subst first
-        exact ⟨fun inName => (clean _ (List.mem_of_mem_take inName)).1 rfl,
+        refine ⟨?_, fun inName => (clean _ (List.mem_of_mem_take inName)).1 rfl,
           fun inName => (clean _ (List.mem_of_mem_take inName)).2 rfl⟩
+        intro empty
+        have len := congrArg List.length empty
+        simp only [List.length_take, List.length_nil, pieceSize] at len large
+        omega
       · exact ih (fun c inRest => clean c (List.mem_of_mem_drop inRest)) name later
   exact general (escape key) fun c mem =>
     ⟨(escape_clean key c mem).1, (escape_clean key c mem).2.2.2⟩

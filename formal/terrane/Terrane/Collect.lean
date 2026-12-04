@@ -97,14 +97,57 @@ delay`: a mark finds refs by LIST, which may omit a ref younger than
 `listLag`. `grace` plays no part in safety; it keeps the collector away from
 packs an open session just uploaded, which needs `window + skew <= grace`.
 
-## What the model assumes
+## What the model assumes and operational invariants
 
-* A mark is a snapshot of the refs LIST must show.
-* A step's condition and its effect are one step. For the lease: a collector
-  stops destructive requests before its lease can expire. For an upload that
-  removes a tombstone: the removal reaches the store before the tombstone is
-  `delay` old; `skew` in the upload rule is the margin.
-* The store's clock does not go backwards.
+* **Two-phase Mark (`Timing.markBudget`, `markBudget_snapshot`).** A mark is
+  taken in two phases:
+  - *Phase 1 (Ref Snapshot)*: record the store time `t_start`, `LIST`
+    `<domain>/refs/`, `GET` every ref record (collecting each ref's `head`
+    and active `retired` entries), and record `t_end`. Phase 1 MUST finish
+    strictly within `Timing.markBudget` (`delay - (window + skew + listLag)`,
+    3,300 s = 55 minutes under `Timing.standard`), i.e.,
+    `t_end < t_start + tm.markBudget`; otherwise the collector MUST abort the
+    mark and restart.
+  - *Phase 2 (Graph Walk)*: walk the immutable content-addressed object graph
+    from the Phase 1 root commits. Because every object (commit, node,
+    manifest, chunk) is immutable, Phase 2 is unbounded in duration (subject
+    only to renewing the collector lease).
+* **Delete order and orphan tombstone sweep.** When deleting a doomed pack,
+  the collector MUST delete keys in the strict order:
+  1. `<domain>/packs/<aa>/<id>-<nonce>.idx` (index first, hiding the pack
+     from readers and `has`),
+  2. `<domain>/packs/<aa>/<id>-<nonce>.pack` (pack body second),
+  3. `gc/trash/<domain>/<id>-<nonce>` (tombstone last, so a crash mid-delete
+     never exposes a partially deleted pack to `has`).
+  On startup or on a subsequent cycle, a collector sweeps any orphan
+  tombstone whose `.idx` is already absent by deleting any remaining `.pack`
+  first and then deleting the tombstone.
+* **Pack birth time (`born = max(pack.mtime, idx.mtime)`).** Because a pack
+  becomes resolvable only once both `.pack` and `.idx` exist, the collector
+  sets `Pack.born := max(pack.mtime, idx.mtime)` so a pack is never
+  tombstoned before `grace` has elapsed since it became visible.
+* **Clocks (`CLOCK_BOOTTIME` + store `Date:` header).** Writers measure their
+  own commit-window age (`window`) using a suspend-aware monotonic clock
+  (`CLOCK_BOOTTIME` on Linux, never wall-clock `CLOCK_REALTIME` or
+  suspend-pausing `CLOCK_MONOTONIC`). All store timestamps (`now`, `born`,
+  tombstone `written`, ref `retired` timestamps, lease `expiry`, mark
+  `taken`) come from the object store's authoritative clock (the HTTP `Date:`
+  header or object `Last-Modified` / filesystem mtime). The store's clock
+  does not go backwards.
+* **Non-reusable pack keys and lease-margin fencing.** Because object-store
+  `DELETE` is unconditional (it cannot check `gc/lease` atomically), two
+  mechanisms fence a stale collector:
+  1. *Lease-margin fencing*: a collector stops issuing destructive requests
+     with a safety margin (measured by `CLOCK_BOOTTIME`) before its lease
+     `expiry`, and a new collector waits until after `expiry` to take over.
+  2. *Non-reusable pack keys*: every pack upload uses a fresh 128-bit random
+     `<nonce>` (`<id>-<nonce>.pack`, `.idx`, `gc/trash/<domain>/<id>-<nonce>`),
+     so a delayed `DELETE` from a stale collector targeting an old
+     `<id>-<old_nonce>` can never delete a re-uploaded pack with the same
+     content digest `<id>`.
+* **Upload tombstone removal margin.** An upload that removes a young
+  tombstone checks `now + skew < tombstone + delay` so the removal reaches
+  the store before the tombstone is `delay` old.
 
 ## Theorems
 
@@ -112,6 +155,7 @@ packs an open session just uploaded, which needs `window + skew <= grace`.
 * `Inv.reach`: the invariant holds in every reachable state.
 * `reachable_readable`: in every reachable state every object reachable from every ref can be read.
 * `reachable_resolvable`: with no tombstone outstanding, every such object is resolvable.
+* `markBudget_snapshot`: a Phase 1 ref snapshot finishing in `< Timing.markBudget` preserves both tombstone listing completeness and retired-anchor visibility across the entire snapshot window.
 * `fork_allowed`: creating a ref at a commit just read from another ref is an allowed step with no other evidence.
 * `stale_collector_refused`, `stale_collector_never_acts`: a collector whose epoch is stale changes nothing, now or later.
 * `young_never_tombstoned`: a pack younger than `grace` is never tombstoned.
@@ -177,6 +221,38 @@ theorem reachable_resolvable (valid : tm.Valid) (run : Star (Step tm g) s₀ s)
     (init : Inv tm g s₀) (clean : ∀ p ∈ s.packs, p.tombstone = none) :
     ∀ o, Rooted g s.refs o → Resolvable s.packs o :=
   fun o rooted => (reachable_readable valid run init o rooted).resolvable clean
+
+omit [DecidableEq ι] [DecidableEq α] [DecidableEq ρ] [DecidableEq ω] in
+/-- Two-phase Mark Phase 1 budget guarantee. Suppose Phase 1 (Ref Snapshot:
+`LIST` + `GET` of all refs) starts at `tStart` and finishes at `tEnd` within
+the budget (`tEnd < tStart + tm.markBudget`). Then:
+
+1. For any tombstone at `tombTime` that has waited `delay` by `tEnd`
+   (`tombTime + tm.delay ≤ tEnd`), every writer session that started before
+   the tombstone (`first ≤ tombTime`) finished committing and its ref aged
+   past `listLag` strictly before Phase 1 even started (`tStart`).
+2. For any ref created inside a session (`created ≤ first + tm.window + tm.skew`)
+   that is still too young to appear in LIST at `tStart`
+   (`tStart < created + tm.listLag`), any anchoring commit retired at
+   `retiredAt ≥ first` remains active (not expired) throughout all of Phase 1
+   (`tEnd < retiredAt + tm.delay`).
+
+Phase 2 walks only immutable content-addressed objects from the Phase 1 root
+commits and therefore needs no time budget. -/
+theorem markBudget_snapshot (valid : tm.Valid) {tStart tEnd : Nat}
+    (withinBudget : tEnd < tStart + tm.markBudget) :
+    (∀ tombTime first, tombTime + tm.delay ≤ tEnd → first ≤ tombTime →
+      first + tm.window + tm.skew + tm.listLag < tStart) ∧
+    (∀ first created retiredAt, tStart < created + tm.listLag →
+      created ≤ first + tm.window + tm.skew → first ≤ retiredAt →
+      tEnd < retiredAt + tm.delay) := by
+  have := valid.delay_long
+  simp only [Timing.markBudget] at withinBudget
+  constructor
+  · intro tombTime first waited before
+    omega
+  · intro first created retiredAt unlisted inWindow afterStart
+    omega
 
 /-- A fork is two requests. A writer with no session reads a ref and finds
 commit `c`; creating a ref of an unused name at `c` is then an allowed step,

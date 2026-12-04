@@ -139,13 +139,14 @@ theorem promised_of_resolvable {packs : List (Pack ι α)} {o : α} (h : Resolva
 
 /-- The refs after a change at `now`: every record is still there with its
 creation time; a value it held is reachable from the value it holds now, or
-is retained since `now`; and a retained value is still retained unless it
-was retained `delay` or longer ago. -/
+is retained since `now`; and a retained value is still retained (unchanged
+or refreshed with timestamp `now`) unless it was retained `delay` or longer
+ago. -/
 def Evolves (tm : Timing) (g : Graph α) (now : Nat) (refs refs' : List (Ref ρ α)) : Prop :=
   ∀ y ∈ refs, ∃ y' ∈ refs', y'.created = y.created ∧
     (∀ c, y.head = some c →
       (∃ c', y'.head = some c' ∧ Reachable g [c'] c) ∨ (c, now) ∈ y'.retired) ∧
-    ∀ e ∈ y.retired, e ∈ y'.retired ∨ e.2 + tm.delay ≤ now
+    ∀ e ∈ y.retired, e ∈ y'.retired ∨ (e.1, now) ∈ y'.retired ∨ e.2 + tm.delay ≤ now
 
 /-- Refs that did not change have evolved. -/
 theorem Evolves.refl (now : Nat) (refs : List (Ref ρ α)) : Evolves tm g now refs refs :=
@@ -164,8 +165,9 @@ theorem Prot.evolve {now time : Nat} {refs refs' : List (Ref ρ α)} {o : α}
   · rcases heads c head with ⟨c', head', descends⟩ | member
     · exact ⟨y', hy', created ▸ listed, c', mem_values.mpr (.inl head'), descends.trans reach⟩
     · exact ⟨y', hy', created ▸ listed, c, mem_values.mpr (.inr ⟨now, member, soon⟩), reach⟩
-  · rcases retired _ member with member | dropped
+  · rcases retired _ member with member | refreshed | dropped
     · exact ⟨y', hy', created ▸ listed, c, mem_values.mpr (.inr ⟨at_, member, active⟩), reach⟩
+    · exact ⟨y', hy', created ▸ listed, c, mem_values.mpr (.inr ⟨now, refreshed, soon⟩), reach⟩
     · have dropped : at_ + tm.delay ≤ now := dropped
       omega
 
@@ -183,8 +185,9 @@ theorem Anchored.evolve (valid : tm.Valid) {now first : Nat} {refs refs' : List 
   · rcases heads v head with ⟨v', head', descends⟩ | member
     · exact ⟨y', hy', v', descends.trans reach, .inl head'⟩
     · exact ⟨y', hy', v, reach, .inr ⟨now, member, past⟩⟩
-  · rcases retired _ member with member | dropped
+  · rcases retired _ member with member | refreshed | dropped
     · exact ⟨y', hy', v, reach, .inr ⟨at_, member, after⟩⟩
+    · exact ⟨y', hy', v, reach, .inr ⟨now, refreshed, past⟩⟩
     · have dropped : at_ + tm.delay ≤ now := dropped
       have := valid.delay_long
       omega
@@ -369,7 +372,7 @@ theorem Inv.addPack (inv : Inv tm g s) (i : ι) (members : List α) :
     · rw [List.mem_singleton.mp hp'] at ht
       cases ht
 
-omit [DecidableEq ι] [DecidableEq α] [DecidableEq ω] in
+omit [DecidableEq ι] [DecidableEq ω] in
 /-- Setting a ref makes the refs evolve, provided a swap that claims to
 descend does: its new value reaches each value it replaces. -/
 theorem evolves_setHead (s : State ι α ρ ω) (r : ρ) (head : Option α) (descends : Bool)
@@ -380,7 +383,7 @@ theorem evolves_setHead (s : State ι α ρ ω) (r : ρ) (head : Option α) (des
       ∃ y' ∈ refs', y'.created = y.created ∧
         (∀ c, y.head = some c →
           (∃ c', y'.head = some c' ∧ Reachable g [c'] c) ∨ (c, s.now) ∈ y'.retired) ∧
-        ∀ e ∈ y.retired, e ∈ y'.retired ∨ e.2 + tm.delay ≤ s.now :=
+        ∀ e ∈ y.retired, e ∈ y'.retired ∨ (e.1, s.now) ∈ y'.retired ∨ e.2 + tm.delay ≤ s.now :=
     fun y _ _ hy' => ⟨y, hy', rfl, fun c h => .inl ⟨c, h, .root (List.mem_singleton.mpr rfl)⟩,
       fun _ h => .inl h⟩
   simp only [State.setHead]
@@ -395,14 +398,22 @@ theorem evolves_setHead (s : State ι α ρ ω) (r : ρ) (head : Option α) (des
           exact .inl ⟨c', new, reach⟩
         | false => exact .inr (by simp [Ref.replace, hc])
       · by_cases active : s.now < e.2 + tm.delay
-        · exact .inl (List.mem_append_right _ (List.mem_filter.mpr ⟨he, decide_eq_true active⟩))
-        · exact .inr (Nat.le_of_not_lt active)
+        · cases hhead : y.head with
+          | none => exact .inl (by simp [Ref.replace, hhead, he, active])
+          | some old =>
+            cases flag : descends with
+            | true => exact .inl (by simp [Ref.replace, hhead, he, active])
+            | false =>
+              by_cases eq : e.1 = old
+              · exact .inr (.inl (by simp [Ref.replace, hhead, eq]))
+              · exact .inl (by simp [Ref.replace, hhead, eq, he, active])
+        · exact .inr (.inr (Nat.le_of_not_lt active))
     · exact same y hy (List.mem_map.mpr ⟨y, hy, by simp [named]⟩)
   · cases head with
     | none => exact fun y hy => same y hy hy
     | some c => exact fun y hy => same y hy (List.mem_append_left _ hy)
 
-omit [DecidableEq ι] [DecidableEq α] [DecidableEq ω] in
+omit [DecidableEq ι] [DecidableEq ω] in
 /-- Where the roots of a ref come from after the ref named `r` is set: a
 root some record had before, or the new value, on a record of that name or on
 a record created now when the name had none. -/
@@ -421,15 +432,22 @@ theorem values_setHead (s : State ι α ρ ω) (r : ρ) (head : Option α) (desc
       · exact .inr ⟨new, .inl ⟨y, hy, named, rfl⟩⟩
       · refine .inl ⟨y, hy, rfl, mem_values.mpr ?_⟩
         simp only [Ref.replace] at member
-        rcases List.mem_append.mp member with member | member
-        · split at member
-          · rename_i old isHead
-            split at member
-            · cases member
-            · cases List.mem_singleton.mp member
-              exact .inl isHead
-          · cases member
-        · exact .inr ⟨at_, (List.mem_filter.mp member).1, active⟩
+        cases isHead : y.head with
+        | none =>
+          simp only [isHead] at member
+          exact .inr ⟨at_, (List.mem_filter.mp member).1, active⟩
+        | some old =>
+          simp only [isHead] at member
+          cases descends with
+          | true =>
+            simp only [↓reduceIte] at member
+            exact .inr ⟨at_, (List.mem_filter.mp member).1, active⟩
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte] at member
+            rcases List.mem_cons.mp member with eq | inTail
+            · cases eq
+              exact .inl rfl
+            · exact .inr ⟨at_, (List.mem_filter.mp (List.mem_filter.mp inTail).1).1, active⟩
     · simp only [named, ↓reduceIte] at hc ⊢
       exact .inl ⟨y, hy, rfl, hc⟩
   · rename_i unnamed
@@ -445,7 +463,7 @@ theorem values_setHead (s : State ι α ρ ω) (r : ρ) (head : Option α) (desc
         · exact .inr ⟨new, .inr ⟨rfl, absent⟩⟩
         · cases member
 
-omit [DecidableEq ι] [DecidableEq α] [DecidableEq ω] in
+omit [DecidableEq ι] [DecidableEq ω] in
 /-- Setting a ref keeps the invariant when a swap that claims to descend
 does, and every object under the new value is covered for the records that
 take it. `fresh` receives, for a record that existed, the cover of

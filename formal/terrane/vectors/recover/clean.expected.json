@@ -1,6 +1,8 @@
 {"staging": [],
  "sealed": ["file-one"],
  "removed": [],
+ "quarantined": [],
+ "pending": [],
  "now": 3,
  "missing": [],
  "ledger": {"resident": 6, "reserved": 0, "pending": 0},

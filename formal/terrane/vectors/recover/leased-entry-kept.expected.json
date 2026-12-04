@@ -1,6 +1,8 @@
 {"staging": [],
  "sealed": [],
  "removed": [{"reason": "stagingResidue", "name": 1, "from": "staging"}],
+ "quarantined": [],
+ "pending": [],
  "now": 5,
  "missing": [],
  "ledger": {"resident": 6, "reserved": 0, "pending": 0},

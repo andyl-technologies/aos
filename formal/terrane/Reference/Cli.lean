@@ -121,7 +121,10 @@ input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
                     "location": STRING, "home": BOOL}, ...],
          "issuers": [HEX, ...],
          "cache": null | {"directory": STRING, "limit": N, "grace": N},
+         "caches": [{"domain": STRING, "directory": STRING, "projectId": N,
+                     "limit": N, "grace": N}, ...],
          "exposures": [{"view": STRING,
+                        "domain": STRING,
                         "surface": "mount" | "image" | "nix" | "reapi"
                                  | "oci" | "actions",
                         "endpoint": STRING,
@@ -131,20 +134,76 @@ input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
                         "retention": N | null}, ...],
          "stagingAge": N,
          "timing": {"window": N, "grace": N, "delay": N, "skew": N,
-                    "listLag": N}}
+                    "listLag": N},
+         "gateway": null | {"address": STRING, "tlsCert": STRING | null,
+                            "tlsKey": STRING | null, "maxPack": N},
+         "ipcDir": STRING | null}
 output: {"problems": [{"problem": CODE, "about": [STRING, ...]}, ...]}
+     or {"error": "unknownKey", "key": STRING}
 ```
 
 The input is a `Terrane.Config` with the field names of the structure, which
 are also the keys of the TOML file. The answer is `Terrane.Config.problems`
 in order, each as `Problem.code`; an empty list is a valid configuration.
-`retention`, `stagingAge`, and `timing` may be left out and then have the
-structure's defaults: no retention, one hour, and
-`Collect.Timing.standard`. Any other field that is missing, or a field of
-the wrong JSON type, is an error of the command, not a problem. -/
+`domain`, `retention`, `stagingAge`, `timing`, `caches`, `gateway`, and
+`ipcDir` may be left out and then have the structure's defaults. An unknown
+key at any object level is refused with `{"error": "unknownKey", "key": ...}`.
+Any other required field that is missing, or a field of the wrong JSON type,
+is an error of the command, not a problem. -/
+
+/-- Finds the first key in a JSON object that is not in `allowed`. -/
+def firstUnknownKey (allowed : List String) (j : Json) : Except String (Option String) := do
+  let entries := (← j.getObj?).toList
+  return (entries.find? fun (k, _) => !allowed.contains k).map Prod.fst
+
+/-- Throws when a JSON object carries any key outside `allowed`. -/
+def checkKnownKeys (allowed : List String) (j : Json) : Except String Unit := do
+  if let some key ← firstUnknownKey allowed j then
+    throw s!"unknown key: {key}"
+
+/-- Allowed keys at each configuration object level. -/
+def configAllowedKeys : List String :=
+  ["tiers", "issuers", "cache", "caches", "exposures", "stagingAge", "timing", "gateway", "ipcDir"]
+
+def tierAllowedKeys : List String := ["kind", "location", "home"]
+def cacheAllowedKeys : List String := ["directory", "limit", "grace"]
+def domainCacheAllowedKeys : List String := ["domain", "directory", "projectId", "limit", "grace"]
+def exposureAllowedKeys : List String :=
+  ["view", "domain", "surface", "endpoint", "reader", "writer", "tokenFile", "retention"]
+def timingAllowedKeys : List String := ["window", "grace", "delay", "skew", "listLag"]
+def gatewayAllowedKeys : List String := ["address", "tlsCert", "tlsKey", "maxPack"]
+
+/-- Finds the first unknown key in a JSON object or any of its known nested
+configuration tables. -/
+def unknownConfigKey (j : Json) : Except String (Option String) := do
+  if let some key ← firstUnknownKey configAllowedKeys j then return some key
+  if let .ok tiers := j.getObjValAs? (List Json) "tiers" then
+    for tier in tiers do
+      if let some key ← firstUnknownKey tierAllowedKeys tier then return some key
+  if let .ok cache := j.getObjVal? "cache" then
+    if cache != .null then
+      if let some key ← firstUnknownKey cacheAllowedKeys cache then return some key
+  if let .ok caches := j.getObjValAs? (List Json) "caches" then
+    for item in caches do
+      if let some key ← firstUnknownKey domainCacheAllowedKeys item then return some key
+  if let .ok exposures := j.getObjValAs? (List Json) "exposures" then
+    for exposure in exposures do
+      if let some key ← firstUnknownKey exposureAllowedKeys exposure then return some key
+  if let .ok timing := j.getObjVal? "timing" then
+    if timing != .null then
+      if let some key ← firstUnknownKey timingAllowedKeys timing then return some key
+  if let .ok gateway := j.getObjVal? "gateway" then
+    if gateway != .null then
+      if let some key ← firstUnknownKey gatewayAllowedKeys gateway then return some key
+  return none
+
+/-- Reads a disclosure domain from a JSON string (`"public"` or private name). -/
+def configDomainFromJson (name : String) : Domains.Domain :=
+  if name = "public" then .public else .private (Reference.Tree.utf8 name)
 
 /-- Reads one tier. -/
 def tierFromJson (j : Json) : Except String Config.Tier := do
+  checkKnownKeys tierAllowedKeys j
   let kind ← match ← j.getObjValAs? String "kind" with
     | "directory" => pure Config.StoreKind.directory
     | "shared" => pure .shared
@@ -153,8 +212,37 @@ def tierFromJson (j : Json) : Except String Config.Tier := do
     | other => throw s!"unknown store kind {other}"
   return ⟨kind, (← j.getObjValAs? String "location").toList, ← j.getObjValAs? Bool "home"⟩
 
+/-- Reads one per-domain cache. -/
+def domainCacheFromJson (j : Json) : Except String Config.DomainCache := do
+  checkKnownKeys domainCacheAllowedKeys j
+  return {
+    domain := configDomainFromJson (← j.getObjValAs? String "domain")
+    directory := (← j.getObjValAs? String "directory").toList
+    projectId := ← j.getObjValAs? Nat "projectId"
+    limit := ← j.getObjValAs? Nat "limit"
+    grace := ← j.getObjValAs? Nat "grace"
+  }
+
+/-- Reads the optional gateway listener block. -/
+def gatewayFromJson (j : Json) : Except String Config.GatewayListen := do
+  checkKnownKeys gatewayAllowedKeys j
+  let optPath (field : String) : Except String (Option Cli.Text) :=
+    match j.getObjVal? field with
+    | .ok .null | .error _ => pure none
+    | .ok v => return some (← v.getStr?).toList
+  let maxPack ← match j.getObjVal? "maxPack" with
+    | .error _ => pure 134217728
+    | .ok v => v.getNat?
+  return {
+    address := (← j.getObjValAs? String "address").toList
+    tlsCert := ← optPath "tlsCert"
+    tlsKey := ← optPath "tlsKey"
+    maxPack
+  }
+
 /-- Reads one exposure. -/
 def exposureFromJson (j : Json) : Except String Config.Exposure := do
+  checkKnownKeys exposureAllowedKeys j
   let surface ← match ← j.getObjValAs? String "surface" with
     | "mount" => pure Config.SurfaceKind.mount
     | "image" => pure .image
@@ -172,6 +260,9 @@ def exposureFromJson (j : Json) : Except String Config.Exposure := do
     | .str "manual" => pure (some Surface.WriterMode.manual)
     | .str "onFsync" => pure (some .onFsync)
     | other => throw s!"unknown writer mode {other}"
+  let domain ← match j.getObjVal? "domain" with
+    | .ok .null | .error _ => pure Domains.Domain.public
+    | .ok v => pure (configDomainFromJson (← v.getStr?))
   return {
     view := (← j.getObjValAs? String "view").toList
     surface
@@ -182,10 +273,12 @@ def exposureFromJson (j : Json) : Except String Config.Exposure := do
     retention := ← match j.getObjVal? "retention" with
       | .ok .null | .error _ => pure none
       | .ok age => some <$> age.getNat?
+    domain
   }
 
-/-- Reads a configuration. -/
+/-- Reads a configuration, rejecting any unknown key at any object level. -/
 def configFromJson (j : Json) : Except String Terrane.Config := do
+  checkKnownKeys configAllowedKeys j
   let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM tierFromJson
   let issuers ← (← j.getObjValAs? (List String) "issuers").mapM fun digits =>
     match Ident.hexDecode (Reference.Tree.utf8 digits) with
@@ -194,12 +287,17 @@ def configFromJson (j : Json) : Except String Terrane.Config := do
   let cache ← match ← j.getObjVal? "cache" with
     | .null => pure none
     | cache => do
+      checkKnownKeys cacheAllowedKeys cache
       pure (some (Config.Cache.mk (← cache.getObjValAs? String "directory").toList
         (← cache.getObjValAs? Nat "limit") (← cache.getObjValAs? Nat "grace")))
+  let caches ← match j.getObjVal? "caches" with
+    | .error _ | .ok .null => pure []
+    | .ok arr => (← arr.getArr?).toList.mapM domainCacheFromJson
   let exposures ← (← j.getObjValAs? (List Json) "exposures").mapM exposureFromJson
   let timing ← match j.getObjVal? "timing" with
     | .error _ => pure Collect.Timing.standard
     | .ok timing => do
+      checkKnownKeys timingAllowedKeys timing
       pure {
         window := ← timing.getObjValAs? Nat "window"
         grace := ← timing.getObjValAs? Nat "grace"
@@ -207,13 +305,22 @@ def configFromJson (j : Json) : Except String Terrane.Config := do
         skew := ← timing.getObjValAs? Nat "skew"
         listLag := ← timing.getObjValAs? Nat "listLag"
       }
-  let base : Terrane.Config := { tiers, issuers, cache, exposures, timing }
+  let gateway ← match j.getObjVal? "gateway" with
+    | .error _ | .ok .null => pure none
+    | .ok gw => some <$> gatewayFromJson gw
+  let ipcDir ← match j.getObjVal? "ipcDir" with
+    | .error _ | .ok .null => pure none
+    | .ok dir => pure (some (← dir.getStr?).toList)
+  let base : Terrane.Config :=
+    { tiers, issuers, cache, exposures, timing, caches, gateway, ipcDir }
   match j.getObjVal? "stagingAge" with
   | .error _ => return base
   | .ok age => return { base with stagingAge := ← age.getNat? }
 
 /-- The `config` command. -/
 def config (j : Json) : Except String Json := do
+  if let some key ← unknownConfigKey j then
+    return Json.mkObj [("error", "unknownKey"), ("key", key)]
   let config ← configFromJson j
   return Json.mkObj [("problems", Json.arr ((Config.problems config).map fun problem =>
     Json.mkObj [("problem", textToJson problem.code.1),
@@ -232,7 +339,8 @@ output: {"effects": [EFFECT, ...]}
      or {"refused": "wrongSpace" | "notFound" | "exists" | "tagFixed"
                   | "diverged", "status": N}
 
-COMMAND: {"op": "commit", "ref": REF, "new": O, "objects": [O, ...]}
+COMMAND: {"op": "init"}
+       | {"op": "commit", "ref": REF, "new": O, "objects": [O, ...]}
        | {"op": "fork", "new": REF, "source": REF}
        | {"op": "merge", "ref": REF, "theirs": O, "merged": O,
           "objects": [O, ...]}
@@ -240,9 +348,11 @@ COMMAND: {"op": "commit", "ref": REF, "new": O, "objects": [O, ...]}
           "objects": [O, ...]}
        | {"op": "tag", "name": REF, "commit": O}
        | {"op": "delete", "ref": REF}
+       | {"op": "fence", "ref": REF}
        | {"op": "retain", "ref": REF, "new": O, "objects": [O, ...]}
        | {"op": "push", "ref": REF} | {"op": "pull", "ref": REF}
-EFFECT:  {"do": "prepare", "objects": [O, ...]}
+EFFECT:  {"do": "probe" | "createStore", "site": SITE}
+       | {"do": "prepare", "objects": [O, ...]}
        | {"do": "readRef", "site": SITE, "ref": REF}
        | {"do": "fetch" | "has", "site": SITE, "objects": [O, ...]}
        | {"do": "sign", "commit": O}
@@ -276,7 +386,8 @@ The collector's cycle, `Terrane.Procedure.cycle`, with the constants of
 
 ```text
 input:  {"command": {"op": "restore", "uuid": HEX, "tag": N,
-                     "tombstones": [{"domain": STRING, "pack": D}, ...]}}
+                     "tombstones": [{"domain": STRING, "pack": D,
+                                     "nonce": HEX}, ...]}}
 output: {"requests": [{"request": "swap", "key": NAME, "tag": N,
                        "value": HEX}
                     | {"request": "delete", "key": NAME}, ...]}
@@ -284,8 +395,9 @@ output: {"requests": [{"request": "swap", "key": NAME, "tag": N,
 
 The requests of `terrane restore`, `Terrane.Procedure.restore`: `uuid` is
 the fresh store UUID, `tag` the entity tag of `STORE` as read, and
-`tombstones` every tombstone listed. A domain is `public` or a private
-domain's name. Each key is written by `Format.Keys.render`. -/
+`tombstones` every tombstone listed (with its 16-byte upload `nonce`). A
+domain is `public` or a private domain's name. Each key is written by
+`Format.Keys.render`. -/
 
 /-- An optional object as JSON. -/
 def optionToJson : Option String → Json
@@ -299,6 +411,8 @@ def siteToJson : Procedure.Site → Json
 
 /-- An effect as JSON. -/
 def effectToJson : Procedure.Effect String → Json
+  | .probe site => Json.mkObj [("do", "probe"), ("site", siteToJson site)]
+  | .createStore site => Json.mkObj [("do", "createStore"), ("site", siteToJson site)]
   | .prepare objects => Json.mkObj [("do", "prepare"), ("objects", toJson objects)]
   | .readRef site ref =>
     Json.mkObj [("do", "readRef"), ("site", siteToJson site), ("ref", refToJson ref)]
@@ -335,12 +449,14 @@ def commandFromJson (j : Json) : Except String (Procedure.Command String) := do
   let object (field : String) : Except String String := j.getObjValAs? String field
   let objects : Except String (List String) := j.getObjValAs? (List String) "objects"
   match ← j.getObjValAs? String "op" with
+  | "init" => return .init
   | "commit" => return .commit (← ref "ref") (← object "new") (← objects)
   | "fork" => return .fork (← ref "new") (← ref "source")
   | "merge" => return .merge (← ref "ref") (← object "theirs") (← object "merged") (← objects)
   | "fold" => return .fold (← ref "source") (← ref "target") (← object "merged") (← objects)
   | "tag" => return .tag (← ref "name") (← object "commit")
   | "delete" => return .delete (← ref "ref")
+  | "fence" => return .fence (← ref "ref")
   | "retain" => return .retain (← ref "ref") (← object "new") (← objects)
   | "push" => return .push (← ref "ref")
   | "pull" => return .pull (← ref "ref")
@@ -381,8 +497,13 @@ def procedure (j : Json) : Except String Json := do
       | none => throw "uuid is not lowercase hexadecimal"
     let tombstones ← (← command.getObjValAs? (List Json) "tombstones").mapM fun item => do
       let name ← item.getObjValAs? String "domain"
+      let nonceDigits ← item.getObjValAs? String "nonce"
+      let nonce ← match Ident.hexDecode (Reference.Tree.utf8 nonceDigits) with
+        | some bytes => pure bytes
+        | none => throw s!"nonce is not lowercase hexadecimal: {nonceDigits}"
       match Cli.domain? name.toList with
-      | some domain => pure (domain, ← Reference.Tree.digestFromJson (← item.getObjVal? "pack"))
+      | some domain =>
+        pure (domain, ← Reference.Tree.digestFromJson (← item.getObjVal? "pack"), nonce)
       | none => throw s!"not a domain: {name}"
     let requests := Procedure.restore ⟨uuid⟩ (← command.getObjValAs? Nat "tag") tombstones
     return Json.mkObj [("requests", Json.arr (requests.filterMap fun
@@ -392,6 +513,11 @@ def procedure (j : Json) : Except String Json := do
       | .delete key =>
         some (Json.mkObj [("request", "delete"), ("key", nameToJson (Format.Keys.render key))])
       | _ => none).toArray)]
+  let transport ← match j.getObjVal? "transport" with
+    | .error _ | .ok .null => pure Procedure.Transport.direct
+    | .ok (.str "direct") => pure .direct
+    | .ok (.str "gateway") => pure .gateway
+    | .ok other => throw s!"unknown transport {other}"
   let graph ← (← listField j "graph").mapM fun item => do
     return (← item.getObjValAs? String "object",
       ← item.getObjValAs? (List String) "refs", ← item.getObjValAs? Bool "data")
@@ -403,7 +529,9 @@ def procedure (j : Json) : Except String Json := do
     (fun object => present.contains object) (fun object => remotePresent.contains object)
     (fun object => ((graph.lookup object).map (·.2)).getD false)
   match Procedure.procedure world (← commandFromJson command) with
-  | .ok effects => return Json.mkObj [("effects", Json.arr (effects.map effectToJson).toArray)]
+  | .ok effects =>
+    let adapted := Procedure.forTransport transport effects
+    return Json.mkObj [("effects", Json.arr (adapted.map effectToJson).toArray)]
   | .error refusal =>
     return Json.mkObj [("refused", refusalName refusal), ("status", refusal.failure.status)]
 
@@ -426,13 +554,14 @@ FOUND: {"type": "file", "mode": MODE, "size": N,
      | {"type": "symlink", "target": NAME}
      | {"type": "dir", "entries": [{"name": NAME, "node": FOUND}, ...]}
      | {"type": "other"}
-MODE:  a string of octal digits, such as "0444"
+MODE:  a string of octal digits, such as "0644"
 ```
 
 The first form is `Terrane.Checkout.checkout`: the operations in order,
 paths relative to the target directory. The second is
-`Terrane.Checkout.ingest` of a directory as `lstat` shows it: the tree, or
-the path of the first entry that cannot be stored. -/
+`Terrane.Checkout.ingestRoot` of a directory as `lstat` shows it: the tree, or
+the path of the first entry that cannot be stored (and `[]` if the root is
+not a directory). -/
 
 /-- A mode as a string of four octal digits. -/
 def modeToJson (mode : Nat) : Json :=
@@ -473,7 +602,7 @@ partial def foundFromJson (j : Json) : Except String Checkout.Found := do
 /-- The `checkout` command. -/
 def checkout (j : Json) : Except String Json := do
   if let .ok found := j.getObjVal? "found" then
-    match Checkout.ingest [] (← foundFromJson found) with
+    match Checkout.ingestRoot (← foundFromJson found) with
     | .ok tree => return Json.mkObj [("tree", nodeToJson tree)]
     | .error path => return Json.mkObj [("refused", pathToJson path)]
   let tree ← nodeFromJson (← j.getObjVal? "tree")

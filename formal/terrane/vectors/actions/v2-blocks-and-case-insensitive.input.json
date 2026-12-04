@@ -1,0 +1,98 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "added": [],
+ "requests": [
+  {
+   "call": "save",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "bad,comma-key",
+   "blocks": [
+    {
+     "id": "b1",
+     "bytes": "x"
+    }
+   ],
+   "blockList": [
+    "b1"
+   ],
+   "time": 1
+  },
+  {
+   "call": "save",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "Missing-Block",
+   "blocks": [
+    {
+     "id": "b1",
+     "bytes": "a"
+    }
+   ],
+   "blockList": [
+    "b1",
+    "b2"
+   ],
+   "time": 2
+  },
+  {
+   "call": "save",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "Linux-Cargo-ABC",
+   "blocks": [
+    {
+     "id": "b3",
+     "bytes": "-three"
+    },
+    {
+     "id": "b2",
+     "bytes": "-STALE"
+    },
+    {
+     "id": "b1",
+     "bytes": "one"
+    },
+    {
+     "id": "b2",
+     "bytes": "-two"
+    }
+   ],
+   "blockList": [
+    "b1",
+    "b2",
+    "b3"
+   ],
+   "time": 10
+  },
+  {
+   "call": "save",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-cargo-abc",
+   "blocks": [
+    {
+     "id": "b1",
+     "bytes": "dup"
+    }
+   ],
+   "blockList": [
+    "b1"
+   ],
+   "time": 11
+  },
+  {
+   "call": "lookup",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "LINUX-CARGO-ABC",
+   "restoreKeys": []
+  },
+  {
+   "call": "lookup",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "miss",
+   "restoreKeys": [
+    "LINUX-CARGO-"
+   ]
+  }
+ ]
+}

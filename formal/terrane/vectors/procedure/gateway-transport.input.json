@@ -1,0 +1,67 @@
+{
+ "transport": "gateway",
+ "command": {
+  "op": "commit",
+  "ref": "heads/main",
+  "new": "c2",
+  "objects": [
+   "c2",
+   "t2",
+   "f1",
+   "f2"
+  ]
+ },
+ "refs": [
+  {
+   "name": "heads/main",
+   "head": "c1"
+  }
+ ],
+ "present": [
+  "c1",
+  "t1",
+  "f1"
+ ],
+ "graph": [
+  {
+   "object": "c1",
+   "refs": [
+    "t1"
+   ],
+   "data": false
+  },
+  {
+   "object": "t1",
+   "refs": [
+    "f1"
+   ],
+   "data": false
+  },
+  {
+   "object": "f1",
+   "refs": [],
+   "data": true
+  },
+  {
+   "object": "c2",
+   "refs": [
+    "c1",
+    "t2"
+   ],
+   "data": false
+  },
+  {
+   "object": "t2",
+   "refs": [
+    "f1",
+    "f2"
+   ],
+   "data": false
+  },
+  {
+   "object": "f2",
+   "refs": [],
+   "data": true
+  }
+ ]
+}

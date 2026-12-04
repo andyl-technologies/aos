@@ -2,22 +2,26 @@
   "limit": 40,
   "grace": 5,
   "now": 3,
+  "verify": "full",
   "staging": [
     4,
     9
+  ],
+  "pending": [
+    "stale-del"
   ],
   "sealed": [
     {
       "id": "good",
       "content": "good",
       "verity": true,
-      "mode": "400"
+      "mode": "440"
     },
     {
       "id": "noverity",
       "content": "noverity",
       "verity": false,
-      "mode": "400"
+      "mode": "440"
     },
     {
       "id": "writable",
@@ -29,7 +33,7 @@
       "id": "torn",
       "content": "to",
       "verity": true,
-      "mode": "400"
+      "mode": "440"
     }
   ],
   "entries": [
@@ -49,14 +53,16 @@
       "place": "pending"
     },
     {
-      "key": "ddd",
-      "body": "dXd",
-      "place": "quarantined"
-    },
-    {
       "key": "eee",
       "body": "eee",
       "place": "resident"
+    }
+  ],
+  "quarantined": [
+    {
+      "id": 0,
+      "key": "ddd",
+      "size": 3
     }
   ],
   "leases": [

@@ -1,0 +1,55 @@
+{
+  "commits": [
+    {
+      "id": "t1",
+      "signer": "alice",
+      "parents": []
+    },
+    {
+      "id": "t2",
+      "signer": "alice",
+      "parents": [
+        "t1"
+      ]
+    },
+    {
+      "id": "u",
+      "signer": "mallory",
+      "parents": [
+        "t2",
+        "t1"
+      ]
+    }
+  ],
+  "refs": [
+    {
+      "name": "heads/main",
+      "commit": "t2"
+    }
+  ],
+  "head": "u",
+  "selector": {
+    "kind": "acceptedBy",
+    "keys": [
+      "alice"
+    ],
+    "baseline": "heads/main"
+  },
+  "entries": [
+    {
+      "name": "README",
+      "introducedBy": "t1"
+    },
+    {
+      "name": "safe",
+      "introducedBy": "t2"
+    },
+    {
+      "name": "vuln",
+      "introducedBy": "t1",
+      "carriedBy": [
+        "u"
+      ]
+    }
+  ]
+}

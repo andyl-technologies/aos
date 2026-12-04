@@ -24,7 +24,9 @@ queues and carries one access bit:
   bit clear is a victim.
 * A pinned or in-grace entry is never a victim. At a head it is moved to the
   tail of its own queue unchanged, so it neither blocks the scan nor is
-  promoted for being pinned.
+  promoted for being pinned. When every entry in the preferred queue is
+  pinned, `scan` falls back to scanning the other queue so a fully-pinned
+  queue can never starve eviction (`scan_falls_back`).
 
 Most entries are read once. They pass through the small probation queue and
 leave without ever displacing an entry of main, which is why this policy
@@ -52,8 +54,12 @@ request whatever the queues hold; a plan that could not free enough says so
 * `scan_sets_no_bit`: scanning sets no access bit, so the bit that promotes
   an entry was set by a read after its insertion.
 * `plan_keys`, `plan_distinct`: a plan invents no key and names none twice.
-* `planPreferring_spec`: the preferring plan takes covered entries first,
-  spares pinned ones, and frees what it says.
+* `scan_falls_back`: whenever either queue holds an unpinned entry and the scan
+  limit is large enough, eviction falls back across a fully-pinned preferred
+  queue and finds a victim.
+* `planPreferring_spec`, `planPreferring_examined`: the preferring plan takes
+  covered entries first, spares pinned ones, frees what it says, and accounts
+  for every examined entry within `limit`.
 * `plan_evictable`: run with the cache's own pins over queues that describe
   the cache, every victim is a distinct, resident, unpinned entry, so
   `Cache.apply (.retire ...)` accepts each.
@@ -139,10 +145,24 @@ def Outcome.victims : Outcome κ → List (Item κ)
   | .evicted item => [item]
   | _ => []
 
-/-- Whether the next entry examined is the probation head: probation is over
-its target, or main has nothing to examine. -/
+/-- Whether a list of items contains at least one unpinned entry. -/
+def hasUnpinned (pinned : κ → Bool) (items : List (Item κ)) : Bool :=
+  items.any fun i => !pinned i.key
+
+/-- Whether the next entry examined is the probation head when both queues
+have unpinned entries: probation is over its target, or main is empty. -/
 def Queues.fromProbation (q : Queues κ) : Bool :=
   decide (q.probationTarget < Evict.bytes q.probation) || q.main.isEmpty
+
+/-- Whether `scan` examines probation rather than main: uses `fromProbation`
+when the preferred queue has an unpinned entry, and falls back to the other
+queue whenever every entry in the preferred queue is pinned so a fully-pinned
+queue cannot spin until `scanLimit` runs out. -/
+def Queues.pickProbation (pinned : κ → Bool) (q : Queues κ) : Bool :=
+  if q.fromProbation then
+    hasUnpinned pinned q.probation || q.main.isEmpty
+  else
+    !hasUnpinned pinned q.main && !q.probation.isEmpty
 
 /-- Examines the probation head. -/
 def scanProbation (pinned : κ → Bool) (q : Queues κ) : Option (Outcome κ × Queues κ) :=
@@ -165,13 +185,14 @@ def scanMain (pinned : κ → Bool) (q : Queues κ) : Option (Outcome κ × Queu
       some (.kept i, { q with main := rest ++ [{ i with accessed := false }] })
     else some (.evicted i, { q with main := rest })
 
-/-- Examines one entry: the probation head when `fromProbation` says so and
-probation has one, else the main head, else the probation head. `none` when
-both queues are empty. -/
+/-- Examines one entry: chooses probation or main according to `pickProbation`
+(falling back to the other queue when the preferred queue is empty or every
+entry in it is pinned). `none` when both queues are empty. -/
 def scan (pinned : κ → Bool) (q : Queues κ) : Option (Outcome κ × Queues κ) :=
-  if q.fromProbation then
+  if q.pickProbation pinned then
     (scanProbation pinned q).or (scanMain pinned q)
-  else scanMain pinned q
+  else
+    (scanMain pinned q).or (scanProbation pinned q)
 
 /-- What the policy tells the cache to do. -/
 structure Plan (κ : Type) where
@@ -287,7 +308,352 @@ theorem scan_spec {pinned : κ → Bool} {q q' : Queues κ} {outcome : Outcome �
     | none =>
       simp only [probation, Option.none_or] at h
       exact scanMain_spec h
-  · exact scanMain_spec h
+  · cases main : scanMain pinned q with
+    | some r =>
+      simp only [main, Option.some_or, Option.some.injEq] at h
+      exact scanMain_spec (h ▸ main)
+    | none =>
+      simp only [main, Option.none_or] at h
+      exact scanProbation_spec h
+
+/-! ## Fallback across a fully-pinned queue -/
+
+/-- Number of leading pinned entries before the first unpinned entry. -/
+def leadPinned (pinned : κ → Bool) : List (Item κ) → Nat
+  | [] => 0
+  | i :: rest => if pinned i.key then 1 + leadPinned pinned rest else 0
+
+/-- Number of unpinned entries with their access bit set. -/
+def unpinnedAccessed (pinned : κ → Bool) : List (Item κ) → Nat
+  | [] => 0
+  | i :: rest => (if !pinned i.key && i.accessed then 1 else 0) + unpinnedAccessed pinned rest
+
+/-- Progress measure bounding how many non-evicting `scan` steps can occur
+before an unpinned entry is evicted. -/
+def scanMeasure (pinned : κ → Bool) (q : Queues κ) : Nat :=
+  let total := q.probation.length + q.main.length
+  let activeLead :=
+    if q.pickProbation pinned then leadPinned pinned q.probation
+    else leadPinned pinned q.main
+  (q.probation.length + unpinnedAccessed pinned q.main) * (total + 1) + activeLead
+
+theorem leadPinned_le_length (pinned : κ → Bool) :
+    ∀ items : List (Item κ), leadPinned pinned items ≤ items.length
+  | [] => Nat.le_refl 0
+  | i :: rest => by
+    have ih := leadPinned_le_length pinned rest
+    simp only [leadPinned, List.length_cons]
+    split <;> omega
+
+theorem leadPinned_append_pinned (pinned : κ → Bool) (i : Item κ) :
+    ∀ rest : List (Item κ), hasUnpinned pinned rest = true →
+      leadPinned pinned (rest ++ [i]) = leadPinned pinned rest
+  | [], h => by simp [hasUnpinned] at h
+  | x :: xs, h => by
+    simp only [List.cons_append, leadPinned]
+    cases pin : pinned x.key with
+    | false => rfl
+    | true =>
+      have inTail : hasUnpinned pinned xs = true := by
+        simpa [hasUnpinned, pin] using h
+      simp [leadPinned_append_pinned pinned i xs inTail]
+
+theorem unpinnedAccessed_le_length (pinned : κ → Bool) :
+    ∀ items : List (Item κ), unpinnedAccessed pinned items ≤ items.length
+  | [] => Nat.le_refl 0
+  | i :: rest => by
+    have ih := unpinnedAccessed_le_length pinned rest
+    simp only [unpinnedAccessed, List.length_cons]
+    split <;> omega
+
+theorem unpinnedAccessed_append (pinned : κ → Bool) (a b : List (Item κ)) :
+    unpinnedAccessed pinned (a ++ b) = unpinnedAccessed pinned a + unpinnedAccessed pinned b := by
+  induction a with
+  | nil => simp [unpinnedAccessed]
+  | cons i rest ih =>
+    simp only [List.cons_append, unpinnedAccessed, ih]
+    omega
+
+theorem hasUnpinned_append (pinned : κ → Bool) (a b : List (Item κ)) :
+    hasUnpinned pinned (a ++ b) = (hasUnpinned pinned a || hasUnpinned pinned b) := by
+  simp [hasUnpinned, List.any_append]
+
+theorem scanMeasure_lt_bound (pinned : κ → Bool) (q : Queues κ) :
+    scanMeasure pinned q <
+      (q.probation.length + q.main.length + 1) * (q.probation.length + q.main.length + 1) := by
+  have hacc := unpinnedAccessed_le_length pinned q.main
+  have hlead : (if q.pickProbation pinned then leadPinned pinned q.probation
+      else leadPinned pinned q.main) ≤ q.probation.length + q.main.length := by
+    split
+    · exact Nat.le_trans (leadPinned_le_length pinned q.probation) (Nat.le_add_right _ _)
+    · exact Nat.le_trans (leadPinned_le_length pinned q.main) (Nat.le_add_left _ _)
+  unfold scanMeasure
+  dsimp only
+  have hmul : (q.probation.length + unpinnedAccessed pinned q.main) *
+      (q.probation.length + q.main.length + 1) ≤
+      (q.probation.length + q.main.length) * (q.probation.length + q.main.length + 1) :=
+    Nat.mul_le_mul_right _ (by omega)
+  have hsq : (q.probation.length + q.main.length) * (q.probation.length + q.main.length + 1) +
+      (q.probation.length + q.main.length + 1) =
+      (q.probation.length + q.main.length + 1) * (q.probation.length + q.main.length + 1) := by
+    rw [Nat.succ_mul]
+  omega
+
+/-- When probation is preferred but every entry in it is pinned and main is
+non-empty, `scan` falls back to examining main. -/
+theorem scan_falls_back_probation {pinned : κ → Bool} {q : Queues κ}
+    (pref : q.fromProbation = true) (allPinned : hasUnpinned pinned q.probation = false)
+    (nonEmpty : q.main ≠ []) : scan pinned q = scanMain pinned q := by
+  cases hm : q.main with
+  | nil => exact absurd hm nonEmpty
+  | cons m ms =>
+    simp only [scan, Queues.pickProbation, pref, allPinned, hm, List.isEmpty_cons, Bool.or_self,
+      Bool.false_eq_true, ↓reduceIte, scanMain]
+    split <;> try split
+    all_goals rfl
+
+/-- When main is preferred but every entry in it is pinned and probation is
+non-empty, `scan` falls back to examining probation. -/
+theorem scan_falls_back_main {pinned : κ → Bool} {q : Queues κ}
+    (pref : q.fromProbation = false) (allPinned : hasUnpinned pinned q.main = false)
+    (nonEmpty : q.probation ≠ []) : scan pinned q = scanProbation pinned q := by
+  cases hp : q.probation with
+  | nil => exact absurd hp nonEmpty
+  | cons p ps =>
+    simp only [scan, Queues.pickProbation, pref, allPinned, hp, List.isEmpty_cons, Bool.not_false,
+      Bool.and_self, Bool.false_eq_true, ↓reduceIte, scanProbation]
+    split <;> try split
+    all_goals rfl
+
+/-- Every scan step on queues holding at least one unpinned entry either
+evicts a victim or strictly decreases `scanMeasure` while keeping an unpinned
+entry present. -/
+theorem scan_progress {pinned : κ → Bool} {q : Queues κ}
+    (anyUnpinned : hasUnpinned pinned (q.probation ++ q.main) = true) :
+    ∃ outcome q', scan pinned q = some (outcome, q') ∧
+      (outcome.victims ≠ [] ∨
+        (hasUnpinned pinned (q'.probation ++ q'.main) = true ∧
+          scanMeasure pinned q' < scanMeasure pinned q)) := by
+  rw [hasUnpinned_append, Bool.or_eq_true] at anyUnpinned
+  cases pick : q.pickProbation pinned with
+  | true =>
+    have hprob : hasUnpinned pinned q.probation = true := by
+      unfold Queues.pickProbation at pick
+      split at pick
+      · cases h : hasUnpinned pinned q.probation with
+        | true => rfl
+        | false =>
+          simp only [h, Bool.false_or] at pick
+          have hme : q.main = [] := List.isEmpty_iff.mp pick
+          rcases anyUnpinned with hp | hm
+          · rw [h] at hp; cases hp
+          · simp [hme, hasUnpinned] at hm
+      · simp only [Bool.and_eq_true, Bool.not_eq_true'] at pick
+        rcases anyUnpinned with hp | hm
+        · exact hp
+        · rw [pick.1] at hm; cases hm
+    cases hp : q.probation with
+    | nil => simp [hp, hasUnpinned] at hprob
+    | cons i rest =>
+      cases pin : pinned i.key with
+      | true =>
+        have hrest : hasUnpinned pinned rest = true := by
+          simpa [hp, hasUnpinned, pin] using hprob
+        let q' : Queues κ := { q with probation := rest ++ [i] }
+        refine ⟨.kept i, q', ?_, .inr ⟨?_, ?_⟩⟩
+        · simp [scan, pick, scanProbation, hp, pin, q']
+        · rw [hasUnpinned_append, Bool.or_eq_true]
+          exact .inl (by simp [q', hasUnpinned_append, hrest])
+        · have hbytes : bytes (rest ++ [i]) = bytes (i :: rest) := by
+            simp [bytes_append, bytes]; omega
+          have hfrom : q'.fromProbation = q.fromProbation := by
+            simp [Queues.fromProbation, Queues.probationTarget, q', hp, hbytes]
+          have hhas : hasUnpinned pinned q'.probation = true := by
+            simp [q', hasUnpinned_append, hrest]
+          have hne : (rest ++ [i]).isEmpty = false := by cases rest <;> rfl
+          have hpick' : q'.pickProbation pinned = true := by
+            unfold Queues.pickProbation at pick ⊢
+            rw [hfrom]
+            cases hf : q.fromProbation with
+            | true => simp [hhas]
+            | false =>
+              simp only [hf, Bool.false_eq_true, ↓reduceIte, hp, List.isEmpty_cons, Bool.not_false,
+                Bool.and_true] at pick
+              simp [q', hne, pick]
+          have hlen : (rest ++ [i]).length = (i :: rest).length := by simp
+          have hlead : leadPinned pinned (rest ++ [i]) = leadPinned pinned rest :=
+            leadPinned_append_pinned pinned i rest hrest
+          unfold scanMeasure
+          rw [pick, hpick']
+          dsimp only [q']
+          rw [hp, hlen, hlead]
+          simp only [↓reduceIte, leadPinned, pin]
+          omega
+      | false =>
+        cases acc : i.accessed with
+        | false =>
+          refine ⟨.evicted i, { q with probation := rest }, ?_, .inl (by simp [Outcome.victims])⟩
+          simp [scan, pick, scanProbation, hp, pin, acc]
+        | true =>
+          let q' : Queues κ :=
+            { q with probation := rest, main := q.main ++ [{ i with accessed := false }] }
+          refine ⟨.promoted i, q', ?_, .inr ⟨?_, ?_⟩⟩
+          · simp [scan, pick, scanProbation, hp, pin, acc, q']
+          · rw [hasUnpinned_append, Bool.or_eq_true]
+            exact .inr (by simp [q', hasUnpinned, pin])
+          · have hacc' : unpinnedAccessed pinned q'.main = unpinnedAccessed pinned q.main := by
+              simp [q', unpinnedAccessed_append, unpinnedAccessed]
+            have htot : q'.probation.length + q'.main.length =
+                q.probation.length + q.main.length := by
+              simp [q', hp]; omega
+            have hlead' : (if q'.pickProbation pinned then leadPinned pinned q'.probation
+                else leadPinned pinned q'.main) ≤ q.probation.length + q.main.length := by
+              split
+              · have := leadPinned_le_length pinned q'.probation; omega
+              · have := leadPinned_le_length pinned q'.main; omega
+            unfold scanMeasure
+            rw [pick, hacc', htot]
+            dsimp only
+            have hplen : q'.probation.length + 1 = q.probation.length := by simp [q', hp]
+            have hsum : (q'.probation.length + unpinnedAccessed pinned q.main) + 1 =
+                q.probation.length + unpinnedAccessed pinned q.main := by omega
+            have hmul : (q'.probation.length + unpinnedAccessed pinned q.main) *
+                (q.probation.length + q.main.length + 1) +
+                (q.probation.length + q.main.length + 1) =
+                (q.probation.length + unpinnedAccessed pinned q.main) *
+                (q.probation.length + q.main.length + 1) := by
+              rw [← hsum]
+              exact (Nat.succ_mul _ _).symm
+            omega
+  | false =>
+    have hmain : hasUnpinned pinned q.main = true := by
+      unfold Queues.pickProbation at pick
+      split at pick
+      · simp only [Bool.or_eq_false_iff] at pick
+        rcases anyUnpinned with hp | hm
+        · rw [pick.1] at hp; cases hp
+        · exact hm
+      · cases h : hasUnpinned pinned q.main with
+        | true => rfl
+        | false =>
+          simp only [h, Bool.not_false, Bool.true_and, Bool.not_eq_false'] at pick
+          have hpe : q.probation = [] := List.isEmpty_iff.mp pick
+          rcases anyUnpinned with hp | hm
+          · simp [hpe, hasUnpinned] at hp
+          · rw [h] at hm; cases hm
+    cases hm : q.main with
+    | nil => simp [hm, hasUnpinned] at hmain
+    | cons i rest =>
+      cases pin : pinned i.key with
+      | true =>
+        have hrest : hasUnpinned pinned rest = true := by
+          simpa [hm, hasUnpinned, pin] using hmain
+        let q' : Queues κ := { q with main := rest ++ [i] }
+        refine ⟨.kept i, q', ?_, .inr ⟨?_, ?_⟩⟩
+        · simp [scan, pick, scanMain, hm, pin, q']
+        · rw [hasUnpinned_append, Bool.or_eq_true]
+          exact .inr (by simp [q', hasUnpinned_append, hrest])
+        · have hne : (rest ++ [i]).isEmpty = false := by
+            cases rest <;> rfl
+          have hfrom : q'.fromProbation = q.fromProbation := by
+            simp only [Queues.fromProbation, Queues.probationTarget, q', hm, hne,
+              List.isEmpty_cons, Bool.or_false]
+            rfl
+          have hhas : hasUnpinned pinned q'.main = true := by
+            simp [q', hasUnpinned_append, hrest]
+          have hpick' : q'.pickProbation pinned = false := by
+            unfold Queues.pickProbation at pick ⊢
+            rw [hfrom]
+            cases hf : q.fromProbation with
+            | true =>
+              simp only [hf, ↓reduceIte, hm, List.isEmpty_cons, Bool.or_false] at pick
+              simp [q', hne, pick]
+            | false => simp [hhas]
+          have hacc' : unpinnedAccessed pinned (rest ++ [i]) =
+              unpinnedAccessed pinned (i :: rest) := by
+            simp [unpinnedAccessed_append, unpinnedAccessed, pin]
+          have hlen : (rest ++ [i]).length = (i :: rest).length := by simp
+          have hlead : leadPinned pinned (rest ++ [i]) = leadPinned pinned rest :=
+            leadPinned_append_pinned pinned i rest hrest
+          unfold scanMeasure
+          rw [pick, hpick']
+          dsimp only [q']
+          rw [hm, hlen, hacc', hlead]
+          simp only [Bool.false_eq_true, ↓reduceIte, leadPinned, pin]
+          omega
+      | false =>
+        cases acc : i.accessed with
+        | false =>
+          refine ⟨.evicted i, { q with main := rest }, ?_, .inl (by simp [Outcome.victims])⟩
+          simp [scan, pick, scanMain, hm, pin, acc]
+        | true =>
+          let q' : Queues κ := { q with main := rest ++ [{ i with accessed := false }] }
+          refine ⟨.kept i, q', ?_, .inr ⟨?_, ?_⟩⟩
+          · simp [scan, pick, scanMain, hm, pin, acc, q']
+          · rw [hasUnpinned_append, Bool.or_eq_true]
+            exact .inr (by simp [q', hasUnpinned, pin])
+          · have hacc' : unpinnedAccessed pinned q'.main + 1 = unpinnedAccessed pinned q.main := by
+              simp [q', hm, unpinnedAccessed_append, unpinnedAccessed, pin, acc]; omega
+            have htot : q'.probation.length + q'.main.length =
+                q.probation.length + q.main.length := by
+              simp [q', hm]
+            have hlead' : (if q'.pickProbation pinned then leadPinned pinned q'.probation
+                else leadPinned pinned q'.main) ≤ q.probation.length + q.main.length := by
+              split
+              · have := leadPinned_le_length pinned q'.probation; omega
+              · have := leadPinned_le_length pinned q'.main; omega
+            unfold scanMeasure
+            rw [pick, htot]
+            dsimp only
+            have hplen : q'.probation.length = q.probation.length := rfl
+            have hsum : (q'.probation.length + unpinnedAccessed pinned q'.main) + 1 =
+                q.probation.length + unpinnedAccessed pinned q.main := by omega
+            have hmul : (q'.probation.length + unpinnedAccessed pinned q'.main) *
+                (q.probation.length + q.main.length + 1) +
+                (q.probation.length + q.main.length + 1) =
+                (q.probation.length + unpinnedAccessed pinned q.main) *
+                (q.probation.length + q.main.length + 1) := by
+              rw [← hsum]
+              exact (Nat.succ_mul _ _).symm
+            omega
+
+/-- With a budget strictly greater than `scanMeasure`, `plan` finds at least
+one victim whenever any entry in either queue is unpinned. -/
+theorem plan_finds_victim (pinned : κ → Bool) :
+    ∀ (limit : Nat) (q : Queues κ) (need : Nat), 0 < need →
+      hasUnpinned pinned (q.probation ++ q.main) = true → scanMeasure pinned q < limit →
+      (plan pinned limit q need).victims ≠ []
+  | 0, _, _, _, _, hlt => by omega
+  | limit + 1, q, need, hneed, anyUnpinned, hlt => by
+    obtain ⟨outcome, q', hscan, hstep⟩ := scan_progress anyUnpinned
+    have hne : need ≠ 0 := by omega
+    simp only [plan, hne, ↓reduceIte, hscan]
+    cases hstep with
+    | inl evicted =>
+      intro hempty
+      exact evicted (List.append_eq_nil_iff.mp hempty).1
+    | inr cont =>
+      cases hv : outcome.victims with
+      | cons v vs => simp
+      | nil =>
+        have hzero : bytes outcome.victims = 0 := by simp [hv, bytes]
+        have ih := plan_finds_victim pinned limit q' (need - bytes outcome.victims)
+          (by omega) cont.1 (by omega)
+        simpa [hv] using ih
+
+/-- If any entry in either queue is unpinned and `scanLimit` is at least
+`(q.probation.length + q.main.length + 1)^2`, `plan` falls back across any
+fully-pinned queue and finds a victim. -/
+theorem scan_falls_back {pinned : κ → Bool} {limit need : Nat} {q : Queues κ}
+    (hneed : 0 < need) (unpinned : ∃ i ∈ q.probation ++ q.main, pinned i.key = false)
+    (budget : (q.probation.length + q.main.length + 1) *
+      (q.probation.length + q.main.length + 1) ≤ limit) :
+    (plan pinned limit q need).victims ≠ [] := by
+  have has : hasUnpinned pinned (q.probation ++ q.main) = true := by
+    obtain ⟨i, mem, hpin⟩ := unpinned
+    exact List.any_eq_true.mpr ⟨i, mem, by simp [hpin]⟩
+  exact plan_finds_victim pinned limit q need hneed has
+    (Nat.lt_of_lt_of_le (scanMeasure_lt_bound pinned q) budget)
 
 /-! ## The policy's promises -/
 
@@ -461,64 +827,98 @@ nothing more: while space is plentiful both copies stay, and no invariant
 says otherwise. -/
 
 /-- Takes covered, unpinned entries from the first `window` entries of a
-queue until `need` bytes are taken. Returns the victims and what is left. -/
+queue until `need` bytes are taken. Returns the victims, what is left, and
+how many entries were examined. -/
 def coveredFirst (pinned covered : κ → Bool) :
-    (window : Nat) → List (Item κ) → (need : Nat) → List (Item κ) × List (Item κ)
-  | 0, items, _ => ([], items)
-  | _ + 1, [], _ => ([], [])
+    (window : Nat) → List (Item κ) → (need : Nat) → List (Item κ) × List (Item κ) × Nat
+  | 0, items, _ => ([], items, 0)
+  | _ + 1, [], _ => ([], [], 0)
   | window + 1, i :: rest, need =>
-    if need = 0 then ([], i :: rest)
+    if need = 0 then ([], i :: rest, 0)
     else if covered i.key && !pinned i.key then
       let r := coveredFirst pinned covered window rest (need - i.size)
-      (i :: r.1, r.2)
+      (i :: r.1, r.2.1, r.2.2 + 1)
     else
       let r := coveredFirst pinned covered window rest need
-      (r.1, i :: r.2)
+      (r.1, i :: r.2.1, r.2.2 + 1)
 
-/-- A plan that evicts covered entries before any other. -/
+/-- A plan that evicts covered entries before any other, sharing one
+`limit` examination budget across both covered passes and the ordinary scan. -/
 def planPreferring (pinned covered : κ → Bool) (limit : Nat) (q : Queues κ) (need : Nat) :
     Plan κ :=
   let a := coveredFirst pinned covered limit q.probation need
-  let b := coveredFirst pinned covered limit q.main (need - bytes a.1)
-  let p := plan pinned limit { q with probation := a.2, main := b.2 } (need - bytes a.1 - bytes b.1)
-  { p with victims := a.1 ++ b.1 ++ p.victims }
+  let b := coveredFirst pinned covered (limit - a.2.2) q.main (need - bytes a.1)
+  let p := plan pinned (limit - a.2.2 - b.2.2)
+    { q with probation := a.2.1, main := b.2.1 } (need - bytes a.1 - bytes b.1)
+  { p with
+    victims := a.1 ++ b.1 ++ p.victims
+    examined := a.2.2 + b.2.2 + p.examined }
 
-/-- What `coveredFirst` takes is covered and unpinned, and it loses no bytes. -/
+/-- What `coveredFirst` takes is covered and unpinned, it loses no bytes, and
+it examines at most `window` entries. -/
 theorem coveredFirst_spec (pinned covered : κ → Bool) :
     ∀ (window : Nat) (items : List (Item κ)) (need : Nat),
       (∀ v ∈ (coveredFirst pinned covered window items need).1,
         covered v.key = true ∧ pinned v.key = false) ∧
       bytes (coveredFirst pinned covered window items need).1 +
-        bytes (coveredFirst pinned covered window items need).2 = bytes items
-  | 0, _, _ => ⟨fun _ mem => by simp [coveredFirst] at mem, by simp [coveredFirst, bytes]⟩
-  | _ + 1, [], _ => ⟨fun _ mem => by simp [coveredFirst] at mem, by simp [coveredFirst, bytes]⟩
+        bytes (coveredFirst pinned covered window items need).2.1 = bytes items ∧
+      (coveredFirst pinned covered window items need).2.2 ≤ window
+  | 0, _, _ => ⟨fun _ mem => by simp [coveredFirst] at mem, by simp [coveredFirst, bytes],
+      Nat.le_refl 0⟩
+  | _ + 1, [], _ => ⟨fun _ mem => by simp [coveredFirst] at mem, by simp [coveredFirst, bytes],
+      Nat.zero_le _⟩
   | window + 1, i :: rest, need => by
     simp only [coveredFirst]
     split
-    · exact ⟨fun _ mem => by simp at mem, by simp [bytes]⟩
+    · exact ⟨fun _ mem => by simp at mem, by simp [bytes], Nat.zero_le _⟩
     · split
       · next take =>
         have ih := coveredFirst_spec pinned covered window rest (need - i.size)
         simp only [Bool.and_eq_true, Bool.not_eq_true'] at take
-        refine ⟨fun v mem => ?_, by simp only [bytes]; omega⟩
+        refine ⟨fun v mem => ?_, by simp only [bytes]; omega, by dsimp only; omega⟩
         cases List.mem_cons.mp mem with
         | inl head => exact head ▸ take
         | inr tail => exact ih.1 v tail
       · have ih := coveredFirst_spec pinned covered window rest need
-        exact ⟨ih.1, by simp only [bytes]; omega⟩
+        exact ⟨ih.1, by simp only [bytes]; omega, by dsimp only; omega⟩
+
+/-- A preferring plan examines at most `limit` entries across both covered
+passes and the ordinary scan. -/
+theorem planPreferring_examined (pinned covered : κ → Bool) (limit : Nat) (q : Queues κ)
+    (need : Nat) : (planPreferring pinned covered limit q need).examined ≤ limit := by
+  have ha := (coveredFirst_spec pinned covered limit q.probation need).2.2
+  have hb := (coveredFirst_spec pinned covered (limit - (coveredFirst pinned covered limit
+    q.probation need).2.2) q.main (need - bytes (coveredFirst pinned covered limit q.probation
+    need).1)).2.2
+  have hp := plan_examined pinned (limit - (coveredFirst pinned covered limit q.probation need).2.2 -
+    (coveredFirst pinned covered (limit - (coveredFirst pinned covered limit q.probation need).2.2)
+      q.main (need - bytes (coveredFirst pinned covered limit q.probation need).1)).2.2)
+    { q with
+      probation := (coveredFirst pinned covered limit q.probation need).2.1
+      main := (coveredFirst pinned covered (limit - (coveredFirst pinned covered limit q.probation
+        need).2.2) q.main (need - bytes (coveredFirst pinned covered limit q.probation
+        need).1)).2.1 }
+    (need - bytes (coveredFirst pinned covered limit q.probation need).1 -
+      bytes (coveredFirst pinned covered (limit - (coveredFirst pinned covered limit q.probation
+        need).2.2) q.main (need - bytes (coveredFirst pinned covered limit q.probation need).1)).1)
+  simp only [planPreferring]
+  omega
 
 /-- A preferring plan's victims are the covered entries taken first, followed
-by an ordinary plan's victims; none is pinned; and when it is satisfied they
-hold at least the requested bytes. -/
+by an ordinary plan's victims; none is pinned; it examines at most `limit`
+entries; and when it is satisfied they hold at least the requested bytes. -/
 theorem planPreferring_spec (pinned covered : κ → Bool) (limit : Nat) (q : Queues κ)
     (need : Nat) :
     let p := planPreferring pinned covered limit q need
     (∃ first rest, p.victims = first ++ rest ∧ ∀ v ∈ first, covered v.key = true) ∧
-      (∀ v ∈ p.victims, pinned v.key = false) ∧ (p.satisfied = true → need ≤ bytes p.victims) := by
+      (∀ v ∈ p.victims, pinned v.key = false) ∧ p.examined ≤ limit ∧
+      (p.satisfied = true → need ≤ bytes p.victims) := by
   have a := coveredFirst_spec pinned covered limit q.probation need
-  have b := coveredFirst_spec pinned covered limit q.main
-    (need - bytes (coveredFirst pinned covered limit q.probation need).1)
-  refine ⟨⟨_, _, rfl, fun v mem => ?_⟩, fun v mem => ?_, fun satisfied => ?_⟩
+  have b := coveredFirst_spec pinned covered (limit - (coveredFirst pinned covered limit
+    q.probation need).2.2) q.main (need - bytes (coveredFirst pinned covered limit q.probation
+    need).1)
+  refine ⟨⟨_, _, rfl, fun v mem => ?_⟩, fun v mem => ?_,
+    planPreferring_examined pinned covered limit q need, fun satisfied => ?_⟩
   · cases List.mem_append.mp mem with
     | inl first => exact (a.1 v first).1
     | inr second => exact (b.1 v second).1
@@ -611,9 +1011,10 @@ theorem evictOne_frees {measure : Bytes → κ} {s : State κ} {e : Entry κ} (i
       (evictOne measure s e.key).reservations = s.reservations ∧
       (evictOne measure s e.key).ledger.total + e.size = s.ledger.total := by
   have found := find_mem inv.distinct mem
-  obtain ⟨u, retired, uEntries, uLeases, uNow, uLimit, uReservations⟩ :
+  obtain ⟨u, retired, uEntries, uQuarantined, uLeases, uNow, uLimit, uReservations⟩ :
       ∃ u, apply measure s (.retire e.key) = some u ∧
         u.entries = update e.key (fun x => { x with place := .pending }) s.entries ∧
+        u.quarantined = s.quarantined ∧
         u.leases = s.leases ∧ u.now = s.now ∧ u.limit = s.limit ∧
         u.reservations = s.reservations := by
     simp [apply, found, resident, unpinned]
@@ -623,8 +1024,9 @@ theorem evictOne_frees {measure : Bytes → κ} {s : State κ} {e : Entry κ} (i
     simpa using update_mem (k := e.key) (g := fun x => { x with place := .pending }) mem
   have found' : find e.key u.entries = some { e with place := .pending } :=
     find_mem invU.distinct moved
-  obtain ⟨t, unlinked, tEntries, tLeases, tNow, tLimit, tReservations⟩ :
+  obtain ⟨t, unlinked, tEntries, tQuarantined, tLeases, tNow, tLimit, tReservations⟩ :
       ∃ t, apply measure u (.unlink e.key) = some t ∧ t.entries = remove e.key u.entries ∧
+        t.quarantined = u.quarantined ∧
         t.leases = u.leases ∧ t.now = u.now ∧ t.limit = u.limit ∧
         t.reservations = u.reservations := by
     simp [apply, found']
@@ -640,7 +1042,8 @@ theorem evictOne_frees {measure : Bytes → κ} {s : State κ} {e : Entry κ} (i
   have r := invT.resident
   have p := invT.pending
   have v := invT.reserved
-  rw [gone] at r p
+  rw [gone, tQuarantined, uQuarantined] at r
+  rw [gone] at p
   rw [tReservations, uReservations] at v
   have r₀ := inv.resident
   have p₀ := inv.pending

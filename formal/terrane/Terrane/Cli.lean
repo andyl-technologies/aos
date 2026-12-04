@@ -42,7 +42,9 @@ accepted that the table does not declare.
 * A **store URL** is `file:///abs/path` (a directory), `s3://bucket/prefix`
   or `gs://bucket/prefix` (a bucket, the prefix optional), or `https://host/`
   (a gateway).
-* A **domain** is `public` or the name of a private domain.
+* A **domain** is `public` or the name of a private domain (1 to 63 characters
+  of `a-z`, `0-9`, `.`, and `-`, satisfying `validUtf8Name`, so `.` and `..`
+  are refused).
 
 ## Global flags
 
@@ -50,6 +52,23 @@ accepted that the table does not declare.
 (default `public`), `--ref REF` the branch a command works on (default
 `heads/main`), `--token FILE` the token and its holder key, and `--json`
 asks for output as JSON.
+
+## Token bundle
+
+The file passed to `--token FILE` (and referenced by `Exposure.tokenFile`,
+written by `token issue --output` and `token attenuate --output`) is a
+canonical CBOR two-element array (`Terrane.Cbor`):
+
+```text
+bundle = [token_cbor_bytes, holder_privkey_32B]
+```
+
+where `token_cbor_bytes` is a CBOR byte string holding the canonical CBOR
+encoding of the token (`Terrane.Format.Token`) and `holder_privkey_32B` is a
+32-byte CBOR byte string holding the Ed25519 holder private seed. Token bundle
+files MUST be created with file mode `0600` (owner read/write only), and
+clients MUST refuse to read a bundle whose group or other permission bits are
+non-zero.
 
 ## Exit status
 
@@ -69,6 +88,8 @@ Theorems:
   begins with `-`.
 * `view?_subdir`, `view?_ref`: a parsed view's subdirectory has only valid
   entry names, and its ref is a valid ref name.
+* `domain?_valid`: a parsed private domain satisfies `validUtf8Name`, so `.`
+  and `..` are refused.
 * `validName_component`: a valid entry name is not empty, `.`, or `..`, and
   holds no `/`.
 * `Failure.status_injective`, `Failure.status_nonzero`: failure classes have
@@ -316,11 +337,29 @@ def storeUrl? (raw : Text) : Option StoreUrl :=
   | _, _, _, _ => none
 
 /-- Reads a disclosure domain: `public`, or the name of a private domain,
-which is 1 to 63 characters of `a-z`, `0-9`, `.`, and `-`. -/
+which is 1 to 63 characters of `a-z`, `0-9`, `.`, and `-`, and a valid UTF-8
+protocol name (`validUtf8Name`, which excludes `.` and `..`). -/
 def domain? (raw : Text) : Option Domains.Domain :=
   if raw = t!"public" then some .public
-  else if !raw.isEmpty && raw.length ≤ 63 && raw.all hostChar then some (.private (bytes raw))
+  else if raw.length ≤ 63 && raw.all hostChar && validUtf8Name (bytes raw) then
+    some (.private (bytes raw))
   else none
+
+/-- Every parsed private domain has a valid UTF-8 protocol name, so `.` and
+`..` (and empty, NUL, `/`, or control-byte names) are never accepted as
+disclosure domains. -/
+theorem domain?_valid {raw : Text} {name : Bytes}
+    (h : domain? raw = some (.private name)) : validUtf8Name name = true := by
+  unfold domain? at h
+  split at h
+  · simp at h
+  · split at h
+    · next ok =>
+      simp only [Option.some.injEq, Domains.Domain.private.injEq] at h
+      subst h
+      simp only [Bool.and_eq_true] at ok
+      exact ok.2
+    · simp at h
 
 /-- Reads a merge policy: `ours`, `theirs`, or `fail`. -/
 def policy? (raw : Text) : Option Algebra.Policy :=
@@ -482,6 +521,8 @@ def Command.allFlags (command : Command) : List Flag :=
 * `blame VIEW PATH` names the commit that introduced an entry.
 * `tag NAME [REV]` creates `tags/NAME` at a commit (default `--ref`).
 * `delete REF` deletes a branch or job ref.
+* `fence` bumps the epoch of `--ref` by one (requiring the `admin` verb) to
+  fence out writers holding tokens pinned to older epochs.
 * `push REMOTE [REF...]` and `pull REMOTE [REF...]` copy refs and their
   objects to or from another store (default `--ref`).
 * `mount VIEW DIR` mounts a view; `unmount DIR` removes the mount.
@@ -495,8 +536,8 @@ def Command.allFlags (command : Command) : List Flag :=
   no collector lease, no tombstones (`Terrane.Format.Records.restore`). It
   runs only on a store nothing else has open.
 * `job run NAME TARGET COMMAND...` runs one shard of the tree job
-  `jobs/NAME` over ref `TARGET`; `job status NAME` prints its cursors. The
-  command to run is written after `--`.
+  `jobs/NAME` over ref or pinned commit `TARGET`; `job status NAME` prints its
+  cursors. The command to run is written after `--`.
 * `status` prints the store, the domain, and the ref's record. -/
 def commands : List Command :=
   [⟨[t!"init"], [], []⟩,
@@ -511,6 +552,7 @@ def commands : List Command :=
    ⟨[t!"blame"], [arg t!"view" .view, arg t!"path" .treePath], []⟩,
    ⟨[t!"tag"], [arg t!"name" .refPath, ⟨t!"rev", .rev, .optional⟩], []⟩,
    ⟨[t!"delete"], [arg t!"name" .ref], []⟩,
+   ⟨[t!"fence"], [], []⟩,
    ⟨[t!"push"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"pull"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"mount"], [arg t!"view" .view, arg t!"dir" .path],
@@ -526,7 +568,7 @@ def commands : List Command :=
    ⟨[t!"gc"], [], [switch t!"dry-run"]⟩,
    ⟨[t!"retain"], [arg t!"cache" .cache], [one t!"age" .number, switch t!"dry-run"]⟩,
    ⟨[t!"restore"], [], []⟩,
-   ⟨[t!"job", t!"run"], [arg t!"name" .refPath, arg t!"target" .ref, ⟨t!"command", .text, .many⟩],
+   ⟨[t!"job", t!"run"], [arg t!"name" .refPath, arg t!"target" .rev, ⟨t!"command", .text, .many⟩],
       [one t!"shards" .number, one t!"shard" .number]⟩,
    ⟨[t!"job", t!"status"], [arg t!"name" .refPath], []⟩,
    ⟨[t!"status"], [], []⟩]
@@ -958,5 +1000,9 @@ example : storeUrl? t!"s3://bucket/a/b" = some (.s3 t!"bucket" t!"a/b") := by de
 example : storeUrl? t!"gs://bucket" = some (.gs t!"bucket" []) := by decide
 example : storeUrl? t!"https://store.example/" = some (.gateway t!"store.example") := by decide
 example : storeUrl? t!"http://store.example/" = none := by decide
+example : domain? t!"public" = some .public := by decide
+example : domain? t!"team.a-1" = some (.private (bytes t!"team.a-1")) := by decide
+example : domain? t!"." = none := by decide
+example : domain? t!".." = none := by decide
 
 end Terrane.Cli

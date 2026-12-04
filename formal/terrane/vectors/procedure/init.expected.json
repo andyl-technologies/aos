@@ -1,0 +1,2 @@
+{"effects":
+ [{"site": "home", "do": "probe"}, {"site": "home", "do": "createStore"}]}

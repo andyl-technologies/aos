@@ -1,0 +1,15 @@
+{
+ "tiers": [
+  {
+   "kind": "bucket",
+   "location": "s3://terrane-home/store",
+   "home": true
+  }
+ ],
+ "issuers": [
+  "0101010101010101010101010101010101010101010101010101010101010101"
+ ],
+ "cache": null,
+ "exposures": [],
+ "unexpectedField": true
+}

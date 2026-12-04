@@ -28,12 +28,42 @@ verb     uint: 0 read, 1 fork, 2 commit, 3 tag, 4 admin
 caveat   [uint 0, uint time] | [uint 1, pattern] | [uint 2, [text, ...], uint epoch]
 ```
 
-A holder key is 32 bytes and a signature is 64 bytes (Ed25519 in the
-implementation; the algorithm itself is a parameter of the model). `decode`
-accepts bytes exactly when they are the encoding of a well-formed token, so
-a token has one byte string.
+A holder key is 32 bytes and a signature is 64 bytes. Every CBOR major type 3
+text string obeys RFC 8949 UTF-8: `subject`, `method`, and `target` satisfy
+`validUtf8`, and private domain names, literal pattern segments, and ref path
+components (in epoch caveats and request preimages) satisfy `validUtf8Name`.
+`decode` accepts bytes exactly when they are the canonical encoding of a
+well-formed token (`wellFormed`), so a token has one byte string.
 
-## What is signed
+## Wire DoS bounds
+
+Before verifying signatures, gateways and verifiers enforce concrete resource
+limits (`withinLimits`):
+
+* `maxTokenBytes := 16384`: maximum encoded byte length of a token (16 KiB).
+* `maxLinks := 16`: maximum number of attenuation links in a chain.
+* `maxGrantsPerBlock := 64`: maximum number of grants in any block.
+* `maxCaveatsPerBlock := 64`: maximum number of caveats in any attenuation block.
+* `maxPatternSegments := 64`: maximum number of segments in any ref pattern.
+
+## Strict Ed25519 verification
+
+The signature algorithm is a parameter of the model, but production
+implementations MUST instantiate it with strict RFC 8032 Ed25519 verification
+(`verify_strict`):
+
+* Public keys are strictly 32 bytes (`keySize`) and signatures are strictly
+  64 bytes (`signatureSize`).
+* Small-order public key points `A` and small-order signature points `R` MUST
+  be rejected.
+* Non-canonical compressed point encodings and non-canonical scalars MUST be
+  rejected, including any signature scalar `S ≥ L` (where `L` is the Ed25519
+  subgroup order).
+
+Relaxed or cofactored Ed25519 verifiers permit malleable signatures and
+small-order collisions that violate unforgeability and request binding.
+
+## What is signed and token identifiers
 
 Every signature is made over a domain string, one zero byte, and a canonical
 CBOR value (`Message.bytes`):
@@ -46,6 +76,19 @@ terrane-request-v1        [bytes previous signature, request, text method,
                            bytes nonce]
 request                   [domain, uint 0 | [text, ...], verb]
 ```
+
+**`Token.id` double domain-prefixing.** `Authz.Token.id` hashes
+`scheme.encode (.root token.root)` under `Ident.id .token`. Because
+`Ident.id .token` prepends `"terrane-token-v1\0"` and
+`Message.root` prepends `"terrane-token-root-v1\0"`, the canonical token
+identifier is deliberately double-prefixed:
+
+```text
+Token.id = BLAKE3("terrane-token-v1\0" ++ "terrane-token-root-v1\0" ++ CBOR(root))
+```
+
+Implementations MUST reproduce both prefixes in that exact order so token
+identifiers in commits, ref logs, and audit trails match byte for byte.
 
 The previous signature chains each block to the one before it and each
 request to the token's last block. `request` is what `Authz` decides on: the
@@ -73,7 +116,7 @@ Base64url is the URL-safe alphabet without padding (`Base64`). The decoder
 refuses padding, characters outside the alphabet, and trailing bits that are
 not zero.
 
-## Freshness
+## Freshness and replay hardening
 
 The timestamp is in seconds. The gateway refuses a request whose timestamp
 is more than `skew` (300 s) from its own clock, and a nonce it has accepted
@@ -83,15 +126,31 @@ the request, so the gateway never stores a nonce for more than twice the
 skew bound. A nonce is recorded only for a request that was allowed, so a
 caller without a valid signature cannot fill the table or burn a nonce.
 
+In fixed-width implementations (such as `u64` Unix timestamps):
+
+* Compute freshness without addition overflow using
+  `now.abs_diff(timestamp) <= skew`, which is mathematically equivalent to
+  `fresh` (`fresh_iff_abs_diff`) without overflowing near `u64::MAX`.
+* Track a monotonic high-water clock `max_seen_now := max(max_seen_now, now)`
+  for `Replay` pruning and freshness checks (consistent with `Replay.Step.tick`
+  requiring `now ≤ later`): if the host wall clock steps backward (e.g., via
+  NTP adjustment), pruning with `max_seen_now` prevents prematurely evicting
+  still-valid nonces or reopening already-closed windows.
+
 ## What an implementer must do
 
 * Encode with `encode`; decode strictly and refuse wrong key and signature
-  sizes. Sign and verify over `Message.bytes`, never over the token's own
-  bytes.
+  sizes, invalid UTF-8 on text fields, and tokens exceeding `withinLimits`.
+  Verify every signature with strict RFC 8032 Ed25519 (`verify_strict`) over
+  `Message.bytes`, never over the token's own bytes.
+* Compute `Token.id` with double domain-prefixing
+  (`BLAKE3("terrane-token-v1\0" ++ "terrane-token-root-v1\0" ++ CBOR(root))`).
 * Build the `Envelope` from the request as received, before any
   normalization of the target.
-* Check freshness and the nonce with `Replay.accepts` before acting, and
-  call `Replay.record` only after `Authz.authorize` allowed the request.
+* Check freshness (`now.abs_diff(timestamp) <= skew`) and the nonce with
+  `Replay.accepts` against a monotonic high-water clock (`max_seen_now`)
+  before acting, and call `Replay.record` only after `Authz.authorize`
+  allowed the request.
 
 Theorems:
 
@@ -137,23 +196,78 @@ def collect {α : Type} (one : Value → Option α) : List Value → Option (Lis
     | some first, some others => some (first :: others)
     | _, _ => none
 
-/-- Items written with `write` are read back by a reader that inverts it. -/
+/-- Items written with `write` are read back by a reader that inverts it on
+each item in the list. -/
 theorem collect_map {α : Type} {write : α → Value} {one : Value → Option α}
-    (inverse : ∀ a, one (write a) = some a) (items : List α) :
+    {items : List α} (inverse : ∀ a ∈ items, one (write a) = some a) :
     collect one (items.map write) = some items := by
   induction items with
   | nil => rfl
-  | cons first rest ih => simp [collect, inverse, ih]
+  | cons first rest ih =>
+    simp [collect, inverse first List.mem_cons_self,
+      ih fun a mem => inverse a (List.mem_cons_of_mem _ mem)]
+
+/-- Whether a domain is valid in a token: a private domain name is a valid
+UTF-8 protocol name (`validUtf8Name`). -/
+def domainValid : Domain → Bool
+  | .public => true
+  | .private name => validUtf8Name name
+
+/-- Whether a pattern segment is valid: a literal segment is a valid UTF-8
+protocol name (`validUtf8Name`). -/
+def segmentValid : Segment → Bool
+  | .literal name => validUtf8Name name
+  | .any => true
+
+/-- Whether every literal segment of a pattern is a valid UTF-8 protocol name. -/
+def patternValid (pattern : Pattern) : Bool :=
+  pattern.segments.all segmentValid
+
+/-- Whether every component of a ref path is a valid UTF-8 protocol name. -/
+def pathValid (path : Path) : Bool :=
+  path.all validUtf8Name
+
+/-- Whether a grant's domain and pattern are valid. -/
+def grantValid (grant : Grant) : Bool :=
+  domainValid grant.domain && patternValid grant.pattern
+
+/-- Whether a caveat's pattern or ref path is valid. -/
+def caveatValid : Caveat → Bool
+  | .before _ => true
+  | .ref pattern => patternValid pattern
+  | .epoch name _ => pathValid name
+
+/-- Whether an authority block's text fields are valid: its subject is valid
+UTF-8 (`validUtf8`) and every grant is valid. -/
+def rootValid (block : RootBlock) : Bool :=
+  validUtf8 block.subject && block.grants.all grantValid
+
+/-- Whether an attenuation block's grants and caveats are valid. -/
+def blockValid (block : Block) : Bool :=
+  block.grants.all grantValid && block.caveats.all caveatValid
+
+/-- Whether a token's text fields are valid: its authority block and every
+attenuation block. -/
+def tokenValid (token : Token) : Bool :=
+  rootValid token.root && token.links.all fun link => blockValid link.block
+
+/-- Whether a request's domain and optional ref path are valid. -/
+def requestValid (request : Request) : Bool :=
+  domainValid request.domain &&
+    match request.ref with
+    | none => true
+    | some name => pathValid name
 
 /-- A domain: 0 for `public`, the name as text for a private domain. -/
 def domainValue : Domain → Value
   | .public => .uint 0
   | .private name => .text name
 
-/-- Reads a domain. -/
+/-- Reads a domain. Refuses private domain names that are not valid UTF-8
+protocol names (`validUtf8Name`). -/
 def domainOf : Value → Option Domain
   | .uint 0 => some .public
-  | .text name => some (.private name)
+  | .text name => if validUtf8Name name then some (.private name) else none
   | _ => none
 
 /-- The number of a verb. -/
@@ -178,9 +292,10 @@ def segmentValue : Segment → Value
   | .literal name => .text name
   | .any => .uint 0
 
-/-- Reads a pattern segment. -/
+/-- Reads a pattern segment. Refuses literal segments that are not valid
+UTF-8 protocol names (`validUtf8Name`). -/
 def segmentOf : Value → Option Segment
-  | .text name => some (.literal name)
+  | .text name => if validUtf8Name name then some (.literal name) else none
   | .uint 0 => some .any
   | _ => none
 
@@ -201,9 +316,10 @@ def patternOf : Value → Option Pattern
 def pathValue (path : Path) : Value :=
   .array (path.map .text)
 
-/-- Reads one text item. -/
+/-- Reads one path component. Refuses components that are not valid UTF-8
+protocol names (`validUtf8Name`). -/
 def textOf : Value → Option Bytes
-  | .text content => some content
+  | .text content => if validUtf8Name content then some content else none
   | _ => none
 
 /-- Reads a ref name. -/
@@ -241,10 +357,12 @@ def rootValue (block : RootBlock) : Value :=
   .array [.text block.subject, .array (block.grants.map grantValue), .uint block.expiry,
     .bytes block.holder]
 
-/-- Reads an authority block. -/
+/-- Reads an authority block. Refuses a subject that is not valid UTF-8. -/
 def rootOf : Value → Option RootBlock
   | .array [.text subject, .array grants, .uint expiry, .bytes holder] =>
-    (collect grantOf grants).map fun grants => ⟨subject, grants, expiry, holder⟩
+    if validUtf8 subject then
+      (collect grantOf grants).map fun grants => ⟨subject, grants, expiry, holder⟩
+    else none
   | _ => none
 
 /-- An attenuation block: grants, caveats, holder key. -/
@@ -301,84 +419,155 @@ def requestOf : Value → Option Request
     | _, _, _ => none
   | _ => none
 
-/-- A domain is read back. -/
-theorem domain_roundtrip (domain : Domain) : domainOf (domainValue domain) = some domain := by
-  cases domain <;> rfl
+/-- A valid domain is read back. -/
+theorem domain_roundtrip {domain : Domain} (valid : domainValid domain = true) :
+    domainOf (domainValue domain) = some domain := by
+  cases domain with
+  | «public» => rfl
+  | «private» name => simp [domainValue, domainOf, domainValid] at valid ⊢; exact valid
 
 /-- A verb is read back. -/
 theorem verb_roundtrip (verb : Verb) : verbOf (verbValue verb) = some verb := by
   cases verb <;> rfl
 
-/-- A segment is read back. -/
-theorem segment_roundtrip (segment : Segment) :
+/-- A valid segment is read back. -/
+theorem segment_roundtrip {segment : Segment} (valid : segmentValid segment = true) :
     segmentOf (segmentValue segment) = some segment := by
-  cases segment <;> rfl
+  cases segment with
+  | any => rfl
+  | literal name => simp [segmentValue, segmentOf, segmentValid] at valid ⊢; exact valid
 
-/-- A pattern is read back. -/
-theorem pattern_roundtrip (pattern : Pattern) :
+/-- A valid pattern is read back. -/
+theorem pattern_roundtrip {pattern : Pattern} (valid : patternValid pattern = true) :
     patternOf (patternValue pattern) = some pattern := by
   obtain ⟨segments, rest⟩ := pattern
-  cases rest <;> simp [patternValue, patternOf, collect_map segment_roundtrip]
+  simp only [patternValid, List.all_eq_true] at valid
+  have read := collect_map fun s mem => segment_roundtrip (valid s mem)
+  cases rest <;> simp [patternValue, patternOf, read]
 
-/-- A ref name is read back. -/
-theorem path_roundtrip (path : Path) : pathOf (pathValue path) = some path := by
-  have text : ∀ content : Bytes, textOf (.text content) = some content := fun _ => rfl
-  simp [pathValue, pathOf, collect_map text]
+/-- A valid ref name is read back. -/
+theorem path_roundtrip {path : Path} (valid : pathValid path = true) :
+    pathOf (pathValue path) = some path := by
+  simp only [pathValid, List.all_eq_true] at valid
+  have read : collect textOf (path.map Value.text) = some path :=
+    collect_map fun c mem => by simp [textOf, valid c mem]
+  simp [pathValue, pathOf, read]
 
-/-- A grant is read back. -/
-theorem grant_roundtrip (grant : Grant) : grantOf (grantValue grant) = some grant := by
-  simp [grantValue, grantOf, domain_roundtrip, pattern_roundtrip, collect_map verb_roundtrip]
+/-- A valid grant is read back. -/
+theorem grant_roundtrip {grant : Grant} (valid : grantValid grant = true) :
+    grantOf (grantValue grant) = some grant := by
+  simp only [grantValid, Bool.and_eq_true] at valid
+  have verbs : collect verbOf (grant.verbs.map verbValue) = some grant.verbs :=
+    collect_map fun v _ => verb_roundtrip v
+  simp [grantValue, grantOf, domain_roundtrip valid.1, pattern_roundtrip valid.2, verbs]
 
-/-- A caveat is read back. -/
-theorem caveat_roundtrip (caveat : Caveat) : caveatOf (caveatValue caveat) = some caveat := by
-  cases caveat <;> simp [caveatValue, caveatOf, pattern_roundtrip, path_roundtrip]
+/-- A valid caveat is read back. -/
+theorem caveat_roundtrip {caveat : Caveat} (valid : caveatValid caveat = true) :
+    caveatOf (caveatValue caveat) = some caveat := by
+  cases caveat with
+  | before _ => rfl
+  | ref pattern => simp [caveatValue, caveatOf, pattern_roundtrip valid]
+  | epoch name value => simp [caveatValue, caveatOf, path_roundtrip valid]
 
-/-- An authority block is read back. -/
-theorem root_roundtrip (block : RootBlock) : rootOf (rootValue block) = some block := by
-  simp [rootValue, rootOf, collect_map grant_roundtrip]
+/-- A valid authority block is read back. -/
+theorem root_roundtrip {block : RootBlock} (valid : rootValid block = true) :
+    rootOf (rootValue block) = some block := by
+  simp only [rootValid, Bool.and_eq_true, List.all_eq_true] at valid
+  have grants := collect_map fun g mem => grant_roundtrip (valid.2 g mem)
+  simp [rootValue, rootOf, valid.1, grants]
 
-/-- An attenuation block is read back. -/
-theorem block_roundtrip (block : Block) : blockOf (blockValue block) = some block := by
-  simp [blockValue, blockOf, collect_map grant_roundtrip, collect_map caveat_roundtrip]
+/-- A valid attenuation block is read back. -/
+theorem block_roundtrip {block : Block} (valid : blockValid block = true) :
+    blockOf (blockValue block) = some block := by
+  simp only [blockValid, Bool.and_eq_true, List.all_eq_true] at valid
+  have grants := collect_map fun g mem => grant_roundtrip (valid.1 g mem)
+  have caveats := collect_map fun c mem => caveat_roundtrip (valid.2 c mem)
+  simp [blockValue, blockOf, grants, caveats]
 
-/-- A signed block is read back. -/
-theorem link_roundtrip (link : Link) : linkOf (linkValue link) = some link := by
-  simp [linkValue, linkOf, block_roundtrip]
+/-- A valid signed block is read back. -/
+theorem link_roundtrip {link : Link} (valid : blockValid link.block = true) :
+    linkOf (linkValue link) = some link := by
+  simp [linkValue, linkOf, block_roundtrip valid]
 
-/-- A token is read back. -/
-theorem token_roundtrip (token : Token) : tokenOf (tokenValue token) = some token := by
-  simp [tokenValue, tokenOf, root_roundtrip, collect_map link_roundtrip]
+/-- A valid token is read back. -/
+theorem token_roundtrip {token : Token} (valid : tokenValid token = true) :
+    tokenOf (tokenValue token) = some token := by
+  simp only [tokenValid, Bool.and_eq_true, List.all_eq_true] at valid
+  have links := collect_map fun l mem => link_roundtrip (valid.2 l mem)
+  simp [tokenValue, tokenOf, root_roundtrip valid.1, links]
 
-/-- What a request asks is read back. -/
-theorem request_roundtrip (request : Request) :
+/-- What a valid request asks is read back. -/
+theorem request_roundtrip {request : Request} (valid : requestValid request = true) :
     requestOf (requestValue request) = some request := by
   obtain ⟨domain, ref, verb⟩ := request
+  simp only [requestValid, Bool.and_eq_true] at valid
   cases ref with
-  | none => simp [requestValue, requestOf, domain_roundtrip, verb_roundtrip]
+  | none => simp [requestValue, requestOf, domain_roundtrip valid.1, verb_roundtrip]
   | some name =>
-    have read := path_roundtrip name
+    have read := path_roundtrip valid.2
     simp only [requestValue, pathValue] at read ⊢
-    simp [requestOf, domain_roundtrip, verb_roundtrip, read]
+    simp [requestOf, domain_roundtrip valid.1, verb_roundtrip, read]
 
-/-! ## Token bytes -/
+/-! ## Token bytes and wire DoS bounds -/
 
-/-- The length of a public key, in bytes. -/
+/-- The length of an Ed25519 public key, in bytes. -/
 def keySize : Nat := 32
 
-/-- The length of a signature, in bytes. -/
+/-- The length of an Ed25519 signature, in bytes. -/
 def signatureSize : Nat := 64
 
-/-- Whether every holder key and every signature of a token has the size the
-signature algorithm fixes. -/
+/-- Maximum encoded byte length of a token on the wire (16 KiB). -/
+def maxTokenBytes : Nat := 16384
+
+/-- Maximum number of attenuation links in a token chain. -/
+def maxLinks : Nat := 16
+
+/-- Maximum number of grants in a single block (authority or attenuation). -/
+def maxGrantsPerBlock : Nat := 64
+
+/-- Maximum number of caveats in a single attenuation block. -/
+def maxCaveatsPerBlock : Nat := 64
+
+/-- Maximum number of segments in any ref pattern. -/
+def maxPatternSegments : Nat := 64
+
+/-- Whether a pattern respects the segment-count bound (`maxPatternSegments`). -/
+def patternWithinLimits (pattern : Pattern) : Bool :=
+  decide (pattern.segments.length ≤ maxPatternSegments)
+
+/-- Whether a caveat respects the pattern segment bound. -/
+def caveatWithinLimits : Caveat → Bool
+  | .before _ => true
+  | .ref pattern => patternWithinLimits pattern
+  | .epoch _ _ => true
+
+/-- Whether a token and its encoded byte length stay within the wire DoS
+bounds: total bytes at most `maxTokenBytes`, chain length at most `maxLinks`,
+grants per block at most `maxGrantsPerBlock`, caveats per block at most
+`maxCaveatsPerBlock`, and pattern segments at most `maxPatternSegments`. -/
+def withinLimits (token : Token) (encodedLen : Nat) : Bool :=
+  decide (encodedLen ≤ maxTokenBytes) &&
+    decide (token.links.length ≤ maxLinks) &&
+    decide (token.root.grants.length ≤ maxGrantsPerBlock) &&
+    (token.root.grants.all fun grant => patternWithinLimits grant.pattern) &&
+    (token.links.all fun link =>
+      decide (link.block.grants.length ≤ maxGrantsPerBlock) &&
+      decide (link.block.caveats.length ≤ maxCaveatsPerBlock) &&
+      (link.block.grants.all fun grant => patternWithinLimits grant.pattern) &&
+      (link.block.caveats.all caveatWithinLimits))
+
+/-- Whether every holder key and every signature of a token has the size
+Ed25519 fixes. -/
 def sized (token : Token) : Bool :=
   token.root.holder.length == keySize && token.signature.length == signatureSize &&
     token.links.all fun link =>
       link.block.holder.length == keySize && link.signature.length == signatureSize
 
-/-- Whether a token can be written: its value is well-formed CBOR and its
-keys and signatures have the right sizes. -/
+/-- Whether a token can be written: its value is well-formed CBOR, its keys
+and signatures have the right sizes, and every text field obeys RFC 8949
+UTF-8 / `validUtf8Name`. -/
 def wellFormed (token : Token) : Bool :=
-  (tokenValue token).wellFormed && sized token
+  (tokenValue token).wellFormed && sized token && tokenValid token
 
 /-- The bytes of a token. -/
 def encode (token : Token) : Bytes :=
@@ -395,10 +584,10 @@ def decode (bytes : Bytes) : Option Token :=
 /-- A well-formed token is read back from its bytes. -/
 theorem decode_encode {token : Token} (wf : wellFormed token = true) :
     decode (encode token) = some token := by
-  have valueWf : (tokenValue token).wellFormed = true := by
+  have parts : (tokenValue token).wellFormed = true ∧ tokenValid token = true := by
     simp only [wellFormed, Bool.and_eq_true] at wf
-    exact wf.1
-  simp [decode, encode, Cbor.decode_encode _ valueWf, token_roundtrip, wf]
+    exact ⟨wf.1.1, wf.2⟩
+  simp [decode, encode, Cbor.decode_encode _ parts.1, token_roundtrip parts.2, wf]
 
 /-- `decode` accepts exactly the encodings of well-formed tokens: a token has
 one byte string, and nothing else is read as a token. -/
@@ -435,6 +624,11 @@ structure Envelope where
   nonce : Bytes
   deriving DecidableEq, Repr
 
+/-- Whether an envelope's CBOR text fields (`method` and `target`) are valid
+UTF-8. -/
+def Envelope.valid (envelope : Envelope) : Bool :=
+  validUtf8 envelope.method && validUtf8 envelope.target
+
 /-- Everything that is ever signed. -/
 inductive Message where
   /-- An authority block, signed by an issuer. -/
@@ -465,9 +659,17 @@ the canonical encoding of the signed fields. -/
 def Message.bytes (message : Message) : Bytes :=
   message.domain ++ 0x00 :: Cbor.encode message.value
 
-/-- Whether a message can be written. -/
+/-- Whether every CBOR text field of a message obeys RFC 8949 UTF-8 and
+protocol name rules (`validUtf8` / `validUtf8Name`). -/
+def Message.valid : Message → Bool
+  | .root signed => rootValid signed
+  | .block _ signed => blockValid signed
+  | .request _ asked envelope => requestValid asked && envelope.valid
+
+/-- Whether a message can be written: its CBOR value is well-formed and every
+text field is valid UTF-8 / `validUtf8Name`. -/
 def Message.wellFormed (message : Message) : Bool :=
-  message.value.wellFormed
+  message.value.wellFormed && message.valid
 
 /-- No domain string holds a zero byte. -/
 theorem Message.domain_no_zero (message : Message) : (0 : UInt8) ∉ message.domain := by
@@ -477,25 +679,27 @@ theorem Message.domain_no_zero (message : Message) : (0 : UInt8) ∉ message.dom
 signature therefore speaks for one block or one request and nothing else. -/
 theorem Message.bytes_injective {a b : Message} (wa : a.wellFormed = true)
     (wb : b.wellFormed = true) (same : a.bytes = b.bytes) : a = b := by
+  simp only [Message.wellFormed, Bool.and_eq_true] at wa wb
   obtain ⟨label, encoded⟩ :=
     Ident.zero_terminated_injective a.domain_no_zero b.domain_no_zero same
-  have value := Cbor.encode_injective wa wb encoded
+  have value := Cbor.encode_injective wa.1 wb.1 encoded
   rcases a with x | ⟨p, x⟩ | ⟨p, x, e⟩ <;> rcases b with y | ⟨q, y⟩ | ⟨q, y, f⟩ <;>
     simp only [Message.domain] at label <;> first
     | exact absurd label (by decide)
     | skip
   · have read := congrArg rootOf value
-    simp only [Message.value, root_roundtrip, Option.some.injEq] at read
+    simp only [Message.value, root_roundtrip wa.2, root_roundtrip wb.2, Option.some.injEq] at read
     rw [read]
   · simp only [Message.value, Value.array.injEq, List.cons.injEq, Value.bytes.injEq] at value
     have read := congrArg blockOf value.2.1
-    simp only [block_roundtrip, Option.some.injEq] at read
+    simp only [block_roundtrip wa.2, block_roundtrip wb.2, Option.some.injEq] at read
     rw [value.1, read]
-  · simp only [Message.value, Value.array.injEq, List.cons.injEq, Value.bytes.injEq,
+  · simp only [Message.valid, Bool.and_eq_true] at wa wb
+    simp only [Message.value, Value.array.injEq, List.cons.injEq, Value.bytes.injEq,
       Value.text.injEq, Value.uint.injEq] at value
     obtain ⟨previous, asked, method, target, hash, time, nonce, -⟩ := value
     have read := congrArg requestOf asked
-    simp only [request_roundtrip, Option.some.injEq] at read
+    simp only [request_roundtrip wa.2.1, request_roundtrip wb.2.1, Option.some.injEq] at read
     obtain ⟨_, _, _, _, _⟩ := e
     obtain ⟨_, _, _, _, _⟩ := f
     simp only at method target hash time nonce
@@ -551,9 +755,9 @@ theorem issued_of_authorize {issued : RootBlock → Prop} {issuers : List Key} {
     {epochs : Domain → Path → Nat}
     (unforgeable : ∀ key, key ∈ issuers → ∀ message signature,
       verify key message signature = true →
-        ∃ block, issued block ∧ (rootValue block).wellFormed = true ∧
+        ∃ block, issued block ∧ (Message.root block).wellFormed = true ∧
           message = (Message.root block).bytes)
-    {token : Token} (wf : (rootValue token.root).wellFormed = true) {request : Request}
+    {token : Token} (wf : (Message.root token.root).wellFormed = true) {request : Request}
     {possession : Signature}
     (allowed : authorize (scheme verify envelope) issuers now epochs token request possession =
       true) :
@@ -563,10 +767,13 @@ theorem issued_of_authorize {issued : RootBlock → Prop} {issuers : List Key} {
 
 /-- Tokens with the same identifier have the same authority block, given a
 collision-free hash. This is `Authz.Token.id_inj` for the concrete encoding.
-The identifier does not depend on the envelope or the signature algorithm. -/
+With `Ident.id`, the identifier hashes
+`"terrane-token-v1\0" ++ "terrane-token-root-v1\0" ++ CBOR(root)` (double
+domain-prefixing) and does not depend on the envelope or the signature
+algorithm. -/
 theorem tokenId_injective {hash : Hash} (collisionFree : CollisionFree hash)
     {verify' : Key → Bytes → Signature → Bool} {envelope' : Envelope} {a b : Token}
-    (wa : (rootValue a.root).wellFormed = true) (wb : (rootValue b.root).wellFormed = true)
+    (wa : (Message.root a.root).wellFormed = true) (wb : (Message.root b.root).wellFormed = true)
     (same : a.id hash (scheme verify envelope) = b.id hash (scheme verify' envelope')) :
     a.root = b.root :=
   Token.id_inj (scheme := scheme verify envelope) collisionFree
@@ -762,12 +969,25 @@ def Envelope.of (method target body : Bytes) (proof : Proof) : Envelope where
 /-- The clock-skew bound, in seconds. -/
 def skew : Nat := 300
 
-/-- Whether a timestamp is within the skew bound of the gateway's clock. -/
+/-- Whether a timestamp is within the skew bound of the gateway's clock.
+Fixed-width (`u64`) implementations MUST evaluate this without addition
+overflow via `now.abs_diff(timestamp) <= skew` (`fresh_iff_abs_diff`). -/
 def fresh (now timestamp : Nat) : Bool :=
   decide (now ≤ timestamp + skew) && decide (timestamp ≤ now + skew)
 
+/-- `fresh` is equivalent to the overflow-free absolute difference test
+`now.abs_diff(timestamp) ≤ skew`. -/
+theorem fresh_iff_abs_diff (now timestamp : Nat) :
+    fresh now timestamp = true ↔
+      (if now ≤ timestamp then timestamp - now else now - timestamp) ≤ skew := by
+  simp only [fresh, Bool.and_eq_true, decide_eq_true_eq]
+  split <;> omega
+
 /-- The gateway's replay state: the nonce and timestamp of each request it
-has accepted and may still see again. -/
+has accepted and may still see again. Implementations MUST drive `prune`,
+`accepts`, and `record` with a monotonic high-water clock
+(`max_seen_now := max(max_seen_now, now)`) so backward wall-clock steps
+cannot violate `Step.tick` (`now ≤ later`) or evict unexpired nonces early. -/
 structure Replay where
   /-- The accepted requests still remembered. -/
   seen : List (Bytes × Nat)

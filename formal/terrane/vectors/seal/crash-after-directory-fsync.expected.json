@@ -1,7 +1,7 @@
 {"staging": [{"name": 2, "inode": 11}],
  "sealed":
  [{"verity": true,
-   "mode": "400",
+   "mode": "440",
    "inode": 10,
    "id": "hello",
    "durable": true,

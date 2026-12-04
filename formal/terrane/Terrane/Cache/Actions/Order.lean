@@ -1,11 +1,12 @@
-import Terrane.Base
+import Terrane.Cache.Actions.Key
 
 /-!
 # GitHub Actions cache: which candidate wins
 
-A restore key names every entry whose key starts with it. This module is the
-rule that picks one of them. It is about keys and numbers only; it reads no
-tree.
+A restore key names every entry whose normalized key starts with the
+normalized restore key (case-insensitive ASCII prefix matching). This module
+is the rule that picks one of them. It is about keys and numbers only; it
+reads no tree.
 
 Every entry has a *stamp*, a number that is greater for a more recently
 written entry. `Terrane.Cache.Actions` says where stamps come from. Candidate
@@ -43,9 +44,11 @@ def best (stamp : Bytes → Nat) : List Bytes → Option Bytes
     | none => some key
     | some other => if beats stamp other key then some other else some key
 
-/-- The candidates for a restore key: the keys that start with it. -/
+/-- The candidates for a restore key: the keys whose normalized form starts
+with the normalized restore key (case-insensitive ASCII prefix matching). -/
 def candidates (keys : List Bytes) (stem : Bytes) : List Bytes :=
-  keys.filter fun key => stem.isPrefixOf key
+  let normStem := normalizeKey stem
+  keys.filter fun key => normStem.isPrefixOf (normalizeKey key)
 
 /-- Preference is transitive. -/
 theorem beats_trans {stamp : Bytes → Nat} {a b c : Bytes} (first : beats stamp a b = true)

@@ -11,14 +11,15 @@ tree projects to the state those rules produce.
 
 ## Theorems
 
-* `blob_eq`, `manifest_eq`, `refs_eq`, `tag_eq`: each read of the projection
-  is a search of one directory's entries.
+* `blob_eq`, `manifest_eq`, `mediaType_eq`, `refs_eq`, `manifestRefs_eq`,
+  `subject_eq`, `tag_eq`: each read of the projection is a search of one
+  directory's entries.
 * `project_setRepo`, `project_setBlobs`: a replaced repository or blob
   directory reads from its new entries, and everything else reads as before.
 * `tagOf_filter`: removing a manifest's tags removes exactly the tags that
   name it.
-* `referenced_iff`: the scan of the reference files finds a blob exactly
-  when the projection lists it under some manifest.
+* `referenced_iff`, `manifestReferenced_iff`: the scans of the blob and
+  child-manifest reference files match the projection.
 * `manifestRefusal_none`: what an accepted manifest push established.
 * `simulates`: the tree follows the registry's rules.
 -/
@@ -27,10 +28,6 @@ namespace Terrane.Cache.Oci
 
 open Terrane.Tree (Entries Canonical lookup_append lookup_dir lookup_one canonical_lookup
   canonical_empty insert_insert find_filter canonical_filter)
-
-/-- The names of a repository's three directories are distinct. -/
-theorem dirs_distinct : manifestsDir ≠ refsDir ∧ manifestsDir ≠ tagsDir ∧ refsDir ≠ tagsDir ∧
-    blobsDir ≠ reposDir := by decide
 
 /-- A blob read is a search of `blobs/sha256`. -/
 theorem blob_eq (contents : Contents) (tree : Node) (hash : Bytes) :
@@ -45,10 +42,31 @@ theorem manifest_eq (contents : Contents) (tree : Node) (repo digest : Bytes) :
   rw [repoAt, find_dirAt]
   rfl
 
-/-- A reference list read is a search of the repository's `refs`. -/
+/-- A media-type read is a search of the repository's `media-types`. -/
+theorem mediaType_eq (contents : Contents) (tree : Node) (repo digest : Bytes) :
+    (project contents tree).mediaType repo digest =
+      bytesOf contents (Tree.find digest (repoAt tree repo).mediaTypes) := by
+  rw [repoAt, find_dirAt]
+  rfl
+
+/-- A blob reference list read is a search of the repository's `refs`. -/
 theorem refs_eq (contents : Contents) (tree : Node) (repo digest : Bytes) :
     (project contents tree).refs repo digest =
       linesOf (bytesOf contents (Tree.find digest (repoAt tree repo).refs)) := by
+  rw [repoAt, find_dirAt]
+  rfl
+
+/-- A child-manifest reference list read is a search of `manifest-refs`. -/
+theorem manifestRefs_eq (contents : Contents) (tree : Node) (repo digest : Bytes) :
+    (project contents tree).manifestRefs repo digest =
+      linesOf (bytesOf contents (Tree.find digest (repoAt tree repo).manifestRefs)) := by
+  rw [repoAt, find_dirAt]
+  rfl
+
+/-- A subject read is a search of the repository's `subjects`. -/
+theorem subject_eq (contents : Contents) (tree : Node) (repo digest : Bytes) :
+    (project contents tree).subject repo digest =
+      bytesOf contents (Tree.find digest (repoAt tree repo).subjects) := by
   rw [repoAt, find_dirAt]
   rfl
 
@@ -60,17 +78,34 @@ theorem tag_eq (contents : Contents) (tree : Node) (repo name : Bytes) :
 
 /-- Lookups inside a repository's directory node. -/
 theorem lookup_node (repo : Repo) (name : Bytes) :
-    Tree.lookup repo.node [manifestsDir, name] = Tree.find name repo.manifests ∧
+    Tree.lookup repo.node [manifestRefsDir, name] = Tree.find name repo.manifestRefs ∧
+      Tree.lookup repo.node [manifestsDir, name] = Tree.find name repo.manifests ∧
+      Tree.lookup repo.node [mediaTypesDir, name] = Tree.find name repo.mediaTypes ∧
       Tree.lookup repo.node [refsDir, name] = Tree.find name repo.refs ∧
+      Tree.lookup repo.node [subjectsDir, name] = Tree.find name repo.subjects ∧
       Tree.lookup repo.node [tagsDir, name] = Tree.find name repo.tags := by
-  obtain ⟨mr, mt, rt, _⟩ := dirs_distinct
-  refine ⟨?_, ?_, ?_⟩
-  · rw [Repo.node, lookup_dir]
-    simp [Tree.find, lookup_one]
-  · rw [Repo.node, lookup_dir]
-    simp [Tree.find, lookup_one, mr]
-  · rw [Repo.node, lookup_dir]
-    simp [Tree.find, lookup_one, mt, rt]
+  have h1 : manifestRefsDir ≠ manifestsDir := by decide
+  have h2 : manifestRefsDir ≠ mediaTypesDir := by decide
+  have h3 : manifestRefsDir ≠ refsDir := by decide
+  have h4 : manifestRefsDir ≠ subjectsDir := by decide
+  have h5 : manifestRefsDir ≠ tagsDir := by decide
+  have h6 : manifestsDir ≠ mediaTypesDir := by decide
+  have h7 : manifestsDir ≠ refsDir := by decide
+  have h8 : manifestsDir ≠ subjectsDir := by decide
+  have h9 : manifestsDir ≠ tagsDir := by decide
+  have h10 : mediaTypesDir ≠ refsDir := by decide
+  have h11 : mediaTypesDir ≠ subjectsDir := by decide
+  have h12 : mediaTypesDir ≠ tagsDir := by decide
+  have h13 : refsDir ≠ subjectsDir := by decide
+  have h14 : refsDir ≠ tagsDir := by decide
+  have h15 : subjectsDir ≠ tagsDir := by decide
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [Repo.node, lookup_dir]; simp [Tree.find, lookup_one]
+  · rw [Repo.node, lookup_dir]; simp [Tree.find, lookup_one, h1]
+  · rw [Repo.node, lookup_dir]; simp [Tree.find, lookup_one, h2, h6]
+  · rw [Repo.node, lookup_dir]; simp [Tree.find, lookup_one, h3, h7, h10]
+  · rw [Repo.node, lookup_dir]; simp [Tree.find, lookup_one, h4, h8, h11, h13]
+  · rw [Repo.node, lookup_dir]; simp [Tree.find, lookup_one, h5, h9, h12, h14, h15]
 
 /-- After a repository is replaced, its reads come from the new directories,
 and every other repository and every blob reads as before. -/
@@ -80,15 +115,24 @@ theorem project_setRepo (contents : Contents) (tree : Node) (repo : Bytes) (new 
         manifest := fun r d =>
           if r = repo then bytesOf contents (Tree.find d new.manifests)
           else (project contents tree).manifest r d
+        mediaType := fun r d =>
+          if r = repo then bytesOf contents (Tree.find d new.mediaTypes)
+          else (project contents tree).mediaType r d
         refs := fun r d =>
           if r = repo then linesOf (bytesOf contents (Tree.find d new.refs))
           else (project contents tree).refs r d
+        manifestRefs := fun r d =>
+          if r = repo then linesOf (bytesOf contents (Tree.find d new.manifestRefs))
+          else (project contents tree).manifestRefs r d
+        subject := fun r d =>
+          if r = repo then bytesOf contents (Tree.find d new.subjects)
+          else (project contents tree).subject r d
         tag := fun r t =>
           if r = repo then tagOf (Tree.find t new.tags) else (project contents tree).tag r t } := by
-  have apart : blobsDir ≠ reposDir := dirs_distinct.2.2.2
+  have apart : blobsDir ≠ reposDir := by decide
   simp only [project, fileAt, setRepo, lookup_setEntry_below, apart, false_and, ite_false, true_and,
     Registry.mk.injEq]
-  refine ⟨?_, ?_, ?_⟩ <;> funext r x <;> by_cases same : r = repo <;>
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> funext r x <;> by_cases same : r = repo <;>
     simp [same, lookup_node]
 
 /-- After `blobs/sha256` is replaced, blob reads come from the new entries
@@ -96,7 +140,7 @@ and every repository reads as before. -/
 theorem project_setBlobs (contents : Contents) (tree : Node) (entries : Entries) :
     project contents (setBlobs tree entries) =
       { project contents tree with blob := fun hash => bytesOf contents (Tree.find hash entries) } := by
-  have apart : reposDir ≠ blobsDir := dirs_distinct.2.2.2.symm
+  have apart : reposDir ≠ blobsDir := by decide
   simp only [project, fileAt, setBlobs, lookup_setEntry_below, apart, false_and, ite_false,
     and_self, ite_true, lookup_one]
 
@@ -119,7 +163,7 @@ theorem tagOf_filter (entry : Option Node) (digest : Bytes) :
     | file executable size content => simp [Option.filter, tagOf]
     | dir entries => simp [Option.filter, tagOf]
 
-/-- The scan for references finds exactly what the projection shows. -/
+/-- The scan for blob references finds exactly what the projection shows. -/
 theorem referenced_iff {contents : Contents} {tree : Node} (canon : Canonical tree) (hash : Bytes) :
     referenced contents tree hash = true ↔
       ∃ repo digest, hash ∈ (project contents tree).refs repo digest := by
@@ -158,30 +202,99 @@ theorem referenced_iff {contents : Contents} {tree : Node} (canon : Canonical tr
         exact ⟨(repo, repoNode), Tree.mem_of_find atRepo, (digest, node), Tree.mem_of_find atEntry,
           listed⟩
 
+/-- The scan for child-manifest references in a repository finds exactly what
+the projection shows. -/
+theorem manifestReferenced_iff {contents : Contents} {tree : Node} (canon : Canonical tree)
+    (repo digest : Bytes) :
+    manifestReferenced contents tree repo digest = true ↔
+      ∃ parent, digest ∈ (project contents tree).manifestRefs repo parent := by
+  simp only [manifestReferenced, List.any_eq_true, List.contains_iff_mem]
+  have sorted : Tree.Sorted (repoAt tree repo).manifestRefs :=
+    (canonical_dirAt canon [reposDir, repo, manifestRefsDir]).sorted
+  constructor
+  · rintro ⟨⟨parent, node⟩, inDir, listed⟩
+    have found : Tree.find parent (repoAt tree repo).manifestRefs = some node :=
+      Tree.find_of_mem sorted inDir
+    refine ⟨parent, ?_⟩
+    rw [manifestRefs_eq, found]
+    exact listed
+  · rintro ⟨parent, listed⟩
+    rw [manifestRefs_eq] at listed
+    cases found : Tree.find parent (repoAt tree repo).manifestRefs with
+    | none => simp [found, bytesOf, linesOf] at listed
+    | some node =>
+      rw [found] at listed
+      exact ⟨(parent, node), Tree.mem_of_find found, listed⟩
+
 /-- What an accepted manifest push established. -/
-theorem manifestRefusal_none {blob : Bytes → Option Bytes} {repo : Bytes} {reference : Reference}
-    {bytes : Bytes} {refs : List Bytes}
-    (accepted : manifestRefusal blob repo reference bytes refs = none) :
-    validName repo = true ∧ (∀ name, reference = .tag name → validTag name = true) ∧
-      ∀ hash ∈ refs, validHash hash = true ∧ (blob hash).isSome = true := by
+theorem manifestRefusal_none {blob : Bytes → Option Bytes} {manifest : Bytes → Option Bytes}
+    {manifestRefsOf : Bytes → List Bytes} {pinnedAsChild : Bool} {repo : Bytes}
+    {reference : Reference} {bytes : Bytes} {refs manifestRefs : List Bytes}
+    {subject : Option Bytes}
+    (accepted : manifestRefusal blob manifest manifestRefsOf pinnedAsChild repo reference bytes
+      refs manifestRefs subject = none) :
+    validName repo = true ∧
+      (∀ name, reference = .tag name → validTag name = true) ∧
+      (∀ hash ∈ refs, validHash hash = true ∧ (blob hash).isSome = true) ∧
+      (∀ child ∈ manifestRefs, (parseDigest child).isSome = true ∧
+        child ≠ digestOf bytes ∧ (manifest child).isSome = true ∧
+        (manifestRefsOf child).isEmpty = true) ∧
+      (manifestRefs ≠ [] → pinnedAsChild = false) := by
   unfold manifestRefusal at accepted
   split at accepted
   · next validRepo =>
-    simp only at accepted
+    dsimp only at accepted
     split at accepted
     · cases accepted
     · next named =>
       split at accepted
-      · next present =>
-        refine ⟨validRepo, ?_, ?_⟩
-        · rintro name rfl
-          simp only at named
-          split at named
-          · assumption
-          · cases named
-        · intro hash mem
-          simpa using List.all_eq_true.mp present hash mem
       · cases accepted
+      · split at accepted
+        · cases accepted
+        · next hBlobs =>
+          split at accepted
+          · cases accepted
+          · next hChildDig =>
+            split at accepted
+            · cases accepted
+            · next hChildPres =>
+              split at accepted
+              · cases accepted
+              · next hPin =>
+                refine ⟨validRepo, ?_, ?_, ?_, ?_⟩
+                · rintro name rfl
+                  simp only at named
+                  split at named
+                  · assumption
+                  · cases named
+                · intro hash mem
+                  have allBlobs : (refs.all fun hash => validHash hash && (blob hash).isSome) = true := by
+                    cases hb : (refs.all fun hash => validHash hash && (blob hash).isSome)
+                    · simp [hb] at hBlobs
+                    · rfl
+                  simpa using List.all_eq_true.mp allBlobs hash mem
+                · intro child mem
+                  have allDigests : (manifestRefs.all fun child => (parseDigest child).isSome) = true := by
+                    cases hc : (manifestRefs.all fun child => (parseDigest child).isSome)
+                    · simp [hc] at hChildDig
+                    · rfl
+                  have allPresent : (manifestRefs.all fun child =>
+                      decide (child ≠ digestOf bytes) && (manifest child).isSome &&
+                        (manifestRefsOf child).isEmpty) = true := by
+                    cases hp : (manifestRefs.all fun child =>
+                        decide (child ≠ digestOf bytes) && (manifest child).isSome &&
+                          (manifestRefsOf child).isEmpty)
+                    · simp only [hp] at hChildPres; simp at hChildPres
+                    · rfl
+                  have hd := List.all_eq_true.mp allDigests child mem
+                  have hp := List.all_eq_true.mp allPresent child mem
+                  simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
+                  exact ⟨hd, hp.1.1, hp.1.2, hp.2⟩
+                · intro nonempty
+                  have hne : manifestRefs.isEmpty = false := List.isEmpty_eq_false_iff.mpr nonempty
+                  cases hp : pinnedAsChild with
+                  | false => rfl
+                  | true => simp [hne, hp] at hPin
   · cases accepted
 
 /-- A write to a canonical tree shows a client what the registry's rules
@@ -199,15 +312,39 @@ theorem simulates (contents : Contents) (op : Op) {tree : Node} (canon : Canonic
       · exact bytesOf_file contents bytes
       · rfl
     · rfl
-  | putManifest repo reference bytes refs =>
+  | putManifest repo reference bytes mediaType refs manifestRefs subject =>
     simp only [apply, step]
-    cases refusal : manifestRefusal (project contents tree).blob repo reference bytes refs with
+    have pinnedEq : manifestReferenced contents tree repo (digestOf bytes) =
+        @decide (∃ parent, digestOf bytes ∈ (project contents tree).manifestRefs repo parent)
+          (Classical.propDecidable _) := by
+      cases h : manifestReferenced contents tree repo (digestOf bytes) with
+      | true =>
+        have ex := (manifestReferenced_iff canon repo (digestOf bytes)).mp h
+        simp [ex]
+      | false =>
+        have nex : ¬ ∃ parent, digestOf bytes ∈ (project contents tree).manifestRefs repo parent := by
+          intro ex
+          rw [(manifestReferenced_iff canon repo (digestOf bytes)).mpr ex] at h
+          cases h
+        simp [nex]
+    rw [pinnedEq]
+    cases refusal : manifestRefusal (project contents tree).blob
+        ((project contents tree).manifest repo) ((project contents tree).manifestRefs repo)
+        (@decide (∃ parent, digestOf bytes ∈ (project contents tree).manifestRefs repo parent)
+          (Classical.propDecidable _))
+        repo reference bytes refs manifestRefs subject with
     | some error => rfl
     | none =>
-      have clean : ∀ hash ∈ refs, 0x0A ∉ hash := fun hash mem =>
-        validHash_clean ((manifestRefusal_none refusal).2.2 hash mem).1
+      have accepted := manifestRefusal_none refusal
+      have cleanRefs : ∀ hash ∈ refs, 0x0A ∉ hash := fun hash mem =>
+        validHash_clean (accepted.2.2.1 hash mem).1
+      have cleanMRefs : ∀ child ∈ manifestRefs, 0x0A ∉ child := fun child mem => by
+        have parsed := (accepted.2.2.2.1 child mem).1
+        cases hp : parseDigest child with
+        | none => simp [hp] at parsed
+        | some h => exact parseDigest_clean hp
       simp only [Except.map, project_setRepo, Except.ok.injEq, Registry.mk.injEq, true_and]
-      refine ⟨?_, ?_, ?_⟩
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
       · funext r d
         by_cases same : r = repo
         · subst same
@@ -219,10 +356,50 @@ theorem simulates (contents : Contents) (op : Op) {tree : Node} (canon : Canonic
       · funext r d
         by_cases same : r = repo
         · subst same
+          simp only [ite_true, true_and, Tree.find_insert, mediaType_eq]
+          split
+          · exact bytesOf_file contents mediaType
+          · rfl
+        · simp [same]
+      · funext r d
+        by_cases same : r = repo
+        · subst same
           simp only [ite_true, true_and, Tree.find_insert, refs_eq]
           split
-          · rw [bytesOf_file, linesOf, lines_unlines refs clean]
+          · rw [bytesOf_file, linesOf, lines_unlines refs cleanRefs]
           · rfl
+        · simp [same]
+      · funext r d
+        by_cases same : r = repo
+        · subst same
+          simp only [ite_true, true_and, manifestRefs_eq]
+          cases hEmpty : manifestRefs.isEmpty with
+          | true =>
+            have hNil : manifestRefs = [] := List.isEmpty_iff.mp hEmpty
+            subst hNil
+            simp only [ite_true, Tree.find_erase]
+            split
+            · rfl
+            · rfl
+          | false =>
+            simp only [Bool.false_eq_true, ite_false, Tree.find_insert]
+            split
+            · rw [bytesOf_file, linesOf, lines_unlines manifestRefs cleanMRefs]
+            · rfl
+        · simp [same]
+      · funext r d
+        by_cases same : r = repo
+        · subst same
+          simp only [ite_true, true_and, subject_eq]
+          cases subject with
+          | none =>
+            simp only [Tree.find_erase]
+            split <;> rfl
+          | some s =>
+            simp only [Tree.find_insert]
+            split
+            · exact bytesOf_file contents s
+            · rfl
         · simp [same]
       · funext r t
         by_cases same : r = repo
@@ -240,30 +417,66 @@ theorem simulates (contents : Contents) (op : Op) {tree : Node} (canon : Canonic
   | deleteManifest repo digest =>
     simp only [apply, step]
     split
-    · cases (project contents tree).manifest repo digest with
-      | none => rfl
-      | some _ =>
-        have sorted : Tree.Sorted (repoAt tree repo).tags :=
-          (canonical_dirAt canon [reposDir, repo, tagsDir]).sorted
-        simp only [Except.map, project_setRepo, Except.ok.injEq, Registry.mk.injEq, true_and]
-        refine ⟨?_, ?_, ?_⟩
-        · funext r d
-          by_cases same : r = repo
-          · subst same
-            simp only [ite_true, true_and, Tree.find_erase, manifest_eq]
-            split <;> rfl
-          · simp [same]
-        · funext r d
-          by_cases same : r = repo
-          · subst same
-            simp only [ite_true, true_and, Tree.find_erase, refs_eq]
-            split <;> rfl
-          · simp [same]
-        · funext r t
-          by_cases same : r = repo
-          · subst same
-            simp only [ite_true, true_and, tag_eq, find_filter sorted, tagOf_filter]
-          · simp [same]
+    · split
+      · cases (project contents tree).manifest repo digest with
+        | none => rfl
+        | some _ =>
+          by_cases pinned : ∃ parent, digest ∈ (project contents tree).manifestRefs repo parent
+          · simp [pinned, (manifestReferenced_iff canon repo digest).mpr pinned, Except.map]
+          · have free : manifestReferenced contents tree repo digest = false := by
+              cases scan : manifestReferenced contents tree repo digest with
+              | false => rfl
+              | true => exact absurd ((manifestReferenced_iff canon repo digest).mp scan) pinned
+            have sorted : Tree.Sorted (repoAt tree repo).tags :=
+              (canonical_dirAt canon [reposDir, repo, tagsDir]).sorted
+            simp only [free, pinned, ite_false, Bool.false_eq_true, Except.map, project_setRepo,
+              Except.ok.injEq, Registry.mk.injEq, true_and]
+            refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+            · funext r d
+              by_cases same : r = repo
+              · subst same; simp only [ite_true, true_and, Tree.find_erase, manifest_eq]; split <;> rfl
+              · simp [same]
+            · funext r d
+              by_cases same : r = repo
+              · subst same; simp only [ite_true, true_and, Tree.find_erase, mediaType_eq]; split <;> rfl
+              · simp [same]
+            · funext r d
+              by_cases same : r = repo
+              · subst same; simp only [ite_true, true_and, Tree.find_erase, refs_eq]; split <;> rfl
+              · simp [same]
+            · funext r d
+              by_cases same : r = repo
+              · subst same; simp only [ite_true, true_and, Tree.find_erase, manifestRefs_eq]; split <;> rfl
+              · simp [same]
+            · funext r d
+              by_cases same : r = repo
+              · subst same; simp only [ite_true, true_and, Tree.find_erase, subject_eq]; split <;> rfl
+              · simp [same]
+            · funext r t
+              by_cases same : r = repo
+              · subst same; simp only [ite_true, true_and, tag_eq, find_filter sorted, tagOf_filter]
+              · simp [same]
+      · rfl
+    · rfl
+  | deleteTag repo name =>
+    simp only [apply, step]
+    split
+    · split
+      · cases (project contents tree).tag repo name with
+        | none => rfl
+        | some _ =>
+          simp only [Except.map, project_setRepo, Except.ok.injEq, Registry.mk.injEq, true_and]
+          refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+          · funext r d; by_cases same : r = repo <;> simp [same, manifest_eq]
+          · funext r d; by_cases same : r = repo <;> simp [same, mediaType_eq]
+          · funext r d; by_cases same : r = repo <;> simp [same, refs_eq]
+          · funext r d; by_cases same : r = repo <;> simp [same, manifestRefs_eq]
+          · funext r d; by_cases same : r = repo <;> simp [same, subject_eq]
+          · funext r t
+            by_cases same : r = repo
+            · subst same; simp only [ite_true, true_and, Tree.find_erase, tag_eq]; split <;> rfl
+            · simp [same]
+      · rfl
     · rfl
   | deleteBlob hash =>
     simp only [apply, step]

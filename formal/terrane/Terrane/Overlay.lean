@@ -11,16 +11,44 @@ commit, and a commit must publish exactly what they saw.
 The upper directory is an ordinary directory tree in which overlayfs records
 changes in three ways:
 
-* a *whiteout*, a character device with device number 0:0, says the name is
-  deleted;
-* a directory carrying the attribute `trusted.overlay.opaque` with value `y`
+* a *whiteout*, either a character device with device number 0:0
+  (`Special.whiteout`) or, on Linux 6.7+, an *xwhiteout* (`Upper.xwhiteout`),
+  a 0-byte regular file carrying the `user.overlay.whiteout` extended
+  attribute (or `trusted.overlay.whiteout` without `userxattr`), says the
+  name is deleted;
+* an *opaque directory*, a directory carrying `user.overlay.opaque` with
+  value `y` (when mounted with `userxattr`, as `Mount.writableConfig` and
+  `Mount.writableCall` specify; or `trusted.overlay.opaque` otherwise),
   replaces the lower directory of that name instead of merging with it;
 * any other file, symbolic link, or directory is itself the new content, and
-  a directory without the attribute merges with the lower directory.
+  a directory without the opaque attribute merges with the lower directory.
 
-The mount is made with `redirect_dir=off` and `metacopy=off`, so no other
-attribute changes what the mount presents; `trusted.overlay.origin` and
-`trusted.overlay.impure` are bookkeeping and are ignored.
+The mount is made with `userxattr`, `redirect_dir=nofollow`, `metacopy=off`, and
+`index=off`. Using `userxattr` places overlayfs metadata in `user.overlay.*`
+instead of `trusted.overlay.*`, so an unprivileged committer without
+`CAP_SYS_ADMIN` can read opaque and xwhiteout markers without the kernel
+silently returning `ENODATA`. `user.overlay.origin`, `user.overlay.impure`,
+`trusted.overlay.origin`, and `trusted.overlay.impure` are bookkeeping and
+are ignored.
+
+## Reading the upper directory safely
+
+An implementation that scans an upper directory into a `Layer` MUST:
+
+* traverse every directory using `openat` with `O_NOFOLLOW | O_DIRECTORY`
+  (and `O_CLOEXEC`) on each component so symlinks in the upper directory
+  cannot redirect the walk outside the upper layer;
+* read extended attributes only via `fgetxattr` on a descriptor opened with
+  `O_NOFOLLOW` or via `lgetxattr` — NEVER `getxattr`, which follows symlinks
+  and would read attributes from arbitrary target files;
+* fail closed on unexpected overlayfs extended attributes
+  (`user.overlay.redirect`, `trusted.overlay.redirect`,
+  `user.overlay.metacopy`, `trusted.overlay.metacopy`, or a non-zero-byte
+  regular file carrying `user.overlay.whiteout` / `trusted.overlay.whiteout`)
+  and on any xattr read error other than `ENODATA`/`ENOATTR` (such as
+  `EACCES`, `EPERM`, or `EOPNOTSUPP`, indicating an unreadable xattr
+  namespace). Refusing the commit prevents silently turning an opaque
+  directory or xwhiteout into normal content.
 
 `merged` is what overlayfs presents, read as a tree. `edits` is the commit
 walk: one pass over the upper directory, in the order the directory is read,
@@ -70,9 +98,10 @@ A tree holds less than a filesystem does, and the walk reduces accordingly:
 * `commit_empty`: an untouched mount commits to the lower tree unchanged.
 * `lookup_merged`: the merged directory, name by name: the upper entry
   decides, and a name the upper directory lacks shows the lower entry.
-* `whiteout_absent`: a whiteout's name is absent from the result. The result
-  is a `Node`, which has no form for a whiteout, an opaque marker, or an
-  attribute, so none can be published.
+* `whiteout_absent`, `xwhiteout_absent`, `xwhiteout_eq_whiteout`: a whiteout's
+  or xwhiteout's name is absent from the result, and both have identical merge
+  and commit semantics. The result is a `Node`, which has no form for a
+  whiteout, an opaque marker, or an attribute, so none can be published.
 * `surface_lawful`: the writable mount is a lawful surface.
 -/
 
@@ -95,17 +124,24 @@ inductive Special where
 /-- The whiteout: character device 0:0. -/
 def Special.whiteout : Special := .charDevice 0 0
 
-/-- A node of the upper directory, as `lstat` and `getxattr` report it. -/
+/-- A node of the upper directory, as `fstatat(AT_SYMLINK_NOFOLLOW)` / `lstat`
+and `fgetxattr` / `lgetxattr` report it (never `getxattr`, which follows
+symlinks). -/
 inductive Upper where
   /-- A regular file: its permission bits, its size, and the reference its
   bytes are stored under. -/
   | file (mode : Nat) (size : Nat) (content : ContentRef)
   /-- A symbolic link. -/
   | symlink (target : Bytes)
-  /-- A directory. `replaces` is whether it carries `trusted.overlay.opaque`
-  with value `y`. -/
+  /-- A directory. `replaces` is whether it carries `user.overlay.opaque`
+  (with `userxattr`, or `trusted.overlay.opaque` otherwise) with value `y`. -/
   | dir (replaces : Bool) (entries : List (Bytes × Upper))
-  /-- Anything else. -/
+  /-- A Linux 6.7+ xattr whiteout: a 0-byte regular file carrying
+  `user.overlay.whiteout` (or `trusted.overlay.whiteout`), created by
+  overlayfs under `userxattr` when `mknod` of char device 0:0 is not
+  permitted. -/
+  | xwhiteout
+  /-- Anything else (including a character device 0:0 whiteout). -/
   | special (kind : Special)
 
 /-- The entries of an upper directory, in the order the directory is read.
@@ -144,6 +180,7 @@ def present (below : Option Node) : Upper → Option Node
   | .file mode size content => some (.file (executable mode) size content)
   | .symlink target => some (.symlink target)
   | .dir replaces entries => some (.dir (mergedEntries (if replaces then [] else entriesOf below) entries))
+  | .xwhiteout => none
   | .special _ => none
 
 /-- A directory's entries with an upper directory's entries merged over
@@ -224,6 +261,7 @@ def editsOf (name : Bytes) : Upper → List Edit
   | .symlink target => [⟨[], name, .put (.symlink target)⟩]
   | .dir true entries => [⟨[], name, .put (.dir (mergedEntries [] entries))⟩]
   | .dir false entries => ⟨[], name, .mkdir⟩ :: (edits entries).map (Edit.under name)
+  | .xwhiteout => [⟨[], name, .remove⟩]
   | .special _ => [⟨[], name, .remove⟩]
 
 /-- The commit walk: the edits of an upper directory's entries, in the order
@@ -240,6 +278,7 @@ mutual
 path is `path`. -/
 def unsupportedOf (path : Path) : Upper → List Path
   | .special kind => if kind = .whiteout then [] else [path]
+  | .xwhiteout => []
   | .dir _ entries => unsupportedIn path entries
   | .file _ _ _ => []
   | .symlink _ => []
@@ -310,6 +349,7 @@ theorem applyAll_editsOf : ∀ (node : Upper) (name : Bytes) (current : List (By
     applyAll (editsOf name node) current = place name (present (Tree.find name current) node) current
   | .file _ _ _, _, _ => by simp [editsOf, applyAll, Edit.apply, alter, present, Change.result]
   | .symlink _, _, _ => by simp [editsOf, applyAll, Edit.apply, alter, present, Change.result]
+  | .xwhiteout, _, _ => by simp [editsOf, applyAll, Edit.apply, alter, present, Change.result]
   | .special _, _, _ => by simp [editsOf, applyAll, Edit.apply, alter, present, Change.result]
   | .dir true _, _, _ => by simp [editsOf, applyAll, Edit.apply, alter, present, Change.result]
   | .dir false entries, name, current => by
@@ -455,6 +495,22 @@ theorem whiteout_absent {name : Bytes} {upper : Layer} (lower : List (Bytes × N
   rw [lookup_merged name upper lower distinct, whiteout]
   rfl
 
+/-- An xwhiteout's name is absent from the merged directory, and so from the
+committed tree. -/
+theorem xwhiteout_absent {name : Bytes} {upper : Layer} (lower : List (Bytes × Node))
+    (distinct : (upper.map (·.1)).Nodup) (whiteout : find name upper = some .xwhiteout) :
+    Tree.find name (mergedEntries lower upper) = none := by
+  rw [lookup_merged name upper lower distinct, whiteout]
+  rfl
+
+/-- An xwhiteout has the same merge and commit semantics as a character
+device 0:0 whiteout, and is never refused as unsupported. -/
+theorem xwhiteout_eq_whiteout (below : Option Node) (name : Bytes) (path : Path) :
+    present below .xwhiteout = present below (.special .whiteout) ∧
+      editsOf name .xwhiteout = editsOf name (.special .whiteout) ∧
+      unsupportedOf path .xwhiteout = unsupportedOf path (.special .whiteout) :=
+  ⟨rfl, rfl, rfl⟩
+
 /-! ## Canonical form -/
 
 mutual
@@ -464,6 +520,7 @@ def wellNamed : Upper → Bool
   | .dir _ entries => wellNamedIn entries
   | .file _ _ _ => true
   | .symlink _ => true
+  | .xwhiteout => true
   | .special _ => true
 
 /-- Whether every name in an upper directory, at every depth, is a valid
@@ -503,6 +560,7 @@ theorem present_canonical : ∀ (node : Upper) (below : Option Node) (result : N
   | .symlink _, _, _, _, _, shown => by
     simp only [present, Option.some.injEq] at shown
     exact shown ▸ .symlink _
+  | .xwhiteout, _, _, _, _, shown => by simp [present] at shown
   | .special _, _, _, _, _, shown => by simp [present] at shown
   | .dir replaces entries, below, result, named, canonical, shown => by
     simp only [present, Option.some.injEq] at shown

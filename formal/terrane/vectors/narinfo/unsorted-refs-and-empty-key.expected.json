@@ -1,0 +1,25 @@
+{"signatures": ["cache.example.org-1:c2ln"],
+ "served":
+ "StorePath: /nix/store/0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0\nURL: nar/1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968.nar\nCompression: none\nFileHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nFileSize: 696\nNarHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nNarSize: 696\nReferences: 1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3 0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0\nDeriver: \nSig: cache.example.org-1:c2ln\n",
+ "lines":
+ [["StorePath", "/nix/store/0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0"],
+  ["URL", "nar/1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968.nar"],
+  ["Compression", "none"],
+  ["FileHash", "sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968"],
+  ["FileSize", "696"],
+  ["NarHash", "sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968"],
+  ["NarSize", "696"],
+  ["References",
+   "1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3 0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0"],
+  ["Deriver", ""],
+  ["Sig", "cache.example.org-1:c2ln"]],
+ "fingerprint":
+ "1;/nix/store/0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0;sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968;696;/nix/store/0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0,/nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3",
+ "facts":
+ {"references":
+  ["1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3",
+   "0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0"],
+  "narSize": 696,
+  "narHash": "1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968",
+  "name": "hello-1.0",
+  "hash": "0c5b8vw40dy178xlpddw65q9gf1h2186"}}

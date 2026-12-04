@@ -2,34 +2,36 @@ import Terrane.Cache.Oci.Names
 import Terrane.Authz
 
 /-!
-# The OCI registry
+# The OCI Distribution Spec v1.1 registry
 
-A container registry stores blobs (layers and image configurations) and
-manifests (the lists that name them), and lets a tag name a manifest. The
-gateway serves the OCI distribution API from one tree.
+A container registry stores blobs (layers and image configurations), image
+manifests, and image indexes (manifest lists that reference child manifests),
+persists each manifest's `Content-Type` (`mediaType`), tracks OCI v1.1
+`subject` referrers, and lets tags name manifests. The gateway serves the OCI
+Distribution Spec v1.1 API from one tree.
 
 ## Layout
 
 ```text
-blobs/sha256/<hex>                    one blob; <hex> is its SHA-256
-repos/<key>/manifests/sha256:<hex>    one manifest of a repository
-repos/<key>/refs/sha256:<hex>         the blobs that manifest references
-repos/<key>/tags/<tag>                symlink to ../manifests/sha256:<hex>
+blobs/sha256/<hex>                          one blob; <hex> is its SHA-256
+repos/<key>/manifest-refs/sha256:<hex>      child manifest digests (for an index)
+repos/<key>/manifests/sha256:<hex>          one manifest or image index
+repos/<key>/media-types/sha256:<hex>        persisted Content-Type of the manifest
+repos/<key>/refs/sha256:<hex>               blob hashes referenced by the manifest
+repos/<key>/subjects/sha256:<hex>           optional OCI v1.1 subject digest
+repos/<key>/tags/<tag>                      symlink to ../manifests/sha256:<hex>
 ```
 
 `<key>` is the repository name with every `/` written as `:` (`repoKey`), so
 a repository is one directory entry and no repository's name collides with
-another's `manifests`, `refs`, or `tags` directory. `:` does not occur in a
-repository name, so different names have different keys.
+another's directories. `:` does not occur in a repository name, so different
+names have different keys.
 
-A `refs` file holds one line per referenced blob: the blob's 64 hexadecimal
-digits and a line feed, in the order the manifest lists them. The gateway
-writes it when it accepts a manifest, from the descriptors it parsed (the
-configuration and every layer; for an image index, nothing, because an index
-references manifests, not blobs). The model takes that list alongside the
-manifest and does not parse the manifest. Keeping the list as a sibling file
-makes the registry's invariant checkable from the tree alone, without knowing
-any manifest media type; retention and the well-formedness check rely on
+A `refs` file holds one line per referenced blob (64 lowercase hex digits); a
+`manifest-refs` file holds one line per referenced child manifest digest
+(`sha256:<64 hex>`). Keeping both reference lists as sibling files makes the
+registry's invariants checkable from the tree alone without parsing manifest
+JSON; 3-rank retention (indexes → child manifests → blobs) and `check` rely on
 that.
 
 ## What the gateway does
@@ -39,18 +41,27 @@ that.
   (`POST`, `PATCH`, `PUT` on an upload session) is staged outside the tree;
   the tree sees one `Op.putBlob` when the session completes.
 * A manifest `PUT` is refused with `manifestBlobUnknown` unless every blob it
-  references is present. It stores the manifest under its own digest and, when
-  the reference is a tag, points the tag at it.
-* A manifest `GET` by tag follows the tag; by digest it reads the manifest.
-* A manifest `DELETE` removes the manifest, its reference list, and every tag
-  of that repository that points at it. A repository whose last manifest was
-  deleted keeps its three empty directories.
-* A blob `DELETE` is refused while any manifest in any repository references
-  the blob.
-* A cross-repository mount writes nothing. Blobs are shared by every
-  repository in the tree, so mounting is answering whether the blob exists.
-  It is still a push to the target repository and needs the `commit` verb,
-  as every request that is not a `GET` or `HEAD` does (`Request.verb`).
+  references is present, and with `manifestUnknown` unless every child manifest
+  an image index references is a present leaf manifest in that repository. It
+  stores the manifest bytes, its `Content-Type` (`mediaType`), its blob and
+  child-manifest reference lists, its optional OCI v1.1 `subject` digest, and
+  (when addressed by tag) points the tag at it.
+* Manifest `GET` and `HEAD` validate digest syntax via `parseDigest` (returning
+  `digestInvalid` on malformed digests) and return the persisted `mediaType`.
+* A manifest `DELETE` validates digest syntax via `parseDigest`, refuses
+  deletion with `denied` while any other manifest/index in that repository
+  references it (`manifestReferenced`), and otherwise removes the manifest,
+  its media type, its reference lists, its subject entry, and every tag of
+  that repository pointing at it.
+* A tag `DELETE` (`deleteTag`) removes only the tag symlink, leaving the
+  target manifest intact.
+* A blob `DELETE` is refused with `denied` while any manifest in any
+  repository references the blob.
+* A cross-repository mount (`mountBlob`) writes nothing: when the blob exists
+  it returns `mounted` (`201 Created`); when absent it returns
+  `uploadFallback` (`202 Accepted` upload session fallback per OCI v1.1).
+* The OCI v1.1 Referrers API (`referrers`) lists all present manifests in a
+  repository whose `subject` equals the validated subject digest.
 
 ## Access
 
@@ -65,11 +76,11 @@ separate them.
 * `Terrane.Cache.Oci.Names`: the layout's names and the grammars.
 * This module: the registry's state and rules (`Registry`, `step`), the tree
   side (`project`, `apply`), the invariant (`Sound`, `WellFormed`), the reads
-  (`getBlob`, `getManifest`, `tags`), and the requests (`serve`).
+  (`getBlob`, `getManifest`, `tags`, `referrers`), and the requests (`serve`).
 * `Terrane.Cache.Oci.Simulates`: a write to the tree shows a client what the
   registry's rules say.
 * `Terrane.Cache.Oci.Invariant`: the surface is lawful, the theorems about
-  pulls, tags, and deletes, and the executable check of a tree.
+  pulls, tags, indexes, mounts, and deletes, and the executable check.
 -/
 
 namespace Terrane.Cache.Oci
@@ -85,8 +96,15 @@ structure Registry where
   blob : Bytes → Option Bytes
   /-- The manifest of a repository with a digest. -/
   manifest : Bytes → Bytes → Option Bytes
+  /-- The persisted `Content-Type` (`mediaType`) of a manifest. -/
+  mediaType : Bytes → Bytes → Option Bytes
   /-- The hashes of the blobs a repository's manifest references. -/
   refs : Bytes → Bytes → List Bytes
+  /-- The digests of child manifests an image index references in the same
+  repository. -/
+  manifestRefs : Bytes → Bytes → List Bytes
+  /-- The optional OCI v1.1 `subject` manifest digest of a manifest. -/
+  subject : Bytes → Bytes → Option Bytes
   /-- The manifest digest a repository's tag names. -/
   tag : Bytes → Bytes → Option Bytes
 
@@ -98,17 +116,32 @@ inductive Reference where
   | digest (digest : Bytes)
   deriving DecidableEq, Repr
 
+/-- One descriptor returned by the OCI v1.1 Referrers API. -/
+structure Referrer where
+  /-- The referrer manifest's digest (`sha256:<hex>`). -/
+  digest : Bytes
+  /-- The referrer manifest's byte length. -/
+  size : Nat
+  /-- The referrer manifest's persisted `Content-Type`. -/
+  mediaType : Bytes
+  deriving DecidableEq, Repr
+
 /-- One write. `repo` is a repository's directory name. -/
 inductive Op where
   /-- Store a blob whose upload completed, under the hash the client
   stated. -/
   | putBlob (hash : Bytes) (bytes : Bytes)
-  /-- Store a manifest with the hashes of the blobs it references, and bind
-  the tag when the reference is one. -/
-  | putManifest (repo : Bytes) (reference : Reference) (bytes : Bytes) (refs : List Bytes)
-  /-- Remove a manifest and the tags that point at it. -/
+  /-- Store a manifest or image index with its `Content-Type`, blob hashes,
+  child manifest digests, optional OCI v1.1 `subject` digest, and tag
+  binding. -/
+  | putManifest (repo : Bytes) (reference : Reference) (bytes : Bytes) (mediaType : Bytes)
+      (refs : List Bytes) (manifestRefs : List Bytes) (subject : Option Bytes)
+  /-- Remove a manifest and the tags that point at it. Refused while any
+  index in that repository references it. -/
   | deleteManifest (repo digest : Bytes)
-  /-- Remove a blob. -/
+  /-- Remove a tag symlink without removing its target manifest. -/
+  | deleteTag (repo name : Bytes)
+  /-- Remove a blob. Refused while any manifest references it. -/
   | deleteBlob (hash : Bytes)
 
 /-- Why a request is refused. The names are the registry's error codes. -/
@@ -122,18 +155,23 @@ inductive Error where
   | tagInvalid
   /-- The manifest references a blob the registry does not hold. -/
   | manifestBlobUnknown
-  /-- There is no such manifest. -/
+  /-- There is no such manifest (or a referenced child manifest is absent). -/
   | manifestUnknown
   /-- There is no such blob. -/
   | blobUnknown
-  /-- The blob is referenced by a manifest and cannot be deleted. -/
+  /-- The blob or child manifest is referenced and cannot be deleted (or a
+  referenced child manifest cannot be overwritten as an index). -/
   | denied
   deriving DecidableEq, Repr
 
 /-- Why a manifest push is refused, if it is. `blob` is the registry's blob
-store. Every referenced hash must be well formed and present. -/
-def manifestRefusal (blob : Bytes → Option Bytes) (repo : Bytes) (reference : Reference)
-    (bytes : Bytes) (refs : List Bytes) : Option Error :=
+store, `manifest` and `manifestRefsOf` read the target repository's manifests
+and child-manifest lists, and `pinnedAsChild` says whether any manifest in
+that repository currently references `digestOf bytes` as a child manifest. -/
+def manifestRefusal (blob : Bytes → Option Bytes) (manifest : Bytes → Option Bytes)
+    (manifestRefsOf : Bytes → List Bytes) (pinnedAsChild : Bool) (repo : Bytes)
+    (reference : Reference) (bytes : Bytes) (refs : List Bytes) (manifestRefs : List Bytes)
+    (subject : Option Bytes) : Option Error :=
   if validName repo then
     let named :=
       match reference with
@@ -142,37 +180,69 @@ def manifestRefusal (blob : Bytes → Option Bytes) (repo : Bytes) (reference : 
     match named with
     | some error => some error
     | none =>
-      if refs.all fun hash => validHash hash && (blob hash).isSome then none
-      else some .manifestBlobUnknown
+      if !(subject.all fun s => (parseDigest s).isSome) then some .digestInvalid
+      else if !(refs.all fun hash => validHash hash && (blob hash).isSome) then
+        some .manifestBlobUnknown
+      else if !(manifestRefs.all fun child => (parseDigest child).isSome) then
+        some .digestInvalid
+      else if !(manifestRefs.all fun child =>
+          decide (child ≠ digestOf bytes) && (manifest child).isSome &&
+            (manifestRefsOf child).isEmpty) then
+        some .manifestUnknown
+      else if !manifestRefs.isEmpty && pinnedAsChild then
+        some .denied
+      else none
   else some .nameInvalid
 
 open Classical in
 /-- The registry's own rules. It is a specification, not a procedure: whether
-a blob is referenced is stated over every repository and manifest. -/
+a blob or child manifest is referenced is stated over the projection. -/
 noncomputable def step : Op → Registry → Except Error Registry
   | .putBlob hash bytes, registry =>
     if hash = sha256Hex bytes then
       .ok { registry with blob := assign registry.blob hash (some bytes) }
     else .error .digestInvalid
-  | .putManifest repo reference bytes refs, registry =>
-    match manifestRefusal registry.blob repo reference bytes refs with
+  | .putManifest repo reference bytes mediaType refs manifestRefs subject, registry =>
+    let pinned := decide (∃ parent, digestOf bytes ∈ registry.manifestRefs repo parent)
+    match manifestRefusal registry.blob (registry.manifest repo) (registry.manifestRefs repo)
+        pinned repo reference bytes refs manifestRefs subject with
     | some error => .error error
     | none =>
       .ok { registry with
         manifest := fun r d => if r = repo ∧ d = digestOf bytes then some bytes else registry.manifest r d
+        mediaType := fun r d => if r = repo ∧ d = digestOf bytes then some mediaType else registry.mediaType r d
         refs := fun r d => if r = repo ∧ d = digestOf bytes then refs else registry.refs r d
+        manifestRefs := fun r d => if r = repo ∧ d = digestOf bytes then manifestRefs else registry.manifestRefs r d
+        subject := fun r d => if r = repo ∧ d = digestOf bytes then subject else registry.subject r d
         tag := fun r t =>
           if r = repo ∧ reference = .tag t then some (digestOf bytes) else registry.tag r t }
   | .deleteManifest repo digest, registry =>
     if validName repo then
-      match registry.manifest repo digest with
-      | some _ =>
-        .ok { registry with
-          manifest := fun r d => if r = repo ∧ d = digest then none else registry.manifest r d
-          refs := fun r d => if r = repo ∧ d = digest then [] else registry.refs r d
-          tag := fun r t =>
-            if r = repo ∧ registry.tag r t = some digest then none else registry.tag r t }
-      | none => .error .manifestUnknown
+      if (parseDigest digest).isSome then
+        match registry.manifest repo digest with
+        | some _ =>
+          if ∃ parent, digest ∈ registry.manifestRefs repo parent then .error .denied
+          else
+            .ok { registry with
+              manifest := fun r d => if r = repo ∧ d = digest then none else registry.manifest r d
+              mediaType := fun r d => if r = repo ∧ d = digest then none else registry.mediaType r d
+              refs := fun r d => if r = repo ∧ d = digest then [] else registry.refs r d
+              manifestRefs := fun r d => if r = repo ∧ d = digest then [] else registry.manifestRefs r d
+              subject := fun r d => if r = repo ∧ d = digest then none else registry.subject r d
+              tag := fun r t =>
+                if r = repo ∧ registry.tag r t = some digest then none else registry.tag r t }
+        | none => .error .manifestUnknown
+      else .error .digestInvalid
+    else .error .nameInvalid
+  | .deleteTag repo name, registry =>
+    if validName repo then
+      if validTag name then
+        match registry.tag repo name with
+        | some _ =>
+          .ok { registry with
+            tag := fun r t => if r = repo ∧ t = name then none else registry.tag r t }
+        | none => .error .manifestUnknown
+      else .error .tagInvalid
     else .error .nameInvalid
   | .deleteBlob hash, registry =>
     match registry.blob hash with
@@ -198,28 +268,48 @@ def tagOf : Option Node → Option Bytes
 def project (contents : Contents) (tree : Node) : Registry where
   blob hash := fileAt contents tree [blobsDir, sha256Dir, hash]
   manifest repo digest := fileAt contents tree [reposDir, repo, manifestsDir, digest]
+  mediaType repo digest := fileAt contents tree [reposDir, repo, mediaTypesDir, digest]
   refs repo digest := linesOf (fileAt contents tree [reposDir, repo, refsDir, digest])
+  manifestRefs repo digest := linesOf (fileAt contents tree [reposDir, repo, manifestRefsDir, digest])
+  subject repo digest := fileAt contents tree [reposDir, repo, subjectsDir, digest]
   tag repo name := tagOf (Tree.lookup tree [reposDir, repo, tagsDir, name])
 
-/-- The three directories of one repository. -/
+/-- The six directories of one repository, in ascending name order. -/
 structure Repo where
+  /-- The entries of `manifest-refs`. -/
+  manifestRefs : Entries
   /-- The entries of `manifests`. -/
   manifests : Entries
+  /-- The entries of `media-types`. -/
+  mediaTypes : Entries
   /-- The entries of `refs`. -/
   refs : Entries
+  /-- The entries of `subjects`. -/
+  subjects : Entries
   /-- The entries of `tags`. -/
   tags : Entries
 
 /-- A repository's directories as they stand in a tree; all empty for a
 repository the tree does not have. -/
 def repoAt (tree : Node) (repo : Bytes) : Repo where
+  manifestRefs := dirAt tree [reposDir, repo, manifestRefsDir]
   manifests := dirAt tree [reposDir, repo, manifestsDir]
+  mediaTypes := dirAt tree [reposDir, repo, mediaTypesDir]
   refs := dirAt tree [reposDir, repo, refsDir]
+  subjects := dirAt tree [reposDir, repo, subjectsDir]
   tags := dirAt tree [reposDir, repo, tagsDir]
 
-/-- A repository's directory node. -/
+/-- A repository's directory node, with entries in strictly ascending byte
+order (`manifest-refs < manifests < media-types < refs < subjects < tags`). -/
 def Repo.node (repo : Repo) : Node :=
-  .dir [(manifestsDir, .dir repo.manifests), (refsDir, .dir repo.refs), (tagsDir, .dir repo.tags)]
+  .dir [
+    (manifestRefsDir, .dir repo.manifestRefs),
+    (manifestsDir, .dir repo.manifests),
+    (mediaTypesDir, .dir repo.mediaTypes),
+    (refsDir, .dir repo.refs),
+    (subjectsDir, .dir repo.subjects),
+    (tagsDir, .dir repo.tags)
+  ]
 
 /-- The tree with one repository's directory replaced. -/
 def setRepo (tree : Node) (repo : Bytes) (new : Repo) : Node :=
@@ -233,11 +323,17 @@ def blobEntries (tree : Node) : Entries :=
 def setBlobs (tree : Node) (entries : Entries) : Node :=
   setEntry tree blobsDir sha256Dir (.dir entries)
 
-/-- Whether any reference file of any repository lists a blob. -/
+/-- Whether any blob reference file of any repository lists a blob. -/
 def referenced (contents : Contents) (tree : Node) (hash : Bytes) : Bool :=
   (dirAt tree [reposDir]).any fun repo =>
     (dirAt repo.2 [refsDir]).any fun entry =>
       (linesOf (bytesOf contents (some entry.2))).contains hash
+
+/-- Whether any image index in `repo` references `digest` as a child
+manifest. -/
+def manifestReferenced (contents : Contents) (tree : Node) (repo digest : Bytes) : Bool :=
+  (repoAt tree repo).manifestRefs.any fun entry =>
+    (linesOf (bytesOf contents (some entry.2))).contains digest
 
 /-- What a write does to the tree. -/
 def apply (contents : Contents) : Op → Node → Except Error Node
@@ -245,28 +341,57 @@ def apply (contents : Contents) : Op → Node → Except Error Node
     if hash = sha256Hex bytes then
       .ok (setBlobs tree (Tree.insert hash (contents.file bytes) (blobEntries tree)))
     else .error .digestInvalid
-  | .putManifest repo reference bytes refs, tree =>
-    match manifestRefusal (project contents tree).blob repo reference bytes refs with
+  | .putManifest repo reference bytes mediaType refs manifestRefs subject, tree =>
+    let reg := project contents tree
+    let pinned := manifestReferenced contents tree repo (digestOf bytes)
+    match manifestRefusal reg.blob (reg.manifest repo) (reg.manifestRefs repo) pinned
+        repo reference bytes refs manifestRefs subject with
     | some error => .error error
     | none =>
       let old := repoAt tree repo
+      let d := digestOf bytes
       .ok (setRepo tree repo {
-        manifests := Tree.insert (digestOf bytes) (contents.file bytes) old.manifests
-        refs := Tree.insert (digestOf bytes) (contents.file (unlines refs)) old.refs
+        manifestRefs :=
+          if manifestRefs.isEmpty then Tree.erase d old.manifestRefs
+          else Tree.insert d (contents.file (unlines manifestRefs)) old.manifestRefs
+        manifests := Tree.insert d (contents.file bytes) old.manifests
+        mediaTypes := Tree.insert d (contents.file mediaType) old.mediaTypes
+        refs := Tree.insert d (contents.file (unlines refs)) old.refs
+        subjects :=
+          match subject with
+          | some s => Tree.insert d (contents.file s) old.subjects
+          | none => Tree.erase d old.subjects
         tags :=
           match reference with
-          | .tag name => Tree.insert name (.symlink (target (digestOf bytes))) old.tags
+          | .tag name => Tree.insert name (.symlink (target d)) old.tags
           | .digest _ => old.tags })
   | .deleteManifest repo digest, tree =>
     if validName repo then
-      match (project contents tree).manifest repo digest with
-      | some _ =>
-        let old := repoAt tree repo
-        .ok (setRepo tree repo {
-          manifests := Tree.erase digest old.manifests
-          refs := Tree.erase digest old.refs
-          tags := old.tags.filter fun entry => decide (entry.2 ≠ .symlink (target digest)) })
-      | none => .error .manifestUnknown
+      if (parseDigest digest).isSome then
+        match (project contents tree).manifest repo digest with
+        | some _ =>
+          if manifestReferenced contents tree repo digest then .error .denied
+          else
+            let old := repoAt tree repo
+            .ok (setRepo tree repo {
+              manifestRefs := Tree.erase digest old.manifestRefs
+              manifests := Tree.erase digest old.manifests
+              mediaTypes := Tree.erase digest old.mediaTypes
+              refs := Tree.erase digest old.refs
+              subjects := Tree.erase digest old.subjects
+              tags := old.tags.filter fun entry => decide (entry.2 ≠ .symlink (target digest)) })
+        | none => .error .manifestUnknown
+      else .error .digestInvalid
+    else .error .nameInvalid
+  | .deleteTag repo name, tree =>
+    if validName repo then
+      if validTag name then
+        match (project contents tree).tag repo name with
+        | some _ =>
+          let old := repoAt tree repo
+          .ok (setRepo tree repo { old with tags := Tree.erase name old.tags })
+        | none => .error .manifestUnknown
+      else .error .tagInvalid
     else .error .nameInvalid
   | .deleteBlob hash, tree =>
     match (project contents tree).blob hash with
@@ -278,8 +403,10 @@ def apply (contents : Contents) : Op → Node → Except Error Node
 /-! ## The invariant -/
 
 /-- A registry state is sound when every blob and manifest is stored under
-its own digest, every tag names a present manifest, and every blob a present
-manifest references is present. -/
+its own digest, every tag names a present manifest, every blob a present
+manifest references is present, no absent manifest holds child-manifest
+references, and every child manifest an image index references is a present
+leaf manifest in that repository. -/
 structure Sound (registry : Registry) : Prop where
   /-- A blob's name is the SHA-256 of its bytes. -/
   blobs : ∀ hash bytes, registry.blob hash = some bytes → hash = sha256Hex bytes
@@ -289,9 +416,17 @@ structure Sound (registry : Registry) : Prop where
   /-- A tag's manifest exists. -/
   tags : ∀ repo name digest, registry.tag repo name = some digest →
     (registry.manifest repo digest).isSome = true
-  /-- A present manifest's blobs exist. -/
+  /-- A present manifest's referenced blobs exist. -/
   complete : ∀ repo digest hash, (registry.manifest repo digest).isSome = true →
     hash ∈ registry.refs repo digest → (registry.blob hash).isSome = true
+  /-- An absent manifest holds no child-manifest references. -/
+  manifestRefsExist : ∀ repo digest, (registry.manifest repo digest).isNone = true →
+    registry.manifestRefs repo digest = []
+  /-- Every child manifest referenced by a present index exists in that
+  repository and is itself a leaf manifest (no index-of-index cycles). -/
+  manifestComplete : ∀ repo digest child, (registry.manifest repo digest).isSome = true →
+    child ∈ registry.manifestRefs repo digest →
+    (registry.manifest repo child).isSome = true ∧ (registry.manifestRefs repo child).isEmpty = true
 
 /-- The trees the surface presents: canonical, with a sound projection. -/
 def WellFormed (contents : Contents) (tree : Node) : Prop :=
@@ -311,16 +446,33 @@ matter. -/
 def getBlob (registry : Registry) (hash : Bytes) : Option Bytes :=
   registry.blob hash
 
-/-- The manifest a reference names in a repository, with its digest. -/
-def getManifest (registry : Registry) (repo : Bytes) : Reference → Option (Bytes × Bytes)
+/-- The manifest a reference names in a repository, with its digest and
+persisted `Content-Type` (`defaultMediaType` if absent). -/
+def getManifest (registry : Registry) (repo : Bytes) : Reference → Option (Bytes × Bytes × Bytes)
   | .tag name =>
     (registry.tag repo name).bind fun digest =>
-      (registry.manifest repo digest).map fun bytes => (digest, bytes)
-  | .digest digest => (registry.manifest repo digest).map fun bytes => (digest, bytes)
+      (registry.manifest repo digest).map fun bytes =>
+        (digest, bytes, (registry.mediaType repo digest).getD defaultMediaType)
+  | .digest digest =>
+    (registry.manifest repo digest).map fun bytes =>
+      (digest, bytes, (registry.mediaType repo digest).getD defaultMediaType)
 
 /-- The tags of a repository that resolve, in byte order. -/
 def tags (tree : Node) (repo : Bytes) : List Bytes :=
   (repoAt tree repo).tags.filterMap fun entry => (tagOf (some entry.2)).map fun _ => entry.1
+
+/-- The OCI v1.1 Referrers list for `subject` in `repo`: descriptors of all
+present manifests in `repo` whose persisted `subject` equals `subject`, in
+digest order. -/
+def referrers (contents : Contents) (tree : Node) (repo subject : Bytes) : List Referrer :=
+  let reg := project contents tree
+  (repoAt tree repo).manifests.filterMap fun entry =>
+    match bytesOf contents (some entry.2) with
+    | some bytes =>
+      if reg.subject repo entry.1 = some subject then
+        some ⟨entry.1, bytes.length, (reg.mediaType repo entry.1).getD defaultMediaType⟩
+      else none
+    | none => none
 
 /-! ## Requests -/
 
@@ -335,14 +487,22 @@ inductive Request where
   | putBlob (digest : Bytes) (bytes : Bytes)
   /-- A cross-repository mount of a blob from repository `source`. -/
   | mountBlob (source digest : Bytes)
+  /-- `HEAD` of a manifest. -/
+  | headManifest (reference : Reference)
   /-- `GET` of a manifest. -/
   | getManifest (reference : Reference)
-  /-- `PUT` of a manifest, with the digests of the blobs it references. -/
-  | putManifest (reference : Reference) (bytes : Bytes) (refs : List Bytes)
+  /-- `PUT` of a manifest or image index, with its `Content-Type`, blob
+  digests, child manifest digests, and optional OCI v1.1 `subject` digest. -/
+  | putManifest (reference : Reference) (bytes : Bytes) (mediaType : Bytes)
+      (refs : List Bytes) (manifestRefs : List Bytes) (subject : Option Bytes)
   /-- The tag list. -/
   | listTags
+  /-- OCI v1.1 Referrers API: `GET /v2/<name>/referrers/<digest>`. -/
+  | referrers (subject : Bytes)
   /-- `DELETE` of a manifest by digest. -/
   | deleteManifest (digest : Bytes)
+  /-- `DELETE` of a tag (`DELETE /v2/<name>/manifests/<tag>`). -/
+  | deleteTag (name : Bytes)
   /-- `DELETE` of a blob. -/
   | deleteBlob (digest : Bytes)
 
@@ -359,24 +519,30 @@ inductive Response where
   | found (size : Nat)
   /-- The blob's bytes. -/
   | blob (bytes : Bytes)
-  /-- The manifest and its digest. -/
-  | manifest (digest bytes : Bytes)
+  /-- `HEAD` of a manifest: its digest, byte length, and persisted `Content-Type`. -/
+  | manifestHead (digest : Bytes) (size : Nat) (mediaType : Bytes)
+  /-- `GET` of a manifest: its digest, bytes, and persisted `Content-Type`. -/
+  | manifest (digest bytes mediaType : Bytes)
   /-- The repository's tags. -/
   | tags (names : List Bytes)
+  /-- OCI v1.1 Referrers descriptors. -/
+  | referrers (descriptors : List Referrer)
   /-- The blob or manifest was stored under this digest. -/
   | created (digest : Bytes)
-  /-- The blob is available to the repository; nothing was written. -/
+  /-- The blob is available to the repository (`201 Created`); nothing was written. -/
   | mounted
-  /-- The blob or manifest was deleted. -/
+  /-- Cross-repository mount miss: fall back to a regular upload session
+  (`202 Accepted` per OCI Distribution Spec v1.1); nothing was written. -/
+  | uploadFallback
+  /-- The blob, manifest, or tag was deleted. -/
   | deleted
   /-- The request was refused. -/
   | refused (error : Error)
 
 /-- The verb a request's token must grant on the ref the surface serves:
-`read` for the four reads, `commit` for everything else, the mount
-included. -/
+`read` for the read calls, `commit` for everything else, the mount included. -/
 def Request.verb : Request → Authz.Verb
-  | .headBlob _ | .getBlob _ | .getManifest _ | .listTags => .read
+  | .headBlob _ | .getBlob _ | .headManifest _ | .getManifest _ | .listTags | .referrers _ => .read
   | _ => .commit
 
 /-- Applies a write and answers `done` when it is accepted. -/
@@ -384,6 +550,11 @@ def write (contents : Contents) (op : Op) (done : Response) (tree : Node) : Resp
   match apply contents op tree with
   | .ok tree' => (done, tree')
   | .error error => (.refused error, tree)
+
+/-- Validates a manifest reference's digest syntax when addressed by digest. -/
+def validManifestRef : Reference → Bool
+  | .tag _ => true
+  | .digest d => (parseDigest d).isSome
 
 /-- Serves one request: the answer, and the tree afterwards. The repository
 name and every digest are validated first. -/
@@ -402,23 +573,46 @@ def serve (contents : Contents) (call : Call) (tree : Node) : Response × Node :
     | .headBlob digest => blobOf digest fun _ bytes => (.found bytes.length, tree)
     | .getBlob digest => blobOf digest fun _ bytes => (.blob bytes, tree)
     | .mountBlob source digest =>
-      if validRepo source then blobOf digest fun _ _ => (.mounted, tree)
+      if validRepo source then
+        match parseDigest digest with
+        | some hash =>
+          match getBlob registry hash with
+          | some _ => (.mounted, tree)
+          | none => (.uploadFallback, tree)
+        | none => (.refused .digestInvalid, tree)
       else (.refused .nameInvalid, tree)
     | .putBlob digest bytes =>
       match parseDigest digest with
       | some hash => write contents (.putBlob hash bytes) (.created digest) tree
       | none => (.refused .digestInvalid, tree)
+    | .headManifest reference =>
+      if !validManifestRef reference then (.refused .digestInvalid, tree)
+      else
+        match getManifest registry repo reference with
+        | some (digest, bytes, mediaType) => (.manifestHead digest bytes.length mediaType, tree)
+        | none => (.refused .manifestUnknown, tree)
     | .getManifest reference =>
-      match getManifest registry repo reference with
-      | some (digest, bytes) => (.manifest digest bytes, tree)
-      | none => (.refused .manifestUnknown, tree)
-    | .putManifest reference bytes refs =>
+      if !validManifestRef reference then (.refused .digestInvalid, tree)
+      else
+        match getManifest registry repo reference with
+        | some (digest, bytes, mediaType) => (.manifest digest bytes mediaType, tree)
+        | none => (.refused .manifestUnknown, tree)
+    | .putManifest reference bytes mediaType refs manifestRefs subject =>
       match refs.mapM parseDigest with
       | some hashes =>
-        write contents (.putManifest repo reference bytes hashes) (.created (digestOf bytes)) tree
+        write contents (.putManifest repo reference bytes mediaType hashes manifestRefs subject)
+          (.created (digestOf bytes)) tree
       | none => (.refused .digestInvalid, tree)
     | .listTags => (.tags (tags tree repo), tree)
-    | .deleteManifest digest => write contents (.deleteManifest repo digest) .deleted tree
+    | .referrers subject =>
+      match parseDigest subject with
+      | some _ => (.referrers (referrers contents tree repo subject), tree)
+      | none => (.refused .digestInvalid, tree)
+    | .deleteManifest digest =>
+      match parseDigest digest with
+      | some _ => write contents (.deleteManifest repo digest) .deleted tree
+      | none => (.refused .digestInvalid, tree)
+    | .deleteTag name => write contents (.deleteTag repo name) .deleted tree
     | .deleteBlob digest =>
       match parseDigest digest with
       | some hash => write contents (.deleteBlob hash) .deleted tree

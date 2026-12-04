@@ -46,14 +46,26 @@ def sha256Dir : Bytes := [0x73, 0x68, 0x61, 0x32, 0x35, 0x36]
 /-- `repos`. -/
 def reposDir : Bytes := [0x72, 0x65, 0x70, 0x6F, 0x73]
 
+/-- `manifest-refs`: child manifest digests referenced by an image index. -/
+def manifestRefsDir : Bytes := Ident.ascii "manifest-refs"
+
 /-- `manifests`. -/
 def manifestsDir : Bytes := [0x6D, 0x61, 0x6E, 0x69, 0x66, 0x65, 0x73, 0x74, 0x73]
+
+/-- `media-types`: persisted `Content-Type` of each manifest. -/
+def mediaTypesDir : Bytes := Ident.ascii "media-types"
 
 /-- `refs`. -/
 def refsDir : Bytes := [0x72, 0x65, 0x66, 0x73]
 
+/-- `subjects`: optional OCI v1.1 `subject` manifest digest of each manifest. -/
+def subjectsDir : Bytes := Ident.ascii "subjects"
+
 /-- `tags`. -/
 def tagsDir : Bytes := [0x74, 0x61, 0x67, 0x73]
+
+/-- Default manifest `Content-Type` when a tree predates `media-types/`. -/
+def defaultMediaType : Bytes := Ident.ascii "application/vnd.oci.image.manifest.v1+json"
 
 /-- `sha256:`, the start of every digest. -/
 def digestPrefix : Bytes := [0x73, 0x68, 0x61, 0x32, 0x35, 0x36, 0x3A]
@@ -73,6 +85,26 @@ def parseDigest (digest : Bytes) : Option Bytes :=
   if digestPrefix.isPrefixOf digest && validHash (digest.drop digestPrefix.length) then
     some (digest.drop digestPrefix.length)
   else none
+
+/-- Every computed manifest digest parses back to its SHA-256 hex text. -/
+theorem parseDigest_digestOf (bytes : Bytes) : parseDigest (digestOf bytes) = some (sha256Hex bytes) := by
+  simp [parseDigest, digestOf, validHash_sha256Hex]
+
+/-- A valid digest holds no line feed, so it can be written on one line of a
+`manifest-refs` file. -/
+theorem parseDigest_clean {digest hash : Bytes} (parsed : parseDigest digest = some hash) :
+    0x0A ∉ digest := by
+  unfold parseDigest at parsed
+  split at parsed
+  · next ok =>
+    simp only [Bool.and_eq_true] at ok
+    obtain ⟨rest, rfl⟩ := List.isPrefixOf_iff_prefix.mp ok.1
+    simp only [List.drop_left] at ok
+    intro mem
+    rcases List.mem_append.mp mem with inPrefix | inRest
+    · exact absurd inPrefix (by decide : (0x0A : UInt8) ∉ digestPrefix)
+    · exact validHash_clean ok.2 inRest
+  · cases parsed
 
 /-- The link target of a tag that names a manifest digest. -/
 def target (digest : Bytes) : Bytes :=

@@ -50,24 +50,28 @@ Every accepted request is about a readable domain
 * Pack PUT carries the pack and nothing else. The gateway derives the index
   (`Format.Pack.indexOf`) and runs `Format.Pack.verify` on the uploaded
   bytes and that index (`verified`); zstd decompression is the one
-  parameter. A pack that is not there is stored with its index. A pack that
-  is there is not rewritten, and what happens next follows
-  `Terrane.Collect`: without a tombstone the answer is `ok`; under a
-  tombstone younger than `delay - skew` (`recent`, which is
-  `Collect.young`) the tombstone is removed and the answer is `ok`; under
-  an older one nothing is written and the answer is `pending`, so the
-  client asks `has` again. A tombstone whose pack is gone is the collector's
-  to remove, and is answered `pending` too.
+  parameter. A pack that is not there is stored with its index under a fresh
+  16-byte per-upload nonce (`config.packNonce`, forming non-reusable
+  `<id>-<nonce>` storage keys). A pack that is there is not rewritten, and
+  what happens next follows `Terrane.Collect`: without a tombstone the answer
+  is `ok`; under a tombstone younger than `delay - skew` (`recent`, which is
+  `Collect.young`) the tombstone for that pack's nonce is removed and the
+  answer is `ok`; under an older one nothing is written and the answer is
+  `pending`, so the client asks `has` again. A tombstone whose pack is gone
+  is the collector's to remove, and is answered `pending` too.
 * Ref PUT requires exactly one condition, reads the current record, turns
   the condition into the expected record (`Condition.expected`), requires
   `admin` when the new record raises the epoch, requires every object
   reachable from the new commit to be resolvable in the ref's domain or in
-  `public` (`closed`, by `Domains.observe`), computes itself whether the new
-  commit descends from the replaced one (`ancestry`), and then decides with
-  `Refs.check`. An accepted write is one compare-and-swap followed by one
-  log entry. A write that loses is answered with the current record only
-  when the token permits `read` of that ref (`conflicted`), and `absent`
-  otherwise.
+  `public` (`closed`, by `Domains.observe`), requires a commit target to pass
+  `config.commitValid` (`validCommitTarget`: object kind is `.commit`,
+  canonical CBOR decodes, and strict Ed25519 signature verifies — checked
+  only after `closed` so callers cannot probe unreadable domains), computes
+  itself whether the new commit descends from the replaced one (`ancestry`),
+  and then decides with `Refs.check`. An accepted write is one
+  compare-and-swap followed by one log entry. A write that loses is answered
+  with the current record only when the token permits `read` of that ref
+  (`conflicted`), and `absent` otherwise.
 
 ## Effects
 
@@ -94,10 +98,17 @@ open Terrane.Format
 
 /-! ## The store as the gateway reads it -/
 
+/-- The fallback 16-byte nonce (all zeros) used when a shelf does not record an
+explicit nonce for a stored pack. -/
+def defaultNonce : Bytes := List.replicate Keys.nonceBytes 0
+
 /-- What one domain holds, as the gateway reads it from the bucket. -/
 structure Shelf where
   /-- Every pack of the domain: its identifier and its stored index. -/
   packs : List (Digest × Pack.Index)
+  /-- The 16-byte per-upload storage nonce of each pack, forming its
+  non-reusable `.pack`, `.idx`, and `gc/trash/` keys (`<id>-<nonce>`). -/
+  packNonces : List (Digest × Bytes) := []
   /-- The tombstones of the domain's packs: the pack, the value under the
   tombstone key, and that key's modification time as the store reports it. -/
   tombstones : List (Digest × Records.Tombstone × Nat)
@@ -107,7 +118,17 @@ structure Shelf where
   logs : List (Refs.Name × Refs.Record)
 
 /-- A domain that holds nothing. -/
-def Shelf.empty : Shelf := ⟨[], [], [], []⟩
+def Shelf.empty : Shelf := ⟨[], [], [], [], []⟩
+
+/-- The storage nonce of a pack in this domain, or `defaultNonce` when none
+was explicitly recorded. -/
+def Shelf.nonceOf (shelf : Shelf) (pack : Digest) : Bytes :=
+  (shelf.packNonces.lookup pack).getD defaultNonce
+
+/-- Whether every explicitly recorded pack nonce in this domain has the
+16-byte length `Keys.nonceBytes`. -/
+def Shelf.noncesValid (shelf : Shelf) : Bool :=
+  shelf.packNonces.all fun row => row.2.length == Keys.nonceBytes
 
 /-- The record of a ref, or `none` when the name was never written. -/
 def Shelf.record (shelf : Shelf) (name : Refs.Name) : Option Refs.Record :=
@@ -199,6 +220,15 @@ structure Config extends Reader where
   (`Format.Commit`), for the ref log. Consulted only for a commit the
   closure condition found resolvable. -/
   stamp : Digest → Digest × Nat
+  /-- Fresh 16-byte random nonce drawn for a pack upload, forming its
+  non-reusable `.pack` and `.idx` keys (`<id>-<nonce>`). -/
+  packNonce : Bytes
+  /-- Whether a resolvable target identifier names a stored commit object
+  whose canonical CBOR decodes as a `Format.Commit` and whose strict RFC 8032
+  Ed25519 signature verifies against its `signerKey`. Consulted only for a
+  commit target that `closed` found resolvable in the caller's masked store,
+  so callers cannot probe objects outside their readable domains. -/
+  commitValid : Digest → Bool
 
 /-- A request as the gateway receives it. -/
 structure Request where
@@ -285,10 +315,11 @@ def Response.bytes (response : Response) : Option Bytes :=
 
 /-- A change the gateway makes to the store. -/
 inductive Effect where
-  /-- Store a verified pack and the index derived from it. -/
-  | putPack (domain : Domain) (pack : Digest) (bytes : Bytes) (index : Pack.Index)
+  /-- Store a verified pack and the index derived from it under a fresh
+  per-upload nonce. -/
+  | putPack (domain : Domain) (pack : Digest) (nonce : Bytes) (bytes : Bytes) (index : Pack.Index)
   /-- Remove the young tombstone of a pack that was uploaded again. -/
-  | restore (domain : Domain) (pack : Digest)
+  | restore (domain : Domain) (pack : Digest) (nonce : Bytes)
   /-- Replace a ref record with one compare-and-swap against `expected`. -/
   | swapRef (domain : Domain) (name : Refs.Name) (expected : Option Refs.Record)
       (new : Refs.Record)
@@ -322,9 +353,10 @@ def Operation.allowed : Operation → Bool
 /-- The requests an effect sends, in order. A pack is written before its
 index, so an index is never visible without its pack. -/
 def Effect.operations : Effect → List Operation
-  | .putPack domain pack bytes index =>
-    [.create (.pack domain pack) bytes, .create (.index domain pack) (Pack.encodeIndex index)]
-  | .restore domain pack => [.delete (.tombstone domain pack)]
+  | .putPack domain pack nonce bytes index =>
+    [.create (.pack domain pack nonce) bytes,
+      .create (.index domain pack nonce) (Pack.encodeIndex index)]
+  | .restore domain pack nonce => [.delete (.tombstone domain pack nonce)]
   | .swapRef domain name expected new =>
     [.swap (.ref domain name) (expected.map RefRecord.encode) (RefRecord.encode new)]
   | .appendLog domain name entry =>
@@ -332,13 +364,13 @@ def Effect.operations : Effect → List Operation
 
 /-- The domain an effect changes. -/
 def Effect.domain : Effect → Domain
-  | .putPack domain _ _ _ | .restore domain _ | .swapRef domain _ _ _ | .appendLog domain _ _ =>
+  | .putPack domain _ _ _ _ | .restore domain _ _ | .swapRef domain _ _ _ | .appendLog domain _ _ =>
     domain
 
 /-- The domain whose content a key belongs to: the domain of its prefix, or
 for a tombstone the domain of the pack it marks. -/
 def owner : Keys.Key → Option Domain
-  | .tombstone domain _ => some domain
+  | .tombstone domain _ _ => some domain
   | key => key.domain?
 
 /-- The store with one domain replaced. -/
@@ -347,9 +379,12 @@ def update (shelves : Domain → Shelf) (domain : Domain) (shelf : Shelf) : Doma
 
 /-- The store after an effect. -/
 def apply (shelves : Domain → Shelf) : Effect → Domain → Shelf
-  | .putPack domain pack _ index =>
-    update shelves domain { shelves domain with packs := (pack, index) :: (shelves domain).packs }
-  | .restore domain pack =>
+  | .putPack domain pack nonce _ index =>
+    update shelves domain
+      { shelves domain with
+        packs := (pack, index) :: (shelves domain).packs
+        packNonces := (pack, nonce) :: (shelves domain).packNonces }
+  | .restore domain pack _ =>
     update shelves domain
       { shelves domain with
         tombstones := (shelves domain).tombstones.filter fun row => row.1 != pack }
@@ -459,7 +494,9 @@ def serveRead (reader : Reader) (readable : List Domain) (shelves : Domain → S
       ⟨.ok, .links (ranges.map fun range =>
         (keyOf (reader.ask readable (view false shelves) (.presign domain range.pack))).map
           fun key =>
-            ⟨reader.sign (.pack key.1 key.2) (now + presignLifetime), now + presignLifetime⟩)⟩
+            ⟨reader.sign (.pack key.1 key.2 ((shelves key.1).nonceOf key.2))
+                (now + presignLifetime),
+              now + presignLifetime⟩)⟩
   | .refGet domain name =>
     match (shelves domain).record name with
     | none => absent
@@ -501,12 +538,13 @@ def servePackPut (config : Config) (shelves : Domain → Shelf) (now : Nat) (req
       match (shelves domain).packs.lookup pack, (shelves domain).tombstones.lookup pack with
       | some _, none => (⟨.ok, .none⟩, [])
       | some _, some mark =>
-        if recent config.timing now mark then (⟨.ok, .none⟩, [.restore domain pack])
+        if recent config.timing now mark then
+          (⟨.ok, .none⟩, [.restore domain pack ((shelves domain).nonceOf pack)])
         else (⟨.pending, .none⟩, [])
       | none, some _ => (⟨.pending, .none⟩, [])
       | none, none =>
         if config.room < request.body.length then (⟨.quota, .none⟩, [])
-        else (⟨.created, .none⟩, [.putPack domain pack request.body index])
+        else (⟨.created, .none⟩, [.putPack domain pack config.packNonce request.body index])
 
 /-- The record a conditional write expects, or `none` when the condition
 already fails against the current record: a swap that names another `seq`,
@@ -577,9 +615,18 @@ def writeRef (config : Config) (current : Option Refs.Record) (domain : Domain)
   | .badName => (⟨.invalid, .none⟩, [])
   | .invalid => (⟨.invalid, .none⟩, [])
 
+/-- Whether the target of a ref write is a valid commit object: a deletion
+names no object; a commit target must pass `config.commitValid` (its stored
+object has kind `.commit`, decodes as canonical CBOR, and verifies under
+strict RFC 8032 Ed25519). -/
+def validCommitTarget (config : Config) : Refs.Target → Bool
+  | .deleted => true
+  | .commit id => config.commitValid id
+
 /-- Decides a ref write whose condition and new record were read, against
 the current record. In order: the condition, `admin` for a raised epoch, the
-closure condition, then the compare-and-swap. -/
+closure condition, commit signature/kind validation (only on resolvable
+targets), then the compare-and-swap. -/
 def decideRefPut (config : Config) (readable : List Domain) (shelves : Domain → Shelf) (now : Nat)
     (token : Authz.Token) (domain : Domain) (name : Refs.Name) (current : Option Refs.Record)
     (condition : Condition) (new : Refs.Record) : Response × List Effect :=
@@ -590,6 +637,7 @@ def decideRefPut (config : Config) (readable : List Domain) (shelves : Domain �
         !token.scope.permits now (epochs shelves) ⟨domain, some (refPath name), .admin⟩ then
       (absent, [])
     else if !closed config.toReader readable shelves domain new.target then (absent, [])
+    else if !validCommitTarget config new.target then (⟨.invalid, .none⟩, [])
     else
       writeRef config current domain
         ⟨name, expected, new, fence token (refPath name), ancestry config current new, now⟩

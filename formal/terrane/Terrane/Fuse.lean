@@ -17,11 +17,14 @@ handling, as a function from a state and a request to a state and a reply
 ## State
 
 The state is the connection's inode table (`Mount.Conn`), a lookup count per
-inode number, and the open handles.
+inode number, the open handles, the per-inode refcounted passthrough backing
+table (`backings`), and whether `FUSE_DESTROY` has drained the connection
+(`destroyed`).
 
 * A node gets its number the first time the kernel is told of it, by a
   LOOKUP reply or a READDIRPLUS entry, and keeps it for the life of the
   connection. Each such reply adds one to the number's count (`enter`).
+  No node ever receives `unknownIno` (`0xFFFFFFFF`, `Mount.ino_ne_unknown`).
 * FORGET subtracts what the kernel says it forgot. A number whose count is
   zero is forgotten: a request that names it is answered `ESTALE`
   (`State.path`), and so is a request naming a number never given out. The
@@ -36,28 +39,41 @@ number, so the two agree.
 ## Requests
 
 * LOOKUP, GETATTR, READLINK answer from the index. Each entry and attribute
-  reply carries a cache timeout: unlimited when the view is pinned to a
-  commit, zero when it follows a ref (`timeout`). Generation is 0.
+  reply carries an unlimited cache timeout (`timeout`, `2^32` seconds ≈ 136
+  years, avoiding `2^64 - 1` which wraps to `-1` in Linux signed `time64_t`)
+  for both pinned and following views: every FUSE mount serves one immutable
+  tree, and when a following view advances to a new commit, `Realize.replace`
+  installs a fresh mount beneath it and detaches the old one. Generation is 0.
 * OPENDIR gives a handle. READDIR and READDIRPLUS take an offset, which is a
   position in the directory's listing: 0 is `.`, 1 is `..`, and `2 + k` is
   entry `k` of the directory's run. A reply holds as many whole entries from
   that position as fit the kernel's buffer (`page`); each entry carries the
-  offset of the one after it. READDIR reports inode number `unknownIno` for
-  every entry, because it does not count as a lookup. READDIRPLUS gives each
-  child its number and attributes and counts one lookup for it; `.` and `..`
-  carry no attributes and count nothing.
-* OPEN of a file asks the host cache for a descriptor of the file's sealed
-  file, by sealed-file id, under the mount's lease (`Env.obtain`). When the
-  file is not resident the cache fetches, verifies, and seals it first; the
-  server waits. A file's bytes are never copied into the server's memory to
-  be checked: the sealed file was verified when it was sealed and cannot
-  change (`Host.Seal`).
+  offset of the one after it. READDIR reports `fuse_dirent.ino = unknownIno`
+  for every entry, because it does not count as a lookup. READDIRPLUS gives
+  each child its number and attributes (`fuse_entry_out.nodeid = ino`,
+  `fuse_dirent.ino = ino`) and counts one lookup for it; `.` and `..` carry
+  `fuse_dirent.ino = unknownIno` while `fuse_entry_out.nodeid = 0` (encoded
+  as `none` in `Reply.entriesPlus`), so the kernel caches no entry and counts
+  no lookup for them.
+* OPEN of an empty file (`size = 0`) allocates an `emptyFile` handle without
+  calling `Env.obtain` or registering a backing file; reads always return
+  `[]`. OPEN of a non-empty file asks the host cache for a descriptor of the
+  file's sealed file, by sealed-file id, under the mount's lease
+  (`Env.obtain`). When the file is not resident the cache fetches, verifies,
+  and seals it first; the server waits. A file's bytes are never copied into
+  the server's memory to be checked: the sealed file was verified when it was
+  sealed and cannot change (`Host.Seal`).
 * READ has two paths, and both return the same bytes (`delivered_exact`).
-  With passthrough, the OPEN reply names the descriptor as the handle's
-  backing file and the kernel reads it without calling the server. Without
-  it, the kernel sends READ and the server answers the requested range from
-  the same descriptor (`Env.read`). The server answers READ whenever it is
-  asked, whatever was negotiated.
+  With passthrough, the OPEN reply names the backing id of the inode's
+  registered sealed-file descriptor and the kernel reads it without calling
+  the server. Without it, the kernel sends READ and the server answers the
+  requested range from the same descriptor (`Env.read`). The server answers
+  READ whenever it is asked, whatever was negotiated.
+* DESTROY (`FUSE_DESTROY`) gracefully drains all remaining open handles,
+  closes all active passthrough backing registrations
+  (`FUSE_DEV_IOC_BACKING_CLOSE`), and marks the connection destroyed so the
+  server releases its host-cache lease (`config.lease`) when a detached mount
+  from `Realize.replace` is torn down.
 * STATFS reports a full, read-only filesystem.
 * Every request that would change anything is answered `EROFS`. Any other
   request is answered `ENOSYS`.
@@ -68,15 +84,24 @@ Linux numbers for the gateway's outcomes and the server's replies.
 ## Passthrough
 
 Passthrough is FUSE protocol 7.40, first in Linux 6.9. The server asks for
-`FUSE_PASSTHROUGH` at INIT and states a `max_stack_depth` of at least 1; the
-kernel grants it only when built with `CONFIG_FUSE_PASSTHROUGH`. For each
-OPEN the server registers the sealed file's descriptor with the
-`FUSE_DEV_IOC_BACKING_OPEN` ioctl on the FUSE device, which returns a backing
-id; the OPEN reply carries that id with the `FOPEN_PASSTHROUGH` flag. RELEASE
-ends the registration with `FUSE_DEV_IOC_BACKING_CLOSE`. Current kernels
-allow the registering ioctl only to a process with `CAP_SYS_ADMIN` in the
-initial user namespace, and refuse a backing file whose filesystem is
-stacked deeper than `max_stack_depth` allows.
+`FUSE_PASSTHROUGH` at INIT and states `max_stack_depth = 1` (`maxStackDepth`,
+NOT larger: Linux's `FILESYSTEM_MAX_STACK_DEPTH` is `2`, so a FUSE mount
+with `max_stack_depth > 1` cannot serve as the lower layer of a writable
+overlayfs mount); the kernel grants it only when built with
+`CONFIG_FUSE_PASSTHROUGH`.
+
+Linux 6.9+ allows at most one active backing file per FUSE inode at a time
+and returns `-EBUSY` if a second `FUSE_DEV_IOC_BACKING_OPEN` is attached to
+an already-backed inode. The server therefore maintains a per-inode
+refcounted backing table (`State.backings`): it calls
+`FUSE_DEV_IOC_BACKING_OPEN` only on the `0 -> 1` concurrent open transition
+for a non-empty file inode, reuses the existing `backing_id` with
+`FOPEN_PASSTHROUGH` on `n -> n + 1` concurrent opens, and calls
+`FUSE_DEV_IOC_BACKING_CLOSE` only on the `1 -> 0` release transition (or on
+`FUSE_DESTROY`). Current kernels allow the registering ioctl only to a
+process with `CAP_SYS_ADMIN` in the initial user namespace, and refuse a
+backing file whose filesystem is stacked deeper than `max_stack_depth`
+allows.
 
 `Config.passthrough` is true only when all of that holds. A server on an
 older kernel, without the capability, or whose registration is refused sets
@@ -111,24 +136,34 @@ abbrev Errno := Wire.Errno
 
 /-! ## Configuration and environment -/
 
+/-- The `max_stack_depth` requested in `FUSE_INIT` when negotiating
+passthrough. Must be exactly `1` (not larger): Linux's
+`FILESYSTEM_MAX_STACK_DEPTH` is `2`, so a FUSE mount with
+`max_stack_depth > 1` cannot be stacked beneath overlayfs. -/
+def maxStackDepth : Nat := 1
+
 /-- How long the kernel may cache an entry or attributes. -/
 inductive Timeout where
-  /-- For the life of the mount. On the wire: the largest value the seconds
-  field holds. -/
+  /-- For the life of the mount. On the wire: `2^32` seconds (~136 years). -/
   | unlimited
   /-- Not at all. -/
   | zero
   deriving DecidableEq, Repr
 
-/-- The timeout of every entry and attribute reply: unlimited for a pinned
-view, zero for a following view. -/
+/-- The timeout of every entry and attribute reply: unlimited for both pinned
+and following views. Every FUSE mount serves one immutable tree; when a
+following view advances, `Realize.replace` replaces the entire mount via
+`MOVE_MOUNT_BENEATH`, so cached entries on the old mount never go stale. -/
 def timeout : Surface.ReaderMode → Timeout
   | .pinned => .unlimited
-  | .following => .zero
+  | .following => .unlimited
 
-/-- The seconds field of a timeout. The nanoseconds field is 0. -/
+/-- The seconds field of a timeout. The nanoseconds field is 0. `unlimited`
+is `2^32` seconds (~136 years) rather than `2^64 - 1`, because Linux's
+`fuse_time_to_jiffies` interprets seconds as signed `time64_t` where
+`2^64 - 1` wraps to `-1`. -/
 def Timeout.seconds : Timeout → Nat
-  | .unlimited => 2 ^ 64 - 1
+  | .unlimited => 2 ^ 32
   | .zero => 0
 
 /-- What is fixed for one mount. -/
@@ -178,8 +213,29 @@ def Env.read (env : Env) (descriptor offset size : Nat) : Bytes :=
 inductive Handle where
   /-- A directory, by inode number. -/
   | dir (ino : Nat)
-  /-- A file, by inode number, and the descriptor of its sealed file. -/
-  | file (ino : Nat) (descriptor : Nat)
+  /-- An empty regular file (`size = 0`), by inode number. No sealed-file
+  descriptor is obtained from the host cache and no passthrough backing file
+  is registered; reads always return `[]`. -/
+  | emptyFile (ino : Nat)
+  /-- A non-empty regular file, by inode number, the descriptor of its sealed
+  file, and whether this open holds a passthrough backing reference on
+  `ino`. -/
+  | file (ino : Nat) (descriptor : Nat) (passthrough : Bool)
+  deriving DecidableEq, Repr
+
+/-- One active `FUSE_DEV_IOC_BACKING_OPEN` registration for a single FUSE
+inode. Linux 6.9+ allows at most one backing file per FUSE inode at a time
+and rejects a second registration with `-EBUSY`, so concurrent opens of one
+inode share a single registration refcounted by `opens`: `BACKING_OPEN` runs
+on `0 -> 1` and `BACKING_CLOSE` runs on `1 -> 0`. -/
+structure Backing where
+  /-- The sealed file's descriptor registered with `FUSE_DEV_IOC_BACKING_OPEN`. -/
+  descriptor : Nat
+  /-- The kernel-assigned backing id carried in `fuse_open_out.backing_id`. -/
+  backingId : Nat
+  /-- The number of currently open passthrough handles on this inode (always
+  positive while present in `State.backings`). -/
+  opens : Nat
   deriving DecidableEq, Repr
 
 /-- One connection's state. -/
@@ -192,10 +248,20 @@ structure State where
   handles : List (Nat × Handle)
   /-- The next handle to give out. -/
   nextHandle : Nat
+  /-- Active per-inode passthrough backing registrations, keyed by FUSE
+  inode number. -/
+  backings : List (Nat × Backing)
+  /-- The next backing id to assign on a `0 -> 1` `BACKING_OPEN`. -/
+  nextBackingId : Nat
+  /-- Whether `FUSE_DESTROY` has drained the connection and released the
+  mount's host-cache lease. -/
+  destroyed : Bool
 
-/-- A new connection: no number given out, no handle open. -/
+/-- A new connection: no number given out, no handle open, no backing
+registered, not destroyed. -/
 def State.start : State :=
-  { conn := Conn.open, counts := fun _ => 0, handles := [], nextHandle := 1 }
+  { conn := Conn.open, counts := fun _ => 0, handles := [], nextHandle := 1,
+    backings := [], nextBackingId := 1, destroyed := false }
 
 /-- The path of the node an inode number names now: the root's for number 1,
 and the assigned path for a number whose count is not zero. A forgotten
@@ -222,6 +288,57 @@ def State.allocate (state : State) (handle : Handle) : State × Nat :=
 def State.close (state : State) (id : Nat) : State :=
   { state with handles := state.handles.filter (·.1 != id) }
 
+/-- Increments the open count of an existing backing entry for `ino` (on a
+concurrent `n -> n + 1` open, reusing its backing id without calling
+`FUSE_DEV_IOC_BACKING_OPEN`). -/
+def incBacking (ino : Nat) : List (Nat × Backing) → List (Nat × Backing)
+  | [] => []
+  | (k, b) :: rest =>
+    if k = ino then (k, { b with opens := b.opens + 1 }) :: rest
+    else (k, b) :: incBacking ino rest
+
+/-- Decrements the open count of the backing entry for `ino`, removing it on
+the `1 -> 0` transition (`FUSE_DEV_IOC_BACKING_CLOSE`). -/
+def decBacking (ino : Nat) : List (Nat × Backing) → List (Nat × Backing)
+  | [] => []
+  | (k, b) :: rest =>
+    if k = ino then
+      if b.opens ≤ 1 then rest
+      else (k, { b with opens := b.opens - 1 }) :: rest
+    else (k, b) :: decBacking ino rest
+
+/-- Acquires a passthrough backing reference for `ino` on `descriptor`. Calls
+`FUSE_DEV_IOC_BACKING_OPEN` only on `0 -> 1` (allocating `nextBackingId`
+with `opens = 1`); concurrent opens (`n -> n + 1`) reuse the existing
+`backingId` and increment `opens`. -/
+def State.acquireBacking (state : State) (ino descriptor : Nat) : State × Nat :=
+  match state.backings.lookup ino with
+  | some backing =>
+    ({ state with backings := incBacking ino state.backings }, backing.backingId)
+  | none =>
+    ({ state with
+        backings := (ino, { descriptor := descriptor, backingId := state.nextBackingId, opens := 1 }) ::
+          state.backings
+        nextBackingId := state.nextBackingId + 1 },
+      state.nextBackingId)
+
+/-- Releases one passthrough backing reference on `ino`, calling
+`FUSE_DEV_IOC_BACKING_CLOSE` on the `1 -> 0` transition. -/
+def State.releaseBacking (state : State) (ino : Nat) : State :=
+  { state with backings := decBacking ino state.backings }
+
+/-- Looks up the sealed-file descriptor currently registered under
+`backingId`. -/
+def State.backingDescriptor (state : State) (backingId : Nat) : Option Nat :=
+  (state.backings.find? fun item => item.2.backingId == backingId).map (·.2.descriptor)
+
+/-- The number of open passthrough file handles on `ino`. -/
+def passthroughOpens (handles : List (Nat × Handle)) (ino : Nat) : Nat :=
+  (handles.filter fun item =>
+    match item.2 with
+    | .file owner _ true => owner == ino
+    | _ => false).length
+
 /-! ## Reading the index at a path -/
 
 /-- The attributes of the node at a path. -/
@@ -242,9 +359,11 @@ def sealedAt (index : Index) (path : Path) : Option Digest :=
 
 /-! ## Directory pages -/
 
-/-- The inode number READDIR reports for every entry, and READDIRPLUS for
-`.` and `..`: the kernel shows it to callers and looks nothing up by it. -/
-def unknownIno : Nat := 0xFFFFFFFF
+/-- The inode number `fuse_dirent.ino` carries in READDIR for every entry,
+and in READDIRPLUS for `.` and `..` (where `fuse_entry_out.nodeid` is `0`):
+the kernel shows it to callers and looks nothing up by it. No live node
+ever receives this number (`Mount.ino_ne_unknown`). -/
+abbrev unknownIno : Nat := Mount.unknownIno
 
 /-- One directory entry of a reply. -/
 structure Dirent where
@@ -325,6 +444,9 @@ inductive Request where
   | release (ino handle : Nat)
   /-- STATFS. -/
   | statfs
+  /-- DESTROY (`FUSE_DESTROY`): graceful drain and lease release on detached
+  mount teardown. -/
+  | destroy
   /-- Any request that would change the filesystem. -/
   | write (op : WriteOp) (ino : Nat)
   /-- Any other request. -/
@@ -358,15 +480,16 @@ inductive Reply where
   | attr (ino : Nat) (attr : Attr) (valid : Timeout)
   /-- A link's target. -/
   | link (target : Bytes)
-  /-- A handle. `backing` is the sealed file's descriptor when reads pass
-  through to it. -/
+  /-- A handle. `backing` is the kernel backing id (`fuse_open_out.backing_id`)
+  when reads pass through to a registered sealed-file descriptor. -/
   | opened (handle : Nat) (backing : Option Nat)
   /-- File bytes. -/
   | data (bytes : Bytes)
   /-- READDIR entries. -/
   | entries (list : List Dirent)
-  /-- READDIRPLUS entries, each with the child's attributes, or without for
-  an entry that was not looked up. -/
+  /-- READDIRPLUS entries, each with the child's attributes (`some attr`,
+  encoding `fuse_entry_out.nodeid = dirent.ino`), or `none` for `.` and `..`
+  (encoding `fuse_entry_out.nodeid = 0` while `fuse_dirent.ino = unknownIno`). -/
   | entriesPlus (list : List (Dirent × Option Attr)) (valid : Timeout)
   /-- STATFS. -/
   | statfs (report : Statfs)
@@ -375,9 +498,10 @@ inductive Reply where
   deriving DecidableEq, Repr
 
 /-- READDIRPLUS entries: each child that the index holds is entered and
-carries its number and attributes; `.` and `..` are not children, so they
-carry `unknownIno` and no attributes. `next` is the offset after the first
-entry. -/
+carries its number and attributes (`fuse_entry_out.nodeid = ino`,
+`fuse_dirent.ino = ino`); `.` and `..` are not children, so they carry
+`fuse_dirent.ino = unknownIno` and `none` (`fuse_entry_out.nodeid = 0`).
+`next` is the offset after the first entry. -/
 def enterAll (index : Index) (path : Path) : State → Nat → List (Bytes × FileKind) →
     State × List (Dirent × Option Attr)
   | state, _, [] => (state, [])
@@ -461,42 +585,63 @@ def step (index : Index) (config : Config) (env : Env) (state : State) : Request
     | some path =>
       if writing then (state, .error .readOnly)
       else
-        match sealedAt index path with
-        | none =>
+        match attrAt index path, sealedAt index path with
+        | some attr, some id =>
+          if attr.size = 0 then
+            let allocated := state.allocate (.emptyFile ino)
+            (allocated.1, .opened allocated.2 none)
+          else
+            match env.obtain config.lease id with
+            | none => (state, .error .io)
+            | some descriptor =>
+              if config.passthrough then
+                let acquired := state.acquireBacking ino descriptor
+                let allocated := acquired.1.allocate (.file ino descriptor true)
+                (allocated.1, .opened allocated.2 (some acquired.2))
+              else
+                let allocated := state.allocate (.file ino descriptor false)
+                (allocated.1, .opened allocated.2 none)
+        | _, _ =>
           match listAt index path with
           | some _ => (state, .error .isDirectory)
           | none => (state, .error .loop)
-        | some id =>
-          match env.obtain config.lease id with
-          | none => (state, .error .io)
-          | some descriptor =>
-            ((state.allocate (.file ino descriptor)).1,
-              .opened (state.allocate (.file ino descriptor)).2 (if config.passthrough then some descriptor else none))
   | .read ino handle offset size =>
     match state.path ino with
     | none => (state, .error .stale)
     | some _ =>
       match state.handles.lookup handle with
-      | some (.file owner descriptor) =>
+      | some (.file owner descriptor _) =>
         if owner = ino then (state, .data (env.read descriptor offset size))
+        else (state, .error .badHandle)
+      | some (.emptyFile owner) =>
+        if owner = ino then (state, .data [])
         else (state, .error .badHandle)
       | _ => (state, .error .badHandle)
   | .release ino handle =>
     match state.handles.lookup handle with
-    | some (.file owner _) => if owner = ino then (state.close handle, .ok) else (state, .error .badHandle)
+    | some (.file owner _ passthrough) =>
+      if owner = ino then
+        let closed := state.close handle
+        (if passthrough then closed.releaseBacking ino else closed, .ok)
+      else (state, .error .badHandle)
+    | some (.emptyFile owner) =>
+      if owner = ino then (state.close handle, .ok) else (state, .error .badHandle)
     | _ => (state, .error .badHandle)
   | .statfs =>
     (state, .statfs { blockSize := 4096, blocks := 0, files := index.table.length, filesFree := 0, nameMax := 255 })
+  | .destroy =>
+    ({ state with handles := [], backings := [], destroyed := true }, .ok)
   | .write _ _ => (state, .error .readOnly)
   | .other => (state, .error .notImplemented)
 
-/-- What a process reading an open file receives. `backing` is the backing
-file the OPEN reply named. With one, the kernel reads the descriptor itself
-and the server sees no request. Without one, the kernel sends READ and
-returns the reply's data; an error reply delivers nothing. -/
+/-- What a process reading an open file receives. `backing` is the kernel
+backing id the OPEN reply named. With one, the kernel reads the registered
+sealed-file descriptor itself and the server sees no request. Without one,
+the kernel sends READ and returns the reply's data; an error reply delivers
+nothing. -/
 def delivered (index : Index) (config : Config) (env : Env) (state : State) (ino handle offset size : Nat) :
     Option Nat → Option Bytes
-  | some descriptor => some (env.read descriptor offset size)
+  | some backingId => (state.backingDescriptor backingId).map fun descriptor => env.read descriptor offset size
   | none =>
     match (step index config env state (.read ino handle offset size)).2 with
     | .data bytes => some bytes

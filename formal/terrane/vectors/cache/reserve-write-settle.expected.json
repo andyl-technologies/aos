@@ -7,6 +7,7 @@
   "accepted",
   "accepted"],
  "reservations": [{"id": 1, "amount": 7}],
+ "quarantined": [],
  "now": 0,
  "ledger": {"resident": 3, "reserved": 7, "pending": 0},
  "leases": [],

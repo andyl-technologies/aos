@@ -59,8 +59,10 @@ def digestField (j : Json) (key : String) : Except String Digest := do
 
 def bytes (text : String) : Bytes := text.toUTF8.toList
 
-def bytesJson (b : Bytes) : Json :=
-  Json.str ((String.fromUTF8? ⟨b.toArray⟩).getD "")
+def bytesJson (b : Bytes) : Except String Json :=
+  match String.fromUTF8? ⟨b.toArray⟩ with
+  | some s => .ok (Json.str s)
+  | none => .error "invalid UTF-8 bytes"
 
 /-- The commits of a graph, in the order given. `tree` reads a commit's tree
 from its JSON object. Fields the commands do not use are left empty. -/
@@ -217,9 +219,12 @@ def refs (j : Json) : Except String Json := do
     let (outcome, next) := Refs.attemptText delay state name expected new fence descends now
     (outcomes.push (Json.str (outcomeName outcome)), next)
   let names := (initial.map (·.1) ++ writes.filterMap fun write => Refs.Name.parse write.1).eraseDups
-  let records := names.filterMap fun name =>
-    (final.refs name).map fun record =>
-      Json.mkObj [("name", bytesJson name.render), ("record", recordJson record)]
+  let records ← names.filterMapM fun name =>
+    match final.refs name with
+    | none => pure none
+    | some record => do
+      let rendered ← bytesJson name.render
+      pure (some (Json.mkObj [("name", rendered), ("record", recordJson record)]))
   pure (Json.mkObj [("outcomes", Json.arr outcomes), ("refs", Json.arr records.toArray)])
 
 /-! ## `shards`
@@ -239,12 +244,14 @@ def shards (j : Json) : Except String Json := do
   let count ← j.getObjValAs? Nat "shards"
   match Jobs.plan count keys with
   | none => pure (Json.mkObj [("error", "refused")])
-  | some parts =>
-    pure (Json.mkObj [("shards", Json.arr (parts.map fun shard =>
-      Json.mkObj (("count", toJson shard.length) ::
-        match Jobs.bounds shard with
-        | some (first, last) => [("first", bytesJson first), ("last", bytesJson last)]
-        | none => [])).toArray)])
+  | some parts => do
+    let shards ← parts.mapM fun shard => do
+      let bounds ← match Jobs.bounds shard with
+        | some (first, last) => do
+          pure [("first", ← bytesJson first), ("last", ← bytesJson last)]
+        | none => pure []
+      pure (Json.mkObj (("count", toJson shard.length) :: bounds))
+    pure (Json.mkObj [("shards", Json.arr shards.toArray)])
 
 /-- The `terrane-model` commands of this area: name and JSON function. -/
 def commands : List (String × (Json → Except String Json)) :=

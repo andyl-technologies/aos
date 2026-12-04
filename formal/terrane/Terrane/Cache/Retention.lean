@@ -97,24 +97,31 @@ def retain (apply : Op → Node → Except Error Node) (delete : Key → Op) (ex
 
 /-- What retention needs of a surface's deletes. `holds` says whether an
 entry is present in what a client sees. `rank` orders the sweep: an entry is
-swept no later than every entry of greater rank. -/
+swept no later than every entry of greater rank. `Inv` is an optional invariant
+on the projected state preserved by every accepted delete (defaulting to
+`True`; the OCI registry uses its soundness and index classification). -/
 structure Forgets (surface : Surface Foreign Op Error) (delete : Key → Op)
-    (holds : Foreign → Key → Bool) (rank : Key → Nat) : Prop where
+    (holds : Foreign → Key → Bool) (rank : Key → Nat)
+    (Inv : Foreign → Prop := fun _ => True) : Prop where
+  /-- An accepted delete preserves the sweep invariant. -/
+  inv_step : ∀ key seen seen', Inv seen → surface.step (delete key) seen = .ok seen' → Inv seen'
   /-- Deleting one entry leaves every other entry as present as it was. -/
-  frame : ∀ key other seen seen', surface.step (delete key) seen = .ok seen' → other ≠ key →
-    holds seen' other = holds seen other
+  frame : ∀ key other seen seen', Inv seen → surface.step (delete key) seen = .ok seen' →
+    other ≠ key → holds seen' other = holds seen other
   /-- A deleted entry is gone. -/
-  gone : ∀ key seen seen', surface.step (delete key) seen = .ok seen' → holds seen' key = false
+  gone : ∀ key seen seen', Inv seen → surface.step (delete key) seen = .ok seen' →
+    holds seen' key = false
   /-- Deleting an entry that is not present is refused. -/
-  absent : ∀ key seen, holds seen key = false → ∃ error, surface.step (delete key) seen = .error error
+  absent : ∀ key seen, Inv seen → holds seen key = false →
+    ∃ error, surface.step (delete key) seen = .error error
   /-- A present entry whose delete is refused stays refused when an entry of
   no lesser rank is deleted. -/
-  pinned : ∀ key later seen seen' error, surface.step (delete key) seen = .error error →
+  pinned : ∀ key later seen seen' error, Inv seen → surface.step (delete key) seen = .error error →
     holds seen key = true → surface.step (delete later) seen = .ok seen' → rank key ≤ rank later →
     ∃ error', surface.step (delete key) seen' = .error error'
 
 variable {surface : Surface Foreign Op Error} {delete : Key → Op} {holds : Foreign → Key → Bool}
-  {rank : Key → Nat}
+  {rank : Key → Nat} {Inv : Foreign → Prop}
 
 /-- A delete is refused by the tree exactly when the foreign rules refuse
 it. -/
@@ -189,9 +196,9 @@ theorem sweep_removed (apply : Op → Node → Except Error Node) (delete : Key 
       exact List.mem_cons_of_mem _ (ih tree removed)
 
 /-- A sweep leaves every entry it was not given as present as it was. -/
-theorem sweep_holds (lawful : Surface.Lawful surface) (forgets : Forgets surface delete holds rank)
-    (keys : List Key) {tree : Node} (wellFormed : surface.WellFormed tree) {other : Key}
-    (untouched : other ∉ keys) :
+theorem sweep_holds (lawful : Surface.Lawful surface) (forgets : Forgets surface delete holds rank Inv)
+    (keys : List Key) {tree : Node} (wellFormed : surface.WellFormed tree)
+    (inv : Inv (surface.project tree)) {other : Key} (untouched : other ∉ keys) :
     holds (surface.project (sweep surface.apply delete keys tree).2) other =
       holds (surface.project tree) other := by
   induction keys generalizing tree with
@@ -202,11 +209,12 @@ theorem sweep_holds (lawful : Surface.Lawful surface) (forgets : Forgets surface
     cases applied : surface.apply (delete key) tree with
     | ok next =>
       simp only [sweep, applied]
-      rw [ih (lawful.preserves _ _ _ wellFormed applied) notLater]
-      exact forgets.frame key other _ _ (step_of_apply lawful wellFormed applied) differ
+      have stepped := step_of_apply lawful wellFormed applied
+      rw [ih (lawful.preserves _ _ _ wellFormed applied) (forgets.inv_step key _ _ inv stepped) notLater]
+      exact forgets.frame key other _ _ inv stepped differ
     | error refusal =>
       simp only [sweep, applied]
-      exact ih wellFormed notLater
+      exact ih wellFormed inv notLater
 
 /-- A delete of this key would be refused by this tree. -/
 def Refused (surface : Surface Foreign Op Error) (delete : Key → Op) (tree : Node) (key : Key) :
@@ -214,41 +222,47 @@ def Refused (surface : Surface Foreign Op Error) (delete : Key → Op) (tree : N
   ∃ error, surface.apply (delete key) tree = .error error
 
 /-- An entry that was just deleted cannot be deleted again. -/
-theorem deleted_refused (lawful : Surface.Lawful surface) (forgets : Forgets surface delete holds rank)
-    {tree next : Node} (wellFormed : surface.WellFormed tree) {key : Key}
-    (applied : surface.apply (delete key) tree = .ok next) : Refused surface delete next key := by
-  have gone := forgets.gone key _ _ (step_of_apply lawful wellFormed applied)
+theorem deleted_refused (lawful : Surface.Lawful surface)
+    (forgets : Forgets surface delete holds rank Inv)
+    {tree next : Node} (wellFormed : surface.WellFormed tree) (inv : Inv (surface.project tree))
+    {key : Key} (applied : surface.apply (delete key) tree = .ok next) :
+    Refused surface delete next key := by
+  have stepped := step_of_apply lawful wellFormed applied
+  have gone := forgets.gone key _ _ inv stepped
   exact (refused_iff lawful (lawful.preserves _ _ _ wellFormed applied) _).mpr
-    (forgets.absent key _ gone)
+    (forgets.absent key _ (forgets.inv_step key _ _ inv stepped) gone)
 
 /-- A refused delete stays refused when a later entry of the sweep is
 deleted. -/
 theorem refused_persists (lawful : Surface.Lawful surface)
-    (forgets : Forgets surface delete holds rank) {tree next : Node}
-    (wellFormed : surface.WellFormed tree) {key later : Key}
+    (forgets : Forgets surface delete holds rank Inv) {tree next : Node}
+    (wellFormed : surface.WellFormed tree) (inv : Inv (surface.project tree)) {key later : Key}
     (refused : Refused surface delete tree key)
     (applied : surface.apply (delete later) tree = .ok next) (ordered : rank key ≤ rank later) :
     Refused surface delete next key := by
   have stepped := step_of_apply lawful wellFormed applied
   have wellFormedNext := lawful.preserves _ _ _ wellFormed applied
+  have invNext := forgets.inv_step later _ _ inv stepped
   refine (refused_iff lawful wellFormedNext _).mpr ?_
   cases held : holds (surface.project tree) key with
   | true =>
     obtain ⟨error, refusal⟩ := (refused_iff lawful wellFormed _).mp refused
-    exact forgets.pinned key later _ _ error refusal held stepped ordered
+    exact forgets.pinned key later _ _ error inv refusal held stepped ordered
   | false =>
     have differ : key ≠ later := fun same => by
       obtain ⟨error, refusal⟩ := refused
       rw [same, applied] at refusal
       cases refusal
-    refine forgets.absent key _ ?_
-    rw [forgets.frame later key _ _ stepped differ]
+    refine forgets.absent key _ invNext ?_
+    rw [forgets.frame later key _ _ inv stepped differ]
     exact held
 
 /-- After a sweep in rank order, every delete it issued or skipped is
 refused. `done` holds the keys already passed. -/
-theorem sweep_refuses (lawful : Surface.Lawful surface) (forgets : Forgets surface delete holds rank) :
+theorem sweep_refuses (lawful : Surface.Lawful surface)
+    (forgets : Forgets surface delete holds rank Inv) :
     ∀ (keys : List Key) (tree : Node) (done : List Key), surface.WellFormed tree →
+      Inv (surface.project tree) →
       keys.Pairwise (fun a b => rank a ≤ rank b) →
       (∀ key ∈ done, Refused surface delete tree key ∧ ∀ later ∈ keys, rank key ≤ rank later) →
       ∀ key, key ∈ done ∨ key ∈ keys →
@@ -256,12 +270,12 @@ theorem sweep_refuses (lawful : Surface.Lawful surface) (forgets : Forgets surfa
   intro keys
   induction keys with
   | nil =>
-    intro tree done _ _ passed key mem
+    intro tree done _ _ _ passed key mem
     rcases mem with inDone | inKeys
     · exact (passed key inDone).1
     · cases inKeys
   | cons head rest ih =>
-    intro tree done wellFormed sorted passed key mem
+    intro tree done wellFormed inv sorted passed key mem
     obtain ⟨below, sortedRest⟩ := List.pairwise_cons.mp sorted
     have place : key ∈ head :: done ∨ key ∈ rest := by
       rcases mem with inDone | inKeys
@@ -272,7 +286,7 @@ theorem sweep_refuses (lawful : Surface.Lawful surface) (forgets : Forgets surfa
     cases applied : surface.apply (delete head) tree with
     | error refusal =>
       simp only [sweep, applied]
-      refine ih tree (head :: done) wellFormed sortedRest (fun other inDone => ?_) key place
+      refine ih tree (head :: done) wellFormed inv sortedRest (fun other inDone => ?_) key place
       rcases List.mem_cons.mp inDone with same | old
       · rw [same]
         exact ⟨⟨refusal, applied⟩, below⟩
@@ -280,12 +294,14 @@ theorem sweep_refuses (lawful : Surface.Lawful surface) (forgets : Forgets surfa
           (passed other old).2 later (List.mem_cons_of_mem _ inRest)⟩
     | ok next =>
       simp only [sweep, applied]
-      refine ih next (head :: done) (lawful.preserves _ _ _ wellFormed applied) sortedRest
+      have stepped := step_of_apply lawful wellFormed applied
+      refine ih next (head :: done) (lawful.preserves _ _ _ wellFormed applied)
+        (forgets.inv_step head _ _ inv stepped) sortedRest
         (fun other inDone => ?_) key place
       rcases List.mem_cons.mp inDone with same | old
       · rw [same]
-        exact ⟨deleted_refused lawful forgets wellFormed applied, below⟩
-      · exact ⟨refused_persists lawful forgets wellFormed (passed other old).1 applied
+        exact ⟨deleted_refused lawful forgets wellFormed inv applied, below⟩
+      · exact ⟨refused_persists lawful forgets wellFormed inv (passed other old).1 applied
             ((passed other old).2 head List.mem_cons_self),
           fun later inRest => (passed other old).2 later (List.mem_cons_of_mem _ inRest)⟩
 
@@ -316,33 +332,39 @@ theorem retain_removed (apply : Op → Node → Except Error Node) (delete : Key
 
 /-- Retention never removes an entry younger than the age: an entry that is
 not expired is present afterwards exactly when it was present before. -/
-theorem retain_keeps (lawful : Surface.Lawful surface) (forgets : Forgets surface delete holds rank)
+theorem retain_keeps (lawful : Surface.Lawful surface)
+    (forgets : Forgets surface delete holds rank Inv)
     (expired : Key → Bool) (candidates : List Key) {tree : Node}
-    (wellFormed : surface.WellFormed tree) {key : Key} (young : expired key = false) :
+    (wellFormed : surface.WellFormed tree) (inv : Inv (surface.project tree)) {key : Key}
+    (young : expired key = false) :
     holds (surface.project (retain surface.apply delete expired candidates tree).2) key =
       holds (surface.project tree) key :=
-  sweep_holds lawful forgets _ wellFormed fun mem => by
+  sweep_holds lawful forgets _ wellFormed inv fun mem => by
     rw [(List.mem_filter.mp mem).2] at young
     cases young
 
 /-- After retention every expired entry's delete is refused by the foreign
 rules: the entry is gone, or it is one retention had to keep. The candidates
 list every entry the surface holds, in rank order. -/
-theorem retain_settled (lawful : Surface.Lawful surface) (forgets : Forgets surface delete holds rank)
+theorem retain_settled (lawful : Surface.Lawful surface)
+    (forgets : Forgets surface delete holds rank Inv)
     (expired : Key → Bool) {candidates : List Key} {tree : Node}
-    (wellFormed : surface.WellFormed tree)
+    (wellFormed : surface.WellFormed tree) (inv : Inv (surface.project tree))
     (sorted : candidates.Pairwise (fun a b => rank a ≤ rank b))
     (complete : ∀ key, holds (surface.project tree) key = true → key ∈ candidates) {key : Key}
     (late : expired key = true) :
     ∃ error, surface.step (delete key)
       (surface.project (retain surface.apply delete expired candidates tree).2) = .error error := by
   have wellFormedAfter := retain_wellFormed lawful delete expired candidates wellFormed
+  have invAfter : Inv (surface.project (retain surface.apply delete expired candidates tree).2) :=
+    sweep_invariant lawful delete Inv (fun k s s' stepped h => forgets.inv_step k s s' h stepped)
+      _ wellFormed inv
   by_cases swept : key ∈ candidates.filter expired
   · exact (refused_iff lawful wellFormedAfter _).mp
-      (sweep_refuses lawful forgets _ tree [] wellFormed (List.Pairwise.filter _ sorted)
+      (sweep_refuses lawful forgets _ tree [] wellFormed inv (List.Pairwise.filter _ sorted)
         (fun _ inDone => nomatch inDone) key (.inr swept))
-  · refine forgets.absent key _ ?_
-    have same := sweep_holds lawful forgets (candidates.filter expired) wellFormed swept
+  · refine forgets.absent key _ invAfter ?_
+    have same := sweep_holds lawful forgets (candidates.filter expired) wellFormed inv swept
     cases held : holds (surface.project tree) key with
     | false => exact same.trans held
     | true => exact absurd (List.mem_filter.mpr ⟨complete key held, late⟩) swept
@@ -352,9 +374,10 @@ shows, removes nothing and returns the tree it was given. The second run may
 judge expiry differently, as long as it expires nothing the first run's rule
 did not. This covers the tree the retention commit publishes, which differs
 from the swept tree only in its side file. -/
-theorem retain_again (lawful : Surface.Lawful surface) (forgets : Forgets surface delete holds rank)
+theorem retain_again (lawful : Surface.Lawful surface)
+    (forgets : Forgets surface delete holds rank Inv)
     (expired : Key → Bool) {candidates : List Key} {tree : Node}
-    (wellFormed : surface.WellFormed tree)
+    (wellFormed : surface.WellFormed tree) (inv : Inv (surface.project tree))
     (sorted : candidates.Pairwise (fun a b => rank a ≤ rank b))
     (complete : ∀ key, holds (surface.project tree) key = true → key ∈ candidates) {next : Node}
     (wellFormedNext : surface.WellFormed next)
@@ -367,22 +390,23 @@ theorem retain_again (lawful : Surface.Lawful surface) (forgets : Forgets surfac
   obtain ⟨listed, late⟩ := List.mem_filter.mp mem
   refine (refused_iff lawful wellFormedNext _).mpr ?_
   rw [same]
-  exact retain_settled lawful forgets expired wellFormed sorted complete (agree key listed late)
+  exact retain_settled lawful forgets expired wellFormed inv sorted complete (agree key listed late)
 
 /-- Running retention twice in a row changes nothing the second time. The
 first run's candidates list every entry the surface holds, in rank order;
 the second run may be given any candidates at all. With the same clock, side
 file, and age it removes nothing and returns the tree it was given. -/
-theorem retain_twice (lawful : Surface.Lawful surface) (forgets : Forgets surface delete holds rank)
+theorem retain_twice (lawful : Surface.Lawful surface)
+    (forgets : Forgets surface delete holds rank Inv)
     (expired : Key → Bool) {candidates : List Key} {tree : Node}
-    (wellFormed : surface.WellFormed tree)
+    (wellFormed : surface.WellFormed tree) (inv : Inv (surface.project tree))
     (sorted : candidates.Pairwise (fun a b => rank a ≤ rank b))
     (complete : ∀ key, holds (surface.project tree) key = true → key ∈ candidates)
     (again : List Key) :
     retain surface.apply delete expired again
         (retain surface.apply delete expired candidates tree).2 =
       ([], (retain surface.apply delete expired candidates tree).2) :=
-  retain_again lawful forgets expired wellFormed sorted complete
+  retain_again lawful forgets expired wellFormed inv sorted complete
     (retain_wellFormed lawful delete expired candidates wellFormed) rfl expired again
     fun _ _ late => late
 

@@ -18,8 +18,11 @@
      [{"node":
        {"type": "dir",
         "entries":
-        [{"node": {"type": "dir", "entries": []}, "name": "manifests"},
+        [{"node": {"type": "dir", "entries": []}, "name": "manifest-refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "manifests"},
+         {"node": {"type": "dir", "entries": []}, "name": "media-types"},
          {"node": {"type": "dir", "entries": []}, "name": "refs"},
+         {"node": {"type": "dir", "entries": []}, "name": "subjects"},
          {"node": {"type": "dir", "entries": []}, "name": "tags"}]},
        "name": "library:app"}]},
     "name": "repos"}]},

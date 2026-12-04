@@ -43,10 +43,13 @@ gateway's internal finding `refused` is answered as `absent`: the same
 status, the same body, the same errno (`refused_as_absent`). A caller
 cannot tell a name it may not see from a name that does not exist.
 
-What to do next is `advice`. Only `unavailable` may be sent again unchanged,
-and never when the request was a ref write: a ref write that was not
-answered `ok` or `created` may or may not have been applied, so the client
-reads the ref again and concludes with `Refs.conclude`.
+What to do next is `advice`. Only `unavailable` permits retrying the same
+logical request (method, URL, and body), and never when the request was a ref
+write: a ref write that was not answered `ok` or `created` may or may not have
+been applied, so the client reads the ref again and concludes with
+`Refs.conclude`. When retrying after `503 unavailable`, the client MUST re-sign
+the request with a fresh `(timestamp, nonce)` in `Terrane-Proof` and MUST NOT
+replay the exact same proof header.
 
 An implementer must: send exactly these statuses and bodies; never add a
 "forbidden" or "unauthorized" answer; in a client, follow `advice` and
@@ -335,7 +338,11 @@ inductive Advice where
   | follow (location : Bytes)
   /-- Stop: the same request would get the same answer. -/
   | stop
-  /-- Send the same request again after this many seconds. -/
+  /-- Send the same logical request (method, URL, and body) again after this
+  many seconds. Because every accepted proof nonce is single-use and
+  timestamps expire after `skew`, retrying after `503 unavailable` MUST
+  re-sign the request with a fresh `(timestamp, nonce)` in `Terrane-Proof`
+  (never replaying the exact same proof header). -/
   | retry (after : Nat)
   /-- Read the ref again, then decide with `Refs.conclude` whether the write
   was applied, lost, or must be rebuilt on the new record. -/
@@ -361,8 +368,9 @@ def advice (refWrite : Bool) : Outcome → Advice
   | .notServed home => .elsewhere home
   | .absent | .preconditionRequired | .invalid | .tooLarge | .readOnly | .quota => .stop
 
-/-- A request may be sent again unchanged exactly when it was not a ref
-write and the answer was `unavailable`. -/
+/-- A logical request may be retried (re-signed with a fresh `(timestamp,
+nonce)` in `Terrane-Proof`) exactly when it was not a ref write and the
+answer was `unavailable`. -/
 theorem retry_iff (refWrite : Bool) (outcome : Outcome) (seconds : Nat) :
     advice refWrite outcome = .retry seconds ↔
       outcome = .unavailable seconds ∧ refWrite = false := by

@@ -1,0 +1,129 @@
+{
+ "config": {
+  "instanceName": "build-prod",
+  "actionCacheUpdateEnabled": true
+ },
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "treeOutputs": [
+  {
+   "result": "res-with-dir",
+   "directBlobs": [
+    {
+     "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+     "size": 5
+    }
+   ],
+   "outputTrees": [
+    {
+     "hash": "54d2e64848348d077075a2f8be198196f54277daacbd5e4793d5562e111fc1b2",
+     "size": 15
+    }
+   ]
+  }
+ ],
+ "treeChildren": [
+  {
+   "bytes": "TREE-ROOT-PROTO",
+   "digests": [
+    {
+     "hash": "3cdf98a2c4f65be4c04416be0af209bdb79f842e9146301c827a12df14f35669",
+     "size": 18
+    }
+   ]
+  }
+ ],
+ "requests": [
+  {
+   "instanceName": "build-prod",
+   "call": "getCapabilities"
+  },
+  {
+   "instanceName": "wrong-instance",
+   "call": "getCapabilities"
+  },
+  {
+   "instanceName": "build-prod",
+   "call": "writeBlob",
+   "digest": {
+    "alg": "sha256",
+    "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "size": 5
+   },
+   "bytes": "hello"
+  },
+  {
+   "instanceName": "build-prod",
+   "call": "writeBlob",
+   "digest": {
+    "alg": "blake3",
+    "hash": "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f",
+    "size": 5
+   },
+   "bytes": "hello"
+  },
+  {
+   "instanceName": "build-prod",
+   "call": "readBlob",
+   "digest": {
+    "alg": "blake3",
+    "hash": "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f",
+    "size": 5
+   }
+  },
+  {
+   "instanceName": "build-prod",
+   "call": "readBlob",
+   "digest": {
+    "alg": "sha256",
+    "hash": "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f",
+    "size": 5
+   }
+  },
+  {
+   "instanceName": "build-prod",
+   "call": "writeBlob",
+   "digest": {
+    "hash": "54d2e64848348d077075a2f8be198196f54277daacbd5e4793d5562e111fc1b2",
+    "size": 15
+   },
+   "bytes": "TREE-ROOT-PROTO"
+  },
+  {
+   "instanceName": "build-prod",
+   "call": "updateActionResult",
+   "action": {
+    "hash": "d1bb3007aae1f0372199e8062f1897e70af0b58ce80b7c651ef5073085595c9e",
+    "size": 11
+   },
+   "result": "res-with-dir"
+  },
+  {
+   "instanceName": "build-prod",
+   "call": "getActionResult",
+   "action": {
+    "hash": "d1bb3007aae1f0372199e8062f1897e70af0b58ce80b7c651ef5073085595c9e",
+    "size": 11
+   }
+  },
+  {
+   "instanceName": "build-prod",
+   "call": "writeBlob",
+   "digest": {
+    "hash": "3cdf98a2c4f65be4c04416be0af209bdb79f842e9146301c827a12df14f35669",
+    "size": 18
+   },
+   "bytes": "nested output file"
+  },
+  {
+   "instanceName": "build-prod",
+   "call": "getActionResult",
+   "action": {
+    "hash": "d1bb3007aae1f0372199e8062f1897e70af0b58ce80b7c651ef5073085595c9e",
+    "size": 11
+   }
+  }
+ ]
+}

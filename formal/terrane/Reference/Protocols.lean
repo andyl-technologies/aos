@@ -180,6 +180,7 @@ def methodFromJson (name : String) : Except String Cache.Method :=
 /-- An error as JSON. -/
 def errorToJson : Cache.Error → Json
   | .narinfo problem => Json.mkObj [("narinfo", problemToJson problem)]
+  | .badCompression => "badCompression"
   | .notCanonical => "notCanonical"
   | .hashMismatch => "hashMismatch"
   | .sizeMismatch => "sizeMismatch"
@@ -213,6 +214,14 @@ def verbToJson : Option Cache.Request → Json
     | _ => Json.null
   | none => Json.null
 
+/-- Reads a compression name. -/
+def compressionFromJson (name : String) : Except String Cache.Compression :=
+  match name with
+  | "none" => pure .none
+  | "zstd" => pure .zstd
+  | "xz" => pure .xz
+  | other => throw s!"unknown compression {other}"
+
 /-- The `nixcache` command. -/
 def nixcache (j : Json) : Except String Json := do
   let config := (j.getObjVal? "config").toOption.getD (Json.mkObj [])
@@ -221,6 +230,19 @@ def nixcache (j : Json) : Except String Json := do
     priority := (config.getObjValAs? Nat "priority").toOption.getD 40
     allowDangling := (config.getObjValAs? Bool "allowDangling").toOption.getD false
   }
+  let decompTable : List ((Cache.Compression × Bytes) × Bytes) ←
+    match j.getObjValAs? (Array Json) "decompress" with
+    | .ok arr =>
+      arr.toList.mapM fun entry => do
+        let comp ← compressionFromJson (← entry.getObjValAs? String "compression")
+        let compressed ← nameFromJson (← entry.getObjVal? "compressed")
+        let nar ← nameFromJson (← entry.getObjVal? "nar")
+        return ((comp, compressed), nar)
+    | .error _ => pure []
+  let decompress : Cache.Compression → Bytes → Option Bytes := fun comp body =>
+    match comp with
+    | .none => some body
+    | _ => decompTable.lookup (comp, body)
   let tree ← Reference.Surface.nodeFromJson (← j.getObjVal? "tree")
   let mut state : Cache.State := ⟨tree, [], [], 0⟩
   let mut responses : Array Json := #[]
@@ -230,7 +252,7 @@ def nixcache (j : Json) : Except String Json := do
     let body ← bytesOr item "body" []
     if let .ok now := item.getObjValAs? Nat "at" then
       state := Cache.tick now state
-    let (response, next) := Cache.request cfg content method path body state
+    let (response, next) := Cache.request cfg content method path body state decompress
     state := next
     responses := responses.push (Json.mkObj ([("status", (response.status : Json)),
       ("verb", verbToJson (Cache.route method path body))] ++ responseFields response))

@@ -6,8 +6,10 @@ import Terrane.Relation
 
 `terrane-cached` holds verified bytes on one machine: chunk bodies under
 `chunks/` and whole files under `sealed/`. This module specifies what it
-keeps account of. An entry is a key (a content id), its bytes, and where it
-is: resident, in the first phase of delete, or quarantined.
+keeps account of. An active entry in `entries` is a key (a content id), its
+bytes, and where it is: resident or in the first phase of delete. Quarantined
+objects live in a separate `quarantined` list keyed by distinct quarantine
+identifiers so a corrupted object never wedges its content key.
 
 ## Space
 
@@ -41,21 +43,29 @@ the cache sends both steps to the sealer, which alone writes `sealed/` and
 
 Every read re-verifies. An entry whose bytes no longer measure to its key
 (`Op.rot` models the disk changing them) is moved to `quarantine/` on the
-read that finds it and is never served. It keeps its quota charge until
-`Op.purge` removes it. The reader sees a miss and the cache fetches the
-content again from a tier.
+read that finds it and is never served. Moving it removes the key from the
+active `entries` map and records a distinct `Quarantined` entry in
+`quarantined`. Its bytes stay charged to `ledger.resident` until `Op.purge`
+removes the quarantine id, while the freed key slot lets `Op.admit` and
+`Op.lease` re-fetch, re-admit, and serve the key immediately without waiting
+for `Op.purge`.
 
 ## Theorems
 
 * `reachable_inv`, `within_limit`: in every reachable state
   `resident + reserved + pending <= limit`.
-* `ledger_exact`: the counters equal what the entries and reservations add
-  up to in every reachable state, so every charge is released exactly once.
+* `ledger_exact`: the counters equal what the entries, quarantined objects,
+  and reservations add up to in every reachable state, so every charge is
+  released exactly once.
 * `admit_verified`: a body is admitted only if it measures to its key.
 * `pinned_not_pending`: no pinned key is in the first phase of delete.
 * `pinned_not_deleted`: retiring or unlinking a pinned key is refused.
-* `pinned_stays`: a resident pinned entry is still present after any step,
-  and still resident unless its bytes had stopped verifying.
+* `pinned_stays`: a resident pinned entry stays resident after any step
+  unless its bytes had stopped verifying, in which case a read moved it to
+  `quarantined`.
+* `quarantine_frees_key`, `quarantine_allows_readmit_and_lease`: quarantining
+  a rotted entry keeps its quota charge while immediately freeing its key for
+  re-admission and leasing without waiting for `Op.purge`.
 * `lease_persists`: a lease leaves the table only by release or after its
   expiry. (Restart keeps the table: `Terrane.Host.Recover.recover_leases`.)
 * `reader_opens`: a reader with a live lease on an intact resident entry is
@@ -65,18 +75,16 @@ content again from a tier.
 
 namespace Terrane.Host.Cache
 
-/-- Where an entry's bytes are. -/
+/-- Where an active entry's bytes are. -/
 inductive Place where
   /-- Under its name, readable. -/
   | resident
   /-- Renamed away in the first phase of delete; an unlink will follow. -/
   | pending
-  /-- In `quarantine/` after failing verification on read. -/
-  | quarantined
   deriving DecidableEq, Repr
 
-/-- One cached object. `κ` is the type of keys: a content id together with
-whether it names a chunk body or a sealed file. -/
+/-- One active cached object. `κ` is the type of keys: a content id together
+with whether it names a chunk body or a sealed file. -/
 structure Entry (κ : Type) where
   /-- The id the bytes were verified against when admitted. -/
   key : κ
@@ -89,6 +97,18 @@ structure Entry (κ : Type) where
 /-- An entry's quota charge: its length. -/
 def Entry.size {κ : Type} (e : Entry κ) : Nat :=
   e.body.length
+
+/-- One quarantined object under `quarantine/<hex>-<id>`, held out of the
+active `entries` key map so the key can be re-fetched, re-admitted, and leased
+immediately while its bytes remain charged until `Op.purge`. -/
+structure Quarantined (κ : Type) where
+  /-- Unique quarantine identifier assigned by the cache. -/
+  id : Nat
+  /-- The content id the corrupted bytes were stored under. -/
+  key : κ
+  /-- The corrupted object's quota charge in bytes. -/
+  size : Nat
+  deriving DecidableEq, Repr
 
 /-- A reader's pin on a set of keys. -/
 structure Lease (κ : Type) where
@@ -106,7 +126,7 @@ structure Lease (κ : Type) where
 /-- The three counters the cache keeps in memory and checks before every
 reservation. -/
 structure Ledger where
-  /-- Bytes of resident and quarantined entries. -/
+  /-- Bytes of resident entries and quarantined objects. -/
   resident : Nat
   /-- Bytes promised to writes in progress. -/
   reserved : Nat
@@ -126,8 +146,13 @@ structure State (κ : Type) where
   grace : Nat
   /-- The clock. -/
   now : Nat
-  /-- What is on disk. -/
+  /-- Active objects on disk (`resident` or `pending`), keyed uniquely. -/
   entries : List (Entry κ)
+  /-- Quarantined objects on disk, still charged to `ledger.resident` until
+  `Op.purge`, separated from `entries` so keys are never wedged. -/
+  quarantined : List (Quarantined κ)
+  /-- Next distinct quarantine identifier. -/
+  nextQuarantine : Nat
   /-- Open reservations: identifier and bytes. -/
   reservations : List (Nat × Nat)
   /-- The durable lease table. -/
@@ -137,7 +162,7 @@ structure State (κ : Type) where
 
 /-- An empty cache. -/
 def State.empty {κ : Type} (limit grace : Nat) : State κ :=
-  ⟨limit, grace, 0, [], [], [], ⟨0, 0, 0⟩⟩
+  ⟨limit, grace, 0, [], [], 0, [], [], ⟨0, 0, 0⟩⟩
 
 variable {κ : Type} [DecidableEq κ]
 
@@ -148,25 +173,32 @@ def usage (sel : Place → Bool) : List (Entry κ) → Nat
   | [] => 0
   | e :: es => (if sel e.place then e.size else 0) + usage sel es
 
-/-- Places charged to the `resident` counter: a quarantined entry still
-occupies the disk. -/
+/-- Places charged to the `resident` counter. -/
 def Place.charged : Place → Bool
+  | .resident => true
   | .pending => false
-  | _ => true
 
 /-- Places charged to the `pending` counter. -/
 def Place.leaving : Place → Bool
+  | .resident => false
   | .pending => true
-  | _ => false
+
+/-- Bytes of quarantined objects still on disk. -/
+def quarantinedBytes : List (Quarantined κ) → Nat
+  | [] => 0
+  | q :: qs => q.size + quarantinedBytes qs
 
 /-- Bytes in open reservations. -/
 def reservedBytes : List (Nat × Nat) → Nat
   | [] => 0
   | r :: rs => r.2 + reservedBytes rs
 
-/-- The counters computed from the entries and reservations. -/
-def measured (entries : List (Entry κ)) (reservations : List (Nat × Nat)) : Ledger :=
-  ⟨usage Place.charged entries, reservedBytes reservations, usage Place.leaving entries⟩
+/-- The counters computed from the entries, quarantined objects, and
+reservations. -/
+def measured (entries : List (Entry κ)) (quarantined : List (Quarantined κ))
+    (reservations : List (Nat × Nat)) : Ledger :=
+  ⟨usage Place.charged entries + quarantinedBytes quarantined, reservedBytes reservations,
+    usage Place.leaving entries⟩
 
 /-- The entry with a key. -/
 def find (k : κ) (es : List (Entry κ)) : Option (Entry κ) :=
@@ -179,6 +211,14 @@ def update (k : κ) (g : Entry κ → Entry κ) (es : List (Entry κ)) : List (E
 /-- Removes the entry with a key. -/
 def remove (k : κ) (es : List (Entry κ)) : List (Entry κ) :=
   es.filter fun e => e.key != k
+
+/-- The quarantined object with an identifier. -/
+def findQuarantined (id : Nat) (qs : List (Quarantined κ)) : Option (Quarantined κ) :=
+  qs.find? fun q => q.id == id
+
+/-- Removes the quarantined object with an identifier. -/
+def removeQuarantined (id : Nat) (qs : List (Quarantined κ)) : List (Quarantined κ) :=
+  qs.filter fun q => q.id != id
 
 /-- A reservation's amount. -/
 def reservation (id : Nat) (rs : List (Nat × Nat)) : Option Nat :=
@@ -226,7 +266,8 @@ inductive Op (κ : Type) where
   /-- The clock advances. -/
   | tick (now : Nat)
   /-- A reader opens a key under its lease. The bytes are verified; a
-  mismatch moves the entry to quarantine. -/
+  mismatch moves the entry out of `entries` into `quarantined`, keeping its
+  quota charge while immediately freeing the key slot. -/
   | read (lease : Nat) (key : κ)
   /-- First phase of delete: rename away. -/
   | retire (key : κ)
@@ -234,8 +275,8 @@ inductive Op (κ : Type) where
   | restore (key : κ)
   /-- Second phase of delete: unlink. -/
   | unlink (key : κ)
-  /-- Remove a quarantined entry. -/
-  | purge (key : κ)
+  /-- Remove a quarantined object by its quarantine identifier. -/
+  | purge (id : Nat)
   /-- The disk changes an entry's bytes without changing its length. -/
   | rot (key : κ) (body : Bytes)
 
@@ -289,7 +330,9 @@ def apply (measure : Bytes → κ) (s : State κ) : Op κ → Option (State κ)
           if measure e.body = key then some s
           else
             some { s with
-              entries := update key (fun e => { e with place := .quarantined }) s.entries }
+              entries := remove key s.entries
+              quarantined := ⟨s.nextQuarantine, key, e.size⟩ :: s.quarantined
+              nextQuarantine := s.nextQuarantine + 1 }
         else none
       | none => none
     else none
@@ -324,14 +367,12 @@ def apply (measure : Bytes → κ) (s : State κ) : Op κ → Option (State κ)
           ledger := { s.ledger with pending := s.ledger.pending - e.size } }
       else none
     | none => none
-  | .purge key =>
-    match find key s.entries with
-    | some e =>
-      if e.place = .quarantined then
-        some { s with
-          entries := remove key s.entries
-          ledger := { s.ledger with resident := s.ledger.resident - e.size } }
-      else none
+  | .purge id =>
+    match findQuarantined id s.quarantined with
+    | some q =>
+      some { s with
+        quarantined := removeQuarantined id s.quarantined
+        ledger := { s.ledger with resident := s.ledger.resident - q.size } }
     | none => none
   | .rot key body =>
     match find key s.entries with
@@ -351,16 +392,20 @@ def Reachable (measure : Bytes → κ) (limit grace : Nat) (s : State κ) : Prop
 
 /-- What holds of the cache in every reachable state. -/
 structure Inv (s : State κ) : Prop where
-  /-- The resident counter is the bytes of resident and quarantined entries. -/
-  resident : s.ledger.resident = usage Place.charged s.entries
+  /-- The resident counter is the bytes of resident entries plus quarantined objects. -/
+  resident : s.ledger.resident = usage Place.charged s.entries + quarantinedBytes s.quarantined
   /-- The reserved counter is the bytes of open reservations. -/
   reserved : s.ledger.reserved = reservedBytes s.reservations
   /-- The pending counter is the bytes of entries awaiting unlink. -/
   pending : s.ledger.pending = usage Place.leaving s.entries
   /-- The charge is within the limit. -/
   within : s.ledger.resident + s.ledger.reserved + s.ledger.pending ≤ s.limit
-  /-- A key has one entry, so it is in one place. -/
+  /-- A key has at most one active entry. -/
   distinct : (s.entries.map (·.key)).Nodup
+  /-- Quarantined objects have distinct identifiers. -/
+  quarantinedDistinct : (s.quarantined.map (·.id)).Nodup
+  /-- Every existing quarantine identifier is below `nextQuarantine`. -/
+  quarantinedBelow : ∀ q ∈ s.quarantined, q.id < s.nextQuarantine
   /-- No pinned key is in the first phase of delete. -/
   unpinned : ∀ e ∈ s.entries, e.place = .pending → pinned s e.key = false
 
@@ -371,7 +416,7 @@ local macro "accepted " h:ident : tactic =>
     (repeat' split at $h:ident)
     all_goals try cases $h:ident))
 
-/-! ## Lemmas about entries -/
+/-! ## Lemmas about entries and quarantined objects -/
 
 /-- A found entry is in the list and has the key asked for. -/
 theorem find_some {k : κ} {es : List (Entry κ)} {e : Entry κ} (h : find k es = some e) :
@@ -460,6 +505,52 @@ theorem usage_remove (sel : Place → Bool) :
       simp only [remove, List.filter_cons, bne_iff_ne, ne_eq, differ, not_false_eq_true,
         ↓reduceIte, usage]
       omega
+
+omit [DecidableEq κ] in
+/-- A found quarantined object is in the list and has the identifier asked for. -/
+theorem findQuarantined_some {id : Nat} {qs : List (Quarantined κ)} {q : Quarantined κ}
+    (h : findQuarantined id qs = some q) : q ∈ qs ∧ q.id = id :=
+  ⟨List.mem_of_find?_eq_some h, by simpa using List.find?_some h⟩
+
+omit [DecidableEq κ] in
+/-- Removing a quarantine identifier that is absent changes nothing. -/
+theorem removeQuarantined_absent {id : Nat} :
+    ∀ {qs : List (Quarantined κ)}, id ∉ qs.map (·.id) → removeQuarantined id qs = qs
+  | [], _ => rfl
+  | q :: qs, absent => by
+    simp only [List.map_cons, List.mem_cons, not_or] at absent
+    have head : ¬q.id = id := fun h => absent.1 h.symm
+    have ih := removeQuarantined_absent absent.2
+    simp only [removeQuarantined] at ih ⊢
+    simp only [List.filter_cons, bne_iff_ne, ne_eq, head, not_false_eq_true, ↓reduceIte, ih]
+
+omit [DecidableEq κ] in
+/-- Removing a quarantined object releases its bytes once. -/
+theorem quarantinedBytes_remove :
+    ∀ {qs : List (Quarantined κ)} {q : Quarantined κ}, (qs.map (·.id)).Nodup → q ∈ qs →
+      quarantinedBytes (removeQuarantined q.id qs) + q.size = quarantinedBytes qs
+  | x :: xs, q, distinct, mem => by
+    simp only [List.map_cons, List.nodup_cons] at distinct
+    by_cases head : x = q
+    · subst head
+      have rest : removeQuarantined x.id xs = xs := removeQuarantined_absent distinct.1
+      simp only [removeQuarantined] at rest
+      simp only [removeQuarantined, List.filter_cons, bne_self_eq_false, Bool.false_eq_true,
+        ↓reduceIte, quarantinedBytes, rest]
+      omega
+    · have tail : q ∈ xs := (List.mem_cons.mp mem).resolve_left fun h => head h.symm
+      have differ : x.id ≠ q.id := fun h => distinct.1 (h ▸ List.mem_map_of_mem tail)
+      have ih := quarantinedBytes_remove distinct.2 tail
+      simp only [removeQuarantined] at ih
+      simp only [removeQuarantined, List.filter_cons, bne_iff_ne, ne_eq, differ, not_false_eq_true,
+        ↓reduceIte, quarantinedBytes]
+      omega
+
+omit [DecidableEq κ] in
+/-- Removing a quarantined object keeps quarantine identifiers distinct. -/
+theorem nodup_removeQuarantined {id : Nat} {qs : List (Quarantined κ)}
+    (h : (qs.map (·.id)).Nodup) : ((removeQuarantined id qs).map (·.id)).Nodup :=
+  h.sublist (List.Sublist.map _ List.filter_sublist)
 
 /-- An entry of an updated list is an old entry or the image of the one with
 the key. -/
@@ -564,34 +655,37 @@ theorem unpinned_update {s : State κ} {k : κ} {g : Entry κ → Entry κ}
 
 /-- The invariant from its parts, with the ledger facts as one statement. -/
 theorem Inv.of {s : State κ}
-    (ledger : s.ledger.resident = usage Place.charged s.entries ∧
+    (ledger : s.ledger.resident = usage Place.charged s.entries + quarantinedBytes s.quarantined ∧
       s.ledger.reserved = reservedBytes s.reservations ∧
       s.ledger.pending = usage Place.leaving s.entries ∧
       s.ledger.resident + s.ledger.reserved + s.ledger.pending ≤ s.limit)
     (distinct : (s.entries.map (·.key)).Nodup)
+    (qDistinct : (s.quarantined.map (·.id)).Nodup)
+    (qBelow : ∀ q ∈ s.quarantined, q.id < s.nextQuarantine)
     (unpinned : ∀ e ∈ s.entries, e.place = .pending → pinned s e.key = false) : Inv s :=
-  ⟨ledger.1, ledger.2.1, ledger.2.2.1, ledger.2.2.2, distinct, unpinned⟩
+  ⟨ledger.1, ledger.2.1, ledger.2.2.1, ledger.2.2.2, distinct, qDistinct, qBelow, unpinned⟩
 
 /-- Every accepted operation keeps the invariant. -/
 theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : Inv s)
     (h : apply measure s op = some t) : Inv t := by
-  obtain ⟨resident, reserved, pending, within, distinct, unpinned⟩ := inv
+  obtain ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow, unpinned⟩ := inv
   cases op with
   | reserve id amount =>
     accepted h
     rename_i ok
     simp only [Ledger.total] at ok
-    exact Inv.of (by dsimp only [reservedBytes]; omega) distinct unpinned
+    exact Inv.of (by dsimp only [reservedBytes]; omega) distinct qDistinct qBelow unpinned
   | cancel id =>
     accepted h
     rename_i amount found
     have back := reservedBytes_erase (reservation_mem found)
-    exact Inv.of (by dsimp only; omega) distinct unpinned
+    exact Inv.of (by dsimp only; omega) distinct qDistinct qBelow unpinned
   | admit id key body =>
     accepted h
     rename_i amount found ok
     have back := reservedBytes_erase (reservation_mem found)
-    refine Inv.of ?_ (List.nodup_cons.mpr ⟨find_none ok.2.2, distinct⟩) fun e mem place => ?_
+    refine Inv.of ?_ (List.nodup_cons.mpr ⟨find_none ok.2.2, distinct⟩) qDistinct qBelow
+      fun e mem place => ?_
     · simp only [usage, Place.charged, Place.leaving, Entry.size, ↓reduceIte, Bool.false_eq_true]
       omega
     · cases List.mem_cons.mp mem with
@@ -600,7 +694,8 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
   | lease id keys expiry =>
     accepted h
     rename_i ok
-    refine ⟨resident, reserved, pending, within, distinct, fun e mem place => ?_⟩
+    refine ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow,
+      fun e mem place => ?_⟩
     have old := unpinned e mem place
     have allowed := List.all_eq_true.mp ok.2.2 e mem
     simp only [pinned, List.any_cons, Bool.or_eq_false_iff] at old ⊢
@@ -611,7 +706,8 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
       simp [place] at allowed
   | release id =>
     accepted h
-    refine ⟨resident, reserved, pending, within, distinct, fun e mem place => ?_⟩
+    refine ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow,
+      fun e mem place => ?_⟩
     have old := unpinned e mem place
     simp only [pinned, List.any_eq_false, List.any_map] at old ⊢
     intro l member
@@ -626,14 +722,16 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     · exact before
   | reap =>
     accepted h
-    refine ⟨resident, reserved, pending, within, distinct, fun e mem place => ?_⟩
+    refine ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow,
+      fun e mem place => ?_⟩
     have old := unpinned e mem place
     simp only [pinned, List.any_eq_false] at old ⊢
     exact fun l member => old l (List.mem_filter.mp member).1
   | tick now =>
     accepted h
     rename_i later
-    refine ⟨resident, reserved, pending, within, distinct, fun e mem place => ?_⟩
+    refine ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow,
+      fun e mem place => ?_⟩
     have old := unpinned e mem place
     simp only [pinned, List.any_eq_false, Lease.pins, Bool.and_eq_true, decide_eq_true_eq,
       not_and] at old ⊢
@@ -642,20 +740,29 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
       omega
   | read lease key =>
     accepted h
-    · exact ⟨resident, reserved, pending, within, distinct, unpinned⟩
+    · exact ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow, unpinned⟩
     · rename_i e found place _
       obtain ⟨mem, rfl⟩ := find_some found
-      have sums := sums_update distinct mem .quarantined
+      have sums := sums_remove distinct mem
       simp only [place, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
-      exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct)
-        (unpinned_update unpinned fun _ _ _ p => by simp at p)
+      have freshQ : s.nextQuarantine ∉ s.quarantined.map (·.id) := by
+        intro inQ
+        obtain ⟨q, qmem, qeq⟩ := List.mem_map.mp inQ
+        have lt := qBelow q qmem
+        omega
+      refine Inv.of (by dsimp only [quarantinedBytes]; omega) (nodup_remove distinct)
+        (List.nodup_cons.mpr ⟨freshQ, qDistinct⟩) (fun q qmem => ?_) (fun x member p =>
+          unpinned x (List.mem_filter.mp member).1 p)
+      cases List.mem_cons.mp qmem with
+      | inl head => subst head; dsimp only; omega
+      | inr tail => have := qBelow q tail; dsimp only; omega
   | retire key =>
     accepted h
     rename_i e found ok
     obtain ⟨mem, rfl⟩ := find_some found
     have sums := sums_update distinct mem .pending
     simp only [ok.1, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
-    exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct)
+    exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct) qDistinct qBelow
       (unpinned_update unpinned fun _ _ same _ => (congrArg (pinned s) same).trans ok.2)
   | restore key =>
     accepted h
@@ -663,7 +770,7 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     obtain ⟨mem, rfl⟩ := find_some found
     have sums := sums_update distinct mem .resident
     simp only [place, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
-    exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct)
+    exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct) qDistinct qBelow
       (unpinned_update unpinned fun _ _ _ p => by simp at p)
   | unlink key =>
     accepted h
@@ -671,16 +778,15 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     obtain ⟨mem, rfl⟩ := find_some found
     have sums := sums_remove distinct mem
     simp only [place, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
-    exact Inv.of (by dsimp only; omega) (nodup_remove distinct) fun x member p =>
-      unpinned x (List.mem_filter.mp member).1 p
-  | purge key =>
+    exact Inv.of (by dsimp only; omega) (nodup_remove distinct) qDistinct qBelow
+      fun x member p => unpinned x (List.mem_filter.mp member).1 p
+  | purge id =>
     accepted h
-    rename_i e found place
-    obtain ⟨mem, rfl⟩ := find_some found
-    have sums := sums_remove distinct mem
-    simp only [place, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
-    exact Inv.of (by dsimp only; omega) (nodup_remove distinct) fun x member p =>
-      unpinned x (List.mem_filter.mp member).1 p
+    rename_i q found
+    obtain ⟨qmem, rfl⟩ := findQuarantined_some found
+    have qsum := quarantinedBytes_remove qDistinct qmem
+    exact Inv.of (by dsimp only; omega) distinct (nodup_removeQuarantined qDistinct)
+      (fun x xmem => qBelow x (List.mem_filter.mp xmem).1) unpinned
   | rot key body =>
     accepted h
     rename_i e found same
@@ -688,12 +794,14 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     have charged := usage_update Place.charged (g := fun x => { x with body := body }) distinct mem
     have leaving := usage_update Place.leaving (g := fun x => { x with body := body }) distinct mem
     simp only [Entry.size, same] at charged leaving
-    exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct)
+    exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct) qDistinct qBelow
       (unpinned_update unpinned fun x old _ p => unpinned x old p)
 
 /-- The empty cache satisfies the invariant. -/
 theorem empty_inv (limit grace : Nat) : Inv (State.empty limit grace : State κ) :=
-  ⟨rfl, rfl, rfl, Nat.zero_le _, List.nodup_nil, fun _ mem => by simp [State.empty] at mem⟩
+  ⟨rfl, rfl, rfl, Nat.zero_le _, List.nodup_nil, List.nodup_nil,
+    fun _ mem => by simp [State.empty] at mem,
+    fun _ mem => by simp [State.empty] at mem⟩
 
 /-- The invariant holds in every reachable state. -/
 theorem reachable_inv {measure : Bytes → κ} {limit grace : Nat} {s : State κ}
@@ -707,12 +815,14 @@ theorem within_limit {measure : Bytes → κ} {limit grace : Nat} {s : State κ}
     s.ledger.resident + s.ledger.reserved + s.ledger.pending ≤ s.limit :=
   (reachable_inv reach).within
 
-/-- In every reachable state the ledger is exactly what the entries and
-reservations add up to. A charge is therefore released exactly once: twice
-would leave a counter below its sum, never would leave it above. -/
+/-- In every reachable state the ledger is exactly what the entries,
+quarantined objects, and reservations add up to. A charge is therefore
+released exactly once: twice would leave a counter below its sum, never would
+leave it above. -/
 theorem ledger_exact {measure : Bytes → κ} {limit grace : Nat} {s : State κ}
-    (reach : Reachable measure limit grace s) : s.ledger = measured s.entries s.reservations := by
-  obtain ⟨resident, reserved, pending, _, _, _⟩ := reachable_inv reach
+    (reach : Reachable measure limit grace s) :
+    s.ledger = measured s.entries s.quarantined s.reservations := by
+  obtain ⟨resident, reserved, pending, _, _, _, _, _⟩ := reachable_inv reach
   cases ledger : s.ledger with
   | mk a b c =>
     rw [ledger] at resident reserved pending
@@ -750,40 +860,38 @@ theorem pinned_not_deleted {measure : Bytes → κ} {s : State κ} (inv : Inv s)
       simp [pinned_not_pending inv mem pin]
     · rfl
 
-/-- A resident pinned entry is still present after any operation, and it is
-still resident unless its bytes had already stopped measuring to its key, in
-which case a read moved it to quarantine. -/
+/-- A resident pinned entry stays resident after any operation unless its bytes
+had already stopped measuring to its key, in which case a read moved it to
+`quarantined`. -/
 theorem pinned_stays {measure : Bytes → κ} {s t : State κ} {op : Op κ} {e : Entry κ}
     (inv : Inv s) (h : apply measure s op = some t) (mem : e ∈ s.entries)
     (resident : e.place = .resident) (pin : pinned s e.key = true) :
-    ∃ e' ∈ t.entries, e'.key = e.key ∧ (e'.place = .resident ∨ measure e.body ≠ e.key) := by
+    (∃ e' ∈ t.entries, e'.key = e.key ∧ e'.place = .resident) ∨
+      (measure e.body ≠ e.key ∧ ∃ q ∈ t.quarantined, q.key = e.key) := by
   cases op with
   | admit id key body =>
     accepted h
-    exact ⟨e, List.mem_cons_of_mem _ mem, rfl, .inl resident⟩
+    exact .inl ⟨e, List.mem_cons_of_mem _ mem, rfl, resident⟩
   | read lease key =>
     accepted h
-    · exact ⟨e, mem, rfl, .inl resident⟩
+    · exact .inl ⟨e, mem, rfl, resident⟩
     · rename_i x found _ bad
-      refine ⟨_, update_mem mem, ?_⟩
       by_cases same : e.key = key
       · obtain ⟨member, named⟩ := find_some found
         have := key_unique inv.distinct member mem (named.trans same.symm)
         subst this
-        exact ⟨by simp [same], .inr (same ▸ bad)⟩
-      · simp [same, resident]
+        exact .inr ⟨same ▸ bad, ⟨s.nextQuarantine, key, x.size⟩, List.mem_cons_self .., same.symm⟩
+      · exact .inl ⟨e, List.mem_filter.mpr ⟨mem, by simpa using same⟩, rfl, resident⟩
   | retire key =>
     accepted h
     rename_i ok
-    refine ⟨_, update_mem mem, ?_⟩
     by_cases same : e.key = key
     · simp [← same, pin] at ok
-    · simp [same, resident]
+    · exact .inl ⟨_, update_mem mem, by simp [same], by simp [same, resident]⟩
   | restore key | rot key body =>
     accepted h
-    refine ⟨_, update_mem mem, ?_⟩
-    by_cases same : e.key = key <;> simp [same, resident]
-  | unlink key | purge key =>
+    refine .inl ⟨_, update_mem mem, ?_, ?_⟩ <;> (by_cases same : e.key = key <;> simp [same, resident])
+  | unlink key =>
     accepted h
     rename_i x found place
     obtain ⟨member, named⟩ := find_some found
@@ -791,11 +899,10 @@ theorem pinned_stays {measure : Bytes → κ} {s t : State κ} {op : Op κ} {e :
       have := key_unique inv.distinct member mem same.symm
       subst this
       simp [resident] at place
-    exact ⟨e, List.mem_filter.mpr ⟨mem, by rw [← named]; simpa using differ⟩, rfl,
-      .inl resident⟩
+    exact .inl ⟨e, List.mem_filter.mpr ⟨mem, by rw [← named]; simpa using differ⟩, rfl, resident⟩
   | _ =>
     accepted h
-    exact ⟨e, mem, rfl, .inl resident⟩
+    exact .inl ⟨e, mem, rfl, resident⟩
 
 /-- A lease leaves the table only by its own release, which replaces it with
 its in-grace form, or by reaping after its expiry. No other operation, and
@@ -837,6 +944,55 @@ theorem find_mem {es : List (Entry κ)} {e : Entry κ} (distinct : (es.map (·.k
   | some x =>
     obtain ⟨member, same⟩ := find_some found
     rw [key_unique distinct member mem same]
+
+/-- Quarantining a rotted entry removes its key from `entries` immediately
+(preventing key wedging), records a distinct quarantined object, and preserves
+the quota charge until `Op.purge`. -/
+theorem quarantine_frees_key {measure : Bytes → κ} {s t : State κ} {lease : Nat} {key : κ}
+    {e : Entry κ} (h : apply measure s (.read lease key) = some t)
+    (found : find key s.entries = some e) (bad : measure e.body ≠ key) :
+    find key t.entries = none ∧ ⟨s.nextQuarantine, key, e.size⟩ ∈ t.quarantined ∧
+      t.ledger = s.ledger := by
+  simp only [apply] at h
+  split at h
+  · rw [found] at h
+    dsimp only at h
+    split at h
+    · cases h
+      refine ⟨?_, List.mem_cons_self .., rfl⟩
+      simp only [find, remove, List.find?_eq_none]
+      intro x hx
+      have neq : (x.key != key) = true := (List.mem_filter.mp hx).2
+      simp only [bne_iff_ne, ne_eq] at neq
+      simp [neq]
+    · simp at h
+  · simp at h
+
+/-- After quarantining a rotted entry, the same key can be re-admitted and
+leased immediately without calling `Op.purge` first. -/
+theorem quarantine_allows_readmit_and_lease {measure : Bytes → κ} {s t : State κ}
+    {lease resId amount newLease expiry : Nat} {key : κ} {e : Entry κ} {freshBody : Bytes}
+    (quarantined : apply measure s (.read lease key) = some t)
+    (found : find key s.entries = some e) (bad : measure e.body ≠ key)
+    (res : reservation resId t.reservations = some amount)
+    (verified : measure freshBody = key) (fits : freshBody.length ≤ amount)
+    (freshLease : (t.leases.all fun l => l.id != newLease) = true) (future : t.now < expiry) :
+    (apply measure t (.admit resId key freshBody)).isSome = true ∧
+      (apply measure t (.lease newLease [key] expiry)).isSome = true := by
+  obtain ⟨free, _, _⟩ := quarantine_frees_key quarantined found bad
+  refine ⟨by simp [apply, res, verified, fits, free], ?_⟩
+  simp only [apply, freshLease, future, true_and]
+  split
+  · rfl
+  · rename_i notOk
+    exfalso
+    apply notOk
+    rw [List.all_eq_true]
+    intro x hx
+    have notKey : x.key ≠ key := by
+      have := List.find?_eq_none.mp free x hx
+      simpa using this
+    simp [notKey]
 
 /-- A reader that holds a live lease naming an entry that is resident and
 intact is served it, and the read changes nothing. With `pinned_stays` and

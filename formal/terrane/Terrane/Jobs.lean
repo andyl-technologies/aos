@@ -1,5 +1,6 @@
 import Terrane.Base
 import Terrane.Relation
+import Terrane.Format.Layout
 
 /-!
 # Tree jobs
@@ -8,26 +9,45 @@ A tree job applies a function to every key of a tree (for example every
 entry of one directory) and can be stopped and resumed at any point. It is
 how long computations over a large tree run on machines that may be killed.
 
-The job is shaped by four decisions.
+The job is shaped by five decisions.
 
 * The sorted key list is cut into `n` contiguous shards by position alone
   (`shards`). The cut is a function of the keys and `n`, so every worker
   computes the same shards without talking to the others, and a shard is
   described by its first and last key.
+* A job pins one `baseCommit` (`PinnedJob`) and records that commit digest in
+  every shard's durable `CursorRecord` (`jobs/<job>/<shard>`). Workers compute
+  their shard partition from the tree of `baseCommit` rather than re-reading a
+  moving `TARGET` ref, so concurrent commits to `TARGET` never cause workers
+  to observe divergent key lists (`pinnedJob_agree`).
 * Each shard works on its own ref `jobs/<job>/<shard index>`, forked from the
-  target's head. A shard takes its keys in order. For each key it first makes
-  the key's effect durable and then records the cursor, the count of keys
-  fully processed, in a commit on its ref. The last key fully processed is
-  the one just before the cursor. A worker records the cursor for a key
-  before it starts the next key.
+  pinned base commit. A shard takes its keys in order. For each key it first
+  makes the key's effect durable and then records the cursor, the count of
+  keys fully processed, in a `CursorRecord` committed on its ref. The last key
+  fully processed is the one just before the cursor. A worker records the
+  cursor for a key before it starts the next key.
 * A worker that starts, or restarts after a crash, reads the cursor and
   continues with the key at it. It does not know whether that key's effect
   was already made durable, so it processes the key again. This is why the
   per-key function must be idempotent, and it is all that is required of it.
 * A finished shard is folded back into the target with the ordinary
-  three-way merge, base being the fork point. Shards touch different keys,
-  so their folds do not conflict with each other, and changes made to the
-  target meanwhile survive wherever the job wrote nothing.
+  three-way merge, base being the pinned fork point. Shards touch different
+  keys, so their folds do not conflict with each other, and changes made to
+  the target meanwhile survive wherever the job wrote nothing.
+
+## Cursor record format
+
+Each shard's cursor record is stored as one canonical CBOR array
+(`Terrane.Cbor`):
+
+```text
+cursorRecord = [job, shard, totalShards, baseCommit, cursor]
+job          = text          valid UTF-8 protocol name (`validUtf8Name`)
+shard        = uint          zero-based shard index (`< totalShards`)
+totalShards  = uint          total shard count (`0 < totalShards < 2^64`)
+baseCommit   = bytes (32)    pinned base commit digest
+cursor       = uint          keys fully processed in this shard (`< 2^64`)
+```
 
 This module does not know what a tree is. The fold-back theorems take the
 tree's per-key lookup and its merge as parameters and state the two merge
@@ -44,6 +64,10 @@ Theorems:
   are disjoint ranges.
 * `plan_some`: the executable planner refuses zero shards and unsorted keys
   and otherwise answers with `shards`.
+* `decodeCursor_encodeCursor`, `decodeCursor_eq_some_iff`,
+  `encodeCursor_injective`: canonical CBOR cursor records round-trip uniquely.
+* `pinnedJob_agree`, `pinnedJob_covers`: workers pinning the same base commit
+  and shard count compute identical shard partitions covering the snapshot.
 * `uninterrupted_run`: a run without crashes ends with every key processed
   once, in order.
 * `resume_same`: with an idempotent function, every run that finishes, with
@@ -367,5 +391,166 @@ theorem foldAll_preserves {get : τ → κ → Option ν} {merge : τ → τ →
       have later := foldAll_preserves respects key folded
         (fun other mem => untouched other (List.mem_cons_of_mem _ mem))
       exact later.trans (respects.keepsOurs key first (untouched shard (by simp)))
+
+/-! ## Cursor records and pinned base commits -/
+
+/-- The durable cursor record stored on a shard's job ref
+(`jobs/<job>/<shard>`). Pinning `baseCommit` ensures every worker of the job
+reads the same key snapshot even when the target ref moves concurrently. -/
+structure CursorRecord where
+  /-- The job name (a valid UTF-8 protocol name). -/
+  job : Bytes
+  /-- Zero-based shard index (`shard < totalShards`). -/
+  shard : Nat
+  /-- Total number of shards in the job (`0 < totalShards`). -/
+  totalShards : Nat
+  /-- The pinned 32-byte base commit digest whose tree fixes the key list. -/
+  baseCommit : Digest
+  /-- Number of keys in this shard fully processed so far. -/
+  cursor : Nat
+  deriving DecidableEq, Repr
+
+/-- Whether a cursor record is valid and representable in canonical CBOR:
+`job` is a valid UTF-8 protocol name, `shard < totalShards < 2^64`,
+`baseCommit` is 32 bytes, and `cursor < 2^64`. -/
+def CursorRecord.wellFormed (r : CursorRecord) : Bool :=
+  validUtf8Name r.job && decide (r.shard < r.totalShards) &&
+    decide (r.totalShards < Cbor.limit) && (r.baseCommit.bytes.length == 32) &&
+    decide (r.cursor < Cbor.limit)
+
+/-- Canonical CBOR layout of a cursor record:
+`[job, shard, totalShards, baseCommit, cursor]`. -/
+def cursorLayout : Format.Layout CursorRecord where
+  toValue r :=
+    .array [.text r.job, .uint r.shard, .uint r.totalShards,
+      Format.digestValue r.baseCommit, .uint r.cursor]
+  fromValue
+    | .array [.text job, .uint shard, .uint totalShards, commit, .uint cursor] =>
+      (Format.readDigest commit).bind fun baseCommit =>
+        if validUtf8Name job && decide (shard < totalShards) then
+          some ⟨job, shard, totalShards, baseCommit, cursor⟩
+        else none
+    | _ => none
+
+/-- The cursor layout accepts only values produced by its writer. -/
+theorem cursorLayout_exact : cursorLayout.Exact := by
+  intro v r read
+  simp only [cursorLayout] at read ⊢
+  split at read
+  · simp only [Option.bind_eq_some_iff] at read
+    obtain ⟨commit, readCommit, accepted⟩ := read
+    split at accepted
+    · cases accepted
+      simp [Format.digestValue_of_readDigest readCommit]
+    · cases accepted
+  · cases read
+
+/-- A cursor record is valid for `cursorLayout` exactly when it is
+well-formed. -/
+theorem cursorLayout_valid_iff (r : CursorRecord) :
+    cursorLayout.Valid r ↔ r.wellFormed = true := by
+  obtain ⟨job, shard, totalShards, baseCommit, cursor⟩ := r
+  simp only [CursorRecord.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
+  constructor
+  · rintro ⟨canonical, back⟩
+    simp only [cursorLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true,
+      decide_eq_true_eq] at canonical
+    simp only [cursorLayout, Option.bind_eq_some_iff] at back
+    obtain ⟨commit, readCommit, accepted⟩ := back
+    split at accepted
+    · rename_i ok
+      cases accepted
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+      have len32 : baseCommit.bytes.length = 32 :=
+        (Format.readDigest_digestValue_iff baseCommit).mp readCommit
+      exact ⟨⟨⟨⟨ok.1, ok.2⟩, canonical.2.2.2.1⟩, len32⟩, canonical.2.2.2.2.2.1⟩
+    · cases accepted
+  · rintro ⟨⟨⟨⟨jobValid, shardLt⟩, totalLt⟩, len32⟩, cursorLt⟩
+    have jobLen : job.length < Cbor.limit := by
+      have vn := validName_of_validUtf8Name jobValid
+      simp only [validName, Bool.and_eq_true, decide_eq_true_eq] at vn
+      exact Format.lt_limit (by omega)
+    have shardLtLim : shard < Cbor.limit := Nat.lt_trans shardLt totalLt
+    constructor
+    · simp only [cursorLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true,
+        decide_eq_true_eq, List.length_cons, List.length_nil]
+      exact ⟨Format.lt_limit (by decide), jobLen, shardLtLim, totalLt,
+        by simpa [Cbor.Value.wellFormed] using Format.digestValue_wellFormed len32, cursorLt, trivial⟩
+    · simp [cursorLayout, (Format.readDigest_digestValue_iff baseCommit).mpr len32,
+        jobValid, shardLt]
+
+/-- Encodes a cursor record into canonical CBOR bytes. -/
+def encodeCursor (r : CursorRecord) : Bytes :=
+  cursorLayout.encode r
+
+/-- Decodes a cursor record from canonical CBOR bytes. -/
+def decodeCursor (bytes : Bytes) : Option CursorRecord :=
+  cursorLayout.decode bytes
+
+/-- `decodeCursor` accepts exactly the canonical CBOR encodings of
+well-formed cursor records. -/
+theorem decodeCursor_eq_some_iff (bytes : Bytes) (r : CursorRecord) :
+    decodeCursor bytes = some r ↔ r.wellFormed = true ∧ encodeCursor r = bytes := by
+  rw [← cursorLayout_valid_iff]
+  exact Format.Layout.decode_eq_some_iff cursorLayout_exact bytes r
+
+/-- Every well-formed cursor record round-trips through `encodeCursor` and
+`decodeCursor`. -/
+theorem decodeCursor_encodeCursor {r : CursorRecord} (wf : r.wellFormed = true) :
+    decodeCursor (encodeCursor r) = some r :=
+  (decodeCursor_eq_some_iff _ r).mpr ⟨wf, rfl⟩
+
+/-- Different well-formed cursor records have different canonical encodings. -/
+theorem encodeCursor_injective {a b : CursorRecord} (ha : a.wellFormed = true)
+    (hb : b.wellFormed = true) (same : encodeCursor a = encodeCursor b) : a = b :=
+  cursorLayout.encode_injective ((cursorLayout_valid_iff a).mpr ha)
+    ((cursorLayout_valid_iff b).mpr hb) same
+
+/-- A tree job pinned to a single immutable base commit and its sorted key
+snapshot. Computing shards from `PinnedJob` rather than re-reading a moving
+`TARGET` ref prevents workers from observing divergent key lists when `TARGET`
+advances concurrently. -/
+structure PinnedJob (κ : Type) where
+  /-- The job name. -/
+  job : Bytes
+  /-- The pinned base commit digest. -/
+  baseCommit : Digest
+  /-- The total number of shards (`0 < totalShards`). -/
+  totalShards : Nat
+  /-- The strictly ascending key snapshot read from `baseCommit`. -/
+  keys : List κ
+  deriving DecidableEq, Repr
+
+/-- The shard partition of a pinned job: a pure function of `totalShards` and
+the pinned `keys` snapshot. -/
+def PinnedJob.parts (j : PinnedJob κ) : List (List κ) :=
+  shards j.totalShards j.keys
+
+/-- The keys assigned to shard `i` of a pinned job, or `none` if out of
+range. -/
+def PinnedJob.shardKeys (j : PinnedJob κ) (i : Nat) : Option (List κ) :=
+  j.parts[i]?
+
+/-- Whether a cursor record belongs to this pinned job and names a valid
+cursor position within its assigned shard. -/
+def PinnedJob.matchesCursor (j : PinnedJob κ) (r : CursorRecord) : Prop :=
+  r.job = j.job ∧ r.baseCommit = j.baseCommit ∧ r.totalShards = j.totalShards ∧
+    ∃ keys, j.shardKeys r.shard = some keys ∧ r.cursor ≤ keys.length
+
+/-- Two workers that pin the same base commit (and therefore read the same
+key snapshot from that immutable commit) and the same shard count compute
+identical shard partitions, even if the target ref has moved concurrently. -/
+theorem pinnedJob_agree {a b : PinnedJob κ}
+    (sameCommit : a.baseCommit = b.baseCommit)
+    (sameShards : a.totalShards = b.totalShards)
+    (snapshot : a.baseCommit = b.baseCommit → a.keys = b.keys) :
+    a.parts = b.parts := by
+  simp [PinnedJob.parts, sameShards, snapshot sameCommit]
+
+/-- Every key in a pinned job with `0 < totalShards` appears in exactly one
+shard, and laying all shards end to end reproduces the pinned key snapshot. -/
+theorem pinnedJob_covers (j : PinnedJob κ) (pos : 0 < j.totalShards) :
+    j.parts.length = j.totalShards ∧ j.parts.flatten = j.keys :=
+  ⟨shards_length j.totalShards j.keys, shards_flatten j.totalShards j.keys pos⟩
 
 end Terrane.Jobs
