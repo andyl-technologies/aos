@@ -4,6 +4,8 @@ use super::health::*;
 use super::promotion::*;
 use super::selection::*;
 use super::storage::*;
+use std::os::unix::fs::PermissionsExt as _;
+
 use super::*;
 
 #[test]

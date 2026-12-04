@@ -347,21 +347,36 @@ fn provenance_statement(meta: &PackageMeta) -> String {
             },
         },
     });
-    let tmp = TempDir::new().unwrap();
     let keypair = aos_registry_client::sshkey::Ed25519Keypair::from_seed([42_u8; 32]);
-    let private_key = tmp.path().join("builder_ed25519");
-    std::fs::write(&private_key, keypair.to_openssh_private_key("test-reg")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&private_key, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    aos_registry_client::provenance::sign_statement_dsse_jsonl(
-        &statement,
-        TEST_PROVENANCE_KEY_ID,
-        &private_key,
+    let private_key = ssh_key::PrivateKey::from_openssh(
+        keypair.to_openssh_private_key("test-reg").trim(),
     )
-    .unwrap()
+    .unwrap();
+    use base64::Engine as _;
+
+    let payload = serde_json::to_vec(&statement).unwrap();
+    let pae = aos_registry_format::provenance::dsse_pae(
+        aos_registry_format::provenance::DSSE_PAYLOAD_TYPE,
+        &payload,
+    );
+    let sig = private_key
+        .sign(
+            aos_registry_format::provenance::DSSE_SIGNATURE_NAMESPACE,
+            ssh_key::HashAlg::Sha512,
+            &pae,
+        )
+        .unwrap()
+        .to_pem(ssh_key::LineEnding::LF)
+        .unwrap();
+    let envelope = serde_json::json!({
+        "payloadType": aos_registry_format::provenance::DSSE_PAYLOAD_TYPE,
+        "payload": base64::engine::general_purpose::STANDARD.encode(&payload),
+        "signatures": [{
+            "keyid": TEST_PROVENANCE_KEY_ID,
+            "sig": base64::engine::general_purpose::STANDARD.encode(sig.as_bytes()),
+        }],
+    });
+    format!("{}\n", serde_json::to_string(&envelope).unwrap())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

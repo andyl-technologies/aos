@@ -5,6 +5,9 @@ edition = "2024"
 license.workspace = true
 description = "Registry authoring, signed release transactions, staging, and static publication"
 
+[features]
+test-support = ["aos-registry-client/test-support"]
+
 [dependencies]
 rand.workspace = true
 ed25519-dalek.workspace = true
@@ -13,6 +16,7 @@ ssh-key.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 aos-core = { workspace = true }
+aos-fs = { workspace = true }
 aos-registry-client = { workspace = true, features = ["signing"] }
 aos-deployment-format.workspace = true
 aos-deployment.workspace = true
@@ -48,6 +52,7 @@ flate2 = { workspace = true }
 rustix = { workspace = true, features = ["event", "net", "process"] }
 
 [dev-dependencies]
+aos-registry-authoring = { path = ".", features = ["test-support"] }
 aos-registry-client = { workspace = true, features = ["test-support"] }
 crc32fast = { workspace = true }
 

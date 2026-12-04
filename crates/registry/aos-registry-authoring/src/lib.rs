@@ -20,10 +20,10 @@ pub use aos_registry_client::sshkey;
 
 pub mod registry;
 pub mod registry_ops;
+#[cfg(feature = "test-support")]
+pub mod test_fixture;
 use aos_registry_client::config;
 use aos_registry_client::consumer_ops::{self, RegistryAddRequest};
-#[cfg(test)]
-mod gitcmd;
 #[cfg(test)]
 use aos_registry_client::testutil;
 use anyhow::{Context, Result, bail};

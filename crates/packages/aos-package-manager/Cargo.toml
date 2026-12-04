@@ -43,7 +43,7 @@ rustix = { workspace = true, features = ["event", "net", "process"] }
 
 [dev-dependencies]
 aos-nix-cache = { workspace = true }
-aos-registry-authoring = { workspace = true }
+aos-registry-authoring = { workspace = true, features = ["test-support"] }
 aos-registry-client = { workspace = true, features = ["test-support"] }
 ed25519-dalek = { workspace = true }
 ssh-key = { workspace = true }

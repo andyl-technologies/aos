@@ -1,27 +1,24 @@
 //! Shared BPF policy reconciliation engine parameterized by [`BpfDomain`].
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::fs::{self, File};
 use std::marker::PhantomData;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
-use aos_activation::provider::{NativeProvider, StateDirLock, validate_purpose_action};
+use aos_activation::provider::{
+    JsonMarkerStore, NativeProvider, StateDirLock, validate_purpose_action,
+};
 use aos_core::Sha256Digest;
-use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{BpfDomain, safe_name};
 use crate::native::Executable;
 
 const STORE_ROOT: &str = "/nix/store";
-const MAX_MARKER_BYTES: u64 = 256 * 1024;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const MAX_MARKER_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -275,75 +272,30 @@ impl<D: BpfDomain> BpfPolicyEngine<D> {
         }
     }
 
+    fn marker_store(&self) -> JsonMarkerStore<StateMarker> {
+        JsonMarkerStore::new(&self.state_root, MAX_MARKER_BYTES, D::LABEL)
+    }
+
+    fn marker_name(target: &str) -> Result<String> {
+        Ok(Sha256Digest::of_canonical(D::RESOURCE_DOMAIN, &target)?.hex())
+    }
+
     fn marker_path(&self, target: &str) -> Result<PathBuf> {
-        let digest = Sha256Digest::of_canonical(D::RESOURCE_DOMAIN, &target)?;
-        Ok(self
-            .state_root
-            .join(digest.to_string().trim_start_matches("sha256:")))
+        Ok(self.marker_store().path(&Self::marker_name(target)?))
     }
 
     fn read_marker(&self, target: &str) -> Result<Option<StateMarker>> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(self.marker_path(target)?)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("opening {} ownership marker", D::LABEL));
-            }
+        let Some(marker) = self.marker_store().read(&Self::marker_name(target)?)? else {
+            return Ok(None);
         };
-        ensure!(
-            file.metadata()?.is_file(),
-            "{} ownership marker is not a regular file",
-            D::LABEL
-        );
-        let mut bytes = Vec::new();
-        file.take(MAX_MARKER_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("reading bounded {} ownership marker", D::LABEL))?;
-        ensure!(
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_MARKER_BYTES,
-            "{} ownership marker exceeds its document bound",
-            D::LABEL
-        );
-        let marker: StateMarker =
-            aos_core::json::from_slice(&bytes, &format!("{} ownership marker", D::LABEL))?;
         validate_marker::<D>(&marker)?;
         Ok(Some(marker))
     }
 
     fn write_marker(&self, target: &str, marker: &StateMarker) -> Result<()> {
         validate_marker::<D>(marker)?;
-        fs::create_dir_all(&self.state_root)?;
-        ensure!(
-            !fs::symlink_metadata(&self.state_root)?
-                .file_type()
-                .is_symlink(),
-            "{} state root is a symlink",
-            D::LABEL
-        );
-        fs::set_permissions(&self.state_root, fs::Permissions::from_mode(0o700))?;
-        let path = self.marker_path(target)?;
-        let stem = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .with_context(|| format!("{} marker path has no UTF-8 file name", D::LABEL))?;
-        let bytes = aos_core::json::canonical_json(&serde_json::to_value(marker)?)?;
-        let (temporary, mut file) = create_temporary(&self.state_root, stem, D::LABEL)?;
-        let result = (|| -> Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(&temporary, &path)?;
-            File::open(&self.state_root)?.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        self.marker_store()
+            .write(&Self::marker_name(target)?, marker)
     }
 }
 
@@ -351,27 +303,6 @@ impl<D: BpfDomain> NativeProvider for BpfPolicyEngine<D> {
     fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
         Self::handle(self, purpose, input)
     }
-}
-
-fn create_temporary(root: &Path, stem: &str, label: &str) -> Result<(PathBuf, File)> {
-    for _ in 0..1024 {
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = root.join(format!(".{stem}.{}.{sequence}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&temporary)
-        {
-            Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("creating {label} marker temporary"));
-            }
-        }
-    }
-    bail!("{label} marker temporary names exhausted")
 }
 
 fn validate_request<D: BpfDomain>(request: &PolicySetRequest<D::Selection>) -> Result<()> {

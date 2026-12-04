@@ -23,9 +23,7 @@
 //! userspace-only switch are not valid for an immutable image transition.
 
 use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -41,7 +39,6 @@ use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::{RegistrySet, store_path_hash};
 use aos_registry_client::types::ProfileScope;
 use aos_registry_format::consumer::PackageMeta;
-use aos_registry_format::platform::native_platform;
 
 mod activatability;
 mod image_prepare;
@@ -871,39 +868,16 @@ fn write_atomic_durable(path: &Path, contents: &[u8]) -> Result<()> {
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .with_context(|| format!("{} has no UTF-8 file name", path.display()))?;
-    let temp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temp)
-        .with_context(|| format!("opening {}", temp.display()))?;
-    file.write_all(contents)
-        .with_context(|| format!("writing {}", temp.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing {}", temp.display()))?;
-    std::fs::rename(&temp, path).with_context(|| format!("publishing {}", path.display()))?;
-    sync_directory(parent)
+    aos_fs::write_atomic(path, contents, aos_fs::AtomicWriteOptions::new().mode(0o600))
+        .with_context(|| format!("publishing {}", path.display()))
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
-    let directory = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .with_context(|| format!("opening directory {} for sync", path.display()))?;
-    directory
-        .sync_all()
-        .with_context(|| format!("syncing directory {}", path.display()))
+    aos_fs::sync_directory(path).with_context(|| format!("syncing directory {}", path.display()))
 }
 
 fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    let reg_configs = config.enabled_registries();
-    RegistrySet::load_for_package_operations(&config.cache_path(), &reg_configs, &native_platform())
+    crate::install::load_registries(config)
 }
 
 fn resolve_image_mirror(config: &ApmConfig, _meta: &PackageMeta) -> Vec<String> {
@@ -914,21 +888,7 @@ fn resolve_image_mirror(config: &ApmConfig, _meta: &PackageMeta) -> Vec<String> 
     vec!["https://cache.aos.dev".to_string()]
 }
 
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let kib = bytes as f64 / 1024.0;
-    if kib < 1024.0 {
-        return format!("{kib:.1} KiB");
-    }
-    let mib = kib / 1024.0;
-    if mib < 1024.0 {
-        return format!("{mib:.1} MiB");
-    }
-    let gib = mib / 1024.0;
-    format!("{gib:.1} GiB")
-}
+use aos_cli_ui::format_size;
 
 #[cfg(test)]
 mod tests {

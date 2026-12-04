@@ -23,6 +23,7 @@ mod atomic;
 pub mod sqlite;
 
 pub use atomic::{
-    AtomicWriteOptions, Durability, FsError, Ownership, OverwritePolicy, open_regular_nofollow_at,
-    read_bounded, sync_directory, sync_parent, write_atomic, write_atomic_at,
+    AtomicWriteOptions, Durability, FsError, Ownership, OverwritePolicy, open_regular_nofollow,
+    open_regular_nofollow_at, read_bounded, sync_directory, sync_parent, write_atomic,
+    write_atomic_at,
 };

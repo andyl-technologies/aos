@@ -29,7 +29,6 @@ pub mod mirrors;
 pub mod objectstore;
 pub mod pack;
 pub mod parse;
-pub mod porcelain;
 pub mod repo;
 pub mod state;
 pub mod store;

@@ -7,7 +7,6 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use super::nix_recipe::{parse_nix_backports, read_nix_literal_version};
 use super::snapshot::atomic_write_file;
@@ -229,9 +228,9 @@ pub(crate) fn load_cargo_lock_packages(repo: &Path, lock_rel: &str) -> Result<BT
 }
 
 pub(crate) fn sha256_file_hex(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("reading patch file {}", path.display()))?;
-    let digest = Sha256::digest(&bytes);
-    Ok(hex::encode(digest))
+    let digest = aos_core::Sha256Digest::of_file(path)
+        .with_context(|| format!("reading patch file {}", path.display()))?;
+    Ok(digest.hex())
 }
 
 pub(crate) fn is_lower_hex_sha256(value: &str) -> bool {

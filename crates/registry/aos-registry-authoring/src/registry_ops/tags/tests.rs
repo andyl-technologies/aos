@@ -1,8 +1,10 @@
 //! Tests for immutable release references and mutable maintenance tags.
 
 use super::{ensure_release_tag_absent, sign_tag};
-use crate::registry_ops::git::git;
-use crate::registry_ops::test_support::{TestSigningFixture, write_seeded_signing_key};
+use crate::registry_ops::git::{commit_index_unsigned, rev_parse_oid, stage_paths};
+use crate::registry_ops::test_support::{
+    TestSigningFixture, init_test_sha256_repo, write_seeded_signing_key,
+};
 use aos_registry_client::security::verify_tag_signature;
 use std::fs;
 use std::path::PathBuf;
@@ -11,26 +13,14 @@ use tempfile::TempDir;
 fn signing_repo() -> (TempDir, PathBuf, TestSigningFixture, TestSigningFixture) {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
-    git(
-        tmp.path(),
-        &[
-            "init",
-            "--object-format=sha256",
-            "--initial-branch=main",
-            repo.to_str().unwrap(),
-        ],
-    )
-    .unwrap();
-    git(&repo, &["config", "user.name", "Registry Maintainer"]).unwrap();
-    git(&repo, &["config", "user.email", "registry@example.com"]).unwrap();
-    git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+    init_test_sha256_repo(&repo, "Registry Maintainer", "registry@example.com");
     fs::write(
         repo.join("registry.toml"),
         "[registry]\nname = \"aos-core\"\n",
     )
     .unwrap();
-    git(&repo, &["add", "."]).unwrap();
-    git(&repo, &["commit", "-m", "init"]).unwrap();
+    stage_paths(&repo, &["*"]).unwrap();
+    commit_index_unsigned(&repo, "init").unwrap();
 
     let key_a = write_seeded_signing_key(tmp.path(), "aos-core", [29u8; 32], "key_a");
     let key_b = write_seeded_signing_key(tmp.path(), "aos-core", [30u8; 32], "key_b");
@@ -58,7 +48,7 @@ fn signed_semver_tags_cannot_be_replaced_even_with_force() {
         )
         .unwrap();
         let refname = format!("refs/tags/{name}");
-        let before = git(&repo, &["rev-parse", &refname]).unwrap();
+        let before = rev_parse_oid(&repo, &refname).unwrap();
         let config_before = fs::read(repo.join(".git/config")).unwrap();
 
         // The identity guard must run before target resolution and key loading.
@@ -66,7 +56,7 @@ fn signed_semver_tags_cannot_be_replaced_even_with_force() {
             sign_tag(&repo, name, "missing-target", None, "/missing/key", true).unwrap_err();
 
         assert!(error.to_string().contains("immutable"));
-        assert_eq!(git(&repo, &["rev-parse", &refname]).unwrap(), before);
+        assert_eq!(rev_parse_oid(&repo, &refname).unwrap(), before);
         assert_eq!(fs::read(repo.join(".git/config")).unwrap(), config_before);
         assert!(
             verify_tag_signature(&repo, name, std::slice::from_ref(&key_a.trusted_key)).unwrap()
@@ -98,7 +88,7 @@ fn unsigned_and_lightweight_semver_tags_cannot_be_repaired_in_place() {
 
     for name in ["1.0.0", "1.0.1", "v1.2.3", "2026.02"] {
         let refname = format!("refs/tags/{name}");
-        let before = git(&repo, &["rev-parse", &refname]).unwrap();
+        let before = rev_parse_oid(&repo, &refname).unwrap();
 
         let error = sign_tag(
             &repo,
@@ -111,7 +101,7 @@ fn unsigned_and_lightweight_semver_tags_cannot_be_repaired_in_place() {
         .unwrap_err();
 
         assert!(error.to_string().contains("immutable"));
-        assert_eq!(git(&repo, &["rev-parse", &refname]).unwrap(), before);
+        assert_eq!(rev_parse_oid(&repo, &refname).unwrap(), before);
         assert!(ensure_release_tag_absent(&repo, name).is_err());
     }
 }
@@ -128,7 +118,7 @@ fn maintenance_tags_can_be_resigned() {
         false,
     )
     .unwrap();
-    let before = git(&repo, &["rev-parse", "refs/tags/maintenance"]).unwrap();
+    let before = rev_parse_oid(&repo, "refs/tags/maintenance").unwrap();
 
     sign_tag(
         &repo,
@@ -141,7 +131,7 @@ fn maintenance_tags_can_be_resigned() {
     .unwrap();
 
     assert_ne!(
-        git(&repo, &["rev-parse", "refs/tags/maintenance"]).unwrap(),
+        rev_parse_oid(&repo, "refs/tags/maintenance").unwrap(),
         before
     );
     assert!(verify_tag_signature(&repo, "maintenance", &[key_b.trusted_key]).unwrap());

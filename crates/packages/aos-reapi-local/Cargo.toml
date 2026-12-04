@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aos-fs = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 h2 = "0.4"

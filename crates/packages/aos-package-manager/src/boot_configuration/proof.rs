@@ -166,10 +166,7 @@ impl SourceAuthorization {
             );
             for reference in &artifact.references {
                 ensure!(
-                    reference.len() == 32
-                        && reference
-                            .bytes()
-                            .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte)),
+                    aos_core::nix_base32::is_store_hash(reference),
                     "source authorization has an invalid direct reference"
                 );
             }

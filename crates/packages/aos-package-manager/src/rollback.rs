@@ -372,8 +372,7 @@ fn root_json(hash: &str, path: &PathBuf, registries: &RegistrySet) -> serde_json
 
 /// Load the enabled registries' caches for root resolution.
 fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    let reg_configs = config.enabled_registries();
-    RegistrySet::load_for_package_operations(&config.cache_path(), &reg_configs, &native_platform())
+    crate::install::load_registries(config)
 }
 
 /// Number of system generations to surface as a `--system` hint, or `None`.

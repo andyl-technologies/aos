@@ -110,29 +110,7 @@ pub fn collect_static_surface(directory: &Path) -> Result<Vec<RegistryStaticSurf
 }
 
 pub(super) fn sha256_file(path: &Path) -> Result<(u64, String)> {
-    let mut file =
-        File::open(path).with_context(|| format!("opening static surface {}", path.display()))?;
-    let expected_size = file.metadata()?.len();
-    let mut size = 0_u64;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        size = size
-            .checked_add(count as u64)
-            .context("static surface file size overflow")?;
-        digest.update(&buffer[..count]);
-    }
-    if size != expected_size || file.metadata()?.len() != expected_size {
-        bail!(
-            "static surface file changed while hashing: {}",
-            path.display()
-        );
-    }
-    Ok((size, format!("sha256:{}", hex::encode(digest.finalize()))))
+    crate::registry::publication_surface::hash_regular_file_prefixed(path)
 }
 
 pub(super) fn validate_source(source: &Path, base_commit: &str, release: &str) -> Result<()> {

@@ -302,11 +302,15 @@ impl LocalStore {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut temp = NamedTempFile::new_in(self.root.join("tmp"))?;
-        temp.write_all(bytes)?;
-        temp.as_file().sync_data()?;
-        temp.persist(destination).map_err(|err| err.error)?;
-        Ok(())
+        aos_fs::write_atomic(
+            destination,
+            bytes,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .map_err(|err| match err {
+            aos_fs::FsError::Io { source, .. } => StoreError::Io(source),
+            other => StoreError::Io(std::io::Error::other(other.to_string())),
+        })
     }
 
     /// Returns `true` if a blob with the exact `digest` exists on disk with matching length.

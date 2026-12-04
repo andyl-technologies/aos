@@ -24,7 +24,7 @@
 //! - **Git workflow**: [`status`], [`log`], [`diff`], [`run_branch`],
 //!   [`push`], [`pull`], and [`merge`] wrap git in the registry clone.
 //!   Network transports keep the host git configuration visible while all
-//!   other invocations run hermetically (see `aos_registry_client::registry::porcelain`).
+//!   other operations run hermetically via `libgit2` (see `registry_ops::git`).
 //! - **Releases**: [`release()`] / [`release_registry_tree`] create the signed
 //!   semver release tag and generate full/delta pack artifacts for the
 //!   static dumb-HTTP origin; [`tag`] and [`sign`] manage signed tags

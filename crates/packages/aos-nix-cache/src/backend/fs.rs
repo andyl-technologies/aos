@@ -19,8 +19,8 @@ use super::conditional::{
     outcome_with_reported_versions, read_small_object, send_conditional_put, validate_relative_path,
 };
 use super::{
-    CacheBackend, ConditionalObjectStore, ConditionalOutcome, Expectation, NixBinaryCache,
-    ObjectStore, ObjectVersion, StaticFileIdentity, TransferOptions, add_static_metadata_headers,
+    CacheBackend, ConditionalOutcome, Expectation, ObjectVersion, StaticFileIdentity,
+    TransferOptions, add_static_metadata_headers,
 };
 
 /// Filesystem cache backend.
@@ -68,7 +68,7 @@ impl FsBackend {
 }
 
 #[async_trait]
-impl ObjectStore for FsBackend {
+impl CacheBackend for FsBackend {
     async fn exists(&self, relative_path: &str) -> Result<bool> {
         Ok(self.root.join(relative_path).exists())
     }
@@ -143,10 +143,6 @@ impl ObjectStore for FsBackend {
             .with_context(|| format!("writing static file {url}"))?;
         Ok(())
     }
-}
-
-#[async_trait]
-impl ConditionalObjectStore for FsBackend {
     async fn put_immutable_file(
         &self,
         relative_path: &str,
@@ -201,10 +197,6 @@ impl ConditionalObjectStore for FsBackend {
         .await?;
         outcome_with_reported_versions(&url, response)
     }
-}
-
-#[async_trait]
-impl NixBinaryCache for FsBackend {
     async fn has_narinfo(&self, store_hash: &str) -> Result<bool> {
         let url = self.narinfo_url(store_hash);
         let result = self.engine.head(&url).await?;
@@ -312,10 +304,6 @@ impl NixBinaryCache for FsBackend {
             .context("writing nix-cache-info")?;
         Ok(())
     }
-}
-
-#[async_trait]
-impl CacheBackend for FsBackend {
     fn transfer_manager(&self) -> Option<&TransferEngine> {
         Some(self.engine.as_ref())
     }

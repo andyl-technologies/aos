@@ -15,6 +15,7 @@ PACKAGE = aos_rust_package(
 )
 
 REAPI_DEPS = [
+    "//crates/core/aos-fs:aos_fs",
     "@aos_crates//:bytes",
     "@aos_crates//:h2",
     "@aos_crates//:hex",
