@@ -125,6 +125,13 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Update contract](package-maintenance/update-contract.md) describes the
   `mkUpstream` declaration that update tooling reads and edits.
 
+## Terrane
+
+- [`formal/terrane/Terrane.lean`](../../formal/terrane/Terrane.lean) is the
+  specification of Terrane, the content-addressed store with branchable
+  filesystem trees. The design, its theorems, and its platform assumptions
+  are the Lean model's definitions and documentation comments.
+
 ## OCI containers
 
 - [OCI containers](oci-containers/README.md) gives the build and distribution

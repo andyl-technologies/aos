@@ -3,11 +3,13 @@ import Terrane.Ident
 import Terrane.Store
 
 /-!
-# Packs and pack indexes
+# Packs
 
 A pack is many object bodies stored as one object in the bucket. This module
-fixes the bytes of a pack and of its index, the check a gateway runs before a
-pack becomes resolvable, and how a reader finds and fetches one body.
+fixes the bytes of a pack and how a writer closes one.
+`Terrane.Format.PackIndex` fixes the pack's index, how a reader finds and
+fetches one body, and the check a gateway runs before a pack becomes
+resolvable.
 
 ## The pack
 
@@ -28,10 +30,11 @@ frame:   kind      1 byte         00 chunk, 01 manifest, 02 node, 03 commit
 * A data pack holds chunks only. A metadata pack holds manifests, nodes, and
   commits only. A walk of history or of a tree therefore never downloads file
   bytes.
-* Frames are in strictly ascending order of the 33 bytes `kind, id`, compared
-  as unsigned bytes from the first; the model compares the big-endian numbers
-  those 33 bytes denote (`rankOf`), which is the same order. No `(kind, id)`
-  appears twice.
+* Frames are in strictly ascending order of the 33 bytes `kind, id`
+  (`Body.sortKey`), compared as unsigned bytes from the first, as `memcmp`
+  does. The model compares the big-endian numbers those bytes denote
+  (`rankOf`); `rank_lt_iff` proves the two orders are the same. No
+  `(kind, id)` appears twice.
 * A pack holds at least one body and is shorter than 2^32 bytes.
 * Every frame carries its own kind, identifier, and length, so a pack is read
   from the first byte to the last without its index (`scan`).
@@ -57,40 +60,16 @@ decodes by the frame's codec byte. zstd is a parameter here: `compress` and
 Two writers that compress differently produce different packs with different
 identifiers holding the same objects; that is allowed.
 
-## The index
-
-```text
-index:   54 52 4E 50 4B 49 44 58  "TRNPKIDX"
-         pack id                  32 bytes
-         one 42-byte row per body, in the pack's order
-
-row:     kind      1 byte
-         id        32 bytes
-         codec     1 byte
-         offset    4 bytes        little-endian, where the frame starts
-         length    4 bytes        little-endian, the frame's stored length
-```
-
-The index is a function of the pack (`indexOf`). A reader that wants one body
-binary-searches the rows for `(kind, id)` (`lookup`), reads the
-`38 + length` bytes at `offset` with one ranged GET, and parses them as one
-frame (`extract`). `extract` looks at nothing but those bytes.
-
-## Verification
-
-A gateway that receives a pack and an index under a claimed pack identifier
-runs `verify` on the whole of both before either is stored: the pack scans,
-every body decodes and hashes to the identifier in its frame under the kind
-in its frame, the pack's bytes hash to the claimed identifier, and the index
-bytes are exactly `encodeIndex` of `indexOf`. Only then does the pack become
-resolvable. An index is never trusted as uploaded.
-
-## Sealing
+## Closing a pack
 
 A writer adds bodies to an open data pack and closes it as soon as its stored
 bytes reach 32 MiB (`full`). It closes a metadata pack when the publication
-that fills it has no more objects. Closing sorts the bodies and writes
-`build`.
+that fills it has no more objects. `close` is what closing does: put the
+bodies in order, keep one copy of a body added twice, refuse two different
+bodies with one `(kind, id)` (the same object stored under two codecs, or a
+forged body), and write `build`. The result depends on the set of bodies
+and not on the order they were added (`close_congr`), so two writers holding
+the same bodies produce the same bytes and the same pack identifier.
 
 ## Theorems
 
@@ -102,23 +81,14 @@ that fills it has no more objects. Closing sorts the bodies and writes
 * `scan_never_mixed`: a pack holds chunks only or no chunk at all.
 * `store_content`, `store_sound`, `store_id`: a stored body decodes to what
   was stored under either codec, and its identifier ignores the codec.
-* `search_sound`, `search_complete`: the binary search is exact on sorted rows.
-* `lookup_finds`: every body of a pack is found, and `extract` at the range
-  found returns it.
-* `lookup_only`: whatever `lookup` finds is a body of the pack, and `extract`
-  at that range returns it.
-* `extract_local`: `extract` depends only on the bytes of the range.
-* `decodeIndex_eq_some_iff`: `decodeIndex` accepts exactly `encodeIndex` of a
-  well-formed index.
-* `indexFor_wellFormed`, `decodeIndex_indexOf`: a pack's index is well-formed
-  and is read back from its bytes.
-* `verify_ok_iff`: exactly what `verify` accepts.
-* `verify_sound`: every body of an accepted pack decodes to bytes that hash
-  to its identifier.
-* `verified_exact`: under a collision-free hash, a body of an accepted pack
-  listed under an object's identifier decodes to that object.
-* `verified_read`: a lookup and ranged read against an accepted pack returns
-  the object asked for and nothing else.
+* `fromBigEndian_lt_iff`, `rank_lt_iff`: the pack order is bytewise
+  lexicographic order of the 33-byte key.
+* `arrange_some`, `arrange_none`: `arrange` returns the bodies in strictly
+  ascending order with the same members, and fails only on two different
+  bodies with one `(kind, id)`.
+* `arrange_congr`, `close_congr`: neither depends on the input order.
+* `close_eq_some_iff`, `scan_close`: a closed pack scans to the arranged
+  bodies.
 -/
 
 namespace Terrane.Format.Pack
@@ -537,557 +507,70 @@ theorem store_id (hash : Hash) (compress : Bytes → Bytes) (first second : Code
         (Body.store hash compress second kind bytes).kind :=
   ⟨rfl, rfl⟩
 
-/-! ## The index -/
+/-! ## The order -/
 
-/-- One row of an index: where one body's frame is. -/
-structure Row where
-  /-- The body's kind. -/
-  kind : Kind
-  /-- The body's identifier. -/
-  id : Digest
-  /-- The codec of the stored bytes. -/
-  codec : Codec
-  /-- The offset in the pack of the first byte of the body's frame. -/
-  offset : Nat
-  /-- The number of stored bytes; the frame is 38 bytes longer. -/
-  length : Nat
-  deriving DecidableEq, Repr
-
-/-- The index of one pack. -/
-structure Index where
-  /-- The identifier of the pack the rows describe. -/
-  pack : Digest
-  /-- One row per body, in the pack's order. -/
-  rows : List Row
-  deriving DecidableEq, Repr
-
-/-- A row's position in the order. -/
-def Row.rank (row : Row) : Nat :=
-  rankOf row.kind row.id
-
-/-- Whether a row can be written: a storable kind, a 32-byte identifier, and
-an offset and length below 2^32. -/
-def Row.wellFormed (row : Row) : Bool :=
-  storable row.kind && row.id.bytes.length == 32 && decide (row.offset < limit) &&
-    decide (row.length < limit)
-
-/-- Whether an index can be written: a 32-byte pack identifier and
-well-formed rows in strictly ascending order. -/
-def Index.wellFormed (index : Index) : Bool :=
-  index.pack.bytes.length == 32 && index.rows.all Row.wellFormed &&
-    decide ((index.rows.map Row.rank).Pairwise (· < ·))
-
-/-- The first 8 bytes of every index: `TRNPKIDX`. -/
-def indexMagic : Bytes := [0x54, 0x52, 0x4E, 0x50, 0x4B, 0x49, 0x44, 0x58]
-
-/-- The 42 bytes of a row. -/
-def rowBytes (row : Row) : Bytes :=
-  kindByte row.kind :: (row.id.bytes ++ row.codec.byte :: (le32 row.offset ++ le32 row.length))
-
-/-- Reads one row and returns it with the bytes after it. -/
-def row? : Bytes → Option (Row × Bytes)
-  | [] => none
-  | k :: bytes =>
-    match kindOfByte k, take? 32 bytes with
-    | some kind, some (id, c :: bytes) =>
-      match Codec.ofByte c, take? 4 bytes with
-      | some codec, some (offset, bytes) =>
-        match take? 4 bytes with
-        | some (length, rest) => some (⟨kind, ⟨id⟩, codec, fromLe offset, fromLe length⟩, rest)
-        | none => none
-      | _, _ => none
-    | _, _ => none
-
-/-- A row is read back, whatever follows it. -/
-theorem row?_rowBytes {row : Row} (wf : row.wellFormed = true) (rest : Bytes) :
-    row? (rowBytes row ++ rest) = some (row, rest) := by
-  obtain ⟨kind, ⟨id⟩, codec, offset, length⟩ := row
-  simp only [Row.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at wf
-  obtain ⟨⟨⟨kindOk, idLength⟩, offsetSmall⟩, lengthSmall⟩ := wf
-  have readId := take?_append (codec.byte :: (le32 offset ++ (le32 length ++ rest))) idLength
-  have readOffset := take?_append (le32 length ++ rest) (le32_length offset)
-  have readLength := take?_append rest (le32_length length)
-  simp only [rowBytes, row?, List.cons_append, List.append_assoc, kindOfByte_kindByte kindOk,
-    readId,
-    Codec.ofByte_byte, readOffset, readLength, fromLe_le32 offsetSmall, fromLe_le32 lengthSmall]
-
-/-- The bytes of an index: the magic, the pack identifier, and the rows. -/
-def encodeIndex (index : Index) : Bytes :=
-  indexMagic ++ (index.pack.bytes ++ index.rows.flatMap rowBytes)
-
-/-- The index a byte string holds. Accepts exactly the bytes `encodeIndex`
-writes for a well-formed index: it reads the pack identifier and the rows,
-then requires that the index is well-formed and that encoding it gives back
-the input byte for byte. A wrong magic, a row cut short, an unknown kind or
-codec byte, and rows out of order are all refused. -/
-def decodeIndex (bytes : Bytes) : Option Index :=
-  ((many row? bytes.length (bytes.drop 40)).map fun rows =>
-    Index.mk ⟨(bytes.drop 8).take 32⟩ rows).filter fun index =>
-      index.wellFormed && decide (encodeIndex index = bytes)
-
-/-- `decodeIndex` accepts exactly the encodings of well-formed indexes. -/
-theorem decodeIndex_eq_some_iff (bytes : Bytes) (index : Index) :
-    decodeIndex bytes = some index ↔ index.wellFormed = true ∧ encodeIndex index = bytes := by
-  constructor
-  · intro decoded
-    unfold decodeIndex at decoded
-    cases read : many row? bytes.length (bytes.drop 40) with
-    | none => simp [read] at decoded
-    | some rows =>
-      simp only [read, Option.map_some, Option.filter] at decoded
-      split at decoded
-      · rename_i accepted
-        cases decoded
-        simpa using accepted
-      · cases decoded
-  · rintro ⟨wf, rfl⟩
-    obtain ⟨⟨id⟩, rows⟩ := index
-    have parts := wf
-    simp only [Index.wellFormed, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at parts
-    obtain ⟨⟨idLength, each⟩, -⟩ := parts
-    have nonempty : ∀ row ∈ rows, rowBytes row ≠ [] := fun row _ => by simp [rowBytes]
-    have fuel : rows.length ≤ (encodeIndex ⟨⟨id⟩, rows⟩).length := by
-      have := length_le_flatMap rows nonempty
-      simp only [encodeIndex, List.length_append]
-      omega
-    have lead : (indexMagic ++ id).length = 40 := by
-      rw [List.length_append, idLength]
-      rfl
-    have rowsRead : many row? (encodeIndex ⟨⟨id⟩, rows⟩).length
-        ((encodeIndex ⟨⟨id⟩, rows⟩).drop 40) = some rows := by
-      have dropped : (encodeIndex ⟨⟨id⟩, rows⟩).drop 40 = rows.flatMap rowBytes := by
-        rw [encodeIndex, ← List.append_assoc, List.drop_left' lead]
-      rw [dropped]
-      exact many_flatMap rows _ (fun row mem rest => row?_rowBytes (each row mem) rest) nonempty
-        fuel
-    have idRead : ((encodeIndex ⟨⟨id⟩, rows⟩).drop 8).take 32 = id := by
-      rw [encodeIndex, List.drop_left' (by rfl : indexMagic.length = 8), List.take_left' idLength]
-    simp [decodeIndex, rowsRead, idRead, Option.filter, wf]
-
-/-- The rows of bodies framed one after another, the first frame at `offset`. -/
-def rowsFrom : Nat → List Body → List Row
-  | _, [] => []
-  | offset, b :: rest =>
-    ⟨b.kind, b.id, b.codec, offset, b.stored.length⟩ ::
-      rowsFrom (offset + 38 + b.stored.length) rest
-
-/-- The index of a pack with the given bodies: the first frame follows the
-8-byte header. -/
-def indexFor (hash : Hash) (pack : Bytes) (bodies : List Body) : Index :=
-  ⟨hash .pack pack, rowsFrom 8 bodies⟩
-
-/-- The index of a pack: a function of the pack's bytes alone. `none` when
-the bytes are not a pack. -/
-def indexOf (hash : Hash) (pack : Bytes) : Option Index :=
-  (scan pack).map (indexFor hash pack)
-
-/-- Rows are in the order of the bodies they describe. -/
-theorem rowsFrom_rank : ∀ (offset : Nat) (bodies : List Body),
-    (rowsFrom offset bodies).map Row.rank = bodies.map Body.rank
-  | _, [] => rfl
-  | offset, b :: rest => by
-    simp only [rowsFrom, List.map_cons, rowsFrom_rank _ rest]
-    rfl
-
-/-! ## Finding and fetching one body -/
-
-/-- The number of bytes a reader fetches for a body of the given stored
-length: the 38-byte frame head and the stored bytes. -/
-def span (length : Nat) : Nat :=
-  38 + length
-
-/-- The bytes of a pack a ranged GET for `offset` and `length` returns. -/
-def range (pack : Bytes) (offset length : Nat) : Bytes :=
-  (pack.drop offset).take (span length)
-
-/-- The body a fetched range holds: the range must be exactly one frame. -/
-def extractFrame (fetched : Bytes) : Option Body :=
-  match frame? fetched with
-  | some (b, []) => some b
-  | _ => none
-
-/-- The body at a range of a pack. -/
-def extract (pack : Bytes) (offset length : Nat) : Option Body :=
-  extractFrame (range pack offset length)
-
-/-- A ranged read needs only the bytes of the range: two packs that agree
-there give the same body. A reader may fetch the range alone. -/
-theorem extract_local {a b : Bytes} {offset length : Nat}
-    (same : range a offset length = range b offset length) :
-    extract a offset length = extract b offset length := by
-  simp only [extract, same]
-
-/-- A range that is exactly a body's frame yields that body. -/
-theorem extractFrame_frame {b : Body} (wf : b.wellFormed = true) :
-    extractFrame (frame b) = some b := by
-  have read := frame?_frame wf []
-  rw [List.append_nil] at read
-  simp [extractFrame, read]
-
-/-- The row with these `(kind, id)` among rows `lo` to `hi - 1`, by binary
-search. `fuel` bounds the halvings. -/
-def search (rows : List Row) (kind : Kind) (id : Digest) : Nat → Nat → Nat → Option Row
-  | 0, _, _ => none
-  | fuel + 1, lo, hi =>
-    if lo < hi then
-      match rows[(lo + hi) / 2]? with
-      | none => none
-      | some row =>
-        if row.kind = kind ∧ row.id = id then some row
-        else if row.rank < rankOf kind id then search rows kind id fuel ((lo + hi) / 2 + 1) hi
-        else search rows kind id fuel lo ((lo + hi) / 2)
-    else none
-
-/-- Where an index says a body is: the offset of its frame, its stored
-length, and its codec. `none` when the index does not list it. -/
-def lookup (index : Index) (kind : Kind) (id : Digest) : Option (Nat × Nat × Codec) :=
-  (search index.rows kind id (index.rows.length + 1) 0 index.rows.length).map fun row =>
-    (row.offset, row.length, row.codec)
-
-/-- What the search returns is a row of the index with the `(kind, id)` asked
-for. -/
-theorem search_sound {rows : List Row} {kind : Kind} {id : Digest} :
-    ∀ (fuel lo hi : Nat) {row : Row}, search rows kind id fuel lo hi = some row →
-      row ∈ rows ∧ row.kind = kind ∧ row.id = id
-  | 0, _, _, _, found => by simp [search] at found
-  | fuel + 1, lo, hi, row, found => by
-    unfold search at found
-    split at found
-    · split at found
-      · cases found
-      · rename_i candidate at_
-        split at found
-        · rename_i same
-          cases found
-          exact ⟨List.mem_of_getElem? at_, same⟩
-        · split at found
-          · exact search_sound fuel _ _ found
-          · exact search_sound fuel _ _ found
-    · cases found
-
-/-- Rows sorted by rank are in rank order by position. -/
-theorem ascending_getElem {rows : List Row} (sorted : (rows.map Row.rank).Pairwise (· < ·)) :
-    ∀ (i j : Nat) (a b : Row), rows[i]? = some a → rows[j]? = some b → i < j → a.rank < b.rank := by
-  intro i j a b atI atJ before
-  obtain ⟨hi, rfl⟩ := List.getElem?_eq_some_iff.mp atI
-  obtain ⟨hj, rfl⟩ := List.getElem?_eq_some_iff.mp atJ
-  exact List.pairwise_iff_getElem.mp (List.pairwise_map.mp sorted) i j hi hj before
-
-/-- On rows in strictly ascending order the search finds every row. -/
-theorem search_complete {rows : List Row}
-    (ascending : ∀ (i j : Nat) (a b : Row), rows[i]? = some a → rows[j]? = some b → i < j →
-      a.rank < b.rank) :
-    ∀ (fuel lo hi i : Nat) {row : Row}, rows[i]? = some row → lo ≤ i → i < hi → hi ≤ rows.length →
-      hi - lo ≤ fuel → search rows row.kind row.id fuel lo hi = some row
-  | 0, lo, hi, i, _, _, low, high, _, fits => by omega
-  | fuel + 1, lo, hi, i, row, found, low, high, inside, fits => by
-    have nonempty : lo < hi := by omega
-    have middle : (lo + hi) / 2 < rows.length := by omega
-    have at_ : rows[(lo + hi) / 2]? = some rows[(lo + hi) / 2] := List.getElem?_eq_getElem middle
-    generalize rows[(lo + hi) / 2] = candidate at at_
-    unfold search
-    simp only [nonempty, ↓reduceIte, at_]
-    by_cases same : candidate.kind = row.kind ∧ candidate.id = row.id
-    · have rank : candidate.rank = row.rank := by simp [Row.rank, same.1, same.2]
-      have here : (lo + hi) / 2 = i := by
-        rcases Nat.lt_trichotomy ((lo + hi) / 2) i with before | here | after
-        · have := ascending _ _ _ _ at_ found before
-          omega
-        · exact here
-        · have := ascending _ _ _ _ found at_ after
-          omega
-      rw [here, found] at at_
-      simp only [same, and_self, ↓reduceIte]
-      exact at_.symm
-    · have elsewhere : (lo + hi) / 2 ≠ i := by
-        intro here
-        rw [here, found] at at_
-        cases at_
-        exact same ⟨rfl, rfl⟩
-      simp only [same, ↓reduceIte]
-      by_cases below : candidate.rank < rankOf row.kind row.id
-      · have after : (lo + hi) / 2 < i := by
-          rcases Nat.lt_trichotomy ((lo + hi) / 2) i with before | here | after
-          · exact before
-          · exact absurd here elsewhere
-          · have := ascending _ _ _ _ found at_ after
-            simp only [Row.rank] at this below
-            omega
-        simp only [below, ↓reduceIte]
-        exact search_complete ascending fuel _ _ i found (by omega) high inside (by omega)
-      · have before : i < (lo + hi) / 2 := by
-          rcases Nat.lt_trichotomy ((lo + hi) / 2) i with before | here | after
-          · have := ascending _ _ _ _ at_ found before
-            simp only [Row.rank] at this below
-            omega
-          · exact absurd here elsewhere
-          · exact after
-        simp only [below, ↓reduceIte]
-        exact search_complete ascending fuel _ _ i found low before (by omega) (by omega)
-
-/-- A row describes a body of a pack: it carries the body's kind, identifier,
-codec, and stored length, and the range it names is exactly the body's frame. -/
-def Describes (pack : Bytes) (row : Row) (b : Body) : Prop :=
-  row.kind = b.kind ∧ row.id = b.id ∧ row.codec = b.codec ∧ row.length = b.stored.length ∧
-    range pack row.offset row.length = frame b
-
-/-- The rows computed for frames laid one after another describe those
-frames: every row describes a body, and every body has its row. -/
-theorem rowsFrom_describes : ∀ (bodies : List Body) (before after pack : Bytes) (offset : Nat),
-    (∀ b ∈ bodies, b.wellFormed = true) → offset = before.length →
-    pack = before ++ (bodies.flatMap frame ++ after) →
-    (∀ row ∈ rowsFrom offset bodies, ∃ b ∈ bodies, Describes pack row b) ∧
-      (∀ b ∈ bodies, ∃ row ∈ rowsFrom offset bodies, Describes pack row b)
-  | [], _, _, _, _, _, _, _ => by simp [rowsFrom]
-  | first :: others, before, after, pack, offset, wf, start, shape => by
-    have firstWf := wf first List.mem_cons_self
-    have width := frame_length firstWf
-    have here :
-        Describes pack ⟨first.kind, first.id, first.codec, offset, first.stored.length⟩ first := by
-      refine ⟨rfl, rfl, rfl, rfl, ?_⟩
-      simp only [range, span]
-      rw [shape, start, List.flatMap_cons, List.append_assoc, List.drop_left' rfl, ← width,
-        List.take_left' rfl]
-    have tail := rowsFrom_describes others (before ++ frame first) after pack
-      (offset + 38 + first.stored.length) (fun b mem => wf b (List.mem_cons_of_mem _ mem))
-      (by rw [List.length_append, width, start]; omega)
-      (by rw [shape, List.flatMap_cons, List.append_assoc, List.append_assoc])
+/-- Two numbers written as a high part times `p` plus a low part below `p`
+compare by their high parts first. -/
+theorem lex_arith {x y low low' p : Nat} (small : low < p) (small' : low' < p) :
+    x * p + low < y * p + low' ↔ x < y ∨ (x = y ∧ low < low') := by
+  rcases Nat.lt_trichotomy x y with below | same | above
+  · have step : (x + 1) * p ≤ y * p := Nat.mul_le_mul_right p below
+    rw [Nat.succ_mul] at step
     constructor
-    · intro row mem
-      simp only [rowsFrom, List.mem_cons] at mem
-      rcases mem with rfl | mem
-      · exact ⟨first, List.mem_cons_self, here⟩
-      · obtain ⟨b, inOthers, describes⟩ := tail.1 row mem
-        exact ⟨b, List.mem_cons_of_mem _ inOthers, describes⟩
-    · intro b mem
-      rcases List.mem_cons.mp mem with rfl | mem
-      · exact ⟨_, List.mem_cons_self, here⟩
-      · obtain ⟨row, inRows, describes⟩ := tail.2 b mem
-        exact ⟨row, List.mem_cons_of_mem _ inRows, describes⟩
+    · exact fun _ => .inl below
+    · intro _
+      omega
+  · subst same
+    constructor
+    · intro lt
+      exact .inr ⟨rfl, by omega⟩
+    · rintro (lt | ⟨-, lt⟩) <;> omega
+  · have step : (y + 1) * p ≤ x * p := Nat.mul_le_mul_right p above
+    rw [Nat.succ_mul] at step
+    constructor
+    · intro lt
+      omega
+    · rintro (lt | ⟨same, -⟩) <;> omega
 
-/-- The rows of a scanned pack's index describe its bodies, one for one. -/
-theorem index_describes (hash : Hash) {pack : Bytes} {bodies : List Body}
-    (scanned : scan pack = some bodies) :
-    (∀ row ∈ (indexFor hash pack bodies).rows, ∃ b ∈ bodies, Describes pack row b) ∧
-      (∀ b ∈ bodies, ∃ row ∈ (indexFor hash pack bodies).rows, Describes pack row b) :=
-  rowsFrom_describes bodies (header (flagOf bodies)) [] pack 8
-    (fun _ mem => body_wellFormed scanned mem) (header_length _).symm
-    (by rw [List.append_nil]; exact (build_of_scan scanned).symm)
+/-- Byte strings of one length order as the big-endian numbers they denote:
+comparing the numbers is comparing the bytes from the first, as `memcmp`
+does. -/
+theorem fromBigEndian_lt_iff : ∀ {a b : Bytes}, a.length = b.length →
+    (Cbor.fromBigEndian a < Cbor.fromBigEndian b ↔ a < b)
+  | [], [], _ => by
+    simp only [Cbor.fromBigEndian, Nat.lt_irrefl, false_iff]
+    exact List.lt_irrefl []
+  | [], _ :: _, length => by simp at length
+  | _ :: _, [], length => by simp at length
+  | x :: a, y :: b, length => by
+    have tails : a.length = b.length := by simpa using length
+    have rest := fromBigEndian_lt_iff tails
+    have small := Cbor.fromBigEndian_lt a
+    have small' := Cbor.fromBigEndian_lt b
+    rw [← tails] at small'
+    simp only [Cbor.fromBigEndian, ← tails]
+    rw [lex_arith small small', List.cons_lt_cons_iff, UInt8.lt_iff_toNat_lt, rest, UInt8.toNat_inj]
 
-/-- The rows of a scanned pack's index are in strictly ascending order. -/
-theorem index_sorted (hash : Hash) {pack : Bytes} {bodies : List Body}
-    (scanned : scan pack = some bodies) :
-    ((indexFor hash pack bodies).rows.map Row.rank).Pairwise (· < ·) := by
-  have wf := wellFormed_of_scan scanned
-  simp only [wellFormed, Bool.and_eq_true, decide_eq_true_eq] at wf
-  simpa only [indexFor, rowsFrom_rank] using wf.1.2
+/-- The 33 bytes a pack and its index are ordered by: the kind byte, then
+the identifier. -/
+def Body.sortKey (b : Body) : Bytes :=
+  kindByte b.kind :: b.id.bytes
 
-/-- Every body of a pack is found in the pack's index, and the range found is
-exactly that body's frame: a lookup and one ranged read return the body. -/
-theorem lookup_finds (hash : Hash) {pack : Bytes} {bodies : List Body}
-    (scanned : scan pack = some bodies) {b : Body} (mem : b ∈ bodies) :
-    ∃ offset,
-      lookup (indexFor hash pack bodies) b.kind b.id = some (offset, b.stored.length, b.codec) ∧
-      extract pack offset b.stored.length = some b := by
-  obtain ⟨row, inRows, kind, id, codec, length, fetched⟩ := (index_describes hash scanned).2 b mem
-  obtain ⟨i, at_⟩ := List.getElem?_of_mem inRows
-  have found := search_complete (ascending_getElem (index_sorted hash scanned))
-    ((indexFor hash pack bodies).rows.length + 1) 0 (indexFor hash pack bodies).rows.length i at_
-    (Nat.zero_le _) (List.getElem?_eq_some_iff.mp at_).1 (Nat.le_refl _) (by omega)
-  rw [kind, id] at found
-  refine ⟨row.offset, ?_, ?_⟩
-  · simp only [lookup, found, Option.map_some, length, codec]
-  · rw [← length, extract, fetched]
-    exact extractFrame_frame (body_wellFormed scanned mem)
+/-- The pack order is bytewise lexicographic order of `(kind, id)`: an
+implementation compares the 33 bytes with `memcmp`. -/
+theorem rank_lt_iff {kind kind' : Kind} {id id' : Digest}
+    (sized : id.bytes.length = id'.bytes.length) :
+    rankOf kind id < rankOf kind' id' ↔ kindByte kind :: id.bytes < kindByte kind' :: id'.bytes :=
+  fromBigEndian_lt_iff (by simp [sized])
 
-/-- Whatever a lookup in a pack's index finds is a body of that pack with the
-kind and identifier asked for, and the range found is exactly its frame. An
-index never points a reader at bytes that are not the listed body. -/
-theorem lookup_only (hash : Hash) {pack : Bytes} {bodies : List Body}
-    (scanned : scan pack = some bodies) {kind : Kind} {id : Digest} {offset length : Nat}
-    {codec : Codec}
-    (found : lookup (indexFor hash pack bodies) kind id = some (offset, length, codec)) :
-    ∃ b ∈ bodies, b.kind = kind ∧ b.id = id ∧ b.codec = codec ∧ b.stored.length = length ∧
-      extract pack offset length = some b := by
-  unfold lookup at found
-  cases searched : search (indexFor hash pack bodies).rows kind id
-      ((indexFor hash pack bodies).rows.length + 1) 0 (indexFor hash pack bodies).rows.length with
-  | none => simp [searched] at found
-  | some row =>
-    simp only [searched, Option.map_some, Option.some.injEq, Prod.mk.injEq] at found
-    obtain ⟨rfl, rfl, rfl⟩ := found
-    obtain ⟨inRows, rowKind, rowId⟩ := search_sound _ _ _ searched
-    obtain ⟨b, mem, sameKind, sameId, sameCodec, sameLength, fetched⟩ :=
-      (index_describes hash scanned).1 row inRows
-    refine ⟨b, mem, sameKind ▸ rowKind, sameId ▸ rowId, sameCodec.symm, sameLength.symm, ?_⟩
-    rw [extract, fetched]
-    exact extractFrame_frame (body_wellFormed scanned mem)
+/-- Two well-formed bodies are in pack order exactly when their 33-byte keys
+are in bytewise order. -/
+theorem Body.rank_lt_iff {a b : Body} (wa : a.wellFormed = true) (wb : b.wellFormed = true) :
+    a.rank < b.rank ↔ a.sortKey < b.sortKey := by
+  simp only [Body.wellFormed, Bool.and_eq_true, beq_iff_eq] at wa wb
+  exact Pack.rank_lt_iff (wa.1.2.trans wb.1.2.symm)
 
-/-- The index of a scanned pack is well-formed, given that the hash writes
-32-byte digests. -/
-theorem indexFor_wellFormed {hash : Hash}
-    (sized : ∀ kind bytes, (hash kind bytes).bytes.length = 32)
-    {pack : Bytes} {bodies : List Body} (scanned : scan pack = some bodies) :
-    (indexFor hash pack bodies).wellFormed = true := by
-  have whole := wellFormed_of_scan scanned
-  simp only [wellFormed, Bool.and_eq_true, decide_eq_true_eq] at whole
-  have short : pack.length < limit := by
-    rw [← build_of_scan scanned]
-    exact whole.2
-  have rows : ∀ row ∈ (indexFor hash pack bodies).rows, row.wellFormed = true := by
-    intro row inRows
-    obtain ⟨b, mem, kind, id, -, length, fetched⟩ := (index_describes hash scanned).1 row inRows
-    have wf := body_wellFormed scanned mem
-    have width := frame_length wf
-    have taken := congrArg List.length fetched
-    simp only [range, span, List.length_take, List.length_drop, width] at taken
-    simp only [Body.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at wf
-    simp only [Row.wellFormed, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, kind, id, length]
-    exact ⟨⟨wf.1, by omega⟩, wf.2⟩
-  simp only [Index.wellFormed, Bool.and_eq_true, beq_iff_eq, List.all_eq_true, decide_eq_true_eq]
-  exact ⟨⟨sized _ _, rows⟩, index_sorted hash scanned⟩
-
-/-- A pack's index is read back from its bytes. -/
-theorem decodeIndex_indexOf {hash : Hash}
-    (sized : ∀ kind bytes, (hash kind bytes).bytes.length = 32)
-    {pack : Bytes} {index : Index} (indexed : indexOf hash pack = some index) :
-    decodeIndex (encodeIndex index) = some index := by
-  unfold indexOf at indexed
-  cases scanned : scan pack with
-  | none => simp [scanned] at indexed
-  | some bodies =>
-    simp only [scanned, Option.map_some, Option.some.injEq] at indexed
-    subst indexed
-    exact (decodeIndex_eq_some_iff _ _).mpr ⟨indexFor_wellFormed sized scanned, rfl⟩
-
-/-! ## Verification -/
-
-/-- Why a gateway refuses an uploaded pack. -/
-inductive Refusal where
-  /-- The bytes are not a pack: a wrong header, an unknown kind or codec
-  byte, a frame cut short, bytes after the last frame, no body at all, or
-  2^32 bytes or more. -/
-  | malformed
-  /-- A body's kind does not belong under the header's flag. -/
-  | mixed
-  /-- The frames are not in strictly ascending `(kind, id)` order. -/
-  | unordered
-  /-- A body does not decode, or its decoded bytes do not hash to the
-  identifier in its frame under the kind in its frame. -/
-  | wrongBody
-  /-- The pack's bytes do not hash to the identifier it was uploaded under. -/
-  | wrongPackId
-  /-- The uploaded index is not the index of the pack. -/
-  | wrongIndex
-  deriving DecidableEq, Repr
-
-/-- Why `scan` refuses a pack, for the answer to the uploader: `mixed` when
-the frames read and some kind is under the wrong flag, `unordered` when they
-read and are out of order, `malformed` otherwise. It is consulted only after
-`scan` has refused. -/
-def scanRefusal (pack : Bytes) : Refusal :=
-  match frames pack, readFlag pack with
-  | some bodies, some flag =>
-    if !bodies.all (fun b => decide (flagOfKind b.kind = flag)) then .mixed
-    else if ¬(bodies.map Body.rank).Pairwise (· < ·) then .unordered
-    else .malformed
-  | _, _ => .malformed
-
-/-- The check a gateway runs on an uploaded pack and index before either is
-stored. `claimed` is the pack identifier of the upload's key. The checks run
-in this order and the first that fails is the answer; a pack that passes all
-of them becomes resolvable, with the bodies returned. -/
-def verify (hash : Hash) (decompress : Bytes → Option Bytes) (claimed : Digest)
-    (pack index : Bytes) : Except Refusal (List Body) :=
-  match scan pack with
-  | none => .error (scanRefusal pack)
-  | some bodies =>
-    if !bodies.all (Body.sound hash decompress) then .error .wrongBody
-    else if hash .pack pack ≠ claimed then .error .wrongPackId
-    else if index ≠ encodeIndex (indexFor hash pack bodies) then .error .wrongIndex
-    else .ok bodies
-
-/-- `verify` accepts exactly a pack that scans, whose every body is sound,
-whose bytes hash to the claimed identifier, and whose uploaded index is the
-encoding of its own index. -/
-theorem verify_ok_iff {hash : Hash} {decompress : Bytes → Option Bytes} {claimed : Digest}
-    {pack index : Bytes} {bodies : List Body} :
-    verify hash decompress claimed pack index = .ok bodies ↔
-      scan pack = some bodies ∧ (∀ b ∈ bodies, b.sound hash decompress = true) ∧
-        hash .pack pack = claimed ∧ index = encodeIndex (indexFor hash pack bodies) := by
-  unfold verify
-  cases scanned : scan pack with
-  | none => simp
-  | some found =>
-    dsimp only
-    split
-    · rename_i unsound
-      constructor
-      · intro h; cases h
-      · rintro ⟨same, each, -, -⟩
-        cases same
-        simp [List.all_eq_true.mpr each] at unsound
-    · split
-      · rename_i misnamed
-        constructor
-        · intro h; cases h
-        · rintro ⟨-, -, named, -⟩
-          exact absurd named misnamed
-      · split
-        · rename_i misindexed
-          constructor
-          · intro h; cases h
-          · rintro ⟨same, -, -, indexed⟩
-            cases same
-            exact absurd indexed misindexed
-        · rename_i sound named indexed
-          constructor
-          · intro h
-            cases h
-            exact ⟨rfl, by simpa using sound, by simpa using named, by simpa using indexed⟩
-          · rintro ⟨same, -⟩
-            cases same
-            rfl
-
-/-- Every body of an accepted pack is what its frame says: it decodes, and
-the decoded bytes hash to its identifier under its kind. -/
-theorem verify_sound {hash : Hash} {decompress : Bytes → Option Bytes} {claimed : Digest}
-    {pack index : Bytes} {bodies : List Body}
-    (accepted : verify hash decompress claimed pack index = .ok bodies) {b : Body}
-    (mem : b ∈ bodies) : ∃ bytes, b.content decompress = some bytes ∧ hash b.kind bytes = b.id := by
-  have sound := (verify_ok_iff.mp accepted).2.1 b mem
-  unfold Body.sound at sound
-  split at sound
-  · rename_i bytes decoded
-    exact ⟨bytes, decoded, of_decide_eq_true sound⟩
-  · cases sound
-
-/-- Under a collision-free hash, a body of an accepted pack that is listed
-under an object's identifier is that object: its kind is the object's kind
-and it decodes to the object's bytes. A verified pack never makes a wrong
-object resolvable. -/
-theorem verified_exact {hash : Hash} (free : CollisionFree hash)
-    {decompress : Bytes → Option Bytes} {claimed : Digest} {pack index : Bytes}
-    {bodies : List Body} (accepted : verify hash decompress claimed pack index = .ok bodies)
-    {b : Body} (mem : b ∈ bodies) {kind : Kind} {object : Bytes} (named : hash kind object = b.id) :
-    b.kind = kind ∧ b.content decompress = some object := by
-  obtain ⟨bytes, decoded, hashed⟩ := verify_sound accepted mem
-  obtain ⟨sameKind, sameBytes⟩ := free _ _ _ _ (hashed.trans named.symm)
-  exact ⟨sameKind, by rw [decoded, sameBytes]⟩
-
-/-- A reader that looks an object up in an accepted pack's index and fetches
-the range found gets a body that decodes to exactly that object. -/
-theorem verified_read {hash : Hash} (free : CollisionFree hash)
-    {decompress : Bytes → Option Bytes} {claimed : Digest} {pack index : Bytes}
-    {bodies : List Body} (accepted : verify hash decompress claimed pack index = .ok bodies)
-    {kind : Kind} {object : Bytes} {offset length : Nat} {codec : Codec}
-    (found : lookup (indexFor hash pack bodies) kind (hash kind object) =
-      some (offset, length, codec)) :
-    ∃ b, extract pack offset length = some b ∧ b.content decompress = some object := by
-  obtain ⟨b, mem, -, id, -, -, fetched⟩ := lookup_only hash (verify_ok_iff.mp accepted).1 found
-  exact ⟨b, fetched, (verified_exact free accepted mem id.symm).2⟩
-
-/-! ## Sealing -/
+/-! ## Closing a pack -/
 
 /-- The stored size at which a writer closes a data pack: 32 MiB. -/
 def sealAt : Nat := 33554432
@@ -1098,9 +581,234 @@ def storedSize (bodies : List Body) : Nat :=
   (bodies.map fun b => b.stored.length).sum
 
 /-- The seal rule. A writer adds bodies to an open data pack; as soon as this
-holds it closes the pack (sorts the bodies, writes `build`, uploads the pack
-and its index) and starts another. -/
+holds it closes the pack (`close`), uploads the pack and its index, and
+starts another. -/
 def full (bodies : List Body) : Bool :=
   decide (sealAt ≤ storedSize bodies)
+
+/-- Puts a body into a list that is in pack order. A body already there is
+kept once. `none` when the list holds a different body with the same
+`(kind, id)`. -/
+def place (b : Body) : List Body → Option (List Body)
+  | [] => some [b]
+  | c :: rest =>
+    if b.rank < c.rank then some (b :: c :: rest)
+    else if b = c then some (c :: rest)
+    else if c.rank < b.rank then (place b rest).map (c :: ·)
+    else none
+
+/-- The bodies in pack order, each once. `none` when two different bodies
+have one `(kind, id)`. -/
+def arrange : List Body → Option (List Body)
+  | [] => some []
+  | b :: rest => (arrange rest).bind (place b)
+
+/-- Closes a pack: arranges the bodies and builds the pack. `none` when two
+different bodies have one `(kind, id)`, or when the arranged bodies are not
+a pack's content (none at all, data mixed with metadata, a body that cannot
+be framed, 2^32 bytes or more). -/
+def close (bodies : List Body) : Option Bytes :=
+  ((arrange bodies).filter wellFormed).map build
+
+/-- A list in strict pack order. -/
+def Ascending (bodies : List Body) : Prop :=
+  bodies.Pairwise fun a b => a.rank < b.rank
+
+/-- Placing a body keeps the order and adds exactly that body. -/
+theorem place_some : ∀ {b : Body} {bodies placed : List Body}, Ascending bodies →
+    place b bodies = some placed → Ascending placed ∧ ∀ x, x ∈ placed ↔ x = b ∨ x ∈ bodies
+  | b, [], placed, _, h => by
+    simp only [place, Option.some.injEq] at h
+    subst h
+    simp [Ascending]
+  | b, c :: rest, placed, sorted, h => by
+    obtain ⟨first, others⟩ := List.pairwise_cons.mp sorted
+    unfold place at h
+    split at h
+    · rename_i before
+      cases h
+      refine ⟨List.pairwise_cons.mpr ⟨?_, sorted⟩, fun x => by simp⟩
+      intro x mem
+      rcases List.mem_cons.mp mem with rfl | mem
+      · exact before
+      · exact Nat.lt_trans before (first x mem)
+    · split at h
+      · rename_i same
+        cases h
+        exact ⟨sorted, fun x => by simp [same]⟩
+      · split at h
+        · rename_i after
+          cases inner : place b rest with
+          | none => simp [inner] at h
+          | some tail =>
+            simp only [inner, Option.map_some, Option.some.injEq] at h
+            subst h
+            obtain ⟨tailSorted, members⟩ := place_some others inner
+            refine ⟨List.pairwise_cons.mpr ⟨?_, tailSorted⟩, fun x => ?_⟩
+            · intro x mem
+              rcases (members x).mp mem with rfl | mem
+              · exact after
+              · exact first x mem
+            · simp only [List.mem_cons, members]
+              constructor
+              · rintro (rfl | rfl | mem)
+                · exact .inr (.inl rfl)
+                · exact .inl rfl
+                · exact .inr (.inr mem)
+              · rintro (rfl | rfl | mem)
+                · exact .inr (.inl rfl)
+                · exact .inl rfl
+                · exact .inr (.inr mem)
+        · cases h
+
+/-- Placing fails only against a different body with the same `(kind, id)`. -/
+theorem place_none : ∀ {b : Body} {bodies : List Body}, place b bodies = none →
+    ∃ c ∈ bodies, c ≠ b ∧ c.rank = b.rank
+  | b, [], h => by simp [place] at h
+  | b, c :: rest, h => by
+    unfold place at h
+    split at h
+    · cases h
+    · rename_i notBefore
+      split at h
+      · cases h
+      · rename_i different
+        split at h
+        · cases inner : place b rest with
+          | some tail => simp [inner] at h
+          | none =>
+            obtain ⟨d, mem, ne, rank⟩ := place_none inner
+            exact ⟨d, List.mem_cons_of_mem _ mem, ne, rank⟩
+        · rename_i notAfter
+          exact ⟨c, List.mem_cons_self, fun same => different same.symm, by omega⟩
+
+/-- `arrange` returns the same bodies in strict pack order, each once. -/
+theorem arrange_some : ∀ {bodies sorted : List Body}, arrange bodies = some sorted →
+    Ascending sorted ∧ ∀ x, x ∈ sorted ↔ x ∈ bodies
+  | [], sorted, h => by
+    simp only [arrange, Option.some.injEq] at h
+    subst h
+    simp [Ascending]
+  | b :: rest, sorted, h => by
+    simp only [arrange, Option.bind_eq_some_iff] at h
+    obtain ⟨inner, arranged, placed⟩ := h
+    obtain ⟨innerSorted, innerMembers⟩ := arrange_some arranged
+    obtain ⟨order, members⟩ := place_some innerSorted placed
+    exact ⟨order, fun x => by rw [members, innerMembers, List.mem_cons]⟩
+
+/-- `arrange` fails only when two different bodies have one `(kind, id)`. -/
+theorem arrange_none : ∀ {bodies : List Body}, arrange bodies = none →
+    ∃ a ∈ bodies, ∃ c ∈ bodies, a ≠ c ∧ a.rank = c.rank
+  | [], h => by simp [arrange] at h
+  | b :: rest, h => by
+    cases arranged : arrange rest with
+    | none =>
+      obtain ⟨a, memA, c, memC, ne, rank⟩ := arrange_none arranged
+      exact ⟨a, List.mem_cons_of_mem _ memA, c, List.mem_cons_of_mem _ memC, ne, rank⟩
+    | some inner =>
+      simp only [arrange, arranged, Option.bind_some] at h
+      obtain ⟨c, mem, ne, rank⟩ := place_none h
+      exact ⟨c, List.mem_cons_of_mem _ (((arrange_some arranged).2 c).mp mem), b,
+        List.mem_cons_self, ne, rank⟩
+
+/-- In a strictly ascending list no two different bodies have one
+`(kind, id)`. -/
+theorem Ascending.distinct : ∀ {bodies : List Body}, Ascending bodies → ∀ {a c : Body},
+    a ∈ bodies → c ∈ bodies → a.rank = c.rank → a = c
+  | [], _, _, _, memA, _, _ => nomatch memA
+  | first :: rest, sorted, a, c, memA, memC, rank => by
+    obtain ⟨least, others⟩ := List.pairwise_cons.mp sorted
+    rcases List.mem_cons.mp memA with headA | tailA <;>
+      rcases List.mem_cons.mp memC with headC | tailC
+    · rw [headA, headC]
+    · have := least c tailC
+      rw [headA] at rank
+      omega
+    · have := least a tailA
+      rw [headC] at rank
+      omega
+    · exact Ascending.distinct others tailA tailC rank
+
+/-- Two strictly ascending lists with the same members are the same list. -/
+theorem Ascending.unique : ∀ {xs ys : List Body}, Ascending xs → Ascending ys →
+    (∀ b, b ∈ xs ↔ b ∈ ys) → xs = ys
+  | [], [], _, _, _ => rfl
+  | [], y :: _, _, _, same => nomatch (same y).mpr List.mem_cons_self
+  | x :: _, [], _, _, same => nomatch (same x).mp List.mem_cons_self
+  | x :: xs, y :: ys, sortedX, sortedY, same => by
+    obtain ⟨leastX, restX⟩ := List.pairwise_cons.mp sortedX
+    obtain ⟨leastY, restY⟩ := List.pairwise_cons.mp sortedY
+    have heads : x = y := by
+      rcases List.mem_cons.mp ((same x).mp List.mem_cons_self) with eq | inY
+      · exact eq
+      · rcases List.mem_cons.mp ((same y).mpr List.mem_cons_self) with eq | inX
+        · exact eq.symm
+        · have := leastY x inY
+          have := leastX y inX
+          omega
+    subst heads
+    have tails : ∀ b, b ∈ xs ↔ b ∈ ys := by
+      intro b
+      constructor
+      · intro mem
+        rcases List.mem_cons.mp ((same b).mp (List.mem_cons_of_mem _ mem)) with rfl | inY
+        · exact absurd (leastX _ mem) (Nat.lt_irrefl _)
+        · exact inY
+      · intro mem
+        rcases List.mem_cons.mp ((same b).mpr (List.mem_cons_of_mem _ mem)) with rfl | inX
+        · exact absurd (leastY _ mem) (Nat.lt_irrefl _)
+        · exact inX
+    rw [Ascending.unique restX restY tails]
+
+/-- `arrange` depends on the set of bodies, not on their order or on how
+often each was added. -/
+theorem arrange_congr {xs ys : List Body} (same : ∀ b, b ∈ xs ↔ b ∈ ys) :
+    arrange xs = arrange ys := by
+  have conflict : ∀ {us vs sorted : List Body}, (∀ b, b ∈ us ↔ b ∈ vs) → arrange us = none →
+      arrange vs = some sorted → False := by
+    intro us vs sorted members failed arranged
+    obtain ⟨a, memA, c, memC, ne, rank⟩ := arrange_none failed
+    obtain ⟨order, sortedMembers⟩ := arrange_some arranged
+    exact ne (order.distinct ((sortedMembers a).mpr ((members a).mp memA))
+      ((sortedMembers c).mpr ((members c).mp memC)) rank)
+  cases left : arrange xs with
+  | none =>
+    cases right : arrange ys with
+    | none => rfl
+    | some sorted => exact (conflict same left right).elim
+  | some sortedX =>
+    cases right : arrange ys with
+    | none => exact (conflict (fun b => (same b).symm) right left).elim
+    | some sortedY =>
+      obtain ⟨orderX, membersX⟩ := arrange_some left
+      obtain ⟨orderY, membersY⟩ := arrange_some right
+      rw [orderX.unique orderY fun b => by rw [membersX, membersY, same]]
+
+/-- Closing depends on the set of bodies alone. Two writers that hold the
+same bodies, added in any order and any number of times, close the same
+bytes, and so the same pack identifier. -/
+theorem close_congr {xs ys : List Body} (same : ∀ b, b ∈ xs ↔ b ∈ ys) : close xs = close ys := by
+  rw [close, close, arrange_congr same]
+
+/-- `close` answers exactly the pack built from the arranged bodies, when
+those are a pack's content. -/
+theorem close_eq_some_iff (bodies : List Body) (pack : Bytes) :
+    close bodies = some pack ↔
+      ∃ sorted, arrange bodies = some sorted ∧ wellFormed sorted = true ∧ build sorted = pack := by
+  unfold close
+  cases arranged : arrange bodies with
+  | none => simp
+  | some sorted =>
+    by_cases wf : wellFormed sorted = true
+    · simp [Option.filter, wf]
+    · simp [Option.filter, wf]
+
+/-- A closed pack scans to the bodies that were added: each once, in strict
+pack order. -/
+theorem scan_close {bodies : List Body} {pack : Bytes} (closed : close bodies = some pack) :
+    ∃ sorted, scan pack = some sorted ∧ Ascending sorted ∧ ∀ b, b ∈ sorted ↔ b ∈ bodies := by
+  obtain ⟨sorted, arranged, wf, rfl⟩ := (close_eq_some_iff bodies pack).mp closed
+  obtain ⟨order, members⟩ := arrange_some arranged
+  exact ⟨sorted, scan_build wf, order, members⟩
 
 end Terrane.Format.Pack

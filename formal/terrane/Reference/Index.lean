@@ -1,6 +1,7 @@
 import Lean.Data.Json
-import Terrane.Format.Index
-import Terrane.Fuse
+import Terrane.Format.Index.Check
+import Terrane.Format.Index.Limits
+import Terrane.Fuse.Theorems
 import Terrane.Composefs
 import Terrane.Realize
 import Reference.Tree
@@ -110,8 +111,9 @@ output: {"hex": HEX, "id": D, "entries": [ENTRY, ...], "located": [N | null, ...
      or {"error": "notCanonical", "input": "tree"} | {"error": "tooLarge"}
 
 input:  {"hex": HEX}
-output: {"valid": true, "tree": NODE, "entries": [ENTRY, ...]}
-     or {"valid": false, "problem": "unreadable" | "noTree" | "notCanonical" | "notExact"}
+output: {"valid": true, "checks": true, "tree": NODE, "entries": [ENTRY, ...]}
+     or {"valid": false, "checks": false,
+         "problem": "unreadable" | "noTree" | "notCanonical" | "notExact"}
 
 ENTRY = {"parent": N, "name": NAME, "kind": "file", "executable": BOOL,
          "size": N, "content": CONTENT, "sealed": D}
@@ -123,7 +125,9 @@ ENTRY = {"parent": N, "name": NAME, "kind": "file", "executable": BOOL,
 The first form is `Format.Index.fileId`. The second is `compile`: `hex` is
 the index, `id` the index's own sealed-file id, `entries` its table, and
 `located` the entry `locate` finds for each path. `locate` may be omitted.
-The third is `validate`, with `diagnose` naming the first failed check. -/
+The third is `validate`, with `diagnose` naming the first failed check;
+`checks` is the verdict of the direct checks (`Format.Index.checks`), which
+always equals `valid`. -/
 
 /-- One table entry as JSON. -/
 def rowToJson (row : Format.Index.Row) : Json :=
@@ -152,10 +156,11 @@ def index (j : Json) : Except String Json := do
     let some bytes := Ident.hexDecode (utf8 digits) | throw "not lowercase hexadecimal"
     match Format.Index.validate bytes, Format.Index.diagnose bytes with
     | some valid, _ =>
-      return Json.mkObj [("valid", true), ("tree", nodeToJson valid.tree),
+      return Json.mkObj [("valid", true), ("checks", Format.Index.checks bytes), ("tree", nodeToJson valid.tree),
         ("entries", Json.arr (valid.table.map rowToJson).toArray)]
     | none, problem =>
-      return Json.mkObj [("valid", false), ("problem", optionToJson (fun p => Json.str (problemName p)) problem)]
+      return Json.mkObj [("valid", false), ("checks", Format.Index.checks bytes),
+        ("problem", optionToJson (fun p => Json.str (problemName p)) problem)]
   match ← canonicalField j "tree" with
   | .error refusal => return refusal
   | .ok tree =>

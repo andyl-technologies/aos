@@ -1,0 +1,28 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "contents":
+        "c 850 1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505/deps-a.\nu 990 1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505/deps-a.\nc 950 1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505/deps-b.\nu 0 1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505/deps-b.\nc 920 1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505/deps-c.\nu 0 1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505/deps-c.\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "A"}, "name": "deps-a."},
+      {"node": {"type": "file", "contents": "B"}, "name": "deps-b."},
+      {"node": {"type": "file", "contents": "C"}, "name": "deps-c."},
+      {"node": {"type": "file", "contents": "D"}, "name": "deps-d."},
+      {"node": {"type": "file", "contents": "E"}, "name": "deps-e."}]},
+    "name":
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505"}]},
+ "responses":
+ [{"hit": {"key": "deps-b", "archive": "B"}},
+  {"saved": true},
+  {"hit": {"key": "deps-b", "archive": "B"}},
+  {"saved": true},
+  {"hit": {"key": "deps-e", "archive": "E"}}]}

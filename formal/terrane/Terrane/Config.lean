@@ -15,10 +15,13 @@ On disk the configuration is a TOML file whose tables and keys are the
 structures and fields below, with the same names: `[[tiers]]` with `kind`,
 `location`, `home`; `issuers` (an array of hexadecimal keys); `[cache]` with
 `directory`, `limit`, `grace`; `[[exposures]]` with `view`, `surface`,
-`endpoint`, `reader`, `writer`, `tokenFile`; and `[timing]` with `window`,
-`grace`, `delay`, `skew`, `listLag`. An enumeration is written as the name
-of its case. An unknown key is an error. The reference executable reads the
-same structure from JSON.
+`endpoint`, `reader`, `writer`, `tokenFile`, `retention`; `stagingAge`; and
+`[timing]` with `window`, `grace`, `delay`, `skew`, `listLag`. `[timing]`
+and `stagingAge` may be left out and then have their defaults:
+`Collect.Timing.standard` (a 6 hour commit window, 24 hours of grace, an 8
+hour delay, 300 seconds of skew, a 1 hour listing lag) and one hour. An
+enumeration is written as the name of its case. An unknown key is an error.
+The reference executable reads the same structure from JSON.
 
 ## What is configured
 
@@ -37,6 +40,14 @@ same structure from JSON.
   shows one pinned commit or follows a ref; a writer, when there is one,
   publishes on explicit commit or on `fsync`. A writable exposure moves a
   ref, so its view must name a ref. So must one that follows.
+* **Retention.** A cache surface (REAPI, OCI, GitHub Actions) may name a
+  retention age in seconds: `terrane retain` removes entries not used for
+  that long (`Terrane.Cache.Retention`). Without one the cache only grows.
+  No other surface has entries to expire.
+* **Staging age.** How long the gateway keeps an upload that has not been
+  completed (an OCI upload session, a reserved Actions save, a Nix archive
+  whose narinfo has not arrived) before dropping it. Staged bytes are in no
+  tree, so dropping them loses nothing a reader could see.
 * **Collector timing.** The constants of `Collect.Timing`. A configuration
   whose constants break the collector's inequalities is refused, so the
   collector's safety theorem holds for every configuration a daemon runs
@@ -53,6 +64,8 @@ Theorems:
 * `valid_writable_ref`, `valid_following_ref`: a writable or following
   exposure's view names a ref, which is a valid ref name.
 * `valid_mount_cache`: a configuration with a mount has a host cache.
+* `valid_retention`: only a cache surface has a retention age, and it is
+  not zero.
 * `valid_timing`, `valid_collector_safe`: valid timing satisfies the
   collector's inequalities, so no reachable object is ever lost.
 * `standard_valid`: the example configuration has no problems.
@@ -120,6 +133,11 @@ def SurfaceKind.mounted : SurfaceKind → Bool
   | .mount | .image => true
   | _ => false
 
+/-- Whether a surface is a cache whose entries retention may expire. -/
+def SurfaceKind.expires : SurfaceKind → Bool
+  | .reapi | .oci | .actions => true
+  | _ => false
+
 /-- One view exposed through one surface. -/
 structure Exposure where
   /-- The view, as text: `REF[:SUBDIR]` or `COMMIT[:SUBDIR]`. -/
@@ -136,6 +154,9 @@ structure Exposure where
   /-- The file holding the token and holder key the exposure acts with: an
   absolute path. -/
   tokenFile : Text
+  /-- For a cache surface, the seconds after its last use at which an entry
+  expires; none to keep every entry. -/
+  retention : Option Nat := none
   deriving DecidableEq, Repr
 
 /-- The configuration. -/
@@ -148,8 +169,10 @@ structure _root_.Terrane.Config where
   cache : Option Cache
   /-- The exposures. -/
   exposures : List Exposure
+  /-- Seconds the gateway keeps an unfinished upload. -/
+  stagingAge : Nat := 3600
   /-- The collector's time constants. -/
-  timing : Collect.Timing
+  timing : Collect.Timing := Collect.Timing.standard
 
 /-! ## Problems -/
 
@@ -193,6 +216,12 @@ inductive Problem where
   | mountWithoutCache (endpoint : Text)
   /-- An exposure's token file is not an absolute, normal path. -/
   | badTokenFile (endpoint : Text)
+  /-- A surface that is not a cache has a retention age. -/
+  | retentionNotCache (endpoint : Text)
+  /-- A retention age is zero, which would expire every entry at once. -/
+  | zeroRetention (endpoint : Text)
+  /-- The staging age is zero. -/
+  | zeroStagingAge
   /-- `window + skew + listLag < delay` does not hold. -/
   | delayTooShort
   /-- `window + skew ≤ grace` does not hold. -/
@@ -219,6 +248,9 @@ def Problem.code : Problem → Text × List Text
   | .writableImage endpoint => (t!"writableImage", [endpoint])
   | .mountWithoutCache endpoint => (t!"mountWithoutCache", [endpoint])
   | .badTokenFile endpoint => (t!"badTokenFile", [endpoint])
+  | .retentionNotCache endpoint => (t!"retentionNotCache", [endpoint])
+  | .zeroRetention endpoint => (t!"zeroRetention", [endpoint])
+  | .zeroStagingAge => (t!"zeroStagingAge", [])
   | .delayTooShort => (t!"delayTooShort", [])
   | .graceTooShort => (t!"graceTooShort", [])
 
@@ -316,6 +348,12 @@ def exposureProblems (hasCache : Bool) (exposures : List Exposure) : List Proble
     (fun e => .mountWithoutCache e.endpoint) ++
   each exposures (fun e => !absolute e.tokenFile) (fun e => .badTokenFile e.endpoint)
 
+/-- What is wrong with the retention ages. -/
+def retentionProblems (exposures : List Exposure) : List Problem :=
+  each exposures (fun e => e.retention.isSome && !e.surface.expires)
+    (fun e => .retentionNotCache e.endpoint) ++
+  each exposures (fun e => e.retention = some 0) (fun e => .zeroRetention e.endpoint)
+
 /-- What is wrong with the collector's constants. -/
 def timingProblems (timing : Collect.Timing) : List Problem :=
   (if timing.window + timing.skew + timing.listLag < timing.delay then [] else [.delayTooShort]) ++
@@ -324,7 +362,9 @@ def timingProblems (timing : Collect.Timing) : List Problem :=
 /-- Everything wrong with a configuration, in a fixed order. -/
 def problems (config : Config) : List Problem :=
   tierProblems config.tiers ++ issuerProblems config.issuers ++ cacheProblems config.cache ++
-    exposureProblems config.cache.isSome config.exposures ++ timingProblems config.timing
+    exposureProblems config.cache.isSome config.exposures ++ timingProblems config.timing ++
+    retentionProblems config.exposures ++
+    (if config.stagingAge = 0 then [.zeroStagingAge] else [])
 
 /-- A configuration a daemon will run with: one with no problem. -/
 def Valid (config : Config) : Prop := problems config = []
@@ -341,13 +381,13 @@ variable {config : Config}
 /-- A valid configuration has no tier problem. -/
 theorem Valid.tiers (valid : Valid config) : tierProblems config.tiers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1
+  exact valid.1.1.1.1.1.1
 
 /-- A valid configuration has no exposure problem. -/
 theorem Valid.exposures (valid : Valid config) :
     exposureProblems config.cache.isSome config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.2
+  exact valid.1.1.1.2
 
 /-- The tiers of a valid configuration are caches followed by exactly one
 home store: the last tier is the home and no other tier is. -/
@@ -440,10 +480,24 @@ theorem valid_mount_cache (valid : Valid config) :
   have ok := each_nil clean.1.2 exposure mem
   simpa [mounted] using ok
 
+/-- Only a cache surface has a retention age, and the age is not zero. -/
+theorem valid_retention (valid : Valid config) :
+    ∀ exposure ∈ config.exposures, ∀ age, exposure.retention = some age →
+      exposure.surface.expires = true ∧ 0 < age := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  have clean := valid.1.2
+  simp only [retentionProblems, List.append_eq_nil_iff] at clean
+  intro exposure mem age set
+  have isCache := each_nil clean.1 exposure mem
+  have positive := each_nil clean.2 exposure mem
+  simp only [set, Option.isSome_some, Bool.true_and, Bool.not_eq_false'] at isCache
+  refine ⟨isCache, Nat.pos_of_ne_zero fun zero => ?_⟩
+  simp [set, zero] at positive
+
 /-- Valid timing satisfies the collector's inequalities. -/
 theorem valid_timing (valid : Valid config) : config.timing.Valid := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.2
+  have clean := valid.1.1.2
   simp only [timingProblems, List.append_eq_nil_iff] at clean
   constructor
   · apply Decidable.byContradiction
@@ -467,7 +521,9 @@ theorem valid_collector_safe {ι α ρ ω : Type} [DecidableEq ι] [DecidableEq 
 
 /-- A gateway machine that also mounts its main branch: a local directory
 in front of a bucket, one issuer, a cache of 64 GiB, a read-only mount that
-follows `heads/main`, and a Nix binary cache that publishes on commit. -/
+follows `heads/main`, a Nix binary cache that publishes on commit, and a
+REAPI cache whose entries expire 30 days after their last use. The staging
+age and the collector's constants are the defaults. -/
 def standard : Config where
   tiers :=
     [⟨.directory, t!"file:///var/lib/terrane/store", false⟩,
@@ -475,10 +531,11 @@ def standard : Config where
   issuers := [[1]]
   cache := some ⟨t!"/var/cache/terrane", 68719476736, 600⟩
   exposures :=
-    [⟨t!"heads/main", .mount, t!"/srv/main", .following, none, t!"/etc/terrane/mount.token"⟩,
+    [⟨t!"heads/main", .mount, t!"/srv/main", .following, none, t!"/etc/terrane/mount.token", none⟩,
      ⟨t!"heads/nix", .nix, t!"127.0.0.1:8080", .following, some .manual,
-        t!"/etc/terrane/nix.token"⟩]
-  timing := Collect.Timing.standard
+        t!"/etc/terrane/nix.token", none⟩,
+     ⟨t!"heads/reapi", .reapi, t!"127.0.0.1:8980", .following, some .manual,
+        t!"/etc/terrane/reapi.token", some 2592000⟩]
 
 /-- The example configuration has no problems. -/
 theorem standard_valid : Valid standard := by decide

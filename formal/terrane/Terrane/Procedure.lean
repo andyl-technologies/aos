@@ -1,6 +1,9 @@
 import Terrane.Publish
 import Terrane.Refs
+import Terrane.History
 import Terrane.Collect
+import Terrane.Format.Keys
+import Terrane.Format.Records
 import Terrane.Cli
 
 /-!
@@ -55,6 +58,10 @@ tie it to `Refs.check`.
 * `fold`: always a merge commit with parents target head, fork head.
 * `tag`: create a tag at an existing commit, once.
 * `delete`: swap a branch or job ref to the deleted record.
+* `retain`: publish a cache's swept tree as a commit with no parents and
+  swap the cache's ref to it without claiming descent.
+* `restore` (`restore`): give a copied bucket its own identity. It is the
+  one procedure outside the domains and is a list of store requests.
 * `push`, `pull`: ask the destination what it lacks of the commit's
   closure, copy exactly that, then swap the destination's ref. A ref moves
   only forward: a destination head that is not an ancestor of the commit is
@@ -81,6 +88,14 @@ Theorems:
   uploads nothing.
 * `publish_commit_only`: a merge or fold whose tree objects the store
   already resolves uploads the merge commit and nothing else.
+* `plan_descends`, `descends_truthful`: a swap claims descent only when the
+  replaced head is the new head or an ancestor of it.
+* `retain_plan`: a retention commit never claims descent.
+* `fork_collect`: the fork procedure is two allowed steps of the collector
+  protocol.
+* `Effect.keys_domain`, `Effect.keys_class`: an effect touches only keys of
+  the command's domain, each with the request its key class permits.
+* `restore_keys`: a restore touches no key of any domain.
 * `write_accepted`, `write_stale`: the swap is accepted when the ref holds
   the record read and refused as a conflict when it does not.
 * `cycle_order`, `cycle_settles`: the collector deletes only packs it
@@ -121,8 +136,10 @@ inductive Effect (α : Type) where
   /-- Upload the index of the pack holding these objects. -/
   | putIndex (site : Site) (members : List α)
   /-- Compare-and-swap a ref from the head read to a new head; `none` as the
-  new head writes the deleted record. -/
-  | swapRef (site : Site) (ref : Name) (expect : Option α) (new : Option α)
+  new head writes the deleted record. `descends` is the claim
+  `Refs.Write.descends`: the new head is the old head or has it as an
+  ancestor, so the old head need not be retained. -/
+  | swapRef (site : Site) (ref : Name) (expect : Option α) (new : Option α) (descends : Bool)
   /-- Write the ref log entry of the swap just accepted. -/
   | writeLog (site : Site) (ref : Name)
   deriving DecidableEq, Repr
@@ -131,7 +148,7 @@ variable {α : Type}
 
 /-- Whether an effect is a ref swap. -/
 def Effect.isSwap : Effect α → Bool
-  | .swapRef _ _ _ _ => true
+  | .swapRef _ _ _ _ _ => true
   | _ => false
 
 /-- Whether an effect uploads a pack or an index. -/
@@ -142,6 +159,11 @@ def Effect.isUpload : Effect α → Bool
 /-- Whether an effect is a `has` batch. -/
 def Effect.isHas : Effect α → Bool
   | .has _ _ => true
+  | _ => false
+
+/-- Whether an effect writes a ref log entry. -/
+def Effect.isLog : Effect α → Bool
+  | .writeLog _ _ => true
   | _ => false
 
 /-- Whether an effect reads a ref. -/
@@ -170,7 +192,7 @@ other store are not part of publication. -/
 def Effect.toPublish (site : Site) : Effect α → Option (Publish.Effect α Name)
   | .putPack place members => if place = site then some (.putPack members) else none
   | .putIndex place members => if place = site then some (.putIndex members) else none
-  | .swapRef place ref expect (some new) =>
+  | .swapRef place ref expect (some new) _ =>
     if place = site then some (.swapRef ref expect new) else none
   | _ => none
 
@@ -207,8 +229,9 @@ structure Steps (α : Type) where
   origin : Option Site
   /-- Phase 3: the packs to upload. -/
   packs : List (List α)
-  /-- Phase 4: the ref to swap, the head expected, and the new head. -/
-  swap : Option (Name × Option α × Option α)
+  /-- Phase 4: the ref to swap, the head expected, the new head, and whether
+  the swap claims the new head descends from the old. -/
+  swap : Option (Name × Option α × Option α × Bool)
 
 /-- Phase 2 as effects. -/
 def Steps.ask (s : Steps α) : List (Effect α) :=
@@ -227,7 +250,8 @@ def uploads (site : Site) (packs : List (List α)) : List (Effect α) :=
 /-- Phase 4 as effects: the swap, then the log entry. -/
 def Steps.finish (s : Steps α) : List (Effect α) :=
   match s.swap with
-  | some (ref, expect, new) => [.swapRef s.site ref expect new, .writeLog s.site ref]
+  | some (ref, expect, new, descends) =>
+    [.swapRef s.site ref expect new descends, .writeLog s.site ref]
   | none => []
 
 /-- Phases 2 to 4. -/
@@ -360,7 +384,7 @@ theorem Steps.uploaded_eq (s : Steps α) : uploaded s.effects = s.packs.flatten 
 /-- The requests a procedure sends to the store it writes, in the terms of
 `Terrane.Publish`: its uploads, then its swap. -/
 theorem Steps.publishes {s : Steps α} {ref : Name} {expect : Option α} {new : α}
-    (swaps : s.swap = some (ref, expect, some new)) :
+    {descends : Bool} (swaps : s.swap = some (ref, expect, some new, descends)) :
     s.effects.filterMap (Effect.toPublish s.site) =
       (s.packs.flatMap fun members => [.putPack members, .putIndex members]) ++
         [.swapRef ref expect new] := by
@@ -443,6 +467,11 @@ inductive Command (α : Type) where
   | tag (name : Name) (commit : α)
   /-- `delete REF`. -/
   | delete (ref : Name)
+  /-- `retain CACHE`: replace the cache ref's head by the retention commit
+  `new`, a commit with no parents whose tree is the swept tree
+  (`Terrane.Cache.Retention`). `objects` are that commit and every object
+  of its tree. -/
+  | retain (ref : Name) (new : α) (objects : List α)
   /-- `push REMOTE REF`. -/
   | push (ref : Name)
   /-- `pull REMOTE REF`. -/
@@ -476,9 +505,10 @@ def Refusal.failure : Refusal → Cli.Failure
 /-- The steps that publish a new commit on a ref: ask for its objects,
 upload what is missing, swap. -/
 def publish (w : World α) (before : List (Prep α)) (ref : Name) (expect : Option α) (new : α)
-    (objects : List α) : Steps α :=
+    (objects : List α) (descends : Bool) : Steps α :=
   { before, site := .home, asked := objects, origin := none,
-    packs := Publish.plan w.isData w.present objects, swap := some (ref, expect, some new) }
+    packs := Publish.plan w.isData w.present objects,
+    swap := some (ref, expect, some new, descends) }
 
 /-- The steps that copy commit `c` and ref `ref` from `origin` to `site`.
 `head` is the destination's head and `present` its `has` answers. -/
@@ -493,7 +523,7 @@ def transfer (w : World α) (origin site : Site) (present : α → Bool) (ref : 
   else
     .ok { before := [.readRef origin ref, .readRef site ref], site, asked := w.closure c,
           origin := some origin, packs := Publish.plan w.isData present (w.closure c),
-          swap := some (ref, head, some c) }
+          swap := some (ref, head, some c, head.isSome) }
 
 /-- The steps of a command, or why it is not started. -/
 def plan (w : World α) : Command α → Except Refusal (Steps α)
@@ -501,7 +531,7 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
     if ref.space = .tags then .error .tagFixed
     else
       .ok (publish w [.prepare objects, .readRef .home ref, .sign new] ref (w.refs ref) new
-        objects)
+        objects (w.refs ref).isSome)
   | .fork new source =>
     if new.space = .tags then .error .wrongSpace
     else
@@ -511,7 +541,7 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
         if (w.refs new).isSome then .error .exists
         else
           .ok { before := [.readRef .home source], site := .home, asked := [], origin := none,
-                packs := [], swap := some (new, none, some c) }
+                packs := [], swap := some (new, none, some c, false) }
   | .merge ref theirs merged objects =>
     if ref.space = .tags then .error .tagFixed
     else
@@ -525,9 +555,10 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
                 swap := none }
         else if w.ancestor ours theirs then
           .ok { before := reads, site := .home, asked := [theirs], origin := none, packs := [],
-                swap := some (ref, some ours, some theirs) }
+                swap := some (ref, some ours, some theirs, true) }
         else
-          .ok (publish w (reads ++ [.prepare objects, .sign merged]) ref (some ours) merged objects)
+          .ok (publish w (reads ++ [.prepare objects, .sign merged]) ref (some ours) merged
+            objects true)
   | .fold source target merged objects =>
     if target.space = .tags then .error .tagFixed
     else
@@ -535,7 +566,7 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
       | some onto, some fork =>
         .ok (publish w
           [.readRef .home target, .readRef .home source, .fetch .home [onto, fork],
-           .prepare objects, .sign merged] target (some onto) merged objects)
+           .prepare objects, .sign merged] target (some onto) merged objects true)
       | _, _ => .error .notFound
   | .tag name commit =>
     if name.space ≠ .tags then .error .wrongSpace
@@ -543,7 +574,7 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
     else if !w.present commit then .error .notFound
     else
       .ok { before := [.readRef .home name], site := .home, asked := [commit], origin := none,
-            packs := [], swap := some (name, none, some commit) }
+            packs := [], swap := some (name, none, some commit, false) }
   | .delete ref =>
     if ref.space = .tags then .error .tagFixed
     else
@@ -551,7 +582,16 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
       | none => .error .notFound
       | some c =>
         .ok { before := [.readRef .home ref], site := .home, asked := [], origin := none,
-              packs := [], swap := some (ref, some c, none) }
+              packs := [], swap := some (ref, some c, none, false) }
+  | .retain ref new objects =>
+    if ref.space = .tags then .error .tagFixed
+    else
+      match w.refs ref with
+      | none => .error .notFound
+      | some old =>
+        .ok (publish w
+          [.readRef .home ref, .fetch .home [old], .prepare objects, .sign new] ref (some old)
+          new objects false)
   | .push ref =>
     match w.refs ref with
     | none => .error .notFound
@@ -583,13 +623,13 @@ that ref's log entry and nothing else; a procedure that changes no ref has
 no swap at all. -/
 theorem procedure_after_swap (h : procedure w command = .ok effects) :
     effects.dropWhile (fun e => !e.isSwap) = [] ∨
-      ∃ site ref expect new, effects.dropWhile (fun e => !e.isSwap) =
-        [.swapRef site ref expect new, .writeLog site ref] := by
+      ∃ site ref expect new descends, effects.dropWhile (fun e => !e.isSwap) =
+        [.swapRef site ref expect new descends, .writeLog site ref] := by
   obtain ⟨s, _, rfl⟩ := procedure_steps h
   rw [s.after_swap]
   unfold Steps.finish
   split
-  · next ref expect new _ => exact .inr ⟨s.site, ref, expect, new, rfl⟩
+  · next ref expect new descends _ => exact .inr ⟨s.site, ref, expect, new, descends, rfl⟩
   · exact .inl rfl
 
 /-- A procedure swaps a ref at most once. -/
@@ -602,7 +642,7 @@ theorem procedure_swap_once (h : procedure w command = .ok effects) :
 procedure adds no object that commit could need. -/
 theorem procedure_no_upload_after_swap (h : procedure w command = .ok effects) :
     ∀ e ∈ effects.dropWhile (fun e => !e.isSwap), e.isUpload = false := by
-  rcases procedure_after_swap h with none | ⟨site, ref, expect, new, tail⟩
+  rcases procedure_after_swap h with none | ⟨site, ref, expect, new, descends, tail⟩
   · simp [none]
   · rw [tail]
     intro e mem
@@ -687,6 +727,13 @@ theorem procedure_uploads_asked (h : procedure w command = .ok effects) :
       all_goals first
         | (simp at planned; done)
         | (simp only [Except.ok.injEq] at planned; subst planned; simp)
+    | retain ref new objects =>
+      simp only [plan] at planned
+      repeat' split at planned
+      all_goals first
+        | (simp at planned; done)
+        | (simp only [Except.ok.injEq] at planned; subst planned
+           exact fun o mem => (mem_plan.mp mem).1)
     | push ref =>
       simp only [plan, transfer] at planned
       repeat' split at planned
@@ -720,7 +767,8 @@ must land within the commit window of the read. -/
 theorem fork_effects {new source : Name} {c : α} (branch : new.space ≠ .tags)
     (found : w.refs source = some c) (free : w.refs new = none) :
     procedure w (.fork new source) =
-      .ok [.readRef .home source, .swapRef .home new none (some c), .writeLog .home new] := by
+      .ok [.readRef .home source, .swapRef .home new none (some c) false,
+           .writeLog .home new] := by
   simp [procedure, plan, branch, found, free, Except.map, Steps.effects, Steps.rest, Steps.ask,
     Steps.copy, Steps.finish, uploads, Prep.effect]
 
@@ -731,7 +779,7 @@ the commit that the destination lacks. -/
 theorem transfer_uploads {origin site : Site} {present : α → Bool} {ref : Name}
     {head : Option α} {c : α} {s : Steps α} (moves : head ≠ some c)
     (h : transfer w origin site present ref head c = .ok s) :
-    s.site = site ∧ s.swap = some (ref, head, some c) ∧
+    s.site = site ∧ s.swap = some (ref, head, some c, head.isSome) ∧
       s.packs = Publish.plan w.isData present (w.closure c) := by
   unfold transfer at h
   simp only [moves, ↓reduceIte] at h
@@ -739,6 +787,30 @@ theorem transfer_uploads {origin site : Site} {present : α → Bool} {ref : Nam
   all_goals first
     | (simp at h; done)
     | (simp only [Except.ok.injEq] at h; subst h; exact ⟨rfl, rfl, rfl⟩)
+
+/-- A transfer's swap claims descent only over a head the commit descends
+from. -/
+theorem transfer_descends {origin site : Site} {present : α → Bool} {ref name : Name}
+    {head expect new : Option α} {c : α} {s : Steps α}
+    (h : transfer w origin site present ref head c = .ok s)
+    (swaps : s.swap = some (name, expect, new, true)) :
+    ∃ old tip, expect = some old ∧ new = some tip ∧ w.ancestor old tip = true := by
+  unfold transfer at h
+  split at h
+  · simp only [Except.ok.injEq] at h
+    subst h
+    simp at swaps
+  · split at h
+    · simp at h
+    · split at h
+      · simp at h
+      · next forward =>
+        simp only [Except.ok.injEq] at h
+        subst h
+        simp only [Option.some.injEq, Prod.mk.injEq] at swaps
+        obtain ⟨_, rfl, rfl, has⟩ := swaps
+        obtain ⟨old, rfl⟩ := Option.isSome_iff_exists.mp has
+        exact ⟨old, c, rfl, rfl, by simpa using forward⟩
 
 /-- Push uploads to the destination exactly the objects reachable from the
 pushed commit that the destination lacks. -/
@@ -783,7 +855,7 @@ theorem commit_publishes {ref : Name} {new : α} {objects : List α} (branch : r
   obtain ⟨s, planned, rfl⟩ := procedure_steps h
   simp only [plan, branch, ↓reduceIte, Except.ok.injEq] at planned
   subst planned
-  exact Steps.publishes (s := publish w _ ref (w.refs ref) new objects) rfl
+  exact Steps.publishes (s := publish w _ ref (w.refs ref) new objects _) rfl
 
 /-! ## Merge and fold -/
 
@@ -809,8 +881,9 @@ the store already resolves every object but the new commit, as it does when
 a merged tree equals one side's tree, the commit is the only upload. This
 is the most a fold can save: it always writes its merge commit. -/
 theorem publish_commit_only {before : List (Prep α)} {ref : Name} {expect : Option α} {new : α}
-    {objects : List α} (held : ∀ o ∈ objects, o ≠ new → w.present o = true) :
-    ∀ o ∈ uploaded (publish w before ref expect new objects).effects, o = new := by
+    {objects : List α} {descends : Bool}
+    (held : ∀ o ∈ objects, o ≠ new → w.present o = true) :
+    ∀ o ∈ uploaded (publish w before ref expect new objects descends).effects, o = new := by
   intro o mem
   rw [Steps.uploaded_eq] at mem
   obtain ⟨inObjects, missing⟩ := mem_plan.mp mem
@@ -826,26 +899,242 @@ theorem fold_plan {source target : Name} {onto fork merged : α} {objects : List
     plan w (.fold source target merged objects) =
       .ok (publish w
         [.readRef .home target, .readRef .home source, .fetch .home [onto, fork],
-         .prepare objects, .sign merged] target (some onto) merged objects) := by
+         .prepare objects, .sign merged] target (some onto) merged objects true) := by
   simp [plan, branch, foundTarget, foundSource]
 
-/-! ## The swap as a record write -/
+/-! ## The descent claim -/
 
-/-- Whether a swap claims that its new commit descends from the head it
-replaces. Every procedure's swap of a commit for a commit does: a commit's
-parent is the head it was built on, a merge commit's first parent is the
-head, and a merge, push, or pull that moves a ref forward was checked with
-`World.ancestor`. A creation and a delete replace no commit by a commit and
-claim nothing; a delete therefore always retains the head it removes. -/
-def claimsDescent (expect new : Option α) : Bool :=
-  expect.isSome && new.isSome
+/-- What the client owes for the commit it built: a commit made on a head,
+a merge commit, and a fold's commit each have that head as a parent, so the
+head is an ancestor. A retention commit has no parents and owes nothing;
+the other commands build no commit. -/
+def Command.Built (w : World α) : Command α → Prop
+  | .commit ref new _ => ∀ old, w.refs ref = some old → w.ancestor old new = true
+  | .merge ref _ merged _ => ∀ old, w.refs ref = some old → w.ancestor old merged = true
+  | .fold _ target merged _ => ∀ old, w.refs target = some old → w.ancestor old merged = true
+  | _ => True
+
+/-- A swap that claims descent replaces a commit by a commit the old one is
+an ancestor of. The claim is made only where the procedure checked ancestry
+(a fast-forward merge, a push, a pull) or the client built the new commit on
+the old head. A creation, a delete, and a retention commit never claim it,
+so the head they replace is retained. -/
+theorem plan_descends {s : Steps α} {ref : Name} {expect new : Option α}
+    (built : command.Built w) (planned : plan w command = .ok s)
+    (swaps : s.swap = some (ref, expect, new, true)) :
+    ∃ old head, expect = some old ∧ new = some head ∧ w.ancestor old head = true := by
+  cases command with
+  | commit target commit objects =>
+    simp only [plan] at planned
+    split at planned
+    · simp at planned
+    · simp only [Except.ok.injEq] at planned
+      subst planned
+      simp only [publish, Option.some.injEq, Prod.mk.injEq] at swaps
+      obtain ⟨_, rfl, rfl, has⟩ := swaps
+      obtain ⟨old, found⟩ := Option.isSome_iff_exists.mp has
+      exact ⟨old, commit, found, rfl, built old found⟩
+  | fork target source =>
+    simp only [plan] at planned
+    repeat' split at planned
+    all_goals first
+      | (simp at planned; done)
+      | (simp only [Except.ok.injEq] at planned; subst planned; simp at swaps)
+  | merge target theirs merged objects =>
+    simp only [plan] at planned
+    split at planned
+    · simp at planned
+    · split at planned
+      · simp at planned
+      · next ours found =>
+        split at planned
+        · simp at planned
+        · split at planned
+          · simp only [Except.ok.injEq] at planned
+            subst planned
+            simp at swaps
+          · split at planned
+            · next forward =>
+              simp only [Except.ok.injEq] at planned
+              subst planned
+              simp only [Option.some.injEq, Prod.mk.injEq] at swaps
+              obtain ⟨_, rfl, rfl, _⟩ := swaps
+              exact ⟨ours, theirs, rfl, rfl, forward⟩
+            · simp only [Except.ok.injEq] at planned
+              subst planned
+              simp only [publish, Option.some.injEq, Prod.mk.injEq] at swaps
+              obtain ⟨_, rfl, rfl, _⟩ := swaps
+              exact ⟨ours, merged, rfl, rfl, built ours found⟩
+  | fold source target merged objects =>
+    simp only [plan] at planned
+    split at planned
+    · simp at planned
+    · split at planned
+      · next onto fork foundTarget _ =>
+        simp only [Except.ok.injEq] at planned
+        subst planned
+        simp only [publish, Option.some.injEq, Prod.mk.injEq] at swaps
+        obtain ⟨_, rfl, rfl, _⟩ := swaps
+        exact ⟨onto, merged, rfl, rfl, built onto foundTarget⟩
+      · simp at planned
+  | tag name commit =>
+    simp only [plan] at planned
+    repeat' split at planned
+    all_goals first
+      | (simp at planned; done)
+      | (simp only [Except.ok.injEq] at planned; subst planned; simp at swaps)
+  | delete target =>
+    simp only [plan] at planned
+    repeat' split at planned
+    all_goals first
+      | (simp at planned; done)
+      | (simp only [Except.ok.injEq] at planned; subst planned; simp at swaps)
+  | retain target commit objects =>
+    simp only [plan] at planned
+    repeat' split at planned
+    all_goals first
+      | (simp at planned; done)
+      | (simp only [Except.ok.injEq] at planned; subst planned; simp [publish] at swaps)
+  | push target =>
+    simp only [plan] at planned
+    split at planned
+    · simp at planned
+    · next c _ => exact transfer_descends planned swaps
+  | pull target =>
+    simp only [plan] at planned
+    split at planned
+    · simp at planned
+    · next c _ => exact transfer_descends planned swaps
+
+/-- With the world's ancestry taken from a commit history, a claim of
+descent is true of that history: the replaced head is the new head or one of
+its ancestors, which is what `Refs.Write.descends` asserts and what the
+gateway recomputes with `History.descends`. -/
+theorem descends_truthful {τ : Type} {h : History.History τ} (sound : History.Sound h)
+    {w : World Digest} {command : Command Digest} {s : Steps Digest} {ref : Name}
+    {expect new : Option Digest} (ancestry : ∀ a b, w.ancestor a b = History.descends h a b)
+    (built : command.Built w) (planned : plan w command = .ok s)
+    (swaps : s.swap = some (ref, expect, new, true)) :
+    ∃ old head, expect = some old ∧ new = some head ∧
+      (old = head ∨ History.Ancestor h.store old head) := by
+  obtain ⟨old, head, rfl, rfl, reaches⟩ := plan_descends built planned swaps
+  exact ⟨old, head, rfl, rfl, (History.descends_iff sound).mp (ancestry old head ▸ reaches)⟩
+
+/-- A retention commit replaces the cache's head without claiming descent:
+it has no parents, so the old history is not reachable from it, and the ref
+retains the old head for the collector's delay before its storage can be
+reclaimed (`Cache.Retention.cut_reclaims`). -/
+theorem retain_plan {ref : Name} {old new : α} {objects : List α} (branch : ref.space ≠ .tags)
+    (found : w.refs ref = some old) :
+    plan w (.retain ref new objects) =
+      .ok (publish w [.readRef .home ref, .fetch .home [old], .prepare objects, .sign new] ref
+        (some old) new objects false) := by
+  simp [plan, branch, found]
+
+/-! ## Fork in the collector protocol -/
+
+section Fork
+
+variable {ι ω : Type} [DecidableEq ι] [DecidableEq ω]
+
+/-- An effect at the home store as an event of session `writer` of the
+collector protocol: a ref read that found a commit, and a swap to a commit.
+`has` answers and uploads are read by `Collect.publishEvents`. -/
+def Effect.event (writer : ω) (heads : Name → Option α) :
+    Effect α → Option (Collect.Event ι α Name ω)
+  | .readRef .home ref => (heads ref).map (.read writer ref)
+  | .swapRef .home ref expect (some new) descends =>
+    some (.commit writer ref expect new descends)
+  | _ => none
+
+/-- The fork procedure is a run of two allowed steps of the collector
+protocol: the read of the source ref, then the creation of the new ref with
+no claim of descent. So `Collect.Inv.step` covers it, and a fork never
+leaves a ref whose objects the collector may delete, whatever happens to the
+source ref in between. -/
+theorem fork_collect {new source : Name} {c : α} {tm : Collect.Timing} {g : Store.Graph α}
+    {state : Collect.State ι α Name ω} {writer : ω} (branch : new.space ≠ .tags)
+    (found : w.refs source = some c) (free : w.refs new = none)
+    (held : ∃ x ∈ state.refs, x.name = source ∧ x.head = some c)
+    (fresh : state.writers writer = none) (unused : ∀ x ∈ state.refs, x.name ≠ new) :
+    ∃ effects, procedure w (.fork new source) = .ok effects ∧
+      effects.filterMap (Effect.event (ι := ι) writer w.refs) =
+        [.read writer source c, .commit writer new none c false] ∧
+      Collect.Allowed tm g state (.read writer source c) ∧
+      Collect.Allowed tm g (Collect.apply tm state (.read writer source c))
+        (.commit writer new none c false) :=
+  ⟨_, fork_effects branch found free, by simp [Effect.event, found], held,
+    Collect.fork_allowed fresh unused⟩
+
+end Fork
+
+/-! ## Keys -/
+
+/-- The store keys an effect reads or writes, in the store its site names.
+`domain` is the disclosure domain of the command, `packId` the identifier of
+the pack with given members (`Format.Pack.close`), and `seq` the `seq` of
+the record the swap of a ref stored. Local work touches no key; a `has` is
+answered from indexes and a `fetch` reads packs by range, and which packs
+those are is the store's affair, not the procedure's. -/
+def Effect.keys (domain : Domains.Domain) (packId : List α → Digest) (seq : Name → Nat) :
+    Effect α → List Format.Keys.Key
+  | .readRef _ ref => [.ref domain ref]
+  | .putPack _ members => [.pack domain (packId members)]
+  | .putIndex _ members => [.index domain (packId members)]
+  | .swapRef _ ref _ _ _ => [.ref domain ref]
+  | .writeLog _ ref => [.log domain ref (seq ref)]
+  | _ => []
+
+omit [DecidableEq α] in
+/-- Every key a procedure's effect names lies under the command's domain. A
+command never touches the store record, the collector's lease, a tombstone,
+or a key of another domain. -/
+theorem Effect.keys_domain (domain : Domains.Domain) (packId : List α → Digest)
+    (seq : Name → Nat) (effect : Effect α) :
+    ∀ key ∈ effect.keys domain packId seq, key.domain? = some domain := by
+  cases effect <;> simp [Effect.keys, Format.Keys.Key.domain?]
+
+omit [DecidableEq α] in
+/-- An effect sends each key the kind of request its class permits: packs,
+indexes, and log entries are created once and never changed; a ref is read
+and swapped. -/
+theorem Effect.keys_class (domain : Domains.Domain) (packId : List α → Digest)
+    (seq : Name → Nat) (effect : Effect α) :
+    ∀ key ∈ effect.keys domain packId seq,
+      key.keyClass = some (if effect.isUpload || effect.isLog then .immutable else .swap) := by
+  cases effect <;>
+    simp [Effect.keys, Format.Keys.Key.keyClass, Effect.isUpload, Effect.isLog]
+
+/-! ## Restore -/
+
+/-- The requests of `terrane restore`, after it has read `STORE` (entity tag
+`tag`) and listed every tombstone: `Format.Records.restore`. It swaps the
+store record to one with a fresh UUID, deletes the collector's lease, and
+deletes every tombstone, in that order. -/
+def restore (fresh : Format.Records.StoreRecord) (tag : Nat)
+    (tombstones : List (Domains.Domain × Digest)) :
+    List (Store.Request Format.Keys.Key Bytes) :=
+  Format.Records.restore fresh tag tombstones
+
+/-- A restore addresses no key of any domain: no ref, log entry, pack, or
+index. It is the one procedure that works outside the domains, and no
+command's effect works there (`Effect.keys_domain`). -/
+theorem restore_keys (fresh : Format.Records.StoreRecord) (tag : Nat)
+    (tombstones : List (Domains.Domain × Digest)) :
+    ∀ request ∈ restore fresh tag tombstones, request.key.domain? = none := by
+  intro request mem
+  simp only [restore, Format.Records.restore, Format.Records.tombstoneKeys, List.mem_cons,
+    List.mem_map] at mem
+  rcases mem with rfl | ⟨key, rfl | ⟨entry, _, rfl⟩, rfl⟩ <;> rfl
+
+/-! ## The swap as a record write -/
 
 /-- The compare-and-swap of a `swapRef` effect: expect the record read, and
 store the next `seq`, the same epoch, and the retained commits `Refs`
 prescribes. An administrator's epoch bump is the one write that stores a
 higher epoch. `fence` is the epoch of the token's epoch caveat for this
-ref, when it has one; `descends` is `claimsDescent`; `now` is the store's
-time, which the gateway supplies. -/
+ref, when it has one; `descends` is the effect's own claim; `now` is the
+store's time, which the gateway supplies. -/
 def write (delay : Nat) (name : Name) (read : Option Refs.Record) (target : Refs.Target)
     (fence : Option Nat) (descends : Bool) (now : Nat) : Refs.Write :=
   let draft : Refs.Write :=

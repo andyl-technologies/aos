@@ -1,6 +1,6 @@
 import Lean.Data.Json
-import Terrane.Format.Pack
-import Terrane.Format.Keys
+import Terrane.Format.PackIndex
+import Terrane.Format.KeyListing
 import Terrane.Format.Records
 import Reference.Encoding
 import Reference.Tree
@@ -118,6 +118,10 @@ output: {"pack": HEX, "id": D, "index": HEX, "flag": "data" | "metadata", "full"
         or {"pack": null} when the bodies, in the order given, are not a
         pack's content
 
+input:  {"close": [BODY, ...]}
+output: {"pack": HEX, "id": D, "index": HEX, "bodies": [BODY, ...]}
+        or {"pack": null}
+
 input:  {"pack": HEX}
 output: {"bodies": [BODY, ...]}, or {"bodies": null, "reason": R}
 
@@ -128,9 +132,22 @@ R:      "malformed" | "mixed" | "unordered" | "wrongBody" | "wrongPackId" | "wro
 ```
 
 `full` is the seal rule: whether a writer closes a data pack holding these
-bodies. The third form is `Pack.verify` with the claimed identifier and the
-uploaded index. -/
+bodies. The second form is `Pack.close`: the bodies may come in any order
+and repeat; `bodies` is what the pack holds, in pack order. It answers
+`null` when two different bodies have one `(kind, id)` or the bodies are not
+a pack's content. The last form is `Pack.verify` with the claimed identifier
+and the uploaded index. -/
 def pack (j : Json) : Except String Json := do
+  if let .ok described := j.getObjValAs? (List Json) "close" then
+    let bodies ← described.mapM bodyFromJson
+    match Pack.close bodies with
+    | none => return Json.mkObj [("pack", Json.null)]
+    | some bytes =>
+      return Json.mkObj [("pack", hex bytes), ("id", digestToJson (Ident.id .pack bytes)),
+        ("index", indexHex bytes),
+        ("bodies", match Pack.scan bytes with
+          | some sorted => bodiesToJson sorted
+          | none => Json.null)]
   match j.getObjValAs? (List Json) "bodies" with
   | .ok described =>
     let bodies ← described.mapM bodyFromJson
@@ -361,8 +378,62 @@ In the third form `store` is the UUID in the `STORE` record the collector
 just read, `lease` what it read under `gc/lease`, and `holding` what it
 remembers. `permits` is whether it may act (`Records.Lease.permits`; false
 without a lease), `vacant` whether a new collector may take the lease, and
-`takeover` the lease the holder would then write with the given term. -/
+`takeover` the lease the holder would then write with the given term.
+
+```text
+input:  {"restore": {"fresh": HEX, "bucket": [{"key": STRING, "hex": HEX}, ...],
+                     "holding": {"store": HEX, "holder": STRING, "epoch": N}, "now": N}}
+output: {"requests": [{"op": "swap", "key": STRING, "tag": N, "hex": HEX}
+                      | {"op": "delete", "key": STRING}, ...],
+         "bucket": [{"key": STRING, "hex": HEX}, ...],
+         "permits": BOOL}
+```
+
+The fourth form runs `Records.restore` on a bucket holding the given keys,
+which must include `STORE`, with `fresh` as the new UUID. The tombstones
+deleted are the bucket's keys under `gc/trash/`. `bucket` in the output is
+what is left, in the input's order. `permits` is whether a collector with
+the given holding may act afterwards under the lease the bucket held before
+the restore (false when it held none). -/
 def records (j : Json) : Except String Json := do
+  if let some described := optional j "restore" then
+    let fresh : Records.StoreRecord := ⟨← unhex (← described.getObjValAs? String "fresh")⟩
+    let items ← (← described.getObjValAs? (List Json) "bucket").mapM fun item => do
+      let text ← item.getObjValAs? String "key"
+      match Keys.parse (utf8 text) with
+      | some key => pure (key, ← unhex (← item.getObjValAs? String "hex"))
+      | none => throw s!"not a key: {text}"
+    let empty : Records.Bucket := ⟨fun _ => none, 0, 0⟩
+    let bucket := Records.run empty (items.map fun (key, value) => .create key value)
+    let current ← match bucket.entries .store with
+      | some entry => pure entry
+      | none => throw "the bucket has no STORE"
+    let tombstones := items.filterMap fun (key, _) =>
+      match key with
+      | .tombstone domain id => some (domain, id)
+      | _ => none
+    let requests := Records.restore fresh current.tag tombstones
+    let after := Records.run bucket requests
+    let text (key : Keys.Key) : Json := ascii (Keys.render key)
+    let requestJson : Store.Request Keys.Key Bytes → Json
+      | .swap key tag value =>
+        Json.mkObj [("op", "swap"), ("key", text key), ("tag", tag), ("hex", hex value)]
+      | .delete key => Json.mkObj [("op", "delete"), ("key", text key)]
+      | .create key value => Json.mkObj [("op", "create"), ("key", text key), ("hex", hex value)]
+      | .get key => Json.mkObj [("op", "get"), ("key", text key)]
+    let left := items.filterMap fun (key, _) =>
+      (after.entries key).map fun entry => Json.mkObj [("key", text key), ("hex", hex entry.value)]
+    let holding ← described.getObjVal? "holding"
+    let mine : Records.Holding :=
+      ⟨← unhex (← holding.getObjValAs? String "store"),
+        utf8 (← holding.getObjValAs? String "holder"), ← holding.getObjValAs? Nat "epoch"⟩
+    let now ← described.getObjValAs? Nat "now"
+    let permits := match (bucket.entries .lease).bind fun entry =>
+        Records.decodeLease entry.value with
+      | some lease => lease.permits fresh mine now
+      | none => false
+    return Json.mkObj [("requests", Json.arr (requests.map requestJson).toArray),
+      ("bucket", Json.arr left.toArray), ("permits", permits)]
   if let some described := optional j "encode" then
     match ← described.getObjValAs? String "type" with
     | "store" =>

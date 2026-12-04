@@ -1,8 +1,10 @@
 import Lean.Data.Json
 import Terrane.Cache.Reapi
-import Terrane.Cache.Oci
+import Terrane.Cache.Oci.Invariant
 import Terrane.Cache.Actions
-import Terrane.Cache.Retention
+import Terrane.Cache.Retention.Reapi
+import Terrane.Cache.Retention.Oci
+import Terrane.Cache.Retention.Actions
 import Reference.Tree
 
 /-!
@@ -230,9 +232,9 @@ CODE:    "digestInvalid" | "nameInvalid" | "tagInvalid" | "manifestBlobUnknown"
 
 Digests are `sha256:` and 64 hexadecimal digits. `refs` lists the digests of
 the blobs the manifest references, as the gateway would extract them. Each
-request is answered by `Terrane.Cache.Oci.serve`. The tree must be
-canonical; the model has no executable check of the registry invariant, so a
-vector starts from a tree that satisfies it. -/
+request is answered by `Terrane.Cache.Oci.serve`. The tree must pass
+`Terrane.Cache.Oci.check`: canonical, every tag naming a manifest of its
+repository, and every manifest's blobs present. -/
 
 namespace OciCommand
 
@@ -295,7 +297,7 @@ def responseToJson (verb : Authz.Verb) (response : Response) : Json :=
 def run (j : Json) : Except String Json := do
   let tree ← litFromJson (← j.getObjVal? "tree")
   let calls ← listField j "requests" callFromJson
-  if !Tree.canonical tree then return notWellFormed
+  if !check contents tree then return notWellFormed
   return played <| play
     (fun call current =>
       let (response, next) := serve contents call current
@@ -307,29 +309,35 @@ end OciCommand
 /-! ## `actions`
 
 ```text
-input:   {"tree": LIT, "writtenAt": [{"version": STRING, "key": STRING, "position": N}, ...],
+input:   {"tree": LIT, "added": [{"version": STRING, "key": TEXT, "time": N}, ...],
           "requests": [REQUEST, ...]}
-REQUEST: {"call": "save", "version": STRING, "key": STRING, "chunks": [TEXT, ...],
-          "size": N, "position": N}
-       | {"call": "lookup", "version": STRING, "key": STRING, "restoreKeys": [STRING, ...]}
-       | {"call": "evict", "version": STRING, "key": STRING}
+REQUEST: {"call": "save", "version": STRING, "key": TEXT, "chunks": [TEXT, ...],
+          "size": N, "time": N}
+       | {"call": "lookup", "version": STRING, "key": TEXT, "restoreKeys": [TEXT, ...]}
+       | {"call": "evict", "version": STRING, "key": TEXT}
+       | {"call": "path", "version": STRING, "key": TEXT}
 output:  {"responses": [RESPONSE, ...], "tree": LIT}
       or {"error": "notWellFormed"}
 RESPONSE: {"saved": true}
-        | {"hit": {"key": STRING, "archive": TEXT}}
+        | {"hit": {"key": TEXT, "archive": TEXT}}
         | {"miss": true}
         | {"evicted": true}
+        | {"path": PATH, "decoded": TEXT | null}
         | {"refused": "invalidVersion" | "invalidKey" | "alreadyExists" | "notFound"
                     | "sizeMismatch"}
 ```
 
-`writtenAt` gives the history position of the commit that added each entry
-of the tree; an entry not listed has position 0. A `save` is the whole
-client flow: `Actions.reserve`, one `Upload.append` per chunk at the offset
-where the previous chunk ended, then `Upload.commit` with the stated `size`
-(`"sizeMismatch"` when it is not the size received) and `Actions.apply`. An
-accepted save's entry gets the request's `position`, standing for the commit
-that binds it. A `lookup` is `Terrane.Cache.Actions.lookup`. -/
+`added` is what history says: the commit time of the commit that added each
+entry. An entry of the tree that is not listed has been there since the
+ref's first commit, and its stamp is its carried time in the tree's
+`.terrane/used`. A `save` is the whole client flow: `Actions.reserve`, one
+`Upload.append` per chunk at the offset where the previous chunk ended, then
+`Upload.commit` with the stated `size` (`"sizeMismatch"` when it is not the
+size received) and `Actions.apply`. An accepted save's entry is added at the
+request's `time`, standing for the commit that binds it. A `lookup` is
+`Terrane.Cache.Actions.lookup` with the stamps of
+`Terrane.Cache.Retention.stampOf`. A `path` answers `Actions.entryPath` and
+what `Actions.decodeKey` recovers from the part below the version. -/
 
 namespace ActionsCommand
 
@@ -337,13 +345,15 @@ open Terrane.Cache.Actions
 
 /-- A request. -/
 inductive Request where
-  /-- Reserve, upload the chunks, and commit with a stated size; `position`
-  is the history position the entry gets when the save is accepted. -/
-  | save (version key : Bytes) (chunks : List Bytes) (size position : Nat)
+  /-- Reserve, upload the chunks, and commit with a stated size; `time` is
+  the commit time the entry gets when the save is accepted. -/
+  | save (version key : Bytes) (chunks : List Bytes) (size time : Nat)
   /-- Look up a key with restore keys. -/
   | lookup (version key : Bytes) (restoreKeys : List Bytes)
   /-- Remove an entry. -/
   | evict (version key : Bytes)
+  /-- Show an entry's path. -/
+  | path (version key : Bytes)
 
 /-- A string field as bytes. -/
 def stringField (j : Json) (key : String) : Except String Bytes := do
@@ -352,13 +362,14 @@ def stringField (j : Json) (key : String) : Except String Bytes := do
 /-- Reads a request. -/
 def requestFromJson (j : Json) : Except String Request := do
   let version ← stringField j "version"
-  let key ← stringField j "key"
+  let key ← textField j "key"
   match ← j.getObjValAs? String "call" with
   | "save" =>
     return .save version key (← listField j "chunks" nameFromJson) (← j.getObjValAs? Nat "size")
-      (← j.getObjValAs? Nat "position")
-  | "lookup" => return .lookup version key ((← j.getObjValAs? (List String) "restoreKeys").map utf8)
+      (← j.getObjValAs? Nat "time")
+  | "lookup" => return .lookup version key (← listField j "restoreKeys" nameFromJson)
   | "evict" => return .evict version key
+  | "path" => return .path version key
   | other => throw s!"unknown call {other}"
 
 /-- A refusal. -/
@@ -371,14 +382,14 @@ def refused (error : Error) : Json :=
     | .notFound => "notFound"
   Json.mkObj [("refused", name)]
 
-/-- The positions and the tree. -/
-abbrev State := List ((Bytes × Bytes) × Nat) × Node
+/-- History's answers and the tree. -/
+abbrev State := List (Path × Nat) × Node
 
 /-- Serves one request. -/
 def serve (request : Request) (state : State) : Json × State :=
-  let (positions, tree) := state
+  let (added, tree) := state
   match request with
-  | .save version key chunks size position =>
+  | .save version key chunks size time =>
     match reserve (project contents tree) version key with
     | .error error => (refused error, state)
     | .ok upload =>
@@ -390,33 +401,36 @@ def serve (request : Request) (state : State) : Json × State :=
       | none => (Json.mkObj [("refused", "sizeMismatch")], state)
       | some op =>
         match apply contents op tree with
-        | .ok next => (Json.mkObj [("saved", true)], (((version, key), position) :: positions, next))
+        | .ok next => (Json.mkObj [("saved", true)], ((entryPath version key, time) :: added, next))
         | .error error => (refused error, state)
   | .lookup version key restoreKeys =>
-    let writtenAt := fun other => (positions.lookup (version, other)).getD 0
-    match lookup contents tree writtenAt version key restoreKeys with
+    let stamp := Retention.stampOf contents tree (fun path => List.lookup path added) version
+    match lookup contents tree stamp version key restoreKeys with
     | some (found, archive) =>
       (Json.mkObj [("hit", Json.mkObj [("key", nameToJson found), ("archive", nameToJson archive)])],
         state)
     | none => (Json.mkObj [("miss", true)], state)
   | .evict version key =>
     match apply contents (.evict version key) tree with
-    | .ok next => (Json.mkObj [("evicted", true)], (positions, next))
+    | .ok next => (Json.mkObj [("evicted", true)], (added, next))
     | .error error => (refused error, state)
+  | .path version key =>
+    (Json.mkObj [("path", pathToJson (entryPath version key)),
+      ("decoded", optionToJson (decodeKey (keyPath key)))], state)
 
 /-- The `actions` command. -/
 def run (j : Json) : Except String Json := do
   let tree ← litFromJson (← j.getObjVal? "tree")
-  let positions ← listFieldOr j "writtenAt" fun entry => do
-    return ((← stringField entry "version", ← stringField entry "key"),
-      ← entry.getObjValAs? Nat "position")
+  let added ← listFieldOr j "added" fun entry => do
+    return (entryPath (← stringField entry "version") (← textField entry "key"),
+      ← entry.getObjValAs? Nat "time")
   let requests ← listField j "requests" requestFromJson
   if !Tree.canonical tree then return notWellFormed
   let (answers, final) := requests.foldl
     (fun (answers, state) request =>
       let (answer, next) := serve request state
       (answers ++ [answer], next))
-    (([] : List Json), ((positions, tree) : State))
+    (([] : List Json), ((added, tree) : State))
   return played (answers, final.2)
 
 end ActionsCommand
@@ -425,18 +439,25 @@ end ActionsCommand
 
 ```text
 input:  {"surface": "reapi" | "oci" | "actions", "tree": LIT,
-         "written": [{"path": PATH, "time": N}, ...],
-         "marks": [{"path": PATH, "time": N}, ...], "age": N, "now": N}
-output: {"removed": [PATH, ...], "tree": LIT}
+         "added": [{"path": PATH, "time": N}, ...],
+         "record": [{"path": PATH, "time": N}, ...], "age": N, "now": N}
+output: {"removed": [PATH, ...], "tree": LIT, "side": [ROW, ...]}
      or {"error": "notWellFormed"}
+ROW:    {"kind": "carried" | "used", "path": PATH, "time": N}
 ```
 
-`written` gives the commit time at which each entry was last written, as
-blame over the ref's history would; `marks` is the content of
-`.terrane/used`. A path not listed has time 0. The answer is
-`reapiRetain`, `ociRetain`, or `actionsRetain` of
+`added` is what history says: the commit time of the commit that added each
+entry, as blame over the ref's history would give it. A path not listed has
+been there since the ref's first commit. Carried times and use marks are
+read from the tree's own `.terrane/used`. `record`, when present, is a batch
+of use marks committed with `recordUse` before the job runs.
+
+The answer is `reapiCommit`, `ociCommit`, or `actionsCommit` of
 `Terrane.Cache.Retention`: the paths of the removed entries in the order
-they were removed, and the tree to commit. -/
+they were removed and the tree to publish as a commit without parents.
+`side` is that tree's `.terrane/used` as `decodeSide` reads it. The tree
+must pass the surface's check: `Reapi.check`, `Oci.check`, or
+`Tree.canonical`. -/
 
 namespace RetentionCommand
 
@@ -446,30 +467,36 @@ open Terrane.Cache.Retention
 def timedFromJson (j : Json) : Except String (Path × Nat) := do
   return (← pathFromJson (← j.getObjVal? "path"), ← j.getObjValAs? Nat "time")
 
-/-- The answer: removed paths and the tree. -/
+/-- Writes a row of the side file. -/
+def rowToJson (row : Row) : Json :=
+  Json.mkObj [("kind", if row.carried then "carried" else "used"), ("path", pathToJson row.path),
+    ("time", row.time)]
+
+/-- The answer: removed paths, the tree, and its side file. -/
 def answer (removed : List Path) (tree : Node) : Json :=
-  Json.mkObj [("removed", Json.arr (removed.map pathToJson).toArray), ("tree", litToJson tree)]
+  Json.mkObj [("removed", Json.arr (removed.map pathToJson).toArray), ("tree", litToJson tree),
+    ("side", Json.arr ((sideOf contents tree).map rowToJson).toArray)]
 
 /-- The `retention` command. -/
 def run (j : Json) : Except String Json := do
-  let tree ← litFromJson (← j.getObjVal? "tree")
-  let written ← listFieldOr j "written" timedFromJson
-  let marks ← listFieldOr j "marks" timedFromJson
+  let given ← litFromJson (← j.getObjVal? "tree")
+  let added ← listFieldOr j "added" timedFromJson
+  let batch ← listFieldOr j "record" timedFromJson
   let age ← j.getObjValAs? Nat "age"
   let now ← j.getObjValAs? Nat "now"
-  let writtenAt := fun path => (written.lookup path).getD 0
+  let tree := if batch.isEmpty then given else recordUse contents given batch
   match ← j.getObjValAs? String "surface" with
   | "reapi" =>
     if !Reapi.check contents tree then return notWellFormed
-    let (removed, final) := reapiRetain contents age now writtenAt marks tree
+    let (removed, final) := reapiCommit contents age now (fun path => List.lookup path added) tree
     return answer (removed.map (·.path)) final
   | "oci" =>
-    if !Tree.canonical tree then return notWellFormed
-    let (removed, final) := ociRetain contents age now writtenAt marks tree
+    if !Oci.check contents tree then return notWellFormed
+    let (removed, final) := ociCommit contents age now (fun path => List.lookup path added) tree
     return answer (removed.map (·.path)) final
   | "actions" =>
     if !Tree.canonical tree then return notWellFormed
-    let (removed, final) := actionsRetain contents age now writtenAt marks tree
+    let (removed, final) := actionsCommit contents age now (fun path => List.lookup path added) tree
     return answer (removed.map actionsPath) final
   | other => throw s!"unknown surface {other}"
 

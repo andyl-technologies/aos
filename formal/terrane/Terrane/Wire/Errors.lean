@@ -7,12 +7,16 @@ import Terrane.Cbor
 Every answer the gateway gives is one of a closed set of outcomes. This
 module maps each outcome to its HTTP status, to the small CBOR body that
 accompanies a failure, to the errno a mount returns when the same thing
-happens under a filesystem call, and to what the client should do next.
+happens under a filesystem call, and to what the client should do next. It
+also holds `Errno`, the one enumeration of errnos for every Terrane program:
+the ones outcomes map to, and `EIO`, `EBADF`, `ENOTDIR`, `EISDIR`, `ENOSYS`,
+and `ELOOP`, which only a filesystem server returns.
 
 ```text
 outcome               status  body                      errno
 ok                    200     the route's own body      0
 created               201     the route's own body      0
+pending               202     none                      0
 partialContent        206     the bytes of the range    0
 notModified           304     none                      0
 redirect              307     none; Location header     0
@@ -27,7 +31,10 @@ quota                 507     [12]                      122  EDQUOT
 notServed             421     [13, text home address]   95   EOPNOTSUPP
 ```
 
-The first item of a failure body is the outcome's `code`. `unavailable` also
+`pending` answers a pack PUT whose pack exists under a tombstone too old
+to remove: the upload is accepted and the pack is not resolvable, so the
+client asks `has` again before it relies on any member. The first item of a
+failure body is the outcome's `code`. `unavailable` also
 sends `Retry-After` with the same number of seconds. `conflict` carries the
 ref's current record, or the empty array when the name has none.
 
@@ -50,6 +57,7 @@ Theorems:
 * `status_eq_iff`: the status identifies the kind of outcome, so the map
   from outcomes to statuses loses nothing a client needs.
 * `status_range`: every status is an HTTP status.
+* `Errno.code_injective`, `Errno.code_pos`: one number per errno, never 0.
 * `body_none_iff`, `errno_zero_iff`: exactly the successes have no failure
   body and errno 0.
 * `refused_as_absent`: a refused request and an absent object are answered
@@ -72,6 +80,8 @@ inductive Outcome where
   | ok
   /-- The request stored something that was not there. -/
   | created
+  /-- The upload was accepted but what it holds is not resolvable now. -/
+  | pending
   /-- The requested byte range of a pack follows. -/
   | partialContent
   /-- The ref record still has the `seq` the caller named in
@@ -106,6 +116,7 @@ inductive Outcome where
 def Outcome.status : Outcome → Nat
   | .ok => 200
   | .created => 201
+  | .pending => 202
   | .partialContent => 206
   | .notModified => 304
   | .redirect _ => 307
@@ -135,17 +146,18 @@ def Outcome.code : Outcome → Nat
   | .readOnly => 11
   | .quota => 12
   | .notServed _ => 13
+  | .pending => 14
 
 /-- Whether an outcome is a success: the caller got what it asked for or
 was told where it is. -/
 def Outcome.success : Outcome → Bool
-  | .ok | .created | .partialContent | .notModified | .redirect _ => true
+  | .ok | .created | .pending | .partialContent | .notModified | .redirect _ => true
   | _ => false
 
 /-- The body of a failure, or `none` for a success, whose body belongs to
 the route. `encodeRecord` writes a ref record. -/
 def Outcome.body (encodeRecord : Refs.Record → Bytes) : Outcome → Option Value
-  | .ok | .created | .partialContent | .notModified | .redirect _ => none
+  | .ok | .created | .pending | .partialContent | .notModified | .redirect _ => none
   | .conflict none => some (.array [.uint 6, .array []])
   | .conflict (some record) => some (.array [.uint 6, .array [.bytes (encodeRecord record)]])
   | .unavailable seconds => some (.array [.uint 10, .uint seconds])
@@ -168,18 +180,102 @@ def Outcome.location : Outcome → Option Bytes
   | .redirect location => some location
   | _ => none
 
-/-- The errno a mount returns when a filesystem call meets this outcome; 0
-when the call succeeds. -/
-def Outcome.errno : Outcome → Nat
-  | .ok | .created | .partialContent | .notModified | .redirect _ => 0
+/-- Every errno a Terrane program returns from a filesystem call, with its
+Linux number. The gateway's outcomes use some of them (`Outcome.error`); the
+FUSE server uses the rest. There is one enumeration so that one condition
+has one number everywhere. -/
+inductive Errno where
+  /-- `ENOENT`: no such entry, or none the caller may see. -/
+  | absent
+  /-- `EIO`: the bytes could not be provided. -/
+  | io
+  /-- `EBADF`: the handle is not open, or not of the kind the call needs. -/
+  | badHandle
+  /-- `EAGAIN`: the store cannot answer now; the call may be made again. -/
+  | again
+  /-- `ENOTDIR`: a directory operation on something else. -/
+  | notDirectory
+  /-- `EISDIR`: a file operation on a directory. -/
+  | isDirectory
+  /-- `EINVAL`: the request is malformed. -/
+  | invalid
+  /-- `EFBIG`: the content is larger than the store accepts. -/
+  | tooLarge
+  /-- `EROFS`: the filesystem or the store is read-only. -/
+  | readOnly
+  /-- `ENOSYS`: the request is not handled. -/
+  | notImplemented
+  /-- `ELOOP`: a symbolic link where none may be followed. -/
+  | loop
+  /-- `EOPNOTSUPP`: this server does not serve the operation. -/
+  | notSupported
+  /-- `ESTALE`: what the caller holds is no longer current. -/
+  | stale
+  /-- `EDQUOT`: the write would exceed the quota. -/
+  | quota
+  deriving DecidableEq, Repr
+
+/-- The errno's number on Linux. -/
+def Errno.code : Errno → Nat
   | .absent => 2
-  | .conflict _ => 116
-  | .preconditionRequired | .invalid => 22
+  | .io => 5
+  | .badHandle => 9
+  | .again => 11
+  | .notDirectory => 20
+  | .isDirectory => 21
+  | .invalid => 22
   | .tooLarge => 27
-  | .unavailable _ => 11
   | .readOnly => 30
+  | .notImplemented => 38
+  | .loop => 40
+  | .notSupported => 95
+  | .stale => 116
   | .quota => 122
-  | .notServed _ => 95
+
+/-- The errno's name. -/
+def Errno.name : Errno → String
+  | .absent => "ENOENT"
+  | .io => "EIO"
+  | .badHandle => "EBADF"
+  | .again => "EAGAIN"
+  | .notDirectory => "ENOTDIR"
+  | .isDirectory => "EISDIR"
+  | .invalid => "EINVAL"
+  | .tooLarge => "EFBIG"
+  | .readOnly => "EROFS"
+  | .notImplemented => "ENOSYS"
+  | .loop => "ELOOP"
+  | .notSupported => "EOPNOTSUPP"
+  | .stale => "ESTALE"
+  | .quota => "EDQUOT"
+
+/-- Different errnos have different numbers. -/
+theorem Errno.code_injective {a b : Errno} (same : a.code = b.code) : a = b := by
+  cases a <;> cases b <;> first | rfl | exact absurd same (by decide)
+
+/-- No errno has the number 0, which means success. -/
+theorem Errno.code_pos (errno : Errno) : 0 < errno.code := by
+  cases errno <;> decide
+
+/-- The errno a mount returns when a filesystem call meets this outcome, or
+`none` when the call succeeds. -/
+def Outcome.error : Outcome → Option Errno
+  | .ok | .created | .pending | .partialContent | .notModified | .redirect _ => none
+  | .absent => some .absent
+  | .conflict _ => some .stale
+  | .preconditionRequired | .invalid => some .invalid
+  | .tooLarge => some .tooLarge
+  | .unavailable _ => some .again
+  | .readOnly => some .readOnly
+  | .quota => some .quota
+  | .notServed _ => some .notSupported
+
+/-- The number a mount returns when a filesystem call meets this outcome; 0
+when the call succeeds. -/
+def Outcome.errno (outcome : Outcome) : Nat :=
+  match outcome.error with
+  | some errno => errno.code
+  | none => 0
 
 /-- Two outcomes have the same status exactly when they are the same kind
 of outcome. A client can dispatch on the status alone. -/
@@ -199,7 +295,7 @@ theorem body_none_iff (encodeRecord : Refs.Record → Bytes) (outcome : Outcome)
 
 /-- Exactly the successes give errno 0. -/
 theorem errno_zero_iff (outcome : Outcome) : outcome.errno = 0 ↔ outcome.success = true := by
-  cases outcome <;> simp [Outcome.errno, Outcome.success]
+  cases outcome <;> simp [Outcome.errno, Outcome.error, Errno.code, Outcome.success]
 
 /-! ## Refusal -/
 
@@ -233,6 +329,8 @@ theorem refused_as_absent (encodeRecord : Refs.Record → Bytes) :
 inductive Advice where
   /-- Nothing: the request was served. -/
   | done
+  /-- Ask `has` again before relying on what was uploaded. -/
+  | recheck
   /-- Fetch the bytes from this URL. -/
   | follow (location : Bytes)
   /-- Stop: the same request would get the same answer. -/
@@ -256,6 +354,7 @@ def Outcome.transient : Outcome → Bool
 ref PUT. -/
 def advice (refWrite : Bool) : Outcome → Advice
   | .ok | .created | .partialContent | .notModified => .done
+  | .pending => .recheck
   | .redirect location => .follow location
   | .conflict _ => .reread
   | .unavailable seconds => if refWrite then .reread else .retry seconds

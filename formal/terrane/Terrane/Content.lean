@@ -38,7 +38,15 @@ boundaries of chunks that are not fetched cannot be checked, and need not be:
 each fetched chunk is still verified against its id.
 
 The manifest's byte encoding belongs to the encoding module. This module
-takes it as a `Codec` and states what it needs of it as `Codec.Lawful`.
+takes it as a `Codec` and states what it needs of it as `Codec.Lawful`,
+relative to the manifests the encoding can hold (`fits`). No encoding holds
+every manifest: a real one writes sizes and lengths in 64 bits. A theorem
+that needs a file's manifest to be read back therefore asks that the
+manifest fits, and only when the file is large enough to have one. For the
+stored format that condition is "the file is shorter than 2^64 bytes"
+(`Format.Manifest.lawful`, `Format.Manifest.representable_of`). When `fits`
+is left out it is "every manifest", and the conditions are then discharged
+automatically.
 
 ## Theorems
 
@@ -47,6 +55,7 @@ takes it as a `Codec` and states what it needs of it as `Codec.Lawful`.
 * `read_store`: reading what was stored returns the bytes.
 * `read_inline`, `read_chunked`: what a successful read establishes.
 * `read_refuses`: a manifest that is not well-formed is refused.
+* `read_fits`: the manifest of a file that was read fits the encoding.
 * `read_canonical`: a reference that reads successfully is the one `store`
   gives the bytes read. No file has two references.
 * `store_ref_injective`: under `CollisionFree`, equal references mean equal
@@ -105,13 +114,16 @@ structure Codec where
   /-- Reads a manifest, refusing bytes the encoder would not produce. -/
   decode : Bytes → Option Manifest
 
-/-- What this module needs of the encoding: a manifest has exactly one
-encoding, and decoding accepts that encoding and nothing else. -/
-structure Codec.Lawful (codec : Codec) : Prop where
-  /-- An encoded manifest decodes to itself. -/
-  decode_encode : ∀ m, codec.decode (codec.encode m) = some m
+/-- What this module needs of the encoding, relative to the manifests it can
+hold (`fits`): a manifest that fits has exactly one encoding, and decoding
+accepts the encodings of manifests that fit and nothing else. -/
+structure Codec.Lawful (codec : Codec) (fits : Manifest → Prop := fun _ => True) : Prop where
+  /-- An encoded manifest that fits decodes to itself. -/
+  decode_encode : ∀ m, fits m → codec.decode (codec.encode m) = some m
   /-- Bytes that decode are the canonical encoding of what they decode to. -/
   encode_decode : ∀ bytes m, codec.decode bytes = some m → codec.encode m = bytes
+  /-- Whatever decodes fits. -/
+  decode_fits : ∀ bytes m, codec.decode bytes = some m → fits m
 
 /-- The entries' lengths sum to the chunks' total length. -/
 theorem sum_entry_lengths (hash : Hash) (chunks : List Bytes) :
@@ -277,10 +289,12 @@ theorem fetchChunks_of {hash : Hash} {fetch : Fetch} : ∀ {chunks : List Bytes}
       ih fun d member => held d (List.mem_cons_of_mem c member)]
 
 /-- Reading what was stored returns the bytes, from any source that holds the
-objects `store` wrote. -/
-theorem read_store (p : Profile) (hash : Hash) {codec : Codec} (lawful : codec.Lawful)
-    (bytes : Bytes) {fetch : Fetch}
-    (holds : ∀ o ∈ (store p hash codec bytes).2, fetch o.id = some o.body) :
+objects `store` wrote, when the file's manifest, if it has one, fits the
+encoding. -/
+theorem read_store (p : Profile) (hash : Hash) {codec : Codec} {fits : Manifest → Prop}
+    (lawful : codec.Lawful fits) (bytes : Bytes) {fetch : Fetch}
+    (holds : ∀ o ∈ (store p hash codec bytes).2, fetch o.id = some o.body)
+    (ok : p.min < bytes.length → fits (Manifest.of hash (chunk p bytes)) := by intros; trivial) :
     read p hash codec fetch (store p hash codec bytes).1 = some bytes := by
   unfold store at holds ⊢
   split
@@ -303,7 +317,7 @@ theorem read_store (p : Profile) (hash : Hash) {codec : Codec} (lawful : codec.L
       (.chunked (hash .manifest (codec.encode (Manifest.of hash (chunk p bytes))))) = some bytes
     simp only [read]
     rw [fetchVerified_of manifestHeld]
-    simp only [Option.bind_some, lawful.decode_encode]
+    simp only [Option.bind_some, lawful.decode_encode _ (ok (by omega))]
     rw [fetched]
     simp [wellFormed, chunk_flatten]
 
@@ -350,8 +364,8 @@ theorem read_refuses {p : Profile} {hash : Hash} {codec : Codec} {fetch : Fetch}
 /-- A reference that reads successfully is the reference `store` gives the
 bytes read. So a file has one reference: no source can make a second,
 differently shaped reference read as the same file. -/
-theorem read_canonical {p : Profile} {hash : Hash} {codec : Codec} (lawful : codec.Lawful)
-    {fetch : Fetch} {ref : ContentRef} {out : Bytes}
+theorem read_canonical {p : Profile} {hash : Hash} {codec : Codec} {fits : Manifest → Prop}
+    (lawful : codec.Lawful fits) {fetch : Fetch} {ref : ContentRef} {out : Bytes}
     (h : read p hash codec fetch ref = some out) : (store p hash codec out).1 = ref := by
   cases ref with
   | inline id =>
@@ -361,6 +375,20 @@ theorem read_canonical {p : Profile} {hash : Hash} {codec : Codec} (lawful : cod
     obtain ⟨body, hashed, decoded, large⟩ := read_chunked h
     have notSmall : ¬out.length ≤ p.min := by omega
     simp [store, notSmall, lawful.encode_decode body _ decoded, hashed]
+
+/-- The manifest of a file that was read fits the encoding. -/
+theorem read_fits {p : Profile} {hash : Hash} {codec : Codec} {fits : Manifest → Prop}
+    (lawful : codec.Lawful fits) {fetch : Fetch} {ref : ContentRef} {out : Bytes}
+    (h : read p hash codec fetch ref = some out) :
+    p.min < out.length → fits (Manifest.of hash (chunk p out)) := by
+  intro large
+  cases ref with
+  | inline id =>
+    have small := (read_inline h).2
+    omega
+  | chunked id =>
+    obtain ⟨body, _, decoded, _⟩ := read_chunked h
+    exact lawful.decode_fits body _ decoded
 
 /-- Mapping an injective function over two lists gives equal lists only for
 equal lists. -/
@@ -381,21 +409,26 @@ theorem map_injective {α β : Type} {f : α → β} (injective : ∀ a b, f a =
 
 /-- File identity is a function of content alone, and under `CollisionFree`
 it is injective: `store` is a function, so equal bytes give an equal
-reference, and an equal reference gives equal bytes. -/
-theorem store_ref_injective {p : Profile} {hash : Hash} {codec : Codec} (free : CollisionFree hash)
-    (lawful : codec.Lawful) {a b : Bytes}
-    (same : (store p hash codec a).1 = (store p hash codec b).1) : a = b := by
+reference, and an equal reference gives equal bytes, for files whose
+manifests fit the encoding. -/
+theorem store_ref_injective {p : Profile} {hash : Hash} {codec : Codec} {fits : Manifest → Prop}
+    (free : CollisionFree hash) (lawful : codec.Lawful fits) {a b : Bytes}
+    (same : (store p hash codec a).1 = (store p hash codec b).1)
+    (okA : p.min < a.length → fits (Manifest.of hash (chunk p a)) := by intros; trivial)
+    (okB : p.min < b.length → fits (Manifest.of hash (chunk p b)) := by intros; trivial) :
+    a = b := by
   unfold store at same
   split at same <;> split at same
   · simp only [ContentRef.inline.injEq] at same
     exact (free _ _ _ _ same).2
   · cases same
   · cases same
-  · simp only [ContentRef.chunked.injEq] at same
+  · rename_i largeA largeB
+    simp only [ContentRef.chunked.injEq] at same
     have encoded := (free _ _ _ _ same).2
     have manifests : Manifest.of hash (chunk p a) = Manifest.of hash (chunk p b) := by
-      have decoded := lawful.decode_encode (Manifest.of hash (chunk p a))
-      rw [encoded, lawful.decode_encode] at decoded
+      have decoded := lawful.decode_encode (Manifest.of hash (chunk p a)) (okA (by omega))
+      rw [encoded, lawful.decode_encode _ (okB (by omega))] at decoded
       exact (Option.some.inj decoded).symm
     have entries : (chunk p a).map (entry hash) = (chunk p b).map (entry hash) :=
       congrArg Manifest.chunks manifests
@@ -405,10 +438,12 @@ theorem store_ref_injective {p : Profile} {hash : Hash} {codec : Codec} (free : 
 
 /-- Reading a stored reference never returns wrong data. Whatever the source
 answers for any id, the read returns the stored bytes or nothing. -/
-theorem read_sound {p : Profile} {hash : Hash} {codec : Codec} (free : CollisionFree hash)
-    (lawful : codec.Lawful) {fetch : Fetch} {bytes out : Bytes}
-    (h : read p hash codec fetch (store p hash codec bytes).1 = some out) : out = bytes :=
-  store_ref_injective free lawful (read_canonical lawful h)
+theorem read_sound {p : Profile} {hash : Hash} {codec : Codec} {fits : Manifest → Prop}
+    (free : CollisionFree hash) (lawful : codec.Lawful fits) {fetch : Fetch} {bytes out : Bytes}
+    (h : read p hash codec fetch (store p hash codec bytes).1 = some out)
+    (ok : p.min < bytes.length → fits (Manifest.of hash (chunk p bytes)) := by intros; trivial) :
+    out = bytes :=
+  store_ref_injective free lawful (read_canonical lawful h) (read_fits lawful h) ok
 
 /-! ## Reading a range -/
 
@@ -564,9 +599,11 @@ theorem readRange_of_read {p : Profile} {hash : Hash} {codec : Codec} {fetch : F
 /-- A ranged read of a stored reference never returns wrong data. Whatever
 the source answers for any id, it returns the matching slice of the stored
 bytes or nothing. -/
-theorem readRange_sound {p : Profile} {hash : Hash} {codec : Codec} (free : CollisionFree hash)
-    (lawful : codec.Lawful) {fetch : Fetch} {bytes out : Bytes} {offset length : Nat}
-    (h : readRange p hash codec fetch (store p hash codec bytes).1 offset length = some out) :
+theorem readRange_sound {p : Profile} {hash : Hash} {codec : Codec} {fits : Manifest → Prop}
+    (free : CollisionFree hash) (lawful : codec.Lawful fits) {fetch : Fetch} {bytes out : Bytes}
+    {offset length : Nat}
+    (h : readRange p hash codec fetch (store p hash codec bytes).1 offset length = some out)
+    (ok : p.min < bytes.length → fits (Manifest.of hash (chunk p bytes)) := by intros; trivial) :
     out = slice offset length bytes := by
   unfold store at h
   split at h
@@ -579,7 +616,7 @@ theorem readRange_sound {p : Profile} {hash : Hash} {codec : Codec} (free : Coll
     simp only [readRange, Option.bind_eq_some_iff] at h
     obtain ⟨body, verified, m, decoded, spanned⟩ := h
     have encoded := (free _ _ _ _ (fetchVerified_some verified).2).2
-    rw [encoded, lawful.decode_encode] at decoded
+    rw [encoded, lawful.decode_encode _ (ok (by omega))] at decoded
     cases decoded
     split at spanned
     · have := readSpan_sound free spanned

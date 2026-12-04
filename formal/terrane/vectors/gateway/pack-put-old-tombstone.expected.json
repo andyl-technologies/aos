@@ -1,0 +1,7 @@
+{"status": 202,
+ "remembered": [{"timestamp": 1000, "nonce": "n-1"}],
+ "outcome": "pending",
+ "effects": [],
+ "detail": null,
+ "bytes": "",
+ "body": null}
