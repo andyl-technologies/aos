@@ -1,0 +1,26 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos ]
+install-name: '/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore'
+current-version: 1151.6.0
+compatibility-version: 1.2.0
+reexported-libraries:
+  - targets: [ x86_64-macos, arm64-macos ]
+    libraries:
+      - '/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation'
+      - '/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics'
+      - '/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo'
+      - '/System/Library/Frameworks/Metal.framework/Versions/A/Metal'
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols:
+      - '_OBJC_CLASS_$_CALayer'
+      - '_OBJC_CLASS_$_CAOpenGLLayer'
+      - '_OBJC_CLASS_$_CAMetalLayer'
+      - '_OBJC_CLASS_$_CATransaction'
+      - '_OBJC_METACLASS_$_CATransaction'
+      - '_OBJC_METACLASS_$_CALayer'
+      - '_OBJC_METACLASS_$_CAOpenGLLayer'
+      - '_OBJC_METACLASS_$_CAMetalLayer'
+      - _kCAGravityTopLeft
+...
