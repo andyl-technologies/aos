@@ -8037,6 +8037,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-cbor"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-conformance"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "terrane-cbor",
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "hex",
+ "sha2 0.10.9",
+ "terrane-cbor",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "text-size"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
