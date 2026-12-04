@@ -3,6 +3,10 @@
 # observations; it does not use the interactive harness or change VM networking.
 {
   source,
+  # Optional unpacked checkout of the same immutable tree so Nix content-addresses
+  # individual package files instead of pinning every derivation to the whole
+  # repository store path. Defaults to `source`.
+  evalSource ? source,
   runtimeSourceIdentity ? null,
   separateDatabase ? true,
   readRevisionFixture ? null,
@@ -10,10 +14,10 @@
   sharedBazelCacheDir ? null,
   sharedRustTargetDir ? null,
 }: let
-  aos = import source {
+  aos = import evalSource {
     inherit sharedBazelCacheDir sharedRustTargetDir;
   };
-  spec = import (source + "/tests/fleet/hub-hybrid.nix") {
+  spec = import (evalSource + "/tests/fleet/hub-hybrid.nix") {
     inherit (aos) lib pkgs;
     mkSystem = import ./_hub-fixture-system.nix {inherit (aos) mkSystem;};
     inherit runtimeSourceIdentity separateDatabase readRevisionFixture nativeBodyObservationTools;
@@ -29,7 +33,7 @@
         (aos.pkgs.mkDerivation arguments)
         // {controllerPhases = arguments.phases or [];};
     };
-  harness = import (source + "/lib/testing/fleet.nix") {
+  harness = import (evalSource + "/lib/testing/fleet.nix") {
     inherit (aos) lib;
     pkgs = observedPackages;
   };
