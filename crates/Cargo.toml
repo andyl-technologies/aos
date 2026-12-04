@@ -62,7 +62,6 @@ members = [
     "hub/aos-hub-api",
     "hub/aos-hub-client",
     "hub/aos-hub-console",
-    "hub/aos-hub-cutover",
     "hub/aos-hub-db",
     "hub/aos-hub-model",
     "hub/aos-hub-native",
@@ -319,7 +318,6 @@ aos-registry-authoring = { path = "registry/aos-registry-authoring" }
 aos-hub-model = { path = "hub/aos-hub-model" }
 aos-hub-db = { path = "hub/aos-hub-db" }
 aos-hub-client = { path = "hub/aos-hub-client" }
-aos-hub-cutover = { path = "hub/aos-hub-cutover" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
@@ -335,11 +333,3 @@ disallowed_types = "deny"
 expect_used = "deny"
 float_arithmetic = "deny"
 unwrap_used = "deny"
-
-# The topology-cutover E2E authenticates and bundles the actual `aos` test
-# executable. Full dependency debug information makes that binary hundreds of
-# MiB and unlike the release artifact operators deploy; tests keep assertions
-# and backtraces while omitting linked DWARF from the executable under test.
-[profile.test]
-debug = 0
-opt-level = "s"

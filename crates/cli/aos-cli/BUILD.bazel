@@ -51,7 +51,6 @@ rust_library(
         "//crates/core/aos-sshsig:aos_sshsig",
         "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-client:aos_hub_client",
-        "//crates/hub/aos-hub-cutover:aos_hub_cutover",
         "//crates/modules/aos-module-docs:aos_module_docs",
         "//crates/nix/aos-nix:aos_nix",
         "//crates/packages/aos-build-client:aos_build_client",

@@ -417,7 +417,6 @@
     // lib.optionalAttrs (!withTests) {
       tests = callPackage ./aos.nix {withTests = true;};
     };
-  bundleRecipeFixture = ../../../crates/cli/aos-cli/hub-topology-cutover/hub-topology-cutover-bundle-generation-v1.fixture.json;
   commonPostInstall = ''
         write_cli_wrapper() {
           name=$1
@@ -682,25 +681,6 @@
         remove-references-to \
           ${referenceRemovalArguments aprForbiddenRuntimeDeps} \
           "$apr/bin/.apr-unwrapped"
-
-        # Exercise the installed wrapper on native builds. The wrapper must
-        # exec .aos-unwrapped so current_exe() materializes exactly the bytes
-        # that the bundled verifier will later execute.
-        ${
-      if isCross
-      then ''
-        echo "deferring installed AOS wrapper execution until target qualification"
-      ''
-      else ''
-        wrapperMaterializerRoot="$NIX_BUILD_TOP/aos-cutover-wrapper-materializer"
-        cp ${bundleRecipeFixture} "$NIX_BUILD_TOP/bundle-recipe.json"
-        mkdir -p "$wrapperMaterializerRoot/bundle/bin"
-        $out/bin/aos hub topology cutover materialize-verifier \
-          --bundle "$wrapperMaterializerRoot/bundle" \
-          --bundle-recipe "$NIX_BUILD_TOP/bundle-recipe.json"
-        cmp $out/bin/.aos-unwrapped "$wrapperMaterializerRoot/bundle/bin/aos"
-      ''
-    }
   '';
   aosBazelPackage = mkAosBazelPackage {
     platformSupport = commonPlatformSupport;
