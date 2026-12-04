@@ -14,9 +14,12 @@ fn bundled_verifier() -> Arc<rustls::client::WebPkiServerVerifier> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-        .build()
-        .unwrap()
+    rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .build()
+    .unwrap()
 }
 
 fn certificate_chain(pem: &[u8]) -> Vec<CertificateDer<'static>> {

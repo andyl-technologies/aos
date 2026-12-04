@@ -13,13 +13,13 @@ use std::time::Instant;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 
-use aos_cli_ui::output::Printer;
 use aos_nar::info as narinfo;
 use aos_nix::NixCli;
 
 use crate::backend::CacheBackend;
 use crate::compress::streaming_compress;
 use crate::discover;
+use crate::progress::CacheReporter;
 
 /// Discovers, realises, and pushes the missing sources of a build.
 ///
@@ -46,7 +46,7 @@ use crate::discover;
 /// realised source fails.
 #[allow(clippy::too_many_arguments, clippy::disallowed_methods)]
 pub async fn run_prefetch(
-    printer: &Printer,
+    printer: &dyn CacheReporter,
     backend: &dyn CacheBackend,
     installables: &[String],
     file: Option<&str>,

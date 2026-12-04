@@ -1473,18 +1473,12 @@ where
 }
 
 fn atomic_write_bytes(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)
-        .context("creating temporary maintenance state document")?;
-    temporary
-        .as_file_mut()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    temporary.write_all(bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary
-        .persist(directory.join(name))
-        .map_err(|error| error.error)
-        .context("publishing maintenance state document")?;
-    File::open(directory)?.sync_all()?;
+    aos_fs::write_atomic(
+        &directory.join(name),
+        bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
+    )
+    .context("publishing maintenance state document")?;
     Ok(())
 }
 

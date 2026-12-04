@@ -22,15 +22,14 @@ rust_library(
         "//crates/artifacts/aos-nar:aos_nar",
         "//crates/nix/aos-nix:aos_nix",
         "//crates/packages/aos-build-api:aos_build_api",
+        "//crates/transfer/aos-transfer:aos_transfer",
         "@aos_crates//:anyhow",
         "@aos_crates//:buffa",
         "@aos_crates//:connectrpc",
         "@aos_crates//:http",
         "@aos_crates//:prost",
-        "@aos_crates//:rustls-native-certs",
         "@aos_crates//:tokio",
         "@aos_crates//:tokio-stream",
-        "@aos_crates//:webpki-roots",
     ],
 )
 

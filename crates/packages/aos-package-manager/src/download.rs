@@ -290,21 +290,28 @@ pub fn split_mirror_chain(chain: &[String]) -> (String, Vec<String>) {
 /// Whether an error is a cache *not-found* (a missing object) — the signal to
 /// fall through to the next cache rather than fail.
 ///
-/// Recognizes both transports: an HTTP 404 (the protocol layer formats these
-/// as `HTTP 404 for …`) and a `file://` miss (a [`std::io::Error`] of kind
-/// [`NotFound`](std::io::ErrorKind::NotFound) somewhere in the cause chain).
-/// Any other error — hash mismatch, transient network failure, a non-404
-/// status — is *not* a miss and must not trigger fallthrough.
+/// Recognizes typed transport misses across all supported protocols:
+/// - HTTP 404 via [`aos_transfer::protocol::http::HttpStatusError`] (or a
+///   [`reqwest::Error`] carrying status 404), and
+/// - `file://` misses via a [`std::io::Error`] of kind
+///   [`NotFound`](std::io::ErrorKind::NotFound) in the error chain.
+///
+/// Any other error — hash mismatch, transient network failure, auth failure, or
+/// a non-404 status — is *not* a miss and must not trigger fallthrough.
 fn is_not_found(err: &anyhow::Error) -> bool {
-    if err
-        .chain()
-        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-        .any(|io| io.kind() == std::io::ErrorKind::NotFound)
-    {
-        return true;
+    for cause in err.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::NotFound
+        {
+            return true;
+        }
+        if let Some(http) = cause.downcast_ref::<aos_transfer::protocol::http::HttpStatusError>()
+            && http.status == 404
+        {
+            return true;
+        }
     }
-    let message = format!("{err:#}");
-    message.contains("HTTP 404")
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -390,10 +397,9 @@ async fn fetch_narinfos_with_budget(
         buf[idx] = Some(resolved);
     }
 
-    Ok(buf
-        .into_iter()
-        .map(|o| o.expect("all slots filled"))
-        .collect())
+    buf.into_iter()
+        .map(|slot| slot.context("missing resolved download slot"))
+        .collect()
 }
 
 /// Fetch narinfos for the requested paths and all recursive NAR references.
@@ -1000,6 +1006,27 @@ pub async fn download_nars(
     parallel: u32,
     printer: &Printer,
 ) -> Result<Vec<DownloadResult>> {
+    let engine = Arc::new(default_engine());
+    download_nars_with_engine(engine, resolved, cache_dir, parallel, printer).await
+}
+
+/// Download multiple NARs in parallel using a caller-owned [`TransferEngine`].
+///
+/// Sharing a single [`TransferEngine`] across narinfo fetches and NAR downloads
+/// reuses pooled TLS/HTTP connections and consistent retry/bandwidth state.
+///
+/// # Errors
+///
+/// Returns an error if the cache directory cannot be created, any download
+/// fails (network error, hash mismatch, missing body, write failure), or a
+/// download task panics.
+pub async fn download_nars_with_engine(
+    engine: Arc<TransferEngine>,
+    resolved: &[ResolvedDownload],
+    cache_dir: &Path,
+    parallel: u32,
+    printer: &Printer,
+) -> Result<Vec<DownloadResult>> {
     if resolved.is_empty() {
         return Ok(Vec::new());
     }
@@ -1015,7 +1042,6 @@ pub async fn download_nars(
     ));
 
     let semaphore = Arc::new(Semaphore::new(parallel as usize));
-    let engine = Arc::new(default_engine());
     let mut handles = Vec::with_capacity(resolved.len());
 
     for r in resolved {
@@ -1789,7 +1815,12 @@ mod tests {
 
     #[test]
     fn is_not_found_recognizes_404_and_file_miss() {
-        let http = anyhow::anyhow!("downloading x: HTTP 404 for http://c/a.narinfo: not found");
+        let http = anyhow::Error::new(aos_transfer::protocol::http::HttpStatusError {
+            status: 404,
+            url: "http://c/a.narinfo".to_string(),
+            body: "not found".to_string(),
+        })
+        .context("downloading x");
         assert!(is_not_found(&http));
         let io = anyhow::Error::new(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -1798,7 +1829,13 @@ mod tests {
         assert!(is_not_found(&io));
         let other = anyhow::anyhow!("hash mismatch for http://c/a.nar");
         assert!(!is_not_found(&other));
-        let http_500 = anyhow::anyhow!("HTTP 500 for http://c/a.narinfo");
+        let untyped_404_text = anyhow::anyhow!("upstream message mentioned HTTP 404 in payload");
+        assert!(!is_not_found(&untyped_404_text));
+        let http_500 = anyhow::Error::new(aos_transfer::protocol::http::HttpStatusError {
+            status: 500,
+            url: "http://c/a.narinfo".to_string(),
+            body: "internal error".to_string(),
+        });
         assert!(!is_not_found(&http_500));
     }
 

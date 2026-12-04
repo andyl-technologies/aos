@@ -58,6 +58,20 @@ pub struct EvictionCandidate {
     pub unique_paths: Vec<String>,
 }
 
+/// Finds TTL-expired roots in a view without modifying disk.
+///
+/// Scans GC root symlinks and metadata files (in both `bin/` and `src/`)
+/// and returns the list of hashes whose metadata `expires_at` has passed.
+/// Roots without metadata or without an `expires_at` field are never reported.
+///
+/// # Errors
+///
+/// Returns an error if the system clock is before the Unix epoch, or if a
+/// root directory or metadata file cannot be read or parsed.
+pub fn find_expired_ttl_roots(views: &ViewManager, view: &str) -> Result<Vec<String>> {
+    collect_ttl_roots(views, view, true)
+}
+
 /// Runs TTL-based expiry for a view.
 ///
 /// Removes GC root symlinks and metadata files (in both `bin/` and `src/`)
@@ -70,6 +84,10 @@ pub struct EvictionCandidate {
 /// Returns an error if the system clock is before the Unix epoch, or if a
 /// root directory or metadata file cannot be read or parsed.
 pub fn expire_ttl_roots(views: &ViewManager, view: &str) -> Result<Vec<String>> {
+    collect_ttl_roots(views, view, false)
+}
+
+fn collect_ttl_roots(views: &ViewManager, view: &str, dry_run: bool) -> Result<Vec<String>> {
     let mut expired = Vec::new();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -108,10 +126,12 @@ pub fn expire_ttl_roots(views: &ViewManager, view: &str) -> Result<Vec<String>> 
 
             if let Some(expires_at) = meta.get("expires_at").and_then(|v| v.as_i64()) {
                 if expires_at > 0 && expires_at < now {
-                    // Expired — remove symlink and metadata
-                    let _ = fs::remove_file(entry.path());
-                    let _ = fs::remove_file(&meta_path);
-                    tracing::info!(view = %view, ns = %ns, hash = %hash, "path expired by TTL");
+                    if !dry_run {
+                        // Expired — remove symlink and metadata
+                        let _ = fs::remove_file(entry.path());
+                        let _ = fs::remove_file(&meta_path);
+                        tracing::info!(view = %view, ns = %ns, hash = %hash, "path expired by TTL");
+                    }
                     expired.push(hash);
                 }
             }
@@ -500,4 +520,181 @@ pub fn evict_until_budget(
     }
 
     Ok(evicted)
+}
+
+/// Outcome of bulk-removing all GC roots from a view.
+#[derive(Debug, Clone, Default)]
+pub struct RemoveAllRootsOutcome {
+    /// Number of roots whose symlink (and optional metadata) were removed.
+    pub removed: usize,
+    /// Number of roots for which removal encountered an I/O error.
+    pub failed: usize,
+    /// Human-readable warnings describing each removal failure.
+    pub warnings: Vec<String>,
+}
+
+/// Removes every GC root symlink and optional metadata file in `roots`.
+///
+/// Missing metadata files (`ErrorKind::NotFound`) are not treated as failures
+/// because roots may legitimately exist without a sidecar metadata file.
+pub fn remove_all_roots(
+    views: &ViewManager,
+    view: &str,
+    roots: &[RootInfo],
+) -> RemoveAllRootsOutcome {
+    let mut outcome = RemoveAllRootsOutcome::default();
+
+    for root_info in roots {
+        let link = views
+            .root()
+            .join("gcroots")
+            .join(view)
+            .join("bin")
+            .join(&root_info.hash);
+        let meta = views
+            .root()
+            .join("meta")
+            .join(view)
+            .join("bin")
+            .join(format!("{}.json", root_info.hash));
+
+        let mut root_failed = false;
+        if let Err(e) = fs::remove_file(&link) {
+            outcome
+                .warnings
+                .push(format!("failed to remove gc root {}: {e}", link.display()));
+            root_failed = true;
+        }
+        if let Err(e) = fs::remove_file(&meta)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            outcome.warnings.push(format!(
+                "failed to remove gc metadata {}: {e}",
+                meta.display()
+            ));
+            root_failed = true;
+        }
+
+        if root_failed {
+            outcome.failed += 1;
+        } else {
+            outcome.removed += 1;
+        }
+    }
+
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ViewConfig;
+
+    fn make_view_manager(root: &std::path::Path, view: &str) -> ViewManager {
+        ViewManager::new(
+            root.to_path_buf(),
+            vec![ViewConfig {
+                name: view.to_string(),
+                ttl: None,
+                source_ttl: None,
+                source_mirror: true,
+                anonymous_read: false,
+                max_concurrent_builds: 4,
+                max_store_size: None,
+                max_paths: None,
+            }],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn find_expired_ttl_roots_does_not_delete_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let views = make_view_manager(dir.path(), "prod");
+        std::fs::create_dir_all(dir.path().join("gcroots/prod/bin")).unwrap();
+        std::fs::create_dir_all(dir.path().join("meta/prod/bin")).unwrap();
+        let hash: aos_nix::StoreHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
+        let target = store.join(format!("{hash}-demo"));
+        std::fs::write(&target, b"payload").unwrap();
+        let store_path = target.to_str().unwrap();
+
+        views
+            .create_gc_root("prod", "bin", &hash, store_path)
+            .unwrap();
+        views
+            .write_metadata(
+                "prod",
+                "bin",
+                &hash,
+                &serde_json::json!({
+                    "store_path": store_path,
+                    "expires_at": 1,
+                }),
+            )
+            .unwrap();
+
+        let link = dir.path().join("gcroots/prod/bin").join(hash.as_str());
+        let meta = dir
+            .path()
+            .join("meta/prod/bin")
+            .join(format!("{}.json", hash.as_str()));
+
+        let dry = find_expired_ttl_roots(&views, "prod").unwrap();
+        assert_eq!(dry, vec![hash.as_str().to_string()]);
+        assert!(link.symlink_metadata().is_ok());
+        assert!(meta.exists());
+
+        let expired = expire_ttl_roots(&views, "prod").unwrap();
+        assert_eq!(expired, vec![hash.as_str().to_string()]);
+        assert!(link.symlink_metadata().is_err());
+        assert!(!meta.exists());
+    }
+
+    #[test]
+    fn remove_all_roots_counts_removed_and_failed_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(dir.path().join("gcroots/prod/bin")).unwrap();
+        let views = make_view_manager(dir.path(), "prod");
+
+        let hash_ok: aos_nix::StoreHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse().unwrap();
+        let hash_missing = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let target_ok = store.join(format!("{hash_ok}-ok"));
+        std::fs::write(&target_ok, b"payload").unwrap();
+        views
+            .create_gc_root("prod", "bin", &hash_ok, target_ok.to_str().unwrap())
+            .unwrap();
+
+        let roots = vec![
+            RootInfo {
+                hash: hash_ok.as_str().to_string(),
+                store_path: target_ok.to_string_lossy().into_owned(),
+                last_accessed: 0,
+                access_count: 0,
+                is_root: true,
+            },
+            RootInfo {
+                hash: hash_missing.to_string(),
+                store_path: format!("/nix/store/{hash_missing}-missing"),
+                last_accessed: 0,
+                access_count: 0,
+                is_root: true,
+            },
+        ];
+
+        let outcome = remove_all_roots(&views, "prod", &roots);
+        assert_eq!(outcome.removed, 1);
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.warnings.len(), 1);
+        assert!(
+            dir.path()
+                .join("gcroots/prod/bin")
+                .join(hash_ok.as_str())
+                .symlink_metadata()
+                .is_err()
+        );
+    }
 }

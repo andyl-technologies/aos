@@ -24,14 +24,19 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use aos_nix::{StoreHash, aos_nix_env};
+use tempfile::NamedTempFile;
 
 use crate::config::ViewConfig;
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Manages views and their GC root directories.
 ///
@@ -164,16 +169,27 @@ impl ViewManager {
     ) -> Result<()> {
         let link_dir = self.root.join("gcroots").join(view).join(ns);
         let link = link_dir.join(hash.as_str());
-        let tmp = link_dir.join(format!(".{hash}.tmp"));
         let store_path = self.canonical_store_target(hash, Path::new(store_path))?;
 
-        // Remove stale temp symlink if it exists.
-        let _ = fs::remove_file(&tmp);
+        let pid = std::process::id();
+        let tmp = loop {
+            let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = link_dir.join(format!(".{hash}.{pid}.{seq}.tmp"));
+            match unix::fs::symlink(&store_path, &candidate) {
+                Ok(()) => break candidate,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("creating symlink {}", candidate.display()));
+                }
+            }
+        };
 
-        unix::fs::symlink(&store_path, &tmp)
-            .with_context(|| format!("creating symlink {}", tmp.display()))?;
-        fs::rename(&tmp, &link)
-            .with_context(|| format!("renaming {} -> {}", tmp.display(), link.display()))?;
+        if let Err(err) = fs::rename(&tmp, &link) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("renaming {} -> {}", tmp.display(), link.display()));
+        }
 
         tracing::debug!(view = %view, ns = %ns, hash = %hash, store_path = %store_path.display(), "GC root created");
         Ok(())
@@ -195,12 +211,18 @@ impl ViewManager {
     ) -> Result<()> {
         let meta_dir = self.root.join("meta").join(view).join(ns);
         let path = meta_dir.join(format!("{hash}.json"));
-        let tmp = meta_dir.join(format!(".{hash}.json.tmp"));
 
         let data = serde_json::to_string_pretty(meta).context("serializing metadata")?;
-        fs::write(&tmp, &data).with_context(|| format!("writing {}", tmp.display()))?;
-        fs::rename(&tmp, &path)
-            .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
+        let mut tmp = NamedTempFile::new_in(&meta_dir)
+            .with_context(|| format!("creating temporary metadata file in {}", meta_dir.display()))?;
+        tmp.write_all(data.as_bytes())
+            .with_context(|| format!("writing temporary metadata for {}", path.display()))?;
+        tmp.as_file()
+            .sync_data()
+            .with_context(|| format!("syncing temporary metadata for {}", path.display()))?;
+        tmp.persist(&path)
+            .map_err(|err| err.error)
+            .with_context(|| format!("persisting metadata {}", path.display()))?;
 
         Ok(())
     }

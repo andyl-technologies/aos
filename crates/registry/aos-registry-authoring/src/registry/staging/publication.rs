@@ -333,7 +333,7 @@ impl LocalStageStore {
     fn reconcile_release(&self, candidate: &StageRevision) -> Result<()> {
         let repository = git2::Repository::open(&self.registry)?;
         let odb = repository.odb()?;
-        let git_dir = aos_registry_client::registry::objectstore::repo_git_dir(&self.registry)?;
+        let git_dir = crate::registry::objectstore::repo_git_dir(&self.registry)?;
 
         let import_loose = |path: &str, bytes: &[u8]| -> Result<()> {
             let hex = path.trim_start_matches("objects/").replace('/', "");

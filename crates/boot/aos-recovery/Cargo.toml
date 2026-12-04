@@ -15,3 +15,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "aos-recovery"
 path = "src/main.rs"
+
+[lints]
+workspace = true

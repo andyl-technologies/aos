@@ -9,7 +9,7 @@
   harnessLintCommonRust = builtins.readFile ../../crates/crucible/crucible-test-support/tests/support/harness_lint/common.rs;
   harnessLintScanRust = builtins.readFile ../../crates/crucible/crucible-test-support/tests/support/harness_lint/scan.rs;
   phase1HarnessLint = builtins.readFile ./phase1-harness-lint.nix;
-  rootDefault = builtins.readFile ../../default.nix;
+  rootDefault = builtins.readFile ./_fleet-checks.nix;
   defaultChecks = builtins.readFile ./default.nix;
   gateCiWiring = builtins.readFile ./phase7-crucible-gate-ci-wiring.nix;
 

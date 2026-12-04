@@ -72,6 +72,10 @@ fi
 derivations=()
 installables=()
 for system in "${selected_systems[@]}"; do
+  if [[ ! $system =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "toolchain-cache-check: invalid system identifier '$system'" >&2
+    exit 2
+  fi
   variable="toolchains_${system//-/_}"
   if [ -z "${!variable+set}" ]; then
     echo "toolchain-cache-check: no toolchain set for $system (available: $toolchain_systems)" >&2

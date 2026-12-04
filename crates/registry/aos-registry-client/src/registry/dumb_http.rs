@@ -142,7 +142,7 @@ pub async fn fetch_with_verified_graph(
     progress: Option<&TransferProgress>,
     verified: &mut repo::VerifiedObjectGraph,
 ) -> Result<()> {
-    let client = reqwest::Client::new();
+    let client = aos_transfer::http_client::default_client()?;
     fetch_with_optional_head(
         repo_dir, base_url, refspecs, progress, verified, &client, false,
     )
@@ -221,11 +221,11 @@ pub async fn fetch_with_optional_head(
             }
             // A new pack can change how even existing OIDs are reconstructed.
             verified.invalidate();
-            let mut indexed = Ok(());
+            let mut any_pack_indexed = false;
             for name in new_packs {
                 let pack = fetch_pack(&reader, base_url, &name, progress, &budget).await?;
                 let repo_path = repo_dir.to_path_buf();
-                indexed = tokio::task::spawn_blocking(move || {
+                let indexed = tokio::task::spawn_blocking(move || {
                     repo::index_packs_blocking(&repo_path, std::slice::from_ref(&pack))
                 })
                 .await
@@ -233,8 +233,9 @@ pub async fn fetch_with_optional_head(
                 if indexed.is_err() {
                     break;
                 }
+                any_pack_indexed = true;
             }
-            if indexed.is_ok() {
+            if any_pack_indexed {
                 missing = verified.missing_objects(&target_oids).await?;
             }
         }

@@ -260,7 +260,7 @@ impl TransferEngine {
                         }
 
                         // Hash verification on body if available.
-                        if let (Some(ref spec), Some(ref body)) = (&hash_spec, &result.body) {
+                        if let (Some(spec), Some(body)) = (&hash_spec, &result.body) {
                             let mut hasher =
                                 StreamingHasher::with_expected(spec.algorithm, &spec.expected);
                             hasher.update(body);
@@ -536,12 +536,12 @@ impl TransferEngine {
 
                         if is_401 {
                             if let Some(ref host_str) = extract_host(&url) {
-                                let http_client = reqwest::Client::new();
-                                if self
-                                    .auth
-                                    .refresh_token(host_str, &http_client)
-                                    .await
-                                    .unwrap_or(false)
+                                if let Ok(http_client) = crate::http_client::default_client()
+                                    && self
+                                        .auth
+                                        .refresh_token(host_str, &http_client)
+                                        .await
+                                        .unwrap_or(false)
                                 {
                                     tracing::info!("refreshed auth token for {host_str}, retrying");
                                     token_refreshed = true;
@@ -600,7 +600,7 @@ impl TransferEngine {
         }
 
         // Hash verification on body if available.
-        if let (Some(ref spec), Some(ref body)) = (&request.hash, &result.body) {
+        if let (Some(spec), Some(body)) = (&request.hash, &result.body) {
             let mut hasher = StreamingHasher::with_expected(spec.algorithm, &spec.expected);
             hasher.update(body);
             let hash_result = hasher.finalize();

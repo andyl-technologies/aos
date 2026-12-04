@@ -1,0 +1,68 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-hub-cutover",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Offline generation and verification of authenticated Hub topology-cutover bundles",
+)
+
+rust_library(
+    name = "aos_hub_cutover",
+    crate_name = "aos_hub_cutover",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/cli/aos-cli-ui:aos_cli_ui",
+        "//crates/release/aos-release-format:aos_release_format",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:clap",
+        "@aos_crates//:ed25519-dalek",
+        "@aos_crates//:libc",
+        "@aos_crates//:regex",
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+    ],
+)
+
+rust_binary(
+    name = "aos-hub-cutover-verify",
+    srcs = ["src/bin/aos-hub-cutover-verify.rs"],
+    crate_root = "src/bin/aos-hub-cutover-verify.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_hub_cutover",
+        "//crates/cli/aos-cli-ui:aos_cli_ui",
+        "@aos_crates//:clap",
+    ],
+)
+
+rust_test(
+    name = "aos_hub_cutover_test",
+    crate = ":aos_hub_cutover",
+    deps = [
+        "@aos_crates//:tempfile",
+    ],
+)
+
+aos_package(
+    name = "package",
+    artifacts = {
+        ":aos-hub-cutover-verify": "bin/aos-hub-cutover-verify",
+    },
+    executables = ["bin/aos-hub-cutover-verify"],
+    package = PACKAGE,
+)

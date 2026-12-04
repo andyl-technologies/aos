@@ -21,6 +21,7 @@ rust_library(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [
         "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/core/aos-fs:aos_fs_sqlite",
         "//crates/nix/aos-nix:aos_nix",
         "//crates/packages/aos-build-api:aos_build_api",
         "@aos_crates//:anyhow",
@@ -28,7 +29,6 @@ rust_library(
         "@aos_crates//:base64",
         "@aos_crates//:buffa",
         "@aos_crates//:connectrpc",
-        "@aos_crates//:console",
         "@aos_crates//:ed25519-dalek",
         "@aos_crates//:futures",
         "@aos_crates//:futures-util",
@@ -36,7 +36,6 @@ rust_library(
         "@aos_crates//:hex",
         "@aos_crates//:humantime",
         "@aos_crates//:humantime-serde",
-        "@aos_crates//:indicatif",
         "@aos_crates//:jsonwebtoken",
         "@aos_crates//:libc",
         "@aos_crates//:prost",

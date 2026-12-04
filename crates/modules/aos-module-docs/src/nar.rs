@@ -14,9 +14,9 @@
 //! nix-archive-1 ( type symlink target /nix/store/.../input.json )
 //! ```
 
-use crate::{DocumentationError, MAX_DOCUMENT_BYTES, Result};
+use aos_nar::wire::{NAR_MAGIC, SliceDecoder};
 
-const NAR_MAGIC: &[u8] = b"nix-archive-1";
+use crate::{DocumentationError, MAX_DOCUMENT_BYTES, Result};
 
 const MAX_SYMLINK_TARGET_BYTES: usize = 4096;
 
@@ -52,7 +52,7 @@ pub fn decode_document_root_nar(input: &[u8]) -> Result<NarRoot<'_>> {
         )));
     }
 
-    let mut decoder = Decoder { input, offset: 0 };
+    let mut decoder = Decoder::new(input);
     decoder.expect_string(NAR_MAGIC, "archive magic")?;
     decoder.expect_string(b"(", "root open")?;
     decoder.expect_string(b"type", "root type key")?;
@@ -98,7 +98,7 @@ pub fn decode_document_root_nar(input: &[u8]) -> Result<NarRoot<'_>> {
         }
     };
     decoder.expect_string(b")", "root close")?;
-    if decoder.offset != input.len() {
+    if !decoder.is_empty() {
         return Err(DocumentationError::Invalid(
             "documentation NAR has trailing data".into(),
         ));
@@ -162,7 +162,7 @@ pub fn decode_native_artifact_nar<'a>(input: &'a [u8], member: &str) -> Result<&
             "native documentation NAR exceeds its limit".into(),
         ));
     }
-    let mut decoder = Decoder { input, offset: 0 };
+    let mut decoder = Decoder::new(input);
     decoder.expect_string(NAR_MAGIC, "archive magic")?;
     decoder.expect_string(b"(", "root open")?;
     decoder.expect_string(b"type", "root type key")?;
@@ -212,7 +212,7 @@ pub fn decode_native_artifact_nar<'a>(input: &'a [u8], member: &str) -> Result<&
         }
         decoder.expect_string(b")", "entry close")?;
     }
-    if decoder.offset != input.len() {
+    if !decoder.is_empty() {
         return Err(DocumentationError::Invalid(
             "native documentation NAR has trailing data".into(),
         ));
@@ -220,12 +220,17 @@ pub fn decode_native_artifact_nar<'a>(input: &'a [u8], member: &str) -> Result<&
     document.ok_or_else(|| DocumentationError::Invalid(format!("native artifact has no {member}")))
 }
 
-struct Decoder<'a> {
-    input: &'a [u8],
-    offset: usize,
-}
+struct Decoder<'a>(SliceDecoder<'a>);
 
 impl<'a> Decoder<'a> {
+    const fn new(input: &'a [u8]) -> Self {
+        Self(SliceDecoder::new(input))
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn regular_contents(&mut self, limit: usize) -> Result<&'a [u8]> {
         self.expect_string(b"(", "file open")?;
         self.expect_string(b"type", "file type key")?;
@@ -242,48 +247,15 @@ impl<'a> Decoder<'a> {
     }
 
     fn string(&mut self, label: &str) -> Result<&'a [u8]> {
-        let end_len = self.offset.checked_add(8).ok_or_else(|| {
-            DocumentationError::Invalid(format!("{label} length offset overflow"))
-        })?;
-        let encoded_len = self.input.get(self.offset..end_len).ok_or_else(|| {
-            DocumentationError::Invalid(format!("documentation NAR is truncated at {label}"))
-        })?;
-        let length = u64::from_le_bytes(encoded_len.try_into().map_err(|_| {
-            DocumentationError::Invalid(format!("invalid {label} length encoding"))
-        })?);
-        let length = usize::try_from(length).map_err(|_| {
-            DocumentationError::Invalid(format!("{label} length exceeds this runtime"))
-        })?;
-        let start = end_len;
-        let end = start.checked_add(length).ok_or_else(|| {
-            DocumentationError::Invalid(format!("{label} content length overflow"))
-        })?;
-        let padded_end = end
-            .checked_add(7)
-            .map(|value| value & !7)
-            .ok_or_else(|| DocumentationError::Invalid(format!("{label} padding overflow")))?;
-        let value = self.input.get(start..end).ok_or_else(|| {
-            DocumentationError::Invalid(format!("documentation NAR is truncated at {label}"))
-        })?;
-        let padding = self.input.get(end..padded_end).ok_or_else(|| {
-            DocumentationError::Invalid(format!("documentation NAR is truncated after {label}"))
-        })?;
-        if padding.iter().any(|byte| *byte != 0) {
-            return Err(DocumentationError::Invalid(format!(
-                "documentation NAR has non-zero padding after {label}"
-            )));
-        }
-        self.offset = padded_end;
-        Ok(value)
+        self.0
+            .read_string(label)
+            .map_err(|error| DocumentationError::Invalid(error.to_string()))
     }
 
     fn expect_string(&mut self, expected: &[u8], label: &str) -> Result<()> {
-        if self.string(label)? != expected {
-            return Err(DocumentationError::Invalid(format!(
-                "documentation NAR has invalid {label}"
-            )));
-        }
-        Ok(())
+        self.0
+            .expect_string(expected, label)
+            .map_err(|error| DocumentationError::Invalid(error.to_string()))
     }
 }
 

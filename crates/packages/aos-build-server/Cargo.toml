@@ -5,6 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+aos-fs = { workspace = true, features = ["sqlite"] }
 aos-nar.workspace = true
 aos-nix.workspace = true
 aos-build-api = { workspace = true }
@@ -31,8 +32,6 @@ toml = { workspace = true }
 tokio-util = { workspace = true }
 regex = { workspace = true }
 glob = { workspace = true }
-indicatif = { workspace = true }
-console = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
 tracing = { workspace = true }
@@ -51,3 +50,9 @@ rcgen = { workspace = true }
 aos-build-client = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

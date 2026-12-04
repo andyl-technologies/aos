@@ -23,7 +23,8 @@ use sha2::{Digest as _, Sha256};
 use crate::reference::PlatformSelector;
 
 const LAYOUT_VERSION: &str = "1.0.0";
-const MAX_INDEX_DEPTH: usize = 8;
+pub(crate) const OCI_LAYOUT_MARKER: &[u8] = br#"{"imageLayoutVersion":"1.0.0"}"#;
+pub(crate) const MAX_INDEX_DEPTH: usize = 8;
 
 struct SecureLayout {
     root: File,
@@ -308,7 +309,7 @@ fn collect_manifests(
     Ok(results)
 }
 
-fn selector_platform(selector: &PlatformSelector) -> Platform {
+pub(crate) fn selector_platform(selector: &PlatformSelector) -> Platform {
     Platform {
         architecture: selector.architecture.clone(),
         os: selector.os.clone(),
@@ -360,12 +361,17 @@ fn read_root_json(layout: &SecureLayout, name: &str, label: &str) -> Result<Vec<
 
 fn read_limited_file(file: &mut File, label: &str, limit: usize) -> Result<Vec<u8>> {
     let metadata = file.metadata()?;
+    let limit_u64 = u64::try_from(limit).context("file limit conversion")?;
     ensure!(
-        metadata.len() <= u64::try_from(limit).context("file limit conversion")?,
+        metadata.len() <= limit_u64,
         "{label} exceeds the {limit}-byte limit"
     );
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.read_to_end(&mut bytes)
+    let read_cap = limit_u64
+        .checked_add(1)
+        .context("file limit overflow")?;
+    file.take(read_cap)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("reading {label}"))?;
     ensure!(bytes.len() <= limit, "{label} changed or exceeds its limit");
     Ok(bytes)
@@ -474,6 +480,52 @@ pub(crate) fn open_verified_blob(root: &Path, descriptor: &Descriptor) -> Result
     verify_file_descriptor(&mut file, descriptor)?;
     file.seek(SeekFrom::Start(0))?;
     Ok(file)
+}
+
+/// Copies one descriptor blob into a newly created destination file while
+/// verifying its exact byte length and SHA-256 digest in a single streaming pass.
+pub(crate) fn copy_verified_blob(
+    root: &Path,
+    descriptor: &Descriptor,
+    destination_path: &Path,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    let layout = SecureLayout::open(root)?;
+    let mut source = layout.open_blob(&descriptor.digest)?;
+    let mut destination = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination_path)
+        .with_context(|| format!("creating OCI blob {}", destination_path.display()))?;
+
+    let mut hasher = Sha256::new();
+    let mut copied = 0_u64;
+    let mut buffer = [0_u8; 128 * 1024];
+    loop {
+        let count = source.read(&mut buffer).context("reading OCI blob")?;
+        if count == 0 {
+            break;
+        }
+        let chunk = &buffer[..count];
+        hasher.update(chunk);
+        destination
+            .write_all(chunk)
+            .with_context(|| format!("writing OCI blob {}", destination_path.display()))?;
+        copied = copied
+            .checked_add(u64::try_from(count).context("blob copy size conversion")?)
+            .context("OCI blob copy size overflow")?;
+    }
+
+    ensure!(copied == descriptor.size, "OCI blob changed while copying");
+    let actual = Sha256Digest::parse(&format!("sha256:{}", hex::encode(hasher.finalize())))?;
+    ensure!(
+        actual == descriptor.digest,
+        "OCI blob digest mismatch while copying: expected {}, got {actual}",
+        descriptor.digest
+    );
+    destination.sync_all()?;
+    Ok(())
 }
 
 /// Reads one bounded descriptor blob after exact verification.

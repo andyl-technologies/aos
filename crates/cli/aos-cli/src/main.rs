@@ -6,7 +6,7 @@
 //! The clap definitions live in `cli` and the implementations in
 //! `commands`, one module per subcommand:
 //!
-//! - **Nix workflows** (need a `NixRunner`): `build`, `system`, `show`,
+//! - **Nix workflows** (need a `NixRunner`): `build`, `show`,
 //!   `graph`, `lint`, `test`, `repl`, `gc`, `why-depends`, `describe`,
 //!   `prefetch`, `fmt`, and `doc` (implemented in the `aos-nix-docs` crate).
 //! - **Server-side**: `serve` (the HTTP binary cache server, implemented

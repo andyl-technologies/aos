@@ -93,17 +93,41 @@ pub fn generate_self_signed(
 
     std::fs::write(cert_path, cert.pem())
         .with_context(|| format!("writing certificate to {}", cert_path.display()))?;
-    std::fs::write(key_path, key_pair.serialize_pem())
-        .with_context(|| format!("writing private key to {}", key_path.display()))?;
-
-    // Restrict key file permissions (best-effort on non-Unix).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
-    }
+    write_private_key_file(key_path, key_pair.serialize_pem().as_bytes())?;
 
     acceptor_from_pem(cert_path, key_path)
+}
+
+/// Creates or overwrites `key_path` with `0600` permissions on Unix and
+/// propagates any permission-enforcement error.
+fn write_private_key_file(key_path: &Path, pem_bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+
+    let mut file = options
+        .open(key_path)
+        .with_context(|| format!("opening private key file {}", key_path.display()))?;
+    file.write_all(pem_bytes)
+        .with_context(|| format!("writing private key to {}", key_path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("syncing private key {}", key_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600)).with_context(
+            || format!("setting 0600 permissions on private key {}", key_path.display()),
+        )?;
+    }
+
+    Ok(())
 }
 
 /// Loads an existing cert/key pair, or generates a self-signed one.

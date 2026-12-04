@@ -20,6 +20,7 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = [
+        "//crates/artifacts/aos-nar:aos_nar",
         "//crates/core/aos-core:aos_core",
         "//crates/modules/aos-module-format:aos_module_format",
     ] + aos_crates_deps([

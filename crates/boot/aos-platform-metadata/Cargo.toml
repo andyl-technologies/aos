@@ -8,6 +8,7 @@ description = "Platform facts acquisition, configuration authorization, and firs
 [dependencies]
 aos-nix.workspace = true
 aos-core.workspace = true
+aos-sshsig.workspace = true
 aos-module-format = { workspace = true }
 aos-activation.workspace = true
 aos-transfer = { workspace = true, features = ["transfer"] }
@@ -22,10 +23,12 @@ rustix = { workspace = true, features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-ssh-key = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
 
 [[bin]]
 name = "aos-metadata-acquisition-provider"
@@ -34,3 +37,9 @@ path = "src/bin/aos-metadata-acquisition-provider.rs"
 [[bin]]
 name = "aos-metadata-policy-provider"
 path = "src/bin/aos-metadata-policy-provider.rs"
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

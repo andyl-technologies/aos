@@ -12,7 +12,8 @@ base64.workspace = true
 ssh-key.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
-aos-registry-client.workspace = true
+aos-core = { workspace = true }
+aos-registry-client = { workspace = true, features = ["signing"] }
 aos-deployment-format.workspace = true
 aos-deployment.workspace = true
 aos-nar.workspace = true
@@ -49,3 +50,9 @@ rustix = { workspace = true, features = ["event", "net", "process"] }
 [dev-dependencies]
 aos-registry-client = { workspace = true, features = ["test-support"] }
 crc32fast = { workspace = true }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

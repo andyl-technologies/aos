@@ -16,3 +16,9 @@ tokio = { workspace = true }
 regex = { workspace = true }
 glob = { workspace = true }
 ignore = { workspace = true }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

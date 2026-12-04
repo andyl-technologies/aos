@@ -16,11 +16,13 @@ PACKAGE = aos_rust_package(
 COMMON_DEPS = [
     "//crates/artifacts/aos-nar:aos_nar",
     "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-sshsig:aos_sshsig",
     "//crates/hub/aos-hub-client:aos_hub_client",
     "//crates/registry/aos-registry-format:aos_registry_format",
     "//crates/transfer/aos-transfer:aos_transfer",
     "@aos_crates//:anyhow",
     "@aos_crates//:base64",
+    "@aos_crates//:ed25519-dalek",
     "@aos_crates//:flate2",
     "@aos_crates//:futures-util",
     "@aos_crates//:git2",
@@ -54,19 +56,29 @@ rust_library(
 )
 
 rust_library(
-    name = "aos_registry_client_test_support",
+    name = "aos_registry_client_signing",
     crate_name = "aos_registry_client",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["test-support"],
+    crate_features = ["signing"],
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = COMMON_DEPS + ["@aos_crates//:ed25519-dalek"],
+    deps = COMMON_DEPS,
+)
+
+rust_library(
+    name = "aos_registry_client_test_support",
+    crate_name = "aos_registry_client",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["test-support", "signing"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS,
 )
 
 rust_test(
     name = "aos_registry_client_test",
     crate = ":aos_registry_client",
     env = {"PATH": TEST_TOOLS_PATH},
-    deps = ["@aos_crates//:ed25519-dalek"],
 )

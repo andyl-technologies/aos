@@ -104,13 +104,41 @@ impl BlkidProbe {
             .arg(format!("LABEL={label}"))
             .output()
             .with_context(|| format!("running {} -t LABEL={label}", self.blkid.display()))?;
-        if !out.status.success() {
-            // blkid exits non-zero when the label is absent — not an error.
-            return Ok(None);
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        single_device(label, stdout.lines())
+        interpret_blkid_output(&self.blkid, label, &out)
     }
+}
+
+/// Interprets `blkid -t LABEL=<label>` output, failing closed on any error
+/// status other than exit code 2 ("no matching device").
+fn interpret_blkid_output(
+    blkid: &Path,
+    label: &str,
+    out: &std::process::Output,
+) -> Result<Option<String>> {
+    // blkid exits 2 when no device carries the requested tag; every other
+    // non-zero status (usage error, I/O error, permission error, signal) must
+    // fail closed rather than looking like an absent label.
+    if out.status.code() == Some(2) {
+        return Ok(None);
+    }
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!(
+                "{} -t LABEL={label} failed with {}",
+                blkid.display(),
+                out.status
+            );
+        }
+        bail!(
+            "{} -t LABEL={label} failed with {}: {detail}",
+            blkid.display(),
+            out.status
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    single_device(label, stdout.lines())
 }
 
 /// Selects the one non-empty device line, rejecting a label shared by several devices.
@@ -197,7 +225,19 @@ impl ConfigDriveProbe for FakeProbe {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
-    use super::single_device;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::path::Path;
+    use std::process::{ExitStatus, Output};
+
+    use super::{interpret_blkid_output, single_device};
+
+    fn output(raw_status: i32, stdout: &[u8], stderr: &[u8]) -> Output {
+        Output {
+            status: ExitStatus::from_raw(raw_status),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        }
+    }
 
     #[test]
     fn a_single_labeled_device_is_selected() {
@@ -218,5 +258,25 @@ mod tests {
         let error = single_device("AOS-META", ["/dev/sdb1", "/dev/sdc1"].into_iter())
             .expect_err("ambiguous label must fail");
         assert!(error.to_string().contains("refusing to choose one"));
+    }
+
+    #[test]
+    fn blkid_exit_code_2_means_absent_while_other_failures_fail_closed() {
+        let blkid = Path::new("/nix/store/blkid/bin/blkid");
+
+        let ok = interpret_blkid_output(blkid, "AOS-META", &output(0, b"/dev/vdb1\n", b""));
+        assert_eq!(ok.expect("exit 0 succeeds").as_deref(), Some("/dev/vdb1"));
+
+        let absent = interpret_blkid_output(blkid, "AOS-META", &output(2 << 8, b"", b""));
+        assert_eq!(absent.expect("exit 2 means absent"), None);
+
+        for (raw, label) in [(1 << 8, "exit 1"), (4 << 8, "exit 4"), (9, "SIGKILL")] {
+            let error = interpret_blkid_output(blkid, "AOS-META", &output(raw, b"", b"io error"))
+                .expect_err(&format!("{label} must fail closed"));
+            assert!(
+                error.to_string().contains("failed with"),
+                "unexpected error for {label}: {error}"
+            );
+        }
     }
 }

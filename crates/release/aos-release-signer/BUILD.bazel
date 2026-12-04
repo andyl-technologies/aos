@@ -26,11 +26,13 @@ rust_binary(
         "@aos_crates//:clap",
         "@aos_crates//:ed25519-dalek",
         "@aos_crates//:hex",
+        "@aos_crates//:rustix",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",
         "@aos_crates//:sha2",
         "@aos_crates//:ssh-key",
         "@aos_crates//:tempfile",
+        "@aos_crates//:zeroize",
     ],
 )
 

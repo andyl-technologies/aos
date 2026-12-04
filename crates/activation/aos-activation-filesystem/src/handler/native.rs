@@ -10,6 +10,10 @@ use super::*;
 use aos_activation::activation::{Action, Invocation as NativeInvocation};
 use std::os::unix::fs::MetadataExt as _;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Claim {
@@ -21,6 +25,12 @@ struct Claim {
     uid: Option<u32>,
     gid: Option<u32>,
     digest: Option<Sha256Digest>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,18 +103,7 @@ impl NativeFilesystem {
     /// failed mutation, or an incompatible process action.
     pub fn handle(&self, purpose: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let invocation: NativeInvocation = serde_json::from_slice(bytes)?;
-        ensure!(
-            matches!(purpose, "apply" | "remove" | "observe"),
-            "unsupported native filesystem action"
-        );
-        ensure!(
-            purpose == "observe"
-                || matches!(
-                    (purpose, invocation.action),
-                    ("apply", Action::Apply) | ("remove", Action::Remove)
-                ),
-            "process action differs from invocation"
-        );
+        validate_purpose_action(purpose, invocation.action)?;
         let identity = &invocation.effect.identity;
         let domain = identity
             .iter()
@@ -132,7 +131,11 @@ impl NativeFilesystem {
             &self.state_root,
             &self.roots.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
         )?;
-        let _lock = StateLock::acquire(&self.state_root, invocation.effect.timeout_ms)?;
+        let _lock = StateDirLock::acquire_with(
+            &self.state_root,
+            "mutation.lock",
+            LockMode::Timeout(Duration::from_millis(invocation.effect.timeout_ms)),
+        )?;
         let input: Input = if operation == "privilegedExecutable" {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -155,7 +158,7 @@ impl NativeFilesystem {
                     && privileged.name != "..",
                 "invalid privileged executable name"
             );
-            let input = Input {
+            Input {
                 path: Path::new("/run/wrappers/bin").join(privileged.name),
                 mode: privileged.mode,
                 owner: Some(privileged.owner),
@@ -164,8 +167,7 @@ impl NativeFilesystem {
                 source_path: Some(privileged.source),
                 max_bytes: default_max_bytes(),
                 parent_resource: None,
-            };
-            input
+            }
         } else {
             serde_json::from_value(invocation.input.clone())?
         };
@@ -185,7 +187,45 @@ impl NativeFilesystem {
         let output = match purpose {
             "observe" => self.observe(&invocation, &input, claim.as_ref())?,
             "remove" => {
-                self.remove(&input.path, claim.as_ref())?;
+                if let Some(claim) = &claim {
+                    if claim.path == input.path {
+                        if let Some(previous_path) = &claim.previous_path
+                            && previous_path != &claim.path
+                        {
+                            let previous_kind = claim
+                                .previous_kind
+                                .as_deref()
+                                .unwrap_or(claim.kind.as_str());
+                            self.validate_path(previous_path, previous_kind == "symlink-tree")?;
+                            let previous_claim = Claim {
+                                path: previous_path.clone(),
+                                kind: previous_kind.to_owned(),
+                                ..claim.clone()
+                            };
+                            self.remove(previous_path, Some(&previous_claim))?;
+                        }
+                        self.remove(&input.path, Some(claim))?;
+                    } else if claim.pending
+                        && claim.previous_path.as_deref() == Some(input.path.as_path())
+                    {
+                        self.validate_path(&claim.path, claim.kind == "symlink-tree")?;
+                        self.remove(&claim.path, Some(claim))?;
+                        let previous_kind = claim
+                            .previous_kind
+                            .as_deref()
+                            .unwrap_or(claim.kind.as_str());
+                        let previous_claim = Claim {
+                            path: input.path.clone(),
+                            kind: previous_kind.to_owned(),
+                            ..claim.clone()
+                        };
+                        self.remove(&input.path, Some(&previous_claim))?;
+                    } else {
+                        self.remove(&input.path, Some(claim))?;
+                    }
+                } else {
+                    self.remove(&input.path, None)?;
+                }
                 if claim_path.exists() {
                     fs::remove_file(&claim_path)?;
                     File::open(&self.state_root)?.sync_all()?;
@@ -193,14 +233,96 @@ impl NativeFilesystem {
                 json!({})
             }
             "apply" => {
-                parse_mode(&input.mode)?;
-                self.ownership(&input)?;
+                let mode = parse_mode(&input.mode)?;
+                let ownership = self.ownership(&input)?;
+                self.validate_input(&input, mode)?;
+                self.check_claim_conflicts(&invocation, &input, claim.as_ref())?;
+
+                // Validate existing filesystem entries and determine any path
+                // retired by a move before persisting the pending claim.
+                let previous = match &claim {
+                    None => {
+                        ensure!(
+                            matches!(
+                                fs::symlink_metadata(&input.path),
+                                Err(error) if error.kind() == io::ErrorKind::NotFound
+                            ),
+                            "existing filesystem path has no ownership claim"
+                        );
+                        None
+                    }
+                    Some(existing) if existing.path == input.path => {
+                        match fs::symlink_metadata(&input.path) {
+                            Ok(metadata) => self.ensure_entry_kind(&metadata, existing)?,
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                        if let Some(previous_path) = existing
+                            .previous_path
+                            .as_ref()
+                            .filter(|path| *path != &input.path)
+                        {
+                            let previous_kind = existing
+                                .previous_kind
+                                .as_deref()
+                                .unwrap_or(existing.kind.as_str());
+                            self.validate_path(previous_path, previous_kind == "symlink-tree")?;
+                            Some((previous_path.clone(), previous_kind.to_owned()))
+                        } else {
+                            None
+                        }
+                    }
+                    Some(existing) => {
+                        if existing.previous_path.as_deref() != Some(input.path.as_path()) {
+                            ensure!(
+                                matches!(
+                                    fs::symlink_metadata(&input.path),
+                                    Err(error) if error.kind() == io::ErrorKind::NotFound
+                                ),
+                                "replacement filesystem path has no ownership claim"
+                            );
+                        }
+                        self.validate_path(&existing.path, existing.kind == "symlink-tree")?;
+                        if let Some(older_path) = existing
+                            .previous_path
+                            .as_ref()
+                            .filter(|path| *path != &existing.path && *path != &input.path)
+                        {
+                            let older_kind = existing
+                                .previous_kind
+                                .as_deref()
+                                .unwrap_or(existing.kind.as_str());
+                            self.validate_path(older_path, older_kind == "symlink-tree")?;
+                            let older_claim = Claim {
+                                path: older_path.clone(),
+                                kind: older_kind.to_owned(),
+                                ..existing.clone()
+                            };
+                            self.remove(older_path, Some(&older_claim))?;
+                        }
+                        Some((existing.path.clone(), existing.kind.clone()))
+                    }
+                };
+
+                // Persist and fsync the pending claim BEFORE mutating the live
+                // filesystem so a crash after creation never leaves an
+                // unclaimed path that blocks recovery.
+                let pending = Claim {
+                    id: invocation.id.clone(),
+                    revision: invocation.revision.clone(),
+                    path: input.path.clone(),
+                    kind: input.kind.clone(),
+                    mode,
+                    uid: ownership.uid.map(Uid::as_raw),
+                    gid: ownership.gid.map(Gid::as_raw),
+                    digest: None,
+                    pending: true,
+                    previous_path: previous.as_ref().map(|(path, _)| path.clone()),
+                    previous_kind: previous.as_ref().map(|(_, kind)| kind.clone()),
+                };
+                write_private_record(&self.state_root, &claim_path, &pending)?;
+
                 if operation == "privilegedExecutable" {
-                    let source = input
-                        .source_path
-                        .as_ref()
-                        .context("privileged executable has no source")?;
-                    inspect_regular_file_nofollow(source, input.max_bytes)?;
                     create_directory_nofollow(
                         Path::new("/run/wrappers/bin"),
                         0o755,
@@ -211,19 +333,15 @@ impl NativeFilesystem {
                         true,
                     )?;
                 }
-                if let Some(claim) = &claim {
-                    if claim.path != input.path {
-                        ensure!(
-                            matches!(fs::symlink_metadata(&input.path), Err(error) if error.kind() == io::ErrorKind::NotFound),
-                            "replacement filesystem path has no ownership claim"
-                        );
-                        self.validate_path(&claim.path, claim.kind == "symlink-tree")?;
-                        self.remove(&claim.path, Some(claim))?;
-                        fs::remove_file(&claim_path)?;
-                    }
+                if let Some((old_path, old_kind)) = previous {
+                    let old_claim = Claim {
+                        path: old_path,
+                        kind: old_kind,
+                        ..pending.clone()
+                    };
+                    self.remove(&old_claim.path, Some(&old_claim))?;
                 }
-                let current = claim.as_ref().filter(|claim| claim.path == input.path);
-                let installed = self.apply(&invocation, &input, current)?;
+                let installed = self.apply(&invocation, &input, Some(&pending))?;
                 write_private_record(&self.state_root, &claim_path, &installed)?;
                 self.outputs(&invocation.id, &input.path)?
             }
@@ -283,14 +401,64 @@ impl NativeFilesystem {
         })
     }
 
-    fn apply(
+    fn validate_input(&self, input: &Input, mode: u32) -> Result<()> {
+        match input.kind.as_str() {
+            "directory" => {
+                ensure!(
+                    input.source_path.is_none(),
+                    "directory input has a file source"
+                );
+            }
+            "empty-file" => {
+                ensure!(
+                    input.source_path.is_none(),
+                    "mutable file input has a source"
+                );
+            }
+            "copied-file" => {
+                let source = input
+                    .source_path
+                    .as_ref()
+                    .context("copied entry has no source")?;
+                inspect_regular_file_nofollow(source, input.max_bytes)?;
+            }
+            "symlink-tree" => {
+                ensure!(
+                    mode == 0o777,
+                    "symlink modes are fixed; source tree retains its immutable modes"
+                );
+                let source = input
+                    .source_path
+                    .as_ref()
+                    .context("tree entry has no source")?;
+                ensure!(
+                    source.is_absolute()
+                        && self
+                            .immutable_roots
+                            .iter()
+                            .any(|root| source.starts_with(root)),
+                    "tree source is outside retained immutable roots"
+                );
+                let canonical = fs::canonicalize(source)?;
+                ensure!(
+                    self.immutable_roots
+                        .iter()
+                        .any(|root| canonical.starts_with(root))
+                        && fs::metadata(&canonical)?.is_dir(),
+                    "tree source is not an immutable directory"
+                );
+            }
+            _ => bail!("invalid filesystem entry kind"),
+        }
+        Ok(())
+    }
+
+    fn check_claim_conflicts(
         &self,
         invocation: &NativeInvocation,
         input: &Input,
         claim: Option<&Claim>,
-    ) -> Result<Claim> {
-        let mode = parse_mode(&input.mode)?;
-        let ownership = self.ownership(input)?;
+    ) -> Result<()> {
         for entry in fs::read_dir(&self.state_root)? {
             let entry = entry?;
             if entry
@@ -321,10 +489,24 @@ impl NativeFilesystem {
                         .context("inspecting explicitly authorized parent directory")?;
                     self.ensure_entry_kind(&metadata, &other)?;
                 } else if !retained_children {
-                    validate_storage_claim(&input.path, [other.path])?;
+                    validate_storage_claim(&input.path, [other.path.clone()])?;
+                }
+                if let Some(other_previous) = &other.previous_path {
+                    validate_storage_claim(&input.path, [other_previous.clone()])?;
                 }
             }
         }
+        Ok(())
+    }
+
+    fn apply(
+        &self,
+        invocation: &NativeInvocation,
+        input: &Input,
+        claim: Option<&Claim>,
+    ) -> Result<Claim> {
+        let mode = parse_mode(&input.mode)?;
+        let ownership = self.ownership(input)?;
         let expected_identity = if let Some(claim) = claim {
             ensure!(
                 claim.id == invocation.id,
@@ -430,6 +612,9 @@ impl NativeFilesystem {
             uid: ownership.uid.map(Uid::as_raw),
             gid: ownership.gid.map(Gid::as_raw),
             digest,
+            pending: false,
+            previous_path: None,
+            previous_kind: None,
         })
     }
 
@@ -483,11 +668,32 @@ impl NativeFilesystem {
         {
             return Ok(json!({"status":"indeterminate"}));
         }
+        if let Some(previous_path) = &claim.previous_path
+            && previous_path != &claim.path
+            && let Ok(previous_meta) = fs::symlink_metadata(previous_path)
+        {
+            let previous_claim = Claim {
+                path: previous_path.clone(),
+                kind: claim
+                    .previous_kind
+                    .clone()
+                    .unwrap_or_else(|| claim.kind.clone()),
+                ..claim.clone()
+            };
+            if self
+                .ensure_entry_kind(&previous_meta, &previous_claim)
+                .is_err()
+            {
+                return Ok(json!({"status":"indeterminate"}));
+            }
+        }
         if invocation.action == Action::Remove {
             return Ok(json!({"status":"retry-safe"}));
         }
         let ownership = self.ownership(input)?;
-        let exact = claim.revision == invocation.revision
+        let exact = !claim.pending
+            && claim.previous_path.is_none()
+            && claim.revision == invocation.revision
             && metadata.permissions().mode() & 0o7777 == parse_mode(&input.mode)?
             && ownership
                 .uid
@@ -624,6 +830,12 @@ impl NativeFilesystem {
             }
         };
         Ok(serde_json::to_vec(&output)?)
+    }
+}
+
+impl NativeProvider for NativeFilesystem {
+    fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
+        Self::handle(self, purpose, input)
     }
 }
 

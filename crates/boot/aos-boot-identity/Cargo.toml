@@ -11,3 +11,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "aos-boot-identity"
 path = "src/main.rs"
+
+[lints]
+workspace = true

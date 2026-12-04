@@ -26,6 +26,7 @@ rust_library(
         "//crates/activation/aos-activation:aos_activation",
         "//crates/boot/aos-storage-layout:aos_storage_layout",
         "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
         "//crates/modules/aos-module-format:aos_module_format",
         "@aos_crates//:anyhow",
         "@aos_crates//:rustix",
@@ -55,6 +56,7 @@ STORAGE_BINS = {
         rustc_env_files = ["@aos_runtime_tools//:zfs.env"] if bin_name == "aos-zfs-memory-policy" else [],
         deps = [
             ":aos_activation_storage",
+            "//crates/activation/aos-activation:aos_activation",
             "//crates/modules/aos-module-format:aos_module_format",
             "@aos_crates//:anyhow",
             "@aos_crates//:serde_json",

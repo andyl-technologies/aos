@@ -1445,6 +1445,23 @@ fn default_schema() -> u32 {
     KEYS_TOML_SCHEMA
 }
 
+/// Parses a committed `keys.toml` trust roster using the canonical TOML parser.
+///
+/// # Errors
+///
+/// Returns an error if `content` is not valid `keys.toml` TOML or specifies an
+/// unsupported `schema` version.
+pub fn parse_keys_toml(content: &str) -> Result<KeysToml> {
+    let roster: KeysToml = toml::from_str(content).context("invalid keys.toml")?;
+    if roster.schema != KEYS_TOML_SCHEMA {
+        bail!(
+            "unsupported keys.toml schema version {} (expected {KEYS_TOML_SCHEMA})",
+            roster.schema
+        );
+    }
+    Ok(roster)
+}
+
 // ---------------------------------------------------------------------------
 // Package name validation and document parsing
 // ---------------------------------------------------------------------------

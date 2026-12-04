@@ -29,7 +29,6 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 #[cfg(test)]
@@ -38,7 +37,6 @@ use sha2::{Digest, Sha256};
 
 use crate::error::PackageError;
 use aos_cli_ui::output::Printer;
-use aos_nix::aos_management_nix_env;
 
 use crate::download::DownloadResult;
 use aos_registry_client::registry::store::{NarBytes, TrustContext};
@@ -48,10 +46,10 @@ use aos_registry_client::registry::store_path_hash;
 // SHA-256 computation
 // ---------------------------------------------------------------------------
 
-use aos_nar::verify::{sha256_hashes_equal, sha256_stream};
+use aos_nar::verify::sha256_hashes_equal;
 
 #[cfg(test)]
-use aos_nar::verify::{extract_regular_file_nar, sha256_file};
+use aos_nar::verify::{extract_regular_file_nar, sha256_file, sha256_stream};
 
 /// Verifies a transport payload against its expected download digest.
 ///
@@ -79,6 +77,7 @@ pub fn verify_nar_hash_with_compression(
     expected: &str,
     compression: &str,
 ) -> Result<()> {
+    let compression = aos_nar::cache::NarCompression::parse(compression)?;
     aos_nar::verify::verify_nar_hash_with_compression(path, expected, compression)
         .map_err(package_verification_error)
 }
@@ -93,6 +92,7 @@ pub fn verify_nar_identity_with_compression(
     expected_size: u64,
     compression: &str,
 ) -> Result<()> {
+    let compression = aos_nar::cache::NarCompression::parse(compression)?;
     aos_nar::verify::verify_nar_identity_with_compression(
         path,
         expected_hash,
@@ -318,25 +318,16 @@ pub async fn store_path_nar_hash(store_path: &str) -> Result<String> {
 
 /// Dump a store path as a NAR and return its SHA-256 hash and size.
 async fn dump_store_path(store_path: &str) -> Result<(String, u64)> {
-    let output = tokio::process::Command::new("nix-store")
-        .envs(aos_management_nix_env())
-        .args(["--dump", store_path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let owned = store_path.to_owned();
+    tokio::task::spawn_blocking(move || aos_nix::NarDumpPipeline::management(owned).dump_and_hash())
         .await
-        .with_context(|| format!("running nix-store --dump {store_path}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(PackageError::DownloadError {
-            message: format!("nix-store --dump failed for {store_path}: {stderr}"),
-        }
-        .into());
-    }
-
-    let hash = sha256_stream(output.stdout.as_slice())?;
-    Ok((hash, output.stdout.len() as u64))
+        .context("nix-store --dump hashing task panicked")?
+        .map_err(|error| {
+            PackageError::DownloadError {
+                message: format!("{error:#}"),
+            }
+            .into()
+        })
 }
 
 /// Verify an installed package against registry metadata.

@@ -8,6 +8,10 @@ use std::path::PathBuf;
 use std::sync::RwLock;
 
 use anyhow::{Context, Result};
+use zeroize::Zeroize;
+
+/// Maximum response body accepted from an OAuth2 token refresh endpoint.
+const MAX_TOKEN_REFRESH_BODY_BYTES: usize = 64 * 1024;
 
 /// A credential for authenticating to a remote service.
 ///
@@ -15,7 +19,10 @@ use anyhow::{Context, Result};
 /// request headers by [`AuthStore::apply`]. Protocol-specific
 /// credentials (`AwsSigV4`, `SshKey`, `SshPassword`) are consumed by
 /// the S3 and SFTP protocol implementations instead.
-#[derive(Debug, Clone)]
+///
+/// Secret fields are redacted in [`std::fmt::Debug`] output and zeroized when
+/// dropped.
+#[derive(Clone)]
 pub enum Credential {
     /// Bearer token (OAuth2, API key, etc.)
     Bearer {
@@ -55,13 +62,92 @@ pub enum Credential {
     Header { name: String, value: String },
 }
 
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bearer { refresh, .. } => f
+                .debug_struct("Bearer")
+                .field("token", &"[REDACTED]")
+                .field("refresh", refresh)
+                .finish(),
+            Self::Basic { username, .. } => f
+                .debug_struct("Basic")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::AwsSigV4 {
+                region,
+                profile,
+                endpoint,
+            } => f
+                .debug_struct("AwsSigV4")
+                .field("region", region)
+                .field("profile", profile)
+                .field("endpoint", endpoint)
+                .finish(),
+            Self::SshKey {
+                key_path,
+                password,
+                use_agent,
+            } => f
+                .debug_struct("SshKey")
+                .field("key_path", key_path)
+                .field("password", &password.as_ref().map(|_| "[REDACTED]"))
+                .field("use_agent", use_agent)
+                .finish(),
+            Self::SshPassword { username, .. } => f
+                .debug_struct("SshPassword")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Header { name, .. } => f
+                .debug_struct("Header")
+                .field("name", name)
+                .field("value", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+impl Drop for Credential {
+    fn drop(&mut self) {
+        match self {
+            Self::Bearer { token, .. } => token.zeroize(),
+            Self::Basic { password, .. } => password.zeroize(),
+            Self::AwsSigV4 { .. } => {}
+            Self::SshKey { password, .. } => {
+                if let Some(secret) = password {
+                    secret.zeroize();
+                }
+            }
+            Self::SshPassword { password, .. } => password.zeroize(),
+            Self::Header { value, .. } => value.zeroize(),
+        }
+    }
+}
+
 /// Configuration for token refresh (OAuth2 client_credentials flow).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RefreshConfig {
     /// URL to exchange the provisioning token for an access token.
     pub token_url: String,
     /// The provisioning/refresh token.
     pub provisioning_token: String,
+}
+
+impl std::fmt::Debug for RefreshConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshConfig")
+            .field("token_url", &self.token_url)
+            .field("provisioning_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for RefreshConfig {
+    fn drop(&mut self) {
+        self.provisioning_token.zeroize();
+    }
 }
 
 /// A per-domain credential store.
@@ -76,7 +162,10 @@ pub struct AuthStore {
 
 impl std::fmt::Debug for AuthStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let creds = self.credentials.read().unwrap();
+        let creds = self
+            .credentials
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         f.debug_struct("AuthStore")
             .field("domains", &creds.keys().collect::<Vec<_>>())
             .finish()
@@ -94,7 +183,7 @@ impl AuthStore {
     /// Set credentials for a domain pattern.
     ///
     /// Replaces any existing credential registered under the same
-    /// pattern.
+    /// pattern. Domain patterns are normalized to ASCII lowercase.
     ///
     /// # Examples
     ///
@@ -103,8 +192,11 @@ impl AuthStore {
     /// store.set("*.s3.amazonaws.com", Credential::AwsSigV4 { region: "us-east-1", profile: None, endpoint: None });
     /// ```
     pub fn set(&self, domain_pattern: &str, credential: Credential) {
-        let mut creds = self.credentials.write().unwrap();
-        creds.insert(domain_pattern.to_string(), credential);
+        let mut creds = self
+            .credentials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        creds.insert(domain_pattern.to_ascii_lowercase(), credential);
     }
 
     /// Remove credentials for a domain pattern.
@@ -112,8 +204,11 @@ impl AuthStore {
     /// Returns the removed credential, or `None` if the pattern was
     /// not registered.
     pub fn remove(&self, domain_pattern: &str) -> Option<Credential> {
-        let mut creds = self.credentials.write().unwrap();
-        creds.remove(domain_pattern)
+        let mut creds = self
+            .credentials
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        creds.remove(&domain_pattern.to_ascii_lowercase())
     }
 
     /// Get credentials matching a URL's domain.
@@ -124,7 +219,10 @@ impl AuthStore {
     /// specific) pattern wins.
     pub fn get(&self, url: &str) -> Option<Credential> {
         let host = extract_host(url)?;
-        let creds = self.credentials.read().unwrap();
+        let creds = self
+            .credentials
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // 1. Try exact match first.
         if let Some(cred) = creds.get(&host) {
@@ -221,11 +319,15 @@ impl AuthStore {
         domain_pattern: &str,
         client: &reqwest::Client,
     ) -> Result<bool> {
+        let key = domain_pattern.to_ascii_lowercase();
         let refresh_config = {
-            let creds = self.credentials.read().unwrap();
-            match creds.get(domain_pattern) {
+            let creds = self
+                .credentials
+                .read()
+                .map_err(|e| anyhow::anyhow!("auth store lock poisoned: {e}"))?;
+            match creds.get(&key) {
                 Some(Credential::Bearer {
-                    refresh: Some(ref rc),
+                    refresh: Some(rc),
                     ..
                 }) => Some(rc.clone()),
                 _ => None,
@@ -237,7 +339,7 @@ impl AuthStore {
             None => return Ok(false),
         };
 
-        let resp = client
+        let mut resp = client
             .post(&refresh.token_url)
             .bearer_auth(&refresh.provisioning_token)
             .header("Content-Type", "application/x-www-form-urlencoded")
@@ -246,19 +348,35 @@ impl AuthStore {
             .await
             .context("token refresh request failed")?;
 
-        if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("token refresh failed: {body}");
+        let status = resp.status();
+        let mut raw_body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.context("reading token refresh response")? {
+            if raw_body.len().saturating_add(chunk.len()) > MAX_TOKEN_REFRESH_BODY_BYTES {
+                anyhow::bail!(
+                    "token refresh response exceeded {MAX_TOKEN_REFRESH_BODY_BYTES} byte limit"
+                );
+            }
+            raw_body.extend_from_slice(&chunk);
         }
 
-        let body: serde_json::Value = resp.json().await.context("parsing token response")?;
+        if !status.is_success() {
+            let body = String::from_utf8_lossy(&raw_body);
+            anyhow::bail!("token refresh failed (HTTP {}): {body}", status.as_u16());
+        }
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&raw_body).context("parsing token response")?;
         let new_token = body["access_token"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("no access_token in refresh response"))?
             .to_string();
 
-        let mut creds = self.credentials.write().unwrap();
-        if let Some(Credential::Bearer { ref mut token, .. }) = creds.get_mut(domain_pattern) {
+        let mut creds = self
+            .credentials
+            .write()
+            .map_err(|e| anyhow::anyhow!("auth store lock poisoned: {e}"))?;
+        if let Some(Credential::Bearer { token, .. }) = creds.get_mut(&key) {
+            token.zeroize();
             *token = new_token;
         }
 
@@ -290,16 +408,18 @@ fn extract_host(url: &str) -> Option<String> {
 /// - Exact match: `"example.com"` matches `"example.com"`
 /// - Wildcard prefix: `"*.example.com"` matches `"sub.example.com"` but not `"example.com"`
 fn pattern_matches(pattern: &str, host: &str) -> bool {
-    if let Some(suffix) = pattern.strip_prefix("*.") {
+    let pattern_lower = pattern.to_ascii_lowercase();
+    let host_lower = host.to_ascii_lowercase();
+    if let Some(suffix) = pattern_lower.strip_prefix("*.") {
         // Wildcard: host must end with the suffix and have at least one more component.
-        if host == suffix {
+        if host_lower == suffix {
             return false;
         }
-        host.ends_with(suffix)
-            && host.len() > suffix.len()
-            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+        host_lower.ends_with(suffix)
+            && host_lower.len() > suffix.len()
+            && host_lower.as_bytes()[host_lower.len() - suffix.len() - 1] == b'.'
     } else {
-        pattern.eq_ignore_ascii_case(host)
+        pattern_lower == host_lower
     }
 }
 
@@ -357,7 +477,7 @@ mod tests {
 
         let cred = store.get("https://cache.aos.dev/path").unwrap();
         match cred {
-            Credential::Bearer { token, .. } => assert_eq!(token, "exact"),
+            Credential::Bearer { ref token, .. } => assert_eq!(token, "exact"),
             _ => panic!("expected Bearer"),
         }
     }
@@ -366,7 +486,7 @@ mod tests {
     fn test_auth_store_wildcard_fallback() {
         let store = AuthStore::new();
         store.set(
-            "*.aos.dev",
+            "*.AOS.DEV",
             Credential::Bearer {
                 token: "wildcard".to_string(),
                 refresh: None,
@@ -375,9 +495,24 @@ mod tests {
 
         let cred = store.get("https://api.aos.dev/v1/test").unwrap();
         match cred {
-            Credential::Bearer { token, .. } => assert_eq!(token, "wildcard"),
+            Credential::Bearer { ref token, .. } => assert_eq!(token, "wildcard"),
             _ => panic!("expected Bearer"),
         }
+    }
+
+    #[test]
+    fn test_credential_debug_redacts_secrets() {
+        let cred = Credential::Bearer {
+            token: "super-secret-token".to_string(),
+            refresh: Some(RefreshConfig {
+                token_url: "https://auth.example/token".to_string(),
+                provisioning_token: "super-secret-provision".to_string(),
+            }),
+        };
+        let rendered = format!("{cred:?}");
+        assert!(!rendered.contains("super-secret-token"));
+        assert!(!rendered.contains("super-secret-provision"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 
     #[test]

@@ -94,7 +94,7 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
             .await
         }
         HubCmd::Logout { hub } => {
-            let origin = crate::commands::hub_auth::logout(hub.as_deref()).await?;
+            let origin = crate::commands::auth::logout(hub.as_deref()).await?;
             if !print_hub_json(
                 printer,
                 "logout",
@@ -118,7 +118,7 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
         }
         HubCmd::AccessToken { command } => access_token(printer, command).await,
         HubCmd::Delivery { command } => delivery_workflow::run(printer, command).await,
-        HubCmd::Topology { command } => match command {
+        HubCmd::Topology { command } => match command.as_ref() {
             HubTopologyCmd::Cutover { command } => match command {
                 HubTopologyCutoverCmd::MaterializeVerifier(args) => {
                     crate::commands::hub_cutover_verify::run_materialize_verifier(printer, args)

@@ -111,12 +111,59 @@ async fn stage_import_cache(nar_path: &Path, info: &NarInfo) -> Result<tempfile:
     .context("staging signed narinfo for import")?;
     tokio::fs::write(
         cache.path().join("nix-cache-info"),
-        format!("StoreDir: {}\n", store_dir_of(&info.store_path)),
+        aos_nar::cache::nix_cache_info(&store_dir_of(&info.store_path), 40),
     )
     .await
     .context("staging binary cache identity")?;
 
     Ok(cache)
+}
+
+/// Streams a (possibly compressed) NAR file plus its Nix export framing and
+/// trailer into `writer`.
+fn stream_privileged_nar_export(
+    nar_path: &Path,
+    compression: &str,
+    trailer: &ExportTrailer,
+    writer: &mut impl std::io::Write,
+) -> Result<()> {
+    use std::io::BufReader;
+
+    let file = std::fs::File::open(nar_path)
+        .with_context(|| format!("opening NAR {}", nar_path.display()))?;
+    let buffered = BufReader::new(file);
+
+    // Path-follows marker expected by `nix-store --import`.
+    writer
+        .write_all(&1u64.to_le_bytes())
+        .context("writing import path marker")?;
+
+    match compression {
+        "none" => {
+            let mut reader = buffered;
+            std::io::copy(&mut reader, writer)
+                .with_context(|| format!("streaming uncompressed NAR {}", nar_path.display()))?;
+        }
+        "zstd" => {
+            let mut decoder = zstd::stream::read::Decoder::new(buffered)
+                .with_context(|| format!("initializing zstd decoder for {}", nar_path.display()))?;
+            std::io::copy(&mut decoder, writer)
+                .with_context(|| format!("decompressing zstd NAR {}", nar_path.display()))?;
+        }
+        "xz" => {
+            let mut decoder = xz2::read::XzDecoder::new(buffered);
+            std::io::copy(&mut decoder, writer)
+                .with_context(|| format!("decompressing xz NAR {}", nar_path.display()))?;
+        }
+        other => bail!("unsupported NAR compression '{other}'"),
+    }
+
+    trailer.write_to(writer)?;
+    // End-of-stream marker expected by `nix-store --import`.
+    writer
+        .write_all(&0u64.to_le_bytes())
+        .context("writing import end marker")?;
+    Ok(())
 }
 
 /// Keeps privileged local management compatible with registry-authenticated NARs.
@@ -127,46 +174,9 @@ async fn import_privileged_nar(
     deriver: Option<&str>,
     compression: &str,
 ) -> Result<String> {
-    let nar_data = match compression {
-        "none" => tokio::fs::read(nar_path)
-            .await
-            .with_context(|| format!("reading uncompressed NAR {}", nar_path.display()))?,
-        "zstd" => {
-            // Decompress .nar.zst -> .nar alongside the original file.
-            let decompressed = nar_path.with_extension("");
-            let zstd_output = Command::new("zstd")
-                .args([
-                    "-d",
-                    "-f",
-                    &nar_path.display().to_string(),
-                    "-o",
-                    &decompressed.display().to_string(),
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await
-                .context("running zstd decompression")?;
-
-            if !zstd_output.status.success() {
-                let stderr = String::from_utf8_lossy(&zstd_output.stderr);
-                bail!(
-                    "zstd decompression failed for {}: {}",
-                    nar_path.display(),
-                    stderr.trim()
-                );
-            }
-
-            let nar_data = tokio::fs::read(&decompressed)
-                .await
-                .with_context(|| format!("reading decompressed NAR {}", decompressed.display()))?;
-
-            // Clean up the decompressed file now that it's in memory.
-            let _ = tokio::fs::remove_file(&decompressed).await;
-            nar_data
-        }
-        other => bail!("unsupported NAR compression '{other}'"),
-    };
+    if !matches!(compression, "none" | "zstd" | "xz") {
+        bail!("unsupported NAR compression '{compression}'");
+    }
 
     // Resolve the store directory references are rooted under, so bare
     // basenames from the narinfo become full paths in the export trailer.
@@ -178,9 +188,11 @@ async fn import_privileged_nar(
     let full_deriver = deriver.map(|d| resolve_store_path(d, &store_dir));
 
     let trailer = ExportTrailer::new(expected_store_path, full_refs, full_deriver);
+    let nar_path_owned = nar_path.to_path_buf();
+    let compression_owned = compression.to_string();
 
-    // Stream NAR + trailer into `nix-store --import`. aos_management_nix_env() routes
-    // the import at AOS_ROOT's store when that env var is set.
+    // Stream decompressed NAR + trailer directly into `nix-store --import`.
+    // aos_management_nix_env() routes the import at AOS_ROOT's store when set.
     let import_output = tokio::task::spawn_blocking(move || -> Result<std::process::Output> {
         let mut child = std::process::Command::new("nix-store")
             .envs(aos_management_nix_env())
@@ -190,18 +202,18 @@ async fn import_privileged_nar(
             .stderr(Stdio::piped())
             .spawn()
             .context("spawning nix-store --import")?;
-        {
-            let stdin = child
+        let write_result = {
+            let mut stdin = child
                 .stdin
-                .as_mut()
+                .take()
                 .context("no stdin for nix-store --import")?;
-            trailer
-                .write_import_stream(stdin, &nar_data)
-                .context("writing export stream")?;
-        }
-        child
+            stream_privileged_nar_export(&nar_path_owned, &compression_owned, &trailer, &mut stdin)
+        };
+        let output = child
             .wait_with_output()
-            .context("waiting for nix-store --import")
+            .context("waiting for nix-store --import")?;
+        write_result?;
+        Ok(output)
     })
     .await
     .context("import task panicked")??;
@@ -697,7 +709,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(cache.path().join("nix-cache-info")).unwrap(),
-            "StoreDir: /var/lib/aos/store\n",
+            aos_nar::cache::nix_cache_info("/var/lib/aos/store", 40),
         );
         assert_eq!(
             std::fs::metadata(cache.path())
@@ -1264,5 +1276,44 @@ mod tests {
             std::fs::read(profile.join("image-gen-1/other")).unwrap(),
             b"untouched"
         );
+    }
+
+    #[test]
+    fn stream_privileged_nar_export_supports_xz_zstd_and_none() {
+        use std::io::Write as _;
+
+        let dir = TempDir::new().unwrap();
+        let payload = b"sample-nar-bytes-for-xz-streaming-check";
+        let trailer = ExportTrailer::new("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo", vec![], None);
+        let mut expected = Vec::new();
+        trailer.write_import_stream(&mut expected, payload).unwrap();
+
+        // xz
+        let xz_path = dir.path().join("demo.nar.xz");
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
+        encoder.write_all(payload).unwrap();
+        std::fs::write(&xz_path, encoder.finish().unwrap()).unwrap();
+        let mut xz_out = Vec::new();
+        stream_privileged_nar_export(&xz_path, "xz", &trailer, &mut xz_out).unwrap();
+        assert_eq!(xz_out, expected);
+
+        // zstd
+        let zst_path = dir.path().join("demo.nar.zst");
+        let compressed = zstd::stream::encode_all(&payload[..], 1).unwrap();
+        std::fs::write(&zst_path, compressed).unwrap();
+        let mut zst_out = Vec::new();
+        stream_privileged_nar_export(&zst_path, "zstd", &trailer, &mut zst_out).unwrap();
+        assert_eq!(zst_out, expected);
+
+        // none
+        let raw_path = dir.path().join("demo.nar");
+        std::fs::write(&raw_path, payload).unwrap();
+        let mut raw_out = Vec::new();
+        stream_privileged_nar_export(&raw_path, "none", &trailer, &mut raw_out).unwrap();
+        assert_eq!(raw_out, expected);
+
+        // unsupported
+        let mut bad_out = Vec::new();
+        assert!(stream_privileged_nar_export(&raw_path, "bzip2", &trailer, &mut bad_out).is_err());
     }
 }

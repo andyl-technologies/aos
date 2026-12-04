@@ -8,11 +8,11 @@
 //! ([`NixStore::is_valid_path`], [`NixStore::is_valid_path_or_hash`]).
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_nix::StoreHash;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 /// Metadata about a store path from the Nix SQLite DB.
 ///
@@ -43,7 +43,7 @@ impl DbPathInfo {
         aos_nix::PathInfo {
             path: self.path.clone(),
             nar_hash: self.nar_hash.clone(),
-            nar_size: self.nar_size as u64,
+            nar_size: u64::try_from(self.nar_size).unwrap_or(0),
             references: self.refs.clone(),
             deriver: self.deriver.clone(),
             signatures: self.sigs.clone(),
@@ -53,10 +53,13 @@ impl DbPathInfo {
 
 /// Read-only handle to the Nix store SQLite database.
 ///
-/// The connection is wrapped in a `Mutex` because `rusqlite::Connection` is
-/// not `Sync`; queries serialize on that lock.
+/// The connection is wrapped in an `Arc<Mutex<_>>` because
+/// `rusqlite::Connection` is not `Sync`; synchronous queries serialize on that
+/// lock and async callers can offload queries to `tokio::task::spawn_blocking`.
+#[derive(Clone)]
 pub struct NixStore {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
+    store_prefix: Arc<Mutex<Option<String>>>,
 }
 
 impl NixStore {
@@ -72,9 +75,11 @@ impl NixStore {
     /// does not exist or is not readable) or the journal-mode pragma query
     /// fails.
     pub fn open(db_path: &Path) -> Result<Self> {
-        let conn = Connection::open_with_flags(
+        let conn = aos_fs::sqlite::open(
             db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            aos_fs::sqlite::SqliteProfile::ReadOnly {
+                busy_timeout: std::time::Duration::from_secs(5),
+            },
         )
         .with_context(|| format!("opening Nix DB at {}", db_path.display()))?;
 
@@ -84,8 +89,37 @@ impl NixStore {
             conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))?;
 
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            store_prefix: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Async wrapper around [`Self::path_info`] offloaded via
+    /// [`tokio::task::spawn_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the blocking task fails or the underlying SQLite
+    /// query returns an error.
+    pub async fn path_info_async(&self, store_path: String) -> Result<Option<DbPathInfo>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.path_info(&store_path))
+            .await
+            .context("path_info blocking task failed")?
+    }
+
+    /// Async wrapper around [`Self::is_valid_path_or_hash`] offloaded via
+    /// [`tokio::task::spawn_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the blocking task fails or the underlying SQLite
+    /// query returns an error.
+    pub async fn is_valid_path_or_hash_async(&self, path_or_hash: String) -> Result<bool> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.is_valid_path_or_hash(&path_or_hash))
+            .await
+            .context("is_valid_path_or_hash blocking task failed")?
     }
 
     /// Looks up a store path by its full path string.
@@ -96,8 +130,8 @@ impl NixStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if the connection lock is poisoned or either SQL
-    /// query fails.
+    /// Returns an error if the connection lock is poisoned, a stored
+    /// `narSize` is negative, or either SQL query fails.
     pub fn path_info(&self, store_path: &str) -> Result<Option<DbPathInfo>> {
         let conn = self
             .conn
@@ -118,7 +152,7 @@ impl NixStore {
                 let sigs_str: Option<String> = row.get(5)?;
 
                 let sigs = sigs_str
-                    .map(|s| s.split(' ').map(String::from).collect())
+                    .map(|s| s.split_whitespace().map(String::from).collect())
                     .unwrap_or_default();
 
                 Ok(DbPathInfo {
@@ -136,6 +170,14 @@ impl NixStore {
         let Some(mut info) = info else {
             return Ok(None);
         };
+
+        if u64::try_from(info.nar_size).is_err() {
+            bail!(
+                "invalid negative narSize {} for store path {}",
+                info.nar_size,
+                info.path
+            );
+        }
 
         // Query references.
         let mut refs_stmt = conn.prepare_cached(
@@ -178,8 +220,8 @@ impl NixStore {
     /// requests. A client and server may use different store roots, so accepting
     /// only an exact full path would make already-imported paths look missing
     /// whenever the root differs. This first tries an exact path match, then
-    /// falls back to matching any registered path whose basename starts with
-    /// the same store hash.
+    /// falls back to an indexed B-tree prefix range lookup (`path >= ?1 AND
+    /// path < ?2`) using the store's registered prefix.
     ///
     /// # Errors
     ///
@@ -198,11 +240,40 @@ impl NixStore {
             .conn
             .lock()
             .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
-        let pattern = format!("%/{store_hash}-%");
-        let mut stmt =
-            conn.prepare_cached("SELECT 1 FROM ValidPaths WHERE path LIKE ?1 LIMIT 1")?;
+        let prefix = {
+            let mut cached = self
+                .store_prefix
+                .lock()
+                .map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+            if let Some(prefix) = cached.clone() {
+                prefix
+            } else {
+                let sample: Option<String> = conn
+                    .prepare_cached("SELECT path FROM ValidPaths LIMIT 1")?
+                    .query_row([], |row| row.get::<_, String>(0))
+                    .optional()?;
+                let Some(sample_path) = sample else {
+                    return Ok(false);
+                };
+                let Some(slash_idx) = sample_path.rfind('/') else {
+                    return Ok(false);
+                };
+                let discovered = sample_path[..=slash_idx].to_string();
+                *cached = Some(discovered.clone());
+                discovered
+            }
+        };
+
+        // ASCII '-' (0x2D) is immediately followed by '.' (0x2E), so
+        // `path >= "{prefix}{hash}-" AND path < "{prefix}{hash}."` uses the
+        // UNIQUE B-tree index on `ValidPaths(path)` without a table scan.
+        let lower = format!("{prefix}{store_hash}-");
+        let upper = format!("{prefix}{store_hash}.");
+        let mut stmt = conn.prepare_cached(
+            "SELECT 1 FROM ValidPaths WHERE path >= ?1 AND path < ?2 LIMIT 1",
+        )?;
         let exists = stmt
-            .query_row(params![pattern], |_| Ok(()))
+            .query_row(params![lower, upper], |_| Ok(()))
             .optional()?
             .is_some();
         Ok(exists)
@@ -291,6 +362,13 @@ mod tests {
         assert!(!store.is_valid_path_or_hash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?);
         assert!(!store.is_valid_path_or_hash("../../aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?);
         assert!(!store.is_valid_path_or_hash("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")?);
+
+        // Empty sigs column must parse to an empty Vec, not vec![""].
+        let info = store
+            .path_info("/var/lib/aos/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0")?
+            .expect("path must exist");
+        assert!(info.sigs.is_empty());
+        assert_eq!(info.to_path_info().nar_size, 123);
 
         Ok(())
     }

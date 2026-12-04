@@ -8,8 +8,10 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result, bail};
 use serde::Serialize;
-use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+
+use crate::limits::JsonLimits;
 
 /// Parses one strict JSON value without accepting duplicate members or floats.
 ///
@@ -230,12 +232,279 @@ impl<'de> Visitor<'de> for UniqueValueVisitor {
     {
         let mut object = serde_json::Map::new();
         while let Some((name, value)) = map.next_entry::<String, UniqueValue>()? {
-            if object.insert(name.clone(), value.0).is_some() {
-                return Err(de::Error::custom(format!("duplicate JSON member: {name}")));
+            match object.entry(name) {
+                serde_json::map::Entry::Vacant(slot) => {
+                    slot.insert(value.0);
+                }
+                serde_json::map::Entry::Occupied(slot) => {
+                    return Err(de::Error::custom(format!(
+                        "duplicate JSON member: {}",
+                        slot.key()
+                    )));
+                }
             }
         }
         Ok(UniqueValue(Value::Object(object)))
     }
+}
+
+/// Parses one strict JSON value while enforcing [`JsonLimits`] during
+/// deserialization so oversized strings, item counts, or deep nesting fail
+/// before materializing an unbounded `serde_json::Value` tree.
+pub(crate) fn parse_json_bounded(
+    bytes: &[u8],
+    limits: &JsonLimits,
+    label: &str,
+) -> Result<Value> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let mut items = 0_usize;
+    let seed = BoundedValueSeed {
+        limits,
+        label,
+        depth: 1,
+        items: &mut items,
+    };
+    let value = seed
+        .deserialize(&mut deserializer)
+        .with_context(|| format!("invalid {label} JSON"))?;
+    deserializer
+        .end()
+        .with_context(|| format!("trailing data in {label} JSON"))?;
+    Ok(value)
+}
+
+struct BoundedValueSeed<'a> {
+    limits: &'a JsonLimits,
+    label: &'a str,
+    depth: usize,
+    items: &'a mut usize,
+}
+
+struct CountingValueSeed<'a> {
+    limits: &'a JsonLimits,
+    label: &'a str,
+    depth: usize,
+    items: &'a mut usize,
+}
+
+impl<'de> DeserializeSeed<'de> for CountingValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        increment_items(self.items, self.limits, self.label).map_err(de::Error::custom)?;
+        BoundedValueSeed {
+            limits: self.limits,
+            label: self.label,
+            depth: self.depth,
+            items: self.items,
+        }
+        .deserialize(deserializer)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        if self.depth > self.limits.max_depth {
+            return Err(de::Error::custom(format!(
+                "{} exceeds the nesting depth limit of {}",
+                self.label, self.limits.max_depth
+            )));
+        }
+        deserializer.deserialize_any(BoundedValueVisitor {
+            limits: self.limits,
+            label: self.label,
+            depth: self.depth,
+            items: self.items,
+        })
+    }
+}
+
+struct BoundedKeySeed<'a> {
+    limits: &'a JsonLimits,
+    label: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedKeySeed<'_> {
+    type Value = String;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_string(BoundedStringVisitor {
+            limits: self.limits,
+            label: self.label,
+        })
+    }
+}
+
+struct BoundedStringVisitor<'a> {
+    limits: &'a JsonLimits,
+    label: &'a str,
+}
+
+impl Visitor<'_> for BoundedStringVisitor<'_> {
+    type Value = String;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a bounded JSON string")
+    }
+
+    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        check_string_len(value, self.limits, self.label).map_err(E::custom)?;
+        Ok(value.to_owned())
+    }
+
+    fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        check_string_len(&value, self.limits, self.label).map_err(E::custom)?;
+        Ok(value)
+    }
+}
+
+struct BoundedValueVisitor<'a> {
+    limits: &'a JsonLimits,
+    label: &'a str,
+    depth: usize,
+    items: &'a mut usize,
+}
+
+impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("bounded JSON without duplicate members or floating-point values")
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, _value: f64) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Err(E::custom(
+            "AOS canonical JSON rejects floating-point numbers",
+        ))
+    }
+
+    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        check_string_len(value, self.limits, self.label).map_err(E::custom)?;
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        check_string_len(&value, self.limits, self.label).map_err(E::custom)?;
+        Ok(Value::String(value))
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::new();
+        let next_depth = self.depth.saturating_add(1);
+        while let Some(child) = sequence.next_element_seed(CountingValueSeed {
+            limits: self.limits,
+            label: self.label,
+            depth: next_depth,
+            items: self.items,
+        })? {
+            values.push(child);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut object = serde_json::Map::new();
+        let next_depth = self.depth.saturating_add(1);
+        while let Some(name) = map.next_key_seed(BoundedKeySeed {
+            limits: self.limits,
+            label: self.label,
+        })? {
+            increment_items(self.items, self.limits, self.label).map_err(de::Error::custom)?;
+            let value = map.next_value_seed(BoundedValueSeed {
+                limits: self.limits,
+                label: self.label,
+                depth: next_depth,
+                items: self.items,
+            })?;
+            match object.entry(name) {
+                serde_json::map::Entry::Vacant(slot) => {
+                    slot.insert(value);
+                }
+                serde_json::map::Entry::Occupied(slot) => {
+                    return Err(de::Error::custom(format!(
+                        "duplicate JSON member: {}",
+                        slot.key()
+                    )));
+                }
+            }
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+fn check_string_len(text: &str, limits: &JsonLimits, label: &str) -> std::result::Result<(), String> {
+    if text.len() > limits.max_string_bytes {
+        return Err(format!(
+            "{label} contains a string exceeding the {} byte limit",
+            limits.max_string_bytes
+        ));
+    }
+    Ok(())
+}
+
+fn increment_items(items: &mut usize, limits: &JsonLimits, label: &str) -> std::result::Result<(), String> {
+    *items = items
+        .checked_add(1)
+        .ok_or_else(|| format!("{label} item count overflow"))?;
+    if *items > limits.max_items {
+        return Err(format!(
+            "{label} exceeds the item limit of {}",
+            limits.max_items
+        ));
+    }
+    Ok(())
 }
 
 /// Rejects obvious repeated-character placeholder hashes recursively.

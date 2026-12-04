@@ -78,14 +78,12 @@ pub async fn reconcile_from_file(
         install::run(
             config,
             &additions,
-            None,
-            false,
-            false,
-            false,
-            false,
-            dry_run,
-            yes,
-            &IgnoreSysrootLock::Enforce,
+            &install::InstallOptions {
+                dry_run,
+                yes,
+                ignore_lock: &IgnoreSysrootLock::Enforce,
+                ..install::InstallOptions::default()
+            },
             printer,
         )
         .await

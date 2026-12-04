@@ -28,7 +28,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 fn default_listen() -> SocketAddr {
-    "127.0.0.1:5000".parse().unwrap()
+    SocketAddr::from(([127, 0, 0, 1], 5000))
 }
 
 fn default_max_jobs() -> u32 {

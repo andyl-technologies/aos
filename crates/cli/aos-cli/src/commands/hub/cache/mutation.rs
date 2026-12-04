@@ -3,6 +3,7 @@
 use crate::cli::{HubReviewedApplyArgs, HubReviewedPlanArgs};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{topology_apply, topology_plan};
+use crate::commands::hub::output::HubCliResponse;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{HubRpc, hub_types};
@@ -45,7 +46,7 @@ pub(super) async fn apply_cache_mutation<Resp>(
     apply_method: impl HubRpc<Request = hub_types::ApplyCachePlanRequest, Response = Resp>,
 ) -> Result<()>
 where
-    Resp: DeserializeOwned + Serialize,
+    Resp: DeserializeOwned + Serialize + HubCliResponse,
 {
     let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
     topology_apply::<_, Resp, _>(

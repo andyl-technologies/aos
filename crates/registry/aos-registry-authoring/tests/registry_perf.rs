@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use aos_cli_ui::output::Printer;
-use aos_registry_client::registry::{fetch, objectstore};
+use aos_registry_authoring::registry::objectstore;
+use aos_registry_client::registry::fetch;
 use semver::Version;
 
 use common::{RegistryFixture, StaticHttpServer};

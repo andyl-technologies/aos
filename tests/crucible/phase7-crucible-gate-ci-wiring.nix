@@ -4,7 +4,7 @@
   attrPath ? "checks.crucible.phase7.crucibleGateCiWiring",
   dependencies ? [],
 }: let
-  rootDefault = builtins.readFile ../../default.nix;
+  rootDefault = builtins.concatStringsSep "\n" [(builtins.readFile ../../default.nix) (builtins.readFile ../checks.nix) (builtins.readFile ./_fleet-checks.nix)];
   flake = builtins.readFile ../../flake.nix;
   defaultChecks = builtins.readFile ./default.nix;
   qemuNix = builtins.readFile ../../pkgs/emulation/qemu.nix;

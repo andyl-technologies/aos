@@ -98,8 +98,17 @@ aos_dev_cache_remove_rust_tree() {
 
   # Rename under the parent lock, then do the potentially slow deletion after
   # other packages are free to start. New builds can safely recreate the key.
-  trash=$(mktemp -d "$aos_dev_cache_dir/rust/.aos-trash.XXXXXXXX")
-  mv -- "$tree" "$trash/tree"
+  if ! trash=$(mktemp -d "$aos_dev_cache_dir/rust/.aos-trash.XXXXXXXX"); then
+    for held_fd in "${held_fds[@]}"; do exec {held_fd}>&-; done
+    exec {parent_fd}>&-
+    return 1
+  fi
+  if ! mv -- "$tree" "$trash/tree"; then
+    rm -rf -- "$trash"
+    for held_fd in "${held_fds[@]}"; do exec {held_fd}>&-; done
+    exec {parent_fd}>&-
+    return 1
+  fi
   for held_fd in "${held_fds[@]}"; do exec {held_fd}>&-; done
   exec {parent_fd}>&-
   rm -rf -- "$trash"
@@ -141,7 +150,8 @@ aos_dev_cache_backend_prune() {
     while IFS= read -r -d '' entry; do
       if [[ $dry_run == true ]]; then
         printf 'would remove %s\n' "$entry"
-        size=$(du -sb "$entry" | awk '{print $1}')
+        size=$(du -sb "$entry" 2>/dev/null | awk '{print $1}') || size=0
+        [[ $size =~ ^[0-9]+$ ]] || size=0
         planned_bytes=$((planned_bytes + size))
         planned["$entry"]=1
       elif ! aos_dev_cache_remove_rust_tree "$entry"; then
@@ -152,7 +162,8 @@ aos_dev_cache_backend_prune() {
     while IFS= read -r -d '' entry; do
       if [[ $dry_run == true ]]; then
         printf 'would remove %s\n' "$entry"
-        size=$(stat -c %s "$entry")
+        size=$(stat -c %s "$entry" 2>/dev/null) || size=0
+        [[ $size =~ ^[0-9]+$ ]] || size=0
         planned_bytes=$((planned_bytes + size))
         planned["$entry"]=1
       else
@@ -161,7 +172,8 @@ aos_dev_cache_backend_prune() {
     done < <(find "$directory" -type f ! -newermt "@$cutoff" -print0)
   fi
 
-  total=$(du -sb "$directory" | awk '{print $1}')
+  total=$(du -sb "$directory" 2>/dev/null | awk '{print $1}') || total=0
+  [[ $total =~ ^[0-9]+$ ]] || total=0
   if [[ $dry_run == true ]]; then
     total=$((total - planned_bytes))
   fi
@@ -173,13 +185,15 @@ aos_dev_cache_backend_prune() {
         [[ ! ${planned["$entry"]+set} ]] || continue
         if [[ $dry_run == true ]]; then
           printf 'would remove %s\n' "$entry"
-          size=$(du -sb "$entry" | awk '{print $1}')
+          size=$(du -sb "$entry" 2>/dev/null | awk '{print $1}') || size=0
+          [[ $size =~ ^[0-9]+$ ]] || size=0
           total=$((total - size))
         else
           if ! aos_dev_cache_remove_rust_tree "$entry"; then
             printf 'aos-dev: skipped active Rust target tree %s\n' "$entry" >&2
           fi
-          total=$(du -sb "$directory" | awk '{print $1}')
+          total=$(du -sb "$directory" 2>/dev/null | awk '{print $1}') || total=0
+          [[ $total =~ ^[0-9]+$ ]] || total=0
         fi
       done < <(find "$directory" -mindepth 1 -maxdepth 1 -type d ! -name '.aos-*' -printf '%T@ %p\n' | sort -n)
     else

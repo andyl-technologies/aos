@@ -11,6 +11,8 @@
 //! is established by a second invocation that waits for the protected socket;
 //! the adapter does not implement a service-manager notification protocol.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;

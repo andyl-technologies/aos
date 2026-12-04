@@ -602,17 +602,12 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         bail!("repair destination is not a regular non-symlink file");
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("repair destination has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary
-        .as_file_mut()
-        .set_permissions(fs::Permissions::from_mode(metadata.permissions().mode()))?;
-    temporary.write_all(bytes)?;
-    temporary.as_file_mut().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    fs::File::open(parent)?.sync_all()?;
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new().mode(metadata.permissions().mode() & 0o7777),
+    )
+    .with_context(|| format!("atomically replacing {}", path.display()))?;
     Ok(())
 }
 

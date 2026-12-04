@@ -49,7 +49,7 @@ struct RetainedEffect {
 /// # Errors
 /// Returns an error for invalid authority, incomplete or conflicting ownership records,
 /// database conflicts, unavailable pinned shells, or failed durable writes.
-pub(crate) fn restore(bytes: &[u8], shells: Option<(&str, &str)>) -> Result<()> {
+pub fn restore(bytes: &[u8], shells: Option<(&str, &str)>) -> Result<()> {
     super::super::private_directory(Path::new(super::super::STATE_ROOT))?;
     let lock = lock(Path::new(super::super::STATE_ROOT), ".lock")?;
     let result = restore_at(

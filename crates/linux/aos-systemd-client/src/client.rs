@@ -6,13 +6,13 @@
 //! Method callers `await` on a per-job oneshot; the stream task owns the
 //! signal stream continuously, dodging the "stream not polled" hang.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -22,6 +22,7 @@ use crate::manager_proxy::{ListUnitsEntry, ManagerProxy, ServiceProxy, UnitProxy
 
 const SYSTEMD_ALREADY_SUBSCRIBED: &str = "org.freedesktop.systemd1.AlreadySubscribed";
 const PINNED_COMPLETION_LIMIT: usize = 1_024;
+const JOB_COMPLETION_LIMIT: usize = 1_024;
 
 /// Classification of a systemd job's terminal `result`, per the `job_result`
 /// table in systemd's `src/core/job.h`. We name only the four cases
@@ -252,6 +253,8 @@ pub enum SettleOutcome {
 struct JobRegistry {
     waiters: BTreeMap<String, oneshot::Sender<JobResult>>,
     completed: BTreeMap<String, JobResult>,
+    /// FIFO insertion order for bounded eviction of unawaited completions.
+    completed_order: VecDeque<String>,
     /// Set once the `JobRemoved` signal stream closes — i.e. the bus connection
     /// died. No further `JobRemoved` will ever arrive, so any pending or future
     /// waiter can never be satisfied. Read under the same lock as `waiters` so
@@ -260,6 +263,26 @@ struct JobRegistry {
     /// none is left to hang. The canonical case is the reconcile restarting
     /// `dbus.service` and killing the very bus it was driving.
     closed: bool,
+}
+
+impl JobRegistry {
+    fn record_completed(&mut self, path_key: String, result: JobResult) {
+        if self.completed.insert(path_key.clone(), result).is_none() {
+            self.completed_order.push_back(path_key);
+            while self.completed.len() > JOB_COMPLETION_LIMIT {
+                if let Some(oldest) = self.completed_order.pop_front() {
+                    self.completed.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn lock_job_registry(jobs: &Mutex<JobRegistry>) -> std::sync::MutexGuard<'_, JobRegistry> {
+    jobs.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[derive(Default)]
@@ -390,10 +413,11 @@ pub struct SystemdClient {
     manager: ManagerProxy<'static>,
     jobs: Arc<Mutex<JobRegistry>>,
     reloading: Arc<AtomicBool>,
-    /// One tick per observed `JobRemoved`, regardless of whether a waiter was
-    /// registered. Drained by [`SystemdClient::settle`] to tell "bus quiet"
-    /// from "bus still chattering" without inspecting the job map.
-    job_event_rx: AsyncMutex<mpsc::UnboundedReceiver<()>>,
+    /// Pending `JobRemoved` count observed since the last [`SystemdClient::settle`]
+    /// drain, paired with an O(1)-memory [`Notify`] wakeup.
+    pending_job_events: Arc<AtomicUsize>,
+    job_event_notify: Arc<Notify>,
+    job_events_closed: Arc<AtomicBool>,
     /// Background signal-listener tasks; aborted on drop.
     tasks: Vec<JoinHandle<()>>,
 }
@@ -472,7 +496,9 @@ impl SystemdClient {
 
         let jobs = Arc::new(Mutex::new(JobRegistry::default()));
         let reloading = Arc::new(AtomicBool::new(false));
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<()>();
+        let pending_job_events = Arc::new(AtomicUsize::new(0));
+        let job_event_notify = Arc::new(Notify::new());
+        let job_events_closed = Arc::new(AtomicBool::new(false));
 
         // Build the streams AFTER Subscribe so we never miss an event for a
         // job submitted later in this process.
@@ -482,8 +508,11 @@ impl SystemdClient {
         let mut tasks = Vec::with_capacity(2);
 
         // One task, double duty (see JobRegistry): route the result to any
-        // waiter (or stash it in `completed`), AND tick the settle channel.
+        // waiter (or stash it in `completed`), AND tick the settle notifier.
         let jobs_for_task = jobs.clone();
+        let pending_for_task = pending_job_events.clone();
+        let notify_for_task = job_event_notify.clone();
+        let closed_for_task = job_events_closed.clone();
         tasks.push(tokio::spawn(async move {
             while let Some(signal) = job_removed.next().await {
                 let Ok(args) = signal.args() else { continue };
@@ -491,16 +520,17 @@ impl SystemdClient {
                 let path_key = path.as_str().to_owned();
                 let result = JobResult::from_systemd(&args.result);
                 {
-                    let mut reg = jobs_for_task.lock().unwrap();
+                    let mut reg = lock_job_registry(&jobs_for_task);
                     if let Some(tx) = reg.waiters.remove(&path_key) {
                         // Fire-and-forget; if the awaiter dropped (caller timed
                         // out at a higher level), there's nothing to do.
                         let _ = tx.send(result);
                     } else {
-                        reg.completed.insert(path_key, result);
+                        reg.record_completed(path_key, result);
                     }
                 }
-                let _ = event_tx.send(());
+                pending_for_task.fetch_add(1, Ordering::AcqRel);
+                notify_for_task.notify_one();
             }
             // Stream closed = bus connection died (e.g. we just restarted
             // dbus.service out from under our own connection). No more
@@ -509,10 +539,12 @@ impl SystemdClient {
             // oneshot and returns `JobSenderDropped` instead of hanging
             // forever. Future `await_job` calls see `closed` and bail up front.
             {
-                let mut reg = jobs_for_task.lock().unwrap();
+                let mut reg = lock_job_registry(&jobs_for_task);
                 reg.closed = true;
                 reg.waiters.clear();
             }
+            closed_for_task.store(true, Ordering::Release);
+            notify_for_task.notify_waiters();
         }));
 
         let reloading_for_task = reloading.clone();
@@ -529,7 +561,9 @@ impl SystemdClient {
             manager,
             jobs,
             reloading,
-            job_event_rx: AsyncMutex::new(event_rx),
+            pending_job_events,
+            job_event_notify,
+            job_events_closed,
             tasks,
         })
     }
@@ -615,7 +649,7 @@ impl SystemdClient {
     async fn await_job(&self, path: OwnedObjectPath) -> Result<JobOutcome> {
         let path_key = path.as_str().to_owned();
         let rx = {
-            let mut reg = self.jobs.lock().unwrap();
+            let mut reg = lock_job_registry(&self.jobs);
             if let Some(result) = reg.completed.remove(&path_key) {
                 return Ok(JobOutcome {
                     job_path: path,
@@ -741,7 +775,7 @@ impl SystemdClient {
             .build()
             .await?;
         let iface = zbus::names::InterfaceName::try_from("org.freedesktop.systemd1.Unit")
-            .expect("static interface name is valid");
+            .map_err(zbus::Error::from)?;
         Ok(props.get(iface, prop).await?)
     }
 
@@ -843,18 +877,35 @@ impl SystemdClient {
     pub async fn settle(&self) -> Result<usize> {
         let mut count = 0usize;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-        let mut rx = self.job_event_rx.lock().await;
         loop {
+            let batch = self.pending_job_events.swap(0, Ordering::AcqRel);
+            if batch > 0 {
+                count = count.saturating_add(batch);
+                continue;
+            }
+            if self.job_events_closed.load(Ordering::Acquire) {
+                count = count.saturating_add(self.pending_job_events.swap(0, Ordering::AcqRel));
+                break;
+            }
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
             }
             let tick = Duration::from_millis(250).min(deadline - now);
-            match tokio::time::timeout(tick, rx.recv()).await {
-                Ok(Some(())) => count += 1,
-                // Channel closed (bus died) or the patience window elapsed
-                // with no new event: the bus is quiet, we're done.
-                Ok(None) | Err(_) => break,
+            let notified = self.job_event_notify.notified();
+            // Re-check after constructing `Notified` so an event arriving
+            // between `swap` and registration cannot be missed.
+            let recheck = self.pending_job_events.swap(0, Ordering::AcqRel);
+            if recheck > 0 {
+                count = count.saturating_add(recheck);
+                continue;
+            }
+            if self.job_events_closed.load(Ordering::Acquire) {
+                break;
+            }
+            if tokio::time::timeout(tick, notified).await.is_err() {
+                count = count.saturating_add(self.pending_job_events.swap(0, Ordering::AcqRel));
+                break;
             }
         }
         Ok(count)
@@ -1930,5 +1981,21 @@ mod pinned_tests {
         assert_eq!(registry.pending_calls, 0);
         assert!(registry.completed.is_empty());
         assert!(registry.waiters.is_empty());
+    }
+
+    #[test]
+    fn job_registry_bounds_unawaited_completions_fifo() {
+        let mut reg = JobRegistry::default();
+        for i in 0..(JOB_COMPLETION_LIMIT + 10) {
+            reg.record_completed(format!("/job/{i}"), JobResult::Done);
+        }
+        assert_eq!(reg.completed.len(), JOB_COMPLETION_LIMIT);
+        assert!(!reg.completed.contains_key("/job/0"));
+        assert!(!reg.completed.contains_key("/job/9"));
+        assert!(reg.completed.contains_key("/job/10"));
+        assert!(
+            reg.completed
+                .contains_key(&format!("/job/{}", JOB_COMPLETION_LIMIT + 9))
+        );
     }
 }

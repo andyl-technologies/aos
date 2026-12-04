@@ -7,6 +7,7 @@ description = "Pure-Rust, no-IO reader for the AOS registry wire surface: loose 
 
 [dependencies]
 aos-core.workspace = true
+aos-sshsig.workspace = true
 anyhow = { workspace = true }
 aos-oci-types = { workspace = true }
 sha2 = { workspace = true }
@@ -25,3 +26,9 @@ toml = { workspace = true }
 # JSON (de)serialization for the cache-stack database storage form
 # (`stack::StackNode::to_json`). Pure-Rust and wasm32-clean.
 serde_json = { workspace = true }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

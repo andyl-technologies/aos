@@ -449,20 +449,8 @@ fn read_root_dir(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
 
 /// Write data to a file atomically via a temp file and rename.
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let parent = path.parent().context("path has no parent directory")?;
-    let file_name = path
-        .file_name()
-        .context("path has no file name")?
-        .to_string_lossy();
-    let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
-    let tmp_path = parent.join(&tmp_name);
-
-    std::fs::write(&tmp_path, data)
-        .with_context(|| format!("writing temp file {}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, path)
-        .with_context(|| format!("renaming {} -> {}", tmp_path.display(), path.display()))?;
-
-    Ok(())
+    aos_fs::write_atomic(path, data, aos_fs::AtomicWriteOptions::new().mode(0o644))
+        .with_context(|| format!("atomically writing {}", path.display()))
 }
 
 // ---------------------------------------------------------------------------

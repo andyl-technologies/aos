@@ -95,7 +95,7 @@ impl Commands {
             return Ok(None);
         };
 
-        match command {
+        match command.as_ref() {
             DocCmd::Repo { .. } | DocCmd::Runtime { .. } => Ok(None),
             DocCmd::Package {
                 package,

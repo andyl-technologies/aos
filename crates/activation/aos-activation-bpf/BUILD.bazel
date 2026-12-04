@@ -1,0 +1,159 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:bpf.bzl", "aos_bpf_object")
+load("//tools/bazel/rules:compile.bzl", "cc_binary", "rust_library", "rust_static_binary")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-activation-bpf",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "eBPF LSM and network policy activation providers",
+)
+
+rust_library(
+    name = "aos_activation_bpf",
+    crate_name = "aos_activation_bpf",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**/*.rs"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/activation/aos-activation:aos_activation",
+        "//crates/core/aos-core:aos_core",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:rustix",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+rust_static_binary(
+    name = "aos-ebpf-lsm-provider",
+    srcs = ["src/bin/aos-ebpf-lsm-provider.rs"],
+    crate_root = "src/bin/aos-ebpf-lsm-provider.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_activation_bpf",
+        "//crates/activation/aos-activation:aos_activation",
+    ],
+)
+
+rust_static_binary(
+    name = "aos-ebpf-net-policy-provider",
+    srcs = ["src/bin/aos-ebpf-net-policy-provider.rs"],
+    crate_root = "src/bin/aos-ebpf-net-policy-provider.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_activation_bpf",
+        "//crates/activation/aos-activation:aos_activation",
+    ],
+)
+
+aos_bpf_object(
+    name = "aos_ebpf_lsm_task_audit_bpf",
+    src = "//pkgs/security:aos-ebpf-lsm-policy.bpf.c",
+    out = "aos-ebpf-lsm-task-audit.bpf.o",
+)
+
+cc_binary(
+    name = "aos-ebpf-lsm-loader",
+    srcs = ["//pkgs/security:aos-ebpf-lsm-policy.c"],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    deps = [
+        "@aos_bpf_tools//:linux_headers",
+        "@aos_native//:json_c",
+        "@aos_native//:libbpf",
+    ],
+)
+
+aos_bpf_object(
+    name = "aos_ebpf_net_policy_bpf",
+    src = "//pkgs/security:aos-ebpf-net-policy.bpf.c",
+    out = "aos-ebpf-net-policy.bpf.o",
+)
+
+cc_binary(
+    name = "aos-ebpf-net-policy-loader",
+    srcs = ["//pkgs/security:aos-ebpf-net-policy.c"],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    deps = [
+        "@aos_bpf_tools//:linux_headers",
+        "@aos_native//:json_c",
+        "@aos_native//:libbpf",
+    ],
+)
+
+rust_test(
+    name = "aos_activation_bpf_test",
+    crate = ":aos_activation_bpf",
+    deps = ["@aos_crates//:tempfile"],
+)
+
+aos_package(
+    name = "lsm_package",
+    artifacts = {
+        ":aos-ebpf-lsm-provider": "bin/aos-ebpf-lsm-provider",
+        ":aos-ebpf-lsm-loader": "libexec/aos-ebpf-lsm-loader",
+        ":aos_ebpf_lsm_task_audit_bpf": "lib/bpf/aos-ebpf-lsm-task-audit.bpf.o",
+    },
+    executables = [
+        "bin/aos-ebpf-lsm-provider",
+        "libexec/aos-ebpf-lsm-loader",
+    ],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-ebpf-lsm-policy",
+    version = "0.1.0",
+)
+
+aos_package(
+    name = "network_package",
+    artifacts = {
+        ":aos-ebpf-net-policy-provider": "bin/aos-ebpf-net-policy-provider",
+        ":aos-ebpf-net-policy-loader": "libexec/aos-ebpf-net-policy-loader",
+        ":aos_ebpf_net_policy_bpf": "lib/bpf/aos-ebpf-net-policy.bpf.o",
+    },
+    executables = [
+        "bin/aos-ebpf-net-policy-provider",
+        "libexec/aos-ebpf-net-policy-loader",
+    ],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-ebpf-net-policy",
+    version = "0.1.0",
+)
+
+aos_package(
+    name = "package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-ebpf-lsm-provider": "bin/aos-ebpf-lsm-provider",
+        ":aos-ebpf-lsm-loader": "libexec/aos-ebpf-lsm-loader",
+        ":aos_ebpf_lsm_task_audit_bpf": "lib/bpf/aos-ebpf-lsm-task-audit.bpf.o",
+        ":aos-ebpf-net-policy-provider": "bin/aos-ebpf-net-policy-provider",
+        ":aos-ebpf-net-policy-loader": "libexec/aos-ebpf-net-policy-loader",
+        ":aos_ebpf_net_policy_bpf": "lib/bpf/aos-ebpf-net-policy.bpf.o",
+    },
+    executables = [
+        "bin/aos-ebpf-lsm-provider",
+        "libexec/aos-ebpf-lsm-loader",
+        "bin/aos-ebpf-net-policy-provider",
+        "libexec/aos-ebpf-net-policy-loader",
+    ],
+)
