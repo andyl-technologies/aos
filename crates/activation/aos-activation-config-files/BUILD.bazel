@@ -24,6 +24,7 @@ rust_library(
     package = PACKAGE,
     rustc_env_files = ["@aos_runtime_tools//:configuration_provider.env"],
     deps = [
+        "//crates/activation/aos-activation:aos_activation",
         "//crates/core/aos-fs:aos_fs",
         "@aos_crates//:anyhow",
         "@aos_crates//:rustix",
@@ -40,6 +41,7 @@ rust_binary(
     package = PACKAGE,
     deps = [
         ":aos_activation_config_files",
+        "//crates/activation/aos-activation:aos_activation",
         "@aos_crates//:anyhow",
         "@aos_crates//:serde_json",
     ],

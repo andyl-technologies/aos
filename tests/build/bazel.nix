@@ -134,8 +134,7 @@
       "crates/accache/accache"
       "crates/accache/accache-frontend"
       "crates/activation/aos-activation"
-      "crates/activation/aos-activation-bpf-lsm"
-      "crates/activation/aos-activation-bpf-network"
+      "crates/activation/aos-activation-bpf"
       "crates/activation/aos-activation-config-files"
       "crates/activation/aos-activation-filesystem"
       "crates/activation/aos-activation-kubernetes"
@@ -155,8 +154,8 @@
     extraFiles = ebpfSecurityFiles;
     analysisTargets = [
       "//crates/accache/accache:package"
-      "//crates/activation/aos-activation-bpf-lsm:package"
-      "//crates/activation/aos-activation-bpf-network:package"
+      "//crates/activation/aos-activation-bpf:lsm_package"
+      "//crates/activation/aos-activation-bpf:network_package"
       "//crates/activation/aos-activation-nftables:package"
       "//crates/activation/aos-activation-nix-store:package"
       "//crates/activation/aos-activation-storage:package"
@@ -423,8 +422,7 @@ in
       targets = [
         "//crates/accache/accache:accache_test"
         "//crates/accache/accache-frontend:accache_frontend_test"
-        "//crates/activation/aos-activation-bpf-lsm:aos_activation_bpf_lsm_test"
-        "//crates/activation/aos-activation-bpf-network:aos_activation_bpf_network_test"
+        "//crates/activation/aos-activation-bpf:aos_activation_bpf_test"
         "//crates/activation/aos-activation-config-files:aos_activation_config_files_test"
         "//crates/activation/aos-activation-filesystem:aos_activation_filesystem_test"
         "//crates/activation/aos-activation-kubernetes:aos_activation_kubernetes_test"
@@ -432,6 +430,7 @@ in
         "//crates/activation/aos-activation-nix-store:aos_activation_nix_store_test"
         "//crates/activation/aos-activation-storage:aos_activation_storage_test"
         "//crates/activation/aos-activation-sysctl:aos_activation_sysctl_test"
+        "//crates/activation/aos-activation-systemd:aos_activation_systemd_test"
         "//crates/activation/aos-activation-systemd:aos_systemd_credential_encrypt_test"
         "//crates/activation/aos-activation-systemd:aos_systemd_native_resource_provider_test"
       ];
@@ -441,8 +440,8 @@ in
       workspace = activationAndAccacheWorkspace;
       targets = [
         "//crates/accache/accache:package"
-        "//crates/activation/aos-activation-bpf-lsm:package"
-        "//crates/activation/aos-activation-bpf-network:package"
+        "//crates/activation/aos-activation-bpf:lsm_package"
+        "//crates/activation/aos-activation-bpf:network_package"
         "//crates/activation/aos-activation-config-files:package"
         "//crates/activation/aos-activation-filesystem:package"
         "//crates/activation/aos-activation-kubernetes:package"
@@ -816,8 +815,8 @@ in
       pname = "aos-bazel-static-and-ebpf-build";
       workspace = activationAndAccacheWorkspace;
       targets = [
-        "//crates/activation/aos-activation-bpf-lsm:package"
-        "//crates/activation/aos-activation-bpf-network:package"
+        "//crates/activation/aos-activation-bpf:lsm_package"
+        "//crates/activation/aos-activation-bpf:network_package"
         "//crates/activation/aos-activation-nix-store:package"
       ];
     };
@@ -829,17 +828,17 @@ in
       runtimeDeps = [];
     };
     ebpf-lsm-package = pkgs.mkAosBazelPackage {
-      pname = "aos-activation-bpf-lsm";
+      pname = "aos-ebpf-lsm-policy";
       version = "0.1.0";
       build = static-and-ebpf-build;
-      packageLabel = "//crates/activation/aos-activation-bpf-lsm:package";
+      packageLabel = "//crates/activation/aos-activation-bpf:lsm_package";
       runtimeDeps = [pkgs.gcc-libs pkgs.libbpf pkgs.json-c];
     };
     ebpf-net-package = pkgs.mkAosBazelPackage {
-      pname = "aos-activation-bpf-network";
+      pname = "aos-ebpf-net-policy";
       version = "0.1.0";
       build = static-and-ebpf-build;
-      packageLabel = "//crates/activation/aos-activation-bpf-network:package";
+      packageLabel = "//crates/activation/aos-activation-bpf:network_package";
       runtimeDeps = [pkgs.gcc-libs pkgs.libbpf pkgs.json-c];
     };
     cross-aarch64-build =

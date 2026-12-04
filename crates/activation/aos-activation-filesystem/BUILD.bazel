@@ -42,8 +42,7 @@ rust_binary(
     package = PACKAGE,
     deps = [
         ":aos_activation_filesystem",
-        "//crates/modules/aos-module-format:aos_module_format",
-        "@aos_crates//:anyhow",
+        "//crates/activation/aos-activation:aos_activation",
     ],
 )
 

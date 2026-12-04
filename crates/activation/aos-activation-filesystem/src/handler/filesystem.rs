@@ -498,69 +498,6 @@ pub(super) fn resolve_identity(path: &Path, name: &str, field: usize, label: &st
         .with_context(|| format!("{label} has an invalid numeric identity"))
 }
 
-pub(super) fn ensure_private_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).context("creating filesystem provider state directory")?;
-    let metadata = fs::symlink_metadata(path).context("inspecting provider state directory")?;
-    ensure!(
-        metadata.is_dir(),
-        "filesystem provider state path is not a directory"
-    );
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-pub(super) struct StateLock {
-    _file: File,
-}
-
-impl StateLock {
-    // Monotonic time bounds lock acquisition only; it never enters provider state.
-    #[allow(clippy::disallowed_methods)]
-    pub(super) fn acquire(state_root: &Path, remaining_millis: u64) -> Result<Self> {
-        ensure_private_directory(state_root)?;
-        let path = state_root.join("mutation.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-            .context("opening filesystem provider state lock")?;
-        let metadata = file
-            .metadata()
-            .context("inspecting filesystem provider state lock")?;
-        ensure!(
-            metadata.is_file(),
-            "filesystem provider state lock is not a regular file"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            ensure!(
-                metadata.nlink() == 1,
-                "filesystem provider state lock is hard-linked"
-            );
-        }
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(remaining_millis))
-            .context("storage lock deadline overflow")?;
-        loop {
-            match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(Self { _file: file }),
-                Err(error)
-                    if error == rustix::io::Errno::WOULDBLOCK && Instant::now() < deadline =>
-                {
-                    thread::sleep(LOCK_RETRY);
-                }
-                Err(error) => {
-                    return Err(error).context("acquiring filesystem provider state lock");
-                }
-            }
-        }
-    }
-}
-
 /// Publishes an owned symlink through a verified parent directory descriptor.
 pub(super) fn symlink_tree_atomic(
     source: &Path,

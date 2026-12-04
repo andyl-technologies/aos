@@ -6,6 +6,8 @@
 //! security-relevant scalar fields; unrelated repeatable fields such as
 //! `console=` remain outside its policy.
 
+#![forbid(unsafe_code)]
+
 pub mod pe;
 
 use std::error::Error;

@@ -103,18 +103,7 @@ impl NativeFilesystem {
     /// failed mutation, or an incompatible process action.
     pub fn handle(&self, purpose: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let invocation: NativeInvocation = serde_json::from_slice(bytes)?;
-        ensure!(
-            matches!(purpose, "apply" | "remove" | "observe"),
-            "unsupported native filesystem action"
-        );
-        ensure!(
-            purpose == "observe"
-                || matches!(
-                    (purpose, invocation.action),
-                    ("apply", Action::Apply) | ("remove", Action::Remove)
-                ),
-            "process action differs from invocation"
-        );
+        validate_purpose_action(purpose, invocation.action)?;
         let identity = &invocation.effect.identity;
         let domain = identity
             .iter()
@@ -142,7 +131,11 @@ impl NativeFilesystem {
             &self.state_root,
             &self.roots.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
         )?;
-        let _lock = StateLock::acquire(&self.state_root, invocation.effect.timeout_ms)?;
+        let _lock = StateDirLock::acquire_with(
+            &self.state_root,
+            "mutation.lock",
+            LockMode::Timeout(Duration::from_millis(invocation.effect.timeout_ms)),
+        )?;
         let input: Input = if operation == "privilegedExecutable" {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -837,6 +830,12 @@ impl NativeFilesystem {
             }
         };
         Ok(serde_json::to_vec(&output)?)
+    }
+}
+
+impl NativeProvider for NativeFilesystem {
+    fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
+        Self::handle(self, purpose, input)
     }
 }
 

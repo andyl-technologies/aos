@@ -4,6 +4,8 @@
 //! pending destination evidence until path retirement has been synchronized.
 //! `format` owns resolved encoding and `io` owns durable filesystem operations.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read as _;
@@ -12,30 +14,15 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, ensure};
+use aos_activation::activation::Action;
+use aos_activation::provider::{ProviderInvocation, StateDirLock, validate_purpose_action};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod format;
 mod io;
 
-#[derive(Deserialize)]
-struct Invocation {
-    id: String,
-    revision: String,
-    input: Input,
-    effect: Effect,
-    #[serde(default = "apply_action")]
-    action: String,
-}
-
-fn apply_action() -> String {
-    "apply".into()
-}
-
-#[derive(Deserialize)]
-struct Effect {
-    identity: Vec<String>,
-}
+type Invocation = ProviderInvocation<Input>;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -119,12 +106,8 @@ pub fn handle(action: &str, document: &[u8], state_directory: &Path) -> Result<V
             && identity[identity.len() - 3..identity.len() - 1] == ["configuration", "file"],
         "unsupported native configuration operation"
     );
-    ensure!(
-        matches!(invocation.action.as_str(), "apply" | "remove")
-            && (action == "observe" || action == invocation.action),
-        "process action differs from invocation"
-    );
-    let _lock = io::lock(state_directory)?;
+    validate_purpose_action(action, invocation.action)?;
+    let _lock = StateDirLock::acquire_exclusive(state_directory)?;
     let receipt_path =
         state_directory.join(format!("{}.json", io::digest(invocation.id.as_bytes())));
     let mut receipt = match io::regular(&receipt_path)? {
@@ -168,7 +151,7 @@ pub fn handle(action: &str, document: &[u8], state_directory: &Path) -> Result<V
     let expected = io::digest(&contents);
     let current = io::read_digest(path)?;
     match action {
-        "observe" if invocation.action == "remove" => {
+        "observe" if invocation.action == Action::Remove => {
             observe_removal(receipt.as_ref(), current, &receipt_path)
         }
         "observe" => {

@@ -31,9 +31,8 @@ in
       role = "public-package";
     };
     pname = "aos-ebpf-net-policy";
-    packageName = "aos-activation-bpf-network";
     inherit version;
-    packageLabel = "//crates/activation/aos-activation-bpf-network:package";
+    packageLabel = "//crates/activation/aos-activation-bpf:network_package";
     smokeTest = lib.qualification.providerExecutableProbe {
       name = "aos-ebpf-net-policy-provider";
       entryPoint = "bin/aos-ebpf-net-policy-provider";

@@ -32,6 +32,8 @@
 //! fixtures. Real block-device probing and live metadata services remain
 //! integration-tested by the selected provider package.
 
+#![forbid(unsafe_code)]
+
 pub mod aws;
 pub mod bundle;
 pub mod cloud;

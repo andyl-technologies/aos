@@ -4,17 +4,15 @@ use crate::process::run_native;
 use anyhow::{Context as _, Result, ensure};
 use aos_activation::activation::{Action, Invocation};
 use aos_storage_layout::{
-    CanonicalProvisioningSource, ProvisioningMarkerObservation, ProvisioningMarkerState,
-    normalize_marker_uuid, validate_provisioning_marker_observation,
+    CanonicalProvisioningSource, FALLBACK_LABEL, OPERATOR_LABEL, PENDING_LABEL,
+    ProvisioningMarkerObservation, ProvisioningMarkerState, normalize_marker_uuid,
+    validate_provisioning_marker_observation,
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::path::{Component, Path, PathBuf};
 
 const OBSERVATION_SCHEMA: &str = "aos.storage.provisioning-marker-observation/v1";
-const PENDING_LABEL: &str = "aos-provisioning-pending-v1";
-const OPERATOR_LABEL: &str = "aos-provenance-operator-v1";
-const FALLBACK_LABEL: &str = "aos-provenance-fallback-v1";
 const MARKER_TYPE_GUID: &str = "163bea60-58c7-46e7-b69a-6846a5a688af";
 
 #[derive(Deserialize)]

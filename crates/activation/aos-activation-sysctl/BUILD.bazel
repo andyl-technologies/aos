@@ -23,6 +23,7 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = [
+        "//crates/activation/aos-activation:aos_activation",
         "//crates/core/aos-core:aos_core",
         "@aos_crates//:anyhow",
         "@aos_crates//:rustix",
@@ -38,7 +39,7 @@ rust_static_binary(
     package = PACKAGE,
     deps = [
         ":aos_activation_sysctl",
-        "@aos_crates//:anyhow",
+        "//crates/activation/aos-activation:aos_activation",
     ],
 )
 
