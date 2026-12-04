@@ -479,7 +479,6 @@ dependencies = [
  "aos-fs",
  "aos-hub-api",
  "aos-hub-client",
- "aos-hub-cutover",
  "aos-hub-db",
  "aos-hub-model",
  "aos-hub-native",
@@ -684,25 +683,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
-]
-
-[[package]]
-name = "aos-hub-cutover"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aos-cli-ui",
- "aos-release-format",
- "base64 0.22.1",
- "clap",
- "ed25519-dalek",
- "libc",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
 ]
 
 [[package]]

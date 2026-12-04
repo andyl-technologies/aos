@@ -69,11 +69,6 @@ ALLOWED_MISSING_PATHS = {
         "docs/engineering/crucible/campaigns/performance-baseline.md",
         "tests/crucible/fixtures/campaign-performance-reference-baseline-v1.env",
     ),
-    # Updated by the Hub topology-cutover documentation PR.
-    (
-        "docs/engineering/hub/topology-cutover.md",
-        "crates/cli/aos-cli/src/commands/hub_cutover_verify/",
-    ),
 }
 
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")

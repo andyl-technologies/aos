@@ -1,34 +1,9 @@
-//! Arguments for `aos hub topology`, `surface`, and `instance` subcommands.
+//! Arguments for `aos hub surface` and `instance` subcommands.
 
 use clap::{Args, Subcommand};
 
 use super::{HubAccessArgs, HubAccessPolicyArgs, ReviewedCmd};
 use crate::cli::{HubInstanceSettingsSectionCmd, HubReviewedPlanArgs};
-
-#[derive(Subcommand)]
-pub enum HubTopologyCmd {
-    /// Operate on one-shot topology cutover artifacts
-    Cutover {
-        #[command(subcommand)]
-        command: HubTopologyCutoverCmd,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum HubTopologyCutoverCmd {
-    /// Install the exact running verifier bytes into a fresh bundle path
-    MaterializeVerifier(HubTopologyCutoverMaterializeVerifierArgs),
-    /// Canonicalize, digest, and sign a cutover bundle
-    Generate(HubTopologyCutoverGenerateArgs),
-    /// Verify schemas, canonical digests, signatures, fixtures, and semantics
-    Verify(HubTopologyCutoverVerifyArgs),
-}
-
-pub use aos_hub_cutover::{
-    GenerateArgs as HubTopologyCutoverGenerateArgs,
-    MaterializeVerifierArgs as HubTopologyCutoverMaterializeVerifierArgs,
-    VerifyArgs as HubTopologyCutoverVerifyArgs,
-};
 
 #[derive(Subcommand)]
 pub enum HubInstanceCmd {
