@@ -327,6 +327,8 @@
       "release/aos-release-format"
       "terrane/terrane-cbor"
       "terrane/terrane-core"
+      "terrane/terrane-format"
+      "terrane/terrane-pack"
     ];
   };
   accacheDeps = import ../../tools/_accache-deps.nix {

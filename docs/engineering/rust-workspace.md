@@ -149,7 +149,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 86 member packages. Packages inherit the workspace
+The workspace has 88 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -238,4 +238,6 @@ The workspace has 86 member packages. Packages inherit the workspace
 | `terrane-cbor` | [terrane/terrane-cbor](../../crates/terrane/terrane-cbor/Cargo.toml) | Strict deterministic 5-type CBOR codec for Terrane objects |
 | `terrane-conformance` | [terrane/terrane-conformance](../../crates/terrane/terrane-conformance/Cargo.toml) | Terrane formal specification vector loader, JSON translators, and conformance suites |
 | `terrane-core` | [terrane/terrane-core](../../crates/terrane/terrane-core/Cargo.toml) | Portable core data models, hashing, chunking, tree algebra, history, and ref rules for Terrane |
+| `terrane-format` | [terrane/terrane-format](../../crates/terrane/terrane-format/Cargo.toml) | Canonical wire formats, tree node codecs, commit signing, store keys, and records for Terrane |
+| `terrane-pack` | [terrane/terrane-pack](../../crates/terrane/terrane-pack/Cargo.toml) | Content-addressed pack framing, binary-search pack indexes, and hardened pack verification for Terrane |
 | `aos-transfer` | [transfer/aos-transfer](../../crates/transfer/aos-transfer/Cargo.toml) | Reusable HTTP, streaming transfer, and transport utilities |
