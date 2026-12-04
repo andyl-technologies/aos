@@ -83,6 +83,45 @@ where
         anchors.select_deepest_ancestor(lineage, target)
     }
 
+    /// Selects the retained anchor matching the exact source configuration that
+    /// `hot_fork.try_execute` checks out (`configuration` for `Discover`, `parent`
+    /// for `Branch`).
+    fn select_source_anchor(
+        &self,
+        input: &CrucibleAttemptExecution,
+        context: &AttemptExecutionContext,
+    ) -> Option<HotForkAnchorSelection> {
+        let selection = self.select_deepest_anchor(input, context)?;
+        let source_config = hot_fork_source_configuration(input);
+        if selection.anchor().configuration() == source_config {
+            return Some(selection);
+        }
+        // For `Discover`, `source_config` equals `input.start().configuration()`;
+        // a strict ancestor cannot satisfy the exact source key. For `Branch`,
+        // `select_deepest_anchor` inspects `selected`, so look up `parent`.
+        if source_config == input.start().configuration() {
+            return None;
+        }
+        let lineage = input.lineage().id().ok()?;
+        let anchors = self.anchors.as_ref()?.lock().ok()?;
+        let parent_selection = anchors.select_deepest_ancestor(lineage, source_config)?;
+        (parent_selection.anchor().configuration() == source_config).then_some(parent_selection)
+    }
+
+    /// Prunes a declined speculative anchor matching its exact retained boundary.
+    fn prune_stale_anchor(&self, anchor: &crate::qemu_hot_fork_world::HotForkAnchorRoot) {
+        if let Some(anchors) = self.anchors.as_ref()
+            && let Ok(mut guard) = anchors.lock()
+        {
+            guard.remove_if_boundary(
+                anchor.lineage(),
+                anchor.scenario(),
+                anchor.configuration_id(),
+                anchor.boundary(),
+            );
+        }
+    }
+
     /// Reports whether `input` and `context` may be routed to the hot-fork runner.
     ///
     /// Both canonical-genesis starts and demanded `ExactCheckpoint` resumes are
@@ -99,6 +138,16 @@ where
                 input.start(),
                 crate::CrucibleResolvedAttemptStart::AfterAttempt { .. }
             )
+    }
+}
+
+fn hot_fork_source_configuration(
+    input: &CrucibleAttemptExecution,
+) -> &crucible_engine::Configuration {
+    match input.start() {
+        crate::CrucibleResolvedAttemptStart::Discover { configuration } => configuration,
+        crate::CrucibleResolvedAttemptStart::Branch { parent, .. } => parent,
+        crate::CrucibleResolvedAttemptStart::AfterAttempt { .. } => input.start().configuration(),
     }
 }
 
@@ -142,7 +191,29 @@ where
         }
 
         if Self::hot_fork_eligible(input, context) {
-            let _selected_anchor = self.select_deepest_anchor(input, context);
+            // Preserve explicitly demanded exact checkpoints untouched; only bind
+            // a retained catalog anchor when the attempt did not pin one.
+            if context.resume_checkpoint().is_none()
+                && let Some(selected_anchor) = self.select_source_anchor(input, context)
+                && let crate::QemuHotForkSourceWorldBoundary::ExactCheckpoint(checkpoint) =
+                    selected_anchor.anchor().boundary()
+            {
+                let anchor_context = context.clone().with_resume_checkpoint(Some(checkpoint));
+                match self
+                    .hot_fork
+                    .try_execute(input, &anchor_context)
+                    .map_err(|failure| failure.map(QemuHotFirstExecutionRouterError::HotFork))?
+                {
+                    QemuHotForkWorldExecutionAttempt::Declined => {
+                        self.prune_stale_anchor(selected_anchor.anchor());
+                    }
+                    QemuHotForkWorldExecutionAttempt::Executed(outcome) => {
+                        self.pending = Some(QemuHotFirstPendingRoute::HotFork);
+                        return Ok(outcome);
+                    }
+                }
+            }
+
             match self
                 .hot_fork
                 .try_execute(input, context)
@@ -807,5 +878,438 @@ mod tests {
                 .select_deepest_anchor(&input, &capture_context)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn router_executes_using_selected_exact_anchor_and_shares_catalog_across_workers() {
+        let (input, result) = test_execution_input();
+        let lineage = input.lineage().id().expect("lineage id");
+        let node_ids = input
+            .scenario()
+            .world()
+            .vm_nodes()
+            .iter()
+            .map(|vm| vm.id.clone())
+            .collect::<Vec<_>>();
+        let retained_cp = test_checkpoint(0x81);
+        let shared_catalog = Arc::new(Mutex::new(HotForkAnchorCatalog::new()));
+
+        let seen_a = Arc::new(Mutex::new(Vec::new()));
+        let fallback_calls_a = Arc::new(AtomicUsize::new(0));
+        let mut worker_a = QemuHotFirstExecutionRouter::new(
+            QemuHotForkWorldExecutionRunner::new(
+                StubHotForkFactory {
+                    eligible_checkpoint: Some(retained_cp),
+                    seen_checkpoints: Arc::clone(&seen_a),
+                    reconciliations: Arc::new(AtomicUsize::new(0)),
+                    recoveries: Arc::new(AtomicUsize::new(0)),
+                },
+                StubDriver {
+                    result: result.clone(),
+                },
+            ),
+            StubFallbackRunner {
+                result: result.clone(),
+                calls: Arc::clone(&fallback_calls_a),
+                reconciliations: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .with_anchor_catalog(Arc::clone(&shared_catalog));
+
+        let seen_b = Arc::new(Mutex::new(Vec::new()));
+        let fallback_calls_b = Arc::new(AtomicUsize::new(0));
+        let mut worker_b = QemuHotFirstExecutionRouter::new(
+            QemuHotForkWorldExecutionRunner::new(
+                StubHotForkFactory {
+                    eligible_checkpoint: Some(retained_cp),
+                    seen_checkpoints: Arc::clone(&seen_b),
+                    reconciliations: Arc::new(AtomicUsize::new(0)),
+                    recoveries: Arc::new(AtomicUsize::new(0)),
+                },
+                StubDriver {
+                    result: result.clone(),
+                },
+            ),
+            StubFallbackRunner {
+                result,
+                calls: Arc::clone(&fallback_calls_b),
+                reconciliations: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .with_anchor_catalog(Arc::clone(&shared_catalog));
+
+        // Before any anchor is registered, worker A sees None and falls back.
+        let ctx_a = test_context(&input, 0x81);
+        let outcome_a = worker_a
+            .execute(&input, &ctx_a)
+            .expect("empty catalog falls back cleanly");
+        assert_eq!(
+            outcome_a.materialization(),
+            CrucibleMaterializationTier::ExactRestore
+        );
+        assert_eq!(*seen_a.lock().expect("seen_a"), vec![None]);
+        assert_eq!(fallback_calls_a.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            worker_a
+                .reconcile_execution(AttemptExecutionDisposition::Canceled)
+                .expect("reconcile worker_a"),
+            AttemptExecutionReconciliationStep::Complete
+        );
+
+        // Register an exact anchor in the shared catalog (as another worker/attempt would).
+        let anchor = crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+            lineage,
+            input.start().configuration().clone(),
+            crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                retained_cp,
+            ),
+            crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(b"shared-anchor")),
+            node_ids,
+        )
+        .expect("anchor root");
+        shared_catalog
+            .lock()
+            .expect("catalog lock")
+            .register(anchor);
+
+        // Worker B with an unpinned context immediately selects and routes through `retained_cp`.
+        let ctx_b = test_context(&input, 0x82);
+        let outcome_b = worker_b
+            .execute(&input, &ctx_b)
+            .expect("shared exact anchor executes via hot fork");
+        assert_eq!(
+            outcome_b.materialization(),
+            CrucibleMaterializationTier::HotFork
+        );
+        assert_eq!(*seen_b.lock().expect("seen_b"), vec![Some(retained_cp)]);
+        assert_eq!(fallback_calls_b.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            worker_b
+                .reconcile_execution(AttemptExecutionDisposition::Canceled)
+                .expect("reconcile worker_b"),
+            AttemptExecutionReconciliationStep::Complete
+        );
+    }
+
+    #[test]
+    fn router_prunes_stale_anchor_on_decline_and_falls_back_cleanly() {
+        let (input, result) = test_execution_input();
+        let lineage = input.lineage().id().expect("lineage id");
+        let node_ids = input
+            .scenario()
+            .world()
+            .vm_nodes()
+            .iter()
+            .map(|vm| vm.id.clone())
+            .collect::<Vec<_>>();
+        let stale_cp = test_checkpoint(0x83);
+        let other_cp = test_checkpoint(0x84);
+        let catalog = Arc::new(Mutex::new(HotForkAnchorCatalog::new()));
+        catalog.lock().expect("catalog").register(
+            crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+                lineage,
+                input.start().configuration().clone(),
+                crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                    stale_cp,
+                ),
+                crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(b"stale")),
+                node_ids,
+            )
+            .expect("stale anchor"),
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let mut router = QemuHotFirstExecutionRouter::new(
+            QemuHotForkWorldExecutionRunner::new(
+                StubHotForkFactory {
+                    eligible_checkpoint: Some(other_cp),
+                    seen_checkpoints: Arc::clone(&seen),
+                    reconciliations: Arc::new(AtomicUsize::new(0)),
+                    recoveries: Arc::new(AtomicUsize::new(0)),
+                },
+                StubDriver {
+                    result: result.clone(),
+                },
+            ),
+            StubFallbackRunner {
+                result,
+                calls: Arc::clone(&fallback_calls),
+                reconciliations: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .with_anchor_catalog(Arc::clone(&catalog));
+
+        // First attempt probes stale_cp, prunes it on decline, probes None, and falls back.
+        let ctx_first = test_context(&input, 0x85);
+        let outcome = router
+            .execute(&input, &ctx_first)
+            .expect("stale anchor falls back cleanly");
+        assert_eq!(
+            outcome.materialization(),
+            CrucibleMaterializationTier::ExactRestore
+        );
+        assert_eq!(*seen.lock().expect("seen"), vec![Some(stale_cp), None]);
+        assert!(catalog.lock().expect("catalog").is_empty());
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            router
+                .reconcile_execution(AttemptExecutionDisposition::Canceled)
+                .expect("reconcile first"),
+            AttemptExecutionReconciliationStep::Complete
+        );
+
+        // Second attempt no longer probes the pruned stale checkpoint.
+        let ctx_second = test_context(&input, 0x86);
+        let _ = router
+            .execute(&input, &ctx_second)
+            .expect("second attempt falls back directly");
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec![Some(stale_cp), None, None]
+        );
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn router_never_overrides_pinned_resume_checkpoint_with_catalog_anchor() {
+        let (input, result) = test_execution_input();
+        let lineage = input.lineage().id().expect("lineage id");
+        let node_ids = input
+            .scenario()
+            .world()
+            .vm_nodes()
+            .iter()
+            .map(|vm| vm.id.clone())
+            .collect::<Vec<_>>();
+        let catalog_cp = test_checkpoint(0x87);
+        let demanded_cp = test_checkpoint(0x88);
+        let catalog = Arc::new(Mutex::new(HotForkAnchorCatalog::new()));
+        catalog.lock().expect("catalog").register(
+            crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+                lineage,
+                input.start().configuration().clone(),
+                crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                    catalog_cp,
+                ),
+                crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(b"catalog")),
+                node_ids,
+            )
+            .expect("catalog anchor"),
+        );
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let mut router = QemuHotFirstExecutionRouter::new(
+            QemuHotForkWorldExecutionRunner::new(
+                StubHotForkFactory {
+                    eligible_checkpoint: Some(catalog_cp),
+                    seen_checkpoints: Arc::clone(&seen),
+                    reconciliations: Arc::new(AtomicUsize::new(0)),
+                    recoveries: Arc::new(AtomicUsize::new(0)),
+                },
+                StubDriver {
+                    result: result.clone(),
+                },
+            ),
+            StubFallbackRunner {
+                result,
+                calls: Arc::clone(&fallback_calls),
+                reconciliations: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .with_anchor_catalog(Arc::clone(&catalog));
+
+        // Demanded checkpoint differs from catalog_cp; router must honor demanded_cp fail-closed.
+        let pinned_ctx = test_context(&input, 0x89).with_resume_checkpoint(Some(demanded_cp));
+        let outcome = router
+            .execute(&input, &pinned_ctx)
+            .expect("pinned demand falls back rather than substituting another anchor");
+        assert_eq!(
+            outcome.materialization(),
+            CrucibleMaterializationTier::ExactRestore
+        );
+        assert_eq!(*seen.lock().expect("seen"), vec![Some(demanded_cp)]);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        // The valid catalog_cp entry remains intact in the catalog.
+        assert_eq!(catalog.lock().expect("catalog").len(), 1);
+    }
+
+    #[test]
+    fn router_selects_parent_anchor_for_branch_even_when_selected_anchor_exists() {
+        let (base_input, result) = test_execution_input();
+        let lineage = base_input.lineage().id().expect("lineage id");
+        let node_ids = base_input
+            .scenario()
+            .world()
+            .vm_nodes()
+            .iter()
+            .map(|vm| vm.id.clone())
+            .collect::<Vec<_>>();
+        let parent = base_input.start().configuration().clone();
+        let branch_decision =
+            crucible_engine::Decision::RngDraw(crucible_engine::RngDecision::ordinal(
+                crucible_engine::RngStreamId::from_name("router-branch"),
+                0,
+                1,
+            ));
+        let selected = crucible_engine::Configuration {
+            def: parent.def.clone(),
+            schedule: crucible_engine::Schedule::from_decisions(vec![branch_decision]),
+        };
+
+        let domain = crucible_campaign::ChoiceDomain::Boolean(
+            crucible_campaign::BooleanDomain::new(1).expect("boolean domain"),
+        );
+        let declaration = crucible_campaign::SelectableDeclaration::new(
+            "router-branch",
+            crucible_campaign::ChoiceSource::Scheduler {
+                producer: String::from("router-test"),
+            },
+            domain.clone(),
+            crucible_campaign::ChoiceValue::Boolean(false),
+            crucible_campaign::ChoiceClassContext::new(std::collections::BTreeSet::new())
+                .expect("choice class"),
+            std::collections::BTreeSet::new(),
+            true,
+        )
+        .expect("declaration");
+        let repository = crucible_campaign::CampaignRepository::new(
+            Arc::new(crucible_store::content_store::MemoryBlobBackend::new(
+                "router-branch-test",
+                4 * 1024 * 1024,
+            )),
+            Arc::new(crucible_store::content_store::MemoryRefBackend::new()),
+        );
+        repository
+            .publish_choice_domain(&domain)
+            .expect("publish domain");
+        repository
+            .publish_selectable(&declaration)
+            .expect("publish selectable");
+        let opportunity = crucible_campaign::ChoiceOpportunity::new(
+            base_input.lineage().scenario(),
+            &declaration,
+            &domain,
+            crucible_campaign::ChoiceCoordinate {
+                scheduler: crucible_campaign::CampaignHash::derive("router-sched", b"b"),
+                producer: crucible_campaign::CampaignHash::derive("router-prod", b"b"),
+            },
+            "router-branch",
+            None,
+        )
+        .expect("opportunity");
+        repository
+            .publish_choice_opportunity(&opportunity)
+            .expect("publish opportunity");
+        let parent_id = crucible_campaign::ConfigurationId::from_hash(
+            crucible_campaign::CampaignHash::from_bytes(parent.id().bytes),
+        );
+        let branch_point = opportunity.branch_point_id(parent_id);
+        let selection = crucible_campaign::Selection::new_campaign_branch(
+            &opportunity,
+            &domain,
+            crucible_campaign::ChoiceValue::Boolean(true),
+            branch_point,
+        )
+        .expect("selection");
+        repository
+            .publish_selection(&selection)
+            .expect("publish selection");
+        let resolved = repository
+            .resolve_selection(selection.id().expect("selection id"))
+            .expect("resolved selection");
+        let branch_input = CrucibleAttemptExecution::from_test_parts(
+            base_input.lineage().clone(),
+            base_input.scenario().clone(),
+            base_input.attempt().clone(),
+            base_input.path().clone(),
+            CrucibleResolvedAttemptStart::Branch {
+                parent: parent.clone(),
+                selection: Box::new(resolved),
+                selected: selected.clone(),
+            },
+        );
+
+        let cp_parent = test_checkpoint(0x91);
+        let cp_selected = test_checkpoint(0x92);
+        let catalog = Arc::new(Mutex::new(HotForkAnchorCatalog::new()));
+        {
+            let mut guard = catalog.lock().expect("catalog");
+            guard.register(
+                crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+                    lineage,
+                    parent,
+                    crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                        cp_parent,
+                    ),
+                    crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(b"parent")),
+                    node_ids.clone(),
+                )
+                .expect("parent anchor"),
+            );
+            guard.register(
+                crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+                    lineage,
+                    selected,
+                    crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                        cp_selected,
+                    ),
+                    crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(
+                        b"selected",
+                    )),
+                    node_ids,
+                )
+                .expect("selected anchor"),
+            );
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut router = QemuHotFirstExecutionRouter::new(
+            QemuHotForkWorldExecutionRunner::new(
+                StubHotForkFactory {
+                    eligible_checkpoint: None,
+                    seen_checkpoints: Arc::clone(&seen),
+                    reconciliations: Arc::new(AtomicUsize::new(0)),
+                    recoveries: Arc::new(AtomicUsize::new(0)),
+                },
+                StubDriver {
+                    result: result.clone(),
+                },
+            ),
+            StubFallbackRunner {
+                result,
+                calls: Arc::new(AtomicUsize::new(0)),
+                reconciliations: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .with_anchor_catalog(Arc::clone(&catalog));
+
+        let ctx = test_context(&branch_input, 0x93);
+        let deepest = router
+            .select_deepest_anchor(&branch_input, &ctx)
+            .expect("deepest anchor finds selected");
+        assert_eq!(deepest.matched_prefix_len(), 1);
+        assert_eq!(
+            deepest.anchor().boundary(),
+            crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                cp_selected
+            )
+        );
+
+        let source_anchor = router
+            .select_source_anchor(&branch_input, &ctx)
+            .expect("source anchor resolves parent");
+        assert_eq!(
+            source_anchor.anchor().boundary(),
+            crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                cp_parent
+            )
+        );
+
+        let _ = router
+            .execute(&branch_input, &ctx)
+            .expect("branch probes parent anchor checkpoint");
+        assert_eq!(*seen.lock().expect("seen"), vec![Some(cp_parent), None]);
     }
 }

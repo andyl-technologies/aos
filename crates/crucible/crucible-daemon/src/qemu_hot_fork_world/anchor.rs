@@ -274,6 +274,44 @@ impl HotForkAnchorCatalog {
             .remove(&HotForkAnchorKey::new(lineage, scenario, configuration))
     }
 
+    /// Reports whether an anchor root with the exact coordinate and boundary is registered.
+    #[must_use]
+    pub fn contains_boundary(
+        &self,
+        lineage: CampaignLineageId,
+        scenario: ContentHash,
+        configuration: ContentHash,
+        boundary: QemuHotForkSourceWorldBoundary,
+    ) -> bool {
+        self.anchors
+            .get(&HotForkAnchorKey::new(lineage, scenario, configuration))
+            .is_some_and(|anchor| anchor.boundary() == boundary)
+    }
+
+    /// Removes an anchor root only when its retained boundary matches `boundary`.
+    ///
+    /// Retiring an older `CanonicalGenesis` or superseded `ExactCheckpoint` source
+    /// at the same `(lineage, scenario, configuration)` coordinate leaves a newer
+    /// boundary intact.
+    pub fn remove_if_boundary(
+        &mut self,
+        lineage: CampaignLineageId,
+        scenario: ContentHash,
+        configuration: ContentHash,
+        boundary: QemuHotForkSourceWorldBoundary,
+    ) -> Option<HotForkAnchorRoot> {
+        let key = HotForkAnchorKey::new(lineage, scenario, configuration);
+        if self
+            .anchors
+            .get(&key)
+            .is_some_and(|anchor| anchor.boundary() == boundary)
+        {
+            self.anchors.remove(&key)
+        } else {
+            None
+        }
+    }
+
     /// Returns the number of registered anchor roots.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -653,5 +691,100 @@ mod tests {
             hot_continuation.configuration(),
             &Configuration::genesis(envoy.scenario_def())
         );
+    }
+
+    #[test]
+    fn boundary_scoped_lookup_and_removal_preserve_newer_exact_anchors() {
+        let source = topology_scenario(&["alpha", "beta"], &[("alpha", "beta")], 42);
+        let lineage = test_lineage(0x42);
+        let node_ids = source
+            .world()
+            .vm_nodes()
+            .iter()
+            .map(|vm| vm.id.clone())
+            .collect::<Vec<_>>();
+        let genesis = config_with_decisions(&source, vec![]);
+        let cp_a = test_exact_checkpoint(0x11);
+        let cp_b = test_exact_checkpoint(0x22);
+
+        let mut catalog = HotForkAnchorCatalog::new();
+        catalog.register(
+            HotForkAnchorRoot::new(
+                lineage,
+                genesis.clone(),
+                QemuHotForkSourceWorldBoundary::CanonicalGenesis,
+                StateRootV0::from_hash(ContentHash::from_bytes(b"gen")),
+                node_ids.clone(),
+            )
+            .expect("genesis anchor"),
+        );
+        assert!(catalog.contains_boundary(
+            lineage,
+            genesis.def.id(),
+            genesis.id(),
+            QemuHotForkSourceWorldBoundary::CanonicalGenesis,
+        ));
+
+        // Upgrading to ExactCheckpoint(cp_a) supersedes CanonicalGenesis.
+        catalog.register(
+            HotForkAnchorRoot::new(
+                lineage,
+                genesis.clone(),
+                QemuHotForkSourceWorldBoundary::ExactCheckpoint(cp_a),
+                StateRootV0::from_hash(ContentHash::from_bytes(b"exact-a")),
+                node_ids,
+            )
+            .expect("exact anchor"),
+        );
+        assert!(!catalog.contains_boundary(
+            lineage,
+            genesis.def.id(),
+            genesis.id(),
+            QemuHotForkSourceWorldBoundary::CanonicalGenesis,
+        ));
+        assert!(catalog.contains_boundary(
+            lineage,
+            genesis.def.id(),
+            genesis.id(),
+            QemuHotForkSourceWorldBoundary::ExactCheckpoint(cp_a),
+        ));
+
+        // Retiring CanonicalGenesis or a different ExactCheckpoint leaves cp_a intact.
+        assert!(
+            catalog
+                .remove_if_boundary(
+                    lineage,
+                    genesis.def.id(),
+                    genesis.id(),
+                    QemuHotForkSourceWorldBoundary::CanonicalGenesis,
+                )
+                .is_none()
+        );
+        assert!(
+            catalog
+                .remove_if_boundary(
+                    lineage,
+                    genesis.def.id(),
+                    genesis.id(),
+                    QemuHotForkSourceWorldBoundary::ExactCheckpoint(cp_b),
+                )
+                .is_none()
+        );
+        assert_eq!(catalog.len(), 1);
+
+        // Removing the exact matching boundary prunes the entry.
+        let removed = catalog
+            .remove_if_boundary(
+                lineage,
+                genesis.def.id(),
+                genesis.id(),
+                QemuHotForkSourceWorldBoundary::ExactCheckpoint(cp_a),
+            )
+            .expect("matching boundary removes anchor");
+        assert_eq!(
+            removed.boundary(),
+            QemuHotForkSourceWorldBoundary::ExactCheckpoint(cp_a)
+        );
+        assert!(catalog.is_empty());
     }
 }
