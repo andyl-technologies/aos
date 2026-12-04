@@ -34,13 +34,13 @@ struct Export<'a> {
 /// Physical storage backends consume the identities before replacing an image.
 /// The snapshot prevents pruning or publication from changing that authority
 /// while the backend preserves its closure bytes.
-pub(crate) struct RetainedStoreRoots {
+pub struct RetainedStoreRoots {
     roots: Vec<String>,
     _snapshot: Option<Snapshot>,
 }
 
 impl RetainedStoreRoots {
-    pub(crate) fn open(profile: &Path, executable: &Path) -> Result<Self> {
+    pub fn open(profile: &Path, executable: &Path) -> Result<Self> {
         let directory = profile.join("deployment");
         let generations = journal_exists(&directory.join("generations.journal"))?;
         let effects = journal_exists(&directory.join("effects.journal"))?;
@@ -77,7 +77,7 @@ impl RetainedStoreRoots {
     /// # Errors
     /// Returns an error for incomplete or corrupt journals, unavailable original
     /// admission catalogs, changed store artifacts, or incorrect custody roots.
-    pub(crate) fn open_deployment(directory: &Path, executable: &Path) -> Result<Self> {
+    pub fn open_deployment(directory: &Path, executable: &Path) -> Result<Self> {
         let generations = journal_exists(&directory.join("generations.journal"))?;
         let effects = journal_exists(&directory.join("effects.journal"))?;
         if !generations && !effects {
@@ -110,7 +110,7 @@ impl RetainedStoreRoots {
         })
     }
 
-    pub(crate) fn roots(&self) -> &[String] {
+    pub fn roots(&self) -> &[String] {
         &self.roots
     }
 }

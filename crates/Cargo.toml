@@ -82,7 +82,9 @@ members = [
     "packages/aos-build-server",
     "packages/aos-deployment",
     "packages/aos-deployment-format",
+    "packages/aos-image-rollout",
     "packages/aos-nix-cache",
+    "packages/aos-package-attestation",
     "packages/aos-package-manager",
     "packages/aos-reapi-local",
 
@@ -285,6 +287,8 @@ aos-nix-cache = { path = "packages/aos-nix-cache" }
 aos-build-client = { path = "packages/aos-build-client" }
 aos-nix-docs = { path = "cli/aos-nix-docs" }
 aos-module-docs = { path = "modules/aos-module-docs" }
+aos-package-attestation = { path = "packages/aos-package-attestation" }
+aos-image-rollout = { path = "packages/aos-image-rollout" }
 aos-package-manager = { path = "packages/aos-package-manager" }
 aos-platform-metadata = { path = "boot/aos-platform-metadata" }
 aos-storage-layout = { path = "boot/aos-storage-layout" }

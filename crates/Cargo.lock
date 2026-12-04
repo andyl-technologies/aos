@@ -472,6 +472,7 @@ dependencies = [
  "aos-hub-native",
  "aos-hub-service",
  "aos-image-finalizer",
+ "aos-image-rollout",
  "aos-maintain-engine",
  "aos-module-docs",
  "aos-module-format",
@@ -916,6 +917,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-image-rollout"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-activation",
+ "aos-cli-ui",
+ "aos-core",
+ "aos-deployment",
+ "aos-deployment-format",
+ "aos-fs",
+ "aos-module-format",
+ "aos-nar",
+ "aos-nix",
+ "aos-package-attestation",
+ "aos-package-manager",
+ "aos-platform-metadata",
+ "aos-registry-client",
+ "aos-registry-format",
+ "aos-storage-layout",
+ "base64 0.22.1",
+ "clap",
+ "hex",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "aos-installer"
 version = "0.1.0"
 dependencies = [
@@ -1112,6 +1145,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-package-attestation"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-core",
+ "aos-deployment-format",
+ "aos-fs",
+ "aos-registry-format",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "aos-package-maintenance"
 version = "0.1.0"
 dependencies = [
@@ -1141,6 +1190,7 @@ dependencies = [
  "aos-nar",
  "aos-nix",
  "aos-nix-cache",
+ "aos-package-attestation",
  "aos-platform-metadata",
  "aos-registry-authoring",
  "aos-registry-client",

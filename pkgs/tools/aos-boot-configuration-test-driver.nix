@@ -13,7 +13,7 @@ mkAosBazelPackage {
   pname = "aos-boot-configuration-test-driver";
   version = "0";
   platformSupport = lib.packagePlatform.presets.linuxBuildInput;
-  packageLabel = "//crates/packages/aos-package-manager:boot_configuration_test_driver_package";
+  packageLabel = "//crates/packages/aos-image-rollout:boot_configuration_test_driver_package";
   runtimeDeps = [gcc-libs openssl sqlite libssh2 zlib zstd];
   meta = {
     description = "Checks native boot metadata source adoption and recovery";

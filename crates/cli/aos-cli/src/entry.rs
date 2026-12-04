@@ -159,7 +159,7 @@ pub async fn apm_main() {
     ));
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
     exit_with_result(
-        aos_package_manager::run(command, cli.dry_run, cli.yes, &printer).await,
+        aos_image_rollout::run_package_command(command, cli.dry_run, cli.yes, &printer).await,
         &printer,
     );
 }
@@ -191,7 +191,7 @@ pub async fn package_runtime_main() {
     ));
     let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
     exit_with_result(
-        aos_package_manager::run(command, cli.dry_run, cli.yes, &printer).await,
+        aos_image_rollout::run_package_command(command, cli.dry_run, cli.yes, &printer).await,
         &printer,
     );
 }
@@ -202,7 +202,7 @@ pub async fn package_runtime_main() {
 /// this entry point. It reports boot errors on stderr and exits with status 1;
 /// the boot command retains its own argument parser and source checks.
 pub fn boot_configuration_main() {
-    if let Err(error) = aos_package_manager::boot_configuration::run_from_process() {
+    if let Err(error) = aos_image_rollout::boot_configuration::run_from_process() {
         eprintln!("aos-boot-configuration: {error:#}");
         process::exit(1);
     }
