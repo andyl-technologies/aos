@@ -13,13 +13,6 @@ PACKAGE = aos_rust_package(
     description = "Pure release contracts and offline verification for canonical AOS publication",
 )
 
-# Retained for `aos-cli` unit tests that still include `test_support/qualification`
-# via `#[path = ...]` under `crates/cli/aos-cli/src/`.
-filegroup(
-    name = "test_support_srcs",
-    srcs = glob(["src/test_support/**/*.rs"]),
-)
-
 COMMON_DEPS = [
     "//crates/core/aos-core:aos_core",
     "//crates/modules/aos-module-format:aos_module_format",

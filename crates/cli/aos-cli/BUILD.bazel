@@ -62,10 +62,10 @@ rust_library(
         "//crates/registry/aos-registry-authoring:aos_registry_authoring",
         "//crates/registry/aos-registry-client:aos_registry_client",
         "//crates/registry/aos-registry-format:aos_registry_format",
-        "//crates/release/aos-advisory:aos_advisory",
         "//crates/release/aos-image-finalizer:aos_image_finalizer",
+        "//crates/release/aos-maintain-engine:aos_maintain_engine",
         "//crates/release/aos-package-maintenance:aos_package_maintenance",
-        "//crates/release/aos-release-coordinator:aos_release_coordinator",
+        "//crates/release/aos-release-engine:aos_release_engine",
         "//crates/release/aos-release-format:aos_release_format",
         "//crates/transfer/aos-transfer:aos_transfer",
         "@aos_crates//:alejandra",
@@ -75,7 +75,6 @@ rust_library(
         "@aos_crates//:clap",
         "@aos_crates//:clap_complete",
         "@aos_crates//:console",
-        "@aos_crates//:crossterm",
         "@aos_crates//:ed25519-dalek",
         "@aos_crates//:futures-util",
         "@aos_crates//:glob",
@@ -86,10 +85,8 @@ rust_library(
         "@aos_crates//:indicatif",
         "@aos_crates//:libc",
         "@aos_crates//:rand",
-        "@aos_crates//:ratatui",
         "@aos_crates//:regex",
         "@aos_crates//:reqwest",
-        "@aos_crates//:rnix",
         "@aos_crates//:rustix",
         "@aos_crates//:semver",
         "@aos_crates//:serde",
@@ -234,9 +231,6 @@ rust_binary(
 
 rust_test(
     name = "aos_cli_test",
-    compile_data = [
-        "//crates/release/aos-release-format:test_support_srcs",
-    ],
     crate = ":aos_cli",
     env = {"PATH": TEST_TOOLS_PATH},
     deps = [

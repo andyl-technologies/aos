@@ -1,7 +1,7 @@
 //! Command-line contract for canonical AOS release operations.
 //!
-//! The porcelain operates one release from the maintainer configuration and
-//! a work directory:
+//! The workflow commands operate one release from the maintainer configuration
+//! and a work directory:
 //!
 //! ```text
 //! aos maintain release new --registry R --version V --images PATH [--release-id ID] [--branch-prefix PREFIX] [--override DIR] [--work DIR] [--config PATH]
@@ -34,6 +34,180 @@
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand, ValueEnum};
+
+// Shared flattened CLI option groups.
+
+#[derive(Args, Clone, Debug, Default)]
+pub struct ReleaseConfigArgs {
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub struct ReleaseWorkConfigArgs {
+    /// Work directory [default: sole active release under work_root]
+    #[arg(long)]
+    pub work: Option<PathBuf>,
+
+    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub struct ReleaseSignerBaseArgs {
+    /// Absolute path to an external signer; defaults to the bundled signer
+    #[arg(long)]
+    pub signer_executable: Option<PathBuf>,
+
+    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
+    #[arg(long, value_name = "PATH")]
+    pub signer_config: Option<PathBuf>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ReleaseSignerToolArgs {
+    #[command(flatten)]
+    pub base: ReleaseSignerBaseArgs,
+
+    /// Maximum duration of each external signer operation in seconds
+    #[arg(long, default_value_t = 120)]
+    pub signer_timeout_seconds: u64,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ReleaseTufRootTrustArgs {
+    /// Independently trusted root key as KEY_ID=PATH
+    #[arg(long = "trusted-root-key", value_name = "KEY_ID=PATH", required = true)]
+    pub trusted_root_keys: Vec<String>,
+
+    /// Required independently trusted root signature count
+    #[arg(long, default_value_t = 2)]
+    pub trusted_root_threshold: u16,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub struct ReleaseSurfaceAccessArgs {
+    /// Short-lived access token for a Hub surface
+    #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
+    pub token: Option<String>,
+
+    /// Maintainer configuration with static-surface credentials and signers
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ReleaseManifestTrustArgs {
+    /// Trusted manifest key as KEY_ID=PATH; repeat to satisfy thresholds
+    #[arg(long = "trusted-key", value_name = "KEY_ID=PATH", required = true)]
+    pub trusted_keys: Vec<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ReleaseBundleJournalArgs {
+    /// Closed finalized bundle
+    #[arg(long)]
+    pub bundle: PathBuf,
+
+    /// Current append-only journal
+    #[arg(long)]
+    pub journal: PathBuf,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ReleaseChannelReceiptTrustArgs {
+    /// Destination surface receipt key as KEY_ID=PATH
+    #[arg(long = "receipt-key", value_name = "KEY_ID=PATH", required = true)]
+    pub receipt_keys: Vec<String>,
+
+    /// Channel receipt key as KEY_ID=PATH; defaults to the receipt keys
+    #[arg(long = "channel-receipt-key", value_name = "KEY_ID=PATH")]
+    pub channel_receipt_keys: Vec<String>,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub struct ReleaseChannelQualificationArgs {
+    /// Signed rollout or completion qualification directory
+    #[arg(long)]
+    pub qualification: Option<PathBuf>,
+
+    /// Qualification authority key as KEY_ID=PATH
+    #[arg(long = "qualification-key", value_name = "KEY_ID=PATH")]
+    pub qualification_keys: Vec<String>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ReleaseTufBundleArgs {
+    /// Public release record authorized by the delegated targets
+    #[arg(long)]
+    pub release_record: Option<PathBuf>,
+
+    /// Canonical release plan governing the metadata
+    #[arg(long)]
+    pub plan: PathBuf,
+
+    /// Finalized release bundle whose signed manifest is authorized
+    #[arg(long)]
+    pub bundle: PathBuf,
+
+    /// Manifest verification key as KEY_ID=PATH; repeat to threshold
+    #[arg(long = "manifest-key", value_name = "KEY_ID=PATH", required = true)]
+    pub manifest_keys: Vec<String>,
+
+    /// Current signed TUF root envelope
+    #[arg(long)]
+    pub root: PathBuf,
+
+    /// Previous signed root when the current root is a rotation
+    #[arg(long)]
+    pub previous_root: Option<PathBuf>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ReleaseTimestampCoreArgs {
+    /// Destination whose surface receives or serves the timestamp
+    #[arg(long)]
+    pub to: String,
+
+    /// Canonical release plan governing the timestamp operation
+    #[arg(long)]
+    pub plan: PathBuf,
+
+    /// Current signed TUF root envelope
+    #[arg(long)]
+    pub root: PathBuf,
+
+    /// Current signed immutable snapshot envelope
+    #[arg(long)]
+    pub snapshot: PathBuf,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+pub struct ReleaseFitnessInputArgs {
+    /// Directory of signed fitness attestations, as <kind>/<performed_at>.json
+    #[arg(long)]
+    pub fitness: Option<PathBuf>,
+
+    /// Live tooling-closure digest bound by tooling fitness
+    #[arg(long)]
+    pub tooling_digest: Option<String>,
+
+    /// Live alert-configuration digest bound by alert-config fitness
+    #[arg(long)]
+    pub alert_config_digest: Option<String>,
+
+    /// Live Hub schema version bound by hub-schema fitness
+    #[arg(long)]
+    pub hub_schema: Option<String>,
+}
+
+pub type ReleaseWorkArgs = ReleaseWorkConfigArgs;
+pub type ReleaseListArgs = ReleaseConfigArgs;
+pub type ReleaseFitnessStatusArgs = ReleaseConfigArgs;
+
+// Top-level release workflow commands.
 
 #[derive(Subcommand)]
 pub enum ReleaseCommand {
@@ -117,13 +291,8 @@ pub struct ReleaseNewArgs {
     #[arg(long)]
     pub request_only: bool,
 
-    /// Work directory [default: <work_root>/<release-id>]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Args)]
@@ -152,13 +321,8 @@ pub struct ReleaseAdvanceArgs {
     #[arg(long)]
     pub accept_transaction: bool,
 
-    /// Work directory [default: sole active release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Args)]
@@ -171,31 +335,8 @@ pub struct ReleaseDestinationArgs {
     #[arg(long)]
     pub to: String,
 
-    /// Work directory [default: sole active release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-}
-
-#[derive(Args)]
-pub struct ReleaseWorkArgs {
-    /// Work directory [default: sole active release, else newest completed release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-}
-
-#[derive(Args)]
-pub struct ReleaseListArgs {
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Args)]
@@ -204,13 +345,8 @@ pub struct ReleaseExplainArgs {
     #[arg(long)]
     pub to: String,
 
-    /// Work directory [default: sole active release, else newest completed release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Args)]
@@ -239,13 +375,8 @@ pub struct ReleaseReviewArgs {
     #[arg(long, requires = "reject")]
     pub reason: Option<String>,
 
-    /// Work directory [default: sole active release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Subcommand)]
@@ -266,13 +397,8 @@ pub struct ReleaseSignPrepareArgs {
     #[arg(long)]
     pub to: Option<String>,
 
-    /// Work directory [default: sole active release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Args)]
@@ -297,9 +423,8 @@ pub struct ReleaseSignContributeArgs {
     #[arg(long)]
     pub yes: bool,
 
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub config: ReleaseConfigArgs,
 }
 
 #[derive(Args)]
@@ -308,13 +433,8 @@ pub struct ReleaseSignCollectArgs {
     #[arg(long = "share", value_name = "PATH", required = true)]
     pub shares: Vec<PathBuf>,
 
-    /// Work directory [default: sole active release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Args)]
@@ -327,13 +447,8 @@ pub struct ReleaseAbortArgs {
     #[arg(long)]
     pub yes: bool,
 
-    /// Work directory [default: sole active release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Args)]
@@ -350,13 +465,8 @@ pub struct ReleaseDiscardArgs {
     #[arg(long)]
     pub yes: bool,
 
-    /// Work directory [default: sole active release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -397,13 +507,8 @@ pub struct ReleaseRetireArgs {
     #[arg(long)]
     pub yes: bool,
 
-    /// Work directory [default: sole active release under work_root]
-    #[arg(long)]
-    pub work: Option<PathBuf>,
-
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub work_config: ReleaseWorkConfigArgs,
 }
 
 #[derive(Subcommand)]
@@ -487,17 +592,11 @@ pub struct ReleaseFitnessRunArgs {
     #[arg(long)]
     pub report: Option<PathBuf>,
 
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub config: ReleaseConfigArgs,
 }
 
-#[derive(Args)]
-pub struct ReleaseFitnessStatusArgs {
-    /// Maintainer configuration [default: $AOS_RELEASE_CONFIG or the standard search]
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-}
+// Explicit leaf release steps.
 
 #[derive(Subcommand)]
 pub enum ReleaseStepCommand {
@@ -578,9 +677,11 @@ pub struct ReleaseQualificationCasesArgs {
     /// Canonical frozen release plan
     #[arg(long)]
     pub plan: PathBuf,
+
     /// Canonical manifest payload or signed manifest envelope
     #[arg(long)]
     pub manifest: PathBuf,
+
     /// Select the release hold point
     #[arg(long, value_parser = ["build", "staging", "rollout", "complete"])]
     pub phase: String,
@@ -591,12 +692,15 @@ pub struct ReleaseQualificationExecuteArgs {
     /// Immutable scenario registry produced by the Nix qualification builder
     #[arg(long)]
     pub scenarios: PathBuf,
+
     /// Public executor identity expected by the coordinator
     #[arg(long)]
     pub identity: String,
+
     /// Parent directory for retained requests, objects, observations, and diagnostics
     #[arg(long)]
     pub work_root: PathBuf,
+
     /// Maximum duration of a scenario in seconds
     #[arg(long, default_value_t = 1800)]
     pub timeout_seconds: u64,
@@ -607,9 +711,11 @@ pub struct ReleaseQualificationRespondArgs {
     /// Canonical executor request retained by the native runner
     #[arg(long)]
     pub request: PathBuf,
+
     /// Canonical scenario registry retained by the native runner
     #[arg(long)]
     pub scenarios: PathBuf,
+
     /// Canonical report produced by the scenario exercise
     #[arg(
         long,
@@ -617,9 +723,11 @@ pub struct ReleaseQualificationRespondArgs {
         required_unless_present = "report_root"
     )]
     pub report: Option<PathBuf>,
+
     /// Directory of case-digest-named canonical scenario reports
     #[arg(long, conflicts_with = "report")]
     pub report_root: Option<PathBuf>,
+
     /// Public executor identity expected by the coordinator
     #[arg(long)]
     pub identity: String,
@@ -666,13 +774,8 @@ pub struct ReleaseBootstrapArgs {
     #[arg(long = "approval-key", value_name = "KEY_ID=PATH", required = true)]
     pub approval_keys: Vec<String>,
 
-    /// Short-lived access token for a Hub surface
-    #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
-    pub token: Option<String>,
-
-    /// Maintainer configuration with static-surface credentials
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub surface_access: ReleaseSurfaceAccessArgs,
 
     /// New bootstrap evidence directory; existing paths are never replaced
     #[arg(long)]
@@ -689,21 +792,8 @@ pub enum ReleaseTimestampCommand {
 
 #[derive(Args)]
 pub struct ReleaseTimestampPublishArgs {
-    /// Destination whose surface receives the timestamp
-    #[arg(long)]
-    pub to: String,
-
-    /// Canonical release plan governing the timestamp publication
-    #[arg(long)]
-    pub plan: PathBuf,
-
-    /// Current signed TUF root envelope
-    #[arg(long)]
-    pub root: PathBuf,
-
-    /// Current signed immutable snapshot envelope
-    #[arg(long)]
-    pub snapshot: PathBuf,
+    #[command(flatten)]
+    pub core: ReleaseTimestampCoreArgs,
 
     /// Fresh signed timestamp envelope
     #[arg(long)]
@@ -713,25 +803,15 @@ pub struct ReleaseTimestampPublishArgs {
     #[arg(long, default_value_t = 0)]
     pub previous_version: u64,
 
-    /// Independently trusted root key as KEY_ID=PATH
-    #[arg(long = "trusted-root-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_root_keys: Vec<String>,
-
-    /// Required independently trusted root signature count
-    #[arg(long, default_value_t = 2)]
-    pub trusted_root_threshold: u16,
+    #[command(flatten)]
+    pub root_trust: ReleaseTufRootTrustArgs,
 
     /// Complete registry surface containing the timestamp and snapshot paths
     #[arg(long)]
     pub registry_surface: PathBuf,
 
-    /// Short-lived access token for a Hub surface
-    #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
-    pub token: Option<String>,
-
-    /// Maintainer configuration with static-surface credentials
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub surface_access: ReleaseSurfaceAccessArgs,
 
     /// New timestamp publication evidence directory
     #[arg(long)]
@@ -740,33 +820,15 @@ pub struct ReleaseTimestampPublishArgs {
 
 #[derive(Args)]
 pub struct ReleaseTimestampRefreshArgs {
-    /// Destination whose surface will serve the timestamp
-    #[arg(long)]
-    pub to: String,
-
-    /// Canonical release plan governing the timestamp signer
-    #[arg(long)]
-    pub plan: PathBuf,
-
-    /// Current signed TUF root envelope
-    #[arg(long)]
-    pub root: PathBuf,
-
-    /// Current signed immutable snapshot envelope
-    #[arg(long)]
-    pub snapshot: PathBuf,
+    #[command(flatten)]
+    pub core: ReleaseTimestampCoreArgs,
 
     /// Timestamp the surface serves now, over this or an older snapshot
     #[arg(long)]
     pub previous_timestamp: Option<PathBuf>,
 
-    /// Independently trusted root key as KEY_ID=PATH
-    #[arg(long = "trusted-root-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_root_keys: Vec<String>,
-
-    /// Required independently trusted root signature count
-    #[arg(long, default_value_t = 2)]
-    pub trusted_root_threshold: u16,
+    #[command(flatten)]
+    pub root_trust: ReleaseTufRootTrustArgs,
 
     /// Timestamp signing key as KEY_ID=PATH; repeat to satisfy its threshold
     #[arg(
@@ -784,17 +846,8 @@ pub struct ReleaseTimestampRefreshArgs {
     #[arg(long = "signature-share", value_name = "PATH")]
     pub signature_shares: Vec<PathBuf>,
 
-    /// Absolute path to an external signer; defaults to the bundled signer
-    #[arg(long)]
-    pub signer_executable: Option<PathBuf>,
-
-    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
-    #[arg(long, value_name = "PATH")]
-    pub signer_config: Option<PathBuf>,
-
-    /// Maximum duration of each external signer operation in seconds
-    #[arg(long, default_value_t = 120)]
-    pub signer_timeout_seconds: u64,
+    #[command(flatten)]
+    pub signer: ReleaseSignerToolArgs,
 
     /// Strictly increasing timestamp metadata version
     #[arg(long)]
@@ -819,37 +872,11 @@ pub struct ReleaseTufArgs {
     #[arg(long)]
     pub to: Option<String>,
 
-    /// Public release record to authorize beside the manifest
-    #[arg(long)]
-    pub release_record: Option<PathBuf>,
+    #[command(flatten)]
+    pub bundle: ReleaseTufBundleArgs,
 
-    /// Canonical release plan governing all metadata roles
-    #[arg(long)]
-    pub plan: PathBuf,
-
-    /// Finalized release bundle whose signed manifest is authorized
-    #[arg(long)]
-    pub bundle: PathBuf,
-
-    /// Manifest verification key as KEY_ID=PATH; repeat to threshold
-    #[arg(long = "manifest-key", value_name = "KEY_ID=PATH", required = true)]
-    pub manifest_keys: Vec<String>,
-
-    /// Current signed TUF root envelope
-    #[arg(long)]
-    pub root: PathBuf,
-
-    /// Previous signed root when the current root is a rotation
-    #[arg(long)]
-    pub previous_root: Option<PathBuf>,
-
-    /// Independently trusted root key as KEY_ID=PATH
-    #[arg(long = "trusted-root-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_root_keys: Vec<String>,
-
-    /// Required independently trusted root signature count
-    #[arg(long, default_value_t = 2)]
-    pub trusted_root_threshold: u16,
+    #[command(flatten)]
+    pub root_trust: ReleaseTufRootTrustArgs,
 
     /// Top-level targets signing key as KEY_ID=PATH; repeat to threshold
     #[arg(
@@ -883,17 +910,8 @@ pub struct ReleaseTufArgs {
     #[arg(long = "signature-share", value_name = "PATH")]
     pub signature_shares: Vec<PathBuf>,
 
-    /// Absolute path to an external signer; defaults to the bundled signer
-    #[arg(long)]
-    pub signer_executable: Option<PathBuf>,
-
-    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
-    #[arg(long, value_name = "PATH")]
-    pub signer_config: Option<PathBuf>,
-
-    /// Maximum duration of each external signer operation in seconds
-    #[arg(long, default_value_t = 120)]
-    pub signer_timeout_seconds: u64,
+    #[command(flatten)]
+    pub signer: ReleaseSignerToolArgs,
 
     /// Top-level targets metadata version
     #[arg(long)]
@@ -934,33 +952,12 @@ pub struct ReleaseComposeSurfaceArgs {
     #[arg(long)]
     pub to: String,
 
-    /// Public release record authorized by the delegated targets
-    #[arg(long)]
-    pub release_record: Option<PathBuf>,
-
-    /// Canonical release plan governing the publication surface
-    #[arg(long)]
-    pub plan: PathBuf,
-
-    /// Finalized release bundle whose manifest is the delegated TUF target
-    #[arg(long)]
-    pub bundle: PathBuf,
-
-    /// Manifest verification key as KEY_ID=PATH; repeat to threshold
-    #[arg(long = "manifest-key", value_name = "KEY_ID=PATH", required = true)]
-    pub manifest_keys: Vec<String>,
+    #[command(flatten)]
+    pub bundle: ReleaseTufBundleArgs,
 
     /// Existing immutable registry/cache publication surface
     #[arg(long)]
     pub base_surface: PathBuf,
-
-    /// Current signed TUF root envelope
-    #[arg(long)]
-    pub root: PathBuf,
-
-    /// Previous signed root when the current root is a rotation
-    #[arg(long)]
-    pub previous_root: Option<PathBuf>,
 
     /// Signed top-level TUF targets envelope
     #[arg(long)]
@@ -978,13 +975,8 @@ pub struct ReleaseComposeSurfaceArgs {
     #[arg(long)]
     pub timestamp: PathBuf,
 
-    /// Independently trusted root key as KEY_ID=PATH
-    #[arg(long = "trusted-root-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_root_keys: Vec<String>,
-
-    /// Required independently trusted root signature count
-    #[arg(long, default_value_t = 2)]
-    pub trusted_root_threshold: u16,
+    #[command(flatten)]
+    pub root_trust: ReleaseTufRootTrustArgs,
 
     /// Prior timestamp version, or zero for the first timestamp
     #[arg(long, default_value_t = 0)]
@@ -1009,13 +1001,8 @@ pub struct ReleaseFinalizeImageArgs {
     #[arg(long)]
     pub assembly: PathBuf,
 
-    /// Absolute path to an external signer; defaults to the bundled signer
-    #[arg(long)]
-    pub signer_executable: Option<PathBuf>,
-
-    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
-    #[arg(long, value_name = "PATH")]
-    pub signer_config: Option<PathBuf>,
+    #[command(flatten)]
+    pub signer_base: ReleaseSignerBaseArgs,
 
     /// Exact role key as ROLE=KEY_ID; repeat for all three image roles
     #[arg(long = "signer-key", value_name = "ROLE=KEY_ID", required = true)]
@@ -1068,13 +1055,8 @@ pub struct ReleasePrepareRegistryArgs {
     #[arg(long)]
     pub transaction: PathBuf,
 
-    /// Absolute path to an external signer; defaults to the bundled signer
-    #[arg(long)]
-    pub signer_executable: Option<PathBuf>,
-
-    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
-    #[arg(long, value_name = "PATH")]
-    pub signer_config: Option<PathBuf>,
+    #[command(flatten)]
+    pub signer: ReleaseSignerToolArgs,
 
     /// Provenance roster key and public trust line as KEY_ID=PATH
     #[arg(long, value_name = "KEY_ID=PATH")]
@@ -1091,10 +1073,6 @@ pub struct ReleasePrepareRegistryArgs {
     /// Provider verification identity expected for provenance operations
     #[arg(long)]
     pub provenance_verification_identity: String,
-
-    /// Maximum duration of each external signer operation in seconds
-    #[arg(long, default_value_t = 120)]
-    pub signer_timeout_seconds: u64,
 }
 
 #[derive(Args)]
@@ -1127,13 +1105,8 @@ pub struct ReleaseFinalizeRegistryArgs {
     #[arg(long)]
     pub result: PathBuf,
 
-    /// Absolute path to an external signer; defaults to the bundled signer
-    #[arg(long)]
-    pub signer_executable: Option<PathBuf>,
-
-    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
-    #[arg(long, value_name = "PATH")]
-    pub signer_config: Option<PathBuf>,
+    #[command(flatten)]
+    pub signer: ReleaseSignerToolArgs,
 
     /// Registry roster key and public trust line as KEY_ID=PATH
     #[arg(long, value_name = "KEY_ID=PATH")]
@@ -1142,10 +1115,6 @@ pub struct ReleaseFinalizeRegistryArgs {
     /// Provider verification identity expected for registry operations
     #[arg(long)]
     pub registry_verification_identity: String,
-
-    /// Maximum duration of each external signer operation in seconds
-    #[arg(long, default_value_t = 120)]
-    pub signer_timeout_seconds: u64,
 
     /// Public Git author and tagger name
     #[arg(long)]
@@ -1206,17 +1175,8 @@ pub struct ReleaseFinalizeArgs {
     #[arg(long = "signature-share", value_name = "PATH")]
     pub signature_shares: Vec<PathBuf>,
 
-    /// Absolute path to an external signer; defaults to the bundled signer
-    #[arg(long)]
-    pub signer_executable: Option<PathBuf>,
-
-    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
-    #[arg(long, value_name = "PATH")]
-    pub signer_config: Option<PathBuf>,
-
-    /// Maximum duration of each external signer operation in seconds
-    #[arg(long, default_value_t = 120)]
-    pub signer_timeout_seconds: u64,
+    #[command(flatten)]
+    pub signer: ReleaseSignerToolArgs,
 
     /// RFC 3339 UTC finalization time recorded in the journal
     #[arg(long)]
@@ -1249,17 +1209,8 @@ pub struct ReleaseFinalizeCacheArgs {
     #[arg(long)]
     pub verification_identity: String,
 
-    /// Absolute path to an external signer; defaults to the bundled signer
-    #[arg(long)]
-    pub signer_executable: Option<PathBuf>,
-
-    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
-    #[arg(long, value_name = "PATH")]
-    pub signer_config: Option<PathBuf>,
-
-    /// Maximum duration of each signer operation in seconds
-    #[arg(long, default_value_t = 120)]
-    pub signer_timeout_seconds: u64,
+    #[command(flatten)]
+    pub signer: ReleaseSignerToolArgs,
 
     /// Cache priority written into nix-cache-info
     #[arg(long, default_value_t = 40)]
@@ -1272,25 +1223,6 @@ pub struct ReleaseFinalizeCacheArgs {
     /// New externally signed static-cache directory
     #[arg(long)]
     pub output: PathBuf,
-}
-
-#[derive(Args, Clone, Debug, Default)]
-pub struct ReleaseFitnessInputArgs {
-    /// Directory of signed fitness attestations, as <kind>/<performed_at>.json
-    #[arg(long)]
-    pub fitness: Option<PathBuf>,
-
-    /// Live tooling-closure digest bound by tooling fitness
-    #[arg(long)]
-    pub tooling_digest: Option<String>,
-
-    /// Live alert-configuration digest bound by alert-config fitness
-    #[arg(long)]
-    pub alert_config_digest: Option<String>,
-
-    /// Live Hub schema version bound by hub-schema fitness
-    #[arg(long)]
-    pub hub_schema: Option<String>,
 }
 
 #[derive(Args)]
@@ -1311,13 +1243,8 @@ pub struct ReleasePublishArgs {
     #[arg(long)]
     pub to: String,
 
-    /// Closed finalized bundle
-    #[arg(long)]
-    pub bundle: PathBuf,
-
-    /// Current append-only journal
-    #[arg(long)]
-    pub journal: PathBuf,
+    #[command(flatten)]
+    pub bundle_journal: ReleaseBundleJournalArgs,
 
     /// Composed surface (TUF metadata, release record) to publish with the bundle
     #[arg(long, requires = "trusted_root_keys")]
@@ -1335,9 +1262,8 @@ pub struct ReleasePublishArgs {
     #[arg(long, default_value_t = 2)]
     pub trusted_root_threshold: u16,
 
-    /// Trusted manifest key as KEY_ID=PATH; repeat to satisfy thresholds
-    #[arg(long = "trusted-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_keys: Vec<String>,
+    #[command(flatten)]
+    pub manifest_trust: ReleaseManifestTrustArgs,
 
     /// Destination surface receipt key as KEY_ID=PATH
     #[arg(long = "receipt-key", value_name = "KEY_ID=PATH", required = true)]
@@ -1362,13 +1288,8 @@ pub struct ReleasePublishArgs {
     #[command(flatten)]
     pub fitness: ReleaseFitnessInputArgs,
 
-    /// Short-lived access token for a Hub surface
-    #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
-    pub token: Option<String>,
-
-    /// Maintainer configuration with static-surface credentials and signers
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub surface_access: ReleaseSurfaceAccessArgs,
 
     /// New receipt-and-journal directory; existing paths are never replaced
     #[arg(long)]
@@ -1380,6 +1301,7 @@ pub struct ReleaseQualifyRunArgs {
     /// Destination whose profile selects the cases
     #[arg(long)]
     pub to: String,
+
     /// Collect a report for independent review without invoking the signer
     #[arg(long, conflicts_with = "report_input")]
     pub prepare_only: bool,
@@ -1387,6 +1309,7 @@ pub struct ReleaseQualifyRunArgs {
     /// Admit an already collected canonical report after independent review
     #[arg(long)]
     pub report_input: Option<PathBuf>,
+
     /// Select the hold point whose exact public objects are qualified
     #[arg(long, default_value = "staging", value_parser = ["staging", "rollout", "complete"])]
     pub phase: String,
@@ -1406,6 +1329,7 @@ pub struct ReleaseQualifyRunArgs {
     /// Independent signed report review; repeat to the release-evidence threshold
     #[arg(long = "review-receipt")]
     pub review_receipts: Vec<PathBuf>,
+
     /// Closed finalized bundle whose public staging objects are tested
     #[arg(long)]
     pub bundle: PathBuf,
@@ -1418,9 +1342,8 @@ pub struct ReleaseQualifyRunArgs {
     #[arg(long, conflicts_with = "report_input")]
     pub predecessor_bundle: Option<PathBuf>,
 
-    /// Trusted manifest key as KEY_ID=PATH; repeat to satisfy thresholds
-    #[arg(long = "trusted-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_keys: Vec<String>,
+    #[command(flatten)]
+    pub manifest_trust: ReleaseManifestTrustArgs,
 
     /// Receipt key of the surface under test as KEY_ID=PATH
     #[arg(
@@ -1506,9 +1429,8 @@ pub struct ReleaseRecordArgs {
     #[arg(long)]
     pub staging_receipt: PathBuf,
 
-    /// Trusted manifest key as KEY_ID=PATH; repeat to satisfy thresholds
-    #[arg(long = "trusted-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_keys: Vec<String>,
+    #[command(flatten)]
+    pub manifest_trust: ReleaseManifestTrustArgs,
 
     /// Independently trusted qualification key as KEY_ID=PATH
     #[arg(
@@ -1545,21 +1467,11 @@ pub struct ReleaseChannelAdvanceArgs {
     #[arg(long)]
     pub prior_generation: Option<u64>,
 
-    /// Signed rollout qualification directory for this ring
-    #[arg(long)]
-    pub qualification: Option<PathBuf>,
+    #[command(flatten)]
+    pub qualification: ReleaseChannelQualificationArgs,
 
-    /// Qualification authority key as KEY_ID=PATH
-    #[arg(long = "qualification-key", value_name = "KEY_ID=PATH")]
-    pub qualification_keys: Vec<String>,
-
-    /// Closed finalized bundle whose manifest is being rolled out
-    #[arg(long)]
-    pub bundle: PathBuf,
-
-    /// Current append-only journal
-    #[arg(long)]
-    pub journal: PathBuf,
+    #[command(flatten)]
+    pub bundle_journal: ReleaseBundleJournalArgs,
 
     /// Destination surface publication receipt
     #[arg(long)]
@@ -1569,28 +1481,17 @@ pub struct ReleaseChannelAdvanceArgs {
     #[arg(long = "channel-receipt")]
     pub channel_receipts: Vec<PathBuf>,
 
-    /// Trusted manifest key as KEY_ID=PATH; repeat to satisfy thresholds
-    #[arg(long = "trusted-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_keys: Vec<String>,
+    #[command(flatten)]
+    pub manifest_trust: ReleaseManifestTrustArgs,
 
-    /// Destination surface receipt key as KEY_ID=PATH
-    #[arg(long = "receipt-key", value_name = "KEY_ID=PATH", required = true)]
-    pub receipt_keys: Vec<String>,
-
-    /// Channel receipt key as KEY_ID=PATH; defaults to the receipt keys
-    #[arg(long = "channel-receipt-key", value_name = "KEY_ID=PATH")]
-    pub channel_receipt_keys: Vec<String>,
+    #[command(flatten)]
+    pub receipt_trust: ReleaseChannelReceiptTrustArgs,
 
     #[command(flatten)]
     pub fitness: ReleaseFitnessInputArgs,
 
-    /// Short-lived access token for a Hub surface
-    #[arg(long, env = "AOS_TOKEN", hide_env_values = true)]
-    pub token: Option<String>,
-
-    /// Maintainer configuration with static-surface credentials and signers
-    #[arg(long)]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub surface_access: ReleaseSurfaceAccessArgs,
 
     /// New channel evidence directory; existing paths are never replaced
     #[arg(long)]
@@ -1603,21 +1504,11 @@ pub struct ReleaseChannelCompleteArgs {
     #[arg(long)]
     pub to: String,
 
-    /// Signed completion qualification directory
-    #[arg(long)]
-    pub qualification: Option<PathBuf>,
+    #[command(flatten)]
+    pub qualification: ReleaseChannelQualificationArgs,
 
-    /// Qualification authority key as KEY_ID=PATH
-    #[arg(long = "qualification-key", value_name = "KEY_ID=PATH")]
-    pub qualification_keys: Vec<String>,
-
-    /// Closed finalized bundle whose rollout is completing
-    #[arg(long)]
-    pub bundle: PathBuf,
-
-    /// Rolling append-only journal containing every ring
-    #[arg(long)]
-    pub journal: PathBuf,
+    #[command(flatten)]
+    pub bundle_journal: ReleaseBundleJournalArgs,
 
     /// Destination surface publication receipt
     #[arg(long)]
@@ -1631,17 +1522,11 @@ pub struct ReleaseChannelCompleteArgs {
     #[arg(long = "completion-receipt", required = true)]
     pub completion_receipts: Vec<PathBuf>,
 
-    /// Trusted manifest key as KEY_ID=PATH; repeat to satisfy thresholds
-    #[arg(long = "trusted-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_keys: Vec<String>,
+    #[command(flatten)]
+    pub manifest_trust: ReleaseManifestTrustArgs,
 
-    /// Destination surface receipt key as KEY_ID=PATH
-    #[arg(long = "receipt-key", value_name = "KEY_ID=PATH", required = true)]
-    pub receipt_keys: Vec<String>,
-
-    /// Channel receipt key as KEY_ID=PATH; defaults to the receipt keys
-    #[arg(long = "channel-receipt-key", value_name = "KEY_ID=PATH")]
-    pub channel_receipt_keys: Vec<String>,
+    #[command(flatten)]
+    pub receipt_trust: ReleaseChannelReceiptTrustArgs,
 
     /// Release-evidence key as KEY_ID=PATH; repeat for the planned threshold
     #[arg(long = "completion-key", value_name = "KEY_ID=PATH", required = true)]
@@ -1715,17 +1600,8 @@ pub struct ReleaseSignShareArgs {
     #[arg(long)]
     pub verification_identity: Option<String>,
 
-    /// Absolute path to an external signer; defaults to --config or the bundled signer
-    #[arg(long)]
-    pub signer_executable: Option<PathBuf>,
-
-    /// Signer configuration, passed as AOS_RELEASE_SIGNER_CONFIG
-    #[arg(long, value_name = "PATH")]
-    pub signer_config: Option<PathBuf>,
-
-    /// Maximum duration of the external signer operation in seconds
-    #[arg(long, default_value_t = 120)]
-    pub signer_timeout_seconds: u64,
+    #[command(flatten)]
+    pub signer: ReleaseSignerToolArgs,
 
     /// New canonical signature-share JSON path; existing files are never replaced
     #[arg(long)]
@@ -1849,9 +1725,8 @@ pub struct ReleaseVerifyArgs {
     /// Closed release bundle directory
     pub bundle: PathBuf,
 
-    /// Trusted manifest key as KEY_ID=PATH; repeat to satisfy thresholds
-    #[arg(long = "trusted-key", value_name = "KEY_ID=PATH", required = true)]
-    pub trusted_keys: Vec<String>,
+    #[command(flatten)]
+    pub manifest_trust: ReleaseManifestTrustArgs,
 
     /// Optional append-only canonical JSONL release journal
     #[arg(long)]

@@ -56,7 +56,7 @@ aos-registry-authoring.workspace = true
 aos-deployment-format.workspace = true
 aos-deployment.workspace = true
 thiserror.workspace = true
-aos-release-coordinator.workspace = true
+aos-release-engine.workspace = true
 aos-nar = { workspace = true, features = ["compression"] }
 aos-nix.workspace = true
 aos-cli-ui.workspace = true
@@ -78,7 +78,7 @@ aos-module-docs = { workspace = true }
 aos-package-manager = { workspace = true }
 aos-registry-format = { workspace = true }
 aos-package-maintenance = { workspace = true }
-aos-advisory = { workspace = true }
+aos-maintain-engine.workspace = true
 aos-release-format = { workspace = true }
 aos-image-finalizer = { workspace = true }
 aos-closure-analysis = { workspace = true }
@@ -101,7 +101,6 @@ base64 = { workspace = true }
 hex = { workspace = true }
 glob = { workspace = true }
 regex = { workspace = true }
-rnix = { workspace = true }
 serde = { workspace = true }
 semver = { workspace = true }
 rand = { workspace = true }
@@ -115,11 +114,10 @@ ed25519-dalek = { workspace = true }
 url = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
-ratatui = { workspace = true }
-crossterm = { workspace = true }
 
 [dev-dependencies]
 aos-module-format = { workspace = true }
+aos-registry-authoring = { workspace = true, features = ["test-support"] }
 aos-hub-native = { workspace = true }
 aos-hub-db = { workspace = true }
 aos-hub-model = { workspace = true }

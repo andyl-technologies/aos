@@ -114,8 +114,10 @@
       "crates/registry/aos-registry-format"
       "crates/release/aos-advisory"
       "crates/release/aos-image-finalizer"
+      "crates/release/aos-maintain-engine"
       "crates/release/aos-package-maintenance"
       "crates/release/aos-release-coordinator"
+      "crates/release/aos-release-engine"
       "crates/release/aos-release-format"
       "crates/transfer/aos-transfer"
     ];
@@ -376,8 +378,10 @@ in
         "//crates/registry/aos-registry-authoring:aos_registry_authoring_test"
         "//crates/registry/aos-registry-client:aos_registry_client_test"
         "//crates/release/aos-advisory:aos_advisory_test"
+        "//crates/release/aos-maintain-engine:aos_maintain_engine_test"
         "//crates/release/aos-package-maintenance:aos_package_maintenance_test"
         "//crates/release/aos-release-coordinator:aos_release_coordinator_test"
+        "//crates/release/aos-release-engine:aos_release_engine_test"
         "//crates/transfer/aos-transfer:aos_transfer_test"
       ];
     };
@@ -1036,8 +1040,10 @@ in
         "crates/registry/aos-registry-format"
         "crates/release/aos-advisory"
         "crates/release/aos-image-finalizer"
+        "crates/release/aos-maintain-engine"
         "crates/release/aos-package-maintenance"
         "crates/release/aos-release-coordinator"
+        "crates/release/aos-release-engine"
         "crates/release/aos-release-format"
         "crates/transfer/aos-transfer"
       ];
