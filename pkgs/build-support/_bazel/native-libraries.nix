@@ -24,6 +24,9 @@
         pkgConfigFiles = [];
         # Shared-library queries can still need private dependencies' headers.
         pkgConfigDependencies = [];
+        # Rewrite pkg-config libdir to this variant's shared-only lib/ directory
+        # when an upstream build script forces pkg-config --static (e.g. zstd-sys).
+        pkgConfigSharedLibdir = false;
         compilerResponseFile = false;
         prefixEnvironmentVariable = null;
       }
@@ -166,7 +169,22 @@ in
                 mkdir -p "$out/${name}/pkgconfig"
                 ${lib.concatMapStringsSep "\n" (file: ''
                     test -f ${lib.escapeShellArg "${variant.package}/${file}"}
-                    ln -s ${lib.escapeShellArg "${variant.package}/${file}"} "$out/${name}/pkgconfig/${baseNameOf file}"
+                    ${
+                      if variant.linkage == "shared" && variant.pkgConfigSharedLibdir
+                      then ''
+                        # Keep shared-linkage pkg-config queries pointed at this
+                        # variant's shared-only library directory so build scripts
+                        # that pass --static (such as zstd-sys) cannot silently
+                        # pick up a static archive built with different flags.
+                        ${buildPkgs.python3}/bin/python3 -c 'import re, sys; from pathlib import Path; src, dst, libdir = sys.argv[1:4]; Path(dst).write_text(re.sub(r"(?m)^(libdir|sharedlibdir)=.*$", lambda m: f"{m.group(1)}={libdir}", Path(src).read_text()))' \
+                          ${lib.escapeShellArg "${variant.package}/${file}"} \
+                          "$out/${name}/pkgconfig/${baseNameOf file}" \
+                          "$out/${name}/lib"
+                      ''
+                      else ''
+                        ln -s ${lib.escapeShellArg "${variant.package}/${file}"} "$out/${name}/pkgconfig/${baseNameOf file}"
+                      ''
+                    }
                   '')
                   variant.pkgConfigFiles}
                 cat > "$out/${name}/pkg-config" <<PKG_CONFIG

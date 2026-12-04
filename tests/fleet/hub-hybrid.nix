@@ -1112,6 +1112,10 @@ in {
               done < "/run/aos-host-store/$(basename ${toolClosureInfo})/store-paths"
               ${pkgs.nix}/bin/nix-store --load-db \\
                 < "/run/aos-host-store/$(basename ${toolClosureInfo})/registration"
+              # Prune transitive `.drv` input refs so static cache generation
+              # exports the published fixture and its direct derivation without
+              # compressing compiler-bootstrap source trees inside the VM.
+              ${pkgs.python3}/bin/python3 -c 'import sqlite3; db = sqlite3.connect("/nix/var/nix/db/db.sqlite"); db.execute("DELETE FROM Refs WHERE referrer IN (SELECT id FROM ValidPaths WHERE path LIKE ?)", ("%.drv",)); db.commit(); db.close()'
               ${pkgs.util-linux}/bin/findmnt -rn -t 9p -o OPTIONS \\
                 /run/aos-host-store | ${pkgs.grep}/bin/grep -qw ro
           """), timeout=180)

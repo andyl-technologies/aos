@@ -137,6 +137,9 @@
           package = targetPkgs.zstd;
           libraryFile = "lib/libzstd.so";
           pkgConfigFiles = ["lib/pkgconfig/libzstd.pc"];
+          # zstd-sys unconditionally asks pkg-config for --static; point its
+          # libdir at the shared-only variant so it links multithreaded libzstd.so.
+          pkgConfigSharedLibdir = true;
         };
         zlib = {
           package = targetPkgs.zlib;
