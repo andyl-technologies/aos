@@ -60,19 +60,22 @@ Nothing reads a log entry to make a decision.
 `STORE` record, so it is the same store to every program (`copy_same_store`):
 the same caches apply and the same collector may hold its lease. Two copies
 must not both be written to. To bring a copy or a backup into service as a
-store of its own, write it a new `STORE` record with a fresh UUID. The lease
-copied with it then names another store, and a collector acts only under a
-lease that names the store whose `STORE` record it read (`Lease.permits`):
-the copied lease permits nobody (`foreign_lease_refused`), a collector still
-running against the old store is refused (`stale_holding_refused`), and the
-next collector takes over at a higher epoch, inheriting the tombstones and
-none of the old marks (`takeover_permits`).
+store of its own, run `restore` on it while nothing else has it open: swap
+in a `STORE` record with a fresh UUID, delete `gc/lease`, delete every
+tombstone. A collector acts only under a lease that names the store whose
+`STORE` record it read (`Lease.permits`), so from the first step on no
+collector of the old store may act (`restore_refuses_old`); with the
+tombstones gone every pack is resolvable again (`restore_resolvable`), and
+the first collector of the new store starts from a new lease and no marks.
+A restore never touches a ref, a log entry, a pack, or an index
+(`restore_untouched`).
 
 ## Theorems
 
 * `writable_iff`: the writer's check accepts exactly the valid records.
 * `storeLayout_valid_iff`, `leaseLayout_valid_iff`,
-  `tombstoneLayout_valid_iff`, `logLayout_valid`: which records are valid.
+  `tombstoneLayout_valid_iff`, `logLayout_valid_iff`: exactly which records
+  are valid.
 * `decodeStore_eq_some_iff`, `decodeLease_eq_some_iff`,
   `decodeTombstone_eq_some_iff`, `decodeLogEntry_eq_some_iff`: each decoder
   accepts exactly the encodings of valid records, so a record has one byte
@@ -86,6 +89,12 @@ none of the old marks (`takeover_permits`).
 * `copy_same_store`: a copy of a bucket is the same store.
 * `since_waited`: the tombstone time a collector uses never shortens the
   protocol's wait.
+* `restore_entries`: what a restore leaves under every key.
+* `restore_store`, `restore_lease`, `restore_live`: the fresh record, no
+  lease, no tombstone.
+* `restore_untouched`: refs, logs, packs, and indexes are as they were.
+* `restore_refuses_old`: no collector from before the restore may act.
+* `restore_resolvable`: after a restore everything readable is resolvable.
 * `logEntry_agrees`: a decoded log entry carries a token and time exactly
   when its record names a commit.
 -/
@@ -384,6 +393,40 @@ theorem logLayout_valid {entry : LogEntry} (record : RefRecord.Representable ent
       commitCanonical]
   · simp only [logLayout, recordBack, commitBack, Option.bind_some, agrees, ↓reduceIte]
 
+/-- Exactly which entries are valid: the record can be stored as a ref
+record, the entry carries a token and time exactly for a commit, the token
+identifier is 32 bytes, and the time is below 2^64. -/
+theorem logLayout_valid_iff (entry : LogEntry) :
+    logLayout.Valid entry ↔
+      RefRecord.Representable entry.record ∧ entry.agrees = true ∧
+        ∀ token time, entry.commit = some (token, time) →
+          token.bytes.length = 32 ∧ time < Cbor.limit := by
+  constructor
+  · rintro ⟨canonical, back⟩
+    obtain ⟨stored, commit⟩ := entry
+    simp only [logLayout, Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true] at canonical
+    simp only [logLayout, Option.bind_eq_some_iff] at back
+    obtain ⟨record, readRecord, found, readFound, accepted⟩ := back
+    split at accepted
+    · rename_i agrees
+      cases accepted
+      refine ⟨RefRecord.representable_of ⟨canonical.2.1, readRecord⟩, agrees, ?_⟩
+      intro token time carried
+      cases carried
+      have commitCanonical := canonical.2.2.1
+      simp only [commitValue, readCommit, readDigest, digestValue, Option.map_eq_some_iff]
+        at readFound
+      simp only [commitValue, digestValue, Value.wellFormed, Cbor.wellFormedItems,
+        Bool.and_eq_true, decide_eq_true_eq] at commitCanonical
+      obtain ⟨read, whole, -⟩ := readFound
+      split at whole
+      · rename_i sized
+        exact ⟨sized, commitCanonical.2.2.1⟩
+      · cases whole
+    · cases accepted
+  · rintro ⟨record, agrees, sized⟩
+    exact logLayout_valid record agrees sized
+
 /-- The bytes of a log entry. -/
 def encodeLogEntry (entry : LogEntry) : Bytes :=
   logLayout.encode entry
@@ -392,7 +435,8 @@ def encodeLogEntry (entry : LogEntry) : Bytes :=
 def decodeLogEntry (bytes : Bytes) : Option LogEntry :=
   logLayout.decode bytes
 
-/-- `decodeLogEntry` accepts exactly the encodings of valid log entries. -/
+/-- `decodeLogEntry` accepts exactly the encodings of valid log entries
+(`logLayout_valid_iff` says which those are). -/
 theorem decodeLogEntry_eq_some_iff (bytes : Bytes) (entry : LogEntry) :
     decodeLogEntry bytes = some entry ↔ logLayout.Valid entry ∧ encodeLogEntry entry = bytes :=
   Layout.decode_eq_some_iff logLayout_exact bytes entry
@@ -561,5 +605,151 @@ theorem since_waited {ι α : Type} {tm : Collect.Timing} {mark : Collect.Mark �
 theorem packView_live {ι α : Type} (id : ι) (members : List α) (born : Nat) :
     (packView id members born none).tombstone = none :=
   rfl
+
+/-! ## Restoring a copy as a store of its own -/
+
+/-- A bucket of store keys. -/
+abbrev Bucket := Store.Bucket Keys.Key Bytes
+
+/-- The key of each tombstone in a list of `(domain, pack id)`. -/
+def tombstoneKeys (tombstones : List (Domains.Domain × Digest)) : List Keys.Key :=
+  tombstones.map fun entry => .tombstone entry.1 entry.2
+
+/-- The requests of a restore, in order. `tag` is the entity tag of the
+`STORE` record as read; `tombstones` is every tombstone a LIST of
+`gc/trash/` returns.
+
+1. Swap `STORE` to a record with a fresh UUID. From here on no collector of
+   the old store may act, whatever else is still in the bucket.
+2. Delete `gc/lease`. It names the old store.
+3. Delete every tombstone. A tombstone copied from the old store carries a
+   wait measured against the old collector's marks; no mark of the new store
+   licenses deleting its pack.
+
+A restore sends nothing else: it never writes or deletes a ref, a log entry,
+a pack, or an index. These requests are outside the key classes (`STORE` is
+never swapped and the lease never deleted in service), so a restore runs
+only on a bucket no other program has open, and the listing in step 3 must
+be complete (wait out the listing lag after the copy). -/
+def restore (fresh : StoreRecord) (tag : Nat) (tombstones : List (Domains.Domain × Digest)) :
+    List (Store.Request Keys.Key Bytes) :=
+  .swap .store tag (encodeStore fresh) :: (Keys.Key.lease :: tombstoneKeys tombstones).map .delete
+
+/-- The bucket after a list of requests. -/
+def run (bucket : Bucket) (requests : List (Store.Request Keys.Key Bytes)) : Bucket :=
+  requests.foldl (fun b request => (b.apply request).2) bucket
+
+/-- A pack's tombstone as a collector reads it from a bucket: the value,
+and the key's modification time. A tombstone whose value does not decode
+still counts, from its modification time: its presence is its meaning. -/
+def tombstoneAt (bucket : Bucket) (domain : Domains.Domain) (id : Digest) :
+    Option (Tombstone × Nat) :=
+  (bucket.entries (.tombstone domain id)).map fun entry =>
+    ((decodeTombstone entry.value).getD ⟨0, 0⟩, entry.modified)
+
+/-- A pack of a bucket as the collector protocol sees it, given the pack's
+domain, identifier, members, and modification time. -/
+def view {α : Type} (bucket : Bucket) (pack : Domains.Domain × Digest × List α × Nat) :
+    Store.Pack Digest α :=
+  packView pack.2.1 pack.2.2.1 pack.2.2.2 (tombstoneAt bucket pack.1 pack.2.1)
+
+/-- Deleting a list of keys removes exactly those keys. -/
+theorem run_deletes : ∀ (keys : List Keys.Key) (bucket : Bucket) (key : Keys.Key),
+    (run bucket (keys.map .delete)).entries key =
+      if key ∈ keys then none else bucket.entries key
+  | [], _, _ => rfl
+  | first :: rest, bucket, key => by
+    have later := run_deletes rest (bucket.apply (.delete first)).2 key
+    simp only [run, List.map_cons, List.foldl_cons] at later ⊢
+    rw [later]
+    by_cases here : key = first <;> by_cases there : key ∈ rest <;>
+      simp [Store.Bucket.apply, here, there]
+
+/-- What a restore leaves under every key: nothing under the lease and the
+listed tombstones, the fresh record under `STORE`, and everything else as it
+was. -/
+theorem restore_entries {bucket : Bucket} {current : Store.Entry Bytes}
+    (read : bucket.entries .store = some current) (fresh : StoreRecord)
+    (tombstones : List (Domains.Domain × Digest)) (key : Keys.Key) :
+    (run bucket (restore fresh current.tag tombstones)).entries key =
+      if key ∈ Keys.Key.lease :: tombstoneKeys tombstones then none
+      else if key = .store then some ⟨encodeStore fresh, bucket.nextTag, bucket.now⟩
+      else bucket.entries key := by
+  have deleted := run_deletes (Keys.Key.lease :: tombstoneKeys tombstones)
+    (bucket.apply (.swap .store current.tag (encodeStore fresh))).2 key
+  simp only [run, restore, List.foldl_cons] at deleted ⊢
+  rw [deleted]
+  simp [Store.Bucket.apply, read, Store.Bucket.write]
+
+/-- After a restore the bucket holds the fresh store record. -/
+theorem restore_store {bucket : Bucket} {current : Store.Entry Bytes}
+    (read : bucket.entries .store = some current) {fresh : StoreRecord}
+    (whole : fresh.uuid.length = 16) (tombstones : List (Domains.Domain × Digest)) :
+    ((run bucket (restore fresh current.tag tombstones)).entries .store).bind
+      (fun entry => decodeStore entry.value) = some fresh := by
+  have record := (decodeStore_eq_some_iff _ fresh).mpr ⟨whole, rfl⟩
+  simp [restore_entries read, tombstoneKeys, record]
+
+/-- After a restore there is no lease: the first collector of the new store
+creates one. -/
+theorem restore_lease {bucket : Bucket} {current : Store.Entry Bytes}
+    (read : bucket.entries .store = some current) (fresh : StoreRecord)
+    (tombstones : List (Domains.Domain × Digest)) :
+    (run bucket (restore fresh current.tag tombstones)).entries .lease = none := by
+  simp [restore_entries read]
+
+/-- A restore touches `STORE`, `gc/lease`, and tombstones, and nothing else:
+every ref, log entry, pack, and index is as it was. -/
+theorem restore_untouched {bucket : Bucket} {current : Store.Entry Bytes}
+    (read : bucket.entries .store = some current) (fresh : StoreRecord)
+    (tombstones : List (Domains.Domain × Digest)) {key : Keys.Key}
+    (kept : key.domain?.isSome = true) :
+    (run bucket (restore fresh current.tag tombstones)).entries key = bucket.entries key := by
+  rw [restore_entries read]
+  cases key <;> simp [Keys.Key.domain?, tombstoneKeys] at kept ⊢
+
+/-- After a restore whose tombstone listing was complete, no pack has a
+tombstone. -/
+theorem restore_live {bucket : Bucket} {current : Store.Entry Bytes}
+    (read : bucket.entries .store = some current) (fresh : StoreRecord)
+    {tombstones : List (Domains.Domain × Digest)}
+    (complete : ∀ domain id, bucket.entries (.tombstone domain id) ≠ none →
+      (domain, id) ∈ tombstones)
+    (domain : Domains.Domain) (id : Digest) :
+    tombstoneAt (run bucket (restore fresh current.tag tombstones)) domain id = none := by
+  rw [tombstoneAt, restore_entries read]
+  by_cases listed : (domain, id) ∈ tombstones
+  · have member : Keys.Key.tombstone domain id ∈ tombstoneKeys tombstones :=
+      List.mem_map.mpr ⟨(domain, id), listed, rfl⟩
+    simp [member]
+  · have absent : bucket.entries (.tombstone domain id) = none :=
+      Classical.byContradiction fun present => listed (complete domain id present)
+    simp [absent]
+
+/-- After a restore every pack is resolvable again: whatever a reader can
+read, `has` reports, and a writer may deduplicate against. -/
+theorem restore_resolvable {α : Type} {bucket : Bucket} {current : Store.Entry Bytes}
+    (read : bucket.entries .store = some current) (fresh : StoreRecord)
+    {tombstones : List (Domains.Domain × Digest)}
+    (complete : ∀ domain id, bucket.entries (.tombstone domain id) ≠ none →
+      (domain, id) ∈ tombstones)
+    (packs : List (Domains.Domain × Digest × List α × Nat)) {object : α}
+    (readable : Store.Readable
+      (packs.map (view (run bucket (restore fresh current.tag tombstones)))) object) :
+    Store.Resolvable (packs.map (view (run bucket (restore fresh current.tag tombstones))))
+      object := by
+  refine readable.resolvable ?_
+  intro pack mem
+  obtain ⟨described, -, rfl⟩ := List.mem_map.mp mem
+  simp [view, packView, restore_live read fresh complete]
+
+/-- After a restore no collector from before it may send a collector
+request: whatever lease it finds or writes, its holding names the old store,
+and the restored store's UUID is another. Its marks and its waits die with
+it. -/
+theorem restore_refuses_old {old fresh : StoreRecord} (renamed : fresh.uuid ≠ old.uuid)
+    {mine : Holding} (before : mine.store = old.uuid) (lease : Lease) (now : Nat) :
+    lease.permits fresh mine now = false :=
+  stale_holding_refused (fun same => renamed (same.symm.trans before)) lease now
 
 end Terrane.Format.Records

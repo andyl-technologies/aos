@@ -42,7 +42,8 @@ directory is compared byte for byte; no normalization is applied.
 * `parse_base`, `base_of_parse`: valid store paths and their base names
   correspond one to one.
 * `valid_hash_length`: the hash part of a valid store path is 32 bytes.
-* `base_validName`: a base name is a valid tree entry name.
+* `base_validName`, `hash_validName`: a base name and a hash part are valid
+  tree entry names.
 * `base_injective`: store paths with one base name are equal.
 * `parseFull_full`, `full_of_parseFull`: the same for full paths.
 -/
@@ -213,6 +214,27 @@ theorem base_validName {path : StorePath} (isValid : path.valid = true) : validN
   have notDot : path.base ≠ [0x2E] := fun same => by simp [same] at long; omega
   have notDotDot : path.base ≠ [0x2E, 0x2E] := fun same => by simp [same] at long; omega
   simp only [maxName] at short
+  simp only [validName, noSlash, noNul, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq]
+  exact ⟨⟨⟨⟨⟨by omega, by omega⟩, by simp⟩, by simp⟩, notDot⟩, notDotDot⟩
+
+/-- A hash part is a valid tree entry name, so `narinfo/<hash part>` is an
+ordinary entry too. -/
+theorem hash_validName {path : StorePath} (isValid : path.valid = true) : validName path.hash = true := by
+  have sized := valid_hash_length isValid
+  simp only [valid, Bool.and_eq_true, List.all_eq_true] at isValid
+  have hashChars := isValid.1.2
+  have noSlash : path.hash.contains 0x2F = false := by
+    simpa using fun listed => by
+      have known := hashChars 0x2F listed
+      revert known
+      decide
+  have noNul : path.hash.contains 0x00 = false := by
+    simpa using fun listed => by
+      have known := hashChars 0x00 listed
+      revert known
+      decide
+  have notDot : path.hash ≠ [0x2E] := fun same => by simp [same] at sized
+  have notDotDot : path.hash ≠ [0x2E, 0x2E] := fun same => by simp [same] at sized
   simp only [validName, noSlash, noNul, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq]
   exact ⟨⟨⟨⟨⟨by omega, by omega⟩, by simp⟩, by simp⟩, notDot⟩, notDotDot⟩
 

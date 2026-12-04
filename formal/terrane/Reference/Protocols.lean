@@ -1,5 +1,5 @@
 import Lean.Data.Json
-import Terrane.Nix.Cache
+import Terrane.Nix.Serve
 import Reference.Surface
 import Reference.Tree
 
@@ -137,13 +137,15 @@ def narinfo (j : Json) : Except String Json := do
 ```text
 input:  {"config": {"storeDir": NAME, "priority": N, "allowDangling": BOOL},
          "tree": TREE,
-         "requests": [{"method": "GET" | "HEAD" | "PUT" | "DELETE", "path": NAME, "body": NAME}, ...]}
+         "requests": [{"method": "GET" | "HEAD" | "PUT" | "DELETE", "path": NAME, "body": NAME,
+                       "at": N}, ...]}
 output: {"responses": [RESPONSE, ...], "tree": TREE,
          "staged": {"nars": [NAME, ...], "narinfos": [NAME, ...]}}
 RESPONSE = {"status": N, "verb": "read" | "commit" | null, "result": "ok", "body": BODY}
          | {"status": N, "verb": ..., "result": "present" | "done" | "absent" | "unsupported"}
          | {"status": N, "verb": ..., "result": "refused", "error": ERROR}
 ERROR    = "notCanonical" | "hashMismatch" | "sizeMismatch" | "wrongName" | "absent" | "referenced"
+         | "badSignature" | "signaturePresent"
          | {"missingReference": NAME} | {"narinfo": PROBLEM}
 BODY     = STRING | {"hex": HEX}
 ```
@@ -152,7 +154,10 @@ A response body is written as `{"hex": HEX}` when it holds a zero byte or
 is not UTF-8, as every archive is, and as a string otherwise.
 
 Every `config` field may be omitted: `/nix/store`, priority 40, and no
-dangling references. `body` may be omitted and is then empty. The requests
+dangling references. `body` may be omitted and is then empty. `at` is the
+gateway's clock in seconds when the request arrives; when present,
+`Cache.tick` runs first and drops uploads staged for an hour or more, and
+when omitted the clock stays where it was (0 at the start). The requests
 are answered in order by `Cache.request`, starting from `tree` with nothing
 staged. `verb` is the token verb the request needs (`Cache.verb`), or `null`
 for a request the cache does not have. `tree` is the tree after the last
@@ -161,7 +166,7 @@ the staged narinfo texts, oldest first. -/
 
 /-- The stand-in content store: a reference carries its bytes. -/
 def content : Cache.Content :=
-  ⟨Reference.Surface.put, Reference.Surface.read⟩
+  ⟨Reference.Surface.read, Reference.Surface.put, fun _ => rfl⟩
 
 /-- Reads a method. -/
 def methodFromJson (name : String) : Except String Cache.Method :=
@@ -182,6 +187,8 @@ def errorToJson : Cache.Error → Json
   | .missingReference base => Json.mkObj [("missingReference", nameToJson base)]
   | .absent => "absent"
   | .referenced => "referenced"
+  | .badSignature => "badSignature"
+  | .signaturePresent => "signaturePresent"
 
 /-- A response body as JSON: hexadecimal for binary bytes, a string for
 text. -/
@@ -215,19 +222,21 @@ def nixcache (j : Json) : Except String Json := do
     allowDangling := (config.getObjValAs? Bool "allowDangling").toOption.getD false
   }
   let tree ← Reference.Surface.nodeFromJson (← j.getObjVal? "tree")
-  let mut state : Cache.State := ⟨tree, [], []⟩
+  let mut state : Cache.State := ⟨tree, [], [], 0⟩
   let mut responses : Array Json := #[]
   for item in ← j.getObjValAs? (Array Json) "requests" do
     let method ← methodFromJson (← item.getObjValAs? String "method")
     let path ← nameFromJson (← item.getObjVal? "path")
     let body ← bytesOr item "body" []
+    if let .ok now := item.getObjValAs? Nat "at" then
+      state := Cache.tick now state
     let (response, next) := Cache.request cfg content method path body state
     state := next
     responses := responses.push (Json.mkObj ([("status", (response.status : Json)),
       ("verb", verbToJson (Cache.route method path body))] ++ responseFields response))
   return Json.mkObj [("responses", Json.arr responses), ("tree", ← Reference.Surface.nodeToJson state.tree),
     ("staged", Json.mkObj [("nars", Json.arr (state.nars.map fun (narHash, _) => nameToJson narHash).toArray),
-      ("narinfos", Json.arr (state.infos.map nameToJson).toArray)])]
+      ("narinfos", Json.arr (state.infos.map fun (text, _) => nameToJson text).toArray)])]
 
 /-- The `terrane-model` commands of this area: name and JSON function. -/
 def commands : List (String × (Json → Except String Json)) :=

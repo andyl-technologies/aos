@@ -2,6 +2,8 @@ import Lean.Data.Json
 import Terrane.Format.Gear
 import Terrane.Format.Manifest
 import Terrane.Format.Node
+import Terrane.Format.TreeId
+import Terrane.Format.TreeLoad
 import Terrane.Format.Commit
 import Terrane.Format.RefRecord
 import Reference.Tree

@@ -69,25 +69,29 @@ One entry:
 ```
 
 `compile` writes a tree. A tree compiles when every number fits its field
-(`fits`): fewer than 2^32 entries and arena bytes, sizes below 2^64, digests
-of 32 bytes.
+(`fits`). `Terrane.Format.Index.Limits` states that of the tree: at most
+2^32 - 3 entries below the root, names and link targets together shorter
+than 2^32 bytes, sizes below 2^64, digests of 32 bytes.
 
 ## Validation
 
 `validate` accepts a buffer exactly when it is the compilation of a
-canonical tree. It reads the table with bounds checks (`decode`), rebuilds
-the tree the table describes (`rebuild`), and compares the tree's
+canonical tree that fits. It reads the table with bounds checks (`decode`),
+rebuilds the tree the table describes (`rebuild`), and compares the tree's
 compilation with the buffer byte for byte. Nothing that differs from the
 compiler's output in any byte is accepted: an offset out of bounds, a run
 out of order or overlapping another, a wrong parent, an unused arena byte, a
 nonzero padding byte, two equal content references with different
-sealed-file ids. `diagnose` names the first check that fails. An
-implementation may run the comparison as direct checks on the mapped
-buffer; it must accept the same set of buffers.
+sealed-file ids. `diagnose` names the first check that fails.
 
-Readers (`attrOf`, `readlink`, `readdir`, `lookupChild`, `sealedOf`,
-`locate`) take a validated index. They are total, and the only entries they
-consult are the one they are given and the run it names.
+`validate` is the specification. An implementation does not recompile; it
+runs the direct checks on the mapped buffer that
+`Terrane.Format.Index.Check` lists (`checks`), which accept exactly the same
+buffers (`checks_iff`).
+
+The readers (`attrOf`, `readlink`, `readdir`, `lookupChild`, `sealedOf`,
+`locate`) and their agreement with the tree are in
+`Terrane.Format.Index.Read`.
 
 ## Theorems
 
@@ -105,13 +109,9 @@ consult are the one they are given and the run it names.
 * `corruption_refused`: a buffer that differs from a valid index and is
   still accepted is the index of a different tree or of different sealed
   files; no change goes unnoticed.
-* `shows_root`, `locate_some`, `locate_none`: entry 0 is the root, and
-  walking a path through the table finds exactly the tree's node there.
-* `attrOf_shows`, `readlink_shows`, `readdir_shows`, `sealedOf_shows`,
-  `lookupChild_some`, `lookupChild_none`: every reader answers as the tree
-  does (`Mount.attr`, `Mount.listing`, `Tree.child`).
-* `record_in_bounds`, `run_in_bounds`, `decode_record`: every record a
-  reader consults lies inside the buffer and is one `validate` decoded.
+* `validate_fits`: every number of an accepted table fits its field.
+* `decode_encode`: a table that fits is read back from its bytes.
+* `rebuildAt_shows`: an entry that is a node rebuilds to that node.
 -/
 
 namespace Terrane.Format.Index
@@ -972,7 +972,9 @@ theorem compile_agree (other sealing : ContentRef → Digest) (tree : Node)
   exact List.map_congr_left fun entry member => by simpa using agree entry member
 
 /-- Checks a buffer. It is accepted exactly when it is the compilation of
-the canonical tree its table describes. -/
+the canonical tree its table describes and every number of the table fits
+its field. `checks` in `Terrane.Format.Index.Check` is the same test as
+direct checks on the buffer. -/
 def validate (bytes : Bytes) : Option Index :=
   match decode bytes with
   | none => none
@@ -980,7 +982,8 @@ def validate (bytes : Bytes) : Option Index :=
     match rebuild table with
     | none => none
     | some tree =>
-      if Tree.canonical tree = true ∧ flatten (sealOf table) tree = table ∧ encode table = bytes then
+      if Tree.canonical tree = true ∧ flatten (sealOf table) tree = table ∧ encode table = bytes ∧
+          tableFits table = true then
         some ⟨bytes, table, tree⟩
       else none
 
@@ -996,7 +999,8 @@ inductive Problem where
   /-- The tree described is not canonical: a name is invalid, or a run is
   not in strictly ascending name order. -/
   | notCanonical
-  /-- Some byte differs from the compilation of the tree described. -/
+  /-- Some byte differs from the compilation of the tree described, or a
+  number of the table does not fit its field. -/
   | notExact
   deriving DecidableEq, Repr
 
@@ -1010,7 +1014,7 @@ def diagnose (bytes : Bytes) : Option Problem :=
     | none => some .noTree
     | some tree =>
       if Tree.canonical tree = false then some .notCanonical
-      else if flatten (sealOf table) tree = table ∧ encode table = bytes then none
+      else if flatten (sealOf table) tree = table ∧ encode table = bytes ∧ tableFits table = true then none
       else some .notExact
 
 /-- A buffer has no problem exactly when it is accepted. -/
@@ -1024,7 +1028,7 @@ theorem diagnose_validate (bytes : Bytes) : diagnose bytes = none ↔ (validate 
     | some tree =>
       cases canonical : Tree.canonical tree
       · simp [rebuilt, canonical]
-      · by_cases exact : flatten (sealOf table) tree = table ∧ encode table = bytes <;>
+      · by_cases exact : flatten (sealOf table) tree = table ∧ encode table = bytes ∧ tableFits table = true <;>
           simp [rebuilt, canonical, exact]
 
 /-- An accepted buffer is a valid index of itself. -/
@@ -1041,7 +1045,25 @@ theorem validate_valid {bytes : Bytes} {index : Index} (accepted : validate byte
       split at accepted
       · next checks =>
         cases accepted
-        exact ⟨⟨(Tree.canonical_iff tree).mp checks.1, checks.2.1.symm, checks.2.2.symm, decoded⟩, rfl⟩
+        exact ⟨⟨(Tree.canonical_iff tree).mp checks.1, checks.2.1.symm, checks.2.2.1.symm, decoded⟩, rfl⟩
+      · cases accepted
+
+/-- Every number of an accepted buffer's table fits its field: fewer than
+2^32 entries and arena bytes, sizes below 2^64, digests of 32 bytes. -/
+theorem validate_fits {bytes : Bytes} {index : Index} (accepted : validate bytes = some index) :
+    tableFits index.table = true := by
+  unfold validate at accepted
+  cases decoded : decode bytes with
+  | none => simp [decoded] at accepted
+  | some table =>
+    cases rebuilt : rebuild table with
+    | none => simp [decoded, rebuilt] at accepted
+    | some tree =>
+      simp only [decoded, rebuilt] at accepted
+      split at accepted
+      · next checks =>
+        cases accepted
+        exact checks.2.2.2
       · cases accepted
 
 /-- An accepted buffer is the compilation of the tree the index holds, with
@@ -1058,7 +1080,9 @@ theorem validate_compile {sealing : ContentRef → Digest} {tree : Node} (fit : 
     validate (compile sealing tree) = some ⟨compile sealing tree, flatten sealing tree, tree⟩ := by
   have rebuilt : rebuild (flatten sealing tree) = some tree :=
     rebuildAt_shows tree _ 0 (shows_flatten sealing tree) (by simp [flatten, length_descend])
-  simp [validate, compile, decode_encode fit, rebuilt, (Tree.canonical_iff tree).mpr canonical, flatten_sealOf]
+  have fitTable : tableFits (flatten sealing tree) = true := fit
+  simp [validate, compile, decode_encode fit, rebuilt, (Tree.canonical_iff tree).mpr canonical, flatten_sealOf,
+    fitTable]
 
 /-- Two canonical trees with one index are the same tree. -/
 theorem compile_injective {sealing : ContentRef → Digest} {first second : Node}
@@ -1079,370 +1103,5 @@ theorem corruption_refused {bytes other : Bytes} {index otherIndex : Index}
     (sameTree : otherIndex.tree = index.tree) (sameSealing : otherIndex.sealing = index.sealing) :
     other = bytes := by
   rw [validate_exact accepted, validate_exact alsoAccepted, sameTree, sameSealing]
-
-/-! ## Readers -/
-
-/-- Entry `entry` of the index is `node`. -/
-def Index.Shows (index : Index) (entry : Nat) (node : Node) : Prop :=
-  Format.Index.Shows index.sealing index.table entry node
-
-/-- The attributes of an entry. -/
-def attrOf (index : Index) (entry : Nat) : Option Attr :=
-  index.table[entry]?.map (·.payload.attr)
-
-/-- The target of a link entry. -/
-def readlink (index : Index) (entry : Nat) : Option Bytes :=
-  match index.table[entry]? with
-  | some ⟨_, _, .symlink target⟩ => some target
-  | _ => none
-
-/-- The sealed-file id of a file entry. -/
-def sealedOf (index : Index) (entry : Nat) : Option Digest :=
-  match index.table[entry]? with
-  | some ⟨_, _, .file _ _ _ sealed⟩ => some sealed
-  | _ => none
-
-/-- The run of a directory entry: one slice of the table. -/
-def children (index : Index) (entry : Nat) : Option (List Row) :=
-  match index.table[entry]? with
-  | some ⟨_, _, .dir first count _⟩ => some ((index.table.drop first).take count)
-  | _ => none
-
-/-- What reading a directory entry returns: `.`, `..`, then the run's names
-and file types. -/
-def readdir (index : Index) (entry : Nat) : Option (List (Bytes × FileKind)) :=
-  (children index entry).map fun rows =>
-    (Surface.dot, .directory) :: (Surface.dotDot, .directory) ::
-      rows.map fun child => (child.name, child.payload.attr.kind)
-
-/-- Binary search for `name` among positions `low` up to `high`, where `key`
-gives the name at a position and the names ascend. -/
-def search (key : Nat → Option Bytes) (name : Bytes) (low high : Nat) : Option Nat :=
-  if _ : low < high then
-    match key ((low + high) / 2) with
-    | none => none
-    | some other =>
-      if name = other then some ((low + high) / 2)
-      else if name < other then search key name low ((low + high) / 2)
-      else search key name ((low + high) / 2 + 1) high
-  else none
-termination_by high - low
-decreasing_by all_goals omega
-
-/-- The index of the child with a given name under a directory entry: a
-binary search in the entry's run. -/
-def lookupChild (index : Index) (entry : Nat) (name : Bytes) : Option Nat :=
-  match index.table[entry]? with
-  | some ⟨_, _, .dir first count _⟩ =>
-    (search (fun position => ((index.table.drop first).take count)[position]?.map (·.name)) name 0 count).map
-      (first + ·)
-  | _ => none
-
-/-- The entry at a path below an entry: one `lookupChild` per name. -/
-def walk (index : Index) : Nat → Path → Option Nat
-  | entry, [] => some entry
-  | entry, name :: rest =>
-    match lookupChild index entry name with
-    | some child => walk index child rest
-    | none => none
-
-/-- The entry at a path from the root. -/
-def locate (index : Index) (path : Path) : Option Nat :=
-  walk index 0 path
-
-/-- What the search finds is in range and has the name. -/
-theorem search_sound (names : List Bytes) (name : Bytes) : ∀ span low high : Nat, high - low ≤ span →
-    ∀ position, search (fun at_ => names[at_]?) name low high = some position →
-      low ≤ position ∧ position < high ∧ names[position]? = some name
-  | 0, low, high, small, position, found => by
-    rw [search] at found
-    have : ¬low < high := by omega
-    simp [this] at found
-  | span + 1, low, high, small, position, found => by
-    rw [search] at found
-    split at found
-    · split at found
-      · cases found
-      · next other middle =>
-        split at found
-        · next same =>
-          simp only [Option.some.injEq] at found
-          subst found
-          exact ⟨by omega, by omega, by rw [middle, same]⟩
-        · split at found
-          · obtain ⟨above, under, named⟩ :=
-              search_sound names name span low ((low + high) / 2) (by omega) position found
-            exact ⟨above, by omega, named⟩
-          · obtain ⟨above, under, named⟩ :=
-              search_sound names name span ((low + high) / 2 + 1) high (by omega) position found
-            exact ⟨by omega, under, named⟩
-    · cases found
-
-/-- Among ascending names, a search that finds nothing means the name is at
-no position in range. -/
-theorem search_complete {names : List Bytes} (sorted : names.Pairwise (· < ·)) (name : Bytes) :
-    ∀ span low high : Nat, high - low ≤ span → high ≤ names.length →
-      search (fun at_ => names[at_]?) name low high = none →
-      ∀ position, low ≤ position → position < high → names[position]? ≠ some name
-  | 0, low, high, small, _, _, position, above, under => by omega
-  | span + 1, low, high, small, inside, missing, position, above, under => by
-    have ascending := List.pairwise_iff_getElem.mp sorted
-    rw [search] at missing
-    split at missing
-    · next nonempty =>
-      have middleInside : (low + high) / 2 < names.length := by omega
-      have here : names[(low + high) / 2]? = some names[(low + high) / 2] := List.getElem?_eq_getElem middleInside
-      simp only [here] at missing
-      intro held
-      obtain ⟨positionInside, value⟩ := List.getElem?_eq_some_iff.mp held
-      split at missing
-      · cases missing
-      · next differs =>
-        split at missing
-        · next less =>
-          by_cases left : position < (low + high) / 2
-          · exact search_complete sorted name span low ((low + high) / 2) (by omega) (by omega) missing
-              position above left held
-          · by_cases same : position = (low + high) / 2
-            · subst same
-              exact differs value.symm
-            · have order := ascending ((low + high) / 2) position middleInside positionInside (by omega)
-              rw [value] at order
-              exact List.lt_asymm order less
-        · next notLess =>
-          by_cases right : (low + high) / 2 < position
-          · exact search_complete sorted name span ((low + high) / 2 + 1) high (by omega) inside missing
-              position (by omega) under held
-          · by_cases same : position = (low + high) / 2
-            · subst same
-              exact differs value.symm
-            · have order := ascending position ((low + high) / 2) positionInside middleInside (by omega)
-              rw [value] at order
-              exact notLess order
-    · omega
-
-/-- The item at a position splits the list around it. -/
-theorem split_at {α : Type} : ∀ {list : List α} {position : Nat} {item : α}, list[position]? = some item →
-    ∃ earlier later, list = earlier ++ item :: later ∧ earlier.length = position
-  | [], _, _, found => by simp at found
-  | head :: rest, 0, item, found => by
-    simp only [List.getElem?_cons_zero, Option.some.injEq] at found
-    exact ⟨[], rest, by simp [found], rfl⟩
-  | head :: rest, position + 1, item, found => by
-    simp only [List.getElem?_cons_succ] at found
-    obtain ⟨earlier, later, split, length⟩ := split_at found
-    exact ⟨head :: earlier, later, by simp [split], by simp [length]⟩
-
-/-- The root is entry 0. -/
-theorem shows_root {index : Index} (valid : Valid index) : index.Shows 0 index.tree := by
-  have root := shows_flatten index.sealing index.tree
-  rw [← valid.table] at root
-  exact root
-
-/-- An entry reports its node's attributes. -/
-theorem attrOf_shows {index : Index} {entry : Nat} {node : Node} (shows : index.Shows entry node) :
-    attrOf index entry = some (Mount.attr node) := by
-  obtain ⟨parent, name, first, found, _⟩ := shows
-  simp [attrOf, found, attr_row]
-
-/-- A link's target; nothing for another node. -/
-def targetOf : Node → Option Bytes
-  | .symlink target => some target
-  | _ => none
-
-/-- A file's content reference; nothing for another node. -/
-def referenceOf : Node → Option ContentRef
-  | .file _ _ content => some content
-  | _ => none
-
-/-- A directory's listing as the mount gives it; nothing for another node. -/
-def listingOf : Node → Option (List (Bytes × FileKind))
-  | .dir entries => some (Mount.listing (.dir entries))
-  | _ => none
-
-/-- A link entry gives its target, and no other entry gives one. -/
-theorem readlink_shows {index : Index} {entry : Nat} {node : Node} (shows : index.Shows entry node) :
-    readlink index entry = targetOf node := by
-  obtain ⟨parent, name, first, found, _⟩ := shows
-  cases node <;> simp [readlink, found, row, targetOf]
-
-/-- A file entry gives the sealed-file id the index records for the file's
-content, and no other entry gives one. -/
-theorem sealedOf_shows {index : Index} {entry : Nat} {node : Node} (shows : index.Shows entry node) :
-    sealedOf index entry = (referenceOf node).map index.sealing := by
-  obtain ⟨parent, name, first, found, _⟩ := shows
-  cases node <;> simp [sealedOf, found, row, referenceOf]
-
-/-- A directory entry's run lies inside the table and has one entry per
-child. -/
-theorem run_in_bounds {index : Index} {entry : Nat} {entries : List (Bytes × Node)}
-    (shows : index.Shows entry (.dir entries)) :
-    ∃ rows, children index entry = some rows ∧ rows.length = entries.length := by
-  obtain ⟨parent, name, first, found, placed⟩ := shows
-  refine ⟨(index.table.drop first).take entries.length, by simp only [children, found, row], ?_⟩
-  rw [slice_of_placed placed, length_run]
-
-/-- A directory entry lists what the mount lists for its node, in the same
-order; any other entry lists nothing. -/
-theorem readdir_shows {index : Index} {entry : Nat} {node : Node} (shows : index.Shows entry node) :
-    readdir index entry = listingOf node := by
-  obtain ⟨parent, name, first, found, placed⟩ := shows
-  cases node with
-  | file executable size content => simp [readdir, children, found, row, listingOf]
-  | symlink target => simp [readdir, children, found, row, listingOf]
-  | dir entries =>
-    simp only [readdir, children, found, row, slice_of_placed placed, Option.map_some, kinds_run,
-      Mount.listing, listingOf]
-
-/-- A name the lookup finds is a child of the node, and the entry found is
-that child. -/
-theorem lookupChild_some {index : Index} {entry found : Nat} {node : Node} {name : Bytes}
-    (shows : index.Shows entry node) (canonical : Tree.Canonical node)
-    (hit : lookupChild index entry name = some found) :
-    ∃ child, Tree.child node name = some child ∧ index.Shows found child := by
-  obtain ⟨parent, own, first, here, placed⟩ := shows
-  cases node with
-  | file executable size content => simp [lookupChild, here, row] at hit
-  | symlink target => simp [lookupChild, here, row] at hit
-  | dir entries =>
-    simp only [lookupChild, here, row, slice_of_placed placed] at hit
-    have keys : (fun position : Nat =>
-        ((run index.sealing entry (first + entries.length) entries)[position]?).map fun child : Row => child.name) =
-        fun position : Nat => (entries.map (·.1))[position]? := by
-      funext position
-      rw [← names_run index.sealing entry (first + entries.length) entries, List.getElem?_map]
-    simp only [keys] at hit
-    cases searched : search (fun position => (entries.map (·.1))[position]?) name 0 entries.length with
-    | none =>
-      rw [searched] at hit
-      exact absurd hit (by simp)
-    | some position =>
-      simp only [searched, Option.map_some, Option.some.injEq] at hit
-      obtain ⟨_, _, named⟩ := search_sound (entries.map (·.1)) name _ 0 entries.length (Nat.le_refl _)
-        position searched
-      rw [List.getElem?_map] at named
-      cases item : entries[position]? with
-      | none => simp [item] at named
-      | some pair =>
-        obtain ⟨childName, child⟩ := pair
-        simp only [item, Option.map_some, Option.some.injEq] at named
-        subst named
-        obtain ⟨earlier, later, split, length⟩ := split_at item
-        subst split
-        obtain ⟨childFirst, childFound, childPlaced⟩ := shows_child placed
-        subst hit
-        subst length
-        exact ⟨child, Tree.find_of_mem canonical.sorted (by simp),
-          entry, childName, childFirst, childFound, childPlaced⟩
-
-/-- A name the lookup does not find is not a child of the node. -/
-theorem lookupChild_none {index : Index} {entry : Nat} {node : Node} {name : Bytes}
-    (shows : index.Shows entry node) (canonical : Tree.Canonical node)
-    (miss : lookupChild index entry name = none) : Tree.child node name = none := by
-  obtain ⟨parent, own, first, here, placed⟩ := shows
-  cases node with
-  | file executable size content => rfl
-  | symlink target => rfl
-  | dir entries =>
-    simp only [lookupChild, here, row, slice_of_placed placed] at miss
-    have keys : (fun position : Nat =>
-        ((run index.sealing entry (first + entries.length) entries)[position]?).map fun child : Row => child.name) =
-        fun position : Nat => (entries.map (·.1))[position]? := by
-      funext position
-      rw [← names_run index.sealing entry (first + entries.length) entries, List.getElem?_map]
-    simp only [keys] at miss
-    simp only [Option.map_eq_none_iff] at miss
-    have sorted : (entries.map (·.1)).Pairwise (· < ·) := List.pairwise_map.mpr canonical.sorted
-    have absent := search_complete sorted name _ 0 entries.length (Nat.le_refl _) (by simp) miss
-    refine Tree.find_eq_none fun item member same => ?_
-    obtain ⟨position, at_⟩ := List.mem_iff_getElem?.mp member
-    have inside : position < entries.length := (List.getElem?_eq_some_iff.mp at_).1
-    exact absent position (Nat.zero_le _) inside (by rw [List.getElem?_map, at_, Option.map_some, same])
-
-/-- An entry the walk reaches is the tree's node at that path. -/
-theorem walk_some {index : Index} : ∀ (path : Path) (entry : Nat) (node : Node),
-    index.Shows entry node → Tree.Canonical node → ∀ found, walk index entry path = some found →
-      ∃ target, Tree.lookup node path = some target ∧ index.Shows found target ∧ Tree.Canonical target
-  | [], entry, node, shows, canonical, found, reached => by
-    simp only [walk, Option.some.injEq] at reached
-    subst reached
-    exact ⟨node, rfl, shows, canonical⟩
-  | name :: rest, entry, node, shows, canonical, found, reached => by
-    simp only [walk] at reached
-    cases step : lookupChild index entry name with
-    | none => simp [step] at reached
-    | some next =>
-      simp only [step] at reached
-      obtain ⟨child, isChild, childShows⟩ := lookupChild_some shows canonical step
-      have childCanonical : Tree.Canonical child := by
-        cases node with
-        | file executable size content => simp [Tree.child] at isChild
-        | symlink target => simp [Tree.child] at isChild
-        | dir entries => exact canonical.find isChild
-      obtain ⟨target, at_, targetShows, targetCanonical⟩ :=
-        walk_some rest next child childShows childCanonical found reached
-      exact ⟨target, by simp [Tree.lookup, isChild, at_], targetShows, targetCanonical⟩
-
-/-- A path the walk cannot follow names no node of the tree. -/
-theorem walk_none {index : Index} : ∀ (path : Path) (entry : Nat) (node : Node),
-    index.Shows entry node → Tree.Canonical node → walk index entry path = none →
-      Tree.lookup node path = none
-  | [], _, _, _, _, stuck => by simp [walk] at stuck
-  | name :: rest, entry, node, shows, canonical, stuck => by
-    simp only [walk] at stuck
-    cases step : lookupChild index entry name with
-    | none => simp [Tree.lookup, lookupChild_none shows canonical step]
-    | some next =>
-      simp only [step] at stuck
-      obtain ⟨child, isChild, childShows⟩ := lookupChild_some shows canonical step
-      have childCanonical : Tree.Canonical child := by
-        cases node with
-        | file executable size content => simp [Tree.child] at isChild
-        | symlink target => simp [Tree.child] at isChild
-        | dir entries => exact canonical.find isChild
-      simp [Tree.lookup, isChild, walk_none rest next child childShows childCanonical stuck]
-
-/-- A path the index locates names a node of the tree, and the entry found
-is that node. -/
-theorem locate_some {index : Index} (valid : Valid index) {path : Path} {found : Nat}
-    (reached : locate index path = some found) :
-    ∃ target, Tree.lookup index.tree path = some target ∧ index.Shows found target :=
-  let ⟨target, at_, shows, _⟩ := walk_some path 0 index.tree (shows_root valid) valid.canonical found reached
-  ⟨target, at_, shows⟩
-
-/-- A path the index does not locate names no node of the tree. -/
-theorem locate_none {index : Index} (valid : Valid index) {path : Path} (stuck : locate index path = none) :
-    Tree.lookup index.tree path = none :=
-  walk_none path 0 index.tree (shows_root valid) valid.canonical stuck
-
-/-! ## Bounds -/
-
-/-- An entry that is a node is inside the table. -/
-theorem shows_in_table {index : Index} {entry : Nat} {node : Node} (shows : index.Shows entry node) :
-    entry < index.table.length := by
-  obtain ⟨parent, name, first, found, _⟩ := shows
-  exact (List.getElem?_eq_some_iff.mp found).1
-
-/-- Every entry's 104 bytes lie inside the buffer. -/
-theorem record_in_bounds {index : Index} (valid : Valid index) {entry : Nat} (inside : entry < index.table.length) :
-    headerSize + rowSize * (entry + 1) ≤ index.bytes.length := by
-  rw [valid.bytes]
-  simp only [encode, List.length_append, length_magic, length_header, length_encodeRows, headerSize, rowSize,
-    List.length_replicate]
-  omega
-
-/-- Every entry is the one `validate` decoded from its record, with a name
-and target inside the arena: a reader that takes an entry of the table reads
-only bytes `validate` checked. -/
-theorem decode_record {index : Index} (valid : Valid index) {entry : Nat} (inside : entry < index.table.length) :
-    ∃ arenaBytes, decodeRow arenaBytes (record index.bytes entry) = index.table[entry]? := by
-  have decoded := valid.decoded
-  unfold decode at decoded
-  split at decoded
-  · split at decoded
-    · obtain ⟨length, each⟩ := traverse_get _ _ _ _ decoded
-      exact ⟨_, by simpa using each entry (by omega)⟩
-    · cases decoded
-  · cases decoded
 
 end Terrane.Format.Index

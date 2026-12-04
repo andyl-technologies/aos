@@ -35,6 +35,15 @@
    "reader": "following",
    "writer": "manual",
    "tokenFile": "/etc/terrane/nix.token"
+  },
+  {
+   "view": "heads/reapi",
+   "surface": "reapi",
+   "endpoint": "127.0.0.1:8980",
+   "reader": "following",
+   "writer": "manual",
+   "tokenFile": "/etc/terrane/reapi.token",
+   "retention": 2592000
   }
  ],
  "timing": {
@@ -43,5 +52,6 @@
   "delay": 28800,
   "skew": 300,
   "listLag": 3600
- }
+ },
+ "stagingAge": 3600
 }

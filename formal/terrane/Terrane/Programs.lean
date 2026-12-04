@@ -17,18 +17,31 @@ The split follows what each program is trusted with:
   `terrane-seal` is the only writer of `sealed/`; it has no network and no
   token, so nothing it is given can make it fetch or publish.
 * The gateway decides who may write, and so must not be able to write as
-  anyone. `terraned` holds issuer public keys only: it can check a token and
-  cannot make one. It sees tokens and request signatures and never a
-  client's holder key, so it holds no key that signs a client's commits:
-  every commit a client publishes is signed by that client. A writable
-  protocol surface the gateway serves commits under the exposure's own
-  token (`Config.Exposure.tokenFile`), which is issued to that exposure
-  alone and names it as the author.
+  anyone else. `terraned` holds issuer public keys only: it can check a
+  token and cannot make one. It sees clients' tokens and request signatures
+  and never a client's holder key, so it cannot sign a request or a commit
+  as a client: every commit a client publishes is signed by that client.
+  The one key the gateway signs commits with is its own. A writable
+  protocol surface (an upload to the Nix, REAPI, OCI, or Actions cache)
+  commits with the token and holder key of its exposure
+  (`Config.Exposure.tokenFile`). That token is issued to the exposure, so
+  each such commit records the exposure's token and subject and is
+  attributable to the exposure, never to the client that sent the upload.
 * Only the collector deletes packs, and the collector never moves a ref.
 
 An implementation conforms when each program reproduces every checked-in
 vector of the commands listed for it: given the input, the program's own
 code computes the expected output.
+
+Module and command names are strings, so the model cannot compare them with
+its own source tree. Two things keep the table complete. Inside the model,
+every command is assigned to a program and no name is listed twice. Outside
+it, the `terrane-model` command `programs` prints the table, with
+`modules` the sorted `allModules` and `commands` the sorted `allCommands`;
+the project's check compares the first with the files under `Terrane/` and
+the second with the directories under `vectors/`, and fails on any
+difference. A module is therefore assigned to a program or to `shared`, the
+modules every program builds on, or the check fails.
 
 Theorems:
 
@@ -39,8 +52,10 @@ Theorems:
 * `every_command_covered`: every command is reproduced by some program.
 * `every_program_specified`: every program names at least one module and at
   least one command.
-* `sealer_isolated`, `fuse_isolated`, `gateway_signs_nothing`: the three
-  restrictions the design rests on.
+* `shared_apart`, `modules_distinct`: a shared module is listed by no
+  program, and a program lists each module once.
+* `sealer_isolated`, `fuse_isolated`, `gateway_holds_no_client_key`: the
+  three restrictions the design rests on.
 * `one_sealed_writer`, `one_cache_writer`: exactly one program may write
   `sealed/` and exactly one the rest of the cache, the same two programs as
   `Host.Dir.writer`.
@@ -66,11 +81,12 @@ inductive Capability where
   /-- Opening or accepting any network connection. A Unix socket to another
   Terrane program on the same machine is not network. -/
   | network
-  /-- A token or the private holder key that goes with one. -/
+  /-- A token issued to this program, with its private holder key. -/
   | token
-  /-- A client's private holder key: the key that signs the commits a client
-  makes. A program denied this never signs a commit in a client's name. -/
-  | commitKey
+  /-- The private holder key of a token issued to someone else: the key that
+  signs a client's requests and commits. A program denied this never acts
+  or commits in a client's name. -/
+  | clientKey
   /-- An issuer's private key. -/
   | issuerKey
   /-- Credentials that write packs or indexes to a home store. -/
@@ -105,35 +121,59 @@ structure Program where
   denied : List Capability
   deriving DecidableEq, Repr
 
-/-- Every command of `terrane-model`, each named for its directory under
+/-- The commands programs reproduce, each named for its directory under
 `vectors/`. -/
 def modelCommands : List String :=
-  ["blake3", "sha256", "cbor", "ident", "chunk", "content", "diff", "merge", "shape",
-   "mergebase", "blame", "refs", "shards", "publish", "collect", "tiers", "authorize",
-   "pattern", "trust", "trustview", "domains", "seal", "cache", "evict", "reclaim", "recover",
-   "overlay", "nar", "mount", "view", "gear", "manifest", "node", "treeid", "commit",
-   "refrecord", "store", "nixbase32", "storepath", "narinfo", "nixcache", "cli", "config",
-   "procedure", "checkout"]
+  ["actions", "authorize", "blake3", "blame", "cache", "cbor", "checkout", "chunk", "cli",
+   "collect", "commit", "composefs", "config", "content", "diff", "domains", "edge", "evict",
+   "fuse", "gateway", "gear", "ident", "index", "keys", "manifest", "merge", "mergebase", "mount",
+   "nar", "narinfo", "nixbase32", "nixcache", "node", "oci", "overlay", "pack", "packindex",
+   "pattern", "procedure", "publish", "realize", "reapi", "reclaim", "records", "recover",
+   "refrecord", "refs", "retention", "route", "seal", "sha256", "shape", "shards", "status",
+   "store", "storepath", "tiers", "token", "treeid", "trust", "trustview", "view"]
+
+/-- The command that prints this table. The project's check replays it; no
+program reproduces it. -/
+def tableCommand : String := "programs"
+
+/-- Every command of `terrane-model`. The project's check compares this,
+sorted, with the directories under `vectors/`. -/
+def allCommands : List String :=
+  modelCommands ++ [tableCommand]
+
+/-- The modules every program builds on: the shared types, the hash, the
+canonical encoding, identifiers, the notion of a stored layout, and this
+table. -/
+def shared : List String :=
+  ["Terrane.Base", "Terrane.Relation", "Terrane.Blake3", "Terrane.Cbor", "Terrane.Ident",
+   "Terrane.Format.Layout", "Terrane.Programs"]
 
 /-- The command line. -/
 def terrane : Program where
   name := "terrane"
   role := "Command line: init, commit, checkout, fork, merge, fold, diff, log, blame, tag, " ++
-    "delete, push, pull, mount, unmount, token, gc, job, status."
+    "delete, push, pull, mount, unmount, token, gc, retain, restore, job, status."
   identity := .caller
   modules :=
-    ["Terrane.Cli", "Terrane.Procedure", "Terrane.Checkout", "Terrane.Ident", "Terrane.Cbor",
-     "Terrane.Chunker", "Terrane.Content", "Terrane.Tree", "Terrane.Prolly", "Terrane.Algebra",
-     "Terrane.History", "Terrane.Refs", "Terrane.Publish", "Terrane.Collect", "Terrane.Tiers",
-     "Terrane.Authz", "Terrane.Surface", "Terrane.Overlay", "Terrane.Mount", "Terrane.Wire",
+    ["Terrane.Cli", "Terrane.Procedure", "Terrane.Checkout", "Terrane.Chunker", "Terrane.Content",
+     "Terrane.Tree", "Terrane.Prolly", "Terrane.Algebra", "Terrane.History", "Terrane.Refs",
+     "Terrane.Store", "Terrane.Publish", "Terrane.Collect.Protocol", "Terrane.Collect.Writer",
+     "Terrane.Tiers", "Terrane.Authz", "Terrane.Authz.Pattern", "Terrane.Domains",
+     "Terrane.Trust", "Terrane.Surface", "Terrane.Overlay", "Terrane.Mount", "Terrane.Composefs",
+     "Terrane.Realize", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors",
      "Terrane.Format.Gear", "Terrane.Format.Manifest", "Terrane.Format.Node",
-     "Terrane.Format.Commit", "Terrane.Format.Pack", "Terrane.Format.RefRecord",
-     "Terrane.Format.Token"]
+     "Terrane.Format.TreeId", "Terrane.Format.TreeLoad", "Terrane.Format.Commit",
+     "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.RefRecord",
+     "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
+     "Terrane.Format.Token", "Terrane.Format.Index", "Terrane.Cache.Layout",
+     "Terrane.Cache.Retention", "Terrane.Cache.Retention.Side", "Terrane.Cache.Retention.Reapi",
+     "Terrane.Cache.Retention.Oci", "Terrane.Cache.Retention.Actions"]
   vectors :=
-    ["cli", "procedure", "checkout", "blake3", "cbor", "ident", "chunk", "content", "shape",
-     "diff", "merge", "mergebase", "blame", "refs", "publish", "tiers", "authorize", "pattern",
-     "overlay", "mount", "view", "gear", "manifest", "node", "treeid", "commit", "refrecord",
-     "store"]
+    ["cli", "procedure", "checkout", "blake3", "cbor", "ident", "chunk", "gear", "content",
+     "manifest", "node", "treeid", "shape", "diff", "merge", "mergebase", "blame", "commit",
+     "refs", "refrecord", "publish", "pack", "packindex", "keys", "records", "store", "tiers",
+     "authorize", "pattern", "token", "overlay", "mount", "view", "composefs", "realize", "index",
+     "retention", "route", "status"]
   denied := [.cacheWrite, .sealedWrite]
 
 /-- The gateway. -/
@@ -143,22 +183,29 @@ def terraned : Program where
     "surfaces (Nix binary cache, REAPI cache, OCI registry, GitHub Actions cache)."
   identity := .system "terraned"
   modules :=
-    ["Terrane.Config", "Terrane.Wire", "Terrane.Wire.Gateway", "Terrane.Wire.Errors",
-     "Terrane.Store", "Terrane.Refs", "Terrane.Publish",
-     "Terrane.Collect", "Terrane.Collect.Check", "Terrane.Authz", "Terrane.Authz.Pattern",
+    ["Terrane.Config", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors",
+     "Terrane.Wire.Gateway", "Terrane.Wire.Gateway.Model", "Terrane.Store", "Terrane.Refs",
+     "Terrane.History", "Terrane.Publish", "Terrane.Collect", "Terrane.Collect.Protocol",
+     "Terrane.Collect.Check", "Terrane.Collect.Writer", "Terrane.Authz", "Terrane.Authz.Pattern",
      "Terrane.Authz.Disclosure", "Terrane.Domains", "Terrane.Trust", "Terrane.Trust.View",
-     "Terrane.Tiers", "Terrane.Surface", "Terrane.Nar", "Terrane.Nix.Cache",
-     "Terrane.Nix.Narinfo", "Terrane.Nix.StorePath", "Terrane.Nix.Base32", "Terrane.Cache.Reapi",
-     "Terrane.Cache.Oci", "Terrane.Cache.Actions", "Terrane.Chunker", "Terrane.Content",
+     "Terrane.Tiers", "Terrane.Surface", "Terrane.Nar", "Terrane.Sha256", "Terrane.Nix.Base32",
+     "Terrane.Nix.StorePath", "Terrane.Nix.Narinfo", "Terrane.Nix.Cache", "Terrane.Nix.Serve",
+     "Terrane.Cache.Layout", "Terrane.Cache.Store", "Terrane.Cache.Reapi", "Terrane.Cache.Oci",
+     "Terrane.Cache.Oci.Names", "Terrane.Cache.Oci.Invariant", "Terrane.Cache.Oci.Simulates",
+     "Terrane.Cache.Actions", "Terrane.Cache.Actions.Key", "Terrane.Cache.Actions.Order",
+     "Terrane.Chunker", "Terrane.Content", "Terrane.Tree", "Terrane.Prolly", "Terrane.Algebra",
      "Terrane.Format.Gear", "Terrane.Format.Manifest", "Terrane.Format.Node",
-     "Terrane.Format.Commit", "Terrane.Format.Pack", "Terrane.Format.RefRecord",
-     "Terrane.Format.Token", "Terrane.Ident", "Terrane.Cbor"]
+     "Terrane.Format.TreeId", "Terrane.Format.TreeLoad", "Terrane.Format.Commit",
+     "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.RefRecord",
+     "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
+     "Terrane.Format.Token"]
   vectors :=
-    ["config", "blake3", "sha256", "cbor", "ident", "chunk", "content", "refs", "publish",
-     "collect", "tiers", "authorize", "pattern", "trust", "trustview", "domains", "nar", "view",
-     "gear", "manifest", "node", "treeid", "commit", "refrecord", "store", "nixbase32",
-     "storepath", "narinfo", "nixcache"]
-  denied := [.commitKey, .issuerKey, .storeDelete, .cacheWrite, .sealedWrite]
+    ["config", "blake3", "sha256", "cbor", "ident", "chunk", "gear", "content", "manifest",
+     "node", "treeid", "shape", "commit", "refs", "refrecord", "publish", "collect", "pack",
+     "packindex", "keys", "records", "store", "tiers", "authorize", "pattern", "token", "trust",
+     "trustview", "domains", "nar", "view", "route", "status", "gateway", "nixbase32",
+     "storepath", "narinfo", "nixcache", "reapi", "oci", "actions"]
+  denied := [.clientKey, .issuerKey, .storeDelete, .cacheWrite, .sealedWrite]
 
 /-- The collector. -/
 def collector : Program where
@@ -167,14 +214,15 @@ def collector : Program where
     "reaches, and compacts mostly dead packs."
   identity := .system "terrane-gc"
   modules :=
-    ["Terrane.Config", "Terrane.Collect", "Terrane.Collect.Protocol", "Terrane.Collect.Check",
-     "Terrane.Procedure", "Terrane.Store", "Terrane.Refs", "Terrane.Format.Manifest",
-     "Terrane.Format.Node", "Terrane.Format.Commit", "Terrane.Format.Pack",
-     "Terrane.Format.RefRecord", "Terrane.Ident", "Terrane.Cbor"]
+    ["Terrane.Config", "Terrane.Collect", "Terrane.Collect.Protocol", "Terrane.Collect.Invariant",
+     "Terrane.Collect.Check", "Terrane.Procedure", "Terrane.Store", "Terrane.Refs",
+     "Terrane.Format.Manifest", "Terrane.Format.Node", "Terrane.Format.Commit",
+     "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.RefRecord",
+     "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records"]
   vectors :=
     ["config", "collect", "procedure", "blake3", "cbor", "ident", "refs", "manifest", "node",
-     "commit", "refrecord", "store"]
-  denied := [.token, .commitKey, .issuerKey, .refWrite, .cacheWrite, .sealedWrite]
+     "commit", "refrecord", "pack", "packindex", "keys", "records", "store"]
+  denied := [.token, .clientKey, .issuerKey, .refWrite, .cacheWrite, .sealedWrite]
 
 /-- The host cache daemon. -/
 def cached : Program where
@@ -183,9 +231,12 @@ def cached : Program where
   identity := .system "terrane-cache"
   modules :=
     ["Terrane.Config", "Terrane.Host.System", "Terrane.Host.Cache", "Terrane.Host.Evict",
-     "Terrane.Host.Recover", "Terrane.Host.Seal", "Terrane.Tiers", "Terrane.Ident"]
-  vectors := ["config", "cache", "evict", "reclaim", "recover", "tiers", "blake3", "ident"]
-  denied := [.commitKey, .issuerKey, .storeWrite, .refWrite, .storeDelete, .sealedWrite]
+     "Terrane.Host.Recover", "Terrane.Host.Seal", "Terrane.Tiers", "Terrane.Content",
+     "Terrane.Format.PackIndex", "Terrane.Format.Keys"]
+  vectors :=
+    ["config", "cache", "evict", "reclaim", "recover", "tiers", "blake3", "ident", "packindex",
+     "keys"]
+  denied := [.clientKey, .issuerKey, .storeWrite, .refWrite, .storeDelete, .sealedWrite]
 
 /-- The sealer. -/
 def sealer : Program where
@@ -193,10 +244,12 @@ def sealer : Program where
   role := "The only writer of the sealed directory: turns a verified file into an " ++
     "immutable fs-verity file."
   identity := .system "terrane-seal"
-  modules := ["Terrane.Host.Seal", "Terrane.Host.Recover", "Terrane.Config"]
-  vectors := ["seal", "recover", "config"]
+  modules :=
+    ["Terrane.Config", "Terrane.Host.Seal", "Terrane.Host.Recover", "Terrane.Host.System"]
+  vectors :=
+    ["seal", "recover", "config"]
   denied :=
-    [.network, .token, .commitKey, .issuerKey, .storeWrite, .refWrite, .storeDelete, .cacheWrite]
+    [.network, .token, .clientKey, .issuerKey, .storeWrite, .refWrite, .storeDelete, .cacheWrite]
 
 /-- The FUSE server. -/
 def fuse : Program where
@@ -204,11 +257,14 @@ def fuse : Program where
   role := "Read-only FUSE server over a structural index and sealed files."
   identity := .system "terrane-fuse"
   modules :=
-    ["Terrane.Fuse", "Terrane.Mount", "Terrane.Surface", "Terrane.Format.Index", "Terrane.Tree",
-     "Terrane.Config"]
-  vectors := ["mount", "view", "config"]
+    ["Terrane.Config", "Terrane.Fuse", "Terrane.Fuse.Theorems", "Terrane.Mount",
+     "Terrane.Surface", "Terrane.Tree", "Terrane.Content", "Terrane.Format.Index",
+     "Terrane.Format.Index.Read", "Terrane.Format.Index.Check", "Terrane.Format.Index.Limits",
+     "Terrane.Wire.Errors"]
+  vectors :=
+    ["fuse", "index", "mount", "view", "status", "config"]
   denied :=
-    [.network, .token, .commitKey, .issuerKey, .storeWrite, .refWrite, .storeDelete, .cacheWrite,
+    [.network, .token, .clientKey, .issuerKey, .storeWrite, .refWrite, .storeDelete, .cacheWrite,
      .sealedWrite]
 
 /-- The tree-job runner. -/
@@ -218,12 +274,13 @@ def job : Program where
     "records its cursor in commits on the job ref."
   identity := .caller
   modules :=
-    ["Terrane.Jobs", "Terrane.Procedure", "Terrane.Algebra", "Terrane.Refs", "Terrane.Publish",
-     "Terrane.Format.Node", "Terrane.Format.Commit", "Terrane.Format.RefRecord", "Terrane.Ident",
-     "Terrane.Cbor"]
+    ["Terrane.Jobs", "Terrane.Procedure", "Terrane.Algebra", "Terrane.Tree", "Terrane.Prolly",
+     "Terrane.History", "Terrane.Refs", "Terrane.Publish", "Terrane.Format.Node",
+     "Terrane.Format.TreeId", "Terrane.Format.Commit", "Terrane.Format.RefRecord",
+     "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.Keys"]
   vectors :=
     ["shards", "procedure", "merge", "refs", "publish", "blake3", "cbor", "ident", "node",
-     "treeid", "commit", "refrecord"]
+     "treeid", "commit", "refrecord", "pack", "packindex", "keys"]
   denied := [.issuerKey, .storeDelete, .cacheWrite, .sealedWrite]
 
 /-- The edge reader. -/
@@ -232,17 +289,29 @@ def edge : Program where
   role := "The read subset of the gateway, runnable in a WebAssembly worker."
   identity := .worker
   modules :=
-    ["Terrane.Wire", "Terrane.Wire.Errors", "Terrane.Authz", "Terrane.Authz.Pattern",
-     "Terrane.Authz.Disclosure", "Terrane.Domains", "Terrane.Tiers", "Terrane.Format.RefRecord",
-     "Terrane.Format.Token", "Terrane.Ident", "Terrane.Cbor"]
+    ["Terrane.Edge", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors", "Terrane.Authz",
+     "Terrane.Authz.Pattern", "Terrane.Authz.Disclosure", "Terrane.Domains", "Terrane.Tiers",
+     "Terrane.Format.RefRecord", "Terrane.Format.Token", "Terrane.Format.PackIndex",
+     "Terrane.Format.Keys", "Terrane.Format.Records"]
   vectors :=
-    ["authorize", "pattern", "domains", "tiers", "blake3", "cbor", "ident", "refrecord", "store"]
+    ["edge", "route", "status", "authorize", "pattern", "domains", "token", "tiers", "blake3",
+     "cbor", "ident", "refrecord", "store", "keys", "packindex"]
   denied :=
-    [.commitKey, .issuerKey, .storeWrite, .refWrite, .storeDelete, .cacheWrite, .sealedWrite]
+    [.clientKey, .issuerKey, .storeWrite, .refWrite, .storeDelete, .cacheWrite, .sealedWrite]
 
 /-- Every program. -/
 def programs : List Program :=
   [terrane, terraned, collector, cached, sealer, fuse, job, edge]
+
+/-- Without repeats, keeping the first occurrence of each name. -/
+def unique : List String → List String
+  | [] => []
+  | name :: rest => name :: (unique rest).filter (· != name)
+
+/-- Every module the table assigns: the shared ones, then each program's.
+The project's check compares this, sorted, with the files under `Terrane/`. -/
+def allModules : List String :=
+  unique (shared ++ programs.flatMap (·.modules))
 
 /-- Whether a program may hold a capability. -/
 def Program.mayHold (program : Program) (capability : Capability) : Bool :=
@@ -260,12 +329,23 @@ theorem programs_distinct : (programs.map (·.name)).Nodup := by decide
 /-- No command is listed twice. -/
 theorem modelCommands_distinct : modelCommands.Nodup := by decide
 
+/-- The table's own command is not one a program reproduces. -/
+theorem allCommands_distinct : allCommands.Nodup := by decide
+
 /-- A program lists only commands that exist. -/
 theorem vectors_known : ∀ program ∈ programs, ∀ command ∈ program.vectors,
     command ∈ modelCommands := by decide
 
 /-- A program lists each of its commands once. -/
 theorem vectors_distinct : ∀ program ∈ programs, program.vectors.Nodup := by decide
+
+/-- No program lists a shared module: a module is shared or assigned, not
+both. -/
+theorem shared_apart : ∀ program ∈ programs, ∀ name ∈ program.modules, name ∉ shared := by
+  decide
+
+/-- A program lists each of its modules once. -/
+theorem modules_distinct : ∀ program ∈ programs, program.modules.Nodup := by decide
 
 /-- Every command is reproduced by at least one program, so no part of the
 model is without an implementation that must match it. -/
@@ -288,10 +368,12 @@ theorem fuse_isolated :
       fuse.mayHold .cacheWrite = false ∧ fuse.mayHold .sealedWrite = false := by
   decide
 
-/-- The gateway holds no key that signs a client's commits and no key that
-issues tokens. -/
-theorem gateway_signs_nothing :
-    terraned.mayHold .commitKey = false ∧ terraned.mayHold .issuerKey = false := by
+/-- The gateway never holds a client's holder key and never an issuer's
+private key: it cannot sign as a client and cannot make a token. It may hold
+tokens of its own, one per writable exposure, and commits with those. -/
+theorem gateway_holds_no_client_key :
+    terraned.mayHold .token = true ∧
+      terraned.mayHold .clientKey = false ∧ terraned.mayHold .issuerKey = false := by
   decide
 
 /-- Only the sealer may write `sealed/`, `staging/`, and `pending/`: the

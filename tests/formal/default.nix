@@ -1,10 +1,10 @@
 ##! Checks the Lean models under `formal/`.
 ##!
 ##! Building a model checks every proof, fails on any warning (an unfinished
-##! proof is one), and runs the model's axiom audit. The terrane model's
-##! executable then replays its conformance vectors, which the runtime's
-##! implementation of each part must reproduce. See
-##! `docs/engineering/terrane/formal-model.md`.
+##! proof is one), and runs the model's axiom audit. The Terrane model's
+##! executable then replays its conformance vectors, which the implementation
+##! of each program must reproduce. `formal/terrane/Terrane.lean` describes
+##! the model.
 {pkgs}: let
   # Lake's build directory is local state, never model source.
   terraneSource = builtins.path {
@@ -65,6 +65,26 @@ in {
               exit 1
             fi
           done
+
+          # The program table names modules and commands as text, so nothing
+          # in Lean ties it to the tree. A module or vector directory missing
+          # from the table would be a part no program is told to implement.
+          table=vectors/programs/table.expected.json
+          jq -r '.modules[]' "$table" | sort > table-modules
+          find Terrane -name '*.lean' | sed -e 's#/#.#g' -e 's#\.lean$##' | sort > tree-modules
+          if ! cmp -s table-modules tree-modules; then
+            echo "Terrane.Programs does not list exactly the model's modules" >&2
+            diff -u table-modules tree-modules >&2 || true
+            exit 1
+          fi
+
+          jq -r '.commands[]' "$table" | sort > table-commands
+          ls vectors | sort > tree-commands
+          if ! cmp -s table-commands tree-commands; then
+            echo "Terrane.Programs does not list exactly the vector commands" >&2
+            diff -u table-commands tree-commands >&2 || true
+            exit 1
+          fi
 
           grep -E 'audited [0-9]+ Terrane declarations' build.log > "$out/audit"
         '';

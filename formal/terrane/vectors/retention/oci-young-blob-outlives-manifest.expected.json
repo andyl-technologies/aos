@@ -5,6 +5,15 @@
     {"type": "dir",
      "entries":
      [{"node":
+       {"type": "file",
+        "contents":
+        "c 0 blobs/sha256/7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\nu 950 blobs/sha256/7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417\nc 990 blobs/sha256/8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986\nu 0 blobs/sha256/8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
        {"type": "dir",
         "entries":
         [{"node": {"type": "file", "contents": "{\"architecture\":\"amd64\"}"},
@@ -33,6 +42,31 @@
          {"node": {"type": "dir", "entries": []}, "name": "tags"}]},
        "name": "other:app"}]},
     "name": "repos"}]},
+ "side":
+ [{"time": 0,
+   "path":
+   ["blobs",
+    "sha256",
+    "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"],
+   "kind": "carried"},
+  {"time": 950,
+   "path":
+   ["blobs",
+    "sha256",
+    "7a822ccae77597a100cf9fc3c978900e078ba56fd821da9860739c68232ea417"],
+   "kind": "used"},
+  {"time": 990,
+   "path":
+   ["blobs",
+    "sha256",
+    "8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["blobs",
+    "sha256",
+    "8f4e8260d9311aa80cb7e57d5c038ef71386c3fdb680b19bf1291fa79dee7986"],
+   "kind": "used"}],
  "removed":
  [["repos",
    "library:app",
