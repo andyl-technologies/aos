@@ -55,6 +55,30 @@ pub fn run(shell: clap_complete::Shell, command: CompletionCommand) {
     generate(shell, &mut cmd, name, &mut std::io::stdout());
 }
 
+/// Generates a shell completion script directly from [`ApmCli`], without
+/// touching the `aos` repository parser (`Cli`).
+///
+/// Hidden runtime-internal subcommands are excluded from the generated output.
+///
+/// # Panics
+///
+/// Panics if the completion generator cannot write to standard output.
+pub fn apm_completions(shell: clap_complete::Shell) {
+    let mut cmd = strip_hidden_subcommands("apm", ApmCli::command());
+    generate(shell, &mut cmd, "apm", &mut std::io::stdout());
+}
+
+/// Generates a shell completion script directly from [`AprCli`], without
+/// touching the `aos` repository parser (`Cli`).
+///
+/// # Panics
+///
+/// Panics if the completion generator cannot write to standard output.
+pub fn apr_completions(shell: clap_complete::Shell) {
+    let mut cmd = strip_hidden_subcommands("apr", AprCli::command());
+    generate(shell, &mut cmd, "apr", &mut std::io::stdout());
+}
+
 #[cfg(test)]
 mod tests {
     use super::completion_command;

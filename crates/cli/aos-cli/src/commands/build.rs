@@ -162,9 +162,7 @@ pub async fn run_remote_attr(
     view: &str,
     token: Option<&str>,
 ) -> Result<RemoteBuildResult> {
-    let resolved_token = token
-        .map(str::to_owned)
-        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+    let resolved_token = crate::commands::auth::resolve_build_token(token);
     let token = resolved_token
         .as_deref()
         .ok_or_else(|| CliError::InvalidArgument {

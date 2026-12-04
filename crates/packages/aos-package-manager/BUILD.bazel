@@ -130,6 +130,17 @@ rust_binary(
 )
 
 rust_binary(
+    name = "aos-provisioning-configuration-evaluator",
+    srcs = ["src/bin/aos-provisioning-configuration-evaluator.rs"],
+    crate_root = "src/bin/aos-provisioning-configuration-evaluator.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_package_manager",
+        "@aos_crates//:tokio",
+    ],
+)
+
+rust_binary(
     name = "package_deployment_check",
     srcs = ["examples/package_deployment_check.rs"],
     crate_root = "examples/package_deployment_check.rs",

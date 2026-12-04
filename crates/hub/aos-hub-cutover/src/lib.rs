@@ -5,6 +5,8 @@
 //! trust to itself: the root authenticates the manifest and signer key map,
 //! and the authenticated `verifier` node must equal the running executable.
 
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod bundle;
 mod canonical;
 mod fixtures;
@@ -14,40 +16,123 @@ mod semantics;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Read as _;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
+use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cli::{
-    HubTopologyCutoverGenerateArgs, HubTopologyCutoverMaterializeVerifierArgs,
-    HubTopologyCutoverVerifyArgs,
-};
+/// Arguments for materializing the running executable into a cutover bundle.
+#[derive(Args, Debug, Clone)]
+pub struct MaterializeVerifierArgs {
+    /// Fresh cutover bundle directory
+    #[arg(long)]
+    pub bundle: PathBuf,
+    /// Immutable generation recipe declaring the verifier node and path
+    #[arg(long)]
+    pub bundle_recipe: PathBuf,
+}
 
-pub(super) const DIALECT_URI: &str =
+/// Arguments for verifying a closed cutover bundle against an out-of-band root.
+#[derive(Args, Debug, Clone)]
+pub struct VerifyArgs {
+    /// Closed cutover bundle directory
+    #[arg(long)]
+    pub bundle: PathBuf,
+    /// Bundle manifest JSON, outside the bundle directory
+    #[arg(long)]
+    pub bundle_manifest: PathBuf,
+    /// Out-of-band Ed25519 root public key
+    #[arg(long)]
+    pub trusted_root_public_key: PathBuf,
+    /// Out-of-band SHA-256 fingerprint of the exact root-key file bytes
+    #[arg(long, value_name = "HEX")]
+    pub trusted_root_sha256: String,
+}
+
+/// Arguments for generating signed cutover bundle artifacts and manifest.
+#[derive(Args, Debug, Clone)]
+pub struct GenerateArgs {
+    /// Closed cutover bundle directory
+    #[arg(long)]
+    pub bundle: PathBuf,
+    /// Immutable source tree for generated bundle documents and schemas
+    #[arg(long)]
+    pub bundle_source: PathBuf,
+    /// Immutable generation recipe JSON, outside the bundle directory
+    #[arg(long)]
+    pub bundle_recipe: PathBuf,
+    /// Fresh final manifest output, outside the bundle directory
+    #[arg(long)]
+    pub bundle_manifest_output: PathBuf,
+    /// Ed25519 PKCS#8 root signing key, outside the bundle directory
+    #[arg(long)]
+    pub root_signing_key: PathBuf,
+    /// Ed25519 PKCS#8 plan/report signing key, outside the bundle directory
+    #[arg(long)]
+    pub document_signing_key: PathBuf,
+    /// Ed25519 PKCS#8 verification signing key, outside the bundle directory
+    #[arg(long)]
+    pub verification_signing_key: PathBuf,
+    /// Out-of-band Ed25519 root public key, outside the bundle directory
+    #[arg(long)]
+    pub trusted_root_public_key: PathBuf,
+    /// Root signer identity used for the key map and final bundle
+    #[arg(long)]
+    pub root_signer_key_id: String,
+    /// Plan/report signer identity present in the authenticated key map
+    #[arg(long)]
+    pub document_signer_key_id: String,
+    /// Verification signer identity present in the authenticated key map
+    #[arg(long)]
+    pub verification_signer_key_id: String,
+}
+
+/// Error returned after a closed machine-readable failure payload was already
+/// emitted to stdout so callers exit without emitting a second JSON object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlreadyReported {
+    /// Process exit status associated with the reported failure.
+    pub exit_code: i32,
+}
+
+impl std::fmt::Display for AlreadyReported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "cutover failure already reported (exit code {})",
+            self.exit_code
+        )
+    }
+}
+
+impl std::error::Error for AlreadyReported {}
+
+pub(crate) const DIALECT_URI: &str =
     "https://aos.andyl.org/schemas/aos-cutover-schema-v1.metaschema.json";
-pub(super) const DIALECT_NAME: &str = "aos-cutover-schema/v1";
-pub(super) const DOCUMENT_DOMAIN: &str = "aos.hub.topology-cutover.document/v1";
-pub(super) const KEY_MAP_DOMAIN: &str = "aos.hub.topology-cutover.signer-key-map/v1";
-pub(super) const BUNDLE_DOMAIN: &str = "aos.hub.topology-cutover.bundle-manifest/v1";
+pub(crate) const DIALECT_NAME: &str = "aos-cutover-schema/v1";
+pub(crate) const DOCUMENT_DOMAIN: &str = "aos.hub.topology-cutover.document/v1";
+pub(crate) const KEY_MAP_DOMAIN: &str = "aos.hub.topology-cutover.signer-key-map/v1";
+pub(crate) const BUNDLE_DOMAIN: &str = "aos.hub.topology-cutover.bundle-manifest/v1";
 
 #[derive(Debug, Serialize)]
-pub(super) struct MachineResult {
-    pub(super) schema_version: &'static str,
-    pub(super) result: &'static str,
-    pub(super) code: &'static str,
-    pub(super) validated_document_count: usize,
-    pub(super) validated_contract_schema_count: usize,
-    pub(super) bundle_entry_count: usize,
-    pub(super) materialized_fixture_count: usize,
-    pub(super) signatures_verified: usize,
-    pub(super) verifier_sha256: String,
+pub(crate) struct MachineResult {
+    pub(crate) schema_version: &'static str,
+    pub(crate) result: &'static str,
+    pub(crate) code: &'static str,
+    pub(crate) validated_document_count: usize,
+    pub(crate) validated_contract_schema_count: usize,
+    pub(crate) bundle_entry_count: usize,
+    pub(crate) materialized_fixture_count: usize,
+    pub(crate) signatures_verified: usize,
+    pub(crate) verifier_sha256: String,
 }
 
 /// Closed machine-readable failure classes emitted by cutover commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CutoverErrorCode {
+pub(crate) enum CutoverErrorCode {
     FilesystemBoundaryInvalid,
     InputIdentityAliased,
     InputInvalid,
@@ -65,7 +150,7 @@ pub(super) enum CutoverErrorCode {
 }
 
 impl CutoverErrorCode {
-    pub(super) const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::FilesystemBoundaryInvalid => "filesystem_boundary_invalid",
             Self::InputIdentityAliased => "input_identity_aliased",
@@ -86,7 +171,7 @@ impl CutoverErrorCode {
 }
 
 #[derive(Debug)]
-pub(super) struct CutoverError {
+pub(crate) struct CutoverError {
     code: CutoverErrorCode,
     source: anyhow::Error,
 }
@@ -103,7 +188,7 @@ impl std::error::Error for CutoverError {
     }
 }
 
-pub(super) fn typed_error(
+pub(crate) fn typed_error(
     code: CutoverErrorCode,
     source: impl Into<anyhow::Error>,
 ) -> anyhow::Error {
@@ -113,7 +198,7 @@ pub(super) fn typed_error(
     })
 }
 
-pub(super) fn classify_error(error: anyhow::Error, code: CutoverErrorCode) -> anyhow::Error {
+pub(crate) fn classify_error(error: anyhow::Error, code: CutoverErrorCode) -> anyhow::Error {
     if error
         .chain()
         .any(|source| source.downcast_ref::<CutoverError>().is_some())
@@ -133,152 +218,152 @@ fn error_code(error: &anyhow::Error) -> CutoverErrorCode {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct GenerationRecipe {
-    pub(super) schema_version: String,
-    pub(super) bundle_id: String,
-    pub(super) dialect: String,
-    pub(super) layout: Vec<GenerationLayout>,
-    pub(super) edges: Vec<BundleEdge>,
-    pub(super) documents: BundleDocuments,
-    pub(super) schemas: BundleSchemas,
-    pub(super) trust: BundleTrust,
-    pub(super) verifier_node_id: String,
-    pub(super) complete: bool,
+pub(crate) struct GenerationRecipe {
+    pub(crate) schema_version: String,
+    pub(crate) bundle_id: String,
+    pub(crate) dialect: String,
+    pub(crate) layout: Vec<GenerationLayout>,
+    pub(crate) edges: Vec<BundleEdge>,
+    pub(crate) documents: BundleDocuments,
+    pub(crate) schemas: BundleSchemas,
+    pub(crate) trust: BundleTrust,
+    pub(crate) verifier_node_id: String,
+    pub(crate) complete: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct GenerationLayout {
-    pub(super) node_id: String,
-    pub(super) path: String,
-    pub(super) kind: String,
-    pub(super) media_type: String,
-    pub(super) role: String,
+pub(crate) struct GenerationLayout {
+    pub(crate) node_id: String,
+    pub(crate) path: String,
+    pub(crate) kind: String,
+    pub(crate) media_type: String,
+    pub(crate) role: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BundleManifestEnvelope {
-    pub(super) schema_version: String,
-    pub(super) payload: BundleManifest,
-    pub(super) payload_sha256: String,
-    pub(super) signer_key_id: String,
-    pub(super) signer_role: String,
-    pub(super) algorithm: String,
-    pub(super) domain: String,
-    pub(super) signature_base64: String,
+pub(crate) struct BundleManifestEnvelope {
+    pub(crate) schema_version: String,
+    pub(crate) payload: BundleManifest,
+    pub(crate) payload_sha256: String,
+    pub(crate) signer_key_id: String,
+    pub(crate) signer_role: String,
+    pub(crate) algorithm: String,
+    pub(crate) domain: String,
+    pub(crate) signature_base64: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BundleManifest {
-    pub(super) schema_version: String,
-    pub(super) bundle_id: String,
-    pub(super) dialect: String,
-    pub(super) entries: Vec<BundleEntry>,
-    pub(super) edges: Vec<BundleEdge>,
-    pub(super) documents: BundleDocuments,
-    pub(super) schemas: BundleSchemas,
-    pub(super) trust: BundleTrust,
-    pub(super) verifier_node_id: String,
-    pub(super) complete: bool,
+pub(crate) struct BundleManifest {
+    pub(crate) schema_version: String,
+    pub(crate) bundle_id: String,
+    pub(crate) dialect: String,
+    pub(crate) entries: Vec<BundleEntry>,
+    pub(crate) edges: Vec<BundleEdge>,
+    pub(crate) documents: BundleDocuments,
+    pub(crate) schemas: BundleSchemas,
+    pub(crate) trust: BundleTrust,
+    pub(crate) verifier_node_id: String,
+    pub(crate) complete: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BundleEntry {
-    pub(super) node_id: String,
-    pub(super) path: String,
-    pub(super) kind: String,
-    pub(super) media_type: String,
-    pub(super) role: String,
-    pub(super) size_bytes: u64,
-    pub(super) sha256: String,
+pub(crate) struct BundleEntry {
+    pub(crate) node_id: String,
+    pub(crate) path: String,
+    pub(crate) kind: String,
+    pub(crate) media_type: String,
+    pub(crate) role: String,
+    pub(crate) size_bytes: u64,
+    pub(crate) sha256: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BundleEdge {
-    pub(super) from_node_id: String,
-    pub(super) relation: String,
-    pub(super) to_node_id: String,
+pub(crate) struct BundleEdge {
+    pub(crate) from_node_id: String,
+    pub(crate) relation: String,
+    pub(crate) to_node_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BundleDocuments {
-    pub(super) plan_payload_node_id: String,
-    pub(super) plan_signature_envelope_node_id: String,
-    pub(super) report_payload_node_id: String,
-    pub(super) report_signature_envelope_node_id: String,
-    pub(super) verification_payload_node_id: String,
-    pub(super) verification_signature_envelope_node_id: String,
+pub(crate) struct BundleDocuments {
+    pub(crate) plan_payload_node_id: String,
+    pub(crate) plan_signature_envelope_node_id: String,
+    pub(crate) report_payload_node_id: String,
+    pub(crate) report_signature_envelope_node_id: String,
+    pub(crate) verification_payload_node_id: String,
+    pub(crate) verification_signature_envelope_node_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BundleSchemas {
-    pub(super) dialect_metaschema_node_id: String,
-    pub(super) plan_node_id: String,
-    pub(super) report_node_id: String,
-    pub(super) verification_node_id: String,
-    pub(super) bundle_node_id: String,
-    pub(super) signature_envelope_node_id: String,
-    pub(super) signer_key_map_node_id: String,
-    pub(super) fixtures_node_id: String,
-    pub(super) bundle_generation_node_id: String,
+pub(crate) struct BundleSchemas {
+    pub(crate) dialect_metaschema_node_id: String,
+    pub(crate) plan_node_id: String,
+    pub(crate) report_node_id: String,
+    pub(crate) verification_node_id: String,
+    pub(crate) bundle_node_id: String,
+    pub(crate) signature_envelope_node_id: String,
+    pub(crate) signer_key_map_node_id: String,
+    pub(crate) fixtures_node_id: String,
+    pub(crate) bundle_generation_node_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BundleTrust {
-    pub(super) key_map_payload_node_id: String,
-    pub(super) key_map_signature_envelope_node_id: String,
+pub(crate) struct BundleTrust {
+    pub(crate) key_map_payload_node_id: String,
+    pub(crate) key_map_signature_envelope_node_id: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SignerKeyMap {
-    pub(super) schema_version: String,
-    pub(super) keys: Vec<SignerKey>,
+pub(crate) struct SignerKeyMap {
+    pub(crate) schema_version: String,
+    pub(crate) keys: Vec<SignerKey>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SignerKey {
-    pub(super) key_id: String,
-    pub(super) public_key_node_id: String,
-    pub(super) public_key_sha256: String,
-    pub(super) roles: Vec<String>,
+pub(crate) struct SignerKey {
+    pub(crate) key_id: String,
+    pub(crate) public_key_node_id: String,
+    pub(crate) public_key_sha256: String,
+    pub(crate) roles: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct SignatureEnvelope {
-    pub(super) schema_version: String,
-    pub(super) document_node_id: String,
-    pub(super) document_kind: String,
-    pub(super) canonical_payload_sha256: String,
-    pub(super) omitted_json_pointers: Vec<String>,
-    pub(super) signer_key_id: String,
-    pub(super) signer_role: String,
-    pub(super) signature_node_id: String,
-    pub(super) signature_sha256: String,
-    pub(super) algorithm: String,
-    pub(super) domain: String,
+pub(crate) struct SignatureEnvelope {
+    pub(crate) schema_version: String,
+    pub(crate) document_node_id: String,
+    pub(crate) document_kind: String,
+    pub(crate) canonical_payload_sha256: String,
+    pub(crate) omitted_json_pointers: Vec<String>,
+    pub(crate) signer_key_id: String,
+    pub(crate) signer_role: String,
+    pub(crate) signature_node_id: String,
+    pub(crate) signature_sha256: String,
+    pub(crate) algorithm: String,
+    pub(crate) domain: String,
 }
 
-pub(super) struct VerifiedInputs {
-    pub(super) manifest_envelope: BundleManifestEnvelope,
-    pub(super) manifest_value: Value,
-    pub(super) bundle_files: BTreeMap<String, Vec<u8>>,
-    pub(super) root_key_bytes: Vec<u8>,
-    pub(super) running_executable_bytes: Vec<u8>,
+pub(crate) struct VerifiedInputs {
+    pub(crate) manifest_envelope: BundleManifestEnvelope,
+    pub(crate) manifest_value: Value,
+    pub(crate) bundle_files: BTreeMap<String, Vec<u8>>,
+    pub(crate) root_key_bytes: Vec<u8>,
+    pub(crate) running_executable_bytes: Vec<u8>,
 }
 
-pub(super) struct RunningExecutable {
+pub(crate) struct RunningExecutable {
     _handle: File,
-    pub(super) bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 #[cfg(target_os = "linux")]
@@ -338,9 +423,9 @@ fn executable_identity(metadata: &std::fs::Metadata) -> Result<(u64, std::time::
 /// # Errors
 ///
 /// Returns an error if a verified success result cannot be serialized, or
-/// [`crate::error::CliError::AlreadyReported`] with exit status 1 after
-/// emitting the closed JSON failure result.
-pub fn run(printer: &Printer, args: &HubTopologyCutoverVerifyArgs) -> Result<()> {
+/// [`AlreadyReported`] with exit status 1 after emitting the closed JSON
+/// failure result.
+pub fn run(printer: &Printer, args: &VerifyArgs) -> Result<()> {
     let result = open_running_executable()
         .map_err(|error| classify_error(error, CutoverErrorCode::FilesystemBoundaryInvalid))
         .and_then(|executable| bundle::verify(args, &executable));
@@ -360,9 +445,9 @@ pub fn run(printer: &Printer, args: &HubTopologyCutoverVerifyArgs) -> Result<()>
 /// # Errors
 ///
 /// Returns an error if a success result cannot be serialized, or
-/// [`crate::error::CliError::AlreadyReported`] with exit status 1 after
-/// emitting the closed JSON failure result.
-pub fn run_generate(printer: &Printer, args: &HubTopologyCutoverGenerateArgs) -> Result<()> {
+/// [`AlreadyReported`] with exit status 1 after emitting the closed JSON
+/// failure result.
+pub fn run_generate(printer: &Printer, args: &GenerateArgs) -> Result<()> {
     let result = open_running_executable()
         .map_err(|error| classify_error(error, CutoverErrorCode::FilesystemBoundaryInvalid))
         .and_then(|executable| bundle::generate(args, &executable));
@@ -382,11 +467,11 @@ pub fn run_generate(printer: &Printer, args: &HubTopologyCutoverGenerateArgs) ->
 /// # Errors
 ///
 /// Returns an error if a success result cannot be serialized, or
-/// [`crate::error::CliError::AlreadyReported`] with exit status 1 after
-/// emitting the closed JSON failure result.
+/// [`AlreadyReported`] with exit status 1 after emitting the closed JSON
+/// failure result.
 pub fn run_materialize_verifier(
     printer: &Printer,
-    args: &HubTopologyCutoverMaterializeVerifierArgs,
+    args: &MaterializeVerifierArgs,
 ) -> Result<()> {
     let result = open_running_executable()
         .map_err(|error| classify_error(error, CutoverErrorCode::FilesystemBoundaryInvalid))
@@ -426,7 +511,7 @@ fn emit_failure(
         "verifier_sha256": null
     });
     printer.json(&failure);
-    Err(crate::error::CliError::AlreadyReported { exit_code: 1 }.into())
+    Err(AlreadyReported { exit_code: 1 }.into())
 }
 
 #[cfg(test)]
@@ -446,8 +531,8 @@ mod tests {
         )
         .expect_err("emit_failure must return Err");
         assert!(matches!(
-            err.downcast_ref::<crate::error::CliError>(),
-            Some(crate::error::CliError::AlreadyReported { exit_code: 1 })
+            err.downcast_ref::<AlreadyReported>(),
+            Some(AlreadyReported { exit_code: 1 })
         ));
     }
 

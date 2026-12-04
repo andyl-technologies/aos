@@ -57,7 +57,7 @@ pub(in crate::commands::hub) async fn cache(
             .await
         }
         HubCacheCmd::Create { command } => match command {
-            HubCacheCreateCmd::Plan {
+            HubCacheCreateCmd::Plan(crate::cli::HubCacheCreatePlanArgs {
                 request,
                 cache,
                 name,
@@ -66,7 +66,7 @@ pub(in crate::commands::hub) async fn cache(
                 compression,
                 mass_query,
                 if_version,
-            } => {
+            }) => {
                 let owner = qualified_cache_owner(cache)?;
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
@@ -121,7 +121,7 @@ pub(in crate::commands::hub) async fn cache(
             }
         },
         HubCacheCmd::Update { command } => match command {
-            HubCacheUpdateCmd::Plan {
+            HubCacheUpdateCmd::Plan(crate::cli::HubCacheUpdatePlanArgs {
                 request,
                 cache,
                 name,
@@ -130,7 +130,7 @@ pub(in crate::commands::hub) async fn cache(
                 compression,
                 mass_query,
                 if_version,
-            } => {
+            }) => {
                 if name.is_none()
                     && visibility.is_none()
                     && nix_priority.is_none()
@@ -201,11 +201,11 @@ pub(in crate::commands::hub) async fn cache(
             }
         },
         HubCacheCmd::Delete { command } => match command {
-            HubCacheDeleteCmd::Plan {
+            HubCacheDeleteCmd::Plan(crate::cli::HubCacheDeletePlanArgs {
                 request,
                 cache,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,

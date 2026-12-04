@@ -8,7 +8,17 @@ use super::{
     ReleaseCommand, ReleaseFitnessCommand, ReleaseOverrideTemplateKind, ReleaseRetireTarget,
     ReleaseSignCommand, ReleaseStepCommand, ReleaseTemplateCommand,
 };
-use crate::cli::{Cli, Commands, MaintainArgs, MaintainCommand};
+use crate::cli::{Cli, Commands, MaintainCommand};
+
+fn release_command(parsed: Cli) -> ReleaseCommand {
+    let Commands::Maintain(args) = parsed.command else {
+        panic!("expected maintain command");
+    };
+    let Some(MaintainCommand::Release { command }) = args.command else {
+        panic!("expected maintain release command");
+    };
+    *command
+}
 
 #[test]
 fn assembler_accepts_repeatable_image_sets_and_optional_container() {
@@ -49,17 +59,15 @@ fn assembler_accepts_repeatable_image_sets_and_optional_container() {
     ]) else {
         panic!("release assemble arguments should parse");
     };
-    let Commands::Maintain(MaintainArgs {
-        command:
-            Some(MaintainCommand::Release {
-                command:
-                    ReleaseCommand::Step {
+    let Commands::Maintain(args) = parsed.command else {
+        panic!("expected release assemble command");
+    };
+    let Some(MaintainCommand::Release { command }) = args.command else {
+        panic!("expected release assemble command");
+    };
+    let ReleaseCommand::Step {
                         command: ReleaseStepCommand::Assemble(args),
-                    },
-            }),
-        ..
-    }) = parsed.command
-    else {
+                    } = *command else {
         panic!("expected release assemble command");
     };
     assert_eq!(args.image_sets.len(), 2);
@@ -85,13 +93,7 @@ fn verifier_requires_explicit_trust_input() {
     ]) else {
         panic!("release verifier arguments should parse");
     };
-    assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release { .. }),
-            ..
-        })
-    ));
+    assert!(matches!(&parsed.command, Commands::Maintain(args) if matches!(&args.command, Some(MaintainCommand::Release { .. }))));
 }
 
 #[test]
@@ -394,17 +396,15 @@ fn signer_executable_is_optional_beside_a_signer_config() {
     ]) else {
         panic!("cache finalization without a signer executable should parse");
     };
-    let Commands::Maintain(MaintainArgs {
-        command:
-            Some(MaintainCommand::Release {
-                command:
-                    ReleaseCommand::Step {
+    let Commands::Maintain(args) = parsed.command else {
+        panic!("expected release finalize-cache command");
+    };
+    let Some(MaintainCommand::Release { command }) = args.command else {
+        panic!("expected release finalize-cache command");
+    };
+    let ReleaseCommand::Step {
                         command: ReleaseStepCommand::FinalizeCache(args),
-                    },
-            }),
-        ..
-    }) = parsed.command
-    else {
+                    } = *command else {
         panic!("expected release finalize-cache command");
     };
     assert_eq!(args.signer_executable, None);
@@ -573,17 +573,15 @@ fn publish_requires_a_destination_and_receipt_trust() {
     let Ok(parsed) = Cli::try_parse_from(base) else {
         panic!("publish arguments should parse");
     };
-    let Commands::Maintain(MaintainArgs {
-        command:
-            Some(MaintainCommand::Release {
-                command:
-                    ReleaseCommand::Step {
+    let Commands::Maintain(args) = parsed.command else {
+        panic!("expected release step publish");
+    };
+    let Some(MaintainCommand::Release { command }) = args.command else {
+        panic!("expected release step publish");
+    };
+    let ReleaseCommand::Step {
                         command: ReleaseStepCommand::Publish(args),
-                    },
-            }),
-        ..
-    }) = parsed.command
-    else {
+                    } = *command else {
         panic!("expected release step publish");
     };
     assert_eq!(args.evidence.len(), 2);
@@ -746,14 +744,13 @@ fn new_requires_registry_version_and_image_decisions() {
     ]) else {
         panic!("release new arguments should parse");
     };
-    let Commands::Maintain(MaintainArgs {
-        command:
-            Some(MaintainCommand::Release {
-                command: ReleaseCommand::New(args),
-            }),
-        ..
-    }) = parsed.command
-    else {
+    let Commands::Maintain(args) = parsed.command else {
+        panic!("expected release new command");
+    };
+    let Some(MaintainCommand::Release { command }) = args.command else {
+        panic!("expected release new command");
+    };
+    let ReleaseCommand::New(args) = *command else {
         panic!("expected release new command");
     };
     assert_eq!(args.registry, "andyl/experimental");
@@ -798,14 +795,13 @@ fn new_first_release_names_its_authoring_clone() {
     ])) else {
         panic!("first-release arguments should parse");
     };
-    let Commands::Maintain(MaintainArgs {
-        command:
-            Some(MaintainCommand::Release {
-                command: ReleaseCommand::New(args),
-            }),
-        ..
-    }) = parsed.command
-    else {
+    let Commands::Maintain(args) = parsed.command else {
+        panic!("expected release new command");
+    };
+    let Some(MaintainCommand::Release { command }) = args.command else {
+        panic!("expected release new command");
+    };
+    let ReleaseCommand::New(args) = *command else {
         panic!("expected release new command");
     };
     assert!(args.first_release);
@@ -830,14 +826,13 @@ fn advance_names_a_destination_and_optional_ring() {
     ]) else {
         panic!("release advance arguments should parse");
     };
-    let Commands::Maintain(MaintainArgs {
-        command:
-            Some(MaintainCommand::Release {
-                command: ReleaseCommand::Advance(args),
-            }),
-        ..
-    }) = parsed.command
-    else {
+    let Commands::Maintain(args) = parsed.command else {
+        panic!("expected release advance command");
+    };
+    let Some(MaintainCommand::Release { command }) = args.command else {
+        panic!("expected release advance command");
+    };
+    let ReleaseCommand::Advance(args) = *command else {
         panic!("expected release advance command");
     };
     assert_eq!(args.to, "production/stable");
@@ -856,10 +851,8 @@ fn status_explain_and_review_select_a_work_directory() {
         panic!("release status arguments should parse");
     };
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs { command: Some(MaintainCommand::Release {
-            command: ReleaseCommand::Status(ref args),
-        }), .. }) if args.work == Some(PathBuf::from("work"))
+        release_command(parsed),
+        ReleaseCommand::Status(ref args) if args.work == Some(PathBuf::from("work"))
     ));
 
     assert!(Cli::try_parse_from(["aos", "maintain", "release", "explain"]).is_err());
@@ -874,20 +867,16 @@ fn status_explain_and_review_select_a_work_directory() {
         panic!("release explain arguments should parse");
     };
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs { command: Some(MaintainCommand::Release {
-            command: ReleaseCommand::Explain(ref args),
-        }), .. }) if args.to == "production/candidate"
+        release_command(parsed),
+        ReleaseCommand::Explain(ref args) if args.to == "production/candidate"
     ));
 
     let Ok(parsed) = Cli::try_parse_from(["aos", "maintain", "release", "review"]) else {
         panic!("release review arguments should parse");
     };
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs { command: Some(MaintainCommand::Release {
-            command: ReleaseCommand::Review(ref args),
-        }), .. }) if !args.reject && args.reason.is_none()
+        release_command(parsed),
+        ReleaseCommand::Review(ref args) if !args.reject && args.reason.is_none()
     ));
 }
 
@@ -909,14 +898,7 @@ fn review_rejection_requires_a_reason() {
     ]) else {
         panic!("release review rejection should parse");
     };
-    let Commands::Maintain(MaintainArgs {
-        command:
-            Some(MaintainCommand::Release {
-                command: ReleaseCommand::Review(args),
-            }),
-        ..
-    }) = parsed.command
-    else {
+    let ReleaseCommand::Review(args) = release_command(parsed) else {
         panic!("expected release review command");
     };
     assert!(args.reject);
@@ -942,16 +924,9 @@ fn fitness_run_takes_a_kind_and_optional_report() {
     ]) else {
         panic!("release fitness run arguments should parse");
     };
-    let Commands::Maintain(MaintainArgs {
-        command:
-            Some(MaintainCommand::Release {
-                command:
-                    ReleaseCommand::Fitness {
-                        command: ReleaseFitnessCommand::Run(args),
-                    },
-            }),
-        ..
-    }) = parsed.command
+    let ReleaseCommand::Fitness {
+        command: ReleaseFitnessCommand::Run(args),
+    } = release_command(parsed)
     else {
         panic!("expected release fitness run command");
     };
@@ -970,15 +945,10 @@ fn fitness_run_takes_a_kind_and_optional_report() {
         panic!("release fitness status arguments should parse");
     };
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Fitness {
-                    command: ReleaseFitnessCommand::Status(_),
-                },
-            }),
-            ..
-        })
+        release_command(parsed),
+        ReleaseCommand::Fitness {
+            command: ReleaseFitnessCommand::Status(_),
+        }
     ));
 }
 
@@ -999,9 +969,10 @@ fn upload_stop_and_explicit_publication_are_distinct_commands() {
         "--stop-after-upload",
     ])
     .expect("upload stopping point parses");
-    assert!(matches!(parsed.command, Commands::Maintain(MaintainArgs {
-        command: Some(MaintainCommand::Release { command: ReleaseCommand::Advance(args) }), ..
-    }) if args.stop_after_upload));
+    assert!(matches!(
+        release_command(parsed),
+        ReleaseCommand::Advance(args) if args.stop_after_upload
+    ));
 
     let parsed = Cli::try_parse_from([
         "aos",
@@ -1014,9 +985,10 @@ fn upload_stop_and_explicit_publication_are_distinct_commands() {
         "release-work",
     ])
     .expect("explicit staged publication parses");
-    assert!(matches!(parsed.command, Commands::Maintain(MaintainArgs {
-        command: Some(MaintainCommand::Release { command: ReleaseCommand::Publish(args) }), ..
-    }) if args.work == Some(PathBuf::from("release-work"))));
+    assert!(matches!(
+        release_command(parsed),
+        ReleaseCommand::Publish(args) if args.work == Some(PathBuf::from("release-work"))
+    ));
 }
 
 #[test]
@@ -1024,13 +996,8 @@ fn lifecycle_porcelain_commands_parse_their_flags() {
     let parsed = Cli::try_parse_from(["aos", "maintain", "release", "list", "--config", "m.toml"])
         .expect("list parses");
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::List(args),
-            }),
-            ..
-        }) if args.config == Some(PathBuf::from("m.toml"))
+        release_command(parsed),
+        ReleaseCommand::List(args) if args.config == Some(PathBuf::from("m.toml"))
     ));
 
     // abort requires --reason
@@ -1046,13 +1013,8 @@ fn lifecycle_porcelain_commands_parse_their_flags() {
     ])
     .expect("abort parses");
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Abort(args),
-            }),
-            ..
-        }) if args.reason == "superseded" && args.yes
+        release_command(parsed),
+        ReleaseCommand::Abort(args) if args.reason == "superseded" && args.yes
     ));
 
     // discard requires --to
@@ -1070,13 +1032,9 @@ fn lifecycle_porcelain_commands_parse_their_flags() {
     ])
     .expect("discard parses");
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Discard(args),
-            }),
-            ..
-        }) if args.to == "staging/edge" && args.stage_revision == Some(2) && args.yes
+        release_command(parsed),
+        ReleaseCommand::Discard(args)
+            if args.to == "staging/edge" && args.stage_revision == Some(2) && args.yes
     ));
 
     // retire accepts target enum + optional selectors
@@ -1095,16 +1053,12 @@ fn lifecycle_porcelain_commands_parse_their_flags() {
     ])
     .expect("retire parses");
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Retire(args),
-            }),
-            ..
-        }) if args.target == ReleaseRetireTarget::Qualification
-            && args.to.as_deref() == Some("production/stable")
-            && args.phase.as_deref() == Some("staging")
-            && args.yes
+        release_command(parsed),
+        ReleaseCommand::Retire(args)
+            if args.target == ReleaseRetireTarget::Qualification
+                && args.to.as_deref() == Some("production/stable")
+                && args.phase.as_deref() == Some("staging")
+                && args.yes
     ));
 
     // template images & override
@@ -1119,15 +1073,10 @@ fn lifecycle_porcelain_commands_parse_their_flags() {
     ])
     .expect("template images parses");
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Template {
-                    command: ReleaseTemplateCommand::Images(args),
-                },
-            }),
-            ..
-        }) if args.registry == "andyl/main"
+        release_command(parsed),
+        ReleaseCommand::Template {
+            command: ReleaseTemplateCommand::Images(args),
+        } if args.registry == "andyl/main"
     ));
 
     let parsed = Cli::try_parse_from([
@@ -1153,15 +1102,10 @@ fn lifecycle_porcelain_commands_parse_their_flags() {
     ])
     .expect("template override parses");
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Template {
-                    command: ReleaseTemplateCommand::Override(args),
-                },
-            }),
-            ..
-        }) if args.kind == ReleaseOverrideTemplateKind::SoakAndRings
+        release_command(parsed),
+        ReleaseCommand::Template {
+            command: ReleaseTemplateCommand::Override(args),
+        } if args.kind == ReleaseOverrideTemplateKind::SoakAndRings
             && args.reason == "INC-2026-0914"
             && args.rings.len() == 2
     ));
@@ -1182,16 +1126,12 @@ fn review_and_branch_prefix_flags_parse() {
     ])
     .expect("review dry-run parses");
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Review(args),
-            }),
-            ..
-        }) if args.to.as_deref() == Some("production/stable")
-            && args.phase.as_deref() == Some("rollout-1")
-            && args.dry_run
-            && !args.yes
+        release_command(parsed),
+        ReleaseCommand::Review(args)
+            if args.to.as_deref() == Some("production/stable")
+                && args.phase.as_deref() == Some("rollout-1")
+                && args.dry_run
+                && !args.yes
     ));
 
     let parsed = Cli::try_parse_from([
@@ -1210,13 +1150,8 @@ fn review_and_branch_prefix_flags_parse() {
     ])
     .expect("new --branch-prefix parses");
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::New(args),
-            }),
-            ..
-        }) if args.branch_prefix.as_deref() == Some("alice/")
+        release_command(parsed),
+        ReleaseCommand::New(args) if args.branch_prefix.as_deref() == Some("alice/")
     ));
 
     let parsed = Cli::try_parse_from([
@@ -1236,15 +1171,10 @@ fn review_and_branch_prefix_flags_parse() {
     ])
     .expect("step plan --branch-prefix parses");
     assert!(matches!(
-        parsed.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Step {
-                    command: ReleaseStepCommand::Plan(args),
-                },
-            }),
-            ..
-        }) if args.branch_prefix.as_deref() == Some("alice")
+        release_command(parsed),
+        ReleaseCommand::Step {
+            command: ReleaseStepCommand::Plan(args),
+        } if args.branch_prefix.as_deref() == Some("alice")
     ));
 }
 
@@ -1263,15 +1193,10 @@ fn multiparty_sign_porcelain_subcommands_parse() {
     ])
     .expect("sign status parses");
     assert!(matches!(
-        status.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Sign {
-                    command: ReleaseSignCommand::Status(args),
-                },
-            }),
-            ..
-        }) if args.work == Some(PathBuf::from("work"))
+        release_command(status),
+        ReleaseCommand::Sign {
+            command: ReleaseSignCommand::Status(args),
+        } if args.work == Some(PathBuf::from("work"))
             && args.config == Some(PathBuf::from("maintainer.toml"))
     ));
 
@@ -1286,15 +1211,10 @@ fn multiparty_sign_porcelain_subcommands_parse() {
     ])
     .expect("sign prepare parses");
     assert!(matches!(
-        prepare.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Sign {
-                    command: ReleaseSignCommand::Prepare(args),
-                },
-            }),
-            ..
-        }) if args.to.as_deref() == Some("production/stable")
+        release_command(prepare),
+        ReleaseCommand::Sign {
+            command: ReleaseSignCommand::Prepare(args),
+        } if args.to.as_deref() == Some("production/stable")
     ));
 
     let contribute = Cli::try_parse_from([
@@ -1314,15 +1234,10 @@ fn multiparty_sign_porcelain_subcommands_parse() {
     ])
     .expect("sign contribute parses");
     assert!(matches!(
-        contribute.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Sign {
-                    command: ReleaseSignCommand::Contribute(args),
-                },
-            }),
-            ..
-        }) if args.request == PathBuf::from("signing-request.json")
+        release_command(contribute),
+        ReleaseCommand::Sign {
+            command: ReleaseSignCommand::Contribute(args),
+        } if args.request == PathBuf::from("signing-request.json")
             && args.key_id.as_deref() == Some("release-1")
             && args.output == Some(PathBuf::from("share-release-1.json"))
             && args.dry_run
@@ -1342,15 +1257,10 @@ fn multiparty_sign_porcelain_subcommands_parse() {
     ])
     .expect("sign collect parses");
     assert!(matches!(
-        collect.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Sign {
-                    command: ReleaseSignCommand::Collect(args),
-                },
-            }),
-            ..
-        }) if args.shares.len() == 2
+        release_command(collect),
+        ReleaseCommand::Sign {
+            command: ReleaseSignCommand::Collect(args),
+        } if args.shares.len() == 2
     ));
 
     // `sign collect` requires at least one --share.
@@ -1376,15 +1286,10 @@ fn multiparty_step_flags_and_sign_share_parse() {
     ])
     .expect("step sign-share parses");
     assert!(matches!(
-        sign_share.command,
-        Commands::Maintain(MaintainArgs {
-            command: Some(MaintainCommand::Release {
-                command: ReleaseCommand::Step {
-                    command: ReleaseStepCommand::SignShare(args),
-                },
-            }),
-            ..
-        }) if args.key_id == "release-1"
+        release_command(sign_share),
+        ReleaseCommand::Step {
+            command: ReleaseStepCommand::SignShare(args),
+        } if args.key_id == "release-1"
             && args.request == PathBuf::from("signing-request.json")
             && args.output == PathBuf::from("share-release-1.json")
     ));

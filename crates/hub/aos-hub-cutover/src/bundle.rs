@@ -14,9 +14,10 @@ use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, linkat, open, openat, unlinkat};
 use serde_json::Value;
 
-use crate::cli::{
-    HubTopologyCutoverGenerateArgs, HubTopologyCutoverMaterializeVerifierArgs,
-    HubTopologyCutoverVerifyArgs,
+use super::{
+    GenerateArgs as HubTopologyCutoverGenerateArgs,
+    MaterializeVerifierArgs as HubTopologyCutoverMaterializeVerifierArgs,
+    VerifyArgs as HubTopologyCutoverVerifyArgs,
 };
 
 use super::canonical::{
@@ -2992,7 +2993,7 @@ fn pin_fresh_external_output(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::hub_cutover_verify::SignerKey;
+    use crate::SignerKey;
     use anyhow::Context as _;
     use std::fs;
 

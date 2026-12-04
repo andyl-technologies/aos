@@ -99,7 +99,7 @@ pub(super) async fn cache_retention(
             .await
         }
         HubCacheRetentionCmd::Set { command } => match command {
-            HubCacheRetentionSetCmd::Plan {
+            HubCacheRetentionSetCmd::Plan(crate::cli::HubCacheRetentionSetPlanArgs {
                 request,
                 cache,
                 registry,
@@ -114,7 +114,7 @@ pub(super) async fn cache_retention(
                 all_releases,
                 removal_grace,
                 if_version,
-            } => {
+            }) => {
                 let desired = retention_spec(
                     *current_catalog,
                     channels,
@@ -151,12 +151,12 @@ pub(super) async fn cache_retention(
             }
         },
         HubCacheRetentionCmd::Remove { command } => match command {
-            HubCacheRetentionRemoveCmd::Plan {
+            HubCacheRetentionRemoveCmd::Plan(crate::cli::HubCacheRetentionRemovePlanArgs {
                 request,
                 cache,
                 registry,
                 if_version,
-            } => {
+            }) => {
                 plan_cache_mutation(
                     printer,
                     request,
@@ -180,12 +180,12 @@ pub(super) async fn cache_retention(
             }
         },
         HubCacheRetentionCmd::Refresh { command } => match command {
-            HubCacheRetentionRefreshCmd::Plan {
+            HubCacheRetentionRefreshCmd::Plan(crate::cli::HubCacheRetentionRefreshPlanArgs {
                 request,
                 cache,
                 registry,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "retention refresh requires a non-empty --if-version"
@@ -220,11 +220,11 @@ pub(super) async fn cache_retention(
             }
         },
         HubCacheRetentionCmd::RefreshAll { command } => match command {
-            HubCacheRetentionRefreshAllCmd::Plan {
+            HubCacheRetentionRefreshAllCmd::Plan(crate::cli::HubCacheRetentionRefreshAllPlanArgs {
                 request,
                 cache,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "retention refresh-all requires a non-empty --if-version"

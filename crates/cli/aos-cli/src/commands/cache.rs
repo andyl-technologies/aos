@@ -342,10 +342,7 @@ fn validate_compression(compression: Option<&str>) -> Result<()> {
 /// Convert CLI auth args to [`AuthOptions`], falling back to legacy `AOS_TOKEN`
 /// when neither `--token` nor `AOS_CACHE_TOKEN` was supplied.
 fn auth_from_args(args: &CacheAuthArgs) -> AuthOptions {
-    let token = args
-        .token
-        .clone()
-        .or_else(|| std::env::var("AOS_TOKEN").ok().filter(|v| !v.is_empty()));
+    let token = crate::commands::auth::resolve_cache_token(args.token.as_deref());
     AuthOptions {
         token,
         view: args.view.clone(),

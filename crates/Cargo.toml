@@ -62,6 +62,7 @@ members = [
     "hub/aos-hub-api",
     "hub/aos-hub-client",
     "hub/aos-hub-console",
+    "hub/aos-hub-cutover",
     "hub/aos-hub-db",
     "hub/aos-hub-model",
     "hub/aos-hub-native",
@@ -91,6 +92,7 @@ members = [
     "registry/aos-registry-format",
     "registry/aos-registry-web",
 
+    "release/aos-advisory",
     "release/aos-image-finalizer",
     "release/aos-package-maintenance",
     "release/aos-release-coordinator",
@@ -293,6 +295,7 @@ aos-hub-native = { path = "hub/aos-hub-native" }
 aos-registry-format = { path = "registry/aos-registry-format" }
 aos-release-format = { path = "release/aos-release-format" }
 aos-release-signer = { path = "release/aos-release-signer" }
+aos-advisory = { path = "release/aos-advisory" }
 aos-image-finalizer = { path = "release/aos-image-finalizer" }
 aos-closure-analysis = { path = "cli/aos-closure-analysis" }
 aos-systemd-client = { path = "linux/aos-systemd-client" }
@@ -311,6 +314,7 @@ aos-registry-authoring = { path = "registry/aos-registry-authoring" }
 aos-hub-model = { path = "hub/aos-hub-model" }
 aos-hub-db = { path = "hub/aos-hub-db" }
 aos-hub-client = { path = "hub/aos-hub-client" }
+aos-hub-cutover = { path = "hub/aos-hub-cutover" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
 

@@ -9,8 +9,13 @@ description = "Terminal presentation, structured results, progress, and command 
 aos-transfer = { workspace = true, default-features = false }
 console.workspace = true
 indicatif.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 
-[lints]
-workspace = true
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+float_arithmetic = "deny"
+unwrap_used = "deny"

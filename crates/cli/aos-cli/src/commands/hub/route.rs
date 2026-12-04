@@ -409,12 +409,12 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
             .await
         }
         HubRouteCmd::Add { command } => match command {
-            HubRouteAddCmd::Plan {
+            HubRouteAddCmd::Plan(crate::cli::HubRouteAddPlanArgs {
                 request,
                 surface_ref,
                 stable_id,
                 spec,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(
@@ -436,12 +436,12 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
             }
         },
         HubRouteCmd::Update { command } => match command {
-            HubRouteUpdateCmd::Plan {
+            HubRouteUpdateCmd::Plan(crate::cli::HubRouteUpdatePlanArgs {
                 request,
                 route,
                 spec,
                 if_version,
-            } => {
+            }) => {
                 if spec.mode.is_none()
                     && spec.endpoint_generation.is_none()
                     && spec.placement.is_none()
@@ -486,12 +486,12 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
             }
         },
         HubRouteCmd::Replace { command } => match command {
-            HubRouteReplaceCmd::Plan {
+            HubRouteReplaceCmd::Plan(crate::cli::HubRouteReplacePlanArgs {
                 request,
                 route,
                 spec,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 let predecessor: hub_types::RouteResponse = client
@@ -550,11 +550,11 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
             .await
         }
         HubRouteCmd::Enable { command } => match command {
-            HubRouteEnableCmd::Plan {
+            HubRouteEnableCmd::Plan(crate::cli::HubRouteEnablePlanArgs {
                 request,
                 route,
                 if_version,
-            } => {
+            }) => {
                 plan_topology_state_mutation(
                     printer,
                     request,
@@ -574,11 +574,11 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
             }
         },
         HubRouteCmd::Disable { command } => match command {
-            HubRouteDisableCmd::Plan {
+            HubRouteDisableCmd::Plan(crate::cli::HubRouteDisablePlanArgs {
                 request,
                 route,
                 if_version,
-            } => {
+            }) => {
                 plan_topology_state_mutation(
                     printer,
                     request,
@@ -598,11 +598,11 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
             }
         },
         HubRouteCmd::Remove { command } => match command {
-            HubRouteRemoveCmd::Plan {
+            HubRouteRemoveCmd::Plan(crate::cli::HubRouteRemovePlanArgs {
                 request,
                 route,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,
@@ -617,13 +617,13 @@ pub(super) async fn route(printer: &Printer, command: &HubRouteCmd) -> Result<()
             }
         },
         HubRouteCmd::Canonical { command } => match command {
-            HubRouteCanonicalCmd::Plan {
+            HubRouteCanonicalCmd::Plan(crate::cli::HubRouteCanonicalPlanArgs {
                 request,
                 surface_ref,
                 route,
                 audience,
                 if_version,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 topology_plan(

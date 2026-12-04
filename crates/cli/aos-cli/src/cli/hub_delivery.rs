@@ -80,14 +80,13 @@ mod tests {
     #[test]
     fn delivery_template_subcommand_parses() {
         let parsed = Cli::try_parse_from(["aos", "hub", "delivery", "template"]).unwrap();
-        assert!(matches!(
-            parsed.command,
-            Commands::Hub {
-                command: HubCmd::Delivery {
-                    command: HubDeliveryCmd::Template,
-                },
-            }
-        ));
+        let Commands::Hub { command } = parsed.command else {
+            panic!("expected hub command");
+        };
+        let HubCmd::Delivery { command } = *command else {
+            panic!("expected delivery command");
+        };
+        assert!(matches!(*command, HubDeliveryCmd::Template));
     }
 
     #[test]
@@ -104,14 +103,13 @@ mod tests {
             "review-1",
         ])
         .unwrap();
-        assert!(matches!(
-            parsed.command,
-            Commands::Hub {
-                command: HubCmd::Delivery {
-                    command: HubDeliveryCmd::Plan { .. }
-                },
-            }
-        ));
+        let Commands::Hub { command } = parsed.command else {
+            panic!("expected hub command");
+        };
+        let HubCmd::Delivery { command } = *command else {
+            panic!("expected delivery command");
+        };
+        assert!(matches!(*command, HubDeliveryCmd::Plan { .. }));
         let apply = [
             "aos",
             "hub",

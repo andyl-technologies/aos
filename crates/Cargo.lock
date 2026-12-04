@@ -310,6 +310,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-advisory"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-cli-ui",
+ "aos-core",
+ "aos-fs",
+ "aos-package-maintenance",
+ "aos-release-format",
+ "clap",
+ "futures-util",
+ "hex",
+ "humantime",
+ "regex",
+ "reqwest",
+ "rnix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "url",
+]
+
+[[package]]
 name = "aos-artifact-evidence"
 version = "0.1.0"
 dependencies = [
@@ -438,6 +464,7 @@ dependencies = [
  "alejandra",
  "anyhow",
  "aos-activation",
+ "aos-advisory",
  "aos-artifact-evidence",
  "aos-build-client",
  "aos-build-server",
@@ -449,6 +476,7 @@ dependencies = [
  "aos-fs",
  "aos-hub-api",
  "aos-hub-client",
+ "aos-hub-cutover",
  "aos-hub-db",
  "aos-hub-model",
  "aos-hub-native",
@@ -521,8 +549,8 @@ dependencies = [
  "aos-transfer",
  "console",
  "indicatif",
+ "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -656,6 +684,25 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "aos-hub-cutover"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-cli-ui",
+ "aos-release-format",
+ "base64 0.22.1",
+ "clap",
+ "ed25519-dalek",
+ "libc",
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

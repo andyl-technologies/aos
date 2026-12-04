@@ -330,7 +330,7 @@ pub(super) async fn documentation(printer: &Printer, command: &HubDocumentationC
                 .identity
                 .as_ref()
                 .context("Hub omitted package documentation identity")?;
-            let (origin, _) = crate::commands::hub_auth::resolve_access(
+            let (origin, _) = crate::commands::auth::resolve_access(
                 access.hub.as_deref(),
                 access.token.as_deref(),
             )?;

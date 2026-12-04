@@ -82,7 +82,7 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
             .await
         }
         HubInstanceOciRouteCmd::Add { command } => match command {
-            HubInstanceOciRouteAddCmd::Plan {
+            HubInstanceOciRouteAddCmd::Plan(crate::cli::HubInstanceOciRouteAddPlanArgs {
                 request,
                 stable_id,
                 endpoint,
@@ -91,7 +91,7 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
                 enabled,
                 bind_existing_reservation,
                 policy,
-            } => {
+            }) => {
                 let client =
                     hub_client(&request.access.hub, request.access.token.as_deref()).await?;
                 let access_policy = build_access_policy(policy, true)?
@@ -128,7 +128,7 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
             }
         },
         HubInstanceOciRouteCmd::Update { command } => match command {
-            HubInstanceOciRouteUpdateCmd::Plan {
+            HubInstanceOciRouteUpdateCmd::Plan(crate::cli::HubInstanceOciRouteUpdatePlanArgs {
                 request,
                 route,
                 endpoint_generation,
@@ -138,7 +138,7 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
                 disable,
                 policy,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "instance OCI route update requires a non-empty --if-version"
@@ -192,11 +192,11 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
             }
         },
         HubInstanceOciRouteCmd::Remove { command } => match command {
-            HubInstanceOciRouteRemoveCmd::Plan {
+            HubInstanceOciRouteRemoveCmd::Plan(crate::cli::HubInstanceOciRouteRemovePlanArgs {
                 request,
                 route,
                 if_version,
-            } => {
+            }) => {
                 plan_delete_topology_resource(
                     printer,
                     request,
@@ -216,12 +216,12 @@ async fn instance_oci_route(printer: &Printer, command: &HubInstanceOciRouteCmd)
             }
         },
         HubInstanceOciRouteCmd::Convert { command } => match command {
-            HubInstanceOciRouteConvertCmd::Plan {
+            HubInstanceOciRouteConvertCmd::Plan(crate::cli::HubInstanceOciRouteConvertPlanArgs {
                 request,
                 route,
                 stable_id,
                 if_version,
-            } => {
+            }) => {
                 anyhow::ensure!(
                     !if_version.is_empty(),
                     "route conversion requires a non-empty --if-version"
@@ -531,7 +531,7 @@ pub(super) async fn organization_topology_defaults(
             .await
         }
         HubOrgTopologyDefaultsCmd::Set { command } => match command {
-            HubOrgTopologyDefaultsSetCmd::Plan {
+            HubOrgTopologyDefaultsSetCmd::Plan(crate::cli::HubOrgTopologyDefaultsSetPlanArgs {
                 request,
                 org,
                 binding,
@@ -539,7 +539,7 @@ pub(super) async fn organization_topology_defaults(
                 endpoint,
                 gateway,
                 if_version,
-            } => {
+            }) => {
                 if binding.is_none() && domain.is_none() && endpoint.is_none() && gateway.is_none()
                 {
                     anyhow::bail!("topology-defaults set requires at least one default");
@@ -582,7 +582,7 @@ pub(super) async fn organization_topology_defaults(
             }
         },
         HubOrgTopologyDefaultsCmd::Clear { command } => match command {
-            HubOrgTopologyDefaultsClearCmd::Plan {
+            HubOrgTopologyDefaultsClearCmd::Plan(crate::cli::HubOrgTopologyDefaultsClearPlanArgs {
                 request,
                 org,
                 binding,
@@ -590,7 +590,7 @@ pub(super) async fn organization_topology_defaults(
                 endpoint,
                 gateway,
                 if_version,
-            } => {
+            }) => {
                 if !*binding && !*domain && !*endpoint && !*gateway {
                     anyhow::bail!("topology-defaults clear requires at least one default");
                 }
@@ -650,13 +650,13 @@ async fn instance_topology_defaults(
             .await
         }
         HubInstanceTopologyDefaultsCmd::Set { command } => match command {
-            HubInstanceTopologyDefaultsSetCmd::Plan {
+            HubInstanceTopologyDefaultsSetCmd::Plan(crate::cli::HubInstanceTopologyDefaultsSetPlanArgs {
                 request,
                 domain,
                 endpoint,
                 gateway,
                 if_version,
-            } => {
+            }) => {
                 if domain.is_none() && endpoint.is_none() && gateway.is_none() {
                     anyhow::bail!("topology-defaults set requires at least one default");
                 }
@@ -696,13 +696,13 @@ async fn instance_topology_defaults(
             }
         },
         HubInstanceTopologyDefaultsCmd::Clear { command } => match command {
-            HubInstanceTopologyDefaultsClearCmd::Plan {
+            HubInstanceTopologyDefaultsClearCmd::Plan(crate::cli::HubInstanceTopologyDefaultsClearPlanArgs {
                 request,
                 domain,
                 endpoint,
                 gateway,
                 if_version,
-            } => {
+            }) => {
                 if !*domain && !*endpoint && !*gateway {
                     anyhow::bail!("topology-defaults clear requires at least one default");
                 }
