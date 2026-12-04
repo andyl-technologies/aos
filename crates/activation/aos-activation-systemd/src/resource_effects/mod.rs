@@ -79,7 +79,13 @@ pub(super) async fn execute(
         }
         _ => bail!("unsupported ancillary operation"),
     };
-    if action == "observe" && result.is_err() {
+    if action == "observe"
+        && let Err(error) = result
+    {
+        eprintln!(
+            "systemd-resources: observe failed for {} ({ability}.{operation}): {error:#}",
+            invocation.id
+        );
         return Ok(serde_json::json!({"status":"indeterminate"}));
     }
     result

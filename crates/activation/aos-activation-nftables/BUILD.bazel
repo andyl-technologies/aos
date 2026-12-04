@@ -27,6 +27,7 @@ rust_library(
         "//crates/activation/aos-activation:aos_activation",
         "//crates/core/aos-core:aos_core",
         "@aos_crates//:anyhow",
+        "@aos_crates//:rustix",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",
     ],

@@ -4,10 +4,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use aos_core::Sha256Digest;
 use serde::{Serialize, de::DeserializeOwned};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Holds an exclusive storage-domain mutation lock.
 pub struct Lock {
@@ -90,15 +93,9 @@ pub fn read<T: DeserializeOwned>(root: &Path, id: &str) -> Result<Option<T>> {
 /// Returns an error if serialization or durable publication fails.
 pub fn write<T: Serialize>(root: &Path, id: &str, value: &T) -> Result<()> {
     let destination = path(root, id);
-    let temporary = destination.with_extension(format!("{}.tmp", std::process::id()));
     let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= 65536, "storage claim exceeds byte bound");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .context("creating storage claim temporary file")?;
+    let (temporary, mut file) = create_temporary(root, &destination)?;
     let result = (|| -> Result<()> {
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -107,9 +104,36 @@ pub fn write<T: Serialize>(root: &Path, id: &str, value: &T) -> Result<()> {
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(temporary);
+        let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+fn create_temporary(root: &Path, destination: &Path) -> Result<(PathBuf, File)> {
+    let stem = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("storage claim destination has no UTF-8 file name")?;
+    // A crash may leave an earlier temporary behind; combining PID with a
+    // monotonic sequence and O_EXCL prevents collisions even after PID reuse.
+    for _ in 0..1024 {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = root.join(format!(".{stem}.{}.{sequence}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).context("creating storage claim temporary file");
+            }
+        }
+    }
+    bail!("storage claim temporary names exhausted")
 }
 
 /// Durably removes a logical effect's ownership receipt.
@@ -123,5 +147,36 @@ pub fn remove(root: &Path, id: &str) -> Result<()> {
             .context("synchronizing claim removal"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn write_skips_stale_pid_sequence_temporaries_without_overwriting() {
+        let root = tempdir().unwrap();
+        let destination = path(root.path(), "effect-1");
+        let stem = destination.file_name().unwrap().to_str().unwrap();
+        let start = TEMP_SEQUENCE.load(Ordering::Relaxed);
+        let stale: Vec<_> = (start..start + 16)
+            .map(|seq| {
+                root.path()
+                    .join(format!(".{stem}.{}.{seq}.tmp", std::process::id()))
+            })
+            .collect();
+        for file in &stale {
+            fs::write(file, b"stale").unwrap();
+        }
+
+        write(root.path(), "effect-1", &serde_json::json!({"ok": true})).unwrap();
+
+        let stored: Option<serde_json::Value> = read(root.path(), "effect-1").unwrap();
+        assert_eq!(stored, Some(serde_json::json!({"ok": true})));
+        for file in &stale {
+            assert_eq!(fs::read(file).unwrap(), b"stale");
+        }
     }
 }

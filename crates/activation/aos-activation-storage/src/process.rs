@@ -2,12 +2,14 @@
 
 use std::fs;
 use std::io::{Read as _, Write as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
+use rustix::process::{Pid, Signal, kill_process_group};
 
 const MAX_OUTPUT_BYTES: u64 = 256 * 1024;
 
@@ -46,16 +48,29 @@ pub fn run_native(path: &Path, arguments: &[&str], remaining_millis: u64) -> Res
         "native executable escapes its store artifact"
     );
     ensure!(remaining_millis > 0, "native command deadline expired");
+    let mut command = Command::new(path);
+    command.args(arguments).env_clear();
+    run_command_bounded(command, path, remaining_millis)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn run_command_bounded(
+    mut command: Command,
+    display: &Path,
+    remaining_millis: u64,
+) -> Result<Output> {
+    ensure!(remaining_millis > 0, "native command deadline expired");
     // Native tools have their own captured pipes. Report their lifecycle on the
     // provider's diagnostic pipe so a host can locate an incomplete operation.
     let _ = writeln!(
         std::io::stderr(),
         "storage: starting {} ({remaining_millis} ms)",
-        path.display()
+        display.display()
     );
-    let mut child = Command::new(path)
-        .args(arguments)
-        .env_clear()
+    let mut child = command
+        // Place the child in its own process group so timeout termination can
+        // kill any grandchildren holding stdout/stderr open.
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -82,9 +97,12 @@ pub fn run_native(path: &Path, arguments: &[&str], remaining_millis: u64) -> Res
             let _ = writeln!(
                 std::io::stderr(),
                 "storage: deadline expired for {}",
-                path.display()
+                display.display()
             );
-            child.kill().context("terminating expired native command")?;
+            if let Some(pgid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+                let _ = kill_process_group(pgid, Signal::KILL);
+            }
+            let _ = child.kill();
             let _ = child.wait();
             let _ = join_reader(stdout_reader, "stdout");
             let _ = join_reader(stderr_reader, "stderr");
@@ -95,14 +113,14 @@ pub fn run_native(path: &Path, arguments: &[&str], remaining_millis: u64) -> Res
     let _ = writeln!(
         std::io::stderr(),
         "storage: exited {} ({status}); collecting output",
-        path.display()
+        display.display()
     );
     let stdout = join_reader(stdout_reader, "stdout")?;
     let stderr = join_reader(stderr_reader, "stderr")?;
     let _ = writeln!(
         std::io::stderr(),
         "storage: completed {} ({status})",
-        path.display()
+        display.display()
     );
     Ok(Output {
         status,
@@ -126,4 +144,36 @@ fn join_reader(reader: thread::JoinHandle<Result<Vec<u8>>>, stream: &str) -> Res
         .join()
         .map_err(|_| anyhow::anyhow!("native command {stream} reader panicked"))?
         .with_context(|| format!("reading native command {stream}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_shell() -> Option<PathBuf> {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("sh"))
+                .find(|candidate| candidate.is_file())
+        })
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn timeout_kills_process_group_including_grandchildren_holding_pipes() {
+        let Some(shell) = test_shell() else {
+            return;
+        };
+        let mut command = Command::new(&shell);
+        command.args(["-c", "(sleep 30) & wait"]);
+
+        let started = Instant::now();
+        let error = run_command_bounded(command, &shell, 100).unwrap_err();
+        assert!(error.downcast_ref::<CommandDeadlineExpired>().is_some());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "grandchild held pipe open after timeout ({:?})",
+            started.elapsed()
+        );
+    }
 }

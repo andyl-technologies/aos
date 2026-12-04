@@ -14,11 +14,17 @@ use aos_boot_media::device::{self, INSTALLED_PARTITION_LABELS};
 use aos_storage_layout::{CanonicalPartitionTarget, CanonicalProvisioningPlan};
 
 /// GPT labels that mark durable AOS provisioning state.
-const PROVENANCE_LABELS: [&str; 3] = [
+pub(crate) const PROVENANCE_LABELS: [&str; 3] = [
     "aos-provisioning-pending-v1",
     "aos-provenance-operator-v1",
     "aos-provenance-fallback-v1",
 ];
+
+/// Reports whether a GPT partition label belongs to an AOS installation or
+/// provisioning provenance record.
+pub(crate) fn is_aos_partition_label(label: &str) -> bool {
+    INSTALLED_PARTITION_LABELS.contains(&label) || PROVENANCE_LABELS.contains(&label)
+}
 
 /// Space reserved beyond the image and bounded partitions: GPT backup header,
 /// the 1 MiB provenance marker, and partition alignment.
@@ -52,11 +58,9 @@ pub struct Target {
 pub fn resolve(stable_path: &str, media_disks: &[PathBuf], required_bytes: u64) -> Result<Target> {
     let device = fs::canonicalize(stable_path)
         .with_context(|| format!("install target {stable_path} is not present on this machine"))?;
-    let sysfs = device::disk_of(&device)?;
-    ensure!(
-        !sysfs.join("partition").exists(),
-        "install target {stable_path} is a partition, not a whole disk"
-    );
+    let sysfs = device::whole_disk_sysfs(&device).with_context(|| {
+        format!("install target {stable_path} is a partition, not a whole disk")
+    })?;
     ensure!(
         !device::is_removable(&sysfs)?,
         "install target {stable_path} is removable media"
@@ -68,10 +72,10 @@ pub fn resolve(stable_path: &str, media_disks: &[PathBuf], required_bytes: u64) 
     device::ensure_unused(&device)?;
 
     let labels = partition_labels(&sysfs)?;
-    if let Some(label) = labels.iter().find(|label| {
-        INSTALLED_PARTITION_LABELS.contains(&label.as_str())
-            || PROVENANCE_LABELS.contains(&label.as_str())
-    }) {
+    if let Some(label) = labels
+        .iter()
+        .find(|label| is_aos_partition_label(label.as_str()))
+    {
         bail!(
             "install target {stable_path} already carries an AOS partition ({label}); \
              wipe it explicitly before reinstalling"
@@ -182,7 +186,9 @@ fn read_attribute(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_size;
+    use aos_boot_media::device::INSTALLED_PARTITION_LABELS;
+
+    use super::{PROVENANCE_LABELS, is_aos_partition_label, parse_size};
 
     #[test]
     fn sizes_use_binary_suffixes() {
@@ -196,6 +202,25 @@ mod tests {
     fn malformed_sizes_are_rejected() {
         for value in ["", "G", "2 G", "2g", "2GiB", "99999999999T"] {
             assert!(parse_size(value).is_err(), "{value} must be rejected");
+        }
+    }
+
+    #[test]
+    fn aos_partition_labels_include_installed_and_provenance_sets() {
+        for label in INSTALLED_PARTITION_LABELS
+            .iter()
+            .chain(PROVENANCE_LABELS.iter())
+        {
+            assert!(
+                is_aos_partition_label(label),
+                "{label} must be recognized as an AOS partition label"
+            );
+        }
+        for label in ["", "Linux filesystem", "data", "boot"] {
+            assert!(
+                !is_aos_partition_label(label),
+                "{label} must not be treated as an AOS partition label"
+            );
         }
     }
 }

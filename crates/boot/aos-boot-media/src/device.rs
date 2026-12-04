@@ -198,6 +198,30 @@ pub fn partition_parent(device: &Path) -> Result<PathBuf, MediaError> {
         .ok_or_else(|| MediaError::Topology("partition has no parent device".into()))
 }
 
+/// Returns the sysfs directory of a whole disk, rejecting partition devices.
+///
+/// Unlike [`disk_of`], which resolves a partition to its parent disk, this
+/// function fails closed when `device` itself resolves to a partition node.
+///
+/// # Errors
+///
+/// Returns [`MediaError::Topology`] when `device` has no sysfs node or is a
+/// partition rather than a whole disk.
+pub fn whole_disk_sysfs(device: &Path) -> Result<PathBuf, MediaError> {
+    let sys = sysfs_node(device)?;
+    ensure_whole_disk_sysfs(device, sys)
+}
+
+fn ensure_whole_disk_sysfs(device: &Path, sys: PathBuf) -> Result<PathBuf, MediaError> {
+    if sys.join("partition").exists() {
+        return Err(MediaError::Topology(format!(
+            "{} is a partition, not a whole disk",
+            device.display()
+        )));
+    }
+    Ok(sys)
+}
+
 /// Returns the sysfs directory of a whole disk, or of a partition's parent disk.
 ///
 /// # Errors
@@ -283,4 +307,62 @@ fn sysfs_node(device: &Path) -> Result<PathBuf, MediaError> {
         .file_name()
         .ok_or_else(|| MediaError::Topology("device has no kernel name".into()))?;
     Ok(fs::canonicalize(Path::new("/sys/class/block").join(name))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::ensure_whole_disk_sysfs;
+    use crate::MediaError;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> io::Result<Self> {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "aos-boot-media-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn whole_disk_sysfs_accepts_disk_node_without_partition_attribute() -> Result<(), MediaError> {
+        let scratch = ScratchDir::new("whole-disk")?;
+        let sys = scratch.0.join("nvme0n1");
+        fs::create_dir(&sys)?;
+
+        let resolved = ensure_whole_disk_sysfs(Path::new("/dev/nvme0n1"), sys.clone())?;
+        assert_eq!(resolved, sys);
+        Ok(())
+    }
+
+    #[test]
+    fn whole_disk_sysfs_rejects_partition_node() -> io::Result<()> {
+        let scratch = ScratchDir::new("partition")?;
+        let sys = scratch.0.join("nvme0n1p1");
+        fs::create_dir(&sys)?;
+        fs::write(sys.join("partition"), "1\n")?;
+
+        let result = ensure_whole_disk_sysfs(Path::new("/dev/nvme0n1p1"), sys);
+        assert!(matches!(
+            result,
+            Err(MediaError::Topology(message)) if message.contains("partition")
+        ));
+        Ok(())
+    }
 }

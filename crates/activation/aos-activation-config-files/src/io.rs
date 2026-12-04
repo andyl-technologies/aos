@@ -7,7 +7,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, ensure};
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
+use rustix::fs::{FlockOperation, Mode, OFlags, fchown, flock, openat};
+use rustix::process::{Gid, Uid};
 use sha2::{Digest as _, Sha256};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -100,11 +101,24 @@ pub(crate) fn unlink(path: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn write(path: &Path, contents: &[u8], permissions: u32) -> Result<()> {
+pub(crate) fn write(
+    path: &Path,
+    contents: &[u8],
+    permissions: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> Result<()> {
     let parent = path.parent().context("resource has no parent")?;
     fs::create_dir_all(parent)?;
     let (temporary, mut file) = temporary(parent)?;
     let result = (|| -> Result<()> {
+        if uid.is_some() || gid.is_some() {
+            // Apply ownership before permissions and atomic publication so
+            // secrets are never visible under root ownership and Linux fchown
+            // cannot strip setuid/setgid bits from the requested mode.
+            fchown(&file, uid.map(Uid::from_raw), gid.map(Gid::from_raw))
+                .context("setting configuration ownership on temporary file")?;
+        }
         file.set_permissions(fs::Permissions::from_mode(permissions))?;
         file.write_all(contents)?;
         file.sync_all()?;
@@ -138,35 +152,6 @@ fn temporary(parent: &Path) -> Result<(std::path::PathBuf, File)> {
     anyhow::bail!("configuration temporary names exhausted")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn stale_temporaries_are_preserved_while_publication_recovers() {
-        let root = TempDir::new().unwrap();
-        let sequence = SEQUENCE.load(Ordering::Relaxed);
-        let stale = (sequence..sequence + 64)
-            .map(|sequence| {
-                root.path()
-                    .join(format!(".aos-native-{}-{sequence}", std::process::id()))
-            })
-            .collect::<Vec<_>>();
-        for path in &stale {
-            fs::write(path, "prior interrupted write").unwrap();
-        }
-
-        let destination = root.path().join("configuration");
-        write(&destination, b"desired", 0o600).unwrap();
-
-        assert_eq!(fs::read(&destination).unwrap(), b"desired");
-        for path in &stale {
-            assert_eq!(fs::read_to_string(path).unwrap(), "prior interrupted write");
-        }
-    }
-}
-
 pub(crate) fn lock(directory: &Path) -> Result<File> {
     if let Some(parent) = directory.parent() {
         fs::create_dir_all(parent)?;
@@ -187,4 +172,53 @@ pub(crate) fn lock(directory: &Path) -> Result<File> {
         .open(directory.join(".lock"))?;
     flock(&file, FlockOperation::LockExclusive)?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn stale_temporaries_are_preserved_while_publication_recovers() {
+        let root = TempDir::new().unwrap();
+        let sequence = SEQUENCE.load(Ordering::Relaxed);
+        let stale = (sequence..sequence + 64)
+            .map(|sequence| {
+                root.path()
+                    .join(format!(".aos-native-{}-{sequence}", std::process::id()))
+            })
+            .collect::<Vec<_>>();
+        for path in &stale {
+            fs::write(path, "prior interrupted write").unwrap();
+        }
+
+        let destination = root.path().join("configuration");
+        write(&destination, b"desired", 0o600, None, None).unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"desired");
+        for path in &stale {
+            assert_eq!(fs::read_to_string(path).unwrap(), "prior interrupted write");
+        }
+    }
+
+    #[test]
+    fn ownership_is_applied_before_permissions_and_rename() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = TempDir::new().unwrap();
+        let destination = root.path().join("secret");
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+
+        // Requesting the setgid bit verifies fchown happens before fchmod:
+        // Linux clears setuid/setgid bits if fchown runs after chmod.
+        write(&destination, b"top-secret", 0o2640, Some(uid), Some(gid)).unwrap();
+
+        let metadata = fs::symlink_metadata(&destination).unwrap();
+        assert_eq!(metadata.uid(), uid);
+        assert_eq!(metadata.gid(), gid);
+        assert_eq!(metadata.mode() & 0o7777, 0o2640);
+        assert_eq!(fs::read(&destination).unwrap(), b"top-secret");
+    }
 }

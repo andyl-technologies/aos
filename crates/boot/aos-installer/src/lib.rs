@@ -33,8 +33,10 @@ pub mod payload;
 pub mod target;
 
 use std::fs;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
@@ -50,6 +52,7 @@ pub const PAYLOAD_LABEL: &str = "aos-payload";
 
 const WORK_DIR: &str = "/run/aos-installer";
 const PAYLOAD_MOUNT: &str = "/run/aos-installer/payload";
+const MAX_ZSTD_STDERR_BYTES: u64 = 64 * 1024;
 
 /// Exact helper executables, supplied as store paths by the installer module.
 #[derive(Debug, Deserialize)]
@@ -195,6 +198,13 @@ fn install_from_payload(
         .stdout
         .take()
         .context("zstd stdout was not created")?;
+    let stderr = decompressor
+        .stderr
+        .take()
+        .context("zstd stderr was not created")?;
+    // Drain stderr concurrently so zstd cannot block on a full stderr pipe while
+    // block::write_verified consumes stdout.
+    let stderr_reader = thread::spawn(move || drain_bounded_stderr(stderr, MAX_ZSTD_STDERR_BYTES));
     let mut stream = console::Progress::new(stream, payload.disk_byte_size);
     let written = block::write_verified(
         tools,
@@ -204,12 +214,19 @@ fn install_from_payload(
         &payload.disk_sha256,
     );
     drop(stream);
-    let decompressed = decompressor.wait_with_output()?;
+    if written.is_err() {
+        let _ = decompressor.kill();
+    }
+    let status = decompressor.wait()?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("zstd stderr reader panicked"))?
+        .context("reading zstd stderr")?;
     written?;
     ensure!(
-        decompressed.status.success(),
+        status.success(),
         "zstd failed: {}",
-        String::from_utf8_lossy(&decompressed.stderr).trim()
+        String::from_utf8_lossy(&stderr).trim()
     );
     console::say("image written and verified by read-back");
 
@@ -290,21 +307,81 @@ fn esp_partition_number(disk: &Path) -> Result<u32> {
     bail!("the written image has no ESP partition")
 }
 
+fn drain_bounded_stderr(mut reader: impl io::Read, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    reader.by_ref().take(max_bytes).read_to_end(&mut captured)?;
+    // Keep draining past the capture cap so the child never stalls on a full pipe.
+    io::copy(&mut reader, &mut io::sink())?;
+    Ok(captured)
+}
+
 fn target_is_untouched(stable_path: &str) -> bool {
     let Ok(device) = fs::canonicalize(stable_path) else {
         return false;
     };
-    let Ok(disk) = device::disk_of(&device) else {
+    let Ok(disk) = device::whole_disk_sysfs(&device) else {
         return false;
     };
-    device::partitions(&disk).is_ok_and(|partitions| {
+    disk_is_untouched(&disk)
+}
+
+fn disk_is_untouched(disk: &Path) -> bool {
+    device::partitions(disk).is_ok_and(|partitions| {
         partitions.iter().all(|partition| {
             fs::read_to_string(partition.join("uevent")).is_ok_and(|uevent| {
                 !uevent.lines().any(|line| {
                     line.strip_prefix("PARTNAME=")
-                        .is_some_and(|label| device::INSTALLED_PARTITION_LABELS.contains(&label))
+                        .is_some_and(target::is_aos_partition_label)
                 })
             })
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use anyhow::Result;
+    use aos_boot_media::device::INSTALLED_PARTITION_LABELS;
+
+    use super::{disk_is_untouched, drain_bounded_stderr, target};
+
+    #[test]
+    fn untouched_disk_check_rejects_installed_and_provenance_labels() -> Result<()> {
+        for label in INSTALLED_PARTITION_LABELS
+            .iter()
+            .chain(target::PROVENANCE_LABELS.iter())
+        {
+            let disk = tempfile::tempdir()?;
+            let part = disk.path().join("nvme0n1p1");
+            fs::create_dir(&part)?;
+            fs::write(part.join("partition"), "1\n")?;
+            fs::write(
+                part.join("uevent"),
+                format!("MAJOR=259\nPARTNAME={label}\n"),
+            )?;
+
+            assert!(
+                !disk_is_untouched(disk.path()),
+                "disk with partition label {label} must not be treated as untouched"
+            );
+        }
+
+        let clean_disk = tempfile::tempdir()?;
+        let part = clean_disk.path().join("nvme0n1p1");
+        fs::create_dir(&part)?;
+        fs::write(part.join("partition"), "1\n")?;
+        fs::write(part.join("uevent"), "MAJOR=259\nPARTNAME=unrelated-data\n")?;
+        assert!(disk_is_untouched(clean_disk.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_stderr_drain_captures_prefix_and_consumes_remainder() -> Result<()> {
+        let payload = vec![b'x'; 200];
+        let captured = drain_bounded_stderr(payload.as_slice(), 64)?;
+        assert_eq!(captured.len(), 64);
+        Ok(())
+    }
 }

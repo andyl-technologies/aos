@@ -25,6 +25,7 @@ rust_library(
     deps = [
         "//crates/core/aos-core:aos_core",
         "@aos_crates//:anyhow",
+        "@aos_crates//:rustix",
         "@aos_crates//:serde",
         "@aos_crates//:serde_json",
     ],

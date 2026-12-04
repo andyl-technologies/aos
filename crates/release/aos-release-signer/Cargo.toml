@@ -17,8 +17,10 @@ base64 = { workspace = true }
 clap = { workspace = true }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 ssh-key = { workspace = true }
 tempfile = { workspace = true }
+zeroize = { workspace = true }
