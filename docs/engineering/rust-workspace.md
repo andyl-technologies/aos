@@ -149,7 +149,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 106 member packages. Packages inherit the workspace
+The workspace has 110 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -246,14 +246,18 @@ The workspace has 106 member packages. Packages inherit the workspace
 | `aos-sandbox` | [sandbox/aos-sandbox](../../crates/sandbox/aos-sandbox/Cargo.toml) | Local isolated sandbox runtime, helper processes, and CLI execution |
 | `aos-sandbox-core` | [sandbox/aos-sandbox-core](../../crates/sandbox/aos-sandbox-core/Cargo.toml) | Pure sandbox domain model, policy, and formal-conformance logic |
 | `terrane-authz` | [terrane/terrane-authz](../../crates/terrane/terrane-authz/Cargo.toml) | Ref-name patterns, attenuated capability tokens, proof-of-possession codecs, and replay protection for Terrane |
+| `terrane-cached` | [terrane/terrane-cached](../../crates/terrane/terrane-cached/Cargo.toml) | Host content cache daemon managing verified chunks, durable leases, S3-FIFO eviction, and sealed-file handover |
 | `terrane-cbor` | [terrane/terrane-cbor](../../crates/terrane/terrane-cbor/Cargo.toml) | Strict deterministic 5-type CBOR codec for Terrane objects |
 | `terrane-conformance` | [terrane/terrane-conformance](../../crates/terrane/terrane-conformance/Cargo.toml) | Terrane formal specification vector loader, JSON translators, and conformance suites |
 | `terrane-core` | [terrane/terrane-core](../../crates/terrane/terrane-core/Cargo.toml) | Portable core data models, hashing, chunking, tree algebra, history, and ref rules for Terrane |
 | `terrane-edge` | [terrane/terrane-edge](../../crates/terrane/terrane-edge/Cargo.toml) | WebAssembly-clean read-only edge worker runtime and AWS SigV4 presigner for Terrane |
 | `terrane-format` | [terrane/terrane-format](../../crates/terrane/terrane-format/Cargo.toml) | Canonical wire formats, tree node codecs, commit signing, store keys, and records for Terrane |
 | `terrane-gc` | [terrane/terrane-gc](../../crates/terrane/terrane-gc/Cargo.toml) | Two-mark garbage collection protocol state machine, lease-fenced collector engine, and `terrane-gc` binary |
+| `terrane-host-ipc` | [terrane/terrane-host-ipc](../../crates/terrane/terrane-host-ipc/Cargo.toml) | Canonical CBOR Unix-socket framing, `SCM_RIGHTS` descriptor handover, and `SO_PEERCRED` auth for Terrane host daemons |
+| `terrane-host-model` | [terrane/terrane-host-model](../../crates/terrane/terrane-host-model/Cargo.toml) | Pure state models for Terrane host sealing, cache ledger, S3-FIFO eviction, recovery, and quota setup |
 | `terrane-pack` | [terrane/terrane-pack](../../crates/terrane/terrane-pack/Cargo.toml) | Content-addressed pack framing, binary-search pack indexes, and hardened pack verification for Terrane |
 | `terrane-publish` | [terrane/terrane-publish](../../crates/terrane/terrane-publish/Cargo.toml) | Crash-safe commit publication planner, bounded multi-pack sharding, and suspend-aware publish sessions for Terrane |
+| `terrane-seal` | [terrane/terrane-seal](../../crates/terrane/terrane-seal/Cargo.toml) | Unprivileged network-less fs-verity file sealer daemon for Terrane host caches |
 | `terrane-store` | [terrane/terrane-store](../../crates/terrane/terrane-store/Cargo.toml) | Object store primitives, conditional-write startup probe, and local FS, S3, and HTTP gateway backends for Terrane |
 | `terrane-tiers` | [terrane/terrane-tiers](../../crates/terrane/terrane-tiers/Cargo.toml) | Verified read-through and write-home-first tiered content cache stack for Terrane |
 | `terrane-trust` | [terrane/terrane-trust](../../crates/terrane/terrane-trust/Cargo.toml) | Disclosure domain isolation, commit trust selectors, verified commit stores, and filtered tree views for Terrane |

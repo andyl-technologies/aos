@@ -110,14 +110,18 @@ members = [
     "sandbox/aos-sandbox-core",
 
     "terrane/terrane-authz",
+    "terrane/terrane-cached",
     "terrane/terrane-cbor",
     "terrane/terrane-conformance",
     "terrane/terrane-core",
     "terrane/terrane-edge",
     "terrane/terrane-format",
     "terrane/terrane-gc",
+    "terrane/terrane-host-ipc",
+    "terrane/terrane-host-model",
     "terrane/terrane-pack",
     "terrane/terrane-publish",
+    "terrane/terrane-seal",
     "terrane/terrane-store",
     "terrane/terrane-tiers",
     "terrane/terrane-trust",
@@ -354,14 +358,18 @@ crucible-control-server = { path = "crucible/crucible-control-server" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
 aos-sandbox = { path = "sandbox/aos-sandbox" }
 terrane-authz = { path = "terrane/terrane-authz" }
+terrane-cached = { path = "terrane/terrane-cached" }
 terrane-cbor = { path = "terrane/terrane-cbor" }
 terrane-conformance = { path = "terrane/terrane-conformance" }
 terrane-core = { path = "terrane/terrane-core" }
 terrane-edge = { path = "terrane/terrane-edge" }
 terrane-format = { path = "terrane/terrane-format" }
 terrane-gc = { path = "terrane/terrane-gc" }
+terrane-host-ipc = { path = "terrane/terrane-host-ipc" }
+terrane-host-model = { path = "terrane/terrane-host-model" }
 terrane-pack = { path = "terrane/terrane-pack", default-features = false }
 terrane-publish = { path = "terrane/terrane-publish" }
+terrane-seal = { path = "terrane/terrane-seal" }
 terrane-store = { path = "terrane/terrane-store" }
 terrane-tiers = { path = "terrane/terrane-tiers" }
 terrane-trust = { path = "terrane/terrane-trust" }

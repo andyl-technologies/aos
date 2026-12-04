@@ -1,0 +1,2211 @@
+//! Core host cache daemon coordinating verified chunks, durable leases,
+//! single-flight coalescing, S3-FIFO eviction, and sealed-file handover.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{Seek as _, SeekFrom, Write as _};
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use aos_linux_fsverity::measure_verity;
+use async_trait::async_trait;
+use bytes::Bytes;
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, openat, unlinkat};
+use rustix::time::{ClockId, clock_gettime};
+use terrane_core::base::{ContentRef, Digest, Kind};
+use terrane_core::chunker::ChunkerProfile;
+use terrane_core::ident::{FILE_DOMAIN, hex_encode, object_id};
+use terrane_format::manifest::decode_manifest;
+use terrane_host_ipc::IpcErrorCode;
+use terrane_host_model::cache::{Lease, Ledger, Quarantined};
+use terrane_host_model::evict::{Queues, plan_preferring};
+use terrane_host_model::seal::Dir;
+use terrane_host_model::system::{DEFAULT_BLOCK_SIZE, block_aligned, sealed_disk_charge};
+use terrane_tiers::{HomeStore, TieredReader};
+
+use crate::chunk_store::{ChunkReadOutcome, ChunkStore};
+use crate::error::CacheDaemonError;
+use crate::lease_store::LeaseStore;
+use crate::sealer_client::SealerClient;
+use crate::singleflight::SingleFlight;
+
+/// Maximum byte count permitted in a single `ReadRange` request (512 KiB).
+pub const MAX_READ_RANGE_LEN: u64 = 512 * 1024;
+
+/// Maximum duration permitted for a single `AcquireLease` request (24 hours).
+pub const MAX_LEASE_TTL_SECS: u64 = 86_400;
+
+/// Maximum number of content keys permitted in a single `AcquireLease` request.
+pub const MAX_LEASE_KEYS: usize = 65_536;
+
+/// Maximum number of simultaneously active (live or in-grace) leases.
+pub const MAX_ACTIVE_LEASES: usize = 4_096;
+
+/// Explicit monotonic clock abstraction (zero `Instant::now` / `SystemTime::now`).
+pub trait HostClock: Send + Sync {
+    /// Returns the current monotonic timestamp in whole seconds.
+    fn now_secs(&self) -> u64;
+}
+
+/// Production [`HostClock`] reading Linux `CLOCK_BOOTTIME`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BoottimeClock;
+
+impl BoottimeClock {
+    /// Creates a new [`BoottimeClock`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl HostClock for BoottimeClock {
+    fn now_secs(&self) -> u64 {
+        let ts = clock_gettime(ClockId::Boottime);
+        u64::try_from(ts.tv_sec).unwrap_or(0)
+    }
+}
+
+/// Deterministic controllable [`HostClock`] for unit and integration tests.
+#[derive(Debug)]
+pub struct ManualHostClock {
+    now: AtomicU64,
+}
+
+impl ManualHostClock {
+    /// Creates a manual clock initialized to `start_secs`.
+    #[must_use]
+    pub const fn new(start_secs: u64) -> Self {
+        Self {
+            now: AtomicU64::new(start_secs),
+        }
+    }
+
+    /// Advances the clock by `delta_secs`.
+    pub fn advance(&self, delta_secs: u64) {
+        self.now.fetch_add(delta_secs, Ordering::SeqCst);
+    }
+}
+
+impl HostClock for ManualHostClock {
+    fn now_secs(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+}
+
+/// Upstream verified blob source consulted on local chunk-store misses.
+#[async_trait]
+pub trait UpstreamFetcher: Send + Sync {
+    /// Fetches verified bytes for `(kind, id)` from upstream cache tiers / home store.
+    async fn fetch_blob(&self, kind: Kind, id: &Digest) -> Result<Option<Bytes>, CacheDaemonError>;
+}
+
+/// Production [`UpstreamFetcher`] adapter backed by [`TieredReader`].
+pub struct TieredUpstreamFetcher<H: HomeStore> {
+    reader: TieredReader<H>,
+}
+
+impl<H: HomeStore> TieredUpstreamFetcher<H> {
+    /// Wraps a [`TieredReader`] as an [`UpstreamFetcher`].
+    #[must_use]
+    pub const fn new(reader: TieredReader<H>) -> Self {
+        Self { reader }
+    }
+}
+
+#[async_trait]
+impl<H: HomeStore + 'static> UpstreamFetcher for TieredUpstreamFetcher<H> {
+    async fn fetch_blob(&self, kind: Kind, id: &Digest) -> Result<Option<Bytes>, CacheDaemonError> {
+        Ok(self.reader.get(kind, id).await?)
+    }
+}
+
+/// Configuration parameters for [`HostCacheDaemon`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCacheConfig {
+    /// Domain host-cache root directory.
+    pub root: PathBuf,
+    /// Quota byte ceiling matching the project quota (`QuotaSetup.cacheLimit`).
+    pub limit_bytes: u64,
+    /// Grace period in seconds after explicit lease release.
+    pub grace_secs: u64,
+    /// Maximum queue heads examined per S3-FIFO eviction pass.
+    pub scan_limit: usize,
+    /// Filesystem block size in bytes (typically 4096).
+    pub block_size: u64,
+}
+
+impl HostCacheConfig {
+    /// Creates a configuration with standard defaults (`block_size = 4096`, `scan_limit = 256`).
+    #[must_use]
+    pub fn new(root: PathBuf, limit_bytes: u64, grace_secs: u64) -> Self {
+        Self {
+            root,
+            limit_bytes,
+            grace_secs,
+            scan_limit: 256,
+            block_size: DEFAULT_BLOCK_SIZE,
+        }
+    }
+}
+
+/// Metadata for a sealed whole file managed by [`HostCacheDaemon`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedInfo {
+    /// Content identifier (`Ident.fileId`).
+    pub file_id: Digest,
+    /// Logical byte length.
+    pub size: u64,
+    /// On-disk allocated byte charge.
+    pub allocated_bytes: u64,
+    /// Kernel fs-verity SHA-256 digest (if measured on seal).
+    pub verity_sha256: Option<[u8; 32]>,
+}
+
+/// Point-in-time accounting snapshot for observability and testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Bytes charged to resident entries plus quarantined objects.
+    pub resident: u64,
+    /// Bytes reserved for in-flight writes.
+    pub reserved: u64,
+    /// Bytes in the first phase of delete.
+    pub pending: u64,
+    /// Bytes of unlinked files still kept alive by open reader handles.
+    pub draining: u64,
+    /// Number of currently tracked open reader handles.
+    pub open_handles: usize,
+    /// Number of quarantined objects currently retained on disk.
+    pub quarantined_count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResidentKind {
+    Chunk,
+    Sealed,
+}
+
+#[derive(Debug, Clone)]
+struct ResidentEntry {
+    kind: ResidentKind,
+    size: u64,
+    pending: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OpenHandle {
+    conn_id: u64,
+    file_id: Digest,
+    inode: u64,
+}
+
+#[derive(Debug)]
+struct DaemonState {
+    ledger: Ledger,
+    entries: BTreeMap<Digest, ResidentEntry>,
+    quarantined: Vec<Quarantined<Digest>>,
+    next_quarantine: u64,
+    reservations: BTreeMap<u64, u64>,
+    next_reservation: u64,
+    leases: Vec<Lease<Digest>>,
+    lease_owners: BTreeMap<u64, u32>,
+    next_lease: u64,
+    queues: Queues<Digest>,
+    sealed_meta: BTreeMap<Digest, SealedInfo>,
+    /// Maps each resident sealed `file_id` to the chunk digests it covers.
+    covered_by: BTreeMap<Digest, Vec<Digest>>,
+    handles: BTreeMap<u64, OpenHandle>,
+    next_handle: u64,
+    conn_handles: BTreeMap<u64, BTreeSet<u64>>,
+    /// Unlinked inodes still open: `inode -> charged_bytes`.
+    draining: BTreeMap<u64, u64>,
+}
+
+impl DaemonState {
+    fn new(limit_bytes: u64) -> Self {
+        Self {
+            ledger: Ledger::default(),
+            entries: BTreeMap::new(),
+            quarantined: Vec::new(),
+            next_quarantine: 0,
+            reservations: BTreeMap::new(),
+            next_reservation: 1,
+            leases: Vec::new(),
+            lease_owners: BTreeMap::new(),
+            next_lease: 1,
+            queues: Queues::empty(limit_bytes),
+            sealed_meta: BTreeMap::new(),
+            covered_by: BTreeMap::new(),
+            handles: BTreeMap::new(),
+            next_handle: 1,
+            conn_handles: BTreeMap::new(),
+            draining: BTreeMap::new(),
+        }
+    }
+
+    fn draining_bytes(&self) -> u64 {
+        self.draining.values().copied().sum()
+    }
+
+    fn total_charge(&self) -> u64 {
+        self.ledger.total().saturating_add(self.draining_bytes())
+    }
+
+    fn is_lease_pinned(&self, now: u64, key: &Digest) -> bool {
+        self.leases
+            .iter()
+            .any(|l| l.pins(now) && l.keys.contains(key))
+    }
+
+    fn lease_authorized_for_uid(&self, lease_id: u64, peer_uid: Option<u32>) -> bool {
+        match (self.lease_owners.get(&lease_id).copied(), peer_uid) {
+            (Some(owner), Some(caller)) => caller == owner || caller == 0,
+            _ => true,
+        }
+    }
+
+    fn has_live_lease_for_uid(
+        &self,
+        now: u64,
+        lease_id: u64,
+        key: &Digest,
+        peer_uid: Option<u32>,
+    ) -> bool {
+        self.lease_authorized_for_uid(lease_id, peer_uid)
+            && self
+                .leases
+                .iter()
+                .any(|l| l.id == lease_id && l.live(now) && l.keys.contains(key))
+    }
+
+    fn prune_expired_leases(&mut self, now: u64) {
+        self.leases.retain(|l| l.pins(now));
+        let active_ids: BTreeSet<u64> = self.leases.iter().map(|l| l.id).collect();
+        self.lease_owners.retain(|id, _| active_ids.contains(id));
+    }
+
+    fn leases_with_owners_snapshot(&self) -> Vec<(Lease<Digest>, Option<u32>)> {
+        self.leases
+            .iter()
+            .cloned()
+            .map(|lease| {
+                let owner = self.lease_owners.get(&lease.id).copied();
+                (lease, owner)
+            })
+            .collect()
+    }
+
+    fn has_open_handle(&self, key: &Digest) -> bool {
+        self.handles.values().any(|h| &h.file_id == key)
+    }
+
+    fn non_reclaimable(&self, now: u64, key: &Digest) -> bool {
+        self.is_lease_pinned(now, key) || self.has_open_handle(key)
+    }
+
+    fn is_covered(&self, key: &Digest) -> bool {
+        self.covered_by.values().any(|chunks| chunks.contains(key))
+    }
+
+    fn recompute_ledger(&mut self) {
+        let mut resident = 0u64;
+        let mut pending = 0u64;
+        for entry in self.entries.values() {
+            if entry.pending {
+                pending = pending.saturating_add(entry.size);
+            } else {
+                resident = resident.saturating_add(entry.size);
+            }
+        }
+        for q in &self.quarantined {
+            resident = resident.saturating_add(q.size);
+        }
+        let reserved = self.reservations.values().copied().sum();
+        self.ledger = Ledger {
+            resident,
+            reserved,
+            pending,
+        };
+    }
+}
+
+/// Asynchronous host cache daemon (`terrane-cached`).
+pub struct HostCacheDaemon {
+    config: HostCacheConfig,
+    chunk_store: Arc<ChunkStore>,
+    lease_store: Arc<LeaseStore>,
+    lease_persist_lock: tokio::sync::Mutex<()>,
+    sealer: SealerClient,
+    upstream: Arc<dyn UpstreamFetcher>,
+    clock: Arc<dyn HostClock>,
+    sealed_dir_fd: Arc<OwnedFd>,
+    state_dir_fd: Arc<OwnedFd>,
+    state: Mutex<DaemonState>,
+    chunk_flight: SingleFlight<Digest, Vec<u8>, Arc<CacheDaemonError>>,
+    seal_flight: SingleFlight<Digest, SealedInfo, Arc<CacheDaemonError>>,
+    temp_seq: AtomicU64,
+}
+
+impl HostCacheDaemon {
+    /// Opens a [`HostCacheDaemon`] over an initialized domain cache root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::Io`] if required directories cannot be opened.
+    pub fn open(
+        config: HostCacheConfig,
+        sealer: SealerClient,
+        upstream: Arc<dyn UpstreamFetcher>,
+        clock: Arc<dyn HostClock>,
+    ) -> Result<Self, CacheDaemonError> {
+        let chunk_store = Arc::new(ChunkStore::open(&config.root)?);
+        let lease_store = Arc::new(LeaseStore::open(&config.root)?);
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let root_fd = openat(CWD, &config.root, dir_flags, Mode::empty()).map_err(|errno| {
+            CacheDaemonError::Io {
+                operation: "open cache root",
+                source: errno.into(),
+            }
+        })?;
+        let sealed_dir_fd = openat(&root_fd, Dir::Sealed.name(), dir_flags, Mode::empty())
+            .map_err(|errno| CacheDaemonError::Io {
+                operation: "open sealed directory read-only",
+                source: errno.into(),
+            })?;
+        let state_dir_fd =
+            openat(&root_fd, Dir::State.name(), dir_flags, Mode::empty()).map_err(|errno| {
+                CacheDaemonError::Io {
+                    operation: "open state directory",
+                    source: errno.into(),
+                }
+            })?;
+
+        let limit = config.limit_bytes;
+        Ok(Self {
+            config,
+            chunk_store,
+            lease_store,
+            lease_persist_lock: tokio::sync::Mutex::new(()),
+            sealer,
+            upstream,
+            clock,
+            sealed_dir_fd: Arc::new(sealed_dir_fd),
+            state_dir_fd: Arc::new(state_dir_fd),
+            state: Mutex::new(DaemonState::new(limit)),
+            chunk_flight: SingleFlight::new(),
+            seal_flight: SingleFlight::new(),
+            temp_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// Runs coordinated startup recovery across `terrane-seal`, `chunks/`,
+    /// `quarantine/`, and durable `state/leases`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError`] if sealer recovery, chunk scan, or lease
+    /// loading fails.
+    pub async fn startup_recover(&self, verify_full: bool) -> Result<(), CacheDaemonError> {
+        let sealed_entries = self.sealer.sync_recover(verify_full).await?;
+        let chunk_store = Arc::clone(&self.chunk_store);
+        let lease_store = Arc::clone(&self.lease_store);
+
+        let (chunk_report, leases_with_owners) = tokio::task::spawn_blocking(move || {
+            let report = chunk_store.recover_on_startup()?;
+            let leases = lease_store.load_with_owners()?;
+            Ok::<_, CacheDaemonError>((report, leases))
+        })
+        .await
+        .map_err(|err| CacheDaemonError::Io {
+            operation: "join startup recovery task",
+            source: std::io::Error::other(err.to_string()),
+        })??;
+        let chunks = chunk_report.chunks;
+        let quarantined = chunk_report.quarantined;
+
+        let block_size = self.config.block_size;
+        let mut st = self.lock_state()?;
+        *st = DaemonState::new(self.config.limit_bytes);
+
+        let mut next_lease = 1u64;
+        for (lease, owner_uid) in leases_with_owners {
+            next_lease = next_lease.max(lease.id.saturating_add(1));
+            if let Some(uid) = owner_uid {
+                st.lease_owners.insert(lease.id, uid);
+            }
+            st.leases.push(lease);
+        }
+        st.next_lease = next_lease;
+
+        let mut next_q = 0u64;
+        for (qid, key, size) in quarantined {
+            let charge = block_aligned(block_size, size);
+            next_q = next_q.max(qid.saturating_add(1));
+            st.quarantined.push(Quarantined {
+                id: qid,
+                key,
+                size: charge,
+            });
+        }
+        st.next_quarantine = next_q;
+
+        for (id, size) in chunks {
+            let charge = block_aligned(block_size, size);
+            st.entries.insert(
+                id,
+                ResidentEntry {
+                    kind: ResidentKind::Chunk,
+                    size: charge,
+                    pending: false,
+                },
+            );
+            st.queues.insert_in_place(id, charge);
+        }
+
+        for entry in sealed_entries {
+            let charge = entry
+                .allocated_bytes
+                .max(block_aligned(block_size, entry.size));
+            st.entries.insert(
+                entry.id,
+                ResidentEntry {
+                    kind: ResidentKind::Sealed,
+                    size: charge,
+                    pending: false,
+                },
+            );
+            st.sealed_meta.insert(
+                entry.id,
+                SealedInfo {
+                    file_id: entry.id,
+                    size: entry.size,
+                    allocated_bytes: entry.allocated_bytes,
+                    verity_sha256: None,
+                },
+            );
+            st.queues.insert_in_place(entry.id, charge);
+        }
+
+        st.recompute_ledger();
+        Ok(())
+    }
+
+    /// Returns a point-in-time snapshot of ledger, draining, handle, and
+    /// quarantine statistics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::Io`] if internal state lock is poisoned.
+    pub fn snapshot_stats(&self) -> Result<CacheStats, CacheDaemonError> {
+        let st = self.lock_state()?;
+        Ok(CacheStats {
+            resident: st.ledger.resident,
+            reserved: st.ledger.reserved,
+            pending: st.ledger.pending,
+            draining: st.draining_bytes(),
+            open_handles: st.handles.len(),
+            quarantined_count: st.quarantined.len(),
+        })
+    }
+
+    /// Acquires a durable lease pinning `keys` for `ttl_secs`, serializing
+    /// persistence to `state/leases` and rolling back in-memory state if
+    /// persistence fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::InvalidArgument`] if `ttl_secs == 0`,
+    /// exceeds [`MAX_LEASE_TTL_SECS`], `keys.len() > MAX_LEASE_KEYS`, or the
+    /// active lease limit [`MAX_ACTIVE_LEASES`] is reached, or
+    /// [`CacheDaemonError`] if durable persistence fails.
+    pub async fn acquire_lease(
+        &self,
+        keys: Vec<Digest>,
+        ttl_secs: u64,
+    ) -> Result<(u64, u64), CacheDaemonError> {
+        self.acquire_lease_for_uid(keys, ttl_secs, None).await
+    }
+
+    /// Acquires a durable lease owned by `owner_uid` (from `SO_PEERCRED`),
+    /// enforcing [`MAX_LEASE_TTL_SECS`], [`MAX_LEASE_KEYS`], and
+    /// [`MAX_ACTIVE_LEASES`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::InvalidArgument`] if limits are violated or
+    /// a requested key is pending deletion, or [`CacheDaemonError`] if durable
+    /// persistence fails.
+    pub async fn acquire_lease_for_uid(
+        &self,
+        keys: Vec<Digest>,
+        ttl_secs: u64,
+        owner_uid: Option<u32>,
+    ) -> Result<(u64, u64), CacheDaemonError> {
+        if ttl_secs == 0 || ttl_secs > MAX_LEASE_TTL_SECS {
+            return Err(CacheDaemonError::InvalidArgument {
+                detail: format!("lease ttl_secs must be in 1..={MAX_LEASE_TTL_SECS}"),
+            });
+        }
+        if keys.len() > MAX_LEASE_KEYS {
+            return Err(CacheDaemonError::InvalidArgument {
+                detail: format!(
+                    "lease key count {} exceeds maximum {MAX_LEASE_KEYS}",
+                    keys.len()
+                ),
+            });
+        }
+
+        let _persist_guard = self.lease_persist_lock.lock().await;
+        let now = self.clock.now_secs();
+        let expiry = now.saturating_add(ttl_secs);
+
+        let (lease_id, snapshot) = {
+            let mut st = self.lock_state()?;
+            // Drop expired non-pinning leases opportunistically before checking capacity.
+            st.prune_expired_leases(now);
+            if st.leases.len() >= MAX_ACTIVE_LEASES {
+                return Err(CacheDaemonError::InvalidArgument {
+                    detail: format!("active lease limit ({MAX_ACTIVE_LEASES}) reached"),
+                });
+            }
+            // Refuse leasing keys that are already in the pending delete phase.
+            for key in &keys {
+                if let Some(entry) = st.entries.get(key)
+                    && entry.pending
+                {
+                    return Err(CacheDaemonError::InvalidArgument {
+                        detail: format!("key {key} is currently pending deletion"),
+                    });
+                }
+            }
+            let id = st.next_lease;
+            st.next_lease = id.saturating_add(1);
+            st.leases.insert(
+                0,
+                Lease {
+                    id,
+                    keys,
+                    expiry,
+                    released: false,
+                },
+            );
+            if let Some(uid) = owner_uid {
+                st.lease_owners.insert(id, uid);
+            }
+            (id, st.leases_with_owners_snapshot())
+        };
+
+        if let Err(err) = self.persist_leases(snapshot).await {
+            if let Ok(mut st) = self.lock_state() {
+                st.leases.retain(|l| l.id != lease_id);
+                st.lease_owners.remove(&lease_id);
+            }
+            return Err(err);
+        }
+        Ok((lease_id, expiry))
+    }
+
+    /// Releases a live lease into its grace period, serializing persistence to
+    /// `state/leases` and rolling back in-memory state on persistence failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::NotFound`] if no live lease has `lease_id`.
+    pub async fn release_lease(&self, lease_id: u64) -> Result<(), CacheDaemonError> {
+        self.release_lease_for_uid(lease_id, None).await
+    }
+
+    /// Releases a live lease owned by `peer_uid` (or root UID `0`) into its
+    /// grace period.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::LeaseRequired`] if `peer_uid` does not own
+    /// the lease, or [`CacheDaemonError::NotFound`] if no live lease has
+    /// `lease_id`.
+    pub async fn release_lease_for_uid(
+        &self,
+        lease_id: u64,
+        peer_uid: Option<u32>,
+    ) -> Result<(), CacheDaemonError> {
+        let _persist_guard = self.lease_persist_lock.lock().await;
+        let now = self.clock.now_secs();
+        let grace_expiry = now.saturating_add(self.config.grace_secs);
+
+        let (prev_state, snapshot) = {
+            let mut st = self.lock_state()?;
+            let live_exists = st.leases.iter().any(|l| l.id == lease_id && l.live(now));
+            if !live_exists {
+                return Err(CacheDaemonError::NotFound {
+                    detail: format!("live lease {lease_id}"),
+                });
+            }
+            if !st.lease_authorized_for_uid(lease_id, peer_uid) {
+                return Err(CacheDaemonError::LeaseRequired);
+            }
+
+            let mut prev: Option<(bool, u64)> = None;
+            for lease in &mut st.leases {
+                if lease.id == lease_id && lease.live(now) {
+                    prev = Some((lease.released, lease.expiry));
+                    lease.released = true;
+                    lease.expiry = grace_expiry;
+                }
+            }
+            let Some(prev_state) = prev else {
+                return Err(CacheDaemonError::NotFound {
+                    detail: format!("live lease {lease_id}"),
+                });
+            };
+            (prev_state, st.leases_with_owners_snapshot())
+        };
+
+        if let Err(err) = self.persist_leases(snapshot).await {
+            if let Ok(mut st) = self.lock_state() {
+                for lease in &mut st.leases {
+                    if lease.id == lease_id {
+                        lease.released = prev_state.0;
+                        lease.expiry = prev_state.1;
+                    }
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Opens a read-only descriptor for an already-sealed `file_id` under
+    /// `lease_id`, records handle ownership under `conn_id`, and returns
+    /// `(handle_id, fd)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::LeaseRequired`] if `lease_id` is not live or
+    /// does not cover `file_id`, [`CacheDaemonError::NotFound`] if the sealed
+    /// file is absent, or [`CacheDaemonError::Io`] on open failure.
+    pub async fn open_sealed(
+        &self,
+        conn_id: u64,
+        lease_id: u64,
+        file_id: Digest,
+    ) -> Result<(u64, OwnedFd), CacheDaemonError> {
+        self.open_sealed_or_assemble_for_uid(conn_id, lease_id, file_id, None, None)
+            .await
+    }
+
+    /// Opens a read-only descriptor for sealed `file_id` under `lease_id`,
+    /// optionally assembling and sealing from `content_ref` on a cache miss
+    /// before opening the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::LeaseRequired`] if `lease_id` is not live or
+    /// does not cover `file_id`, [`CacheDaemonError::NotFound`] if absent and
+    /// no `content_ref` was provided (or upstream missed), or
+    /// [`CacheDaemonError`] if assembly, sealing, or opening fails.
+    pub async fn open_sealed_or_assemble(
+        &self,
+        conn_id: u64,
+        lease_id: u64,
+        file_id: Digest,
+        content_ref: Option<(ContentRef, u64)>,
+    ) -> Result<(u64, OwnedFd), CacheDaemonError> {
+        self.open_sealed_or_assemble_for_uid(conn_id, lease_id, file_id, content_ref, None)
+            .await
+    }
+
+    /// Opens a read-only descriptor for sealed `file_id` under `lease_id`,
+    /// verifying that `peer_uid` owns `lease_id` (or is root UID `0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::LeaseRequired`] if `lease_id` is not live,
+    /// not owned by `peer_uid`, or does not cover `file_id`, or
+    /// [`CacheDaemonError`] on assembly, sealing, or open failure.
+    pub async fn open_sealed_or_assemble_for_uid(
+        &self,
+        conn_id: u64,
+        lease_id: u64,
+        file_id: Digest,
+        content_ref: Option<(ContentRef, u64)>,
+        peer_uid: Option<u32>,
+    ) -> Result<(u64, OwnedFd), CacheDaemonError> {
+        let now = self.clock.now_secs();
+        {
+            let st = self.lock_state()?;
+            if !st.has_live_lease_for_uid(now, lease_id, &file_id, peer_uid) {
+                return Err(CacheDaemonError::LeaseRequired);
+            }
+            if let Some(entry) = st.entries.get(&file_id)
+                && entry.pending
+            {
+                return Err(CacheDaemonError::NotFound {
+                    detail: format!("sealed file {file_id} is pending deletion"),
+                });
+            }
+        }
+
+        let (fd, inode, opened_charge) = match self.open_sealed_fd_blocking(file_id).await {
+            Ok(opened) => opened,
+            Err(CacheDaemonError::NotFound { .. }) if content_ref.is_some() => {
+                let Some((cref, expected_size)) = content_ref else {
+                    return Err(CacheDaemonError::NotFound {
+                        detail: format!("sealed file {file_id}"),
+                    });
+                };
+                self.seal_from_content_ref_with_size(cref, file_id, Some(expected_size))
+                    .await?;
+                self.open_sealed_fd_blocking(file_id).await?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let handle_id = {
+            let mut st = self.lock_state()?;
+            let hid = st.next_handle;
+            st.next_handle = hid.saturating_add(1);
+            st.handles.insert(
+                hid,
+                OpenHandle {
+                    conn_id,
+                    file_id,
+                    inode,
+                },
+            );
+            st.conn_handles.entry(conn_id).or_default().insert(hid);
+
+            // If eviction removed the sealed entry while openat was in flight,
+            // account for this open unlinked inode in `draining` immediately.
+            let resident = st
+                .entries
+                .get(&file_id)
+                .is_some_and(|e| e.kind == ResidentKind::Sealed && !e.pending);
+            if resident {
+                st.queues.access_in_place(&file_id);
+            } else {
+                st.draining.entry(inode).or_insert(opened_charge);
+            }
+            hid
+        };
+
+        Ok((handle_id, fd))
+    }
+
+    async fn open_sealed_fd_blocking(
+        &self,
+        file_id: Digest,
+    ) -> Result<(OwnedFd, u64, u64), CacheDaemonError> {
+        let sealed_dir = Arc::clone(&self.sealed_dir_fd);
+        let block_size = self.config.block_size;
+        tokio::task::spawn_blocking(move || {
+            let hex_id = hex_encode(file_id.as_bytes());
+            let rel_path = format!("{}/{hex_id}", &hex_id[..2]);
+            let fd = openat(
+                sealed_dir.as_fd(),
+                &rel_path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|errno| {
+                if errno == rustix::io::Errno::NOENT {
+                    CacheDaemonError::NotFound {
+                        detail: format!("sealed file {file_id}"),
+                    }
+                } else {
+                    CacheDaemonError::Io {
+                        operation: "open sealed file read-only",
+                        source: errno.into(),
+                    }
+                }
+            })?;
+            let st_meta = fstat(&fd).map_err(|errno| CacheDaemonError::Io {
+                operation: "fstat opened sealed file",
+                source: errno.into(),
+            })?;
+            let inode = st_meta.st_ino;
+            let blocks = u64::try_from(st_meta.st_blocks).unwrap_or(0);
+            let logical = u64::try_from(st_meta.st_size).unwrap_or(0);
+            let charge = blocks
+                .saturating_mul(512)
+                .max(block_aligned(block_size, logical));
+            Ok((fd, inode, charge))
+        })
+        .await
+        .map_err(|err| CacheDaemonError::Io {
+            operation: "join open_sealed task",
+            source: std::io::Error::other(err.to_string()),
+        })?
+    }
+
+    /// Closes one handle tracked for `conn_id`, releasing any draining quota
+    /// charge whose last referencing handle just closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::NotFound`] if `handle_id` does not belong to
+    /// `conn_id`.
+    pub fn close_handle(&self, conn_id: u64, handle_id: u64) -> Result<(), CacheDaemonError> {
+        let mut st = self.lock_state()?;
+        let Some(handle) = st.handles.get(&handle_id) else {
+            return Err(CacheDaemonError::NotFound {
+                detail: format!("open handle {handle_id}"),
+            });
+        };
+        if handle.conn_id != conn_id {
+            return Err(CacheDaemonError::NotFound {
+                detail: format!("open handle {handle_id} for connection {conn_id}"),
+            });
+        }
+        let removed = st.handles.remove(&handle_id);
+        if let Some(set) = st.conn_handles.get_mut(&conn_id) {
+            set.remove(&handle_id);
+            if set.is_empty() {
+                st.conn_handles.remove(&conn_id);
+            }
+        }
+        if let Some(h) = removed {
+            let still_open = st.handles.values().any(|other| other.inode == h.inode);
+            if !still_open {
+                st.draining.remove(&h.inode);
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes every open handle associated with `conn_id` (invoked
+    /// unconditionally when a reader's Unix-socket connection hits EOF or
+    /// disconnects).
+    pub fn close_connection(&self, conn_id: u64) {
+        let Ok(mut st) = self.lock_state() else {
+            return;
+        };
+        let Some(handle_ids) = st.conn_handles.remove(&conn_id) else {
+            return;
+        };
+        let mut affected_inodes = BTreeSet::new();
+        for hid in handle_ids {
+            if let Some(h) = st.handles.remove(&hid) {
+                affected_inodes.insert(h.inode);
+            }
+        }
+        for ino in affected_inodes {
+            let still_open = st.handles.values().any(|other| other.inode == ino);
+            if !still_open {
+                st.draining.remove(&ino);
+            }
+        }
+    }
+
+    /// Reads a verified byte range `[offset, offset + len)` from `content_ref`
+    /// under `lease_id`.
+    ///
+    /// Rejects requests exceeding [`MAX_READ_RANGE_LEN`] (512 KiB).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::InvalidArgument`] if `len > MAX_READ_RANGE_LEN`,
+    /// [`CacheDaemonError::LeaseRequired`] if `lease_id` does not cover
+    /// the referenced object, [`CacheDaemonError::NotFound`] on upstream miss,
+    /// or [`CacheDaemonError::IntegrityFailed`] on verification failure.
+    pub async fn read_range(
+        &self,
+        lease_id: u64,
+        content_ref: ContentRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, CacheDaemonError> {
+        self.read_range_for_uid(lease_id, content_ref, offset, len, None)
+            .await
+    }
+
+    /// Reads a verified byte range `[offset, offset + len)` from `content_ref`
+    /// under `lease_id`, verifying that `peer_uid` owns `lease_id` (or is root
+    /// UID `0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::InvalidArgument`] if `len > MAX_READ_RANGE_LEN`,
+    /// [`CacheDaemonError::LeaseRequired`] if `lease_id` is not live, not owned
+    /// by `peer_uid`, or does not cover `content_ref`, or [`CacheDaemonError`]
+    /// on upstream miss or verification failure.
+    pub async fn read_range_for_uid(
+        &self,
+        lease_id: u64,
+        content_ref: ContentRef,
+        offset: u64,
+        len: u64,
+        peer_uid: Option<u32>,
+    ) -> Result<Vec<u8>, CacheDaemonError> {
+        if len > MAX_READ_RANGE_LEN {
+            return Err(CacheDaemonError::InvalidArgument {
+                detail: format!(
+                    "read_range length {len} exceeds maximum {MAX_READ_RANGE_LEN} bytes"
+                ),
+            });
+        }
+        let ref_digest = match content_ref {
+            ContentRef::Inline(id) | ContentRef::Chunked(id) => id,
+        };
+        let now = self.clock.now_secs();
+        {
+            let st = self.lock_state()?;
+            if !st.has_live_lease_for_uid(now, lease_id, &ref_digest, peer_uid) {
+                return Err(CacheDaemonError::LeaseRequired);
+            }
+        }
+
+        match content_ref {
+            ContentRef::Inline(id) => {
+                let bytes = self.fetch_or_load_object(Kind::Chunk, id).await?;
+                let start = usize::try_from(offset)
+                    .unwrap_or(bytes.len())
+                    .min(bytes.len());
+                let avail = bytes.len() - start;
+                let take = usize::try_from(len).unwrap_or(avail).min(avail);
+                Ok(bytes[start..start + take].to_vec())
+            }
+            ContentRef::Chunked(manifest_id) => {
+                let manifest_bytes = self
+                    .fetch_or_load_object(Kind::Manifest, manifest_id)
+                    .await?;
+                let manifest = decode_manifest(&manifest_bytes).map_err(|err| {
+                    CacheDaemonError::IntegrityFailed {
+                        detail: format!("invalid manifest {manifest_id}: {err}"),
+                    }
+                })?;
+                if !manifest.shaped(&ChunkerProfile::production()) {
+                    return Err(CacheDaemonError::IntegrityFailed {
+                        detail: format!("manifest {manifest_id} failed shape check"),
+                    });
+                }
+
+                let mut rem_offset = offset;
+                let mut rem_len = len;
+                let mut out = Vec::new();
+                for (chunk_id, chunk_len) in &manifest.chunks {
+                    if rem_len == 0 {
+                        break;
+                    }
+                    if *chunk_len <= rem_offset {
+                        rem_offset -= *chunk_len;
+                        continue;
+                    }
+                    let chunk = self.fetch_or_load_object(Kind::Chunk, *chunk_id).await?;
+                    if chunk.len() as u64 != *chunk_len {
+                        return Err(CacheDaemonError::IntegrityFailed {
+                            detail: format!("chunk {chunk_id} length mismatch"),
+                        });
+                    }
+                    let start = usize::try_from(rem_offset)
+                        .unwrap_or(chunk.len())
+                        .min(chunk.len());
+                    let avail = chunk.len() - start;
+                    let take = usize::try_from(rem_len).unwrap_or(avail).min(avail);
+                    out.extend_from_slice(&chunk[start..start + take]);
+                    rem_len -= take as u64;
+                    rem_offset = 0;
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Reassembles `content_ref` from verified chunks by streaming directly to
+    /// an unlinked staging descriptor and seals it through `terrane-seal` using
+    /// single-flight coalescing per `expected_file_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError`] if chunk fetching, manifest shape
+    /// validation, quota reservation, eviction, or `terrane-seal` fails.
+    pub async fn seal_from_content_ref(
+        &self,
+        content_ref: ContentRef,
+        expected_file_id: Digest,
+    ) -> Result<SealedInfo, CacheDaemonError> {
+        self.seal_from_content_ref_with_size(content_ref, expected_file_id, None)
+            .await
+    }
+
+    /// Reassembles `content_ref` with an optional `expected_size` verification
+    /// and seals it through `terrane-seal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError`] on size/manifest mismatch, quota
+    /// exhaustion, upstream miss, or sealer error.
+    pub async fn seal_from_content_ref_with_size(
+        &self,
+        content_ref: ContentRef,
+        expected_file_id: Digest,
+        expected_size: Option<u64>,
+    ) -> Result<SealedInfo, CacheDaemonError> {
+        {
+            let st = self.lock_state()?;
+            if let Some(entry) = st.entries.get(&expected_file_id) {
+                if entry.pending {
+                    return Err(CacheDaemonError::InvalidArgument {
+                        detail: format!("sealed file {expected_file_id} is pending deletion"),
+                    });
+                }
+                if let Some(info) = st.sealed_meta.get(&expected_file_id).copied() {
+                    return Ok(info);
+                }
+            }
+        }
+
+        self.seal_flight
+            .run(
+                expected_file_id,
+                || async move {
+                    self.seal_from_content_ref_inner(content_ref, expected_file_id, expected_size)
+                        .await
+                        .map_err(Arc::new)
+                },
+                || {
+                    Arc::new(CacheDaemonError::Io {
+                        operation: "seal single-flight",
+                        source: std::io::Error::other("seal single-flight lock poisoned"),
+                    })
+                },
+            )
+            .await
+            .map_err(CacheDaemonError::Shared)
+    }
+
+    async fn seal_from_content_ref_inner(
+        &self,
+        content_ref: ContentRef,
+        expected_file_id: Digest,
+        expected_size: Option<u64>,
+    ) -> Result<SealedInfo, CacheDaemonError> {
+        // Resolve the chunk plan and logical length BEFORE reserving quota and
+        // streaming chunks to disk so multi-GB files are never buffered in RAM.
+        enum SealPlan {
+            Inline {
+                chunk_id: Digest,
+                bytes: Vec<u8>,
+            },
+            Chunked {
+                chunks: Vec<(Digest, u64)>,
+                logical_len: u64,
+            },
+        }
+
+        let (plan, logical_len) = match content_ref {
+            ContentRef::Inline(chunk_id) => {
+                let bytes = self.fetch_or_load_object(Kind::Chunk, chunk_id).await?;
+                let len = bytes.len() as u64;
+                if let Some(exp) = expected_size
+                    && len != exp
+                {
+                    return Err(CacheDaemonError::IntegrityFailed {
+                        detail: format!(
+                            "inline chunk {chunk_id} length {len} did not match expected {exp}"
+                        ),
+                    });
+                }
+                (SealPlan::Inline { chunk_id, bytes }, len)
+            }
+            ContentRef::Chunked(manifest_id) => {
+                let manifest_bytes = self
+                    .fetch_or_load_object(Kind::Manifest, manifest_id)
+                    .await?;
+                let manifest = decode_manifest(&manifest_bytes).map_err(|err| {
+                    CacheDaemonError::IntegrityFailed {
+                        detail: format!("invalid manifest {manifest_id}: {err}"),
+                    }
+                })?;
+                if !manifest.shaped(&ChunkerProfile::production()) {
+                    return Err(CacheDaemonError::IntegrityFailed {
+                        detail: format!("manifest {manifest_id} failed shape check"),
+                    });
+                }
+                if let Some(exp) = expected_size
+                    && manifest.size != exp
+                {
+                    return Err(CacheDaemonError::IntegrityFailed {
+                        detail: format!(
+                            "manifest {manifest_id} size {} did not match expected {exp}",
+                            manifest.size
+                        ),
+                    });
+                }
+                let len = manifest.size;
+                (
+                    SealPlan::Chunked {
+                        chunks: manifest.chunks,
+                        logical_len: len,
+                    },
+                    len,
+                )
+            }
+        };
+
+        // Reserve the full peak sealing footprint: the unlinked staging fd in
+        // state/ plus the sealed file + fs-verity tree in staging/ -> sealed/.
+        // Never clamp against limit_bytes: reject oversized files with QuotaExceeded.
+        let sealed_charge = sealed_disk_charge(self.config.block_size, logical_len);
+        let staging_charge = block_aligned(self.config.block_size, logical_len);
+        let reserve_amount = sealed_charge.saturating_add(staging_charge);
+        if sealed_charge > self.config.limit_bytes || reserve_amount > self.config.limit_bytes {
+            return Err(CacheDaemonError::QuotaExceeded {
+                needed: reserve_amount,
+            });
+        }
+
+        let res_id = self.reserve_with_eviction(reserve_amount).await?;
+
+        let stream_res: Result<(OwnedFd, Vec<Digest>), CacheDaemonError> = async {
+            let mut file = self.create_empty_anonymous_staging_file().await?;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(FILE_DOMAIN.as_bytes());
+            hasher.update(&[0x00]);
+            let mut written_total = 0u64;
+            let mut covered_chunks = Vec::new();
+
+            match plan {
+                SealPlan::Inline { chunk_id, bytes } => {
+                    hasher.update(&bytes);
+                    written_total = bytes.len() as u64;
+                    file = write_staging_chunk(file, bytes).await?;
+                    covered_chunks.push(chunk_id);
+                }
+                SealPlan::Chunked {
+                    chunks,
+                    logical_len: expected_total,
+                } => {
+                    covered_chunks.reserve(chunks.len());
+                    for (chunk_id, chunk_len) in chunks {
+                        let chunk = self.fetch_or_load_object(Kind::Chunk, chunk_id).await?;
+                        if chunk.len() as u64 != chunk_len {
+                            return Err(CacheDaemonError::IntegrityFailed {
+                                detail: format!("chunk {chunk_id} length mismatch"),
+                            });
+                        }
+                        hasher.update(&chunk);
+                        written_total = written_total.saturating_add(chunk_len);
+                        file = write_staging_chunk(file, chunk).await?;
+                        covered_chunks.push(chunk_id);
+                    }
+                    if written_total != expected_total {
+                        return Err(CacheDaemonError::IntegrityFailed {
+                            detail: format!(
+                                "streamed byte count {written_total} != manifest size {expected_total}"
+                            ),
+                        });
+                    }
+                }
+            }
+
+            if written_total != logical_len {
+                return Err(CacheDaemonError::IntegrityFailed {
+                    detail: format!(
+                        "streamed byte count {written_total} != logical length {logical_len}"
+                    ),
+                });
+            }
+
+            let computed_id = Digest::new(*hasher.finalize().as_bytes());
+            if computed_id != expected_file_id {
+                return Err(CacheDaemonError::IntegrityFailed {
+                    detail: "reassembled file_id did not match expected_file_id".to_owned(),
+                });
+            }
+
+            let fd = rewind_staging_file(file).await?;
+            Ok((fd, covered_chunks))
+        }
+        .await;
+
+        let (fd, covered_chunks) = match stream_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.cancel_reservation(res_id);
+                return Err(err);
+            }
+        };
+
+        let sealed_res = self.sealer.seal(fd, expected_file_id, logical_len).await;
+        match sealed_res {
+            Ok(outcome) => {
+                let charge = outcome
+                    .allocated_bytes
+                    .max(block_aligned(self.config.block_size, logical_len));
+                let info = SealedInfo {
+                    file_id: expected_file_id,
+                    size: logical_len,
+                    allocated_bytes: outcome.allocated_bytes,
+                    verity_sha256: Some(outcome.verity_sha256),
+                };
+                let mut st = self.lock_state()?;
+                st.reservations.remove(&res_id);
+                if let std::collections::btree_map::Entry::Vacant(slot) =
+                    st.entries.entry(expected_file_id)
+                {
+                    slot.insert(ResidentEntry {
+                        kind: ResidentKind::Sealed,
+                        size: charge,
+                        pending: false,
+                    });
+                    st.queues.insert_in_place(expected_file_id, charge);
+                }
+                st.sealed_meta.insert(expected_file_id, info);
+                st.covered_by.insert(expected_file_id, covered_chunks);
+                st.recompute_ledger();
+                Ok(info)
+            }
+            Err(err) => {
+                self.cancel_reservation(res_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Measures the kernel SHA-256 fs-verity digest of sealed `file_id` via
+    /// `FS_IOC_MEASURE_VERITY` synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::NotFound`] if the sealed file does not exist,
+    /// or [`CacheDaemonError::FsVerity`] if the ioctl fails.
+    pub fn measure_verity(&self, file_id: Digest) -> Result<[u8; 32], CacheDaemonError> {
+        measure_verity_in_dir(self.sealed_dir_fd.as_fd(), file_id)
+    }
+
+    /// Measures the kernel SHA-256 fs-verity digest of sealed `file_id` on
+    /// Tokio's blocking pool so async worker threads are never stalled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::NotFound`] if the sealed file does not exist,
+    /// or [`CacheDaemonError::FsVerity`] if the ioctl fails.
+    pub async fn measure_verity_async(
+        &self,
+        file_id: Digest,
+    ) -> Result<[u8; 32], CacheDaemonError> {
+        let sealed_dir = Arc::clone(&self.sealed_dir_fd);
+        tokio::task::spawn_blocking(move || measure_verity_in_dir(sealed_dir.as_fd(), file_id))
+            .await
+            .map_err(|err| CacheDaemonError::Io {
+                operation: "join measure_verity task",
+                source: std::io::Error::other(err.to_string()),
+            })?
+    }
+
+    /// Purges a quarantined object from `quarantine/` on disk and releases its
+    /// quota charge from `ledger.resident` only after the unlink commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::NotFound`] if `quarantine_id` does not
+    /// exist, or [`CacheDaemonError::Io`] if unlinking fails.
+    pub async fn purge_quarantined(&self, quarantine_id: u64) -> Result<(), CacheDaemonError> {
+        let key = {
+            let st = self.lock_state()?;
+            st.quarantined
+                .iter()
+                .find(|q| q.id == quarantine_id)
+                .map(|q| q.key)
+                .ok_or_else(|| CacheDaemonError::NotFound {
+                    detail: format!("quarantined object {quarantine_id}"),
+                })?
+        };
+
+        let store = Arc::clone(&self.chunk_store);
+        tokio::task::spawn_blocking(move || store.purge_quarantined(key, quarantine_id))
+            .await
+            .map_err(|err| CacheDaemonError::Io {
+                operation: "join purge_quarantined task",
+                source: std::io::Error::other(err.to_string()),
+            })??;
+
+        let mut st = self.lock_state()?;
+        st.quarantined.retain(|q| q.id != quarantine_id);
+        st.recompute_ledger();
+        Ok(())
+    }
+
+    /// Fetches `id` from local `chunks/` (re-verifying and quarantining on
+    /// corruption) or falls through to upstream via single-flight coalescing.
+    ///
+    /// Corruption quarantine and re-fetch are serialized inside `chunk_flight`
+    /// with `(st_dev, st_ino)` identity verification so concurrent readers
+    /// hitting a rotted chunk can never quarantine a freshly re-admitted valid
+    /// chunk or record phantom quarantine ledger entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError`] if upstream misses, returns corrupt bytes,
+    /// or quota cannot accommodate the fetched chunk.
+    pub async fn fetch_or_load_object(
+        &self,
+        kind: Kind,
+        id: Digest,
+    ) -> Result<Vec<u8>, CacheDaemonError> {
+        // Lock-free fast path for verified on-disk cache hits.
+        let chunk_store = Arc::clone(&self.chunk_store);
+        let outcome = tokio::task::spawn_blocking(move || chunk_store.get_verified(kind, id))
+            .await
+            .map_err(|err| CacheDaemonError::Io {
+                operation: "join chunk read task",
+                source: std::io::Error::other(err.to_string()),
+            })??;
+
+        if let ChunkReadOutcome::Hit(bytes) = outcome {
+            if let Ok(mut st) = self.lock_state() {
+                st.queues.access_in_place(&id);
+            }
+            return Ok(bytes);
+        }
+
+        // Single-flight miss/corruption recovery + verified admission preserving
+        // typed errors across all coalesced waiters.
+        self.chunk_flight
+            .run(
+                id,
+                || async move {
+                    self.recover_or_fetch_chunk(kind, id)
+                        .await
+                        .map_err(Arc::new)
+                },
+                || {
+                    Arc::new(CacheDaemonError::Io {
+                        operation: "chunk single-flight",
+                        source: std::io::Error::other("chunk single-flight lock poisoned"),
+                    })
+                },
+            )
+            .await
+            .map_err(CacheDaemonError::Shared)
+    }
+
+    async fn recover_or_fetch_chunk(
+        &self,
+        kind: Kind,
+        id: Digest,
+    ) -> Result<Vec<u8>, CacheDaemonError> {
+        let chunk_store = Arc::clone(&self.chunk_store);
+        let outcome = tokio::task::spawn_blocking(move || chunk_store.get_verified(kind, id))
+            .await
+            .map_err(|err| CacheDaemonError::Io {
+                operation: "join serialized chunk verify task",
+                source: std::io::Error::other(err.to_string()),
+            })??;
+
+        match outcome {
+            ChunkReadOutcome::Hit(bytes) => {
+                if let Ok(mut st) = self.lock_state() {
+                    st.queues.access_in_place(&id);
+                }
+                return Ok(bytes);
+            }
+            ChunkReadOutcome::Corrupted { size, dev, ino } => {
+                let qid = {
+                    let mut st = self.lock_state()?;
+                    let qid = st.next_quarantine;
+                    st.next_quarantine = qid.saturating_add(1);
+                    qid
+                };
+                let chunk_store = Arc::clone(&self.chunk_store);
+                let moved = tokio::task::spawn_blocking(move || {
+                    chunk_store.quarantine_if_same_inode(id, qid, dev, ino)
+                })
+                .await
+                .map_err(|err| CacheDaemonError::Io {
+                    operation: "join quarantine task",
+                    source: std::io::Error::other(err.to_string()),
+                })??;
+
+                if moved {
+                    // Quarantine committed on disk: keep ledger.resident charged,
+                    // free the active key slot so immediate re-fetch & re-admit can proceed.
+                    let charge = block_aligned(self.config.block_size, size);
+                    let mut st = self.lock_state()?;
+                    st.entries.remove(&id);
+                    st.queues.forget_in_place(&id);
+                    st.quarantined.push(Quarantined {
+                        id: qid,
+                        key: id,
+                        size: charge,
+                    });
+                    st.recompute_ledger();
+                } else {
+                    // File was already removed or replaced by a different inode;
+                    // re-verify before re-fetching and never leak a phantom ledger charge.
+                    let chunk_store = Arc::clone(&self.chunk_store);
+                    if let ChunkReadOutcome::Hit(bytes) =
+                        tokio::task::spawn_blocking(move || chunk_store.get_verified(kind, id))
+                            .await
+                            .map_err(|err| CacheDaemonError::Io {
+                                operation: "join post-quarantine recheck task",
+                                source: std::io::Error::other(err.to_string()),
+                            })??
+                    {
+                        if let Ok(mut st) = self.lock_state() {
+                            st.queues.access_in_place(&id);
+                        }
+                        return Ok(bytes);
+                    }
+                }
+            }
+            ChunkReadOutcome::Miss => {}
+        }
+
+        self.fetch_and_admit_chunk(kind, id).await
+    }
+
+    async fn fetch_and_admit_chunk(
+        &self,
+        kind: Kind,
+        id: Digest,
+    ) -> Result<Vec<u8>, CacheDaemonError> {
+        let Some(bytes) = self.upstream.fetch_blob(kind, &id).await? else {
+            return Err(CacheDaemonError::NotFound {
+                detail: format!("{kind:?} object {id}"),
+            });
+        };
+        if object_id(kind, &bytes) != id {
+            return Err(CacheDaemonError::IntegrityFailed {
+                detail: format!("upstream returned mismatched bytes for {kind:?} {id}"),
+            });
+        }
+        let body = bytes.to_vec();
+        let charge = block_aligned(self.config.block_size, body.len() as u64);
+        if charge > self.config.limit_bytes {
+            return Err(CacheDaemonError::QuotaExceeded { needed: charge });
+        }
+
+        // Avoid colliding with an in-flight two-phase deletion of the same key:
+        // return the verified bytes directly without racing on-disk renameat.
+        {
+            let st = self.lock_state()?;
+            if st.entries.get(&id).is_some_and(|e| e.pending) {
+                return Ok(body);
+            }
+        }
+
+        let res_id = self.reserve_with_eviction(charge).await?;
+
+        let chunk_store = Arc::clone(&self.chunk_store);
+        let body_for_disk = body.clone();
+        let write_res =
+            tokio::task::spawn_blocking(move || chunk_store.put_verified(kind, id, &body_for_disk))
+                .await
+                .map_err(|err| CacheDaemonError::Io {
+                    operation: "join chunk write task",
+                    source: std::io::Error::other(err.to_string()),
+                })?;
+
+        match write_res {
+            Ok(written_size) => {
+                let actual_charge = block_aligned(self.config.block_size, written_size);
+                let mut st = self.lock_state()?;
+                st.reservations.remove(&res_id);
+                if let std::collections::btree_map::Entry::Vacant(slot) = st.entries.entry(id) {
+                    slot.insert(ResidentEntry {
+                        kind: ResidentKind::Chunk,
+                        size: actual_charge,
+                        pending: false,
+                    });
+                    st.queues.insert_in_place(id, actual_charge);
+                }
+                st.recompute_ledger();
+                Ok(body)
+            }
+            Err(err) => {
+                self.cancel_reservation(res_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Reserves `amount` bytes, running bounded transactional S3-FIFO eviction
+    /// (preferring covered chunks and skipping lease-pinned & open-handle
+    /// entries) when needed.
+    ///
+    /// Never swallows `ChunkStore` or `SealerClient` deletion errors: entries
+    /// are removed from `st.entries` ONLY after both phases of deletion commit
+    /// on disk.
+    async fn reserve_with_eviction(&self, amount: u64) -> Result<u64, CacheDaemonError> {
+        if amount > self.config.limit_bytes {
+            return Err(CacheDaemonError::QuotaExceeded { needed: amount });
+        }
+        let now = self.clock.now_secs();
+
+        // Plan eviction & mark victims pending under the lock without holding lock across I/O.
+        let victims_to_delete: Vec<(Digest, ResidentKind, u64)> = {
+            let mut st = self.lock_state()?;
+            let need = st
+                .total_charge()
+                .saturating_add(amount)
+                .saturating_sub(self.config.limit_bytes);
+
+            if need == 0 {
+                let rid = st.next_reservation;
+                st.next_reservation = rid.saturating_add(1);
+                st.reservations.insert(rid, amount);
+                st.recompute_ledger();
+                return Ok(rid);
+            }
+
+            let plan = plan_preferring(
+                |k| st.non_reclaimable(now, k),
+                |k| st.is_covered(k),
+                self.config.scan_limit,
+                st.queues.clone(),
+                need,
+            );
+            if !plan.satisfied {
+                return Err(CacheDaemonError::QuotaExceeded { needed: amount });
+            }
+
+            st.queues = plan.queues;
+            let mut to_delete = Vec::with_capacity(plan.victims.len());
+            for victim in &plan.victims {
+                if let Some(entry) = st.entries.get_mut(&victim.key)
+                    && !entry.pending
+                {
+                    entry.pending = true;
+                    to_delete.push((victim.key, entry.kind, entry.size));
+                }
+            }
+            st.recompute_ledger();
+            to_delete
+        };
+
+        // Execute transactional two-phase delete for each victim outside the state mutex.
+        for (key, kind, size) in victims_to_delete {
+            match kind {
+                ResidentKind::Chunk => {
+                    let store = Arc::clone(&self.chunk_store);
+                    let retire_res =
+                        tokio::task::spawn_blocking(move || store.retire_to_pending(key))
+                            .await
+                            .map_err(|err| CacheDaemonError::Io {
+                                operation: "join chunk retire task",
+                                source: std::io::Error::other(err.to_string()),
+                            })?;
+                    if let Err(err) = retire_res {
+                        tracing::warn!(%key, error = %err, "chunk retire_to_pending failed; restoring resident state");
+                        let mut st = self.lock_state()?;
+                        if let Some(entry) = st.entries.get_mut(&key) {
+                            entry.pending = false;
+                            st.queues.insert_in_place(key, size);
+                        }
+                        st.recompute_ledger();
+                        continue;
+                    }
+
+                    let store = Arc::clone(&self.chunk_store);
+                    let unlink_res = tokio::task::spawn_blocking(move || store.unlink_pending(key))
+                        .await
+                        .map_err(|err| CacheDaemonError::Io {
+                            operation: "join chunk unlink task",
+                            source: std::io::Error::other(err.to_string()),
+                        })?;
+                    if let Err(err) = unlink_res {
+                        // File is in pending on disk; keep entry.pending = true so
+                        // ledger.pending retains its quota charge until recovery.
+                        tracing::warn!(%key, error = %err, "chunk unlink_pending failed; retaining pending charge");
+                        continue;
+                    }
+                }
+                ResidentKind::Sealed => {
+                    match self.sealer.rename_to_pending(key).await {
+                        Ok(())
+                        | Err(CacheDaemonError::SealerRejected {
+                            code: IpcErrorCode::NotFound,
+                            ..
+                        }) => {}
+                        Err(err) => {
+                            tracing::warn!(%key, error = %err, "sealer rename_to_pending failed; restoring resident state");
+                            let mut st = self.lock_state()?;
+                            if let Some(entry) = st.entries.get_mut(&key) {
+                                entry.pending = false;
+                                st.queues.insert_in_place(key, size);
+                            }
+                            st.recompute_ledger();
+                            continue;
+                        }
+                    }
+
+                    match self.sealer.unlink_pending(key).await {
+                        Ok(())
+                        | Err(CacheDaemonError::SealerRejected {
+                            code: IpcErrorCode::NotFound,
+                            ..
+                        }) => {}
+                        Err(err) => {
+                            tracing::warn!(%key, error = %err, "sealer unlink_pending failed; retaining pending charge");
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let mut st = self.lock_state()?;
+            if let Some(removed) = st.entries.remove(&key) {
+                st.sealed_meta.remove(&key);
+                st.covered_by.remove(&key);
+                // If an open handle appeared concurrently, shift its bytes into draining.
+                if kind == ResidentKind::Sealed {
+                    let open_inodes: Vec<u64> = st
+                        .handles
+                        .values()
+                        .filter(|h| h.file_id == key)
+                        .map(|h| h.inode)
+                        .collect();
+                    for ino in open_inodes {
+                        st.draining.insert(ino, removed.size);
+                    }
+                }
+            }
+            st.recompute_ledger();
+        }
+
+        // Final check and record reservation.
+        let mut st = self.lock_state()?;
+        if st.total_charge().saturating_add(amount) > self.config.limit_bytes {
+            return Err(CacheDaemonError::QuotaExceeded { needed: amount });
+        }
+        let rid = st.next_reservation;
+        st.next_reservation = rid.saturating_add(1);
+        st.reservations.insert(rid, amount);
+        st.recompute_ledger();
+        Ok(rid)
+    }
+
+    fn cancel_reservation(&self, res_id: u64) {
+        if let Ok(mut st) = self.lock_state() {
+            st.reservations.remove(&res_id);
+            st.recompute_ledger();
+        }
+    }
+
+    async fn persist_leases(
+        &self,
+        leases: Vec<(Lease<Digest>, Option<u32>)>,
+    ) -> Result<(), CacheDaemonError> {
+        let store = Arc::clone(&self.lease_store);
+        tokio::task::spawn_blocking(move || store.save_with_owners(&leases))
+            .await
+            .map_err(|err| CacheDaemonError::Io {
+                operation: "join lease persistence task",
+                source: std::io::Error::other(err.to_string()),
+            })?
+    }
+
+    async fn create_empty_anonymous_staging_file(&self) -> Result<File, CacheDaemonError> {
+        let state_dir = Arc::clone(&self.state_dir_fd);
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || {
+            let name = format!("reassemble.{}.{seq:016x}.tmp", std::process::id());
+            let fd = openat(
+                state_dir.as_fd(),
+                &name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .map_err(|errno| CacheDaemonError::Io {
+                operation: "create reassembly temporary file",
+                source: errno.into(),
+            })?;
+            // Unlink immediately so the inode disappears automatically when the fd closes.
+            let _ = unlinkat(state_dir.as_fd(), &name, AtFlags::empty());
+            Ok(File::from(fd))
+        })
+        .await
+        .map_err(|err| CacheDaemonError::Io {
+            operation: "join create staging file task",
+            source: std::io::Error::other(err.to_string()),
+        })?
+    }
+
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, DaemonState>, CacheDaemonError> {
+        self.state.lock().map_err(|_| CacheDaemonError::Io {
+            operation: "lock cache daemon state",
+            source: std::io::Error::other("cache daemon state mutex poisoned"),
+        })
+    }
+}
+
+fn measure_verity_in_dir(
+    sealed_dir: rustix::fd::BorrowedFd<'_>,
+    file_id: Digest,
+) -> Result<[u8; 32], CacheDaemonError> {
+    let hex_id = hex_encode(file_id.as_bytes());
+    let rel_path = format!("{}/{hex_id}", &hex_id[..2]);
+    let fd = openat(
+        sealed_dir,
+        &rel_path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| {
+        if errno == rustix::io::Errno::NOENT {
+            CacheDaemonError::NotFound {
+                detail: format!("sealed file {file_id}"),
+            }
+        } else {
+            CacheDaemonError::Io {
+                operation: "open sealed file for verity measurement",
+                source: errno.into(),
+            }
+        }
+    })?;
+    let digest = measure_verity(fd.as_fd())?;
+    Ok(*digest.as_bytes())
+}
+
+async fn write_staging_chunk(mut file: File, bytes: Vec<u8>) -> Result<File, CacheDaemonError> {
+    tokio::task::spawn_blocking(move || {
+        file.write_all(&bytes)
+            .map_err(|source| CacheDaemonError::Io {
+                operation: "stream chunk into reassembly staging file",
+                source,
+            })?;
+        Ok(file)
+    })
+    .await
+    .map_err(|err| CacheDaemonError::Io {
+        operation: "join write staging chunk task",
+        source: std::io::Error::other(err.to_string()),
+    })?
+}
+
+async fn rewind_staging_file(mut file: File) -> Result<OwnedFd, CacheDaemonError> {
+    tokio::task::spawn_blocking(move || {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|source| CacheDaemonError::Io {
+                operation: "seek reassembled staging file to start",
+                source,
+            })?;
+        Ok(OwnedFd::from(file))
+    })
+    .await
+    .map_err(|err| CacheDaemonError::Io {
+        operation: "join rewind staging file task",
+        source: std::io::Error::other(err.to_string()),
+    })?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+
+    use terrane_core::ident::file_id;
+    use terrane_seal::{Sealer, serve_connection};
+
+    use super::*;
+    use crate::setup::prepare_cache_directory_layout;
+
+    struct MapUpstream {
+        blobs: Mutex<BTreeMap<Digest, Bytes>>,
+        fetches: AtomicUsize,
+    }
+
+    impl MapUpstream {
+        fn new() -> Self {
+            Self {
+                blobs: Mutex::new(BTreeMap::new()),
+                fetches: AtomicUsize::new(0),
+            }
+        }
+
+        fn insert(&self, kind: Kind, data: &[u8]) -> Digest {
+            let id = object_id(kind, data);
+            if let Ok(mut g) = self.blobs.lock() {
+                g.insert(id, Bytes::copy_from_slice(data));
+            }
+            id
+        }
+    }
+
+    #[async_trait]
+    impl UpstreamFetcher for MapUpstream {
+        async fn fetch_blob(
+            &self,
+            _kind: Kind,
+            id: &Digest,
+        ) -> Result<Option<Bytes>, CacheDaemonError> {
+            self.fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(self.blobs.lock().ok().and_then(|m| m.get(id).cloned()))
+        }
+    }
+
+    fn start_test_sealer(root: &std::path::Path) -> (SealerClient, thread::JoinHandle<()>) {
+        let (client_sock, server_sock) =
+            UnixStream::pair().unwrap_or_else(|e| panic!("socketpair: {e}"));
+        let sealer = Sealer::open_for_tests_without_kernel_verity(root)
+            .unwrap_or_else(|e| panic!("open test sealer: {e}"));
+        let handle = thread::spawn(move || {
+            let _ = serve_connection(&server_sock, None, &sealer);
+        });
+        (SealerClient::from_stream(client_sock), handle)
+    }
+
+    #[tokio::test]
+    async fn full_lifecycle_leases_quarantine_seal_open_and_handle_cleanup() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        prepare_cache_directory_layout(dir.path()).unwrap_or_else(|e| panic!("layout: {e}"));
+
+        let (sealer_client, _sealer_thread) = start_test_sealer(dir.path());
+        let upstream = Arc::new(MapUpstream::new());
+        let clock = Arc::new(ManualHostClock::new(100));
+
+        let payload = b"hello-terrane-host-cache-world";
+        let chunk_id = upstream.insert(Kind::Chunk, payload);
+        let sealed_id = file_id(payload);
+
+        let daemon = HostCacheDaemon::open(
+            HostCacheConfig::new(dir.path().to_path_buf(), 1024 * 1024, 30),
+            sealer_client,
+            Arc::clone(&upstream) as Arc<dyn UpstreamFetcher>,
+            Arc::clone(&clock) as Arc<dyn HostClock>,
+        )
+        .unwrap_or_else(|e| panic!("open daemon: {e}"));
+
+        daemon
+            .startup_recover(false)
+            .await
+            .unwrap_or_else(|e| panic!("startup_recover: {e}"));
+
+        // Acquire durable lease covering chunk_id and sealed_id.
+        let (lease_id, expiry) = daemon
+            .acquire_lease(vec![chunk_id, sealed_id], 60)
+            .await
+            .unwrap_or_else(|e| panic!("acquire_lease: {e}"));
+        assert_eq!(expiry, 160);
+
+        // Read range populates chunk store from upstream.
+        let range = daemon
+            .read_range(lease_id, ContentRef::Inline(chunk_id), 6, 7)
+            .await
+            .unwrap_or_else(|e| panic!("read_range: {e}"));
+        assert_eq!(range, b"terrane");
+        assert_eq!(upstream.fetches.load(Ordering::SeqCst), 1);
+
+        // Corrupt on-disk chunk; next read quarantines it and immediately re-fetches!
+        let hex = hex_encode(chunk_id.as_bytes());
+        let chunk_file = dir.path().join("chunks").join(&hex[..2]).join(&hex);
+        std::fs::set_permissions(
+            &chunk_file,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap_or_else(|e| panic!("chmod chunk: {e}"));
+        std::fs::write(&chunk_file, b"CORRUPTED-DISK-BYTES-OF-SAME!!")
+            .unwrap_or_else(|e| panic!("corrupt chunk: {e}"));
+
+        let range2 = daemon
+            .read_range(lease_id, ContentRef::Inline(chunk_id), 0, 5)
+            .await
+            .unwrap_or_else(|e| panic!("read_range after rot: {e}"));
+        assert_eq!(range2, b"hello");
+        assert_eq!(upstream.fetches.load(Ordering::SeqCst), 2);
+        let stats = daemon
+            .snapshot_stats()
+            .unwrap_or_else(|e| panic!("stats: {e}"));
+        assert_eq!(stats.quarantined_count, 1);
+
+        // Seal whole file via terrane-seal and open read-only fd.
+        let info = daemon
+            .seal_from_content_ref(ContentRef::Inline(chunk_id), sealed_id)
+            .await
+            .unwrap_or_else(|e| panic!("seal: {e}"));
+        assert_eq!(info.file_id, sealed_id);
+        assert_eq!(info.size, payload.len() as u64);
+
+        let (handle_id, fd) = daemon
+            .open_sealed(77, lease_id, sealed_id)
+            .await
+            .unwrap_or_else(|e| panic!("open_sealed: {e}"));
+        let mut f = File::from(fd);
+        let mut read_back = Vec::new();
+        f.read_to_end(&mut read_back)
+            .unwrap_or_else(|e| panic!("read sealed fd: {e}"));
+        assert_eq!(read_back, payload);
+
+        let stats_open = daemon
+            .snapshot_stats()
+            .unwrap_or_else(|e| panic!("stats open: {e}"));
+        assert_eq!(stats_open.open_handles, 1);
+
+        // Closing the connection drops all handles owned by conn 77.
+        daemon.close_connection(77);
+        let stats_closed = daemon
+            .snapshot_stats()
+            .unwrap_or_else(|e| panic!("stats closed: {e}"));
+        assert_eq!(stats_closed.open_handles, 0);
+        assert!(daemon.close_handle(77, handle_id).is_err());
+
+        // Release lease and verify it enters grace period and persists on disk.
+        daemon
+            .release_lease(lease_id)
+            .await
+            .unwrap_or_else(|e| panic!("release_lease: {e}"));
+        let persisted = LeaseStore::open(dir.path())
+            .unwrap_or_else(|e| panic!("open lease store: {e}"))
+            .load()
+            .unwrap_or_else(|e| panic!("load leases: {e}"));
+        assert_eq!(persisted.len(), 1);
+        assert!(persisted[0].released);
+        assert_eq!(persisted[0].expiry, 130);
+
+        // Purge quarantined entry and confirm count drops to 0.
+        daemon
+            .purge_quarantined(0)
+            .await
+            .unwrap_or_else(|e| panic!("purge_quarantined: {e}"));
+        let stats_purged = daemon
+            .snapshot_stats()
+            .unwrap_or_else(|e| panic!("stats purged: {e}"));
+        assert_eq!(stats_purged.quarantined_count, 0);
+
+        // Oversized ReadRange (> 512 KiB) must be refused cleanly.
+        let oversized = daemon
+            .read_range(
+                lease_id,
+                ContentRef::Inline(chunk_id),
+                0,
+                MAX_READ_RANGE_LEN + 1,
+            )
+            .await;
+        assert!(matches!(
+            oversized,
+            Err(CacheDaemonError::InvalidArgument { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn open_sealed_on_miss_assembles_and_quota_rejects_oversized() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        prepare_cache_directory_layout(dir.path()).unwrap_or_else(|e| panic!("layout: {e}"));
+        let (sealer_client, _sealer_thread) = start_test_sealer(dir.path());
+        let upstream = Arc::new(MapUpstream::new());
+        let clock = Arc::new(ManualHostClock::new(10));
+
+        let payload = b"on-miss-assembled-payload";
+        let chunk_id = upstream.insert(Kind::Chunk, payload);
+        let fid = file_id(payload);
+
+        // Limit large enough for small file (32 KiB) but smaller than 64 KiB blob.
+        let daemon = HostCacheDaemon::open(
+            HostCacheConfig::new(dir.path().to_path_buf(), 32 * 1024, 15),
+            sealer_client,
+            Arc::clone(&upstream) as Arc<dyn UpstreamFetcher>,
+            clock as Arc<dyn HostClock>,
+        )
+        .unwrap_or_else(|e| panic!("open daemon: {e}"));
+        daemon
+            .startup_recover(false)
+            .await
+            .unwrap_or_else(|e| panic!("recover: {e}"));
+
+        let (lease_id, _) = daemon
+            .acquire_lease(vec![fid], 60)
+            .await
+            .unwrap_or_else(|e| panic!("lease: {e}"));
+
+        // File is NOT sealed yet; open_sealed_or_assemble seals it on miss!
+        let (_hid, fd) = daemon
+            .open_sealed_or_assemble(
+                1,
+                lease_id,
+                fid,
+                Some((ContentRef::Inline(chunk_id), payload.len() as u64)),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("open_sealed_or_assemble: {e}"));
+        let mut f = File::from(fd);
+        let mut got = Vec::new();
+        f.read_to_end(&mut got)
+            .unwrap_or_else(|e| panic!("read: {e}"));
+        assert_eq!(got, payload);
+
+        // Sealing a file whose sealed_disk_charge > limit_bytes must return QuotaExceeded!
+        let huge_payload = vec![0x5Au8; 24 * 1024];
+        let huge_chunk = upstream.insert(Kind::Chunk, &huge_payload);
+        let huge_fid = file_id(&huge_payload);
+        let Err(err) = daemon
+            .seal_from_content_ref(ContentRef::Inline(huge_chunk), huge_fid)
+            .await
+        else {
+            panic!("oversized file must fail with QuotaExceeded");
+        };
+        assert_eq!(err.wire_code(), IpcErrorCode::QuotaExceeded);
+    }
+
+    #[tokio::test]
+    async fn concurrent_corrupt_chunk_quarantine_coalesces_without_phantom_entries() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        prepare_cache_directory_layout(dir.path()).unwrap_or_else(|e| panic!("layout: {e}"));
+        let (sealer_client, _sealer_thread) = start_test_sealer(dir.path());
+        let upstream = Arc::new(MapUpstream::new());
+        let clock = Arc::new(ManualHostClock::new(10));
+
+        let payload = b"concurrent-corruption-quarantine-test-payload";
+        let chunk_id = upstream.insert(Kind::Chunk, payload);
+
+        let daemon = Arc::new(
+            HostCacheDaemon::open(
+                HostCacheConfig::new(dir.path().to_path_buf(), 1024 * 1024, 15),
+                sealer_client,
+                Arc::clone(&upstream) as Arc<dyn UpstreamFetcher>,
+                clock as Arc<dyn HostClock>,
+            )
+            .unwrap_or_else(|e| panic!("open daemon: {e}")),
+        );
+        daemon
+            .startup_recover(false)
+            .await
+            .unwrap_or_else(|e| panic!("recover: {e}"));
+
+        // Initial admit from upstream (1 call).
+        let initial = daemon
+            .fetch_or_load_object(Kind::Chunk, chunk_id)
+            .await
+            .unwrap_or_else(|e| panic!("initial fetch: {e}"));
+        assert_eq!(initial, payload);
+        assert_eq!(upstream.fetches.load(Ordering::SeqCst), 1);
+
+        // Corrupt the on-disk chunk in place (flip bytes).
+        let hex_id = hex_encode(chunk_id.as_bytes());
+        let chunk_path = dir.path().join("chunks").join(&hex_id[..2]).join(&hex_id);
+        let mut perms = std::fs::metadata(&chunk_path)
+            .unwrap_or_else(|e| panic!("meta: {e}"))
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o600);
+        std::fs::set_permissions(&chunk_path, perms).unwrap_or_else(|e| panic!("chmod: {e}"));
+        std::fs::write(
+            &chunk_path,
+            b"corrupted-bytes-matching-length-of-original!!",
+        )
+        .unwrap_or_else(|e| panic!("rot chunk: {e}"));
+
+        // Launch 16 concurrent readers hitting the rotted chunk simultaneously.
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let d = Arc::clone(&daemon);
+            handles.push(tokio::spawn(async move {
+                d.fetch_or_load_object(Kind::Chunk, chunk_id).await
+            }));
+        }
+        for h in handles {
+            let res = h
+                .await
+                .unwrap_or_else(|e| panic!("join reader: {e}"))
+                .unwrap_or_else(|e| panic!("fetch_or_load_object: {e}"));
+            assert_eq!(res, payload);
+        }
+
+        // Exactly ONE quarantine entry (no phantom quota leak) and re-admitted
+        // chunk on disk is intact!
+        let stats = daemon
+            .snapshot_stats()
+            .unwrap_or_else(|e| panic!("stats: {e}"));
+        assert_eq!(stats.quarantined_count, 1);
+        assert_eq!(
+            upstream.fetches.load(Ordering::SeqCst),
+            2,
+            "corrupted chunk re-fetch should coalesce into a single upstream call"
+        );
+        let verified_again = daemon
+            .fetch_or_load_object(Kind::Chunk, chunk_id)
+            .await
+            .unwrap_or_else(|e| panic!("re-read: {e}"));
+        assert_eq!(verified_again, payload);
+        assert_eq!(upstream.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn lease_limits_and_per_uid_ownership_are_enforced() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        prepare_cache_directory_layout(dir.path()).unwrap_or_else(|e| panic!("layout: {e}"));
+        let (sealer_client, _sealer_thread) = start_test_sealer(dir.path());
+        let upstream = Arc::new(MapUpstream::new());
+        let clock = Arc::new(ManualHostClock::new(10));
+
+        let payload = b"uid-owned-lease-payload";
+        let chunk_id = upstream.insert(Kind::Chunk, payload);
+        let fid = file_id(payload);
+
+        let daemon = HostCacheDaemon::open(
+            HostCacheConfig::new(dir.path().to_path_buf(), 1024 * 1024, 15),
+            sealer_client,
+            Arc::clone(&upstream) as Arc<dyn UpstreamFetcher>,
+            clock as Arc<dyn HostClock>,
+        )
+        .unwrap_or_else(|e| panic!("open daemon: {e}"));
+        daemon
+            .startup_recover(false)
+            .await
+            .unwrap_or_else(|e| panic!("recover: {e}"));
+        daemon
+            .seal_from_content_ref(ContentRef::Inline(chunk_id), fid)
+            .await
+            .unwrap_or_else(|e| panic!("seal: {e}"));
+
+        // Exceeding MAX_LEASE_TTL_SECS or MAX_LEASE_KEYS is rejected.
+        assert!(matches!(
+            daemon
+                .acquire_lease_for_uid(vec![chunk_id], MAX_LEASE_TTL_SECS + 1, Some(1000))
+                .await,
+            Err(CacheDaemonError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            daemon
+                .acquire_lease_for_uid(vec![chunk_id; MAX_LEASE_KEYS + 1], 60, Some(1000))
+                .await,
+            Err(CacheDaemonError::InvalidArgument { .. })
+        ));
+
+        // UID 1000 acquires a lease.
+        let (lease_id, _) = daemon
+            .acquire_lease_for_uid(vec![chunk_id, fid], 60, Some(1000))
+            .await
+            .unwrap_or_else(|e| panic!("acquire lease: {e}"));
+
+        // UID 1001 cannot read_range, open_sealed, or release UID 1000's lease.
+        assert!(matches!(
+            daemon
+                .read_range_for_uid(lease_id, ContentRef::Inline(chunk_id), 0, 4, Some(1001))
+                .await,
+            Err(CacheDaemonError::LeaseRequired)
+        ));
+        assert!(matches!(
+            daemon
+                .open_sealed_or_assemble_for_uid(1, lease_id, fid, None, Some(1001))
+                .await,
+            Err(CacheDaemonError::LeaseRequired)
+        ));
+        assert!(matches!(
+            daemon.release_lease_for_uid(lease_id, Some(1001)).await,
+            Err(CacheDaemonError::LeaseRequired)
+        ));
+
+        // Owner UID 1000 and root UID 0 are both permitted.
+        let got = daemon
+            .read_range_for_uid(lease_id, ContentRef::Inline(chunk_id), 0, 4, Some(1000))
+            .await
+            .unwrap_or_else(|e| panic!("owner read_range: {e}"));
+        assert_eq!(got, b"uid-");
+        let (hid, _fd) = daemon
+            .open_sealed_or_assemble_for_uid(2, lease_id, fid, None, Some(0))
+            .await
+            .unwrap_or_else(|e| panic!("root open_sealed: {e}"));
+        daemon
+            .close_handle(2, hid)
+            .unwrap_or_else(|e| panic!("close handle: {e}"));
+        daemon
+            .release_lease_for_uid(lease_id, Some(1000))
+            .await
+            .unwrap_or_else(|e| panic!("owner release: {e}"));
+    }
+}

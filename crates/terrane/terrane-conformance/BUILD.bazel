@@ -27,6 +27,7 @@ rust_library(
         "//crates/terrane/terrane-core:terrane_core",
         "//crates/terrane/terrane-format:terrane_format",
         "//crates/terrane/terrane-gc:terrane_gc",
+        "//crates/terrane/terrane-host-model:terrane_host_model",
         "//crates/terrane/terrane-pack:terrane_pack",
         "//crates/terrane/terrane-publish:terrane_publish",
         "//crates/terrane/terrane-store:terrane_store",
