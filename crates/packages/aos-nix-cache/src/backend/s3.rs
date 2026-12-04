@@ -236,7 +236,7 @@ impl CacheBackend for S3Backend {
             return Ok(());
         }
 
-        let content = format!("StoreDir: {store_dir}\nWantMassQuery: 1\nPriority: 40\n");
+        let content = aos_nar::cache::nix_cache_info(store_dir, 40);
         let mut req = TransferRequest::put(&url, content.into_bytes());
         // The cache marker is rewritten in place (e.g. Priority changes), so
         // keep it revalidatable rather than long-lived.

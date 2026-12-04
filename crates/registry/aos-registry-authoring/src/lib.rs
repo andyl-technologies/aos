@@ -18,7 +18,7 @@ pub mod provenance;
 pub mod security;
 
 /// Generates and serializes registry maintainer Ed25519 keys.
-pub mod sshkey;
+pub use aos_registry_client::sshkey;
 
 pub mod registry;
 pub mod registry_ops;
@@ -27,7 +27,7 @@ use error::RegistryAuthoringError;
 #[cfg(test)]
 mod gitcmd;
 #[cfg(test)]
-mod testutil;
+use aos_registry_client::testutil;
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_registry_format::consumer::*;

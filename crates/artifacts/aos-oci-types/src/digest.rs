@@ -43,31 +43,22 @@ impl Sha256Digest {
     /// Returns an error unless `value` is `sha256:` followed by exactly 64
     /// lowercase hexadecimal digits.
     pub fn parse(value: &str) -> Result<Self> {
-        if value.len() != PREFIX.len() + ENCODED_BYTES {
-            return Err(Error::InvalidDigest {
-                reason: "expected 'sha256:' followed by exactly 64 lowercase hex digits",
-            });
-        }
-        let Some(encoded) = value.strip_prefix(PREFIX) else {
-            return Err(Error::InvalidDigest {
-                reason: "SHA-256 is the only accepted algorithm",
-            });
-        };
-        if !encoded
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(Error::InvalidDigest {
-                reason: "encoded digest must use lowercase hexadecimal digits",
-            });
-        }
-
-        // Domain validation above retains the OCI diagnostic vocabulary; the
-        // shared primitive owns exact digest decoding and byte representation.
-        aos_core::Sha256Digest::parse(value)
+        aos_core::Sha256Digest::parse_strict(value)
             .map(Self)
-            .map_err(|_| Error::InvalidDigest {
-                reason: "encoded digest must use lowercase hexadecimal digits",
+            .map_err(|error| match error {
+                aos_core::DigestError::MissingPrefix => Error::InvalidDigest {
+                    reason: if value.len() != PREFIX.len() + ENCODED_BYTES {
+                        "expected 'sha256:' followed by exactly 64 lowercase hex digits"
+                    } else {
+                        "SHA-256 is the only accepted algorithm"
+                    },
+                },
+                aos_core::DigestError::InvalidLength { .. } => Error::InvalidDigest {
+                    reason: "expected 'sha256:' followed by exactly 64 lowercase hex digits",
+                },
+                aos_core::DigestError::InvalidHex => Error::InvalidDigest {
+                    reason: "encoded digest must use lowercase hexadecimal digits",
+                },
             })
     }
 

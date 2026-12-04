@@ -76,25 +76,19 @@ pub fn write_container_signature_pae(inputs: &Path, output: &Path) -> Result<Vec
     let pae = container_signature_pae(inputs)?;
     let parent = output_parent(output);
     ensure!(parent.is_dir(), "signature output parent does not exist");
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .context("creating external-signing PAE temporary file")?;
-    temporary
-        .write_all(&pae)
-        .context("writing external-signing PAE bytes")?;
-    temporary
-        .as_file_mut()
-        .sync_all()
-        .context("syncing external-signing PAE bytes")?;
-    temporary
-        .persist_noclobber(output)
-        .map_err(|error| error.error)
-        .with_context(|| {
-            format!(
-                "installing PAE output {} without overwrite",
-                output.display()
-            )
-        })?;
-    sync_directory(parent)?;
+    aos_fs::write_atomic(
+        output,
+        &pae,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o600)
+            .overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .with_context(|| {
+        format!(
+            "installing PAE output {} without overwrite",
+            output.display()
+        )
+    })?;
     Ok(pae)
 }
 
@@ -127,15 +121,15 @@ pub fn finalize_container_publication(
     let signature_bytes = read_regular_bounded(signature, "armored SSHSIG", MAX_SIGNATURE_BYTES)?;
     let armored = std::str::from_utf8(&signature_bytes).context("armored SSHSIG is not UTF-8")?;
     let pae = dsse_pae(&validated.signature_input_bytes);
-    let verified_key = aos_registry_format::sshsig::verify_armored_namespace(
+    let verified = aos_sshsig::verify_armored_namespace(
         armored,
         &pae,
-        &[signer.to_string()],
+        std::slice::from_ref(&signer_key),
         CONTAINER_DSSE_SIGNATURE_NAMESPACE,
     )
     .context("verifying external container SSHSIG")?;
     ensure!(
-        verified_key == signer_key,
+        verified.base64_blob() == signer_key.base64_blob(),
         "verified SSHSIG key differs from the exact supplied signer identity"
     );
 
@@ -143,7 +137,7 @@ pub fn finalize_container_publication(
         payload_type: CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE.to_string(),
         payload: base64::engine::general_purpose::STANDARD.encode(&validated.signature_input_bytes),
         signatures: vec![ContainerDsseSignature {
-            keyid: signer_key,
+            keyid: signer_key.base64_blob().to_string(),
             sig: base64::engine::general_purpose::STANDARD.encode(&signature_bytes),
         }],
     };
@@ -171,7 +165,7 @@ pub fn finalize_container_publication(
     ensure!(
         output
             .parent()
-            .map_or(true, |candidate| candidate == output_parent(output)),
+            .is_none_or(|candidate| candidate == output_parent(output)),
         "finalized bundle output path is malformed"
     );
     ensure!(
@@ -386,7 +380,7 @@ fn validate_publication_roots(inputs: &Path, input: &ContainerSignatureInput) ->
     );
     let mut expected = unsigned_evidence(input)
         .into_iter()
-        .map(|descriptor| serde_json::to_value(descriptor))
+        .map(serde_json::to_value)
         .collect::<std::result::Result<Vec<_>, _>>()?;
     expected.sort_by_key(Value::to_string);
     let mut observed = roots["referrers"]
@@ -702,24 +696,9 @@ fn normalized_header(size: u64, mode: u32, entry_type: EntryType) -> Result<Head
     Ok(header)
 }
 
-fn exact_signer_key(signer: &str) -> Result<String> {
-    let (name, algorithm, key) = signer
-        .split_once(':')
-        .and_then(|(name, rest)| rest.split_once(':').map(|parts| (name, parts.0, parts.1)))
-        .context("--signer must be name:Ed25519:<base64 SSH public-key blob>")?;
-    ensure!(!name.is_empty(), "--signer name must not be empty");
-    ensure!(algorithm == "Ed25519", "--signer algorithm must be Ed25519");
-    ensure!(
-        !key.is_empty() && !key.contains(':'),
-        "--signer key blob is malformed"
-    );
-    let (parsed_name, _) = aos_registry_format::sshsig::trusted_key_ed25519(signer)
-        .context("decoding exact --signer identity")?;
-    ensure!(
-        parsed_name == name,
-        "--signer identity changed while decoding"
-    );
-    Ok(key.to_string())
+fn exact_signer_key(signer: &str) -> Result<aos_sshsig::TrustedEd25519Key> {
+    aos_sshsig::TrustedEd25519Key::parse(signer)
+        .context("--signer must be name:Ed25519:<base64 SSH public-key blob>")
 }
 
 fn dsse_pae(payload: &[u8]) -> Vec<u8> {
@@ -749,16 +728,9 @@ fn read_regular_bounded(path: &Path, label: &str, limit: usize) -> Result<Vec<u8
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("reading {label} metadata {}", path.display()))?;
     ensure!(metadata.is_file(), "{label} must be a regular file");
-    ensure!(
-        metadata.len() <= limit as u64,
-        "{label} exceeds its byte limit"
-    );
-    let bytes = fs::read(path).with_context(|| format!("reading {label} {}", path.display()))?;
-    ensure!(
-        bytes.len() <= limit,
-        "{label} changed or exceeds its byte limit"
-    );
-    Ok(bytes)
+    let mut file = File::open(path).with_context(|| format!("opening {label} {}", path.display()))?;
+    aos_fs::read_bounded(&mut file, limit)
+        .with_context(|| format!("reading {label} {}", path.display()))
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -773,10 +745,7 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
-    let directory =
-        File::open(path).with_context(|| format!("opening directory {}", path.display()))?;
-    directory
-        .sync_all()
+    aos_fs::sync_directory(path)
         .with_context(|| format!("syncing directory {}", path.display()))
 }
 

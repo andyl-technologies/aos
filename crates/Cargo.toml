@@ -37,6 +37,8 @@ members = [
     "cli/aos-nix-docs",
 
     "core/aos-core",
+    "core/aos-fs",
+    "core/aos-sshsig",
 
     "crucible/crucible-campaign",
     "crucible/crucible-cli",
@@ -119,6 +121,7 @@ num-traits = "0.2"
 serde_urlencoded = "0.7"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "process", "signal", "macros", "net", "io-util", "io-std", "fs", "time"] }
 sha2 = { version = "0.10", features = ["compress"] }
+digest = "0.10"
 sha1 = "0.10"
 md-5 = "0.11"
 blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
@@ -265,6 +268,8 @@ aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }
 crucible-store-s3 = { path = "crucible/crucible-store-s3" }
 crucible-campaign = { path = "crucible/crucible-campaign" }
 aos-core = { path = "core/aos-core" }
+aos-fs = { path = "core/aos-fs" }
+aos-sshsig = { path = "core/aos-sshsig" }
 aos-oci-types = { path = "artifacts/aos-oci-types" }
 aos-oci = { path = "artifacts/aos-oci" }
 aos-boot-identity = { path = "boot/aos-boot-identity" }

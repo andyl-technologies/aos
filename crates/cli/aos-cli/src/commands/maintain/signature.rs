@@ -242,22 +242,16 @@ pub(super) fn verify_detached_sshsig(
 
     let mut parsed_keys = Vec::with_capacity(trusted_keys.len());
     for key in trusted_keys {
-        parsed_keys.push(parse_pinned_ed25519_key(key)?);
+        let pinned = parse_pinned_ed25519_key(key)?;
+        parsed_keys.push(aos_sshsig::TrustedEd25519Key::from_verifying_key(
+            "upstream",
+            &pinned.verifying_key,
+        ));
     }
 
-    for key in &parsed_keys {
-        let trust_line = format!("upstream:Ed25519:{}", key.ssh_blob_base64);
-        if aos_registry_client::security::verify_payload_signature(
-            payload,
-            signature_text,
-            &trust_line,
-            namespace,
-        )? {
-            return Ok(());
-        }
-    }
-
-    bail!("detached SSHSIG signature failed verification against all pinned upstream keys");
+    aos_sshsig::verify_armored_namespace(signature_text, payload, &parsed_keys, namespace)
+        .context("detached SSHSIG signature failed verification against all pinned upstream keys")?;
+    Ok(())
 }
 
 /// Verifies a detached Ed25519 signature over `payload` against any pinned key.
@@ -474,27 +468,17 @@ fn is_hex_sha256(value: &str) -> bool {
 
 struct PinnedEd25519Key {
     verifying_key: VerifyingKey,
-    ssh_blob_base64: String,
 }
 
 fn parse_pinned_ed25519_key(raw: &str) -> Result<PinnedEd25519Key> {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("ssh-ed25519 ") {
-        let blob_b64 = rest
-            .split_whitespace()
-            .next()
-            .filter(|part| !part.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("malformed ssh-ed25519 public key"))?;
-        let blob = base64::engine::general_purpose::STANDARD
-            .decode(blob_b64)
-            .context("decoding base64 ssh-ed25519 public key blob")?;
-        let key_bytes = decode_ssh_ed25519_blob(&blob)?;
-        let verifying_key =
-            VerifyingKey::from_bytes(&key_bytes).context("parsing Ed25519 public key point")?;
-        return Ok(PinnedEd25519Key {
-            verifying_key,
-            ssh_blob_base64: blob_b64.to_string(),
-        });
+    if trimmed.starts_with("ssh-ed25519 ") {
+        let trusted = aos_sshsig::TrustedEd25519Key::parse_openssh(trimmed)
+            .context("parsing ssh-ed25519 public key")?;
+        let verifying_key = trusted
+            .verifying_key()
+            .context("parsing Ed25519 public key point")?;
+        return Ok(PinnedEd25519Key { verifying_key });
     }
 
     if let Some(encoded) = trimmed.strip_prefix("ed25519:") {
@@ -511,54 +495,10 @@ fn parse_pinned_ed25519_key(raw: &str) -> Result<PinnedEd25519Key> {
             .map_err(|_| anyhow::anyhow!("ed25519 public key must decode to exactly 32 bytes"))?;
         let verifying_key =
             VerifyingKey::from_bytes(&key_bytes).context("parsing Ed25519 public key point")?;
-        let ssh_blob = encode_ssh_ed25519_blob(&key_bytes);
-        let ssh_blob_base64 = base64::engine::general_purpose::STANDARD.encode(ssh_blob);
-        return Ok(PinnedEd25519Key {
-            verifying_key,
-            ssh_blob_base64,
-        });
+        return Ok(PinnedEd25519Key { verifying_key });
     }
 
     bail!("unsupported trusted key format (expected `ssh-ed25519 <base64>` or `ed25519:<key>`)");
-}
-
-fn decode_ssh_ed25519_blob(blob: &[u8]) -> Result<[u8; 32]> {
-    let (key_type, rest) = read_ssh_string(blob)?;
-    if key_type != b"ssh-ed25519" {
-        bail!("SSH public key blob is not ssh-ed25519");
-    }
-    let (key_material, trailing) = read_ssh_string(rest)?;
-    if !trailing.is_empty() {
-        bail!("SSH public key blob has unexpected trailing bytes");
-    }
-    key_material
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("ssh-ed25519 key material must be exactly 32 bytes"))
-}
-
-fn encode_ssh_ed25519_blob(key_bytes: &[u8; 32]) -> Vec<u8> {
-    let mut blob = Vec::with_capacity(4 + 11 + 4 + 32);
-    push_ssh_string(&mut blob, b"ssh-ed25519");
-    push_ssh_string(&mut blob, key_bytes);
-    blob
-}
-
-fn read_ssh_string(input: &[u8]) -> Result<(&[u8], &[u8])> {
-    if input.len() < 4 {
-        bail!("truncated SSH wire string length");
-    }
-    let len = u32::from_be_bytes([input[0], input[1], input[2], input[3]]) as usize;
-    let rest = &input[4..];
-    if rest.len() < len {
-        bail!("truncated SSH wire string payload");
-    }
-    Ok((&rest[..len], &rest[len..]))
-}
-
-fn push_ssh_string(out: &mut Vec<u8>, bytes: &[u8]) {
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(bytes);
 }
 
 fn parse_ed25519_signature(bytes: &[u8]) -> Result<Signature> {
@@ -878,68 +818,23 @@ async fn fetch_one_bounded(
 }
 
 /// Test helper constructing an OpenSSH SSHSIG PEM block using pure Rust
-/// (`ed25519-dalek` + `sha2::Sha512`) so unit tests exercise real
-/// `ssh-key::SshSig` verification without external processes.
+/// (`aos-sshsig`) so unit tests exercise real verification without external
+/// processes.
 #[cfg(test)]
 pub(super) fn sign_test_sshsig(
     signing_key: &ed25519_dalek::SigningKey,
     namespace: &str,
     payload: &[u8],
 ) -> (String, String) {
-    use ed25519_dalek::Signer as _;
-    use sha2::{Digest as _, Sha512};
-
-    let public_bytes = signing_key.verifying_key().to_bytes();
-    let pubkey_blob = encode_ssh_ed25519_blob(&public_bytes);
+    let pubkey_blob = aos_sshsig::ed25519_key_blob(&signing_key.verifying_key());
     let pubkey_line = format!(
         "ssh-ed25519 {}",
-        base64::engine::general_purpose::STANDARD.encode(&pubkey_blob)
+        base64::engine::general_purpose::STANDARD.encode(pubkey_blob)
     );
-
-    // OpenSSH PROTOCOL.sshsig signed data format:
-    // byte[6]  "SSHSIG"
-    // string   namespace
-    // string   reserved (empty)
-    // string   hash_algorithm ("sha512")
-    // string   H(message)
-    let digest = Sha512::digest(payload);
-    let mut to_sign = Vec::new();
-    to_sign.extend_from_slice(b"SSHSIG");
-    push_ssh_string(&mut to_sign, namespace.as_bytes());
-    push_ssh_string(&mut to_sign, b"");
-    push_ssh_string(&mut to_sign, b"sha512");
-    push_ssh_string(&mut to_sign, &digest);
-
-    let sig = signing_key.sign(&to_sign);
-    let mut inner_sig = Vec::new();
-    push_ssh_string(&mut inner_sig, b"ssh-ed25519");
-    push_ssh_string(&mut inner_sig, &sig.to_bytes());
-
-    // Outer SSHSIG blob:
-    // byte[6]  "SSHSIG"
-    // uint32   SIG_VERSION (1)
-    // string   publickey
-    // string   namespace
-    // string   reserved (empty)
-    // string   hash_algorithm ("sha512")
-    // string   signature
-    let mut outer = Vec::new();
-    outer.extend_from_slice(b"SSHSIG");
-    outer.extend_from_slice(&1_u32.to_be_bytes());
-    push_ssh_string(&mut outer, &pubkey_blob);
-    push_ssh_string(&mut outer, namespace.as_bytes());
-    push_ssh_string(&mut outer, b"");
-    push_ssh_string(&mut outer, b"sha512");
-    push_ssh_string(&mut outer, &inner_sig);
-
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&outer);
-    let mut pem = String::from("-----BEGIN SSH SIGNATURE-----\n");
-    for chunk in encoded.as_bytes().chunks(70) {
-        pem.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
-        pem.push('\n');
-    }
-    pem.push_str("-----END SSH SIGNATURE-----\n");
-
+    let pem = format!(
+        "{}\n",
+        aos_sshsig::sign_armored_namespace(payload, signing_key, namespace)
+    );
     (pubkey_line, pem)
 }
 

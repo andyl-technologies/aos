@@ -23,7 +23,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -41,7 +40,6 @@ use rnix::types::{
     TokenWrapper as _, TypedNode as _, Wrapper as _,
 };
 use serde::Serialize;
-use tempfile::NamedTempFile;
 
 use crate::cli::{Cli, MaintainArgs, MaintainMigrateArgs, MaintainMigrateRisk};
 
@@ -890,23 +888,12 @@ fn atomic_write_verified(path: &Path, formatted_source: &str) -> Result<()> {
         .with_context(|| format!("reading permissions for {}", path.display()))?
         .permissions()
         .mode();
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("recipe path {} has no parent directory", path.display()))?;
-
-    let mut temp = NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating temporary file in {}", parent.display()))?;
-    temp.write_all(formatted_source.as_bytes())
-        .with_context(|| format!("writing temporary migrated recipe for {}", path.display()))?;
-    temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(original_mode))
-        .with_context(|| format!("restoring permissions for {}", path.display()))?;
-    temp.as_file()
-        .sync_all()
-        .with_context(|| format!("syncing migrated recipe for {}", path.display()))?;
-    temp.persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("atomically replacing {}", path.display()))?;
+    aos_fs::write_atomic(
+        path,
+        formatted_source.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(original_mode & 0o7777),
+    )
+    .with_context(|| format!("atomically replacing {}", path.display()))?;
     Ok(())
 }
 

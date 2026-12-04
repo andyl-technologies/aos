@@ -19,3 +19,6 @@ tempfile.workspace = true
 [[bin]]
 name = "aos-ebpf-net-policy-provider"
 path = "src/main.rs"
+
+[lints]
+workspace = true

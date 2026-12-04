@@ -1,10 +1,10 @@
 //! Verified, resumable Distribution push with immutable-before-tag ordering.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -40,7 +40,6 @@ const UPLOAD_CANCELLATION_RETRY_WINDOW: Duration = Duration::from_secs(32);
 const UPLOAD_CANCELLATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const UPLOAD_CANCELLATION_INITIAL_RETRY_DELAY: Duration = Duration::from_millis(20);
 const UPLOAD_CANCELLATION_MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
-static CHECKPOINT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) async fn run(
     client: &RegistryClient,
@@ -1120,31 +1119,13 @@ fn load_checkpoint(directory: &File, name: &str) -> Result<Option<UploadCheckpoi
 
 fn save_checkpoint(directory: &File, name: &str, checkpoint: &UploadCheckpoint) -> Result<()> {
     let bytes = serde_json::to_vec(checkpoint).context("encoding upload checkpoint")?;
-    let sequence = CHECKPOINT_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary_name = format!(".{name}.{}.{}.tmp", std::process::id(), sequence);
-    let descriptor = rustix::fs::openat(
+    aos_fs::write_atomic_at(
         directory,
-        &temporary_name,
-        rustix::fs::OFlags::WRONLY
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::EXCL
-            | rustix::fs::OFlags::CLOEXEC
-            | rustix::fs::OFlags::NOFOLLOW,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        OsStr::new(name),
+        &bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
     )
-    .context("creating temporary upload checkpoint")?;
-    let mut temporary = File::from(descriptor);
-    temporary
-        .write_all(&bytes)
-        .context("writing upload checkpoint")?;
-    temporary.sync_all().context("syncing upload checkpoint")?;
-    set_file_private(&mut temporary)?;
-    drop(temporary);
-    if let Err(error) = rustix::fs::renameat(directory, &temporary_name, directory, name) {
-        let _ = rustix::fs::unlinkat(directory, &temporary_name, rustix::fs::AtFlags::empty());
-        return Err(error).context("persisting upload checkpoint");
-    }
-    Ok(())
+    .context("persisting upload checkpoint")
 }
 
 fn validate_checkpoint(
@@ -1327,15 +1308,5 @@ fn write_new_state_marker(directory: &File, bytes: &[u8]) -> Result<()> {
     let mut file = File::from(descriptor);
     file.write_all(bytes)?;
     file.sync_all()?;
-    Ok(())
-}
-
-fn set_file_private(file: &mut File) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .context("setting private upload-checkpoint mode")?;
-    }
     Ok(())
 }

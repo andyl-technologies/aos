@@ -101,8 +101,7 @@ impl JsonLimits {
             bail!("{label} exceeds the {} byte limit", self.max_bytes);
         }
 
-        let value = json::parse_json(bytes, label)?;
-        self.check_value(&value, label)?;
+        let value = json::parse_json_bounded(bytes, self, label)?;
         serde_json::from_value(value)
             .map_err(|error| anyhow::anyhow!("invalid {label} schema: {error}"))
     }
@@ -164,6 +163,7 @@ fn add_items(items: &mut usize, additional: usize, limits: &JsonLimits, label: &
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use serde::Deserialize;
 

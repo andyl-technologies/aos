@@ -260,7 +260,7 @@ impl TransferEngine {
                         }
 
                         // Hash verification on body if available.
-                        if let (Some(ref spec), Some(ref body)) = (&hash_spec, &result.body) {
+                        if let (Some(spec), Some(body)) = (&hash_spec, &result.body) {
                             let mut hasher =
                                 StreamingHasher::with_expected(spec.algorithm, &spec.expected);
                             hasher.update(body);
@@ -600,7 +600,7 @@ impl TransferEngine {
         }
 
         // Hash verification on body if available.
-        if let (Some(ref spec), Some(ref body)) = (&request.hash, &result.body) {
+        if let (Some(spec), Some(body)) = (&request.hash, &result.body) {
             let mut hasher = StreamingHasher::with_expected(spec.algorithm, &spec.expected);
             hasher.update(body);
             let hash_result = hasher.finalize();

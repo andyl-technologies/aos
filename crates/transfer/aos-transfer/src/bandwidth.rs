@@ -65,7 +65,10 @@ impl BandwidthLimiter {
                 self.refill();
 
                 let available = {
-                    let mut tokens = self.tokens.lock().unwrap();
+                    let mut tokens = self
+                        .tokens
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if *tokens >= chunk as f64 {
                         *tokens -= chunk as f64;
                         true
@@ -85,7 +88,10 @@ impl BandwidthLimiter {
                 }
 
                 let needed = {
-                    let tokens = self.tokens.lock().unwrap();
+                    let tokens = self
+                        .tokens
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     (chunk as f64 - *tokens).max(0.0)
                 };
                 let sleep_secs = needed / current_rate as f64;
@@ -125,7 +131,10 @@ impl BandwidthLimiter {
 
         let now = Instant::now();
         let elapsed = {
-            let mut last = self.last_refill.lock().unwrap();
+            let mut last = self
+                .last_refill
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let elapsed = now.duration_since(*last);
             *last = now;
             elapsed
@@ -134,7 +143,10 @@ impl BandwidthLimiter {
         let new_tokens = elapsed.as_secs_f64() * rate as f64;
         let max = self.max_burst.load(Ordering::Relaxed) as f64;
 
-        let mut tokens = self.tokens.lock().unwrap();
+        let mut tokens = self
+            .tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *tokens = (*tokens + new_tokens).min(max);
     }
 }

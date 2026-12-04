@@ -5,11 +5,10 @@ mod success;
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -1328,47 +1327,9 @@ fn retired_payload_is_absent(
     Ok(true)
 }
 
-static WRITE_ATOMIC_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("boot platform path has no parent")?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("boot platform path is not UTF-8")?;
-    let (temporary, mut file) = create_atomic_temporary(parent, name)?;
-    let result = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        sync_parent(path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-fn create_atomic_temporary(parent: &Path, name: &str) -> Result<(PathBuf, fs::File)> {
-    for _ in 0..1024 {
-        let sequence = WRITE_ATOMIC_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".{name}.{}.{sequence}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&temporary)
-        {
-            Ok(file) => return Ok((temporary, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("creating temporary file {}", temporary.display()));
-            }
-        }
-    }
-    bail!("boot platform temporary names exhausted")
+    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new().mode(0o600))
+        .with_context(|| format!("atomically writing boot platform file {}", path.display()))
 }
 
 fn validate_retention(
@@ -1580,9 +1541,8 @@ fn now_millis() -> Result<u64> {
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
-    let parent = path.parent().context("boot platform path has no parent")?;
-    fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::sync_parent(path)
+        .with_context(|| format!("syncing parent directory of {}", path.display()))
 }
 
 fn selected_entry() -> Result<Option<String>> {

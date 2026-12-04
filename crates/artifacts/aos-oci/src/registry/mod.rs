@@ -14,7 +14,7 @@ pub use push::verified_release_graph;
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -840,39 +840,14 @@ fn http_client_builder() -> reqwest::ClientBuilder {
 
 fn validate_remote_ip(address: IpAddr) -> Result<()> {
     let allowed = match address {
-        IpAddr::V4(address) => is_remote_ipv4(address),
-        IpAddr::V6(address) => is_remote_ipv6(address),
+        IpAddr::V4(address) => aos_core::net::is_global_ipv4(address),
+        IpAddr::V6(address) => aos_core::net::is_global_ipv6(address),
     };
     ensure!(
         allowed,
         "remote endpoint resolves to a local or non-routable address"
     );
     Ok(())
-}
-
-fn is_remote_ipv4(address: Ipv4Addr) -> bool {
-    let octets = address.octets();
-    !(address.is_loopback()
-        || address.is_private()
-        || address.is_link_local()
-        || address.is_multicast()
-        || address.is_unspecified()
-        || octets[0] == 0
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
-        || (octets[0] == 198 && matches!(octets[1], 18 | 19))
-        || octets[0] >= 224)
-}
-
-fn is_remote_ipv6(address: Ipv6Addr) -> bool {
-    if let Some(mapped) = address.to_ipv4_mapped() {
-        return is_remote_ipv4(mapped);
-    }
-    !(address.is_loopback()
-        || address.is_unique_local()
-        || address.is_unicast_link_local()
-        || address.is_multicast()
-        || address.is_unspecified())
 }
 
 fn validate_blob_redirect(origin: &Url, redirect: &Url) -> Result<()> {

@@ -327,7 +327,7 @@ impl AuthStore {
                 .map_err(|e| anyhow::anyhow!("auth store lock poisoned: {e}"))?;
             match creds.get(&key) {
                 Some(Credential::Bearer {
-                    refresh: Some(ref rc),
+                    refresh: Some(rc),
                     ..
                 }) => Some(rc.clone()),
                 _ => None,
@@ -375,7 +375,7 @@ impl AuthStore {
             .credentials
             .write()
             .map_err(|e| anyhow::anyhow!("auth store lock poisoned: {e}"))?;
-        if let Some(Credential::Bearer { ref mut token, .. }) = creds.get_mut(&key) {
+        if let Some(Credential::Bearer { token, .. }) = creds.get_mut(&key) {
             token.zeroize();
             *token = new_token;
         }

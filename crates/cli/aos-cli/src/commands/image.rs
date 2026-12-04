@@ -486,7 +486,8 @@ async fn download_store_backed_image(
         .first()
         .context("image cache returned no NAR download")?;
     verify_download_hash(&result.local_path, &result.download_hash)?;
-    verify_nar_hash_with_compression(&result.local_path, &image.nar_hash, &result.compression)
+    let compression = aos_nar::cache::NarCompression::parse(&result.compression)?;
+    verify_nar_hash_with_compression(&result.local_path, &image.nar_hash, compression)
         .with_context(|| format!("verifying image NAR for {}", image.store_path))?;
     let started = Instant::now();
     let transfer = printer.transfer("Extracting verified image NAR", image.byte_size);
@@ -501,7 +502,7 @@ async fn download_store_backed_image(
         &mut writer,
         image.byte_size,
         image.nar_size,
-        &result.compression,
+        compression,
     )?;
     destination.restore_sink(sink)?;
     destination.sync_all()?;

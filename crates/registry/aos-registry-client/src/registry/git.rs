@@ -1985,140 +1985,11 @@ fn channel_refresh_error_at(
     }
 }
 
-/// Current Unix time in seconds (0 if the clock is before the epoch).
-fn unix_now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+use aos_core::time::{format_iso8601_utc, parse_iso8601_utc_secs, unix_now_secs};
 
 /// Return the current timestamp in ISO 8601 format.
-///
-/// Uses a simple implementation to avoid pulling in the `chrono` crate.
 fn chrono_now() -> String {
-    // Format: 2026-02-16T10:30:00Z
-    // We use std::time::SystemTime and manually format.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs();
-
-    // Simple UTC formatting (no leap seconds, good enough for timestamps).
-    let days = secs / 86400;
-    let time_of_day = secs % 86400;
-    let hours = time_of_day / 3600;
-    let minutes = (time_of_day % 3600) / 60;
-    let seconds = time_of_day % 60;
-
-    // Days since epoch to year/month/day.
-    let (year, month, day) = days_to_ymd(days);
-
-    format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
-}
-
-/// Parse a strict `YYYY-MM-DDTHH:MM:SSZ` timestamp into Unix seconds.
-///
-/// The inverse of [`chrono_now`]; both deliberately avoid the `chrono`
-/// dependency.
-fn parse_iso8601_utc_secs(input: &str) -> Result<u64> {
-    if input.len() != 20
-        || !input.ends_with('Z')
-        || &input[4..5] != "-"
-        || &input[7..8] != "-"
-        || &input[10..11] != "T"
-        || &input[13..14] != ":"
-        || &input[16..17] != ":"
-    {
-        bail!("timestamp must be YYYY-MM-DDTHH:MM:SSZ");
-    }
-
-    let year = parse_decimal(&input[0..4], "year")?;
-    let month = parse_decimal(&input[5..7], "month")?;
-    let day = parse_decimal(&input[8..10], "day")?;
-    let hour = parse_decimal(&input[11..13], "hour")?;
-    let minute = parse_decimal(&input[14..16], "minute")?;
-    let second = parse_decimal(&input[17..19], "second")?;
-
-    if hour > 23 || minute > 59 || second > 59 {
-        bail!("timestamp time is out of range");
-    }
-
-    let days = ymd_to_days(year, month, day)?;
-    Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
-}
-
-/// Parse an all-digit timestamp field, naming it in error messages.
-fn parse_decimal(input: &str, field: &str) -> Result<u64> {
-    if input.is_empty() || !input.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("timestamp {field} is not numeric");
-    }
-    input
-        .parse()
-        .with_context(|| format!("parsing timestamp {field}"))
-}
-
-/// Convert days since Unix epoch to (year, month, day).
-fn days_to_ymd(days: u64) -> (u64, u64, u64) {
-    // Civil date from day count algorithm (Rata Die variant).
-    let z = days + 719468;
-    let era = z / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
-}
-
-/// Convert a calendar date to days since the Unix epoch (inverse of
-/// [`days_to_ymd`]), rejecting out-of-range and pre-epoch dates.
-fn ymd_to_days(year: u64, month: u64, day: u64) -> Result<u64> {
-    if !(1..=12).contains(&month) {
-        bail!("timestamp month is out of range");
-    }
-    let max_day = days_in_month(year, month);
-    if day == 0 || day > max_day {
-        bail!("timestamp day is out of range");
-    }
-
-    let year = year as i64;
-    let month = month as i64;
-    let day = day as i64;
-    let adjusted_year = year - i64::from(month <= 2);
-    let era = if adjusted_year >= 0 {
-        adjusted_year
-    } else {
-        adjusted_year - 399
-    } / 400;
-    let yoe = adjusted_year - era * 400;
-    let month_prime = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * month_prime + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    if days < 0 {
-        bail!("timestamp predates Unix epoch");
-    }
-    Ok(days as u64)
-}
-
-/// Days in a month, accounting for leap-year February.
-fn days_in_month(year: u64, month: u64) -> u64 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-/// Gregorian leap-year rule.
-fn is_leap_year(year: u64) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    format_iso8601_utc(unix_now_secs())
 }
 
 // ---------------------------------------------------------------------------
@@ -2477,25 +2348,25 @@ mod tests {
     #[test]
     fn days_to_ymd_epoch() {
         // Unix epoch: 1970-01-01
-        let (y, m, d) = days_to_ymd(0);
-        assert_eq!((y, m, d), (1970, 1, 1));
+        assert_eq!(aos_core::time::format_iso8601_utc(0), "1970-01-01T00:00:00Z");
     }
 
     #[test]
     fn days_to_ymd_known_date() {
-        // 2026-02-16 is day 20500 since epoch (approx).
-        // Let's verify a well-known date: 2000-01-01 = day 10957.
-        let (y, m, d) = days_to_ymd(10957);
-        assert_eq!((y, m, d), (2000, 1, 1));
+        // Well-known date: 2000-01-01 = day 10957.
+        assert_eq!(
+            aos_core::time::format_iso8601_utc(10_957 * 86_400),
+            "2000-01-01T00:00:00Z"
+        );
     }
 
     #[test]
     fn days_to_ymd_leap_year() {
-        // 2024-02-29 is a leap day. Day 19782 from epoch.
-        // 2024-01-01 = day 19723 from epoch.
-        // Feb 29 = day 19723 + 31 (Jan) + 28 (Feb 1-28) = 19723 + 59 = 19782
-        let (y, m, d) = days_to_ymd(19782);
-        assert_eq!((y, m, d), (2024, 2, 29));
+        // 2024-02-29 is a leap day (day 19782 from epoch).
+        assert_eq!(
+            aos_core::time::format_iso8601_utc(19_782 * 86_400),
+            "2024-02-29T00:00:00Z"
+        );
     }
 
     #[tokio::test]

@@ -70,82 +70,8 @@ pub fn streaming_export(store_path: &str) -> Result<Vec<u8>> {
 /// cannot be spawned, or if the dump or compressor exits with a non-zero
 /// status.
 pub fn streaming_compress(store_path: &str, algorithm: &str, level: i32) -> Result<Vec<u8>> {
-    match algorithm {
-        "zstd" => {
-            // Pipe: nix-store --dump <path> -> zstd -c -<level>
-            let mut dump = Command::new("nix-store")
-                .envs(aos_nix_env())
-                .args(["--dump", store_path])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("spawning nix-store --dump {store_path}"))?;
-
-            let dump_stdout: Stdio = dump.stdout.take().context("no stdout")?.into();
-
-            let level_arg = format!("-{level}");
-            let zstd_output = Command::new("zstd")
-                .args(["-c", &level_arg])
-                .stdin(dump_stdout)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .context("spawning zstd compressor")?;
-
-            dump.wait()?;
-
-            if !zstd_output.status.success() {
-                anyhow::bail!("zstd compression failed for {store_path}");
-            }
-
-            Ok(zstd_output.stdout)
-        }
-        "xz" => {
-            let mut dump = Command::new("nix-store")
-                .envs(aos_nix_env())
-                .args(["--dump", store_path])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("spawning nix-store --dump {store_path}"))?;
-
-            let dump_stdout: Stdio = dump.stdout.take().context("no stdout")?.into();
-
-            let level_arg = format!("-{level}");
-            let xz_output = Command::new("xz")
-                .args(["-c", "-T0", &level_arg])
-                .stdin(dump_stdout)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .context("spawning xz compressor")?;
-
-            dump.wait()?;
-
-            if !xz_output.status.success() {
-                anyhow::bail!("xz compression failed for {store_path}");
-            }
-
-            Ok(xz_output.stdout)
-        }
-        "none" => {
-            // No compression: read directly from nix-store --dump.
-            let output = Command::new("nix-store")
-                .envs(aos_nix_env())
-                .args(["--dump", store_path])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .with_context(|| format!("nix-store --dump {store_path}"))?;
-
-            if !output.status.success() {
-                anyhow::bail!("nix-store --dump failed for {store_path}");
-            }
-
-            Ok(output.stdout)
-        }
-        other => anyhow::bail!("unsupported compression algorithm: {other}"),
-    }
+    let compression = aos_nix::NarDumpCompression::from_algorithm(algorithm, level)?;
+    aos_nix::NarDumpPipeline::new(store_path).dump_compressed(compression)
 }
 
 /// Imports a downloaded NAR into the local store:

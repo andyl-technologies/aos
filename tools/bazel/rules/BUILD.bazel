@@ -26,3 +26,15 @@ rust_lint_config(
     },
     visibility = ["//visibility:public"],
 )
+
+# Universal host-crate lint policy without Crucible's deterministic-state bans
+# (HashMap, SystemTime::now, Instant::now, rand, float_arithmetic).
+rust_lint_config(
+    name = "host_lints",
+    clippy = {
+        "all": "deny",
+        "expect_used": "deny",
+        "unwrap_used": "deny",
+    },
+    visibility = ["//visibility:public"],
+)

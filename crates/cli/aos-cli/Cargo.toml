@@ -49,6 +49,8 @@ path = "tests/support/ability_authority_audit.rs"
 required-features = ["release-fleet-fixture"]
 
 [dependencies]
+aos-fs.workspace = true
+aos-sshsig.workspace = true
 aos-registry-client.workspace = true
 aos-registry-authoring.workspace = true
 aos-deployment-format.workspace = true
@@ -127,3 +129,9 @@ flate2 = { workspace = true }
 tar = { workspace = true }
 uuid = { workspace = true }
 zstd = { workspace = true }
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

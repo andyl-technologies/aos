@@ -19,3 +19,6 @@ tempfile.workspace = true
 [[bin]]
 name = "aos-ebpf-lsm-provider"
 path = "src/main.rs"
+
+[lints]
+workspace = true
