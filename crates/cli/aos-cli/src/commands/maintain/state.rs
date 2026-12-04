@@ -231,6 +231,29 @@ impl StateStore {
         Ok(Some(snapshot))
     }
 
+    /// Writes a content-addressed assessment result and updates the latest pointer.
+    pub(super) fn write_assessment(
+        &self,
+        assessment: &aos_assessment::evaluator::PackageAssessmentV1,
+    ) -> Result<()> {
+        let dir = self.repository.join("assessments");
+        secure_directory(&dir)?;
+        let name = format!("{}.json", assessment.assessment_digest.hex());
+        write_immutable(&dir, &name, assessment)?;
+        atomic_write(&self.repository, "assessment-latest.json", assessment)?;
+        Ok(())
+    }
+
+    /// Reads the latest locally retained assessment result, when present.
+    pub(super) fn read_latest_assessment(
+        &self,
+    ) -> Result<Option<aos_assessment::evaluator::PackageAssessmentV1>> {
+        read_optional(
+            &self.repository.join("assessment-latest.json"),
+            "package assessment",
+        )
+    }
+
     /// Stores one immutable plan beneath its deterministic plan identity.
     pub(super) fn write_plan(&self, plan: &PackageUpdatePlanV1) -> Result<Sha256Digest> {
         plan.validate()?;

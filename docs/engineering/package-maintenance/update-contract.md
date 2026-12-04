@@ -110,6 +110,7 @@ version = upstream.version;
 | `sources.<slot>.fetcher` | `fetchurl` |
 | `sources.<slot>.hashMode` | `flat` or `recursive` |
 | `sources.<slot>.verification` | Optional upstream cryptographic verification contract (`detached-sshsig`, `detached-ed25519`, `detached-openpgp`, or `signed-sha256-sums`) |
+| `components.<name>.security` | Optional sorted security identities (`cpe`, `ecosystem`, `purl`, `git`, `unmapped`), `advisorySources` (`osv`, `nvd`, `kev`, `ghsa`), and `dependencyCoverage`; exported in `passthru.aos.maintenance` without changing build derivation inputs |
 | `policy.lifecycle` | `supported`, `security-only`, `frozen`, or `retiring` |
 | `policy.riskFloor` | `low`, `normal`, `high`, or `critical` |
 

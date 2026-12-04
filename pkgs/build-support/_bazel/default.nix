@@ -327,6 +327,7 @@
       "modules/aos-module-format"
       "registry/aos-registry-format"
       "registry/aos-registry-web"
+      "release/aos-assessment"
       "release/aos-release-format"
     ];
   };

@@ -363,6 +363,36 @@ service PackageService {
   rpc GetPackage(GetPackageRequest) returns (GetPackageResponse);
 }
 
+// Package assessment status, results, alerts, schedules, and reviewed
+// dispositions. Reads consume committed SQL state and never trigger provider I/O.
+service AssessmentService {
+  rpc GetAssessmentStatus(GetAssessmentStatusRequest) returns (GetAssessmentStatusResponse);
+  rpc GetAssessment(GetAssessmentRequest) returns (GetAssessmentResponse);
+  rpc ListAssessmentAlerts(ListAssessmentAlertsRequest) returns (ListAssessmentAlertsResponse);
+  rpc PlanAcknowledgeAssessmentAlert(PlanAcknowledgeAssessmentAlertRequest) returns (TopologyPlanResponse);
+  rpc AcknowledgeAssessmentAlert(ApplyTopologyPlanRequest) returns (AssessmentAlertResponse);
+  rpc ListAssessmentSchedules(ListAssessmentSchedulesRequest) returns (ListAssessmentSchedulesResponse);
+  rpc PlanUpsertAssessmentSchedule(PlanUpsertAssessmentScheduleRequest) returns (TopologyPlanResponse);
+  rpc UpsertAssessmentSchedule(ApplyTopologyPlanRequest) returns (AssessmentScheduleResponse);
+  rpc PlanDeleteAssessmentSchedule(PlanDeleteAssessmentScheduleRequest) returns (TopologyPlanResponse);
+  rpc DeleteAssessmentSchedule(ApplyTopologyPlanRequest) returns (DeleteAssessmentScheduleResponse);
+  rpc ListAssessmentDispositions(ListAssessmentDispositionsRequest) returns (ListAssessmentDispositionsResponse);
+  rpc PlanCreateAssessmentDisposition(PlanCreateAssessmentDispositionRequest) returns (TopologyPlanResponse);
+  rpc CreateAssessmentDisposition(ApplyTopologyPlanRequest) returns (AssessmentDispositionResponse);
+  rpc PlanRevokeAssessmentDisposition(PlanRevokeAssessmentDispositionRequest) returns (TopologyPlanResponse);
+  rpc RevokeAssessmentDisposition(ApplyTopologyPlanRequest) returns (AssessmentDispositionResponse);
+}
+
+// Durable package assessment scan admission and lifecycle control.
+service ScanService {
+  rpc PlanRequestScan(PlanRequestScanRequest) returns (TopologyPlanResponse);
+  rpc RequestScan(ApplyTopologyPlanRequest) returns (AssessmentScanResponse);
+  rpc GetScan(GetScanRequest) returns (AssessmentScanResponse);
+  rpc ListScans(ListScansRequest) returns (ListScansResponse);
+  rpc CancelScan(CancelScanRequest) returns (AssessmentScanResponse);
+  rpc RetryScan(RetryScanRequest) returns (AssessmentScanResponse);
+}
+
 // Authenticated native package references and typed option tooling. Document
 // bytes retain their exact signed options.json identity; search rows are disposable
 // projections generated from native declarations during release indexing.
@@ -5944,4 +5974,292 @@ message StagedRelease {
   // Complete objects verified at every required placement; uploaded_bytes also
   // includes durable accepted multipart and OCI offsets.
   uint64 verified_bytes = 20;
+}
+
+// --- Package assessment and scan messages ------------------------------------
+
+message AssessmentHead {
+  string subject_ref = 1;
+  string package_name = 2;
+  string current_version = 3;
+  // updates or vulnerabilities.
+  string profile = 4;
+  string scan_id = 5;
+  string assessment_digest = 6;
+  // complete, partial, stale, failed, or unassessed.
+  string coverage_state = 7;
+  uint32 update_count = 8;
+  uint32 vulnerability_count = 9;
+  string highest_severity = 10;
+  int64 evaluated_at = 11;
+  int64 expires_at = 12;
+}
+
+message GetAssessmentStatusRequest {
+  string registry_slug = 1;
+  // Optional profile filter: updates or vulnerabilities.
+  string profile = 2;
+  uint32 page_size = 3;
+  string page_token = 4;
+}
+
+message GetAssessmentStatusResponse {
+  string registry_slug = 1;
+  string inventory_digest = 2;
+  int64 inventory_revision = 3;
+  repeated AssessmentHead heads = 4;
+  string next_page_token = 5;
+}
+
+message AssessmentScan {
+  string scan_id = 1;
+  string registry_slug = 2;
+  repeated string profiles = 3;
+  // queued, running, completed, failed, or cancelled.
+  string state = 4;
+  string requested_by = 5;
+  string assessment_digest = 6;
+  uint32 summary_updates = 7;
+  uint32 summary_vulnerabilities = 8;
+  uint32 summary_coverage_gaps = 9;
+  string error_summary = 10;
+  int64 created_at = 11;
+  int64 started_at = 12;
+  int64 completed_at = 13;
+}
+
+message PlanRequestScanRequest {
+  string registry_slug = 1;
+  repeated string profiles = 2;
+  string expected_resource_version = 3;
+  string idempotency_key = 4;
+}
+
+message GetScanRequest {
+  string registry_slug = 1;
+  string scan_id = 2;
+}
+
+message ListScansRequest {
+  string registry_slug = 1;
+  uint32 page_size = 2;
+  string page_token = 3;
+}
+
+message ListScansResponse {
+  repeated AssessmentScan scans = 1;
+  string next_page_token = 2;
+}
+
+message CancelScanRequest {
+  string registry_slug = 1;
+  string scan_id = 2;
+}
+
+message RetryScanRequest {
+  string registry_slug = 1;
+  string scan_id = 2;
+  string idempotency_key = 3;
+}
+
+message AssessmentScanResponse {
+  AssessmentScan scan = 1;
+}
+
+message GetAssessmentRequest {
+  string registry_slug = 1;
+  string scan_id = 2;
+  string assessment_digest = 3;
+}
+
+message AssessmentUpdateFinding {
+  string component_name = 1;
+  string current_version = 2;
+  string candidate_version = 3;
+  string candidate_upstream_id = 4;
+  string provider = 5;
+}
+
+message AssessmentVulnerabilityFinding {
+  string component_name = 1;
+  string advisory_id = 2;
+  repeated string aliases = 3;
+  string severity = 4;
+  uint32 cvss_tenths = 5;
+  bool known_exploited = 6;
+  string summary = 7;
+  string fixed_version = 8;
+  string disposition_id = 9;
+  string disposition_decision = 10;
+  repeated string references = 11;
+}
+
+message AssessmentProfileCoverage {
+  string profile = 1;
+  string state = 2;
+  uint32 components_total = 3;
+  uint32 components_evaluated = 4;
+  repeated string reasons = 5;
+}
+
+message AssessmentSubjectResult {
+  string subject_ref = 1;
+  string package_name = 2;
+  string current_version = 3;
+  repeated AssessmentProfileCoverage coverage = 4;
+  repeated AssessmentUpdateFinding updates = 5;
+  repeated AssessmentVulnerabilityFinding vulnerabilities = 6;
+}
+
+message GetAssessmentResponse {
+  string scan_id = 1;
+  string assessment_digest = 2;
+  int64 evaluated_at = 3;
+  uint32 subjects_total = 4;
+  uint32 subjects_with_updates = 5;
+  uint32 unresolved_vulnerabilities = 6;
+  uint32 dispositioned_vulnerabilities = 7;
+  uint32 coverage_gaps = 8;
+  repeated AssessmentSubjectResult subjects = 9;
+}
+
+message AssessmentAlert {
+  string alert_id = 1;
+  string registry_slug = 2;
+  string subject_ref = 3;
+  string profile = 4;
+  string finding_key = 5;
+  string severity = 6;
+  // open, acknowledged, or resolved.
+  string state = 7;
+  string title = 8;
+  int64 first_seen_at = 9;
+  int64 last_seen_at = 10;
+  int64 resolved_at = 11;
+  string acknowledged_by = 12;
+  int64 acknowledged_at = 13;
+  string acknowledgement_note = 14;
+  int64 revision = 15;
+  string last_scan_id = 16;
+}
+
+message ListAssessmentAlertsRequest {
+  string registry_slug = 1;
+  // Optional filter: open, acknowledged, or resolved.
+  string state = 2;
+  uint32 page_size = 3;
+  string page_token = 4;
+}
+
+message ListAssessmentAlertsResponse {
+  repeated AssessmentAlert alerts = 1;
+  string next_page_token = 2;
+}
+
+message PlanAcknowledgeAssessmentAlertRequest {
+  string registry_slug = 1;
+  string alert_id = 2;
+  string note = 3;
+  string expected_resource_version = 4;
+  string idempotency_key = 5;
+}
+
+message AssessmentAlertResponse {
+  AssessmentAlert alert = 1;
+}
+
+message AssessmentSchedule {
+  string schedule_id = 1;
+  string registry_slug = 2;
+  string name = 3;
+  repeated string profiles = 4;
+  int64 interval_seconds = 5;
+  bool enabled = 6;
+  int64 service_account_id = 7;
+  int64 next_due_at = 8;
+  int64 last_run_at = 9;
+  string last_scan_id = 10;
+  int64 revision = 11;
+  string created_by = 12;
+  int64 updated_at = 13;
+}
+
+message ListAssessmentSchedulesRequest {
+  string registry_slug = 1;
+}
+
+message ListAssessmentSchedulesResponse {
+  repeated AssessmentSchedule schedules = 1;
+}
+
+message PlanUpsertAssessmentScheduleRequest {
+  string registry_slug = 1;
+  string name = 2;
+  repeated string profiles = 3;
+  int64 interval_seconds = 4;
+  bool enabled = 5;
+  int64 service_account_id = 6;
+  string expected_resource_version = 7;
+  string idempotency_key = 8;
+}
+
+message AssessmentScheduleResponse {
+  AssessmentSchedule schedule = 1;
+}
+
+message PlanDeleteAssessmentScheduleRequest {
+  string registry_slug = 1;
+  string schedule_id = 2;
+  string expected_resource_version = 3;
+  string idempotency_key = 4;
+}
+
+message DeleteAssessmentScheduleResponse {
+  string schedule_id = 1;
+  bool deleted = 2;
+}
+
+message AssessmentDisposition {
+  string disposition_id = 1;
+  string registry_slug = 2;
+  string subject_ref = 3;
+  string advisory_id = 4;
+  // not-affected, mitigated, or accepted-risk.
+  string decision = 5;
+  string justification = 6;
+  int64 expires_at = 7;
+  string reviewed_by = 8;
+  int64 reviewed_at = 9;
+  int64 revoked_at = 10;
+}
+
+message ListAssessmentDispositionsRequest {
+  string registry_slug = 1;
+  bool active_only = 2;
+}
+
+message ListAssessmentDispositionsResponse {
+  repeated AssessmentDisposition dispositions = 1;
+}
+
+message PlanCreateAssessmentDispositionRequest {
+  string registry_slug = 1;
+  string subject_ref = 2;
+  string advisory_id = 3;
+  string decision = 4;
+  string justification = 5;
+  int64 expires_at = 6;
+  string expected_resource_version = 7;
+  string idempotency_key = 8;
+}
+
+message PlanRevokeAssessmentDispositionRequest {
+  string registry_slug = 1;
+  string disposition_id = 2;
+  string expected_resource_version = 3;
+  string idempotency_key = 4;
+}
+
+message AssessmentDispositionResponse {
+  AssessmentDisposition disposition = 1;
 }

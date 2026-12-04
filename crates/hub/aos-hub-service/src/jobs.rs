@@ -114,6 +114,15 @@ pub enum Job {
         /// Stable delivery identity; queue retries resolve and claim this row.
         delivery_id: String,
     },
+    /// Execute one queued package assessment scan asynchronously.
+    RunAssessmentScan {
+        /// Owning registry ID.
+        registry_id: i64,
+        /// Stable scan identifier to claim and evaluate.
+        scan_id: String,
+    },
+    /// Dispatch due recurring package assessment schedules into queued scans.
+    DispatchAssessmentSchedules,
 }
 
 /// Current durable queue-envelope format.
@@ -279,6 +288,8 @@ impl JobEnvelope {
             Job::ResetIndex { .. } => "reset_index",
             Job::RefreshPublicationObject { .. } => "refresh_publication_object",
             Job::DeliverWebhook { .. } => "deliver_webhook",
+            Job::RunAssessmentScan { .. } => "run_assessment_scan",
+            Job::DispatchAssessmentSchedules => "dispatch_assessment_schedules",
         }
     }
 }

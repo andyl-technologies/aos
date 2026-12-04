@@ -310,22 +310,178 @@
     inherit derivation;
   };
 
+  requireBoundedText = label: maxLen: value:
+    if
+      builtins.isString value
+      && value != ""
+      && builtins.stringLength value <= maxLen
+      && builtins.match ".*[[:cntrl:]].*" value == null
+    then value
+    else throw "mkUpstream: ${label} must be bounded non-empty text without control characters";
+
+  requireCpeField = label: value: let
+    checked = requireBoundedText "security CPE ${label}" 256 value;
+  in
+    if checked == "-" || builtins.match ".*[*?:\\\\].*" checked != null
+    then throw "mkUpstream: security CPE ${label} cannot contain wildcards or escape characters"
+    else checked;
+
+  normalizeSecurityIdentity = value: let
+    kind = requireEnum "security identity kind" ["cpe" "ecosystem" "git" "purl" "unmapped"] (value.kind or null);
+  in
+    if kind == "cpe"
+    then let
+      checked = assertFields "CPE security identity" ["kind" "part" "vendor" "product"] ["edition" "targetSoftware" "targetHardware"] value;
+    in
+      {
+        inherit kind;
+        part = requireEnum "CPE part" ["a" "o" "h"] checked.part;
+        vendor = requireCpeField "vendor" checked.vendor;
+        product = requireCpeField "product" checked.product;
+      }
+      // lib.optionalAttrs (checked ? edition) {
+        edition = requireCpeField "edition" checked.edition;
+      }
+      // lib.optionalAttrs (checked ? targetSoftware) {
+        targetSoftware = requireCpeField "targetSoftware" checked.targetSoftware;
+      }
+      // lib.optionalAttrs (checked ? targetHardware) {
+        targetHardware = requireCpeField "targetHardware" checked.targetHardware;
+      }
+    else if kind == "ecosystem"
+    then let
+      checked = assertFields "ecosystem security identity" ["kind" "ecosystem" "name"] [] value;
+    in {
+      inherit kind;
+      ecosystem = requireBoundedText "security ecosystem" 128 checked.ecosystem;
+      name = requireBoundedText "security ecosystem package name" 512 checked.name;
+    }
+    else if kind == "purl"
+    then let
+      checked = assertFields "PURL security identity" ["kind" "value"] [] value;
+      purl = requireBoundedText "security PURL" 2048 checked.value;
+    in
+      if builtins.match "pkg:[a-z][a-z0-9.+-]*/.+" purl == null
+      then throw "mkUpstream: security PURL must begin with a valid pkg:<type>/... coordinate"
+      else {
+        inherit kind;
+        value = purl;
+      }
+    else if kind == "git"
+    then let
+      checked = assertFields "Git security identity" ["kind" "repository" "commit"] [] value;
+      repository = requireBoundedText "security Git repository" 2048 checked.repository;
+      commit = requireBoundedText "security Git commit" 64 checked.commit;
+    in
+      if
+        builtins.match "https://[A-Za-z0-9.-]+(:[0-9]+)?/[^@?#[:cntrl:]]+" repository
+        == null
+        || !(builtins.elem (builtins.stringLength commit) [40 64])
+        || builtins.match "[0-9a-f]+" commit == null
+      then throw "mkUpstream: security Git identity requires credential-free HTTPS URL and 40/64-char hex commit"
+      else {
+        inherit kind repository commit;
+      }
+    else let
+      checked = assertFields "unmapped security identity" ["kind" "reason" "explanation"] [] value;
+    in {
+      inherit kind;
+      reason = requireBoundedText "unmapped reason" 128 checked.reason;
+      explanation = requireBoundedText "unmapped explanation" 2048 checked.explanation;
+    };
+
+  securityIdentityKey = identity:
+    [identity.kind]
+    ++ (
+      if identity.kind == "cpe"
+      then [
+        identity.part
+        identity.vendor
+        identity.product
+        (identity.edition or "")
+        (identity.targetSoftware or "")
+        (identity.targetHardware or "")
+      ]
+      else if identity.kind == "ecosystem"
+      then [identity.ecosystem identity.name]
+      else if identity.kind == "git"
+      then [identity.repository identity.commit]
+      else if identity.kind == "purl"
+      then [identity.value]
+      else [identity.reason identity.explanation]
+    );
+
+  tupleLess = left: right:
+    if left == []
+    then right != []
+    else if right == []
+    then false
+    else if builtins.head left == builtins.head right
+    then tupleLess (builtins.tail left) (builtins.tail right)
+    else builtins.head left < builtins.head right;
+
+  normalizeSecurity = security: let
+    checked = assertFields "component security" ["identities"] ["advisorySources" "dependencyCoverage"] security;
+    rawIdentities =
+      if builtins.isList checked.identities && checked.identities != [] && builtins.length checked.identities <= 32
+      then builtins.map normalizeSecurityIdentity checked.identities
+      else throw "mkUpstream: security.identities must contain between 1 and 32 declarations";
+    sortedIdentities = builtins.sort (left: right: tupleLess (securityIdentityKey left) (securityIdentityKey right)) (lib.unique rawIdentities);
+    advisorySources =
+      if checked ? advisorySources
+      then let
+        raw =
+          if builtins.isList checked.advisorySources && builtins.length checked.advisorySources <= 8
+          then builtins.map (requireEnum "security advisorySource" ["ghsa" "kev" "nvd" "osv"]) checked.advisorySources
+          else throw "mkUpstream: security.advisorySources must be a bounded list of provider names";
+      in
+        if raw != builtins.sort builtins.lessThan (lib.unique raw)
+        then throw "mkUpstream: security.advisorySources must be sorted and unique"
+        else raw
+      else [];
+    coverage =
+      if checked ? dependencyCoverage
+      then let
+        cov = assertFields "security.dependencyCoverage" ["state" "basis"] [] checked.dependencyCoverage;
+      in {
+        state = requireEnum "dependencyCoverage.state" ["complete" "partial" "unknown"] cov.state;
+        basis = requireBoundedText "dependencyCoverage.basis" 2048 cov.basis;
+      }
+      else null;
+  in
+    if rawIdentities != sortedIdentities
+    then throw "mkUpstream: security.identities must be sorted and unique"
+    else
+      {
+        identities = rawIdentities;
+      }
+      // lib.optionalAttrs (advisorySources != []) {
+        inherit advisorySources;
+      }
+      // lib.optionalAttrs (coverage != null) {
+        dependencyCoverage = coverage;
+      };
+
   normalizeComponent = components: componentName: component: let
-    checked = assertFields "component '${componentName}'" ["current" "discovery" "releasePolicy" "sources"] [] component;
+    checked = assertFields "component '${componentName}'" ["current" "discovery" "releasePolicy" "sources"] ["security"] component;
     current = assertFields "component '${componentName}'.current" ["upstreamId" "comparisonVersion"] [] checked.current;
     discovery = assertFields "component '${componentName}'.discovery" ["primary"] ["advisors"] checked.discovery;
     sources = builtins.mapAttrs (normalizeSource components) checked.sources;
   in {
-    metadata = {
-      current = {
-        upstreamId = requireString "current upstreamId" current.upstreamId;
-        comparisonVersion = requireString "current comparisonVersion" current.comparisonVersion;
+    metadata =
+      {
+        current = {
+          upstreamId = requireString "current upstreamId" current.upstreamId;
+          comparisonVersion = requireString "current comparisonVersion" current.comparisonVersion;
+        };
+        primary = normalizeProvider discovery.primary;
+        advisors = normalizeAdvisors (discovery.advisors or {});
+        releasePolicy = normalizeReleasePolicy checked.releasePolicy;
+        sources = builtins.mapAttrs (_: value: value.metadata) sources;
+      }
+      // lib.optionalAttrs (checked ? security) {
+        security = normalizeSecurity checked.security;
       };
-      primary = normalizeProvider discovery.primary;
-      advisors = normalizeAdvisors (discovery.advisors or {});
-      releasePolicy = normalizeReleasePolicy checked.releasePolicy;
-      sources = builtins.mapAttrs (_: value: value.metadata) sources;
-    };
     sourceDerivations = builtins.mapAttrs (_: value: value.derivation) sources;
   };
 

@@ -74,6 +74,7 @@ aos-nix-docs = { workspace = true }
 aos-module-docs = { workspace = true }
 aos-package-manager = { workspace = true }
 aos-registry-format = { workspace = true }
+aos-assessment = { workspace = true }
 aos-package-maintenance = { workspace = true }
 aos-advisory = { workspace = true }
 aos-release-format = { workspace = true }

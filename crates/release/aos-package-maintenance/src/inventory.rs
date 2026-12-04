@@ -352,6 +352,9 @@ pub struct Component {
     pub release_policy: ReleasePolicy,
     /// Source slots updated atomically for this component.
     pub sources: BTreeMap<SourceSlotId, SourceSlot>,
+    /// Optional declarative security identities and advisory source preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<aos_assessment::model::ComponentSecurity>,
 }
 
 impl Component {
@@ -385,6 +388,9 @@ impl Component {
         }
         for (slot_id, slot) in &self.sources {
             slot.validate(slot_id, unit_id, component_id, components)?;
+        }
+        if let Some(security) = &self.security {
+            security.validate()?;
         }
         Ok(())
     }

@@ -73,6 +73,7 @@
 #[cfg(all(feature = "test-support", not(debug_assertions)))]
 compile_error!("the aos-hub test-support feature must never be enabled in a release build");
 
+pub mod assessment;
 pub mod auth;
 pub mod cloudflare;
 /// The crawl-policy value type, re-exported from [`aos_hub_model::crawl`]; keeps

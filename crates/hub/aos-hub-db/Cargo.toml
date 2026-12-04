@@ -11,6 +11,8 @@ unicode-normalization = { workspace = true }
 rand = { workspace = true }
 semver = { workspace = true }
 aos-hub-model = { workspace = true }
+aos-assessment = { workspace = true }
+aos-core = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 aos-registry-format = { workspace = true }
