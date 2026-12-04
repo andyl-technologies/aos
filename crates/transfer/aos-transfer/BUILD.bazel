@@ -13,6 +13,41 @@ PACKAGE = aos_rust_package(
     description = "HTTP, S3, and SSH artifact transfer primitives",
 )
 
+COMMON_DEPS = [
+    "//crates/modules/aos-module-format:aos_module_format",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:aws-config",
+    "@aos_crates//:aws-sdk-s3",
+    "@aos_crates//:aws-types",
+    "@aos_crates//:bytes",
+    "@aos_crates//:digest",
+    "@aos_crates//:futures-util",
+    "@aos_crates//:hex",
+    "@aos_crates//:rand",
+    "@aos_crates//:reqwest",
+    "@aos_crates//:rustix",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:ssh2",
+    "@aos_crates//:tempfile",
+    "@aos_crates//:tokio",
+    "@aos_crates//:tokio-util",
+    "@aos_crates//:tracing",
+    "@aos_crates//:url",
+]
+
+rust_library(
+    name = "aos_transfer_base",
+    crate_name = "aos_transfer",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["transfer"],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS,
+)
+
 rust_library(
     name = "aos_transfer",
     crate_name = "aos_transfer",
@@ -24,32 +59,11 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = [
+    deps = COMMON_DEPS + [
         "//crates/hub/aos-hub-api:aos_hub_api",
-        "//crates/modules/aos-module-format:aos_module_format",
-        "@aos_crates//:anyhow",
-        "@aos_crates//:aws-config",
-        "@aos_crates//:aws-sdk-s3",
-        "@aos_crates//:aws-types",
         "@aos_crates//:base64",
-        "@aos_crates//:bytes",
-        "@aos_crates//:digest",
-        "@aos_crates//:futures-util",
-        "@aos_crates//:hex",
         "@aos_crates//:md-5",
-        "@aos_crates//:rand",
-        "@aos_crates//:reqwest",
         "@aos_crates//:rusqlite",
-        "@aos_crates//:rustix",
-        "@aos_crates//:serde",
-        "@aos_crates//:serde_json",
-        "@aos_crates//:sha2",
-        "@aos_crates//:ssh2",
-        "@aos_crates//:tempfile",
-        "@aos_crates//:tokio",
-        "@aos_crates//:tokio-util",
-        "@aos_crates//:tracing",
-        "@aos_crates//:url",
     ],
 )
 

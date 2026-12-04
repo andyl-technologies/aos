@@ -30,7 +30,7 @@ rust_library(
         "//crates/core/aos-core:aos_core",
         "//crates/modules/aos-module-format:aos_module_format",
         "//crates/nix/aos-nix:aos_nix",
-        "//crates/transfer/aos-transfer:aos_transfer",
+        "//crates/transfer/aos-transfer:aos_transfer_base",
         "@aos_crates//:anyhow",
         "@aos_crates//:base64",
         "@aos_crates//:hex",
