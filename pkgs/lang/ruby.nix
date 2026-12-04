@@ -36,84 +36,28 @@
   );
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "ruby";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Ruby prints the exact integer result 42.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A Ruby program that maps and sums two integers.";
+        operation = "Execute the program with the packaged Ruby interpreter.";
+        expected = "Ruby prints the exact integer result 42.";
+        argv = ["@out@/bin/ruby" "answer.rb"];
+        files = {
           "answer.rb" = "puts [19, 23].map { |value| value }.sum\n";
         };
-        "input" = "A Ruby program that maps and sums two integers.";
-        "operation" = "Execute the program with the packaged Ruby interpreter.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/ruby"
-              "answer.rb"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "42\n";
-            };
-          }
-        ];
+        stdout = "42\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Ruby rejects the program with its syntax-error status.";
-        "files" = {
+      badInput = {
+        input = "A Ruby method definition with an unclosed parameter list.";
+        operation = "Ask Ruby to check the malformed program's syntax.";
+        expected = "Ruby rejects the program with its syntax-error status.";
+        argv = ["@out@/bin/ruby" "-c" "invalid.rb"];
+        files = {
           "invalid.rb" = "def answer(\n  42\nend\n";
         };
-        "input" = "A Ruby method definition with an unclosed parameter list.";
-        "operation" = "Ask Ruby to check the malformed program's syntax.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/ruby"
-              "-c"
-              "invalid.rb"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

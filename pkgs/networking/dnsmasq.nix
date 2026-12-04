@@ -21,63 +21,26 @@
   version = "2.93";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "dnsmasq";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Dnsmasq accepts the configuration without starting a daemon.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A self-contained dnsmasq configuration with DNS and DHCP disabled.";
+        operation = "Parse and validate the configuration with dnsmasq's test mode.";
+        expected = "Dnsmasq accepts the configuration without starting a daemon.";
+        argv = ["@out@/sbin/dnsmasq" "--test" "--conf-file=dnsmasq.conf"];
+        files = {
           "dnsmasq.conf" = "port=0\nno-dhcp-interface=*\nlog-facility=-\n";
         };
-        "input" = "A self-contained dnsmasq configuration with DNS and DHCP disabled.";
-        "operation" = "Parse and validate the configuration with dnsmasq's test mode.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/sbin/dnsmasq"
-              "--test"
-              "--conf-file=dnsmasq.conf"
-            ];
-            "exit_code" = 0;
-          }
-        ];
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Dnsmasq rejects the unknown directive with status 1.";
-        "files" = {
+      badInput = {
+        input = "A dnsmasq configuration containing an unknown directive.";
+        operation = "Parse the malformed configuration in test mode.";
+        expected = "Dnsmasq rejects the unknown directive with status 1.";
+        argv = ["@out@/sbin/dnsmasq" "--test" "--conf-file=invalid.conf"];
+        files = {
           "invalid.conf" = "aos-not-a-dnsmasq-option=42\n";
         };
-        "input" = "A dnsmasq configuration containing an unknown directive.";
-        "operation" = "Parse the malformed configuration in test mode.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/sbin/dnsmasq"
-              "--test"
-              "--conf-file=invalid.conf"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

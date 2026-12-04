@@ -17,39 +17,7 @@
   };
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "opentofu";
     # OpenTofu keeps configuration and state compatible within the 1.x series.
@@ -96,11 +64,12 @@ in
       cp LICENSE "$out/share/licenses/opentofu/"
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A configuration with a local value and an output, using no providers.";
         operation = "Initialize the working directory and apply the configuration.";
         expected = "OpenTofu records the computed output in local state.";
+        argv = ["@python@" "probe.py"];
         files = {
           "main.tf" = ''
             locals {
@@ -127,20 +96,14 @@ in
             print("tofu apply passed")
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 0;
-            stdout.exact = "tofu apply passed\n";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        stdout = "tofu apply passed\n";
+        stderr = "";
       };
       badInput = {
         input = "A configuration file with an unclosed block.";
         operation = "Check the file with tofu fmt.";
         expected = "OpenTofu reports the HCL syntax error and leaves the file unchanged.";
+        argv = ["@python@" "probe.py"];
         files = {
           "main.tf" = "output \"broken\" {\n  value = 1\n";
           "probe.py" = ''
@@ -158,16 +121,9 @@ in
             raise SystemExit(7)
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 7;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "tofu rejected invalid input\n";
-          }
-        ];
-        artifacts = [];
+        exitCode = 7;
+        stdout = "";
+        stderr = "tofu rejected invalid input\n";
       };
     };
 

@@ -1,23 +1,10 @@
 ##! Package-owned OCI container and native deployment artifact backend.
-{mkDerivation}:
+{
+  lib,
+  mkDerivation,
+}:
 mkDerivation {
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-    ];
-    target = [];
-    role = "build-input";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxBuildInput;
   pname = "aos-oci-backend";
   version = "1";
   src = null;

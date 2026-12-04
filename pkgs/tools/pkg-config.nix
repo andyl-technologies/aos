@@ -40,58 +40,28 @@
   '';
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "pkg-config";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "pkg-config accepts the metadata without diagnostics.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A complete pkg-config metadata document.";
+        operation = "Validate its variables and required package fields through pkg-config.";
+        expected = "pkg-config accepts the metadata without diagnostics.";
+        argv = ["@out@/bin/pkg-config" "--validate" "qualification.pc"];
+        files = {
           "qualification.pc" = "prefix=/qualification\nName: qualification\nDescription: qualification metadata\nVersion: 1.0\nLibs: -L\${prefix}/lib -lqualification\nCflags: -I\${prefix}/include\n";
         };
-        "input" = "A complete pkg-config metadata document.";
-        "operation" = "Validate its variables and required package fields through pkg-config.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/pkg-config"
-              "--validate"
-              "qualification.pc"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stdout = "";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "pkg-config rejects the document with status 1.";
-        "files" = {
+      badInput = {
+        input = "A metadata document whose Name field lacks its required colon.";
+        operation = "Validate the malformed document through pkg-config.";
+        expected = "pkg-config rejects the document with status 1.";
+        argv = ["@out@/bin/pkg-config" "--validate" "invalid.pc"];
+        files = {
           "invalid.pc" = "Name qualification\nVersion: 1.0\n";
         };
-        "input" = "A metadata document whose Name field lacks its required colon.";
-        "operation" = "Validate the malformed document through pkg-config.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/pkg-config"
-              "--validate"
-              "invalid.pc"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

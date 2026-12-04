@@ -55,92 +55,23 @@
   inherit (upstream) version;
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libxcrypt";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "libxcrypt returns a SHA-512 salt beginning with the requested prefix.";
-        "files" = {
-          "primary.c" = "#include <stdio.h>\nstatic int pass(void) { return puts(\"libxcrypt primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"libxcrypt rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <string.h>\n#include <crypt.h>\nint main(void) {\n    const unsigned char entropy[16] = {0}; char salt[CRYPT_GENSALT_OUTPUT_SIZE];\n    char *result = crypt_gensalt_rn(\"$6$\", 5000, (const char *)entropy, sizeof(entropy), salt, sizeof(salt));\n    return result == salt && strncmp(salt, \"$6$\", 3) == 0 ? pass() : 2;\n}\n\n";
-        };
-        "input" = "A SHA-512 crypt prefix, round count, and fixed entropy bytes.";
-        "operation" = "Generate a salt through crypt_gensalt_rn.";
-        "steps" = [
-          {
-            "argv" = [
-              "@cc@"
-              "primary.c"
-              "-I@out@/include"
-              "-L@out@/lib"
-              "-Wl,-rpath,@out@/lib"
-              "-lcrypt"
-              "-o"
-              "primary-check"
-            ];
-            "exit_code" = 0;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-          {
-            "argv" = [
-              "@work@/primary/primary-check"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "libxcrypt primary passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.cCompileProbe {
+      compileFlags = ["-I@out@/include" "-L@out@/lib" "-Wl,-rpath,@out@/lib" "-lcrypt"];
+      primary = {
+        input = "A SHA-512 crypt prefix, round count, and fixed entropy bytes.";
+        operation = "Generate a salt through crypt_gensalt_rn.";
+        expected = "libxcrypt returns a SHA-512 salt beginning with the requested prefix.";
+        source = "#include <stdio.h>\nstatic int pass(void) { return puts(\"libxcrypt primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"libxcrypt rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <string.h>\n#include <crypt.h>\nint main(void) {\n    const unsigned char entropy[16] = {0}; char salt[CRYPT_GENSALT_OUTPUT_SIZE];\n    char *result = crypt_gensalt_rn(\"$6$\", 5000, (const char *)entropy, sizeof(entropy), salt, sizeof(salt));\n    return result == salt && strncmp(salt, \"$6$\", 3) == 0 ? pass() : 2;\n}\n\n";
+        stdout = "libxcrypt primary passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "libxcrypt rejects the request by returning a null pointer.";
-        "files" = {
-          "bad-input.c" = "#include <stdio.h>\nstatic int pass(void) { return puts(\"libxcrypt primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"libxcrypt rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <crypt.h>\nint main(void) {\n    const unsigned char entropy[16] = {0}; char salt[CRYPT_GENSALT_OUTPUT_SIZE];\n    if (crypt_gensalt_rn(\"$qualification$\", 0, (const char *)entropy, sizeof(entropy), salt, sizeof(salt)) != NULL) return 2;\n    return reject();\n}\n\n";
-        };
-        "input" = "A password-hash prefix that names no supported method.";
-        "operation" = "Generate a salt using the unsupported prefix.";
-        "steps" = [
-          {
-            "argv" = [
-              "@cc@"
-              "bad-input.c"
-              "-I@out@/include"
-              "-L@out@/lib"
-              "-Wl,-rpath,@out@/lib"
-              "-lcrypt"
-              "-o"
-              "bad-input-check"
-            ];
-            "exit_code" = 0;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-          {
-            "argv" = [
-              "@work@/bad-input/bad-input-check"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "libxcrypt rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A password-hash prefix that names no supported method.";
+        operation = "Generate a salt using the unsupported prefix.";
+        expected = "libxcrypt rejects the request by returning a null pointer.";
+        source = "#include <stdio.h>\nstatic int pass(void) { return puts(\"libxcrypt primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"libxcrypt rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <crypt.h>\nint main(void) {\n    const unsigned char entropy[16] = {0}; char salt[CRYPT_GENSALT_OUTPUT_SIZE];\n    if (crypt_gensalt_rn(\"$qualification$\", 0, (const char *)entropy, sizeof(entropy), salt, sizeof(salt)) != NULL) return 2;\n    return reject();\n}\n\n";
+        stderr = "libxcrypt rejected invalid input\n";
       };
     };
 

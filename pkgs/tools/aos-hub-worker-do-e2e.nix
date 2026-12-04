@@ -32,6 +32,7 @@
 ##! workerd is run **outside** the sandbox: the derivation bakes the launcher and
 ##! the aos test harness / CI `exec`s `$out/bin/aos-hub-worker-do-e2e`.
 {
+  lib,
   mkDerivation,
   callPackage,
   aos,
@@ -1038,23 +1039,7 @@
   '';
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "build-input";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     pname = "aos-hub-worker-do-e2e";
     version = "0.1.0";
 

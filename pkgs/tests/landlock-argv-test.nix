@@ -1,4 +1,5 @@
 {
+  lib,
   service-management,
   aos-filesystem-provider,
   coreutils,
@@ -25,23 +26,7 @@
   '';
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "build-input";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     pname = "landlock-argv-test";
     version = "1.0.0";
     src = null;

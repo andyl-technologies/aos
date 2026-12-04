@@ -17,71 +17,22 @@
   '';
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "build-input";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     pname = "desired-config-test";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The package contains its exact desired-config-test marker.";
-        "files" = {};
-        "input" = "The desired-configuration test package payload.";
-        "operation" = "Read the installed package identity bytes.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib\nassert pathlib.Path(\"@out@/share/desired-config-test/payload.txt\").read_bytes() == b\"desired-config-test\"\nprint(\"desired-config-test data passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "desired-config-test data passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The desired-configuration test package payload.";
+        operation = "Read the installed package identity bytes.";
+        expected = "The package contains its exact desired-config-test marker.";
+        script = "import pathlib\nassert pathlib.Path(\"@out@/share/desired-config-test/payload.txt\").read_bytes() == b\"desired-config-test\"\nprint(\"desired-config-test data passed\")\n";
+        stdout = "desired-config-test data passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The immutable package rejects the absent host-generated configuration.";
-        "files" = {};
-        "input" = "A request for an undeclared generated configuration file in the immutable package.";
-        "operation" = "Resolve that path beneath the package output.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib, sys\nif pathlib.Path(\"@out@/etc/aos/packages/desired-config-test/config.env\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"desired-config-test rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "desired-config-test rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A request for an undeclared generated configuration file in the immutable package.";
+        operation = "Resolve that path beneath the package output.";
+        expected = "The immutable package rejects the absent host-generated configuration.";
+        script = "import pathlib, sys\nif pathlib.Path(\"@out@/etc/aos/packages/desired-config-test/config.env\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"desired-config-test rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "desired-config-test rejected invalid input\n";
       };
     };
 

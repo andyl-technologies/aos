@@ -19,59 +19,30 @@
   modulePath = builtins.concatStringsSep " " (map (module: "${module}/lib/perl5") modules);
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "moreutils";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A fixed byte stream and an output pathname.";
+        operation = "Consume the stream into the file through sponge.";
+        expected = "sponge writes the exact input after reaching end of stream.";
+        argv = ["@out@/bin/sponge" "answer.txt"];
+        artifacts = [
           {
-            "path" = "answer.txt";
-            "text" = "answer=42\n";
+            path = "answer.txt";
+            text = "answer=42\n";
           }
         ];
-        "expected" = "sponge writes the exact input after reaching end of stream.";
-        "files" = {};
-        "input" = "A fixed byte stream and an output pathname.";
-        "operation" = "Consume the stream into the file through sponge.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/sponge"
-              "answer.txt"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdin" = "answer=42\n";
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stdin = "answer=42\n";
+        stdout = "";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "sponge rejects the inaccessible destination with a non-success status.";
-        "files" = {};
-        "input" = "An output pathname beneath a directory that does not exist.";
-        "operation" = "Attempt to write the stream through sponge.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/sponge"
-              "missing-directory/answer.txt"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stdin" = "answer=42\n";
-          }
-        ];
+      badInput = {
+        input = "An output pathname beneath a directory that does not exist.";
+        operation = "Attempt to write the stream through sponge.";
+        expected = "sponge rejects the inaccessible destination with a non-success status.";
+        argv = ["@out@/bin/sponge" "missing-directory/answer.txt"];
+        stdin = "answer=42\n";
       };
     };
 

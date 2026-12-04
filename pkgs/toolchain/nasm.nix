@@ -8,69 +8,34 @@
   version = "3.02";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "nasm";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
-          {
-            "path" = "answer.bin";
-            "text" = "answer=42\n";
-          }
-        ];
-        "expected" = "NASM emits the exact declared byte sequence.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A flat-binary assembly source declaring the bytes answer=42.";
+        operation = "Assemble the source into a raw binary.";
+        expected = "NASM emits the exact declared byte sequence.";
+        argv = ["@out@/bin/nasm" "-f" "bin" "answer.asm" "-o" "answer.bin"];
+        files = {
           "answer.asm" = "bits 64\ndb \"answer=42\", 10\n";
         };
-        "input" = "A flat-binary assembly source declaring the bytes answer=42.";
-        "operation" = "Assemble the source into a raw binary.";
-        "steps" = [
+        artifacts = [
           {
-            "argv" = [
-              "@out@/bin/nasm"
-              "-f"
-              "bin"
-              "answer.asm"
-              "-o"
-              "answer.bin"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
+            path = "answer.bin";
+            text = "answer=42\n";
           }
         ];
+        stdout = "";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "NASM rejects the source with its assembly-error status.";
-        "files" = {
+      badInput = {
+        input = "An assembly source with an operand but no instruction mnemonic.";
+        operation = "Assemble the malformed source as a flat binary.";
+        expected = "NASM rejects the source with its assembly-error status.";
+        argv = ["@out@/bin/nasm" "-f" "bin" "invalid.asm" "-o" "invalid.bin"];
+        files = {
           "invalid.asm" = "bits 64\nrax, rbx\n";
         };
-        "input" = "An assembly source with an operand but no instruction mnemonic.";
-        "operation" = "Assemble the malformed source as a flat binary.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/nasm"
-              "-f"
-              "bin"
-              "invalid.asm"
-              "-o"
-              "invalid.bin"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

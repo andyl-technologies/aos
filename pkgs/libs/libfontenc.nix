@@ -10,7 +10,7 @@
   encodings,
 }: let
   package = import ./_libfontenc.nix {
-    inherit mkDerivation fetchurl buildPackages stdenv xorgproto zlib encodings;
+    inherit lib mkDerivation fetchurl buildPackages stdenv xorgproto zlib encodings;
   };
 in
   package.overrideAttrs (_: {

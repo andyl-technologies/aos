@@ -55,23 +55,7 @@
   };
 in
   mkAosBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "build-input";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     pname = "aos-reapi-local";
     inherit version build;
     packageLabel = "//crates/packages/aos-reapi-local:package";

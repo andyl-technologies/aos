@@ -62,58 +62,28 @@
   };
 in
   mkCargoPackage {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "just";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "just emits the exact variable value 42.";
-        "files" = {
-          "justfile" = "answer := \"42\"\n";
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A justfile defining the variable answer as 42.";
+        operation = "Evaluate the named variable through just's recipe parser.";
+        expected = "just emits the exact variable value 42.";
+        argv = ["@out@/bin/just" "--evaluate" "answer"];
+        files = {
+          justfile = "answer := \"42\"\n";
         };
-        "input" = "A justfile defining the variable answer as 42.";
-        "operation" = "Evaluate the named variable through just's recipe parser.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/just"
-              "--evaluate"
-              "answer"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "42";
-            };
-          }
-        ];
+        stdout = "42";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "just rejects the file with its parse-error status.";
-        "files" = {
-          "justfile" = "answer :=\n";
+      badInput = {
+        input = "A justfile assignment with no value expression.";
+        operation = "Parse and evaluate the malformed justfile.";
+        expected = "just rejects the file with its parse-error status.";
+        argv = ["@out@/bin/just" "--evaluate" "answer"];
+        files = {
+          justfile = "answer :=\n";
         };
-        "input" = "A justfile assignment with no value expression.";
-        "operation" = "Parse and evaluate the malformed justfile.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/just"
-              "--evaluate"
-              "answer"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

@@ -27,56 +27,25 @@
     else "x64";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "nodejs";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Node.js prints the exact integer result 42.";
-        "files" = {};
-        "input" = "A JavaScript expression that adds 19 and 23.";
-        "operation" = "Evaluate the expression with the packaged Node.js runtime.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/node"
-              "-e"
-              "console.log(19 + 23)"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "42\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A JavaScript expression that adds 19 and 23.";
+        operation = "Evaluate the expression with the packaged Node.js runtime.";
+        expected = "Node.js prints the exact integer result 42.";
+        argv = ["@out@/bin/node" "-e" "console.log(19 + 23)"];
+        stdout = "42\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Node.js exits with its syntax-error status.";
-        "files" = {
+      badInput = {
+        input = "A JavaScript function declaration with an unclosed parameter list.";
+        operation = "Parse the malformed program with the packaged runtime.";
+        expected = "Node.js exits with its syntax-error status.";
+        argv = ["@out@/bin/node" "--check" "invalid.js"];
+        files = {
           "invalid.js" = "function broken(\n";
         };
-        "input" = "A JavaScript function declaration with an unclosed parameter list.";
-        "operation" = "Parse the malformed program with the packaged runtime.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/node"
-              "--check"
-              "invalid.js"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

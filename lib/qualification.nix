@@ -470,6 +470,171 @@ in rec {
       };
     };
 
+  # Concise single-step probe constructor for packages whose primary and
+  # bad-input checks each run one command.
+  singleCommandProbe = {
+    primary,
+    badInput,
+  }: let
+    optionalAttr = name: value:
+      if value == null
+      then {}
+      else {${name} = value;};
+    optionalExactAttr = name: value:
+      if value == null
+      then {}
+      else {${name}.exact = value;};
+    mkOperation = defaultExitCode: defaultReject: spec: {
+      inherit (spec) input operation expected;
+      files = spec.files or {};
+      artifacts = spec.artifacts or [];
+      steps = [
+        (
+          {
+            inherit (spec) argv;
+            exit_code = spec.exitCode or defaultExitCode;
+          }
+          // optionalAttr "stdin" (spec.stdin or null)
+          // optionalExactAttr "stdout" (spec.stdout or null)
+          // optionalExactAttr "stderr" (spec.stderr or null)
+          // optionalAttr "timeout_seconds" (spec.timeoutSeconds or null)
+          // (
+            if spec.observesRejection or defaultReject
+            then {observes_rejection = true;}
+            else {}
+          )
+        )
+      ];
+    };
+  in
+    commandProbe {
+      primary = mkOperation 0 false primary;
+      badInput = mkOperation 1 true badInput;
+    };
+
+  # Probe constructor for packages verified with inline `@python@ -c` scripts.
+  pythonScriptProbe = {
+    primary,
+    badInput,
+  }:
+    singleCommandProbe {
+      primary = {
+        inherit (primary) input operation expected;
+        files = primary.files or {};
+        artifacts = primary.artifacts or [];
+        argv = ["@python@" "-c" primary.script];
+        stdin = primary.stdin or null;
+        stdout = primary.stdout or null;
+        stderr = primary.stderr or "";
+        timeoutSeconds = primary.timeoutSeconds or null;
+      };
+      badInput = {
+        inherit (badInput) input operation expected;
+        files = badInput.files or {};
+        artifacts = badInput.artifacts or [];
+        argv = ["@python@" "-c" badInput.script];
+        exitCode = badInput.exitCode or 7;
+        stdin = badInput.stdin or null;
+        stdout = badInput.stdout or "";
+        stderr = badInput.stderr or null;
+        timeoutSeconds = badInput.timeoutSeconds or null;
+      };
+    };
+
+  # Probe constructor for Perl modules verified with `probe.pl` scripts.
+  perlScriptProbe = {
+    primary,
+    badInput,
+  }:
+    singleCommandProbe {
+      primary = {
+        inherit (primary) input operation expected;
+        files = {"probe.pl" = primary.script;};
+        argv = ["@perl@" "probe.pl"];
+        stdout = primary.stdout or "";
+        stderr = primary.stderr or "";
+      };
+      badInput = {
+        inherit (badInput) input operation expected;
+        files = {"probe.pl" = badInput.script;};
+        argv = ["@perl@" "probe.pl"];
+        exitCode = badInput.exitCode or 0;
+        stdout = badInput.stdout or "";
+        stderr = badInput.stderr or "";
+      };
+    };
+
+  # Probe constructor for C and C++ libraries compiled and executed against
+  # separate primary and bad-input source files.
+  cCompileProbe = {
+    compiler ? "@cc@",
+    compileFlags ? [],
+    compileStderr ? null,
+    primary,
+    badInput,
+  }: let
+    optionalAttr = name: value:
+      if value == null
+      then {}
+      else {${name} = value;};
+    optionalExactAttr = name: value:
+      if value == null
+      then {}
+      else {${name}.exact = value;};
+    defaultExt =
+      if compiler == "@cxx@"
+      then "cc"
+      else "c";
+    primarySource = primary.sourceFile or "primary.${defaultExt}";
+    primaryOutput = primary.output or "primary-check";
+    badInputSource = badInput.sourceFile or "bad-input.${defaultExt}";
+    badInputOutput = badInput.output or "bad-input-check";
+    compileStep = sourceFile: output:
+      {
+        argv = [compiler sourceFile] ++ compileFlags ++ ["-o" output];
+        exit_code = 0;
+        stdout.exact = "";
+      }
+      // optionalExactAttr "stderr" compileStderr;
+  in
+    commandProbe {
+      primary = {
+        inherit (primary) input operation expected;
+        files = (primary.files or {}) // {${primarySource} = primary.source;};
+        artifacts = primary.artifacts or [];
+        steps = [
+          (compileStep primarySource primaryOutput)
+          (
+            {
+              argv = ["@work@/primary/${primaryOutput}"];
+              exit_code = 0;
+            }
+            // optionalExactAttr "stdout" (primary.stdout or null)
+            // optionalExactAttr "stderr" (primary.stderr or "")
+            // optionalAttr "timeout_seconds" (primary.timeoutSeconds or null)
+          )
+        ];
+      };
+      badInput = {
+        inherit (badInput) input operation expected;
+        files = (badInput.files or {}) // {${badInputSource} = badInput.source;};
+        artifacts = badInput.artifacts or [];
+        steps = [
+          (compileStep badInputSource badInputOutput)
+          (
+            {
+              argv = ["@work@/bad-input/${badInputOutput}"];
+              exit_code = badInput.exitCode or 7;
+              observes_rejection = true;
+            }
+            // optionalExactAttr "stdout" (badInput.stdout or "")
+            // optionalExactAttr "stderr" (badInput.stderr or null)
+            // optionalAttr "timeout_seconds" (badInput.timeoutSeconds or null)
+          )
+        ];
+      };
+    };
+
   inherit normalizePackageProbe;
 
   projectPackageProbe = {

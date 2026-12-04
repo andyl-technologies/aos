@@ -20,39 +20,7 @@
   buildInfo = "github.com/numtide/treefmt/v2/build";
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "treefmt";
     inherit version src goModules;
     goOutput = "treefmt";
@@ -62,11 +30,21 @@ in
     # test fixtures; the smoke test below exercises the formatter pipeline.
     doCheck = false;
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A tree with one matching file and a formatter that rewrites it.";
         operation = "Run treefmt over the tree with caching disabled.";
         expected = "treefmt invokes the formatter on the matching file only.";
+        argv = [
+          "@out@/bin/treefmt"
+          "--config-file"
+          "@work@/primary/treefmt.toml"
+          "--tree-root"
+          "@work@/primary"
+          "--walk"
+          "filesystem"
+          "--no-cache"
+        ];
         files = {
           "treefmt.toml" = ''
             [formatter.stamp]
@@ -77,21 +55,6 @@ in
           "input.txt" = "unformatted\n";
           "ignored.md" = "untouched\n";
         };
-        steps = [
-          {
-            argv = [
-              "@out@/bin/treefmt"
-              "--config-file"
-              "@work@/primary/treefmt.toml"
-              "--tree-root"
-              "@work@/primary"
-              "--walk"
-              "filesystem"
-              "--no-cache"
-            ];
-            exit_code = 0;
-          }
-        ];
         artifacts = [
           {
             path = "input.txt";
@@ -107,26 +70,19 @@ in
         input = "A configuration file that is not valid TOML.";
         operation = "Run treefmt with the malformed configuration.";
         expected = "treefmt rejects the configuration before formatting anything.";
+        argv = [
+          "@out@/bin/treefmt"
+          "--config-file"
+          "@work@/bad-input/treefmt.toml"
+          "--tree-root"
+          "@work@/bad-input"
+          "--walk"
+          "filesystem"
+          "--no-cache"
+        ];
         files = {
           "treefmt.toml" = "[formatter.broken\n";
         };
-        steps = [
-          {
-            argv = [
-              "@out@/bin/treefmt"
-              "--config-file"
-              "@work@/bad-input/treefmt.toml"
-              "--tree-root"
-              "@work@/bad-input"
-              "--walk"
-              "filesystem"
-              "--no-cache"
-            ];
-            exit_code = 1;
-            observes_rejection = true;
-          }
-        ];
-        artifacts = [];
       };
     };
 

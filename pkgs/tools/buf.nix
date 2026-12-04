@@ -68,39 +68,7 @@
   ];
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "buf";
     inherit version src goModules;
@@ -128,11 +96,12 @@ in
       cp LICENSE "$out/share/licenses/buf/"
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "An unformatted Protobuf schema file.";
         operation = "Format the schema to stdout with buf format.";
         expected = "buf emits the canonically formatted Protobuf definition.";
+        argv = ["@out@/bin/buf" "format" "example.proto"];
         files = {
           "example.proto" = ''
             syntax="proto3";
@@ -140,41 +109,28 @@ in
             message Ping{string msg=1;}
           '';
         };
-        steps = [
-          {
-            argv = ["@out@/bin/buf" "format" "example.proto"];
-            exit_code = 0;
-            stdout.exact = ''
-              syntax = "proto3";
-              package acme.v1;
-              message Ping {
-                string msg = 1;
-              }
-            '';
-            stderr.exact = "";
+        stdout = ''
+          syntax = "proto3";
+          package acme.v1;
+          message Ping {
+            string msg = 1;
           }
-        ];
-        artifacts = [];
+        '';
+        stderr = "";
       };
       badInput = {
         input = "A Protobuf schema with an unclosed message declaration.";
         operation = "Compile the malformed schema with buf build.";
         expected = "buf rejects the syntax error with a non-zero exit code.";
+        argv = ["@out@/bin/buf" "build" "broken.proto" "-o" "/dev/null"];
         files = {
           "broken.proto" = ''
             syntax = "proto3";
             message Broken {
           '';
         };
-        steps = [
-          {
-            argv = ["@out@/bin/buf" "build" "broken.proto" "-o" "/dev/null"];
-            exit_code = 100;
-            observes_rejection = true;
-            stdout.exact = "";
-          }
-        ];
-        artifacts = [];
+        exitCode = 100;
+        stdout = "";
       };
     };
 
