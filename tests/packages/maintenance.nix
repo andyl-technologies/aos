@@ -168,6 +168,87 @@
       }
     )
   );
+  securedUpstream = pkgs.mkUpstream (
+    lib.recursiveUpdate canarySpec {
+      components.main.security = {
+        identities = [
+          {
+            kind = "cpe";
+            part = "a";
+            vendor = "example";
+            product = "maintenance_fixture";
+          }
+          {
+            kind = "purl";
+            value = "pkg:generic/maintenance-fixture";
+          }
+        ];
+        advisorySources = ["kev" "nvd" "osv"];
+        dependencyCoverage = {
+          state = "complete";
+          basis = "Single upstream C library with no vendored subcomponents.";
+        };
+      };
+    }
+  );
+  securedAnnotated = pkgs.mkDerivation {
+    pname = "maintenance-derivation-identity-fixture";
+    version = securedUpstream.version;
+    src = null;
+    inherit phases;
+    update = securedUpstream.forPackage {
+      member = "maintenance-fixture";
+      artifacts.goModules = fixtureArtifact;
+    };
+  };
+  invalidSecurityWildcardCpe = builtins.tryEval (
+    builtins.toJSON (
+      (pkgs.mkUpstream (
+        lib.recursiveUpdate canarySpec {
+          components.main.security = {
+            identities = [
+              {
+                kind = "cpe";
+                part = "a";
+                vendor = "*";
+                product = "maintenance_fixture";
+              }
+            ];
+          };
+        }
+      ))
+      .forPackage {
+        member = "maintenance-fixture";
+        artifacts.goModules = fixtureArtifact;
+      }
+    )
+  );
+  invalidSecurityUnsorted = builtins.tryEval (
+    builtins.toJSON (
+      (pkgs.mkUpstream (
+        lib.recursiveUpdate canarySpec {
+          components.main.security = {
+            identities = [
+              {
+                kind = "purl";
+                value = "pkg:generic/maintenance-fixture";
+              }
+              {
+                kind = "cpe";
+                part = "a";
+                vendor = "example";
+                product = "maintenance_fixture";
+              }
+            ];
+          };
+        }
+      ))
+      .forPackage {
+        member = "maintenance-fixture";
+        artifacts.goModules = fixtureArtifact;
+      }
+    )
+  );
   inventoryJson = builtins.toJSON pkgs.maintenanceInventory;
   zlibUnit = builtins.head (
     builtins.filter (unit: unit.unitId == "zlib-1") pkgs.maintenanceInventory.units
@@ -175,6 +256,12 @@
 in
   assert !invalidContract.success;
   assert !invalidVerification.success;
+  assert !invalidSecurityWildcardCpe.success;
+  assert !invalidSecurityUnsorted.success;
+  assert baseline.drvPath == securedAnnotated.drvPath;
+  assert builtins.length securedAnnotated.passthru.aos.maintenance.components.main.security.identities == 2;
+  assert securedAnnotated.passthru.aos.maintenance.components.main.security.advisorySources == ["kev" "nvd" "osv"];
+  assert securedAnnotated.passthru.aos.maintenance.components.main.security.dependencyCoverage.state == "complete";
   assert verifiedUpstream.version == "1.2.3";
   assert (verifiedUpstream.forPackage {
     member = "maintenance-fixture";

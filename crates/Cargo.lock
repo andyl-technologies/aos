@@ -347,6 +347,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-assessment"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-core",
+ "semver",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "aos-boot-identity"
 version = "0.1.0"
 
@@ -1121,6 +1133,7 @@ name = "aos-package-maintenance"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-assessment",
  "aos-core",
  "semver",
  "serde",
