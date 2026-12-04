@@ -236,7 +236,11 @@ impl RingHeader {
     /// power-of-two sized, or [`SpscRingError::CorruptIndices`] when the shared
     /// producer/consumer indices describe an impossible live count.
     pub fn live_accelerator_len(&self, entries: &[AcceleratorEntry]) -> Result<u64, SpscRingError> {
-        let capacity = validated_capacity(entries)?;
+        self.live_accelerator_len_raw(entries.len())
+    }
+
+    pub(crate) fn live_accelerator_len_raw(&self, capacity: usize) -> Result<u64, SpscRingError> {
+        let capacity = validated_capacity_len(capacity)?;
         let tail = self.write_idx.load(Ordering::Acquire);
         let head = self.read_idx.load(Ordering::Acquire);
         live_count(head, tail, capacity)
@@ -381,10 +385,33 @@ impl RingHeader {
         entries: &mut [GuestIntrospectionEntry],
         entry: GuestIntrospectionEntry,
     ) -> Result<(), SpscRingError> {
+        let Some(ptr) = core::ptr::NonNull::new(entries.as_mut_ptr()) else {
+            return Err(SpscRingError::InvalidCapacity {
+                capacity: entries.len(),
+            });
+        };
+        // SAFETY: `entries` is a valid, aligned slice of `entries.len()` slots.
+        unsafe { self.enqueue_guest_introspection_raw(ptr, entries.len(), entry) }
+    }
+
+    /// Enqueues one guest-introspection entry into raw shared-memory ring
+    /// storage without constructing a whole-ring Rust slice reference.
+    ///
+    /// # Safety
+    ///
+    /// `entries` must point to `capacity` aligned, readable/writable
+    /// `GuestIntrospectionEntry` slots in a live mapping, and the caller must
+    /// hold the sole SPSC producer role for this ring.
+    pub(crate) unsafe fn enqueue_guest_introspection_raw(
+        &self,
+        entries: core::ptr::NonNull<GuestIntrospectionEntry>,
+        capacity: usize,
+        entry: GuestIntrospectionEntry,
+    ) -> Result<(), SpscRingError> {
         let _producer = self
             .enter_producer()
             .ok_or(SpscRingError::ProducerBarrierHeld)?;
-        let capacity = validated_capacity(entries)?;
+        let capacity = validated_capacity_len(capacity)?;
         let tail = self.write_idx.load(Ordering::Relaxed);
         let head = self.read_idx.load(Ordering::Acquire);
         let live = live_count(head, tail, capacity)?;
@@ -392,7 +419,11 @@ impl RingHeader {
             return Err(SpscRingError::QueueFull { capacity });
         }
         let slot = (tail & (capacity - 1)) as usize;
-        entries[slot] = entry;
+        // SAFETY: `slot < capacity` and `live < capacity`, so this slot is
+        // exclusively owned by the producer until `write_idx` is release-stored.
+        unsafe {
+            entries.as_ptr().add(slot).write(entry);
+        }
         self.write_idx
             .store(tail.wrapping_add(1), Ordering::Release);
         Ok(())
@@ -409,17 +440,45 @@ impl RingHeader {
         entries: &mut [AcceleratorEntry],
         entry: AcceleratorEntry,
     ) -> Result<(), SpscRingError> {
+        let Some(ptr) = core::ptr::NonNull::new(entries.as_mut_ptr()) else {
+            return Err(SpscRingError::InvalidCapacity {
+                capacity: entries.len(),
+            });
+        };
+        // SAFETY: `entries` is a valid, aligned slice of `entries.len()` slots.
+        unsafe { self.enqueue_accelerator_raw(ptr, entries.len(), entry) }
+    }
+
+    /// Enqueues one accelerator entry into raw shared-memory ring storage
+    /// without constructing a whole-ring Rust slice reference.
+    ///
+    /// # Safety
+    ///
+    /// `entries` must point to `capacity` aligned, readable/writable
+    /// `AcceleratorEntry` slots in a live mapping, and the caller must hold
+    /// the sole SPSC producer role for this ring.
+    pub(crate) unsafe fn enqueue_accelerator_raw(
+        &self,
+        entries: core::ptr::NonNull<AcceleratorEntry>,
+        capacity: usize,
+        entry: AcceleratorEntry,
+    ) -> Result<(), SpscRingError> {
         let _producer = self
             .enter_producer()
             .ok_or(SpscRingError::ProducerBarrierHeld)?;
-        let capacity = validated_capacity(entries)?;
+        let capacity = validated_capacity_len(capacity)?;
         let tail = self.write_idx.load(Ordering::Relaxed);
         let head = self.read_idx.load(Ordering::Acquire);
         let live = live_count(head, tail, capacity)?;
         if live == capacity {
             return Err(SpscRingError::QueueFull { capacity });
         }
-        entries[(tail & (capacity - 1)) as usize] = entry;
+        let slot = (tail & (capacity - 1)) as usize;
+        // SAFETY: `slot < capacity` and `live < capacity`, so this slot is
+        // exclusively owned by the producer until `write_idx` is release-stored.
+        unsafe {
+            entries.as_ptr().add(slot).write(entry);
+        }
         self.write_idx
             .store(tail.wrapping_add(1), Ordering::Release);
         Ok(())
@@ -663,17 +722,43 @@ impl RingHeader {
         &self,
         entries: &[GuestIntrospectionEntry],
     ) -> Result<Option<GuestIntrospectionEntry>, SpscRingError> {
+        let Some(ptr) = core::ptr::NonNull::new(entries.as_ptr().cast_mut()) else {
+            return Err(SpscRingError::InvalidCapacity {
+                capacity: entries.len(),
+            });
+        };
+        // SAFETY: `entries` is a valid, aligned slice of `entries.len()` slots.
+        unsafe { self.dequeue_guest_introspection_raw(ptr, entries.len()) }
+    }
+
+    /// Dequeues the next guest-introspection entry from raw shared-memory ring
+    /// storage without constructing a whole-ring Rust slice reference.
+    ///
+    /// # Safety
+    ///
+    /// `entries` must point to `capacity` aligned, readable
+    /// `GuestIntrospectionEntry` slots in a live mapping, and the caller must
+    /// hold the sole SPSC consumer role for this ring.
+    pub(crate) unsafe fn dequeue_guest_introspection_raw(
+        &self,
+        entries: core::ptr::NonNull<GuestIntrospectionEntry>,
+        capacity: usize,
+    ) -> Result<Option<GuestIntrospectionEntry>, SpscRingError> {
         let _consumer = self
             .enter_consumer()
             .ok_or(SpscRingError::ConsumerBarrierHeld)?;
-        let capacity = validated_capacity(entries)?;
+        let capacity = validated_capacity_len(capacity)?;
         let head = self.read_idx.load(Ordering::Relaxed);
         let tail = self.write_idx.load(Ordering::Acquire);
         if live_count(head, tail, capacity)? == 0 {
             return Ok(None);
         }
         let slot = (head & (capacity - 1)) as usize;
-        let entry = entries[slot]
+        // SAFETY: `slot < capacity` and the acquire load of `write_idx`
+        // synchronizes-with the producer's release store, so this slot is
+        // immutable until `read_idx` is release-stored.
+        let raw = unsafe { entries.as_ptr().add(slot).read() };
+        let entry = raw
             .validate()
             .map_err(|source| SpscRingError::InvalidGuestIntrospectionEntry { source })?;
         self.read_idx.store(head.wrapping_add(1), Ordering::Release);
@@ -691,16 +776,42 @@ impl RingHeader {
         &self,
         entries: &[AcceleratorEntry],
     ) -> Result<Option<AcceleratorEntry>, SpscRingError> {
+        let Some(ptr) = core::ptr::NonNull::new(entries.as_ptr().cast_mut()) else {
+            return Err(SpscRingError::InvalidCapacity {
+                capacity: entries.len(),
+            });
+        };
+        // SAFETY: `entries` is a valid, aligned slice of `entries.len()` slots.
+        unsafe { self.dequeue_accelerator_raw(ptr, entries.len()) }
+    }
+
+    /// Dequeues and validates one accelerator entry from raw shared-memory ring
+    /// storage without constructing a whole-ring Rust slice reference.
+    ///
+    /// # Safety
+    ///
+    /// `entries` must point to `capacity` aligned, readable `AcceleratorEntry`
+    /// slots in a live mapping, and the caller must hold the sole SPSC consumer
+    /// role for this ring.
+    pub(crate) unsafe fn dequeue_accelerator_raw(
+        &self,
+        entries: core::ptr::NonNull<AcceleratorEntry>,
+        capacity: usize,
+    ) -> Result<Option<AcceleratorEntry>, SpscRingError> {
         let _consumer = self
             .enter_consumer()
             .ok_or(SpscRingError::ConsumerBarrierHeld)?;
-        let capacity = validated_capacity(entries)?;
+        let capacity = validated_capacity_len(capacity)?;
         let head = self.read_idx.load(Ordering::Relaxed);
         let tail = self.write_idx.load(Ordering::Acquire);
         if live_count(head, tail, capacity)? == 0 {
             return Ok(None);
         }
-        let entry = entries[(head & (capacity - 1)) as usize]
+        let slot = (head & (capacity - 1)) as usize;
+        // SAFETY: `slot < capacity` and the acquire load of `write_idx`
+        // synchronizes-with the producer's release store.
+        let raw = unsafe { entries.as_ptr().add(slot).read() };
+        let entry = raw
             .validate()
             .map_err(|source| SpscRingError::InvalidAcceleratorEntry { source })?;
         self.read_idx.store(head.wrapping_add(1), Ordering::Release);
@@ -717,15 +828,39 @@ impl RingHeader {
         &self,
         entries: &[GuestIntrospectionEntry],
     ) -> Result<Option<GuestIntrospectionEntry>, SpscRingError> {
-        let capacity = validated_capacity(entries)?;
+        let Some(ptr) = core::ptr::NonNull::new(entries.as_ptr().cast_mut()) else {
+            return Err(SpscRingError::InvalidCapacity {
+                capacity: entries.len(),
+            });
+        };
+        // SAFETY: `entries` is a valid, aligned slice of `entries.len()` slots.
+        unsafe { self.peek_guest_introspection_raw(ptr, entries.len()) }
+    }
+
+    /// Peeks at the next guest-introspection entry in raw shared-memory ring
+    /// storage without constructing a whole-ring Rust slice reference.
+    ///
+    /// # Safety
+    ///
+    /// `entries` must point to `capacity` aligned, readable
+    /// `GuestIntrospectionEntry` slots in a live mapping, and the caller must
+    /// hold the sole SPSC consumer role for this ring.
+    pub(crate) unsafe fn peek_guest_introspection_raw(
+        &self,
+        entries: core::ptr::NonNull<GuestIntrospectionEntry>,
+        capacity: usize,
+    ) -> Result<Option<GuestIntrospectionEntry>, SpscRingError> {
+        let capacity = validated_capacity_len(capacity)?;
         let head = self.read_idx.load(Ordering::Relaxed);
         let tail = self.write_idx.load(Ordering::Acquire);
         if live_count(head, tail, capacity)? == 0 {
             return Ok(None);
         }
         let slot = (head & (capacity - 1)) as usize;
-        entries[slot]
-            .validate()
+        // SAFETY: `slot < capacity` and the acquire load of `write_idx`
+        // synchronizes-with the producer's release store.
+        let raw = unsafe { entries.as_ptr().add(slot).read() };
+        raw.validate()
             .map(Some)
             .map_err(|source| SpscRingError::InvalidGuestIntrospectionEntry { source })
     }
@@ -742,10 +877,33 @@ impl RingHeader {
         entries: &[GuestIntrospectionEntry],
         expected_sequence: u64,
     ) -> Result<(), SpscRingError> {
+        let Some(ptr) = core::ptr::NonNull::new(entries.as_ptr().cast_mut()) else {
+            return Err(SpscRingError::InvalidCapacity {
+                capacity: entries.len(),
+            });
+        };
+        // SAFETY: `entries` is a valid, aligned slice of `entries.len()` slots.
+        unsafe { self.commit_guest_introspection_raw(ptr, entries.len(), expected_sequence) }
+    }
+
+    /// Commits consumption of a previously peeked guest-introspection entry in
+    /// raw shared-memory ring storage without constructing a whole-ring slice.
+    ///
+    /// # Safety
+    ///
+    /// `entries` must point to `capacity` aligned, readable
+    /// `GuestIntrospectionEntry` slots in a live mapping, and the caller must
+    /// hold the sole SPSC consumer role for this ring.
+    pub(crate) unsafe fn commit_guest_introspection_raw(
+        &self,
+        entries: core::ptr::NonNull<GuestIntrospectionEntry>,
+        capacity: usize,
+        expected_sequence: u64,
+    ) -> Result<(), SpscRingError> {
         let _consumer = self
             .enter_consumer()
             .ok_or(SpscRingError::ConsumerBarrierHeld)?;
-        let capacity = validated_capacity(entries)?;
+        let capacity = validated_capacity_len(capacity)?;
         let head = self.read_idx.load(Ordering::Relaxed);
         let tail = self.write_idx.load(Ordering::Acquire);
         if live_count(head, tail, capacity)? == 0 {
@@ -755,7 +913,10 @@ impl RingHeader {
             });
         }
         let slot = (head & (capacity - 1)) as usize;
-        let entry = entries[slot]
+        // SAFETY: `slot < capacity` and the acquire load of `write_idx`
+        // synchronizes-with the producer's release store.
+        let raw = unsafe { entries.as_ptr().add(slot).read() };
+        let entry = raw
             .validate()
             .map_err(|source| SpscRingError::InvalidGuestIntrospectionEntry { source })?;
         if entry.sequence() != expected_sequence {

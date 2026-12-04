@@ -79,16 +79,26 @@ fn madv_dontneed_evicts_and_restores_pages_with_budget_accounting() {
     assert_eq!(budget.used_bytes(), (8 * HOST_PAGE_SIZE) as u64);
     assert_eq!(budget.available_bytes(), (8 * HOST_PAGE_SIZE) as u64);
 
-    // After MADV_DONTNEED on an anonymous private mapping, reading evicted
-    // pages yields fresh kernel zero pages, while untouched pages stay intact.
-    assert_eq!(
-        region.read_page(6).expect("read evicted page"),
-        [0_u8; HOST_PAGE_SIZE]
-    );
+    // Reading or writing an evicted page must fail closed rather than silently
+    // faulting a fresh kernel zero page without charging host RSS and budget.
+    assert!(matches!(
+        region.read_page(6),
+        Err(RamPagingError::PageEvicted { page_index: 6 })
+    ));
     assert!(matches!(
         region.write_page(6, &[1_u8; HOST_PAGE_SIZE]),
         Err(RamPagingError::PageEvicted { page_index: 6 })
     ));
+
+    // Untouched resident pages remain readable with their original contents.
+    let mut expected_page_0 = [0_u8; HOST_PAGE_SIZE];
+    for (idx, byte) in expected_page_0.iter_mut().enumerate() {
+        *byte = (idx & 0xFF) as u8;
+    }
+    assert_eq!(
+        region.read_page(0).expect("read resident page 0"),
+        expected_page_0
+    );
 
     // Exhaust host budget externally and verify restore fails closed.
     let external_hold = budget
@@ -181,4 +191,95 @@ fn userfaultfd_probe_and_pager_lifecycle_or_clean_sandbox_fallback() {
             );
         }
     }
+}
+
+#[test]
+fn host_page_size_validation_rejects_non_4k_sizes() {
+    assert!(bitset::validate_page_size_value(HOST_PAGE_SIZE as libc::c_long).is_ok());
+
+    assert!(matches!(
+        bitset::validate_page_size_value(65_536),
+        Err(RamPagingError::UnsupportedHostPageSize {
+            actual_bytes: 65_536,
+            expected_bytes: HOST_PAGE_SIZE,
+        })
+    ));
+    assert!(matches!(
+        bitset::validate_page_size_value(16_384),
+        Err(RamPagingError::UnsupportedHostPageSize {
+            actual_bytes: 16_384,
+            expected_bytes: HOST_PAGE_SIZE,
+        })
+    ));
+    assert!(matches!(
+        bitset::validate_page_size_value(0),
+        Err(RamPagingError::UnsupportedHostPageSize {
+            actual_bytes: 0,
+            expected_bytes: HOST_PAGE_SIZE,
+        })
+    ));
+    assert!(matches!(
+        bitset::validate_page_size_value(-1),
+        Err(RamPagingError::UnsupportedHostPageSize {
+            actual_bytes: 0,
+            expected_bytes: HOST_PAGE_SIZE,
+        })
+    ));
+}
+
+#[test]
+fn mapped_guard_unmaps_on_drop_and_disarms_via_into_raw() {
+    // SAFETY: reserving one anonymous page for RAII guard drop verification.
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            HOST_PAGE_SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(mapped, libc::MAP_FAILED);
+    let base = std::ptr::NonNull::new(mapped.cast::<u8>()).expect("non-null mmap");
+    let guard = uffd::MappedGuard::new(base, HOST_PAGE_SIZE);
+    assert_eq!(guard.base_ptr(), base.as_ptr());
+    drop(guard);
+
+    // SAFETY: reserving one anonymous page to test disarmed ownership transfer.
+    let mapped2 = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            HOST_PAGE_SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(mapped2, libc::MAP_FAILED);
+    let base2 = std::ptr::NonNull::new(mapped2.cast::<u8>()).expect("non-null mmap2");
+    let guard2 = uffd::MappedGuard::new(base2, HOST_PAGE_SIZE);
+    let transferred = guard2.into_raw().expect("transferred base");
+    assert_eq!(transferred, base2);
+    // SAFETY: `guard2` was disarmed, so we explicitly unmap `transferred` once.
+    let rc = unsafe { libc::munmap(transferred.as_ptr().cast::<libc::c_void>(), HOST_PAGE_SIZE) };
+    assert_eq!(rc, 0);
+}
+
+#[test]
+fn userfaultfd_pager_rejects_zero_page_count() {
+    let temp = TempDir::new().expect("temp dir");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(temp.path().join("empty.backing"))
+        .expect("create backing");
+    let budget = MemoryBudget::new(HOST_PAGE_SIZE as u64).expect("budget");
+    assert!(matches!(
+        UserfaultfdPager::start(0, file, budget),
+        Err(RamPagingError::InvalidSize)
+    ));
 }

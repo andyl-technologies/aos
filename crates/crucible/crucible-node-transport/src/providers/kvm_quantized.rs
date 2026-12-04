@@ -14,8 +14,8 @@ use crucible_node_format::{
     CaptureCheckpointRequest, CaptureCheckpointResponse, CaptureOwnerId, CnpErrorCode, ErrorFrame,
     ExecutionOwnerId, NodeDescriptor, NodeId, PauseRequest, PauseResponse, Position, ProviderKind,
     QuantizedTiming, RestoreCheckpointRequest, RestoreCheckpointResponse, ShutdownRequest,
-    ShutdownResponse, StepRequest, StepResponse, StepStopReason, Tick, TimingModel, U64, Validate,
-    WorldActivationRequest, WorldActivationResponse, hash,
+    ShutdownResponse, StepRequest, StepResponse, TimingModel, Validate, WorldActivationRequest,
+    WorldActivationResponse,
 };
 
 use crate::TransportError;
@@ -306,35 +306,10 @@ impl<P: KvmControllerClockProbe> CnpServiceHandler for KvmQuantizedProvider<P> {
             ));
         }
 
-        let delta = request
-            .target_ceiling
-            .time_ps
-            .get()
-            .saturating_sub(self.position.time_ps.get());
-        let windows = delta / self.config.timing.grid.quantum_ps.get().max(1);
-        self.window_generation = self.window_generation.saturating_add(windows.max(1));
-        self.position = Position::new(
-            Tick::new(request.target_ceiling.time_ps.get()),
-            request.target_ceiling.microstep,
-            request.target_ceiling.phase,
-        );
-        let state_hash = hash(
-            "cnp.kvm-window.v1",
-            format!(
-                "gen={}:time_ps={}",
-                self.window_generation,
-                self.position.time_ps.get()
-            )
-            .as_bytes(),
-        )
-        .ok();
-        Ok(StepResponse {
-            node_id: request.node_id,
-            reached: self.position,
-            stop_reason: StepStopReason::WindowBudgetExhausted,
-            steps_executed: U64::new(windows),
-            state_hash,
-        })
+        Err(err_frame(
+            CnpErrorCode::CapabilityUnavailable,
+            "KVM quantized vCPU window execution driver is not implemented; refusing to fabricate synthetic step counts or state hashes",
+        ))
     }
 
     fn pause(&mut self, request: PauseRequest) -> Result<PauseResponse, ErrorFrame> {
@@ -345,10 +320,10 @@ impl<P: KvmControllerClockProbe> CnpServiceHandler for KvmQuantizedProvider<P> {
                 "KVM quantized node is not active",
             ));
         }
-        Ok(PauseResponse {
-            node_id: request.node_id,
-            position: self.position,
-        })
+        Err(err_frame(
+            CnpErrorCode::CapabilityUnavailable,
+            "KVM quantized vCPU pause ioctl driver is not implemented",
+        ))
     }
 
     fn capture_checkpoint(

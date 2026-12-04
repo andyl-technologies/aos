@@ -27,7 +27,10 @@ use super::{
 mod views;
 
 pub use views::*;
-use views::{AcceleratorRingPairMut, GuestIntrospectionRawRingMut, GuestIntrospectionRingPairMut};
+use views::{
+    AcceleratorRawRing, AcceleratorRingPairMut, GuestIntrospectionRawRingMut,
+    GuestIntrospectionRingPairMut,
+};
 
 #[path = "mapped_setup_region/basic_access.rs"]
 mod basic_access;

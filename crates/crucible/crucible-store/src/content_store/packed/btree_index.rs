@@ -28,6 +28,7 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::decode_budget::DecodeBudget;
 
@@ -61,6 +62,10 @@ pub(super) const MAX_INTERNAL_CHILDREN: usize =
     (PAGE_PAYLOAD_LEN + KEY_LEN) / (KEY_LEN + CHILD_REF_LEN); // 106
 const MAX_TREE_HEIGHT: u8 = 8;
 const MAX_ROOT_SUPERBLOCK_BYTES: u64 = 4_096;
+pub(super) const MIN_COMPACT_PAGES: u64 = 64;
+const COMPACT_DEAD_PAGE_MULTIPLIER: u64 = 4;
+
+static COMPACT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const PAGE_KIND_LEAF: u8 = 1;
 const PAGE_KIND_INTERNAL: u8 = 2;
@@ -699,6 +704,159 @@ fn remove_recursive(
     }
 }
 
+/// RAII guard removing a compaction staging `.pages` file unless disarmed after
+/// atomic rename into place.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Streaming O(height)-RAM builder for a densely packed B-tree `.pages` file.
+struct CompactionBuilder {
+    temp_path: PathBuf,
+    guard: TempFileGuard,
+    writer: PageAppender,
+    entry_count: u64,
+    logical_bytes: u64,
+    previous_key: Option<ContentId>,
+    leaf_buf: Vec<(ContentId, IndexEntry)>,
+    levels: Vec<Vec<(ContentId, ChildRef)>>,
+}
+
+impl CompactionBuilder {
+    fn create(admin: &Path, btree_file_generation: u64) -> Result<Self, StoreError> {
+        let sequence = COMPACT_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp_path = admin.join(format!(
+            ".{PAGE_FILE_PREFIX}{btree_file_generation}.tmp-{}-{sequence}",
+            std::process::id()
+        ));
+        let writer = PageAppender::create_fresh(&temp_path)?;
+        let guard = TempFileGuard::new(temp_path.clone());
+        Ok(Self {
+            temp_path,
+            guard,
+            writer,
+            entry_count: 0,
+            logical_bytes: 0,
+            previous_key: None,
+            leaf_buf: Vec::with_capacity(MAX_LEAF_ENTRIES),
+            levels: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, id: ContentId, entry: IndexEntry) -> Result<(), StoreError> {
+        if self.previous_key.is_some_and(|prior| id <= prior) {
+            return Err(StoreError::Incompatible);
+        }
+        self.previous_key = Some(id);
+        self.entry_count = self.entry_count.checked_add(1).ok_or(StoreError::Quota)?;
+        self.logical_bytes = self
+            .logical_bytes
+            .checked_add(entry.length)
+            .ok_or(StoreError::Quota)?;
+
+        self.leaf_buf.push((id, entry));
+        if self.leaf_buf.len() == MAX_LEAF_ENTRIES {
+            let first_key = self.leaf_buf[0].0;
+            let leaf_ref = self.writer.append_leaf(&self.leaf_buf)?;
+            self.leaf_buf.clear();
+            push_to_parent_level(&mut self.writer, &mut self.levels, 0, first_key, leaf_ref)?;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        admin: &Path,
+        instance: [u8; 32],
+        generation: u64,
+        last_repack_plan: Option<PackedRepackPlanId>,
+        btree_file_generation: u64,
+    ) -> Result<BTreeRootState, StoreError> {
+        if !self.leaf_buf.is_empty() {
+            let first_key = self.leaf_buf[0].0;
+            let leaf_ref = self.writer.append_leaf(&self.leaf_buf)?;
+            self.leaf_buf.clear();
+            push_to_parent_level(&mut self.writer, &mut self.levels, 0, first_key, leaf_ref)?;
+        }
+
+        let root_info = if self.levels.is_empty() {
+            None
+        } else {
+            let mut level_idx = 0_usize;
+            loop {
+                let entries_at_level = std::mem::take(&mut self.levels[level_idx]);
+                if entries_at_level.len() == 1 && level_idx + 1 == self.levels.len() {
+                    let height = u8::try_from(level_idx + 1).map_err(|_| StoreError::Quota)?;
+                    if height > MAX_TREE_HEIGHT {
+                        return Err(StoreError::Quota);
+                    }
+                    break Some((entries_at_level[0].1, height));
+                }
+                let internal_level = u8::try_from(level_idx + 1).map_err(|_| StoreError::Quota)?;
+                let first_key = entries_at_level[0].0;
+                let separators: Vec<ContentId> =
+                    entries_at_level.iter().skip(1).map(|(k, _)| *k).collect();
+                let children: Vec<ChildRef> = entries_at_level.iter().map(|(_, c)| *c).collect();
+                let node_ref =
+                    self.writer
+                        .append_internal(internal_level, &separators, &children)?;
+                push_to_parent_level(
+                    &mut self.writer,
+                    &mut self.levels,
+                    level_idx + 1,
+                    first_key,
+                    node_ref,
+                )?;
+                level_idx += 1;
+            }
+        };
+
+        self.writer.sync_all(&self.temp_path)?;
+        drop(self.writer);
+
+        let target_path = page_file_path(admin, btree_file_generation);
+        fs::rename(&self.temp_path, &target_path)
+            .map_err(|source| io_error("publish packed btree pages", &target_path, source))?;
+        self.guard.disarm();
+        sync_directory(admin)?;
+
+        let (root_page_id, root_page_digest, tree_height) = match root_info {
+            None => (None, [0_u8; 32], 0),
+            Some((root_ref, height)) => (Some(root_ref.page_id), root_ref.digest, height),
+        };
+
+        Ok(BTreeRootState {
+            instance,
+            generation,
+            last_repack_plan,
+            btree_file_generation,
+            root_page_id,
+            root_page_digest,
+            tree_height,
+            entry_count: self.entry_count,
+            logical_bytes: self.logical_bytes,
+        })
+    }
+}
+
 /// Builds a fresh, densely packed B-tree `.pages` file in O(N) time and
 /// O(height) RAM from a strictly sorted iterator of `(ContentId, IndexEntry)`.
 pub(super) fn build_compacted<I>(
@@ -712,105 +870,83 @@ pub(super) fn build_compacted<I>(
 where
     I: IntoIterator<Item = (ContentId, IndexEntry)>,
 {
-    let target_path = page_file_path(admin, btree_file_generation);
-    let temp_path = admin.join(format!(
-        ".{PAGE_FILE_PREFIX}{btree_file_generation}.tmp-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&temp_path);
-
-    let mut writer = PageAppender::create_fresh(&temp_path)?;
-    let mut entry_count = 0_u64;
-    let mut logical_bytes = 0_u64;
-    let mut previous_key: Option<ContentId> = None;
-
-    // Each level stores `(first_key_in_subtree, ChildRef)` buffers flushed
-    // whenever a node reaches its maximum fan-out.
-    let mut leaf_buf: Vec<(ContentId, IndexEntry)> = Vec::with_capacity(MAX_LEAF_ENTRIES);
-    let mut levels: Vec<Vec<(ContentId, ChildRef)>> = Vec::new();
-
-    let build_result = (|| -> Result<Option<(ChildRef, u8)>, StoreError> {
-        for (id, entry) in entries {
-            if previous_key.is_some_and(|prior| id <= prior) {
-                return Err(StoreError::Incompatible);
-            }
-            previous_key = Some(id);
-            entry_count = entry_count.checked_add(1).ok_or(StoreError::Quota)?;
-            logical_bytes = logical_bytes
-                .checked_add(entry.length)
-                .ok_or(StoreError::Quota)?;
-
-            leaf_buf.push((id, entry));
-            if leaf_buf.len() == MAX_LEAF_ENTRIES {
-                let first_key = leaf_buf[0].0;
-                let leaf_ref = writer.append_leaf(&leaf_buf)?;
-                leaf_buf.clear();
-                push_to_parent_level(&mut writer, &mut levels, 0, first_key, leaf_ref)?;
-            }
-        }
-
-        if !leaf_buf.is_empty() {
-            let first_key = leaf_buf[0].0;
-            let leaf_ref = writer.append_leaf(&leaf_buf)?;
-            leaf_buf.clear();
-            push_to_parent_level(&mut writer, &mut levels, 0, first_key, leaf_ref)?;
-        }
-
-        if levels.is_empty() {
-            return Ok(None);
-        }
-
-        let mut level_idx = 0_usize;
-        loop {
-            let entries_at_level = std::mem::take(&mut levels[level_idx]);
-            if entries_at_level.len() == 1 && level_idx + 1 == levels.len() {
-                let height = u8::try_from(level_idx + 1).map_err(|_| StoreError::Quota)?;
-                if height > MAX_TREE_HEIGHT {
-                    return Err(StoreError::Quota);
-                }
-                return Ok(Some((entries_at_level[0].1, height)));
-            }
-            let internal_level = u8::try_from(level_idx + 1).map_err(|_| StoreError::Quota)?;
-            let first_key = entries_at_level[0].0;
-            let separators: Vec<ContentId> =
-                entries_at_level.iter().skip(1).map(|(k, _)| *k).collect();
-            let children: Vec<ChildRef> = entries_at_level.iter().map(|(_, c)| *c).collect();
-            let node_ref = writer.append_internal(internal_level, &separators, &children)?;
-            push_to_parent_level(&mut writer, &mut levels, level_idx + 1, first_key, node_ref)?;
-            level_idx += 1;
-        }
-    })();
-
-    let root_info = match build_result {
-        Ok(info) => info,
-        Err(error) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(error);
-        }
-    };
-
-    writer.sync_all(&temp_path)?;
-    drop(writer);
-    fs::rename(&temp_path, &target_path)
-        .map_err(|source| io_error("publish packed btree pages", &target_path, source))?;
-    sync_directory(admin)?;
-
-    let (root_page_id, root_page_digest, tree_height) = match root_info {
-        None => (None, [0_u8; 32], 0),
-        Some((root_ref, height)) => (Some(root_ref.page_id), root_ref.digest, height),
-    };
-
-    Ok(BTreeRootState {
+    let mut builder = CompactionBuilder::create(admin, btree_file_generation)?;
+    for (id, entry) in entries {
+        builder.push(id, entry)?;
+    }
+    builder.finish(
+        admin,
         instance,
         generation,
         last_repack_plan,
         btree_file_generation,
-        root_page_id,
-        root_page_digest,
-        tree_height,
-        entry_count,
-        logical_bytes,
-    })
+    )
+}
+
+fn estimated_live_pages(entry_count: u64) -> u64 {
+    if entry_count == 0 {
+        return 0;
+    }
+    let mut pages = entry_count.div_ceil(MAX_LEAF_ENTRIES as u64);
+    let mut level = pages;
+    while level > 1 {
+        level = level.div_ceil(MAX_INTERNAL_CHILDREN as u64);
+        pages = pages.saturating_add(level);
+    }
+    pages
+}
+
+/// Returns whether the active `.pages` file has accumulated enough dead CoW
+/// pages to warrant automatic compaction into the next file generation.
+pub(super) fn should_compact(admin: &Path, root: &BTreeRootState) -> Result<bool, StoreError> {
+    let page_path = page_file_path(admin, root.btree_file_generation);
+    let file_bytes = match fs::metadata(&page_path) {
+        Ok(metadata) => metadata.len(),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(io_error("inspect packed btree pages", &page_path, source)),
+    };
+    let file_pages = file_bytes / (PAGE_SIZE as u64);
+    let live_pages = estimated_live_pages(root.entry_count);
+    let threshold = live_pages
+        .saturating_mul(COMPACT_DEAD_PAGE_MULTIPLIER)
+        .max(MIN_COMPACT_PAGES);
+    Ok(file_pages > threshold)
+}
+
+/// Automatically compacts `root` into a new `btree_file_generation` when dead
+/// CoW pages exceed the compaction threshold.
+///
+/// Returns `(next_root, true)` when compaction ran and rotated the page-file
+/// generation, or `(root, false)` when no compaction was needed. The caller is
+/// responsible for publishing `next_root` atomically before calling
+/// [`cleanup_stale_page_files`].
+pub(super) fn maybe_compact(
+    admin: &Path,
+    root: BTreeRootState,
+) -> Result<(BTreeRootState, bool), StoreError> {
+    if !should_compact(admin, &root)? {
+        return Ok((root, false));
+    }
+    let next_file_generation = root
+        .btree_file_generation
+        .checked_add(1)
+        .ok_or(StoreError::Quota)?;
+    if root.root_page_id.is_none() {
+        let mut rotated = root;
+        rotated.btree_file_generation = next_file_generation;
+        return Ok((rotated, true));
+    }
+
+    let mut builder = CompactionBuilder::create(admin, next_file_generation)?;
+    for_each_entry(admin, &root, &mut |id, entry| builder.push(id, entry))?;
+    let compacted = builder.finish(
+        admin,
+        root.instance,
+        root.generation,
+        root.last_repack_plan,
+        next_file_generation,
+    )?;
+    Ok((compacted, true))
 }
 
 fn push_to_parent_level(

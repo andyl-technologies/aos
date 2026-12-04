@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 
 use crate::ram_policy::{MemoryBudget, MemoryBudgetPermit};
 
-use super::bitset::{HOST_PAGE_SIZE, checked_page_end};
+use super::bitset::{HOST_PAGE_SIZE, checked_page_end, validate_host_page_size};
 use super::eviction::{RamPagingError, read_exact_at};
 
 // Linux `<linux/userfaultfd.h>` ABI constants (architecture-independent values).
@@ -158,6 +158,44 @@ fn open_userfaultfd() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// RAII guard ensuring an anonymous `mmap` region is unmapped if any startup
+/// step (such as `UFFDIO_REGISTER` or worker thread spawn) fails.
+pub(super) struct MappedGuard {
+    base: Option<NonNull<u8>>,
+    total_bytes: usize,
+}
+
+impl MappedGuard {
+    pub(super) const fn new(base: NonNull<u8>, total_bytes: usize) -> Self {
+        Self {
+            base: Some(base),
+            total_bytes,
+        }
+    }
+
+    pub(super) fn base_ptr(&self) -> *mut u8 {
+        match self.base {
+            Some(base) => base.as_ptr(),
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    /// Disarms the guard and transfers ownership of the mapping pointer.
+    pub(super) fn into_raw(mut self) -> Option<NonNull<u8>> {
+        self.base.take()
+    }
+}
+
+impl Drop for MappedGuard {
+    fn drop(&mut self) {
+        if let Some(base) = self.base.take() {
+            // SAFETY: `base` and `self.total_bytes` came from a live `libc::mmap`
+            // allocation that was not transferred to a `UserfaultfdPager`.
+            let _ = unsafe { libc::munmap(base.as_ptr().cast::<libc::c_void>(), self.total_bytes) };
+        }
+    }
+}
+
 /// On-demand `userfaultfd` fault handler serving missing 4 KiB pages from a
 /// durable backing file while charging each faulted page to [`MemoryBudget`].
 pub struct UserfaultfdPager {
@@ -179,13 +217,16 @@ impl UserfaultfdPager {
     ///
     /// # Errors
     ///
-    /// Returns [`RamPagingError::UserfaultfdUnavailable`] when the kernel
-    /// denies `userfaultfd`, or [`RamPagingError`] on mapping/registration failure.
+    /// Returns [`RamPagingError::UnsupportedHostPageSize`] if the host kernel
+    /// page size is not 4 KiB, [`RamPagingError::UserfaultfdUnavailable`] when
+    /// the kernel denies `userfaultfd`, or [`RamPagingError`] on mapping,
+    /// registration, or thread spawn failure.
     pub fn start(
         page_count: usize,
         backing: File,
         budget: MemoryBudget,
     ) -> Result<Self, RamPagingError> {
+        validate_host_page_size()?;
         if page_count == 0 {
             return Err(RamPagingError::InvalidSize);
         }
@@ -247,13 +288,15 @@ impl UserfaultfdPager {
                 source: io::Error::last_os_error(),
             });
         }
-        let base = NonNull::new(mapped.cast::<u8>()).ok_or_else(|| RamPagingError::MmapFailed {
-            source: io::Error::other("mmap returned null pointer"),
-        })?;
+        let raw_base =
+            NonNull::new(mapped.cast::<u8>()).ok_or_else(|| RamPagingError::MmapFailed {
+                source: io::Error::other("mmap returned null pointer"),
+            })?;
+        let mapped_guard = MappedGuard::new(raw_base, total_bytes);
 
         let mut register = UffdioRegister {
             range: UffdioRange {
-                start: base.as_ptr() as u64,
+                start: mapped_guard.base_ptr() as u64,
                 len: total_bytes as u64,
             },
             mode: UFFDIO_REGISTER_MODE_MISSING,
@@ -263,16 +306,13 @@ impl UserfaultfdPager {
         // exactly matches the live page-aligned anonymous mapping.
         let rc = unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_REGISTER_IOCTL, &mut register) };
         if rc < 0 {
-            let source = io::Error::last_os_error();
-            // SAFETY: unmap the freshly allocated region on registration error.
-            let _ = unsafe { libc::munmap(base.as_ptr().cast::<libc::c_void>(), total_bytes) };
             return Err(RamPagingError::UserfaultfdProtocol {
                 operation: "UFFDIO_REGISTER",
-                source,
+                source: io::Error::last_os_error(),
             });
         }
 
-        let base_addr = base.as_ptr() as u64;
+        let base_addr = mapped_guard.base_ptr() as u64;
         let worker = thread::Builder::new()
             .name(String::from("crucible-uffd-pager"))
             .spawn(move || {
@@ -290,6 +330,11 @@ impl UserfaultfdPager {
                 source,
             })?;
 
+        let base = mapped_guard
+            .into_raw()
+            .ok_or_else(|| RamPagingError::MmapFailed {
+                source: io::Error::other("mapped guard unexpectedly empty"),
+            })?;
         Ok(Self {
             base,
             total_bytes,
@@ -368,7 +413,7 @@ fn run_fault_loop(
     budget: MemoryBudget,
 ) -> Result<FaultServiceStats, RamPagingError> {
     let mut stats = FaultServiceStats::default();
-    let mut permits: Vec<MemoryBudgetPermit> = Vec::new();
+    let mut permit: MemoryBudgetPermit = budget.try_acquire(0)?;
     let mut page_buf = [0_u8; HOST_PAGE_SIZE];
     let mut poll_fds = [
         libc::pollfd {
@@ -451,37 +496,70 @@ fn run_fault_loop(
         }
         let file_offset = fault_addr - base_addr;
 
-        // Reserve resident host RAM before resolving the fault.
-        let permit = budget.try_acquire(HOST_PAGE_SIZE as u64)?;
-        read_exact_at(&backing, &mut page_buf, file_offset)?;
-
-        let mut copy = UffdioCopy {
-            dst: fault_addr,
-            src: page_buf.as_ptr() as u64,
-            len: HOST_PAGE_SIZE as u64,
-            mode: 0,
-            copy: 0,
-        };
-        // SAFETY: `fault_addr` is page-aligned within the registered range,
-        // `page_buf` is valid for `HOST_PAGE_SIZE` bytes, and `uffd` is live.
-        let rc = unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_COPY_IOCTL, &mut copy) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            // `EEXIST` means another thread resolved the same page concurrently.
-            if err.raw_os_error() == Some(libc::EEXIST) {
-                continue;
-            }
-            return Err(RamPagingError::UserfaultfdProtocol {
-                operation: "UFFDIO_COPY",
-                source: err,
-            });
+        // Reserve resident host RAM in our single growable permit before resolving the fault.
+        permit.grow(HOST_PAGE_SIZE as u64)?;
+        if let Err(err) = read_exact_at(&backing, &mut page_buf, file_offset) {
+            let _ = permit.shrink(HOST_PAGE_SIZE as u64);
+            return Err(err);
         }
 
-        permits.push(permit);
+        let copied = loop {
+            let mut copy = UffdioCopy {
+                dst: fault_addr,
+                src: page_buf.as_ptr() as u64,
+                len: HOST_PAGE_SIZE as u64,
+                mode: 0,
+                copy: 0,
+            };
+            // SAFETY: `fault_addr` is page-aligned within the registered range,
+            // `page_buf` is valid for `HOST_PAGE_SIZE` bytes, and `uffd` is live.
+            let rc = unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_COPY_IOCTL, &mut copy) };
+            if rc >= 0 {
+                break true;
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                // `EEXIST` means another thread resolved the same page concurrently.
+                Some(libc::EEXIST) => break false,
+                // Transient `mmap_lock` / concurrent VMA contention; retry rather than
+                // exiting the worker thread and triggering SIGBUS in faulting threads.
+                Some(libc::EAGAIN | libc::EINTR) => {
+                    if is_shutdown_signaled(&shutdown_fd) {
+                        let _ = permit.shrink(HOST_PAGE_SIZE as u64);
+                        return Ok(stats);
+                    }
+                    thread::yield_now();
+                }
+                _ => {
+                    let _ = permit.shrink(HOST_PAGE_SIZE as u64);
+                    return Err(RamPagingError::UserfaultfdProtocol {
+                        operation: "UFFDIO_COPY",
+                        source: err,
+                    });
+                }
+            }
+        };
+
+        if !copied {
+            let _ = permit.shrink(HOST_PAGE_SIZE as u64);
+            continue;
+        }
+
         stats.faults_serviced += 1;
         stats.pages_copied += 1;
         stats.bytes_copied += HOST_PAGE_SIZE as u64;
     }
 
     Ok(stats)
+}
+
+fn is_shutdown_signaled(shutdown_fd: &OwnedFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: shutdown_fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to a single valid `pollfd` for the live `shutdown_fd`.
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    ready > 0 && (pfd.revents & libc::POLLIN) != 0
 }

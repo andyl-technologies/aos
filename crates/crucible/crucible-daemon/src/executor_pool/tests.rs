@@ -4014,3 +4014,26 @@ fn graceful_drain_cancels_straggler_after_checkpoint_timeout() {
     assert!(!drain_report.drained_within_timeout);
     assert!(observed_cancel.load(Ordering::Acquire));
 }
+
+#[test]
+fn retry_backoff_scales_exponentially_caps_delay_and_exhausts_cleanly() {
+    let mut backoff =
+        RetryBackoff::with_limits(5, Duration::from_millis(10), Duration::from_millis(50));
+    assert_eq!(backoff.next_delay(), Some(Duration::from_millis(10)));
+    assert_eq!(backoff.next_delay(), Some(Duration::from_millis(20)));
+    assert_eq!(backoff.next_delay(), Some(Duration::from_millis(40)));
+    assert_eq!(backoff.next_delay(), Some(Duration::from_millis(50)));
+    assert_eq!(backoff.next_delay(), Some(Duration::from_millis(50)));
+    assert_eq!(backoff.next_delay(), None);
+    assert!(!backoff.sleep_or_exhaust());
+
+    backoff.reset();
+    assert_eq!(backoff.next_delay(), Some(Duration::from_millis(10)));
+
+    let cancellation = crate::ExecutionCancellation::default();
+    cancellation.cancel();
+    let mut cancel_backoff =
+        RetryBackoff::with_limits(1, Duration::from_secs(30), Duration::from_secs(30));
+    assert!(cancel_backoff.sleep_or_exhaust_cancellable(&cancellation));
+    assert!(!cancel_backoff.sleep_or_exhaust_cancellable(&cancellation));
+}
