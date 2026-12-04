@@ -1,0 +1,33 @@
+[package]
+name = "terrane-edge"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "WebAssembly-clean read-only edge worker runtime and AWS SigV4 presigner for Terrane"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+terrane-authz.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-pack.workspace = true
+terrane-wire.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+worker = "0.8"
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+
+[lints]
+workspace = true

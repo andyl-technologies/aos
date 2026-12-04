@@ -22,10 +22,13 @@ rust_library(
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
     deps = [
+        "//crates/terrane/terrane-authz:terrane_authz",
         "//crates/terrane/terrane-cbor:terrane_cbor",
         "//crates/terrane/terrane-core:terrane_core",
         "//crates/terrane/terrane-format:terrane_format",
         "//crates/terrane/terrane-pack:terrane_pack",
+        "//crates/terrane/terrane-trust:terrane_trust",
+        "//crates/terrane/terrane-wire:terrane_wire",
     ] + aos_crates_deps([
         "serde",
         "serde_json",

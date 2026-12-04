@@ -8037,6 +8037,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-authz"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "sha2 0.10.9",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-format",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "terrane-cbor"
 version = "0.1.0"
 dependencies = [
@@ -8049,10 +8061,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "terrane-authz",
  "terrane-cbor",
  "terrane-core",
  "terrane-format",
  "terrane-pack",
+ "terrane-trust",
+ "terrane-wire",
  "thiserror 2.0.18",
 ]
 
@@ -8065,6 +8080,26 @@ dependencies = [
  "sha2 0.10.9",
  "terrane-cbor",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-edge"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "hmac 0.12.1",
+ "js-sys",
+ "sha2 0.10.9",
+ "terrane-authz",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "worker",
 ]
 
 [[package]]
@@ -8086,6 +8121,28 @@ dependencies = [
  "terrane-format",
  "thiserror 2.0.18",
  "zstd",
+]
+
+[[package]]
+name = "terrane-trust"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "terrane-format",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-wire"
+version = "0.1.0"
+dependencies = [
+ "terrane-authz",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-trust",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

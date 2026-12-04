@@ -1,0 +1,98 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library", "rust_shared_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terrane-edge",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "WebAssembly-clean read-only edge worker runtime and AWS SigV4 presigner for Terrane",
+)
+
+LIB_SRCS = glob(["src/**/*.rs"])
+
+EDGE_DEPS = [
+    "//crates/terrane/terrane-authz:terrane_authz",
+    "//crates/terrane/terrane-core:terrane_core",
+    "//crates/terrane/terrane-format:terrane_format",
+    "//crates/terrane/terrane-pack:terrane_pack",
+    "//crates/terrane/terrane-wire:terrane_wire",
+] + aos_crates_deps([
+    "hex",
+    "hmac",
+    "sha2",
+    "thiserror",
+])
+
+WASM_EDGE_DEPS = EDGE_DEPS + aos_crates_deps([
+    "js-sys",
+    "wasm-bindgen",
+    "wasm-bindgen-futures",
+    "worker",
+])
+
+WASM_SIZE_FLAGS = [
+    "-Copt-level=s",
+    "-Ccodegen-units=1",
+    "-Cstrip=symbols",
+]
+
+rust_library(
+    name = "terrane_edge",
+    crate_name = "terrane_edge",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = EDGE_DEPS,
+)
+
+rust_shared_library(
+    name = "terrane_edge_wasm",
+    crate_name = "terrane_edge",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    rustc_flags = WASM_SIZE_FLAGS,
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = WASM_EDGE_DEPS,
+)
+
+aos_package(
+    name = "wasm_package",
+    package = PACKAGE,
+    artifacts = {
+        ":terrane_edge_wasm": "terrane_edge.wasm",
+    },
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+)
+
+rust_test(
+    name = "terrane_edge_test",
+    crate = ":terrane_edge",
+    deps = aos_crates_deps([
+        "ed25519-dalek",
+    ]),
+)
+
+aos_rust_clippy(
+    name = "terrane_edge_clippy",
+    deps = [":terrane_edge"],
+)
+
+aos_rust_doc(
+    name = "terrane_edge_doc",
+    crate = ":terrane_edge",
+)
+
+aos_rust_doc_test(
+    name = "terrane_edge_doc_test",
+    crate = ":terrane_edge",
+)
