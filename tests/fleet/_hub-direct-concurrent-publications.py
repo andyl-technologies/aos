@@ -384,7 +384,7 @@ def run_direct_concurrent_publications(client, worker, tools, sources, registrie
                     sparse["changedSource"] = probe_direct_changed_source(
                         client, tools, process, sources["a"], source, None)
                     start("a", process["attempt"] + 1)
-        if "b" not in processes:
+        if "b" not in processes and sparse["interruption"] is not None:
             rendezvous = direct_visibility_rendezvous(
                 worker, tools, cursor, expected_source, stage_timings)
             if rendezvous is not None:

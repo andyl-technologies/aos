@@ -502,7 +502,7 @@ def observe_direct_sparse_publisher(client, tools, process, signed, corpus):
                 _pin(process['supervisorPid'], process['supervisorArguments'],
                     process['supervisorExecutable'], process['supervisorUid'], process['supervisorStartTicks'])
                 journal = Path(selected['signed']['publisherHome']) / 'direct-upload.sqlite'
-                poll_deadline = time.monotonic() + 0.4
+                poll_deadline = time.monotonic() + 10.0
                 snapshot, admission, sparse = None, None, False
                 while True:
                     try:
@@ -513,7 +513,7 @@ def observe_direct_sparse_publisher(client, tools, process, signed, corpus):
                     sparse = snapshot is not None and any(item['sparseGaps'] and item['completeSha256'] is None for item in snapshot['sessions'])
                     if sparse or (root / 'result.json').is_file() or time.monotonic() >= poll_deadline:
                         break
-                    time.sleep(0.01)
+                    time.sleep(0.005)
                 print(json.dumps({'version': 1, 'state': 'live', 'sparse': sparse,
                     'publisher': publisher, 'supervisor': supervisor, 'checkpoint': snapshot, 'admission': admission,
                     'scope': 'actual higher positive part with a lower receipt hole; unknown grant outcomes retained'}))

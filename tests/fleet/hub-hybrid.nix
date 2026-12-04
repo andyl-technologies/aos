@@ -748,7 +748,7 @@
             script_version = "emulated-${builtins.hashString "sha256" (toString workerDist.src)}";
             maximum_provider_requests = 4;
           };
-          HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES = "67108864";
+          HUB_DIRECT_QUALIFY_MAX_OBJECT_BYTES = "134217728";
         };
     }
     // lib.optionalAttrs externalDirect {

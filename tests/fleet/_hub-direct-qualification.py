@@ -39,7 +39,7 @@ def direct_qualification_original_counts(maximum_parallel_objects):
     return {"bulk": bulk + 1, "metadata": maximum_parallel_objects + 1, "heldBulk": bulk}
 
 
-DIRECT_QUALIFICATION_BULK_BYTES = 64 * 1024 ** 2
+DIRECT_QUALIFICATION_BULK_BYTES = 128 * 1024 ** 2
 DIRECT_QUALIFICATION_BULK_MIB = DIRECT_QUALIFICATION_BULK_BYTES // (1024 * 1024)
 
 
