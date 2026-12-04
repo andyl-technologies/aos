@@ -53,3 +53,15 @@ path = "src/bin/aos_sbx_store.rs"
 [[bin]]
 name = "aos-sbx-nixproxy"
 path = "src/bin/aos_sbx_nixproxy.rs"
+
+[[bin]]
+name = "aos-sbx-tree"
+path = "src/bin/aos_sbx_tree.rs"
+
+[[bin]]
+name = "aos-sbx-bind"
+path = "src/bin/aos_sbx_bind.rs"
+
+[[bin]]
+name = "aos-sbx-logs"
+path = "src/bin/aos_sbx_logs.rs"

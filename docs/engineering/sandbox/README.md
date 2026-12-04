@@ -12,8 +12,10 @@ implementation is built from: it fixes every schema, path, unit property,
 `systemd-nspawn` argument, firewall rule, wire message, command-line form,
 helper invocation, and daemon procedure, and proves the properties below.
 This page explains the design and its reasons; where it and the model
-differ, the model is right. The runtime binaries are not implemented yet;
-each must reproduce the model's conformance vectors for its part.
+differ, the model is right. The runtime binaries (`aos-sandbox`, `aos-sandboxd`,
+`aos-sbx-init`, and the privileged `aos-sbx-*` helpers) live in
+`crates/sandbox/`, the host module lives in `modules/services/sandbox.nix`, and
+`aos-sandbox-core` reproduces every conformance vector emitted by the Lean model.
 
 ## Scope
 

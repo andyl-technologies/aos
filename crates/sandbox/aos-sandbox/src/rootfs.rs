@@ -256,7 +256,7 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         rw_mapped.join("upper").display(),
         rw_mapped.join("overlay-work").display(),
     );
-    mount_overlay_idmapped(uid_first, &overlay_opts, &root_dir)?;
+    mount_overlay_idmapped(uid_first, &overlay_opts, &root_dir, 0)?;
 
     // Ensure standard mountpoints exist inside the container root (owned by container 0:0).
     with_idmap_fsuid(uid_first, || {
@@ -346,7 +346,12 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
                         .join(format!("caches/{index}/overlay-work"))
                         .display(),
                 );
-                mount_overlay_idmapped(uid_first, &opts, &target)?;
+                mount_overlay_idmapped(
+                    uid_first,
+                    &opts,
+                    &target,
+                    libc::MS_NODEV | libc::MS_NOSUID,
+                )?;
             } else if let Some(seed_path) = cache.get("seed").and_then(Value::as_str) {
                 let seed_mapped = rdir.join(format!("cache-seed-{index}"));
                 fs::create_dir_all(&seed_mapped)
@@ -370,7 +375,12 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
                         .join(format!("caches/{index}/overlay-work"))
                         .display(),
                 );
-                mount_overlay_idmapped(uid_first, &opts, &target)?;
+                mount_overlay_idmapped(
+                    uid_first,
+                    &opts,
+                    &target,
+                    libc::MS_NODEV | libc::MS_NOSUID,
+                )?;
             } else {
                 mount_idmapped_bind(
                     &cache_data,
@@ -667,7 +677,12 @@ fn with_idmap_fsuid<T>(uid_first: u64, f: impl FnOnce() -> io::Result<T>) -> io:
     res
 }
 
-fn mount_overlay_idmapped(uid_first: u64, opts: &str, target: &Path) -> Result<(), (i32, String)> {
+fn mount_overlay_idmapped(
+    uid_first: u64,
+    opts: &str,
+    target: &Path,
+    flags: libc::c_ulong,
+) -> Result<(), (i32, String)> {
     with_idmap_fsuid(uid_first, || {
         let c_src = CString::new("overlay").map_err(|_| io::Error::other("bad overlay src"))?;
         let c_fstype =
@@ -681,7 +696,7 @@ fn mount_overlay_idmapped(uid_first: u64, opts: &str, target: &Path) -> Result<(
                 c_src.as_ptr(),
                 c_tgt.as_ptr(),
                 c_fstype.as_ptr(),
-                0,
+                flags,
                 c_opts.as_ptr().cast(),
             )
         };

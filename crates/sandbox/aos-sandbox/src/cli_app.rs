@@ -1292,15 +1292,22 @@ fn build_spec_from_flags(
     if !secret_file_vals.is_empty() || !secret_sup_vals.is_empty() {
         let mut secrets = Vec::new();
         for raw in secret_file_vals {
-            let (sname, spath) = raw
+            let (env_name, spath) = raw
                 .split_once('=')
                 .ok_or_else(|| (2, format!("invalid secret-file `{raw}`")))?;
             let abs = canonical_path(&cwd, spath)
                 .ok_or_else(|| (2, format!("invalid secret path `{spath}`")))?;
+            let lower = env_name.to_ascii_lowercase();
+            let trimmed = lower.trim_start_matches('_');
+            let sname = if trimmed.is_empty() {
+                "secret"
+            } else {
+                trimmed
+            };
             secrets.push(Secret {
                 name: sname.to_string(),
                 source: SecretSource::File(abs),
-                env: None,
+                env: Some(env_name.to_string()),
             });
         }
         for sname in secret_sup_vals {
@@ -1316,15 +1323,22 @@ fn build_spec_from_flags(
     if !socket_vals.is_empty() {
         let mut sockets = Vec::new();
         for raw in socket_vals {
-            let (sname, spath) = raw
+            let (env_name, spath) = raw
                 .split_once('=')
                 .ok_or_else(|| (2, format!("invalid socket `{raw}`")))?;
             let abs = canonical_path(&cwd, spath)
                 .ok_or_else(|| (2, format!("invalid socket path `{spath}`")))?;
+            let lower = env_name.to_ascii_lowercase();
+            let trimmed = lower.trim_start_matches('_');
+            let sname = if trimmed.is_empty() {
+                "socket"
+            } else {
+                trimmed
+            };
             sockets.push(Socket {
                 name: sname.to_string(),
                 path: abs,
-                env: None,
+                env: Some(env_name.to_string()),
             });
         }
         spec.sockets = sockets;

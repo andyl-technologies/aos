@@ -744,3 +744,169 @@ fn nix_proxy_sanitizes_set_options_syncs_realizations_and_refuses_admin_ops() {
     upstream_thread.join().expect("upstream exit cleanly");
     assert_eq!(*upstream_seen_ops.lock().expect("ops"), vec![19, 1, 8]);
 }
+
+#[test]
+fn tree_helper_nar_seed_and_sanitized_export() {
+    use aos_sandbox::nar::write_nar;
+    use aos_sandbox::tree_helper::{
+        export_sanitized_tree, parse_relative_subpath, unpack_nar_into_dir,
+    };
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempdir().expect("tree tempdir");
+    let src_dir = dir.path().join("src");
+    let work_dir = dir.path().join("work");
+    let export_dir = dir.path().join("export");
+
+    std::fs::create_dir_all(src_dir.join("sub")).expect("mkdir src/sub");
+    std::fs::write(src_dir.join("hello.txt"), b"hello world\n").expect("write hello");
+    std::fs::write(src_dir.join("sub/run.sh"), b"#!/bin/sh\necho hi\n").expect("write run.sh");
+    std::fs::set_permissions(
+        src_dir.join("sub/run.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod run.sh");
+    std::os::unix::fs::symlink("../hello.txt", src_dir.join("sub/link")).expect("symlink");
+
+    // 1. NAR roundtrip: write_nar -> unpack_nar_into_dir.
+    let mut nar_buf = Vec::new();
+    write_nar(&src_dir, &mut nar_buf).expect("write nar");
+    // SAFETY: Querying current effective UID/GID for unpack ownership.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    unpack_nar_into_dir(&mut nar_buf.as_slice(), &work_dir, uid, gid).expect("unpack nar");
+
+    assert_eq!(
+        std::fs::read_to_string(work_dir.join("hello.txt")).expect("read hello"),
+        "hello world\n"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(work_dir.join("hello.txt"))
+            .expect("stat hello")
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(work_dir.join("sub/run.sh"))
+            .expect("stat run.sh")
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert_eq!(
+        std::fs::read_link(work_dir.join("sub/link")).expect("readlink"),
+        std::path::PathBuf::from("../hello.txt")
+    );
+
+    // 2. Sanitized export: drops FIFOs, strips write/special bits to 0555/0444, keeps symlinks.
+    let fifo_path = work_dir.join("ignored.fifo");
+    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstr fifo");
+    // SAFETY: Creating a test FIFO inside our temp directory.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    export_sanitized_tree(&work_dir, "", &export_dir).expect("export tree");
+    assert!(
+        !export_dir.join("ignored.fifo").exists(),
+        "FIFO must be dropped"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(export_dir.join("hello.txt"))
+            .expect("stat exp hello")
+            .mode()
+            & 0o7777,
+        0o444
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(export_dir.join("sub/run.sh"))
+            .expect("stat exp run.sh")
+            .mode()
+            & 0o7777,
+        0o555
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(export_dir.join("sub"))
+            .expect("stat exp sub")
+            .mode()
+            & 0o7777,
+        0o555
+    );
+    assert_eq!(
+        std::fs::read_link(export_dir.join("sub/link")).expect("exp readlink"),
+        std::path::PathBuf::from("../hello.txt")
+    );
+
+    // Subpath traversal attempts are rejected.
+    assert!(parse_relative_subpath("/etc").is_err());
+    assert!(parse_relative_subpath("../escape").is_err());
+    assert_eq!(
+        parse_relative_subpath("sub/dir").expect("valid subpath"),
+        vec!["sub".to_string(), "dir".to_string()]
+    );
+
+    // Restore write bits so TempDir cleans up cleanly.
+    let _ = std::fs::set_permissions(&export_dir, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::set_permissions(
+        export_dir.join("sub"),
+        std::fs::Permissions::from_mode(0o700),
+    );
+}
+
+#[test]
+fn bind_helper_and_logs_helper_parsing() {
+    use aos_sandbox::bind_helper::{
+        parse_bind_sync_job, parse_mounted_attachment_names, split_under_allowed_root,
+    };
+    use aos_sandbox::logs_helper::{build_journalctl_args, parse_logs_job};
+    use std::path::Path;
+
+    let job = parse_bind_sync_job(&json!({
+        "owner": {"uid": 1000, "gid": 100, "groups": [100, 960]},
+        "user": 0,
+        "group": 0,
+        "slot": 0,
+        "uidBase": 1048576,
+        "attachRoots": ["/var/home/alice", "/var/home/alice/projects"],
+        "attachments": [
+            {"name": "src", "host": "/var/home/alice/projects/app", "write": true}
+        ],
+    }))
+    .expect("valid bind job");
+    assert_eq!(job.owner.uid, 1000);
+    assert_eq!(job.attachments.len(), 1);
+
+    assert_eq!(
+        split_under_allowed_root("/var/home/alice/projects/app", &job.attach_roots),
+        Some(("/var/home/alice/projects", "app"))
+    );
+    assert_eq!(
+        split_under_allowed_root("/etc/shadow", &job.attach_roots),
+        None
+    );
+
+    let mountinfo = concat!(
+        "20 1 0:1 / /run/aos-sandbox/3/mnt rw,shared - tmpfs tmpfs rw\n",
+        "21 20 0:2 / /run/aos-sandbox/3/mnt/src rw - ext4 /dev/vda rw\n",
+        "22 21 0:2 / /run/aos-sandbox/3/mnt/src/nested rw - ext4 /dev/vda rw\n",
+    );
+    assert_eq!(
+        parse_mounted_attachment_names(mountinfo, Path::new("/run/aos-sandbox/3/mnt")),
+        vec!["src".to_string()]
+    );
+
+    let audit_job =
+        parse_logs_job(&json!({"lines": 25, "follow": false, "events": true})).expect("events job");
+    let audit_args = build_journalctl_args(7, &audit_job);
+    assert!(audit_args.contains(&"--namespace=aos-audit".to_string()));
+    assert!(audit_args.contains(&"_UID=0".to_string()));
+    assert!(audit_args.contains(&"_SYSTEMD_UNIT=aos-sandboxd.service".to_string()));
+    assert!(audit_args.contains(&"AOS_SANDBOX=7".to_string()));
+
+    let console_job =
+        parse_logs_job(&json!({"lines": 10, "follow": true, "events": false})).expect("logs job");
+    let console_args = build_journalctl_args(7, &console_job);
+    assert!(console_args.contains(&"--namespace=aos-sandbox".to_string()));
+    assert!(console_args.contains(&"_SYSTEMD_UNIT=aos-sandbox-7.service".to_string()));
+    assert!(console_args.contains(&"-f".to_string()));
+}
