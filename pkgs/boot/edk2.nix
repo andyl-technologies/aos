@@ -201,60 +201,22 @@
   );
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "edk2";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "At least one nonempty flash image carries an FVH signature near its volume header.";
-        "files" = {};
-        "input" = "The architecture-specific EDK2 flash-volume images.";
-        "operation" = "Inspect every installed firmware image for its firmware-volume signature.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib\nimages = sorted(pathlib.Path(\"@out@/FV\").glob(\"*.fd\"))\nassert images\nassert all(image.stat().st_size > 1024 * 1024 for image in images)\nassert all(b\"_FVH\" in image.read_bytes()[:4096] for image in images)\nprint(\"edk2 data passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "edk2 data passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The architecture-specific EDK2 flash-volume images.";
+        operation = "Inspect every installed firmware image for its firmware-volume signature.";
+        expected = "At least one nonempty flash image carries an FVH signature near its volume header.";
+        script = "import pathlib\nimages = sorted(pathlib.Path(\"@out@/FV\").glob(\"*.fd\"))\nassert images\nassert all(image.stat().st_size > 1024 * 1024 for image in images)\nassert all(b\"_FVH\" in image.read_bytes()[:4096] for image in images)\nprint(\"edk2 data passed\")\n";
+        stdout = "edk2 data passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The firmware inventory rejects the absent image name.";
-        "files" = {};
-        "input" = "A request for an architecture-neutral EDK2 flash image that is not produced.";
-        "operation" = "Resolve that undeclared firmware artifact.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib, sys\nif pathlib.Path(\"@out@/FV/AOS_GENERIC.fd\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"edk2 rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "edk2 rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A request for an architecture-neutral EDK2 flash image that is not produced.";
+        operation = "Resolve that undeclared firmware artifact.";
+        expected = "The firmware inventory rejects the absent image name.";
+        script = "import pathlib, sys\nif pathlib.Path(\"@out@/FV/AOS_GENERIC.fd\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"edk2 rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "edk2 rejected invalid input\n";
       };
     };
 

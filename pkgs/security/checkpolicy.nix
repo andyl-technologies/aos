@@ -12,67 +12,29 @@
   version = "3.11";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "checkpolicy";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Checkmodule accepts the declarations and emits binary policy.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A loadable SELinux policy module granting one file permission.";
+        operation = "Compile the module source with checkmodule.";
+        expected = "Checkmodule accepts the declarations and emits binary policy.";
+        argv = ["@out@/bin/checkmodule" "-M" "-m" "-o" "probe.mod" "probe.te"];
+        files = {
           "probe.te" = "module aos_probe 1.0;\n\nrequire {\n    type init_t;\n    class file read;\n}\n\nallow init_t init_t:file read;\n";
         };
-        "input" = "A loadable SELinux policy module granting one file permission.";
-        "operation" = "Compile the module source with checkmodule.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/checkmodule"
-              "-M"
-              "-m"
-              "-o"
-              "probe.mod"
-              "probe.te"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stdout = "";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Checkmodule rejects the syntax error with status 1.";
-        "files" = {
+      badInput = {
+        input = "A policy module whose allow rule omits its terminating semicolon.";
+        operation = "Compile the malformed module source with checkmodule.";
+        expected = "Checkmodule rejects the syntax error with status 1.";
+        argv = ["@out@/bin/checkmodule" "-M" "-m" "-o" "invalid.mod" "invalid.te"];
+        files = {
           "invalid.te" = "module aos_bad 1.0;\nrequire { type init_t; class file read; }\nallow init_t init_t:file read\n";
         };
-        "input" = "A policy module whose allow rule omits its terminating semicolon.";
-        "operation" = "Compile the malformed module source with checkmodule.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/checkmodule"
-              "-M"
-              "-m"
-              "-o"
-              "invalid.mod"
-              "invalid.te"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stdout = "";
       };
     };
 

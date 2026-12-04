@@ -27,74 +27,35 @@
   };
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "lean4";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Lean elaborates the module and evaluates the definition.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A Lean module with a definition, a proof by reflexivity, and an evaluation.";
+        operation = "Check the module with the packaged Lean frontend.";
+        expected = "Lean elaborates the module and evaluates the definition.";
+        argv = ["@out@/bin/lean" "Qualified.lean"];
+        files = {
           "Qualified.lean" = "def answer : Nat := 40 + 2\ntheorem answer_eq : answer = 42 := rfl\n#eval answer\n";
         };
-        "input" = "A Lean module with a definition, a proof by reflexivity, and an evaluation.";
-        "operation" = "Check the module with the packaged Lean frontend.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/lean"
-              "Qualified.lean"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "42\n";
-            };
-          }
-        ];
+        stdout = "42\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Lean reports the false theorem as a type error and returns failure.";
-        "files" = {
+      badInput = {
+        input = "A Lean module that asserts a false equation by reflexivity.";
+        operation = "Check the invalid module with the packaged Lean frontend.";
+        expected = "Lean reports the false theorem as a type error and returns failure.";
+        argv = [
+          "@python@"
+          "-c"
+          "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/lean\", \"Invalid.lean\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"error\" in result.stdout, result\n\nsys.stderr.write(\"lean4 rejected invalid input\\n\")\nraise SystemExit(7)\n"
+        ];
+        files = {
           "Invalid.lean" = "theorem wrong : 1 + 1 = 3 := rfl\n";
         };
-        "input" = "A Lean module that asserts a false equation by reflexivity.";
-        "operation" = "Check the invalid module with the packaged Lean frontend.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/lean\", \"Invalid.lean\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"error\" in result.stdout, result\n\nsys.stderr.write(\"lean4 rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "lean4 rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        exitCode = 7;
+        stdout = "";
+        stderr = "lean4 rejected invalid input\n";
       };
     };
 

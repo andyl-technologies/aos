@@ -17,39 +17,7 @@
   runtimeTools = [bash coreutils gawk];
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "fzf";
     inherit version src;
     goModules = fetchGoModules {
@@ -85,38 +53,24 @@ in
       done
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "Three history-like commands including a fuzzy match.";
         operation = "Filter commands using fzf's matcher without opening a terminal.";
         expected = "The unique matching command is returned unchanged.";
-        files = {};
-        steps = [
-          {
-            argv = ["@out@/bin/fzf" "--filter=gs" "--no-sort"];
-            stdin = "git status\nnix build\ngit log\n";
-            exit_code = 0;
-            stdout.exact = "git status\n";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        argv = ["@out@/bin/fzf" "--filter=gs" "--no-sort"];
+        stdin = "git status\nnix build\ngit log\n";
+        stdout = "git status\n";
+        stderr = "";
       };
       badInput = {
         input = "An unsupported command-line option.";
         operation = "Ask fzf to parse an invalid option.";
         expected = "The option is rejected before any terminal is opened.";
-        files = {};
-        steps = [
-          {
-            argv = ["@out@/bin/fzf" "--aos-invalid-option"];
-            exit_code = 2;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "unknown option: --aos-invalid-option\n";
-          }
-        ];
-        artifacts = [];
+        argv = ["@out@/bin/fzf" "--aos-invalid-option"];
+        exitCode = 2;
+        stdout = "";
+        stderr = "unknown option: --aos-invalid-option\n";
       };
     };
 

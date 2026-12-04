@@ -86,74 +86,26 @@
     else "-L${openssl}/lib -L${pcre2}/lib -L${zlib}/lib -Wl,-rpath,${openssl}/lib:${pcre2}/lib:${zlib}/lib";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "nginx";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Nginx reports successful configuration validation.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A minimal Nginx configuration with empty events and HTTP blocks.";
+        operation = "Parse and validate the configuration through nginx -t.";
+        expected = "Nginx reports successful configuration validation.";
+        argv = ["@out@/bin/nginx" "-t" "-p" "@work@/primary/" "-c" "nginx.conf"];
+        files = {
           "nginx.conf" = "daemon off;\nmaster_process off;\nerror_log stderr;\npid @work@/primary/nginx.pid;\nevents {}\nhttp {}\n";
         };
-        "input" = "A minimal Nginx configuration with empty events and HTTP blocks.";
-        "operation" = "Parse and validate the configuration through nginx -t.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/nginx"
-              "-t"
-              "-p"
-              "@work@/primary/"
-              "-c"
-              "nginx.conf"
-            ];
-            "exit_code" = 0;
-          }
-        ];
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Nginx rejects the unknown directive with status 1.";
-        "files" = {
+      badInput = {
+        input = "An Nginx configuration containing an unknown top-level directive.";
+        operation = "Parse and validate the malformed configuration through nginx -t.";
+        expected = "Nginx rejects the unknown directive with status 1.";
+        argv = ["@out@/bin/nginx" "-t" "-p" "@work@/bad-input/" "-c" "nginx.conf"];
+        files = {
           "nginx.conf" = "qualification_directive_does_not_exist on;\n";
         };
-        "input" = "An Nginx configuration containing an unknown top-level directive.";
-        "operation" = "Parse and validate the malformed configuration through nginx -t.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/nginx"
-              "-t"
-              "-p"
-              "@work@/bad-input/"
-              "-c"
-              "nginx.conf"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

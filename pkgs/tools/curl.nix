@@ -24,61 +24,32 @@
   version = "8.22.0";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "curl";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Curl writes the exact resource body.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A local file URL containing a fixed payload.";
+        operation = "Transfer the URL through curl's file protocol.";
+        expected = "Curl writes the exact resource body.";
+        argv = [
+          "@out@/bin/curl"
+          "--silent"
+          "--show-error"
+          "file://@work@/primary/resource.txt"
+        ];
+        files = {
           "resource.txt" = "curl local transfer passed\n";
         };
-        "input" = "A local file URL containing a fixed payload.";
-        "operation" = "Transfer the URL through curl's file protocol.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/curl"
-              "--silent"
-              "--show-error"
-              "file://@work@/primary/resource.txt"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "curl local transfer passed\n";
-            };
-          }
-        ];
+        stdout = "curl local transfer passed\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Curl rejects the URL with its URL-format status.";
-        "files" = {};
-        "input" = "A URL with a malformed IPv6 host literal.";
-        "operation" = "Ask curl to parse the malformed URL.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/curl"
-              "--silent"
-              "--show-error"
-              "http://[invalid/"
-            ];
-            "exit_code" = 3;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A URL with a malformed IPv6 host literal.";
+        operation = "Ask curl to parse the malformed URL.";
+        expected = "Curl rejects the URL with its URL-format status.";
+        argv = ["@out@/bin/curl" "--silent" "--show-error" "http://[invalid/"];
+        exitCode = 3;
+        stdout = "";
       };
     };
 

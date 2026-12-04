@@ -126,23 +126,7 @@ in
       if (nix.versionRequirement or null) == null
       then "=${nix.version}"
       else nix.versionRequirement;
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          cpu = ["x86_64" "aarch64"];
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     src = null;
     buildDeps = [];
     runtimeDeps = [nix bash coreutils systemd control];

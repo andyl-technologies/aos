@@ -18,39 +18,7 @@
   versionPackage = "helm.sh/helm/v4/internal/version";
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "helm";
     # Helm follows SemVer for its CLI and SDK within a major series.
@@ -114,11 +82,12 @@ in
       cp LICENSE "$out/share/licenses/helm/"
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A minimal local chart with one templated ConfigMap.";
         operation = "Lint the chart and render it offline with an overridden value.";
         expected = "Helm renders the ConfigMap with the release name and override.";
+        argv = ["@python@" "probe.py"];
         files = {
           "demo/Chart.yaml" = "apiVersion: v2\nname: demo\nversion: 0.1.0\n";
           "demo/values.yaml" = "greeting: hello\n";
@@ -147,20 +116,14 @@ in
             print("helm chart render passed")
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 0;
-            stdout.exact = "helm chart render passed\n";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        stdout = "helm chart render passed\n";
+        stderr = "";
       };
       badInput = {
         input = "A chart whose template contains an unterminated action.";
         operation = "Render the malformed chart.";
         expected = "Helm reports the template parse error and renders nothing.";
+        argv = ["@python@" "probe.py"];
         files = {
           "broken/Chart.yaml" = "apiVersion: v2\nname: broken\nversion: 0.1.0\n";
           "broken/templates/configmap.yaml" = "kind: ConfigMap\nname: {{ .Release.Name\n";
@@ -178,16 +141,9 @@ in
             raise SystemExit(7)
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 7;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "helm rejected invalid input\n";
-          }
-        ];
-        artifacts = [];
+        exitCode = 7;
+        stdout = "";
+        stderr = "helm rejected invalid input\n";
       };
     };
 

@@ -17,58 +17,28 @@
   version = "36.1";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "protobuf";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "protoc validates the declaration and writes its descriptor output.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A proto3 schema declaring one message with an int32 field.";
+        operation = "Compile the schema into a descriptor set with protoc.";
+        expected = "protoc validates the declaration and writes its descriptor output.";
+        argv = ["@out@/bin/protoc" "--descriptor_set_out=answer.pb" "answer.proto"];
+        files = {
           "answer.proto" = "syntax = \"proto3\";\npackage qualification;\nmessage Answer { int32 value = 1; }\n";
         };
-        "input" = "A proto3 schema declaring one message with an int32 field.";
-        "operation" = "Compile the schema into a descriptor set with protoc.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/protoc"
-              "--descriptor_set_out=answer.pb"
-              "answer.proto"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stdout = "";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "protoc rejects the schema with its parse-failure status.";
-        "files" = {
+      badInput = {
+        input = "A protobuf field declaration with no numeric tag.";
+        operation = "Compile the malformed schema with protoc.";
+        expected = "protoc rejects the schema with its parse-failure status.";
+        argv = ["@out@/bin/protoc" "--descriptor_set_out=invalid.pb" "invalid.proto"];
+        files = {
           "invalid.proto" = "syntax = \"proto3\";\nmessage Invalid { int32 value = ; }\n";
         };
-        "input" = "A protobuf field declaration with no numeric tag.";
-        "operation" = "Compile the malformed schema with protoc.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/protoc"
-              "--descriptor_set_out=invalid.pb"
-              "invalid.proto"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

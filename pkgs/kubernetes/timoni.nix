@@ -14,39 +14,7 @@
   };
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "timoni";
     # Timoni is pre-1.0 and its module and bundle APIs are still v1alpha1.
@@ -82,11 +50,12 @@ in
       cp -RL examples/minimal "$out/share/timoni/examples/"
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "The packaged minimal example module and its default values.";
         operation = "Render an instance of the module offline.";
         expected = "Timoni renders Kubernetes objects named after the instance.";
+        argv = ["@python@" "probe.py"];
         files = {
           "probe.py" = ''
             import subprocess
@@ -102,20 +71,14 @@ in
             print("timoni module build passed")
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 0;
-            stdout.exact = "timoni module build passed\n";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        stdout = "timoni module build passed\n";
+        stderr = "";
       };
       badInput = {
         input = "A directory that is not a Timoni module.";
         operation = "Build an instance from the directory.";
         expected = "Timoni rejects the module path without rendering objects.";
+        argv = ["@python@" "probe.py"];
         files = {
           "empty/README" = "not a module\n";
           "probe.py" = ''
@@ -130,16 +93,9 @@ in
             raise SystemExit(7)
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 7;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "timoni rejected invalid input\n";
-          }
-        ];
-        artifacts = [];
+        exitCode = 7;
+        stdout = "";
+        stderr = "timoni rejected invalid input\n";
       };
     };
 

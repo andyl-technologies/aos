@@ -12,53 +12,27 @@
   version = "9.0.2";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "tcl";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Tcl prints the exact integer result 42.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A Tcl program that adds two integers.";
+        operation = "Evaluate the arithmetic expression with tclsh.";
+        expected = "Tcl prints the exact integer result 42.";
+        argv = ["@out@/bin/tclsh9.0" "answer.tcl"];
+        files = {
           "answer.tcl" = "puts [expr {19 + 23}]\n";
         };
-        "input" = "A Tcl program that adds two integers.";
-        "operation" = "Evaluate the arithmetic expression with tclsh.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/tclsh9.0"
-              "answer.tcl"
-            ];
-            "exit_code" = 0;
-            "stdout" = {
-              "exact" = "42\n";
-            };
-          }
-        ];
+        stdout = "42\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Tcl reports an expression parse failure and exits unsuccessfully.";
-        "files" = {
+      badInput = {
+        input = "A Tcl arithmetic expression ending in an operator.";
+        operation = "Evaluate the malformed expression with tclsh.";
+        expected = "Tcl reports an expression parse failure and exits unsuccessfully.";
+        argv = ["@out@/bin/tclsh9.0" "invalid.tcl"];
+        files = {
           "invalid.tcl" = "expr {19 +}\n";
         };
-        "input" = "A Tcl arithmetic expression ending in an operator.";
-        "operation" = "Evaluate the malformed expression with tclsh.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/tclsh9.0"
-              "invalid.tcl"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

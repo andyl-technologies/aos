@@ -1,5 +1,6 @@
 ##! Vulkan public API headers and registry
 {
+  lib,
   mkDerivation,
   fetchurl,
   cmake,
@@ -9,17 +10,7 @@
 in
   mkDerivation {
     # The installed API headers and registry contain no host machine code.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.anyHostPublic;
 
     pname = "vulkan-headers";
     inherit version;

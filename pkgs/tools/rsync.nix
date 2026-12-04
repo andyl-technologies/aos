@@ -86,79 +86,32 @@
   version = upstream.version;
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "rsync";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
-          {
-            "path" = "destination.txt";
-            "text" = "answer=42\n";
-          }
-        ];
-        "expected" = "The destination contains the source bytes exactly.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A source file with a fixed payload.";
+        operation = "Copy the file locally through rsync's transfer engine.";
+        expected = "The destination contains the source bytes exactly.";
+        argv = ["@out@/bin/rsync" "--quiet" "source.txt" "destination.txt"];
+        files = {
           "source.txt" = "answer=42\n";
         };
-        "input" = "A source file with a fixed payload.";
-        "operation" = "Copy the file locally through rsync's transfer engine.";
-        "steps" = [
+        artifacts = [
           {
-            "argv" = [
-              "@out@/bin/rsync"
-              "--quiet"
-              "source.txt"
-              "destination.txt"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
+            path = "destination.txt";
+            text = "answer=42\n";
           }
         ];
+        stdout = "";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Rsync rejects the missing source with its partial-transfer status.";
-        "files" = {};
-        "input" = "A source path that does not exist.";
-        "operation" = "Attempt a local transfer from the missing source.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/rsync"
-              "--quiet"
-              "missing.txt"
-              "destination.txt"
-            ];
-            "exit_code" = 23;
-            "observes_rejection" = true;
-          }
-        ];
+      badInput = {
+        input = "A source path that does not exist.";
+        operation = "Attempt a local transfer from the missing source.";
+        expected = "Rsync rejects the missing source with its partial-transfer status.";
+        argv = ["@out@/bin/rsync" "--quiet" "missing.txt" "destination.txt"];
+        exitCode = 23;
       };
     };
 

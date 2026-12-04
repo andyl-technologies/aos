@@ -84,93 +84,30 @@
   payloadGuard = ./_tla-plus/payload-guard.py;
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "tla-community-modules";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "TLC evaluates the SequencesExt string override and checks the model without errors.";
-        "files" = {
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "A TLA+ specification whose assumption depends on the Java override of SequencesExt!ReplaceAllSubSeqs for strings.";
+        operation = "Model check the specification with the packaged TLC launcher.";
+        expected = "TLC evaluates the SequencesExt string override and checks the model without errors.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/tlc\", \"-workers\", \"1\", \"Qualified\"], capture_output=True, text=True)\nassert result.returncode == 0, result.stdout\nassert \"No error has been found\" in result.stdout\nprint(\"tla-community-modules operation passed\")\n";
+        files = {
           "Qualified.tla" = "---- MODULE Qualified ----\nEXTENDS SequencesExt, Naturals\nVARIABLE x\nASSUME ReplaceAllSubSeqs(\"b\", \"a\", \"banana\") = \"bbnbnb\"\nInit == x = 0\nNext == x' = (x + 1) % 2\n====\n";
           "Qualified.cfg" = "INIT Init\nNEXT Next\n";
         };
-        "input" = "A TLA+ specification whose assumption depends on the Java override of SequencesExt!ReplaceAllSubSeqs for strings.";
-        "operation" = "Model check the specification with the packaged TLC launcher.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/tlc\", \"-workers\", \"1\", \"Qualified\"], capture_output=True, text=True)\nassert result.returncode == 0, result.stdout\nassert \"No error has been found\" in result.stdout\nprint(\"tla-community-modules operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "tla-community-modules operation passed\n";
-            };
-          }
-        ];
+        stdout = "tla-community-modules operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "TLC reports the false assumption and returns failure.";
-        "files" = {
+      badInput = {
+        input = "A TLA+ specification with an assumption that the string replacement contradicts.";
+        operation = "Model check the specification with the packaged TLC launcher.";
+        expected = "TLC reports the false assumption and returns failure.";
+        script = "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/tlc\", \"-workers\", \"1\", \"Invalid\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"Assumption line 4\" in result.stdout and \"is false\" in result.stdout\n\nsys.stderr.write(\"tla-community-modules rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        files = {
           "Invalid.tla" = "---- MODULE Invalid ----\nEXTENDS SequencesExt, Naturals\nVARIABLE x\nASSUME ReplaceAllSubSeqs(\"b\", \"a\", \"banana\") = \"banana\"\nInit == x = 0\nNext == UNCHANGED x\n====\n";
           "Invalid.cfg" = "INIT Init\nNEXT Next\n";
         };
-        "input" = "A TLA+ specification with an assumption that the string replacement contradicts.";
-        "operation" = "Model check the specification with the packaged TLC launcher.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/tlc\", \"-workers\", \"1\", \"Invalid\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"Assumption line 4\" in result.stdout and \"is false\" in result.stdout\n\nsys.stderr.write(\"tla-community-modules rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "tla-community-modules rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stderr = "tla-community-modules rejected invalid input\n";
       };
     };
 

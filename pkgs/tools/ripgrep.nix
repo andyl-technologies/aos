@@ -18,65 +18,30 @@
   };
 in
   mkCargoPackage {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "ripgrep";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Ripgrep emits only the matching line and its line number.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "Two lines containing one anchored answer assignment.";
+        operation = "Search the file with an anchored regular expression and line numbers.";
+        expected = "Ripgrep emits only the matching line and its line number.";
+        argv = ["@out@/bin/rg" "--line-number" "^answer=42$" "values.txt"];
+        files = {
           "values.txt" = "answer=41\nanswer=42\n";
         };
-        "input" = "Two lines containing one anchored answer assignment.";
-        "operation" = "Search the file with an anchored regular expression and line numbers.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/rg"
-              "--line-number"
-              "^answer=42$"
-              "values.txt"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "2:answer=42\n";
-            };
-          }
-        ];
+        stdout = "2:answer=42\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Ripgrep reports no match with status 1 and no output.";
-        "files" = {
+      badInput = {
+        input = "A text file containing no requested answer.";
+        operation = "Search for an absent anchored value.";
+        expected = "Ripgrep reports no match with status 1 and no output.";
+        argv = ["@out@/bin/rg" "^answer=42$" "values.txt"];
+        files = {
           "values.txt" = "answer=41\n";
         };
-        "input" = "A text file containing no requested answer.";
-        "operation" = "Search for an absent anchored value.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/rg"
-              "^answer=42$"
-              "values.txt"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stdout = "";
+        stderr = "";
       };
     };
 

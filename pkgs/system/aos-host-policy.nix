@@ -1,5 +1,6 @@
 ##! Portable native system policy retained for profile reconfiguration.
 {
+  lib,
   mkDerivation,
   coreutils,
   bash,
@@ -12,23 +13,7 @@
   glibc-locales,
 }:
 mkDerivation {
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-    ];
-    target = [];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxPublic;
   pname = "aos-host-policy";
   version = "1";
   module = ./_aos-host-policy;

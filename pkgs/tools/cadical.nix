@@ -11,75 +11,28 @@
   version = "2.1.2";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "cadical";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "CaDiCaL reports the formula satisfiable with SAT competition exit status 10.";
-        "files" = {
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "A two-variable DIMACS formula whose only model sets variable 2.";
+        operation = "Solve the formula and print the model.";
+        expected = "CaDiCaL reports the formula satisfiable with SAT competition exit status 10.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/cadical\", \"-q\", \"satisfiable.cnf\"], capture_output=True, text=True)\nassert result.returncode == 10, result\nassert \"s SATISFIABLE\" in result.stdout and \"v -1 2 0\" in result.stdout, result.stdout\nprint(\"cadical operation passed\")\n";
+        files = {
           "satisfiable.cnf" = "p cnf 2 2\n1 2 0\n-1 0\n";
         };
-        "input" = "A two-variable DIMACS formula whose only model sets variable 2.";
-        "operation" = "Solve the formula and print the model.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/cadical\", \"-q\", \"satisfiable.cnf\"], capture_output=True, text=True)\nassert result.returncode == 10, result\nassert \"s SATISFIABLE\" in result.stdout and \"v -1 2 0\" in result.stdout, result.stdout\nprint(\"cadical operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "cadical operation passed\n";
-            };
-          }
-        ];
+        stdout = "cadical operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "CaDiCaL rejects the malformed header and returns failure.";
-        "files" = {
+      badInput = {
+        input = "A DIMACS file with an invalid problem line.";
+        operation = "Parse the malformed formula.";
+        expected = "CaDiCaL rejects the malformed header and returns failure.";
+        script = "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/cadical\", \"-q\", \"invalid.cnf\"], capture_output=True, text=True)\nassert result.returncode not in (0, 10, 20), result\n\nsys.stderr.write(\"cadical rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        files = {
           "invalid.cnf" = "p dnf 1 1\n1 0\n";
         };
-        "input" = "A DIMACS file with an invalid problem line.";
-        "operation" = "Parse the malformed formula.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import sys\nimport subprocess\nresult = subprocess.run([\"@out@/bin/cadical\", \"-q\", \"invalid.cnf\"], capture_output=True, text=True)\nassert result.returncode not in (0, 10, 20), result\n\nsys.stderr.write(\"cadical rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "cadical rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stderr = "cadical rejected invalid input\n";
       };
     };
 

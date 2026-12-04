@@ -16,60 +16,22 @@
   };
 in
   mkGoPackage {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "delve";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Delve returns success and identifies its debugger version.";
-        "files" = {};
-        "input" = "The packaged Delve debugger's release identity.";
-        "operation" = "Request its version without attaching to a process.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/dlv\", \"version\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Delve Debugger\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"delve operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "delve operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged Delve debugger's release identity.";
+        operation = "Request its version without attaching to a process.";
+        expected = "Delve returns success and identifies its debugger version.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/dlv\", \"version\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"Delve Debugger\" in (result.stdout + result.stderr), (result.returncode, result.stdout, result.stderr)\nprint(\"delve operation passed\")\n";
+        stdout = "delve operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Delve rejects the unsupported command.";
-        "files" = {};
-        "input" = "A Delve invocation naming an unknown command.";
-        "operation" = "Parse the unsupported command without attaching to a process.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/dlv\", \"aos-invalid-command\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"delve rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "delve rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A Delve invocation naming an unknown command.";
+        operation = "Parse the unsupported command without attaching to a process.";
+        expected = "Delve rejects the unsupported command.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/dlv\", \"aos-invalid-command\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"delve rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "delve rejected invalid input\n";
       };
     };
 

@@ -84,12 +84,7 @@ in
   then
     import ./_go-darwin.nix {
       inherit mkDerivation version src update stdenv;
-      platformSupport = {
-        build = [{abi = ["gnu"]; os = ["linux"];}];
-        host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-        target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-        role = "public-package";
-      };
+      platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
       pname = "go";
       nativeGo = buildPackages.go;
       description = "Go programming language";
@@ -98,75 +93,38 @@ in
   then
     import ./_go-linux-cross.nix {
       inherit mkDerivation version src stdenv;
-      platformSupport = {
-        build = [{abi = ["gnu"]; os = ["linux"];}];
-        host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-        target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-        role = "public-package";
-      };
+      platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
       pname = "go";
       nativeGo = buildPackages.go;
       description = "Go programming language";
     }
   else
     mkDerivation {
-      platformSupport = {
-        build = [{abi = ["gnu"]; os = ["linux"];}];
-        host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-        target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-        role = "public-package";
-      };
+      platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
       pname = "go";
-      smokeTest = lib.qualification.commandProbe {
-        "primary" = {
-          "artifacts" = [];
-          "expected" = "The program prints the strings in lexical order.";
-          "files" = {
+      smokeTest = lib.qualification.singleCommandProbe {
+        primary = {
+          input = "A Go program that sorts three strings.";
+          operation = "Compile and run the program with the packaged Go toolchain.";
+          expected = "The program prints the strings in lexical order.";
+          argv = ["@out@/bin/go" "run" "@work@/primary/main.go"];
+          files = {
             "main.go" = "package main\n\nimport (\n    \"fmt\"\n    \"sort\"\n)\n\nfunc main() {\n    values := []string{\"gamma\", \"alpha\", \"beta\"}\n    sort.Strings(values)\n    fmt.Println(values)\n}\n";
           };
-          "input" = "A Go program that sorts three strings.";
-          "operation" = "Compile and run the program with the packaged Go toolchain.";
-          "steps" = [
-            {
-              "argv" = [
-                "@out@/bin/go"
-                "run"
-                "@work@/primary/main.go"
-              ];
-              "exit_code" = 0;
-              "stderr" = {
-                "exact" = "";
-              };
-              "stdout" = {
-                "exact" = "[alpha beta gamma]\n";
-              };
-              "timeout_seconds" = 120;
-            }
-          ];
+          stdout = "[alpha beta gamma]\n";
+          stderr = "";
+          timeoutSeconds = 120;
         };
-        "badInput" = {
-          "artifacts" = [];
-          "expected" = "The Go parser rejects the source with status 1.";
-          "files" = {
+        badInput = {
+          input = "A Go program with a missing expression in a declaration.";
+          operation = "Compile the malformed program with the packaged Go toolchain.";
+          expected = "The Go parser rejects the source with status 1.";
+          argv = ["@out@/bin/go" "run" "@work@/bad-input/invalid.go"];
+          files = {
             "invalid.go" = "package main\nfunc main() { value := ; _ = value }\n";
           };
-          "input" = "A Go program with a missing expression in a declaration.";
-          "operation" = "Compile the malformed program with the packaged Go toolchain.";
-          "steps" = [
-            {
-              "argv" = [
-                "@out@/bin/go"
-                "run"
-                "@work@/bad-input/invalid.go"
-              ];
-              "exit_code" = 1;
-              "observes_rejection" = true;
-              "stdout" = {
-                "exact" = "";
-              };
-              "timeout_seconds" = 120;
-            }
-          ];
+          stdout = "";
+          timeoutSeconds = 120;
         };
       };
 

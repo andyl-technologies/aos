@@ -9,58 +9,28 @@
   version = "3.1.1";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "lowdown";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Lowdown emits the exact heading and paragraph elements.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A Markdown heading and paragraph containing the value 42.";
+        operation = "Render the document as HTML through Lowdown.";
+        expected = "Lowdown emits the exact heading and paragraph elements.";
+        argv = ["@out@/bin/lowdown" "-Thtml" "answer.md"];
+        files = {
           "answer.md" = "# Answer\n\n42\n";
         };
-        "input" = "A Markdown heading and paragraph containing the value 42.";
-        "operation" = "Render the document as HTML through Lowdown.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/lowdown"
-              "-Thtml"
-              "answer.md"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "<h1 id=\"answer\">Answer</h1>\n<p>42</p>\n";
-            };
-          }
-        ];
+        stdout = "<h1 id=\"answer\">Answer</h1>\n<p>42</p>\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Lowdown rejects the formatter with status 1.";
-        "files" = {
+      badInput = {
+        input = "A request for a Lowdown output format that does not exist.";
+        operation = "Parse the unsupported formatter name.";
+        expected = "Lowdown rejects the formatter with status 1.";
+        argv = ["@out@/bin/lowdown" "-Tqualification-invalid" "answer.md"];
+        files = {
           "answer.md" = "42\n";
         };
-        "input" = "A request for a Lowdown output format that does not exist.";
-        "operation" = "Parse the unsupported formatter name.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/lowdown"
-              "-Tqualification-invalid"
-              "answer.md"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

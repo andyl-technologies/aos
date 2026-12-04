@@ -26,62 +26,25 @@
   };
 in
   mkCargoPackage {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "wasm-bindgen-cli";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Wasm2es6js emits JavaScript containing the encoded WebAssembly module.";
-        "files" = {};
-        "input" = "A minimal valid WebAssembly module containing only its header and version.";
-        "operation" = "Convert the module to an ES module with an inline base64 payload.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib, subprocess\npathlib.Path(\"empty.wasm\").write_bytes(bytes.fromhex(\"0061736d01000000\"))\nresult = subprocess.run([\"@out@/bin/wasm2es6js\", \"--base64\", \"empty.wasm\", \"--output\", \"module.js\"], capture_output=True)\nassert result.returncode == 0, result.stderr\njavascript = pathlib.Path(\"module.js\").read_text()\nassert \"const base64\" in javascript and \"WebAssembly.instantiate\" in javascript\nprint(\"wasm-bindgen-cli operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "wasm-bindgen-cli operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "A minimal valid WebAssembly module containing only its header and version.";
+        operation = "Convert the module to an ES module with an inline base64 payload.";
+        expected = "Wasm2es6js emits JavaScript containing the encoded WebAssembly module.";
+        script = "import pathlib, subprocess\npathlib.Path(\"empty.wasm\").write_bytes(bytes.fromhex(\"0061736d01000000\"))\nresult = subprocess.run([\"@out@/bin/wasm2es6js\", \"--base64\", \"empty.wasm\", \"--output\", \"module.js\"], capture_output=True)\nassert result.returncode == 0, result.stderr\njavascript = pathlib.Path(\"module.js\").read_text()\nassert \"const base64\" in javascript and \"WebAssembly.instantiate\" in javascript\nprint(\"wasm-bindgen-cli operation passed\")\n";
+        stdout = "wasm-bindgen-cli operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Wasm2es6js rejects the malformed binary and emits no JavaScript module.";
-        "files" = {
+      badInput = {
+        input = "A truncated file without the WebAssembly magic header.";
+        operation = "Attempt to convert the malformed module to JavaScript.";
+        expected = "Wasm2es6js rejects the malformed binary and emits no JavaScript module.";
+        script = "import sys\nimport pathlib, subprocess\nresult = subprocess.run([\"@out@/bin/wasm2es6js\", \"--base64\", \"invalid.wasm\", \"--output\", \"invalid.js\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"unexpected end-of-file\" in result.stderr\nassert not pathlib.Path(\"invalid.js\").exists()\n\nsys.stderr.write(\"wasm-bindgen-cli rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        files = {
           "invalid.wasm" = "bad";
         };
-        "input" = "A truncated file without the WebAssembly magic header.";
-        "operation" = "Attempt to convert the malformed module to JavaScript.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import sys\nimport pathlib, subprocess\nresult = subprocess.run([\"@out@/bin/wasm2es6js\", \"--base64\", \"invalid.wasm\", \"--output\", \"invalid.js\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"unexpected end-of-file\" in result.stderr\nassert not pathlib.Path(\"invalid.js\").exists()\n\nsys.stderr.write(\"wasm-bindgen-cli rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "wasm-bindgen-cli rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stderr = "wasm-bindgen-cli rejected invalid input\n";
       };
     };
 

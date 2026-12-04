@@ -48,39 +48,7 @@ in
         openssl
         zlib
         ;
-      platformSupport = {
-        build = [
-          {
-            abi = ["gnu"];
-            os = ["linux"];
-          }
-        ];
-        host = [
-          {
-            abi = ["gnu"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["linux"];
-          }
-          {
-            abi = ["darwin"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["darwin"];
-          }
-        ];
-        target = [
-          {
-            abi = ["gnu"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["linux"];
-          }
-          {
-            abi = ["darwin"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["darwin"];
-          }
-        ];
-        role = "public-package";
-      };
+      platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
       pname = "rust-1_74";
       src = rustcSrc;
       changeId = 0;
@@ -100,39 +68,7 @@ in
   then
     import ./_rust-linux-hosted.nix {
       inherit mkDerivation version buildPackages stdenv curl openssl zlib;
-      platformSupport = {
-        build = [
-          {
-            abi = ["gnu"];
-            os = ["linux"];
-          }
-        ];
-        host = [
-          {
-            abi = ["gnu"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["linux"];
-          }
-          {
-            abi = ["darwin"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["darwin"];
-          }
-        ];
-        target = [
-          {
-            abi = ["gnu"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["linux"];
-          }
-          {
-            abi = ["darwin"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["darwin"];
-          }
-        ];
-        role = "public-package";
-      };
+      platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
       pname = "rust-1_74";
       src = rustcSrc;
       changeId = 0;
@@ -146,39 +82,7 @@ in
     }
   else
     mkDerivation {
-      platformSupport = {
-        build = [
-          {
-            abi = ["gnu"];
-            os = ["linux"];
-          }
-        ];
-        host = [
-          {
-            abi = ["gnu"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["linux"];
-          }
-          {
-            abi = ["darwin"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["darwin"];
-          }
-        ];
-        target = [
-          {
-            abi = ["gnu"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["linux"];
-          }
-          {
-            abi = ["darwin"];
-            cpu = ["x86_64" "aarch64"];
-            os = ["darwin"];
-          }
-        ];
-        role = "public-package";
-      };
+      platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
       pname = "rust-1_74";
       smokeTest = lib.qualification.commandProbe {
         "primary" = {

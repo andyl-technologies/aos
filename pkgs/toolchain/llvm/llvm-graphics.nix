@@ -1,5 +1,6 @@
 ##! LLVM with the AMDGPU and NVPTX backends required by graphics drivers
 {
+  lib,
   mkDerivation,
   fetchurl,
   buildPackages,
@@ -12,7 +13,7 @@
   gcc-libs,
 }: let
   mkLLVM = import ./_llvm.nix {
-    inherit fetchurl buildPackages bootstrapTools stdenv zlib;
+    inherit lib fetchurl buildPackages bootstrapTools stdenv zlib;
     mkDerivation = attrs: mkDerivation (attrs // {pname = "llvm-graphics";});
     gnumake = buildPackages.gnumake;
     cmake = buildPackages.cmake;
@@ -21,30 +22,9 @@
   };
 in
   mkLLVM {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      # The graphics runtime links Linux shared-library dependencies below.
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      role = "public-package";
-    };
+    # The graphics runtime links Linux shared-library dependencies below.
+    platformSupport = lib.packagePlatform.presets.linuxToolchain;
+    smokeTest = null;
     version = "22.1.0";
     srcHash = "sha256-JdLircQ1bXWEBd2IX8/WRHvOgqkOt4trh84JNL0HcXM=";
 

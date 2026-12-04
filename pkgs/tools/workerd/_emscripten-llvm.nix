@@ -1,5 +1,6 @@
 ##! Native LLVM revision selected by the Emscripten 5.0.3 SDK.
 {
+  lib,
   callPackage,
   fetchurl,
   buildPackages,
@@ -8,12 +9,7 @@
   revision = "e5927fecf8a6ce89e1a4eac5b828e7d42676452a";
   mkLlvm = callPackage ../../toolchain/llvm/_llvm.nix {};
   compiler = mkLlvm {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "build-input";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     version = "23.0.0";
     srcHash = "sha256-KgZxjdv6wRj+Fxwyvm3Lj+U/+CprwkH5JMclPr1HcaM=";
     projects = ["clang" "lld"];

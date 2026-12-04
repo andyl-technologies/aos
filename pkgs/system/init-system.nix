@@ -1,14 +1,12 @@
 ##! Portable contract for preparing the next startup command.
-{mkDerivation}:
+{
+  lib,
+  mkDerivation,
+}:
 mkDerivation {
   pname = "init-system";
   version = "1";
-  platformSupport = {
-    build = [{os = ["linux" "darwin"];}];
-    host = [{os = ["linux" "darwin"];}];
-    target = [];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxAndDarwinPortablePublic;
   module = ./_init-system;
   phases = [
     {

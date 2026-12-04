@@ -8,60 +8,22 @@
   version = "0.3.9";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "distlib";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Distlib converts runs of punctuation to the canonical hyphenated lowercase name.";
-        "files" = {};
-        "input" = "A distribution name requiring canonical package-name normalization.";
-        "operation" = "Import distlib from the package output and normalize the name through its public utility API.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib, sys\nmodule = next(pathlib.Path(\"@out@\").rglob(\"distlib/__init__.py\"))\nsys.path.insert(0, str(module.parent.parent))\nfrom distlib.util import normalize_name\nassert normalize_name(\"AOS.Sample_Package\") == \"aos-sample-package\"\nprint(\"distlib api passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "distlib api passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "A distribution name requiring canonical package-name normalization.";
+        operation = "Import distlib from the package output and normalize the name through its public utility API.";
+        expected = "Distlib converts runs of punctuation to the canonical hyphenated lowercase name.";
+        script = "import pathlib, sys\nmodule = next(pathlib.Path(\"@out@\").rglob(\"distlib/__init__.py\"))\nsys.path.insert(0, str(module.parent.parent))\nfrom distlib.util import normalize_name\nassert normalize_name(\"AOS.Sample_Package\") == \"aos-sample-package\"\nprint(\"distlib api passed\")\n";
+        stdout = "distlib api passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Distlib rejects the invalid normalized-version syntax.";
-        "files" = {};
-        "input" = "A version string containing spaces and no valid release segment.";
-        "operation" = "Construct a normalized version through distlib's version API.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib, sys\nmodule = next(pathlib.Path(\"@out@\").rglob(\"distlib/__init__.py\"))\nsys.path.insert(0, str(module.parent.parent))\nfrom distlib.version import NormalizedVersion, UnsupportedVersionError\ntry:\n    NormalizedVersion(\"not a version\")\nexcept UnsupportedVersionError:\n    sys.stderr.write(\"distlib rejected invalid input\\n\")\n    raise SystemExit(7)\nraise SystemExit(2)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "distlib rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A version string containing spaces and no valid release segment.";
+        operation = "Construct a normalized version through distlib's version API.";
+        expected = "Distlib rejects the invalid normalized-version syntax.";
+        script = "import pathlib, sys\nmodule = next(pathlib.Path(\"@out@\").rglob(\"distlib/__init__.py\"))\nsys.path.insert(0, str(module.parent.parent))\nfrom distlib.version import NormalizedVersion, UnsupportedVersionError\ntry:\n    NormalizedVersion(\"not a version\")\nexcept UnsupportedVersionError:\n    sys.stderr.write(\"distlib rejected invalid input\\n\")\n    raise SystemExit(7)\nraise SystemExit(2)\n";
+        stderr = "distlib rejected invalid input\n";
       };
     };
 

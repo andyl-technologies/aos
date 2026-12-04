@@ -13,92 +13,23 @@
   version = "0.19";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libpciaccess";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Libpciaccess discovers the platform without an initialization error.";
-        "files" = {
-          "primary.c" = "#include <stdio.h>\nstatic int pass(void) { return puts(\"libpciaccess primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"libpciaccess rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <pciaccess.h>\nint main(void) {\n    int status = pci_system_init();\n    if (status != 0) return 2;\n    pci_system_cleanup();\n    return pass();\n}\n\n";
-        };
-        "input" = "The PCI devices exposed by the qualification kernel through sysfs.";
-        "operation" = "Initialize and clean up libpciaccess's system backend.";
-        "steps" = [
-          {
-            "argv" = [
-              "@cc@"
-              "primary.c"
-              "-I@out@/include"
-              "-L@out@/lib"
-              "-Wl,-rpath,@out@/lib"
-              "-lpciaccess"
-              "-o"
-              "primary-check"
-            ];
-            "exit_code" = 0;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-          {
-            "argv" = [
-              "@work@/primary/primary-check"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "libpciaccess primary passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.cCompileProbe {
+      compileFlags = ["-I@out@/include" "-L@out@/lib" "-Wl,-rpath,@out@/lib" "-lpciaccess"];
+      primary = {
+        input = "The PCI devices exposed by the qualification kernel through sysfs.";
+        operation = "Initialize and clean up libpciaccess's system backend.";
+        expected = "Libpciaccess discovers the platform without an initialization error.";
+        source = "#include <stdio.h>\nstatic int pass(void) { return puts(\"libpciaccess primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"libpciaccess rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <pciaccess.h>\nint main(void) {\n    int status = pci_system_init();\n    if (status != 0) return 2;\n    pci_system_cleanup();\n    return pass();\n}\n\n";
+        stdout = "libpciaccess primary passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Libpciaccess reports that no device occupies the address by returning null.";
-        "files" = {
-          "bad-input.c" = "#include <stdio.h>\nstatic int pass(void) { return puts(\"libpciaccess primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"libpciaccess rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <pciaccess.h>\nint main(void) {\n    if (pci_system_init() != 0) return 2;\n    struct pci_device *device = pci_device_find_by_slot(0xffff, 0xff, 0x1f, 7);\n    pci_system_cleanup();\n    return device == NULL ? reject() : 3;\n}\n\n";
-        };
-        "input" = "The impossible PCI address ffff:ff:1f.7.";
-        "operation" = "Look up the absent slot through pci_device_find_by_slot.";
-        "steps" = [
-          {
-            "argv" = [
-              "@cc@"
-              "bad-input.c"
-              "-I@out@/include"
-              "-L@out@/lib"
-              "-Wl,-rpath,@out@/lib"
-              "-lpciaccess"
-              "-o"
-              "bad-input-check"
-            ];
-            "exit_code" = 0;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-          {
-            "argv" = [
-              "@work@/bad-input/bad-input-check"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "libpciaccess rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "The impossible PCI address ffff:ff:1f.7.";
+        operation = "Look up the absent slot through pci_device_find_by_slot.";
+        expected = "Libpciaccess reports that no device occupies the address by returning null.";
+        source = "#include <stdio.h>\nstatic int pass(void) { return puts(\"libpciaccess primary passed\") == EOF; }\nstatic int reject(void) {\n    fputs(\"libpciaccess rejected invalid input\\n\", stderr);\n    return 7;\n}\n#include <pciaccess.h>\nint main(void) {\n    if (pci_system_init() != 0) return 2;\n    struct pci_device *device = pci_device_find_by_slot(0xffff, 0xff, 0x1f, 7);\n    pci_system_cleanup();\n    return device == NULL ? reject() : 3;\n}\n\n";
+        stderr = "libpciaccess rejected invalid input\n";
       };
     };
 

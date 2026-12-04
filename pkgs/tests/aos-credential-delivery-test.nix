@@ -37,71 +37,22 @@
   };
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "build-input";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     pname = "aos-credential-delivery-test";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The consumer is valid Bash and references the declared join-token credential and state files.";
-        "files" = {};
-        "input" = "The installed credential-delivery consumer script.";
-        "operation" = "Parse the script and inspect its credential and state contracts.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib, subprocess\nscript = pathlib.Path(\"@out@/bin/aos-credential-delivery-test-consumer\").resolve()\nresult = subprocess.run([\"@bash@\", \"-n\", script], capture_output=True)\nsource = script.read_text()\nassert result.returncode == 0 and \"credential=$1\" in source\nassert \"attempt-count\" in source and \"delivery-mode\" in source\nprint(\"aos-credential-delivery-test data passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "aos-credential-delivery-test data passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The installed credential-delivery consumer script.";
+        operation = "Parse the script and inspect its credential and state contracts.";
+        expected = "The consumer is valid Bash and references the declared join-token credential and state files.";
+        script = "import pathlib, subprocess\nscript = pathlib.Path(\"@out@/bin/aos-credential-delivery-test-consumer\").resolve()\nresult = subprocess.run([\"@bash@\", \"-n\", script], capture_output=True)\nsource = script.read_text()\nassert result.returncode == 0 and \"credential=$1\" in source\nassert \"attempt-count\" in source and \"delivery-mode\" in source\nprint(\"aos-credential-delivery-test data passed\")\n";
+        stdout = "aos-credential-delivery-test data passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The package contains only the consumer and rejects an embedded credential.";
-        "files" = {};
-        "input" = "A request for a credential embedded in the immutable package output.";
-        "operation" = "Resolve the forbidden packaged secret payload.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import pathlib, sys\nif pathlib.Path(\"@out@/share/credentials/join-token\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"aos-credential-delivery-test rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "aos-credential-delivery-test rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A request for a credential embedded in the immutable package output.";
+        operation = "Resolve the forbidden packaged secret payload.";
+        expected = "The package contains only the consumer and rejects an embedded credential.";
+        script = "import pathlib, sys\nif pathlib.Path(\"@out@/share/credentials/join-token\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"aos-credential-delivery-test rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "aos-credential-delivery-test rejected invalid input\n";
       };
     };
 

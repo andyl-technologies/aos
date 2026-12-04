@@ -10,74 +10,25 @@
   version = "0.1.0";
 in
   mkAosBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "build-input";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxBuildInput;
     pname = "aos-hub-dialect-tests";
     inherit version;
     packageLabel = "//crates/hub/aos-hub-native:dialect_tests_package";
     packageName = "aos-hub-native";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The libtest harness returns success and exposes dialect contract tests.";
-        "files" = {};
-        "input" = "The packaged Rust dialect contract test executable.";
-        "operation" = "List its test inventory without connecting to PostgreSQL or MariaDB.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/aos-hub-dialect-contract\", \"--list\"], capture_output=True, text=True)\nassert result.returncode == 0 and \": test\" in result.stdout, (result.returncode, result.stdout, result.stderr)\nprint(\"aos-hub-dialect-tests operation passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "aos-hub-dialect-tests operation passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged Rust dialect contract test executable.";
+        operation = "List its test inventory without connecting to PostgreSQL or MariaDB.";
+        expected = "The libtest harness returns success and exposes dialect contract tests.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/aos-hub-dialect-contract\", \"--list\"], capture_output=True, text=True)\nassert result.returncode == 0 and \": test\" in result.stdout, (result.returncode, result.stdout, result.stderr)\nprint(\"aos-hub-dialect-tests operation passed\")\n";
+        stdout = "aos-hub-dialect-tests operation passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The libtest harness rejects the unsupported option.";
-        "files" = {};
-        "input" = "A dialect-test invocation containing an unsupported libtest option.";
-        "operation" = "Parse the invalid option without connecting to a database.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-hub-dialect-contract\", \"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-hub-dialect-tests rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "aos-hub-dialect-tests rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A dialect-test invocation containing an unsupported libtest option.";
+        operation = "Parse the invalid option without connecting to a database.";
+        expected = "The libtest harness rejects the unsupported option.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-hub-dialect-contract\", \"--aos-invalid-option\"], capture_output=True, text=True)\nassert result.returncode != 0, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-hub-dialect-tests rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "aos-hub-dialect-tests rejected invalid input\n";
       };
     };
 

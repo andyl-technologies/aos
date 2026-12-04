@@ -64,39 +64,7 @@
   };
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "buildifier";
     inherit version src goModules;
@@ -115,24 +83,17 @@ in
       cp LICENSE "$out/share/licenses/buildifier/"
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "An unformatted BUILD.bazel file with unsorted sources.";
         operation = "Format the file in place with buildifier.";
         expected = "buildifier rewrites the target into canonical Starlark layout with sorted sources.";
+        argv = ["@out@/bin/buildifier" "BUILD.bazel"];
         files = {
           "BUILD.bazel" = ''
             cc_library(name="demo",srcs=["b.cc","a.cc"])
           '';
         };
-        steps = [
-          {
-            argv = ["@out@/bin/buildifier" "BUILD.bazel"];
-            exit_code = 0;
-            stdout.exact = "";
-            stderr.exact = "";
-          }
-        ];
         artifacts = [
           {
             path = "BUILD.bazel";
@@ -147,22 +108,17 @@ in
             '';
           }
         ];
+        stdout = "";
+        stderr = "";
       };
       badInput = {
         input = "A BUILD.bazel file with a Starlark syntax error.";
         operation = "Check the malformed file with buildifier.";
         expected = "buildifier rejects the syntax error with a non-zero status.";
+        argv = ["@out@/bin/buildifier" "-mode=check" "BUILD.bazel"];
         files = {
           "BUILD.bazel" = "cc_library(name = \n";
         };
-        steps = [
-          {
-            argv = ["@out@/bin/buildifier" "-mode=check" "BUILD.bazel"];
-            exit_code = 1;
-            observes_rejection = true;
-          }
-        ];
-        artifacts = [];
       };
     };
 

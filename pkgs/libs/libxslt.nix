@@ -11,67 +11,37 @@
   version = "1.1.45";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libxslt";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
-          {
-            "path" = "answer.txt";
-            "text" = "42\n";
-          }
-        ];
-        "expected" = "The output artifact contains the exact selected value 42.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An XML answer element and an XSLT stylesheet selecting its text.";
+        operation = "Transform the document into plain text through xsltproc.";
+        expected = "The output artifact contains the exact selected value 42.";
+        argv = ["@out@/bin/xsltproc" "-o" "answer.txt" "transform.xsl" "input.xml"];
+        files = {
           "input.xml" = "<root><answer>42</answer></root>\n";
           "transform.xsl" = "<xsl:stylesheet version=\"1.0\"\n  xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">\n  <xsl:output method=\"text\"/>\n  <xsl:template match=\"/\"><xsl:value-of select=\"root/answer\"/><xsl:text>&#10;</xsl:text></xsl:template>\n</xsl:stylesheet>\n";
         };
-        "input" = "An XML answer element and an XSLT stylesheet selecting its text.";
-        "operation" = "Transform the document into plain text through xsltproc.";
-        "steps" = [
+        artifacts = [
           {
-            "argv" = [
-              "@out@/bin/xsltproc"
-              "-o"
-              "answer.txt"
-              "transform.xsl"
-              "input.xml"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
+            path = "answer.txt";
+            text = "42\n";
           }
         ];
+        stdout = "";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "xsltproc exits with its stylesheet parse-error status.";
-        "files" = {
+      badInput = {
+        input = "An XSLT stylesheet with an unclosed template element.";
+        operation = "Parse and apply the malformed stylesheet through xsltproc.";
+        expected = "xsltproc exits with its stylesheet parse-error status.";
+        argv = ["@out@/bin/xsltproc" "invalid.xsl" "input.xml"];
+        files = {
           "input.xml" = "<root/>\n";
           "invalid.xsl" = "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">\n  <xsl:template match=\"/\">\n</xsl:stylesheet>\n";
         };
-        "input" = "An XSLT stylesheet with an unclosed template element.";
-        "operation" = "Parse and apply the malformed stylesheet through xsltproc.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/xsltproc"
-              "invalid.xsl"
-              "input.xml"
-            ];
-            "exit_code" = 4;
-            "observes_rejection" = true;
-          }
-        ];
+        exitCode = 4;
       };
     };
 
