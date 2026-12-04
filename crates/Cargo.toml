@@ -98,11 +98,15 @@ members = [
     "release/aos-release-format",
     "release/aos-release-signer",
 
+    "terrane/terrane-authz",
     "terrane/terrane-cbor",
     "terrane/terrane-conformance",
     "terrane/terrane-core",
+    "terrane/terrane-edge",
     "terrane/terrane-format",
     "terrane/terrane-pack",
+    "terrane/terrane-trust",
+    "terrane/terrane-wire",
 
     "transfer/aos-transfer",
 ]
@@ -319,11 +323,15 @@ aos-hub-db = { path = "hub/aos-hub-db" }
 aos-hub-client = { path = "hub/aos-hub-client" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
+terrane-authz = { path = "terrane/terrane-authz" }
 terrane-cbor = { path = "terrane/terrane-cbor" }
 terrane-conformance = { path = "terrane/terrane-conformance" }
 terrane-core = { path = "terrane/terrane-core" }
+terrane-edge = { path = "terrane/terrane-edge" }
 terrane-format = { path = "terrane/terrane-format" }
-terrane-pack = { path = "terrane/terrane-pack" }
+terrane-pack = { path = "terrane/terrane-pack", default-features = false }
+terrane-trust = { path = "terrane/terrane-trust" }
+terrane-wire = { path = "terrane/terrane-wire" }
 
 [patch.crates-io]
 libssh2-sys = { path = "bindings/libssh2-sys" }
