@@ -24,19 +24,20 @@
   bootstrapGrpcJavaPlugin ? null,
   bootstrapChicory ? null,
 }: let
+  helperDir = ./_bazel;
   helperFiles = builtins.filter (
-    file: lib.hasPrefix "_bazel-" file && lib.hasSuffix ".nix" file
-  ) (builtins.attrNames (builtins.readDir ./.));
+    file: file != "default.nix" && lib.hasSuffix ".nix" file
+  ) (builtins.attrNames (builtins.readDir helperDir));
   capitalize = part:
     lib.toUpper (builtins.substring 0 1 part)
     + builtins.substring 1 (builtins.stringLength part - 1) part;
   helperName = file: let
-    suffix = builtins.substring 7 (builtins.stringLength file - 11) file;
+    suffix = lib.removeSuffix ".nix" file;
   in
     "bazel" + lib.concatStringsSep "" (builtins.map capitalize (lib.splitString "-" suffix));
   helperScope = builtins.listToAttrs (builtins.map (file: {
       name = helperName file;
-      value = callHelper (./. + "/${file}") {};
+      value = callHelper (helperDir + "/${file}") {};
     })
     helperFiles);
   aliases = {
@@ -45,7 +46,7 @@
     bazelByteBuddy = helperScope.bazelByteBuddyBootstrap;
     bazelByteBuddy114 = helperScope.bazelByteBuddy1_14;
     bazelJeroMq = helperScope.bazelJeromq;
-    bazelZstdJni155 = callHelper ./_bazel-zstd-jni.nix {version = "1.5.5-11";};
+    bazelZstdJni155 = callHelper ./_bazel/zstd-jni.nix {version = "1.5.5-11";};
     protobufJava = helperScope.bazelProtobufJava;
     xmlResolver = helperScope.bazelXmlResolver;
   };
@@ -85,102 +86,102 @@
   mavenJars =
     # Bazel 8+ must deserialize its lockfile with the source-built newer Gson.
     if builtins.compareVersions bootstrapVersion "8.0.0" >= 0
-    then callHelper ./_bazel-maven-bootstrap.nix {includeModernLibraries = true;}
+    then callHelper ./_bazel/maven-bootstrap.nix {includeModernLibraries = true;}
     else helperScope.bazelMavenBootstrap;
   errorProneCheckApi =
     if builtins.compareVersions bootstrapVersion "9.0.0" >= 0
-    then callHelper ./_bazel-error-prone-check-api.nix {version = "2.41.0";}
+    then callHelper ./_bazel/error-prone-check-api.nix {version = "2.41.0";}
     else helperScope.bazelErrorProneCheckApi;
   javaFormat =
     if builtins.compareVersions bootstrapVersion "9.0.0" >= 0
-    then callHelper ./_bazel-google-java-format.nix {version = "1.27.0";}
+    then callHelper ./_bazel/google-java-format.nix {version = "1.27.0";}
     else helperScope.bazelGoogleJavaFormat;
   errorProneCore =
     if builtins.compareVersions bootstrapVersion "9.0.0" >= 0
     then
-      callHelper ./_bazel-error-prone-core.nix {
+      callHelper ./_bazel/error-prone-core.nix {
         version = "2.41.0";
         bazelErrorProneCheckApi = errorProneCheckApi;
         bazelGoogleJavaFormat = javaFormat;
       }
     else helperScope.bazelErrorProneCore;
   errorProneRepositories =
-    (callHelper ./_bazel-maven-source-repositories.nix {mavenPackage = errorProneCore;})
-    // (callHelper ./_bazel-maven-source-repositories.nix {mavenPackage = errorProneCheckApi;});
-  mavenSourceRepositories = callHelper ./_bazel-maven-source-repositories.nix {
-    mavenPackage = callHelper ./_bazel-maven-bootstrap.nix {
+    (callHelper ./_bazel/maven-source-repositories.nix {mavenPackage = errorProneCore;})
+    // (callHelper ./_bazel/maven-source-repositories.nix {mavenPackage = errorProneCheckApi;});
+  mavenSourceRepositories = callHelper ./_bazel/maven-source-repositories.nix {
+    mavenPackage = callHelper ./_bazel/maven-bootstrap.nix {
       includeModernLibraries = true;
     };
   };
-  grpcNettyRepositories = callHelper ./_bazel-maven-source-repositories.nix {
+  grpcNettyRepositories = callHelper ./_bazel/maven-source-repositories.nix {
     mavenPackage = helperScope.bazelGrpcNetty;
   };
-  asyncProfilerMavenRepositories = callHelper ./_bazel-maven-source-repositories.nix {
+  asyncProfilerMavenRepositories = callHelper ./_bazel/maven-source-repositories.nix {
     mavenPackage = helperScope.bazelAsyncProfilerJar;
   };
   netty93Repositories = helperScope.bazelNetty93Repositories;
   netty93NativeRepositories = helperScope.bazelNetty93NativeRepositories;
-  googleHttpRepositories = callHelper ./_bazel-maven-source-repositories.nix {
+  googleHttpRepositories = callHelper ./_bazel/maven-source-repositories.nix {
     mavenPackage = helperScope.bazelGoogleHttp;
   };
-  tomcatAnnotationRepositories = callHelper ./_bazel-maven-source-repositories.nix {
+  tomcatAnnotationRepositories = callHelper ./_bazel/maven-source-repositories.nix {
     mavenPackage = helperScope.bazelTomcatAnnotations6053;
   };
-  chicoryMavenRepositories = callHelper ./_bazel-maven-source-repositories.nix {
-    mavenPackage = callHelper ./_bazel-chicory-maven.nix {chicoryPackage = chicory;};
+  chicoryMavenRepositories = callHelper ./_bazel/maven-source-repositories.nix {
+    mavenPackage = callHelper ./_bazel/chicory-maven.nix {chicoryPackage = chicory;};
   };
   googleAuthRepositories =
-    (callHelper ./_bazel-maven-source-repositories.nix {
+    (callHelper ./_bazel/maven-source-repositories.nix {
       mavenPackage = helperScope.bazelGoogleAuth123;
     })
     // lib.optionalAttrs (builtins.compareVersions bootstrapVersion "9.0.0" >= 0)
-    (callHelper ./_bazel-maven-source-repositories.nix {
-      mavenPackage = callHelper ./_bazel-google-auth-123.nix {version = "1.24.1";};
+    (callHelper ./_bazel/maven-source-repositories.nix {
+      mavenPackage = callHelper ./_bazel/google-auth-123.nix {version = "1.24.1";};
     });
   googleHttpModernRepositories =
-    (callHelper ./_bazel-maven-source-repositories.nix {
+    (callHelper ./_bazel/maven-source-repositories.nix {
       mavenPackage = helperScope.bazelGoogleHttp1433;
     })
     // lib.optionalAttrs (builtins.compareVersions bootstrapVersion "9.0.0" >= 0)
-    (callHelper ./_bazel-maven-source-repositories.nix {
-      mavenPackage = callHelper ./_bazel-google-http-1433.nix {version = "1.44.2";};
+    (callHelper ./_bazel/maven-source-repositories.nix {
+      mavenPackage = callHelper ./_bazel/google-http-1433.nix {version = "1.44.2";};
     });
-  nettyHttp2Repositories = callHelper ./_bazel-maven-source-repositories.nix {
+  nettyHttp2Repositories = callHelper ./_bazel/maven-source-repositories.nix {
     mavenPackage = helperScope.bazelNettyHttp2119;
   };
-  modernAnnotationRepositories = callHelper ./_bazel-maven-source-repositories.nix {
-    mavenPackage = callHelper ./_bazel-maven-modern-annotations.nix {
+  modernAnnotationRepositories = callHelper ./_bazel/maven-source-repositories.nix {
+    mavenPackage = callHelper ./_bazel/maven-modern-annotations.nix {
       includeBazel9 = builtins.compareVersions bootstrapVersion "9.0.0" >= 0;
     };
   };
   guavaModernRepositories =
-    (callHelper ./_bazel-maven-source-repositories.nix {
+    (callHelper ./_bazel/maven-source-repositories.nix {
       mavenPackage = helperScope.bazelGuava3345;
     })
     // lib.optionalAttrs (builtins.compareVersions bootstrapVersion "9.0.0" >= 0)
-    (callHelper ./_bazel-maven-source-repositories.nix {
-      mavenPackage = callHelper ./_bazel-guava-3345.nix {version = "33.5.0-jre";};
+    (callHelper ./_bazel/maven-source-repositories.nix {
+      mavenPackage = callHelper ./_bazel/guava-3345.nix {version = "33.5.0-jre";};
     });
-  nettyDnsProxyRepositories = callHelper ./_bazel-maven-source-repositories.nix {
+  nettyDnsProxyRepositories = callHelper ./_bazel/maven-source-repositories.nix {
     mavenPackage = helperScope.bazelNettyDnsProxy119;
   };
-  log4jCoreRepositories = callHelper ./_bazel-maven-source-repositories.nix {
+  log4jCoreRepositories = callHelper ./_bazel/maven-source-repositories.nix {
     mavenPackage = helperScope.bazelLog4jCore;
   };
-  velocityRepositories = callHelper ./_bazel-maven-source-repositories.nix {
+  velocityRepositories = callHelper ./_bazel/maven-source-repositories.nix {
     mavenPackage = helperScope.bazelVelocity;
   };
   nettyTcnativeClassesRepositories =
-    (callHelper ./_bazel-maven-source-repositories.nix {
+    (callHelper ./_bazel/maven-source-repositories.nix {
       mavenPackage = helperScope.bazelNettyTcnativeClasses2061;
     })
     // lib.optionalAttrs (builtins.compareVersions bootstrapVersion "9.0.0" >= 0)
-    (callHelper ./_bazel-maven-source-repositories.nix {
-      mavenPackage = callHelper ./_bazel-netty-tcnative-classes-2061.nix {version = "2.0.70.Final";};
+    (callHelper ./_bazel/maven-source-repositories.nix {
+      mavenPackage = callHelper ./_bazel/netty-tcnative-classes-2061.nix {version = "2.0.70.Final";};
     });
-  nettyTcnative70Repositories = callHelper ./_bazel-netty-tcnative-2061-repositories.nix {
+  nettyTcnative70Repositories = callHelper ./_bazel/netty-tcnative-2061-repositories.nix {
     version = "2.0.70.Final";
-    bazelNettyTcnativeClasses2061 = callHelper ./_bazel-netty-tcnative-classes-2061.nix {
+    bazelNettyTcnativeClasses2061 = callHelper ./_bazel/netty-tcnative-classes-2061.nix {
       version = "2.0.70.Final";
     };
   };
@@ -191,7 +192,7 @@
     then
       if builtins.elem bootstrapVersion ["8.6.0" "9.2.0"]
       then
-        callHelper ./_bazel-grpc-java-plugin.nix {
+        callHelper ./_bazel/grpc-java-plugin.nix {
           pluginVersion = "1.66.0";
           pluginRev = "cf784069508fc5767a85c915e43bb43ccfc84c76";
           pluginHash = "sha256-p6VPwRD2wkErW5smvS3mtYwlE+yCUukmSEOtGEf1Ggg=";
@@ -205,7 +206,7 @@
     then helperScope.bazelChicory
     else if bootstrapVersion == "9.2.0"
     then
-      callHelper ./_bazel-chicory.nix {
+      callHelper ./_bazel/chicory.nix {
         chicoryVersion = "1.5.2";
         chicoryRev = "4f6e73d69b76c221c200ea16a95e8699236b5bc9";
         chicoryHash = "sha256-R1BAQP0neK4rgCzAMWBPoG/BER9t43dchdjfm05VoLg=";
@@ -215,7 +216,7 @@
     if bootstrapVersion == "7.7.1"
     then helperScope.bazelUnixJni
     else
-      callHelper ./_bazel-unix-jni.nix {
+      callHelper ./_bazel/unix-jni.nix {
         bazelSource = source;
         sourceVersion = bootstrapVersion;
       };
@@ -378,7 +379,7 @@ in
       }
       // lib.optionalAttrs (builtins.compareVersions bootstrapVersion "9.0.0" >= 0) {
         "rules_jvm_external++maven+com_google_api_grpc_proto_google_common_protos_2_51_0" =
-          (callHelper ./_bazel-common-protos-241.nix {version = "2.51.0";}).repository;
+          (callHelper ./_bazel/common-protos-241.nix {version = "2.51.0";}).repository;
       }
       // {
         "grpc++grpc_repo_deps_ext+com_github_cncf_xds" = helperScope.bazelGrpcXdsSource;

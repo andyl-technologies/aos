@@ -3,6 +3,7 @@
   pkgs,
   lib,
   aosWorkspaceVendor,
+  addBuilderOverrides,
   sharedBazelCacheDir ? null,
   sharedBazelRemoteSocket ? null,
   sharedBazelRemoteExec ? false,
@@ -382,8 +383,7 @@
     inherit pkgs lib sharedBazelCacheDir sharedBazelRemoteSocket sharedBazelRemoteExec;
   };
   mkAosBazelCheck = arguments: mkAosBazelBuild (arguments // {command = "test";});
-  aosBazelWorkspace = mkAosBazelWorkspace {
-    root = ../../..;
+  defaultWorkspaceSources = {
     sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
     extraFiles = [
       "pkgs/security/BUILD.bazel"
@@ -393,29 +393,28 @@
       "pkgs/security/aos-ebpf-net-policy.c"
     ];
   };
+  aosBazelWorkspace = mkAosBazelWorkspace ({
+      root = ../../..;
+    }
+    // defaultWorkspaceSources);
   aosBazelCrossWorkspace =
     if pkgs.stdenv.isCross && pkgs.stdenv.hostPlatform.isLinux
     then
-      pkgs.buildPackages.mkAosBazelWorkspace {
-        root = ../../..;
-        toolchains = pkgs.buildPackages.mkAosBazelCrossToolchains {
-          crossPkgs = pkgs;
-        };
-        repositories = aosBazelCrossRepositories;
-        sourceDirectories = ["api/proto" "crates" "tests/crucible/fixtures" "tools/bazel"];
-        extraFiles = [
-          "pkgs/security/BUILD.bazel"
-          "pkgs/security/aos-ebpf-lsm-policy.bpf.c"
-          "pkgs/security/aos-ebpf-lsm-policy.c"
-          "pkgs/security/aos-ebpf-net-policy.bpf.c"
-          "pkgs/security/aos-ebpf-net-policy.c"
-        ];
-      }
+      pkgs.buildPackages.mkAosBazelWorkspace ({
+          root = ../../..;
+          toolchains = pkgs.buildPackages.mkAosBazelCrossToolchains {
+            crossPkgs = pkgs;
+          };
+          repositories = aosBazelCrossRepositories;
+        }
+        // defaultWorkspaceSources)
     else null;
   mkAosBazelPackage = import ./package.nix {
     inherit
       pkgs
       lib
+      addBuilderOverrides
+      defaultWorkspaceSources
       aosBazelWorkspace
       aosBazelCrossWorkspace
       aosBazelRepositories
@@ -431,5 +430,6 @@
     (import ./development.nix {
       inherit pkgs lib;
       workspace = aosBazelWorkspace;
-    }).launcher;
+    })
+    .launcher;
 }
