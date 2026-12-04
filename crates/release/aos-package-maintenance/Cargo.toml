@@ -5,6 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+aos-assessment.workspace = true
 aos-core.workspace = true
 anyhow = { workspace = true }
 serde = { workspace = true }

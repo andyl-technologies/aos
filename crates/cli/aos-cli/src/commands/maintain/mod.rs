@@ -1,6 +1,7 @@
 //! Local foreground package-maintenance controller and process-boundary renderer.
 
 mod advisory;
+mod assess;
 mod confinement;
 mod discovery;
 mod dispatch;
@@ -137,7 +138,6 @@ pub fn interrupted(command: &str) -> Result<CommandCompletion> {
     )
 }
 
-
 fn current_store(
     args: &MaintainArgs,
 ) -> Result<(state::StateStore, inventory::RepositoryCoordinates)> {
@@ -255,7 +255,9 @@ fn run_view_completion(
     })
 }
 
-pub(super) fn next_actions_for_run(run: &aos_package_maintenance::run::PackageUpdateRunV1) -> Vec<NextAction> {
+pub(super) fn next_actions_for_run(
+    run: &aos_package_maintenance::run::PackageUpdateRunV1,
+) -> Vec<NextAction> {
     use aos_package_maintenance::workflow::RunState;
 
     let (label, tail, reason, effect_class) = match run.state {
@@ -355,7 +357,6 @@ pub(super) fn missing_object(command: &str, label: &str) -> Result<CommandComple
     )
 }
 
-
 pub(super) fn completion(
     command: &str,
     disposition: CommandDisposition,
@@ -387,7 +388,6 @@ pub(super) fn diagnostic(code: &str, severity: DiagnosticSeverity, summary: &str
         remediation: None,
     }
 }
-
 
 #[cfg(test)]
 mod tests {

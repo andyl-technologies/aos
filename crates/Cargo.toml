@@ -93,6 +93,7 @@ members = [
     "registry/aos-registry-web",
 
     "release/aos-advisory",
+    "release/aos-assessment",
     "release/aos-image-finalizer",
     "release/aos-package-maintenance",
     "release/aos-release-coordinator",
@@ -263,6 +264,7 @@ rcgen = "0.14"
 aos-module-format = { path = "modules/aos-module-format" }
 aos-activation = { path = "activation/aos-activation" }
 aos-activation-crucible = { path = "activation/aos-activation-crucible" }
+aos-assessment = { path = "release/aos-assessment" }
 aos-package-maintenance = { path = "release/aos-package-maintenance" }
 crucible-store = { path = "crucible/crucible-store" }
 aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }

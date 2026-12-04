@@ -7,6 +7,7 @@ description = "Runtime-neutral Hub application services, authorization, and tran
 
 [dependencies]
 aos-core.workspace = true
+aos-assessment = { workspace = true }
 aos-hub-model = { workspace = true }
 aos-hub-db = { workspace = true }
 zeroize = { workspace = true }

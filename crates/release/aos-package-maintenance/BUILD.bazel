@@ -20,6 +20,7 @@ rust_library(
     package = PACKAGE,
     deps = [
         "//crates/core/aos-core:aos_core",
+        "//crates/release/aos-assessment:aos_assessment",
         "@aos_crates//:anyhow",
         "@aos_crates//:semver",
         "@aos_crates//:serde",

@@ -322,6 +322,7 @@ impl PageSpec {
             "signing" => "keys.manage",
             "mirror" => "registry.configure",
             "publish-history" | "staged-releases" => "publish",
+            "assessments" => "assessment.read",
             "webhooks" => "members.manage",
             "storage" => "binding.read",
             "domains" => "domain.read",
@@ -958,6 +959,13 @@ pub const REGISTRY_PAGES: &[PageSpec] = &[
         "registry-publication",
     ),
     PageSpec::new(
+        "assessments",
+        "Assessments",
+        "Activity",
+        "assessments",
+        "registry-assessments",
+    ),
+    PageSpec::new(
         "operations",
         "Operations & health",
         "Activity",
@@ -1208,6 +1216,7 @@ mod tests {
                     "configuration",
                     "changes",
                     "publish-history",
+                    "assessments",
                     "operations",
                     "danger",
                 ][..],
@@ -1729,5 +1738,20 @@ mod tests {
             .map(|page| format!("{}:{}", page.key, page.workflow))
             .collect::<Vec<_>>();
         assert!(missing.is_empty(), "undeclared page workflows: {missing:?}");
+    }
+
+    #[test]
+    fn registry_assessments_route_resolves_with_assessment_read_permission() {
+        let route = ConsoleRoute::resolve("/acme/main/-/settings/assessments")
+            .expect("registry assessments route must resolve");
+        assert_eq!(
+            route.scope,
+            ConsoleScope::Registry {
+                path: "acme/main".to_string()
+            }
+        );
+        assert_eq!(route.page.key, "assessments");
+        assert_eq!(route.page.workflow, "registry-assessments");
+        assert_eq!(route.page.navigation_permission(), "assessment.read");
     }
 }

@@ -124,6 +124,9 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   repair boundary.
 - [Update contract](package-maintenance/update-contract.md) describes the
   `mkUpstream` declaration that update tooling reads and edits.
+- [Package assessment](package-maintenance/assessment.md) covers declarative
+  security identities and the shared deterministic update and vulnerability
+  assessment engine.
 
 ## OCI containers
 

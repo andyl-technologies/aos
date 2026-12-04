@@ -54,6 +54,11 @@ pub fn permission_from_str(s: &str) -> Option<Permission> {
         "cache.lease.self" => Some(Permission::CacheLeaseSelf),
         "audit.read" => Some(Permission::AuditRead),
         "iam.admin" => Some(Permission::IamAdmin),
+        "assessment.read" => Some(Permission::AssessmentRead),
+        "assessment.scan" => Some(Permission::AssessmentScan),
+        "assessment.schedule.manage" => Some(Permission::AssessmentScheduleManage),
+        "assessment.alert.acknowledge" => Some(Permission::AssessmentAlertAcknowledge),
+        "assessment.disposition.review" => Some(Permission::AssessmentDispositionReview),
         _ => None,
     }
 }
@@ -102,6 +107,11 @@ mod tests {
             CacheLeaseSelf,
             AuditRead,
             IamAdmin,
+            AssessmentRead,
+            AssessmentScan,
+            AssessmentScheduleManage,
+            AssessmentAlertAcknowledge,
+            AssessmentDispositionReview,
         ] {
             assert_eq!(permission_from_str(perm.as_str()), Some(perm));
         }

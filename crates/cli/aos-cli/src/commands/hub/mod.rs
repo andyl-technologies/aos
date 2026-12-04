@@ -56,6 +56,7 @@ mod endpoint;
 mod gateway;
 mod input;
 mod instance;
+mod maintain;
 mod mutation;
 mod network_policy;
 mod operation;
@@ -138,6 +139,7 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
         HubCmd::PlacementPolicy { command } => placement_policy(printer, command).await,
         HubCmd::PlacementEquivalence { command } => placement_equivalence(printer, command).await,
         HubCmd::Operation { command } => operation(printer, command).await,
+        HubCmd::Maintain { command } => maintain::maintain(printer, command).await,
         HubCmd::Org { command } => org(printer, command).await,
         HubCmd::SigningKey { command } => signing_key(printer, command).await,
         HubCmd::Binding { command } => binding(printer, command).await,

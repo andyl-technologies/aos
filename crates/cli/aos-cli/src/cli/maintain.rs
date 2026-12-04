@@ -77,6 +77,8 @@ pub enum MaintainCommand {
     Handoff(MaintainHandoffArgs),
     /// Inspect and verify dependency advisories, native inventory, and release dispositions
     Advisory(Box<MaintainAdvisoryArgs>),
+    /// Run deterministic update and vulnerability assessments and reproduce evidence bundles
+    Assess(MaintainAssessArgs),
     /// Migrate legacy package recipes to `mkUpstream` or `mkGithubUpstream`
     Migrate(MaintainMigrateArgs),
 }
@@ -627,6 +629,107 @@ pub struct MaintainMigrateArgs {
     pub repology: Option<String>,
 }
 
+#[derive(Args)]
+pub struct MaintainAssessArgs {
+    #[command(subcommand)]
+    pub command: MaintainAssessCommand,
+}
+
+#[derive(Subcommand)]
+pub enum MaintainAssessCommand {
+    /// Evaluate update currency and vulnerability advisories across local packages
+    Run(MaintainAssessRunArgs),
+    /// Reproduce and verify an assessment offline from a portable evidence bundle
+    Reproduce(MaintainAssessReproduceArgs),
+    /// Show the latest locally retained package assessment summary
+    Status(MaintainAssessStatusArgs),
+}
+
+#[derive(Args)]
+pub struct MaintainAssessRunArgs {
+    /// Restrict assessment to one or more explicit update unit IDs
+    #[arg(long = "unit", value_name = "UNIT")]
+    pub units: Vec<String>,
+
+    /// Comma-separated profiles to evaluate: updates, vulnerabilities, or all
+    #[arg(long, default_value = "all", value_name = "PROFILES")]
+    pub profile: String,
+
+    /// Comma-separated automation gate conditions returning exit code 20: updates, vulnerabilities, coverage
+    #[arg(long, value_name = "CONDITIONS")]
+    pub fail_on: Option<String>,
+
+    /// Minimum severity matched by `--fail-on vulnerabilities` (low, medium, high, critical)
+    #[arg(long, default_value = "low", value_name = "SEVERITY")]
+    pub min_severity: String,
+
+    /// Evaluate without network requests; missing observations stay explicitly unassessed
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Freshness window in seconds before cached observations become stale
+    #[arg(long, default_value_t = 86_400, value_name = "SECONDS")]
+    pub freshness_seconds: u64,
+
+    /// Evaluate one explicit Nix target platform
+    #[arg(long, visible_alias = "system", value_name = "PLATFORM")]
+    pub target: Option<String>,
+
+    /// Environment variable holding an optional read-only GitHub token
+    #[arg(long, default_value = "AOS_GITHUB_READ_TOKEN", value_name = "NAME")]
+    pub token_env: String,
+
+    /// Override OSV API base URL
+    #[arg(long, default_value = "https://api.osv.dev", value_name = "URL")]
+    pub osv_url: String,
+
+    /// Override NVD CVE API v2 base URL
+    #[arg(
+        long,
+        default_value = "https://services.nvd.nist.gov/rest/json/cves/2.0",
+        value_name = "URL"
+    )]
+    pub nvd_url: String,
+
+    /// Override CISA KEV catalog URL
+    #[arg(
+        long,
+        default_value = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+        value_name = "URL"
+    )]
+    pub kev_url: String,
+
+    /// Write a self-contained offline evidence bundle to this path
+    #[arg(long, value_name = "PATH")]
+    pub export_bundle: Option<PathBuf>,
+
+    /// Write a portable update handoff intent document to this path
+    #[arg(long, value_name = "PATH")]
+    pub export_intent: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct MaintainAssessReproduceArgs {
+    /// Path to an `aos.assessment-bundle/v1` JSON file
+    #[arg(long, value_name = "PATH")]
+    pub bundle: PathBuf,
+
+    /// Comma-separated automation gate conditions returning exit code 20
+    #[arg(long, value_name = "CONDITIONS")]
+    pub fail_on: Option<String>,
+
+    /// Minimum severity matched by `--fail-on vulnerabilities`
+    #[arg(long, default_value = "low", value_name = "SEVERITY")]
+    pub min_severity: String,
+}
+
+#[derive(Args)]
+pub struct MaintainAssessStatusArgs {
+    /// Restrict output to one or more explicit update unit IDs
+    #[arg(long = "unit", value_name = "UNIT")]
+    pub units: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum MaintainMigrateRisk {
     /// Low-risk package
@@ -1066,5 +1169,45 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn assess_subcommands_parse_cleanly() {
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "assess",
+                "run",
+                "--unit",
+                "zlib-1",
+                "--profile",
+                "updates,vulnerabilities",
+                "--fail-on",
+                "vulnerabilities,coverage",
+                "--min-severity",
+                "high",
+                "--offline",
+                "--export-bundle",
+                "bundle.json",
+                "--export-intent",
+                "intent.json",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "aos",
+                "maintain",
+                "assess",
+                "reproduce",
+                "--bundle",
+                "bundle.json",
+                "--fail-on",
+                "vulnerabilities",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["aos", "maintain", "assess", "status"]).is_ok());
     }
 }

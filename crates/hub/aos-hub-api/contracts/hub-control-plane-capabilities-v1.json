@@ -450,6 +450,43 @@
         {"method": "GetOrganizationDomain", "reason": "ListOrganizationDomains returns the complete claim and verification state rendered by the SSO workflow."}
       ],
       "methods": ["WhoAmI", "ListServiceAccounts", "GetServiceAccount", "PlanCreateServiceAccount", "CreateServiceAccount", "PlanUpdateServiceAccount", "UpdateServiceAccount", "PlanDeleteServiceAccount", "DeleteServiceAccount", "GetMembership", "PlanSetMembership", "SetMembership", "ListInvitations", "GetInvitation", "PlanCreateInvitation", "CreateInvitation", "PlanCancelInvitation", "CancelInvitation", "AcceptInvitation", "GetIdentityProvider", "PlanSetIdentityProvider", "SetIdentityProvider", "PlanRemoveIdentityProvider", "RemoveIdentityProvider", "ListOrganizationDomains", "GetOrganizationDomain", "PlanClaimOrganizationDomain", "ClaimOrganizationDomain", "PlanVerifyOrganizationDomain", "VerifyOrganizationDomain", "PlanReleaseOrganizationDomain", "ReleaseOrganizationDomain", "PlanIssueAccessToken", "IssueAccessToken", "PlanRetireAccessToken", "RetireAccessToken", "ListAccessTokens"]
+    },
+    {
+      "service": "AssessmentService",
+      "audience": "end-user",
+      "cli_families": ["maintain"],
+      "web_workflows": ["registry-assessments"],
+      "methods": [
+        "GetAssessmentStatus",
+        "GetAssessment",
+        "ListAssessmentAlerts",
+        "PlanAcknowledgeAssessmentAlert",
+        "AcknowledgeAssessmentAlert",
+        "ListAssessmentSchedules",
+        "PlanUpsertAssessmentSchedule",
+        "UpsertAssessmentSchedule",
+        "PlanDeleteAssessmentSchedule",
+        "DeleteAssessmentSchedule",
+        "ListAssessmentDispositions",
+        "PlanCreateAssessmentDisposition",
+        "CreateAssessmentDisposition",
+        "PlanRevokeAssessmentDisposition",
+        "RevokeAssessmentDisposition"
+      ]
+    },
+    {
+      "service": "ScanService",
+      "audience": "end-user",
+      "cli_families": ["maintain"],
+      "web_workflows": ["registry-assessments"],
+      "methods": [
+        "PlanRequestScan",
+        "RequestScan",
+        "GetScan",
+        "ListScans",
+        "CancelScan",
+        "RetryScan"
+      ]
     }
   ]
 }
