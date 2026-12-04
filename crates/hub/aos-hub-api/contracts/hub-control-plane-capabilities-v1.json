@@ -456,23 +456,6 @@
       "audience": "end-user",
       "cli_families": ["maintain"],
       "web_workflows": ["registry-assessments"],
-      "web_method_exceptions": [
-        {"method": "GetAssessmentStatus", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "GetAssessment", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "ListAssessmentAlerts", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "PlanAcknowledgeAssessmentAlert", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "AcknowledgeAssessmentAlert", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "ListAssessmentSchedules", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "PlanUpsertAssessmentSchedule", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "UpsertAssessmentSchedule", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "PlanDeleteAssessmentSchedule", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "DeleteAssessmentSchedule", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "ListAssessmentDispositions", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "PlanCreateAssessmentDisposition", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "CreateAssessmentDisposition", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "PlanRevokeAssessmentDisposition", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "RevokeAssessmentDisposition", "reason": "Console workflow lands in the stacked assessment console PR."}
-      ],
       "methods": [
         "GetAssessmentStatus",
         "GetAssessment",
@@ -496,14 +479,6 @@
       "audience": "end-user",
       "cli_families": ["maintain"],
       "web_workflows": ["registry-assessments"],
-      "web_method_exceptions": [
-        {"method": "PlanRequestScan", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "RequestScan", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "GetScan", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "ListScans", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "CancelScan", "reason": "Console workflow lands in the stacked assessment console PR."},
-        {"method": "RetryScan", "reason": "Console workflow lands in the stacked assessment console PR."}
-      ],
       "methods": [
         "PlanRequestScan",
         "RequestScan",

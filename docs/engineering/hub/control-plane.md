@@ -343,7 +343,7 @@ group. The remaining pages are grouped as follows:
 | Registry | Topology | Storage & replicas, Delivery, Binary caches |
 | Registry | Access & trust | Identity & access, Signing keys, Access tokens |
 | Registry | Publishing | Staged releases, Containers, Upstream mirror |
-| Registry | Activity | Configuration history, Change requests, Publications, Operations & health |
+| Registry | Activity | Configuration history, Change requests, Publications, Assessments, Operations & health |
 | Registry | Danger zone | Danger zone |
 | Binary cache | Topology | Storage & replicas, Delivery |
 | Binary cache | Content | Objects & closures, Integrations |
