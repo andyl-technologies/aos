@@ -174,6 +174,52 @@ impl SystemdClient {
         self.start_transient_and_wait(unit_name, props).await
     }
 
+    /// Starts a transient service unit with inherited `ExtraFileDescriptors` (`FD 3+`).
+    ///
+    /// # Errors
+    /// Returns an error if `StartTransientUnit` or waiting for activation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_transient_service_with_fds(
+        &self,
+        unit_name: &str,
+        description: &str,
+        slice: &str,
+        exec_path: &str,
+        argv: Vec<String>,
+        extra_props: Vec<(String, Value<'_>)>,
+        fds: Vec<(OwnedFd, String)>,
+    ) -> Result<(), String> {
+        let _ = self.reset_failed_unit(unit_name).await;
+
+        let mut props: Vec<(String, Value<'_>)> = vec![
+            (
+                "Description".to_string(),
+                Value::from(description.to_string()),
+            ),
+            ("Slice".to_string(), Value::from(slice.to_string())),
+            ("Type".to_string(), Value::from("simple".to_string())),
+            (
+                "CollectMode".to_string(),
+                Value::from("inactive-or-failed".to_string()),
+            ),
+            (
+                "ExecStart".to_string(),
+                Value::from(vec![(exec_path.to_string(), argv, false)]),
+            ),
+        ];
+        props.extend(extra_props);
+
+        if !fds.is_empty() {
+            let extra_fds: Vec<(ZFd<'_>, String)> = fds
+                .iter()
+                .map(|(fd, name)| (ZFd::from(fd), name.clone()))
+                .collect();
+            props.push(("ExtraFileDescriptors".to_string(), Value::from(extra_fds)));
+        }
+
+        self.start_transient_and_wait(unit_name, props).await
+    }
+
     /// Starts a transient `.socket` unit paired with an auxiliary socket-activated
     /// `.service` unit (e.g. `systemd-socket-proxyd`).
     ///

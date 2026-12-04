@@ -45,3 +45,11 @@ path = "src/bin/aos_sbx_exec.rs"
 [[bin]]
 name = "aos-sbx-net"
 path = "src/bin/aos_sbx_net.rs"
+
+[[bin]]
+name = "aos-sbx-store"
+path = "src/bin/aos_sbx_store.rs"
+
+[[bin]]
+name = "aos-sbx-nixproxy"
+path = "src/bin/aos_sbx_nixproxy.rs"
