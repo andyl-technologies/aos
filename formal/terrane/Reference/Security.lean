@@ -1,17 +1,21 @@
 import Lean.Data.Json
 import Terrane.Authz
+import Terrane.Authz.Disclosure
 import Terrane.Trust
+import Terrane.Trust.View
 import Terrane.Domains
+import Reference.Tree
 
 /-!
 # Reference commands: Security
 
-Four commands: `authorize` (the gateway's decision for one token and one
+Five commands: `authorize` (the gateway's decision for one token and one
 request), `pattern` (the ref-name matcher), `trust` (a listing seen through a
-trust selector), and `domains` (what a caller with some readable domains is
-told about a store). Each namespace documents its input and output. This
-file only translates JSON; every answer comes from `Terrane.Authz`,
-`Terrane.Trust`, or `Terrane.Domains`.
+trust selector), `trustview` (a tree seen through a trust selector), and
+`domains` (what a caller with some readable domains is told about a store).
+Each namespace documents its input and output. This file only translates
+JSON; every answer comes from `Terrane.Authz`, `Terrane.Trust`, or
+`Terrane.Domains`.
 
 Text in an input stands for bytes by its UTF-8 encoding. Identifiers of
 objects, packs, commits, and keys are short ASCII names in the vectors, not
@@ -48,6 +52,10 @@ def parseDomain (name : String) : Except String Domains.Domain :=
     pure (.private (bytes (String.ofList (chars.drop 8))))
   else throw s!"unknown domain {name}"
 
+def domainText : Domains.Domain → String
+  | .public => "public"
+  | .private name => "private:" ++ text name
+
 def domainField (j : Json) (key : String) : Except String Domains.Domain := do
   parseDomain (← j.getObjValAs? String key)
 
@@ -65,9 +73,12 @@ def parsePattern (source : String) : Except String Authz.Pattern :=
 
 ```text
 input:  {"pattern": TEXT, "names": [TEXT, ...]}
-output: {"matches": [BOOL, ...]}       one per name, in order
+output: {"matches": [BOOL, ...],       one per name, in order
+         "text": TEXT}                 the parsed pattern rendered again
      or {"error": "pattern"}           the text is not a pattern
 ```
+
+`text` always equals the input `pattern`: a pattern has exactly one text.
 -/
 
 namespace Pattern
@@ -78,7 +89,10 @@ def run (j : Json) : Except String Json := do
   match Authz.Pattern.parse (bytes source) with
   | none => return Json.mkObj [("error", Json.str "pattern")]
   | some pattern =>
-    return Json.mkObj [("matches", toJson (names.map fun name => pattern.covers (refName name)))]
+    return Json.mkObj [
+      ("matches", toJson (names.map fun name => pattern.covers (refName name))),
+      ("text", Json.str (text pattern.render))
+    ]
 
 end Pattern
 
@@ -98,7 +112,8 @@ CAVEAT: {"before": NAT} | {"ref": PATTERN} | {"epoch": {"ref": NAME, "value": NA
 VERB:   "read" | "fork" | "commit" | "tag" | "admin"
 SIG:    {"key": KEY} | {"key": KEY, "over": TEXT}
 output: {"decision": "allow" | "refuse",
-         "verified": BOOL, "possession": BOOL, "permitted": BOOL}
+         "verified": BOOL, "possession": BOOL, "permitted": BOOL,
+         "readable": [DOMAIN, ...]}
 ```
 
 `epochs` lists the refs whose epoch is not 0. A request without `ref` is
@@ -118,6 +133,8 @@ the decision, not the signature scheme or the encoding.
 `verified`, `possession`, and `permitted` are the three conjuncts of the
 decision: the chain, the request's signature, and the scope. They are
 diagnostics for implementers; a gateway returns only the decision.
+`readable` is the token's readable domains, from its grants alone: the
+domains the gateway computes every existence answer from.
 -/
 
 namespace Authorize
@@ -219,7 +236,8 @@ def run (j : Json) : Except String Json := do
     ("decision", Json.str (if allowed then "allow" else "refuse")),
     ("verified", toJson (token.verified scheme issuers)),
     ("possession", toJson (scheme.verify token.holder (scheme.encode preimage) possession)),
-    ("permitted", toJson (token.scope.permits now epochs request))
+    ("permitted", toJson (token.scope.permits now epochs request)),
+    ("readable", toJson (token.readable.map domainText))
   ]
 
 end Authorize
@@ -228,57 +246,115 @@ end Authorize
 
 ```text
 input:  {"commits": [{"id": ID, "signer": KEY, "parents": [ID, ...]}, ...],
+         "refs": [{"name": NAME, "commit": ID}, ...],
          "head": ID,
-         "selector": {"kind": "any"}
-                   | {"kind": "introducedBy" | "acceptedBy", "keys": [KEY, ...]},
+         "selector": SELECTOR,
          "entries": [{"name": TEXT, "introducedBy": ID}, ...]}
+SELECTOR: {"kind": "any"}
+        | {"kind": "introducedBy", "keys": [KEY, ...]}
+        | {"kind": "acceptedBy", "keys": [KEY, ...], "baseline": NAME}
 output: {"visible": [TEXT, ...]}       the names that pass, in input order
 ```
 
 `commits` is the history of `head`: every commit named anywhere in the input
 must be listed. A commit's first parent is the branch it was made on; later
 parents were folded in. `introducedBy` of an entry is its introducing
-commit.
+commit. `refs` gives the head of each ref a selector may name as its
+baseline and may be omitted; `baseline` may be omitted, and then only folds
+count.
+
+## `trustview`: a tree seen through a selector
+
+```text
+input:  {"commits": [...], "refs": [...], "head": ID, "selector": SELECTOR,
+         "tree": NODE,
+         "introduced": [{"path": PATH, "commit": ID}, ...]}
+output: {"tree": NODE}
+     or {"error": "notCanonical", "input": "tree"}
+```
+
+`commits`, `refs`, `head`, and `SELECTOR` are as for `trust`. `NODE` and
+`PATH` are the forms of `Reference/Tree.lean`. `introduced` gives the
+introducing commit of each path of the tree, directories included; a path
+not listed has no known origin and fails every selector but `any`.
 -/
 
 namespace Trust
 
 open Terrane.Trust
 
+/-- The commit graph, ref heads, head, and selector of an input. -/
+structure Setting where
+  history : History String String
+  ids : List String
+  resolve : Path → Option String
+  head : String
+  selector : Selector String
+
 def parseSelector (j : Json) : Except String (Selector String) := do
   match ← j.getObjValAs? String "kind" with
   | "any" => pure .any
   | "introducedBy" => return .introducedBy (← j.getObjValAs? (List String) "keys")
-  | "acceptedBy" => return .acceptedBy (← j.getObjValAs? (List String) "keys")
+  | "acceptedBy" =>
+    return .acceptedBy (← j.getObjValAs? (List String) "keys")
+      ((j.getObjValAs? String "baseline").toOption.map refName)
   | other => throw s!"unknown selector {other}"
 
-def run (j : Json) : Except String Json := do
+/-- Fails unless the commit is listed. -/
+def known (ids : List String) (id : String) : Except String Unit :=
+  unless ids.contains id do throw s!"unknown commit {id}"
+
+def parseSetting (j : Json) : Except String Setting := do
   let commits ← (← j.getObjValAs? (List Json) "commits").mapM fun row => do
     let id ← row.getObjValAs? String "id"
     let signer ← row.getObjValAs? String "signer"
     let parents ← row.getObjValAs? (List String) "parents"
     pure (id, signer, parents)
   let ids := commits.map (·.1)
-  let known (id : String) : Except String Unit :=
-    unless ids.contains id do throw s!"unknown commit {id}"
   let head ← j.getObjValAs? String "head"
-  known head
+  known ids head
   for (_, _, parents) in commits do
-    parents.forM known
-  let selector ← parseSelector (← j.getObjVal? "selector")
+    parents.forM (known ids)
+  let refs ← (fieldOr (List Json) j "refs" []).mapM fun row => do
+    let commit ← row.getObjValAs? String "commit"
+    known ids commit
+    pure (refName (← row.getObjValAs? String "name"), commit)
+  return {
+    history := {
+      signer := fun id => ((commits.lookup id).map (·.1)).getD ""
+      parents := fun id => ((commits.lookup id).map (·.2)).getD []
+    }
+    ids
+    resolve := fun name => refs.lookup name
+    head
+    selector := ← parseSelector (← j.getObjVal? "selector")
+  }
+
+def run (j : Json) : Except String Json := do
+  let setting ← parseSetting j
   let entries ← (← j.getObjValAs? (List Json) "entries").mapM fun row => do
     let name ← row.getObjValAs? String "name"
     let commit ← row.getObjValAs? String "introducedBy"
-    known commit
+    known setting.ids commit
     pure (name, commit)
-  let history : History String String := {
-    signer := fun id => ((commits.lookup id).map (·.1)).getD ""
-    parents := fun id => ((commits.lookup id).map (·.2)).getD []
-  }
   -- A parent chain in an acyclic graph is no longer than the commit list.
-  let passes := selector.admits history commits.length ids head
+  let passes := setting.selector.admits setting.history setting.ids.length setting.ids
+    setting.resolve setting.head
   let shown := viewItems passes (fun name => (entries.lookup name).getD "") entries
   return Json.mkObj [("visible", toJson (shown.map (·.1)))]
+
+def runView (j : Json) : Except String Json := do
+  let setting ← parseSetting j
+  let introduced ← (← j.getObjValAs? (List Json) "introduced").mapM fun row => do
+    let commit ← row.getObjValAs? String "commit"
+    known setting.ids commit
+    pure (← Reference.Tree.pathFromJson (← row.getObjVal? "path"), commit)
+  match ← Reference.Tree.canonicalField j "tree" with
+  | .error refusal => return refusal
+  | .ok tree =>
+    let keep := setting.selector.keeps setting.history setting.ids.length setting.ids
+      setting.resolve setting.head fun path => introduced.lookup path
+    return Json.mkObj [("tree", Reference.Tree.nodeToJson (viewTree keep tree))]
 
 end Trust
 
@@ -426,6 +502,7 @@ def commands : List (String × (Json → Except String Json)) := [
   ("authorize", Authorize.run),
   ("pattern", Pattern.run),
   ("trust", Trust.run),
+  ("trustview", Trust.runView),
   ("domains", Domains.run)
 ]
 

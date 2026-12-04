@@ -37,6 +37,8 @@ Theorems:
 
 * `shards_length`, `shards_flatten`: `n` shards that, laid end to end, are
   the key list: every key is in exactly one shard, at its old position.
+* `shards_sizes`, `shards_balanced`: every shard holds the key count over
+  `n`, rounded down or up, so any two differ by at most one key.
 * `shards_ordered`: for strictly ascending keys each shard is ascending and
   every key of an earlier shard is below every key of a later one, so shards
   are disjoint ranges.
@@ -64,8 +66,8 @@ variable {κ ρ : Type}
 
 /-- Cuts a key list into `n` contiguous shards. The first shard takes the
 remaining length divided by the remaining shard count, rounded up, and so on;
-sizes therefore differ by at most one, larger shards first, and when there
-are fewer keys than shards the last shards are empty. -/
+sizes therefore differ by at most one (`shards_balanced`), and when there are
+fewer keys than shards the last shards are empty. -/
 def shards : Nat → List κ → List (List κ)
   | 0, _ => []
   | n + 1, keys =>
@@ -98,6 +100,48 @@ theorem shards_ordered {below : κ → κ → Prop} (n : Nat) {keys : List κ}
   | succ n =>
     rw [← shards_flatten (n + 1) keys (Nat.succ_pos n)] at ascending
     exact List.pairwise_flatten.mp ascending
+
+/-- Every shard holds the key count divided by the shard count, rounded down
+or up. In products, to avoid division: `n * size` is within `n` of the key
+count on both sides. -/
+theorem shards_sizes : ∀ (n : Nat) (keys : List κ), ∀ shard ∈ shards n keys,
+    n * shard.length < keys.length + n ∧ keys.length < n * shard.length + n
+  | 0, _, _, mem => nomatch mem
+  | n + 1, keys, shard, mem => by
+    -- `size` is the key count over `n + 1`, rounded up.
+    have low : (n + 1) * ((keys.length + n) / (n + 1)) ≤ keys.length + n := Nat.mul_div_le _ _
+    have high : keys.length + n < (n + 1) * ((keys.length + n) / (n + 1) + 1) :=
+      Nat.lt_mul_div_succ _ (Nat.succ_pos n)
+    rw [shards, List.mem_cons] at mem
+    generalize (keys.length + n) / (n + 1) = size at low high mem
+    rw [Nat.add_one_mul] at low
+    rw [Nat.mul_add_one, Nat.add_one_mul] at high
+    have fits : size ≤ keys.length := by
+      refine Nat.le_of_not_lt fun over => ?_
+      have grown := Nat.mul_le_mul_left n (show keys.length + 1 ≤ size from over)
+      rw [Nat.mul_add_one] at grown
+      omega
+    rw [Nat.add_one_mul]
+    rcases mem with rfl | later
+    · rw [List.length_take, Nat.min_eq_left fits]
+      omega
+    · have ⟨above, below⟩ := shards_sizes n (keys.drop size) shard later
+      rw [List.length_drop] at above below
+      -- A later shard is no longer than the first and at most one shorter.
+      have notLonger : shard.length < size + 1 :=
+        Nat.lt_of_mul_lt_mul_left (a := n) (by rw [Nat.mul_add_one]; omega)
+      have notShorter : size < shard.length + 2 :=
+        Nat.lt_of_mul_lt_mul_left (a := n) (by rw [Nat.mul_add]; omega)
+      omega
+
+/-- The shards are balanced: any two differ in size by at most one. -/
+theorem shards_balanced (n : Nat) (keys : List κ) {a b : List κ} (first : a ∈ shards n keys)
+    (second : b ∈ shards n keys) : a.length ≤ b.length + 1 := by
+  have ⟨above, _⟩ := shards_sizes n keys a first
+  have ⟨_, below⟩ := shards_sizes n keys b second
+  have close : a.length < b.length + 2 :=
+    Nat.lt_of_mul_lt_mul_left (a := n) (by rw [Nat.mul_add]; omega)
+  omega
 
 /-- The keys a shard covers, as its first and last key; `none` for an empty
 shard. -/

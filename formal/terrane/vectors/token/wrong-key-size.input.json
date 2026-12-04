@@ -1,0 +1,18 @@
+{
+  "encode": {
+    "subject": "team-build",
+    "expiry": 1900000000,
+    "holder": "1111",
+    "signature": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "grants": [
+      {
+        "domain": "public",
+        "pattern": "heads/**",
+        "verbs": [
+          "commit",
+          "fork"
+        ]
+      }
+    ]
+  }
+}

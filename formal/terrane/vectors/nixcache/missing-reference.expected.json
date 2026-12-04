@@ -1,0 +1,47 @@
+{"tree":
+ {"dir":
+  {"store":
+   {"dir":
+    {"1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3":
+     {"dir":
+      {"lib":
+       {"dir":
+        {"libfoo.txt":
+         {"file": {"text": "foo library\n", "executable": false}}}}}},
+     "0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0":
+     {"dir":
+      {"doc": {"symlink": "../share"},
+       "bin":
+       {"dir":
+        {"hello":
+         {"file":
+          {"text": "#!/bin/sh\necho hello\n", "executable": true}}}}}}}},
+   "narinfo":
+   {"dir":
+    {"1b9p07z77phvv2hf6gm9f28syp39f1ag":
+     {"file":
+      {"text":
+       "StorePath: /nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nURL: nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar\nCompression: none\nFileHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nFileSize: 472\nNarHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nNarSize: 472\nReferences: \nSig: cache.example.org-1:c2lnbmF0dXJlIGJ5dGVzIGFyZSBub3QgY2hlY2tlZCBieSB0aGUgY2FjaGUsIG9ubHkga2VwdC4uLi4uLi4uLi4uLi4uLg==\n",
+       "executable": false}},
+     "0c5b8vw40dy178xlpddw65q9gf1h2186":
+     {"file":
+      {"text":
+       "StorePath: /nix/store/0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0\nURL: nar/0v6x2d8c1jqa7fykhq0s3nll5z4m9gbr1w2p3i4d5f6g7h8j9k0l.nar.xz\nCompression: xz\nFileHash: sha256:0v6x2d8c1jqa7fykhq0s3nll5z4m9gbr1w2p3i4d5f6g7h8j9k0l\nFileSize: 312\nNarHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nNarSize: 696\nReferences: 0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0 1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nDeriver: 3k1wymic8zsvjvmmm8c0ag7pjzw3vbdl-hello-1.0.drv\nSig: cache.example.org-1:c2lnbmF0dXJlIGJ5dGVzIGFyZSBub3QgY2hlY2tlZCBieSB0aGUgY2FjaGUsIG9ubHkga2VwdC4uLi4uLi4uLi4uLi4uLg==\nSig: other.example.org-1:c2Vjb25k\n",
+       "executable": false}}}}}},
+ "staged": {"nars": [], "narinfos": []},
+ "responses":
+ [{"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit",
+   "status": 409,
+   "result": "refused",
+   "error":
+   {"missingReference": "1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3"}},
+  {"verb": "read", "status": 404, "result": "absent"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "read",
+   "status": 200,
+   "result": "ok",
+   "body":
+   "StorePath: /nix/store/0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0\nURL: nar/1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968.nar\nCompression: none\nFileHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nFileSize: 696\nNarHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nNarSize: 696\nReferences: 0c5b8vw40dy178xlpddw65q9gf1h2186-hello-1.0 1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nDeriver: 3k1wymic8zsvjvmmm8c0ag7pjzw3vbdl-hello-1.0.drv\nSig: cache.example.org-1:c2lnbmF0dXJlIGJ5dGVzIGFyZSBub3QgY2hlY2tlZCBieSB0aGUgY2FjaGUsIG9ubHkga2VwdC4uLi4uLi4uLi4uLi4uLg==\nSig: other.example.org-1:c2Vjb25k\n"}]}

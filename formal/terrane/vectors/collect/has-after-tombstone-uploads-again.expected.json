@@ -9,8 +9,8 @@
   {"accepted": true}],
  "resolvable": ["c1", "t1", "x"],
  "refs":
- [{"name": "heads/main", "head": "c1", "created": 0},
-  {"name": "heads/a", "head": "x", "created": 200}],
+ [{"retired": [], "name": "heads/main", "head": "c1", "created": 0},
+  {"retired": [], "name": "heads/a", "head": "x", "created": 200}],
  "readable": ["c1", "t1", "x"],
  "packs":
  [{"tombstone": null, "members": ["c1", "t1"], "id": "p-live", "born": 0},

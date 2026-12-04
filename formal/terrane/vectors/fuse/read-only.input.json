@@ -1,0 +1,117 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "README",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 5,
+     "content": {
+      "inline": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   {
+    "name": "bin",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "sub",
+       "node": {
+        "type": "dir",
+        "entries": []
+       }
+      },
+      {
+       "name": "tool",
+       "node": {
+        "type": "file",
+        "executable": true,
+        "size": 10,
+        "content": {
+         "inline": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "empty",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 0,
+     "content": {
+      "inline": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+     }
+    }
+   },
+   {
+    "name": "link",
+    "node": {
+     "type": "symlink",
+     "target": "bin/tool"
+    }
+   }
+  ]
+ },
+ "files": [
+  {
+   "content": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "bytes": "hello",
+   "verity": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  {
+   "content": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "bytes": "#!/bin/sh\n",
+   "verity": "2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  {
+   "content": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "bytes": "",
+   "verity": "3333333333333333333333333333333333333333333333333333333333333333"
+  }
+ ],
+ "requests": [
+  {
+   "op": "write",
+   "kind": "mkdir",
+   "ino": 1
+  },
+  {
+   "op": "write",
+   "kind": "unlink",
+   "ino": 1
+  },
+  {
+   "op": "write",
+   "kind": "setattr",
+   "ino": 1
+  },
+  {
+   "op": "write",
+   "kind": "write",
+   "ino": 99
+  },
+  {
+   "op": "write",
+   "kind": "rename",
+   "ino": 1
+  },
+  {
+   "op": "write",
+   "kind": "setxattr",
+   "ino": 1
+  },
+  {
+   "op": "statfs"
+  },
+  {
+   "op": "other"
+  }
+ ]
+}

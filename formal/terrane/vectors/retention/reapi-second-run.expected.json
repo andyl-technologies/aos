@@ -1,0 +1,21 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "result-2"},
+       "name":
+       "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"}]},
+    "name": "ac"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "world"},
+       "name":
+       "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"},
+      {"node": {"type": "file", "contents": "third"},
+       "name":
+       "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"}]},
+    "name": "cas"}]},
+ "removed": []}

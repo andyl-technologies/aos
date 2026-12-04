@@ -1,0 +1,32 @@
+{"tree":
+ {"dir":
+  {"store":
+   {"dir":
+    {"2k4z3nxq5wdvmc7yh1ss9gila0jp8rf6-hello-copy-1.0":
+     {"dir":
+      {"doc": {"symlink": "../share"},
+       "bin":
+       {"dir":
+        {"hello":
+         {"file":
+          {"text": "#!/bin/sh\necho hello\n", "executable": true}}}}}}}},
+   "narinfo":
+   {"dir":
+    {"2k4z3nxq5wdvmc7yh1ss9gila0jp8rf6":
+     {"file":
+      {"text":
+       "StorePath: /nix/store/2k4z3nxq5wdvmc7yh1ss9gila0jp8rf6-hello-copy-1.0\nURL: nar/1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968.nar\nCompression: none\nFileHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nFileSize: 696\nNarHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nNarSize: 696\nReferences: \n",
+       "executable": false}}}}}},
+ "staged": {"nars": [], "narinfos": []},
+ "responses":
+ [{"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "read", "status": 200, "result": "present"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "read",
+   "status": 200,
+   "result": "ok",
+   "body":
+   "StorePath: /nix/store/2k4z3nxq5wdvmc7yh1ss9gila0jp8rf6-hello-copy-1.0\nURL: nar/1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968.nar\nCompression: none\nFileHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nFileSize: 696\nNarHash: sha256:1xcckllhbxiyizf5llafnlp45azl9x0xx3innhf3bvhb8cgyx968\nNarSize: 696\nReferences: \n"},
+  {"verb": "read", "status": 200, "result": "present"}]}

@@ -1,1 +1,5 @@
-{"verified": true, "possession": true, "permitted": true, "decision": "allow"}
+{"verified": true,
+ "readable": ["public"],
+ "possession": true,
+ "permitted": true,
+ "decision": "allow"}

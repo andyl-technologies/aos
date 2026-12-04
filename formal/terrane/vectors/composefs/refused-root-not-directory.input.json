@@ -1,0 +1,7 @@
+{
+ "tree": {
+  "type": "symlink",
+  "target": "x"
+ },
+ "files": []
+}

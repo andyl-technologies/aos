@@ -1,0 +1,6 @@
+{"tree": {"type": "dir", "entries": []},
+ "responses":
+ [{"refused": "invalidVersion"},
+  {"refused": "invalidKey"},
+  {"refused": "sizeMismatch"},
+  {"refused": "notFound"}]}

@@ -1,0 +1,15 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "archive in two chunks"},
+       "name": "linux-deps-abc"}]},
+    "name":
+    "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80"}]},
+ "responses":
+ [{"miss": true},
+  {"saved": true},
+  {"hit": {"key": "linux-deps-abc", "archive": "archive in two chunks"}},
+  {"miss": true}]}

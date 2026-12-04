@@ -3,6 +3,7 @@
    {"target":
     "blake3:0303030303030303030303030303030303030303030303030303030303030303",
     "seq": 3,
+    "retired": [],
     "epoch": 0},
    "name": "heads/main"}],
  "outcomes": ["written", "conflict", "written"]}

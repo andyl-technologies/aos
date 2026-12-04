@@ -1,0 +1,14 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "hello.txt",
+    "node": {
+     "type": "file",
+     "text": "hello"
+    }
+   }
+  ]
+ }
+}

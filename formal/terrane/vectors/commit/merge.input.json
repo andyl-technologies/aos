@@ -1,0 +1,15 @@
+{
+ "encode": {
+  "tree": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+  "parents": [
+   "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+   "blake3:3333333333333333333333333333333333333333333333333333333333333333"
+  ],
+  "author": "ci/job-17",
+  "time": 1700000000,
+  "message": "fold pr/17 → main",
+  "token": "blake3:7777777777777777777777777777777777777777777777777777777777777777",
+  "signer": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "signature": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+ }
+}

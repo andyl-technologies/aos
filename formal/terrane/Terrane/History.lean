@@ -52,6 +52,10 @@ Theorems:
   target is the one merge base.
 * `fold_ok`, `fold_advances`: what a successful fold returns, and that the
   commit built from it has both heads as ancestors.
+* `descends_iff`, `commit_descends`, `fold_descends`, `rollback_not_descends`,
+  `reset_not_descends`: the test for whether a ref move keeps the old head
+  reachable; a commit on the head and a fold pass it, a rollback or reset
+  does not.
 * `blame_spec`: the introducing commit is the head or an ancestor of it and
   holds the head's value; every recorded merge lies between the two and
   received the value through a second or later parent.
@@ -532,6 +536,63 @@ theorem fold_advances {h : History τ} (sound : Sound h) {id target fork : Diges
   have sound' : Sound (h.add id commit) := (Step.add addable).sound sound
   refine ⟨(fastForward_iff sound').mpr (.step ⟨commit, stored, ?_⟩ (.self _)),
     .step ⟨commit, stored, ?_⟩ (.self _)⟩ <;> simp [parents]
+
+/-! ## Descent
+
+A ref write that replaces one commit with another either keeps the old
+commit reachable or must retain it for the collector (`Refs.retiredAfter`).
+`descends` is the test the writer and the gateway both compute. -/
+
+/-- Reaching is being the same commit or an ancestor. -/
+theorem reaches_iff {s : Store τ} {a c : Digest} : Reaches s a c ↔ a = c ∨ Ancestor s a c := by
+  constructor
+  · intro reaches
+    cases reaches with
+    | self => exact .inl rfl
+    | step parent deeper => exact .inr ⟨_, parent, deeper⟩
+  · rintro (rfl | ancestor)
+    · exact .self _
+    · exact ancestor.reaches
+
+/-- Whether `new` descends from `old`: `old` is `new` or an ancestor of it.
+A ref moved from `old` to `new` then still reaches `old`. -/
+def descends (h : History τ) (old new : Digest) : Bool :=
+  fastForward h old new
+
+/-- `descends` decides ancestor-or-self. -/
+theorem descends_iff {h : History τ} (sound : Sound h) {old new : Digest} :
+    descends h old new = true ↔ old = new ∨ Ancestor h.store old new :=
+  (fastForward_iff sound).trans reaches_iff
+
+/-- A commit descends from each of its parents. An ordinary commit on top of
+the head therefore descends from the head. -/
+theorem commit_descends {h : History τ} (sound : Sound h) {id head : Digest} {commit : Commit τ}
+    (addable : Addable h.store id commit) (parent : head ∈ commit.parents) :
+    descends (h.add id commit) head id = true :=
+  (fastForward_iff ((Step.add addable).sound sound)).mpr
+    (.step ⟨commit, by simp [History.add], parent⟩ (.self _))
+
+/-- A fold's commit descends from the target's head and from the fork's. -/
+theorem fold_descends {h : History τ} (sound : Sound h) {id target fork : Digest}
+    {commit : Commit τ} (addable : Addable h.store id commit)
+    (parents : commit.parents = [target, fork]) :
+    descends (h.add id commit) target id = true ∧ descends (h.add id commit) fork id = true :=
+  ⟨commit_descends sound addable (by simp [parents]),
+    commit_descends sound addable (by simp [parents])⟩
+
+/-- Moving a ref back to an ancestor of its head (a rollback or a reset) does
+not descend: the old head is no longer reachable and must be retained. -/
+theorem rollback_not_descends {h : History τ} (sound : Sound h) {old new : Digest}
+    (back : Ancestor h.store new old) : descends h old new = false := by
+  refine Bool.eq_false_iff.mpr fun forward => ?_
+  obtain ⟨p, parent, toParent⟩ := back
+  exact sound.acyclic old ⟨p, parent, ((fastForward_iff sound).mp forward).trans toParent⟩
+
+/-- Moving a ref to a commit that does not reach the old head (a reset to an
+unrelated or sibling commit) does not descend. -/
+theorem reset_not_descends {h : History τ} (sound : Sound h) {old new : Digest}
+    (apart : ¬Reaches h.store old new) : descends h old new = false :=
+  Bool.eq_false_iff.mpr fun forward => apart ((fastForward_iff sound).mp forward)
 
 /-! ## Blame -/
 

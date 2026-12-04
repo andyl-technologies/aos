@@ -33,9 +33,13 @@ the class fixes which requests are ever sent to it (`KeyClass.permits`):
 A key that follows its class never changes value while it exists
 (`immutable_stable`), and a `swap` key never disappears (`swap_persists`).
 
+**Keys.** `Key` lists every key a store holds and `Key.cls` gives each its
+class. One key, `PROBE`, belongs to no class: only the startup probe touches
+it.
+
 **Startup probe.** Some stores accept conditional writes and ignore the
-condition. Before a program opens a store for writing it runs `probe` on a
-key of its own that nothing else uses: create it, create it again (must be
+condition. Before a program opens a store for writing it runs `probe` on the
+`PROBE` key (`probeStore`): create it, create it again (must be
 refused), read it back, swap with a wrong tag (must be refused), swap with
 the right tag, swap again with the now stale tag (must be refused), delete
 it. Every answer must be the one `Bucket.apply` gives. A store that passes is
@@ -78,6 +82,7 @@ commit its tree and parents, a node its children, a manifest its chunks).
 * `probe_faithful`: a bucket that implements the primitives passes the probe.
 * `probe_rejects_unconditional`: a bucket that ignores conditions fails it.
 * `readOnly_only_reads`: a read-only store is never changed.
+* `probeStore_clean`: the probe changes no key but `PROBE`, and leaves `PROBE` absent.
 * `Resolvable.readable`: what `has` reports can be read.
 * `Content.has_iff`: `has` answers resolvability.
 * `Content.put_idempotent`: storing the same bytes twice equals storing them once.
@@ -129,6 +134,13 @@ theorem mem_of_closed {s : List α} (closed : ∀ p ∈ s, ∀ q ∈ g.refs p, q
   induction h with
   | root hr => exact sub _ hr
   | ref _ hq ih => exact closed _ ih _ hq
+
+/-- Reachability composes. -/
+theorem trans {a b : α} (first : Reachable g [a] b) (second : Reachable g [b] o) :
+    Reachable g [a] o := by
+  induction second with
+  | root hr => rw [List.mem_singleton.mp hr]; exact first
+  | ref _ hq ih => exact .ref ih hq
 
 /-- Nothing is reachable from no roots. -/
 theorem not_nil (h : Reachable g [] o) : False := by
@@ -508,6 +520,56 @@ theorem readOnly_only_reads (bucket : Bucket κ ν) (request : Request κ ν)
   | delete _ => cases allowed
 
 end Probe
+
+/-! ## Keys -/
+
+/-- The keys of a store. `δ` names disclosure domains, `π` packs, and `ρ`
+refs. Their text forms are `STORE`, `PROBE`, `<domain>/packs/<aa>/<id>.pack`,
+`<domain>/packs/<aa>/<id>.idx`, `<domain>/refs/<name>`,
+`<domain>/logs/<name>/<seq>`, `gc/lease`, and `gc/trash/<domain>/<id>`. -/
+inductive Key (δ π ρ : Type) where
+  /-- The store descriptor: store identifier and format. -/
+  | store
+  /-- The startup probe's key. Absent except while a probe runs. -/
+  | probe
+  /-- A pack. -/
+  | pack (domain : δ) (id : π)
+  /-- A pack's index. -/
+  | index (domain : δ) (id : π)
+  /-- A ref. -/
+  | ref (domain : δ) (name : ρ)
+  /-- A ref log entry. -/
+  | log (domain : δ) (name : ρ) (seq : Nat)
+  /-- The collector's lease. -/
+  | lease
+  /-- A pack's tombstone. -/
+  | trash (domain : δ) (id : π)
+  deriving DecidableEq, Repr
+
+/-- The class of each key. `PROBE` has none: the probe sends it every kind of
+request, and nothing else sends it any. -/
+def Key.cls {δ π ρ : Type} : Key δ π ρ → Option KeyClass
+  | .store | .pack _ _ | .index _ _ | .log _ _ _ => some .immutable
+  | .ref _ _ | .lease => some .swap
+  | .trash _ _ => some .tombstone
+  | .probe => none
+
+/-- The startup probe of a store, run on the `PROBE` key. -/
+def probeStore {δ π ρ σ : Type} [DecidableEq ν]
+    (run : σ → Request (Key δ π ρ) ν → Answer ν × σ) (s : σ) (a b : ν) : Bool × σ :=
+  probe run s .probe a b
+
+/-- A probe of a store that implements the primitives changes no key but
+`PROBE`, and leaves `PROBE` absent as it found it. It can run at every
+startup, beside running writers and the collector. -/
+theorem probeStore_clean {δ π ρ : Type} [DecidableEq δ] [DecidableEq π] [DecidableEq ρ]
+    [DecidableEq ν] (bucket : Bucket (Key δ π ρ) ν) (a b : ν)
+    (unused : bucket.entries .probe = none) (key : Key δ π ρ) :
+    (probeStore Bucket.apply bucket a b).2.entries key = bucket.entries key := by
+  by_cases same : key = .probe
+  · subst same
+    simp [probeStore, probe, Bucket.apply, Bucket.write, unused]
+  · simp [probeStore, probe, Bucket.apply, Bucket.write, unused, same]
 
 /-! ## Packs -/
 
