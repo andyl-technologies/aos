@@ -1,0 +1,51 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos ]
+install-name: '/System/Library/Frameworks/Metal.framework/Versions/A/Metal'
+current-version: 367.4.0
+compatibility-version: 1.0.0
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols:
+      - _MTLCopyAllDevices
+      - _MTLCopyAllDevicesWithObserver
+      - _MTLCreateSystemDefaultDevice
+      - _MTLCommonCounterSetTimestamp
+      - _MTLCommonCounterTimestamp
+      - _MTLDeviceRemovalRequestedNotification
+      - _MTLDeviceWasAddedNotification
+      - _MTLDeviceWasRemovedNotification
+      - _MTLRemoveDeviceObserver
+      - '_OBJC_CLASS_$_MTLCaptureManager'
+      - '_OBJC_CLASS_$_MTLBlitPassDescriptor'
+      - '_OBJC_CLASS_$_MTLCompileOptions'
+      - '_OBJC_CLASS_$_MTLComputePassDescriptor'
+      - '_OBJC_CLASS_$_MTLComputePassSampleBufferAttachmentDescriptor'
+      - '_OBJC_CLASS_$_MTLComputePassSampleBufferAttachmentDescriptorArray'
+      - '_OBJC_CLASS_$_MTLComputePipelineDescriptor'
+      - '_OBJC_CLASS_$_MTLCounterSampleBufferDescriptor'
+      - '_OBJC_CLASS_$_MTLDepthStencilDescriptor'
+      - '_OBJC_CLASS_$_MTLPipelineBufferDescriptor'
+      - '_OBJC_CLASS_$_MTLPipelineBufferDescriptorArray'
+      - '_OBJC_CLASS_$_MTLRenderPassAttachmentDescriptor'
+      - '_OBJC_CLASS_$_MTLRenderPassColorAttachmentDescriptor'
+      - '_OBJC_CLASS_$_MTLRenderPassColorAttachmentDescriptorArray'
+      - '_OBJC_CLASS_$_MTLRenderPassDepthAttachmentDescriptor'
+      - '_OBJC_CLASS_$_MTLRenderPassDescriptor'
+      - '_OBJC_CLASS_$_MTLRenderPassStencilAttachmentDescriptor'
+      - '_OBJC_CLASS_$_MTLRenderPipelineColorAttachmentDescriptor'
+      - '_OBJC_CLASS_$_MTLRenderPipelineColorAttachmentDescriptorArray'
+      - '_OBJC_CLASS_$_MTLRenderPipelineDescriptor'
+      - '_OBJC_CLASS_$_MTLSamplerDescriptor'
+      - '_OBJC_CLASS_$_MTLStencilDescriptor'
+      - '_OBJC_CLASS_$_MTLTextureDescriptor'
+      - '_OBJC_CLASS_$_MTLVertexAttributeDescriptor'
+      - '_OBJC_CLASS_$_MTLVertexBufferLayoutDescriptor'
+      - '_OBJC_CLASS_$_MTLVertexDescriptor'
+      - '_OBJC_METACLASS_$_MTLDepthStencilDescriptor'
+      - '_OBJC_METACLASS_$_MTLRenderPassDescriptor'
+      - '_OBJC_METACLASS_$_MTLRenderPipelineDescriptor'
+      - '_OBJC_METACLASS_$_MTLSamplerDescriptor'
+      - '_OBJC_METACLASS_$_MTLTextureDescriptor'
+      - '_OBJC_METACLASS_$_MTLVertexDescriptor'
+...
