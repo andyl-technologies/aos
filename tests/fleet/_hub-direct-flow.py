@@ -24,7 +24,7 @@ import time
 
 def retain_direct_flow(name, value):
     """Retain new private evidence bytes and return their exact commitment."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,127}", name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,223}", name) or ".." in name:
         raise ValueError("External evidence name is invalid")
     root = Path("external-direct-flow")
     root.mkdir(mode=0o700, exist_ok=True)
