@@ -1,0 +1,60 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terrane-surfaces",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Nix binary cache, REAPI v2, OCI Distribution v1.1, and GitHub Actions v2 protocol surfaces over Terrane trees",
+)
+
+rust_library(
+    name = "terrane_surfaces",
+    crate_name = "terrane_surfaces",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/terrane/terrane-authz:terrane_authz",
+        "//crates/terrane/terrane-cache-core:terrane_cache_core",
+        "//crates/terrane/terrane-core:terrane_core",
+        "//crates/terrane/terrane-format:terrane_format",
+        "//crates/terrane/terrane-nar:terrane_nar",
+        "//crates/terrane/terrane-wire:terrane_wire",
+    ] + aos_crates_deps([
+        "hex",
+        "lzma-rs",
+        "prost",
+        "serde",
+        "serde_json",
+        "thiserror",
+        "zstd",
+    ]),
+)
+
+rust_test(
+    name = "terrane_surfaces_test",
+    crate = ":terrane_surfaces",
+)
+
+aos_rust_clippy(
+    name = "terrane_surfaces_clippy",
+    deps = [":terrane_surfaces"],
+)
+
+aos_rust_doc(
+    name = "terrane_surfaces_doc",
+    crate = ":terrane_surfaces",
+)
+
+aos_rust_doc_test(
+    name = "terrane_surfaces_doc_test",
+    crate = ":terrane_surfaces",
+)
