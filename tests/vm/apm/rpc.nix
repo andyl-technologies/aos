@@ -25,22 +25,11 @@
   catBin = "${pkgs.coreutils}/bin/cat";
   tailBin = "${pkgs.coreutils}/bin/tail";
   aosBin = "${self}/bin/aos";
-  nixRuntimeDeps = [
-    pkgs.nix
-    pkgs.brotli
-    pkgs.curl
-    pkgs.openssl
-    pkgs.sqlite
-    pkgs.boost
-    pkgs.editline
-    pkgs.libsodium
-    pkgs.libarchive
-    pkgs.gc
-    pkgs.lowdown
-    pkgs.bzip2
-    pkgs.zlib
-  ];
-  nixLibPath = builtins.concatStringsSep ":" (map (pkg: "${pkg}/lib") nixRuntimeDeps);
+  fixtures = import ./fixtures.nix {
+    inherit pkgs;
+    aosPkg = self;
+  };
+  inherit (fixtures) nixRuntimeDeps nixLibPath;
   rpcBuildFixtureBuilder = pkgs.mkDerivation {
     pname = "rpc-build-log-fixture-builder";
     version = "1.0.0";

@@ -181,6 +181,7 @@
           set -eu
 
           mkdir -p "$out"
+          PYTHONPATH="${aosQualificationSupport}/share/aos-release" \
           PYTHONDONTWRITEBYTECODE=1 \
             ${pkgs.python3}/bin/python3 \
               ${./qualification-fixture-export.py} \
@@ -297,6 +298,7 @@
         ${pkgs.buildPackages.python3}/bin/python3 -m py_compile \
         $out/share/aos-release/qualification-nar.py
 
+      PYTHONPATH="${aosQualificationSupport}/share/aos-release" \
       PYTHONPYCACHEPREFIX=$TMPDIR/qualification-nar-self-test-pycache \
         ${pkgs.buildPackages.python3}/bin/python3 \
           ${./qualification-nar-self-test.py} \

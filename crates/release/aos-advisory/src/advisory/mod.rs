@@ -1048,9 +1048,7 @@ pub fn render_verify_human(report: &VerifyDispositionReport, _screen_reader: boo
 
 
 #[cfg(test)]
-#[path = "../../../aos-release-format/src/test_support/qualification/mod.rs"]
-#[allow(dead_code)]
-mod qualification_fixture;
+use aos_release_format::test_support::qualification as qualification_fixture;
 
 #[cfg(test)]
 mod tests {

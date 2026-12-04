@@ -91,13 +91,7 @@ fn accepts_a_nix_style_top_level_result_symlink() {
 #[test]
 fn corruption_fails_before_an_image_is_reported() {
     let fixture = support::fixture();
-    let layer = fixture
-        .root()
-        .join("blobs/sha256")
-        .join(fixture.layer_descriptor.digest.encoded());
-    let mut bytes = fs::read(&layer).expect("layer bytes");
-    bytes[0] ^= 0xff;
-    fs::write(&layer, bytes).expect("corrupt layer");
+    fixture.corrupt_layer();
 
     let error = verify_layout(
         fixture.root(),
