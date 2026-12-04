@@ -149,7 +149,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 113 member packages. Packages inherit the workspace
+The workspace has 116 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -246,6 +246,7 @@ The workspace has 113 member packages. Packages inherit the workspace
 | `aos-sandbox` | [sandbox/aos-sandbox](../../crates/sandbox/aos-sandbox/Cargo.toml) | Local isolated sandbox runtime, helper processes, and CLI execution |
 | `aos-sandbox-core` | [sandbox/aos-sandbox-core](../../crates/sandbox/aos-sandbox-core/Cargo.toml) | Pure sandbox domain model, policy, and formal-conformance logic |
 | `terrane-authz` | [terrane/terrane-authz](../../crates/terrane/terrane-authz/Cargo.toml) | Ref-name patterns, attenuated capability tokens, proof-of-possession codecs, and replay protection for Terrane |
+| `terrane-cache-core` | [terrane/terrane-cache-core](../../crates/terrane/terrane-cache-core/Cargo.toml) | Shared cache tree layout, side-file retention tracking, rebase-safe history cuts, and CAS write coalescing for Terrane |
 | `terrane-cached` | [terrane/terrane-cached](../../crates/terrane/terrane-cached/Cargo.toml) | Host content cache daemon managing verified chunks, durable leases, S3-FIFO eviction, and sealed-file handover |
 | `terrane-cbor` | [terrane/terrane-cbor](../../crates/terrane/terrane-cbor/Cargo.toml) | Strict deterministic 5-type CBOR codec for Terrane objects |
 | `terrane-conformance` | [terrane/terrane-conformance](../../crates/terrane/terrane-conformance/Cargo.toml) | Terrane formal specification vector loader, JSON translators, and conformance suites |
@@ -258,10 +259,12 @@ The workspace has 113 member packages. Packages inherit the workspace
 | `terrane-host-model` | [terrane/terrane-host-model](../../crates/terrane/terrane-host-model/Cargo.toml) | Pure state models for Terrane host sealing, cache ledger, S3-FIFO eviction, recovery, and quota setup |
 | `terrane-index` | [terrane/terrane-index](../../crates/terrane/terrane-index/Cargo.toml) | Binary structural index compiler, single-pass validator, and zero-copy metadata reader for Terrane mounts |
 | `terrane-mount` | [terrane/terrane-mount](../../crates/terrane/terrane-mount/Cargo.toml) | Mount configurations, view confinement, overlayfs upper-layer commits, composefs dumps, and Linux mount realization for Terrane |
+| `terrane-nar` | [terrane/terrane-nar](../../crates/terrane/terrane-nar/Cargo.toml) | Canonical Nix archive (NAR), Nix base-32, store paths, and narinfo codecs for Terrane |
 | `terrane-pack` | [terrane/terrane-pack](../../crates/terrane/terrane-pack/Cargo.toml) | Content-addressed pack framing, binary-search pack indexes, and hardened pack verification for Terrane |
 | `terrane-publish` | [terrane/terrane-publish](../../crates/terrane/terrane-publish/Cargo.toml) | Crash-safe commit publication planner, bounded multi-pack sharding, and suspend-aware publish sessions for Terrane |
 | `terrane-seal` | [terrane/terrane-seal](../../crates/terrane/terrane-seal/Cargo.toml) | Unprivileged network-less fs-verity file sealer daemon for Terrane host caches |
 | `terrane-store` | [terrane/terrane-store](../../crates/terrane/terrane-store/Cargo.toml) | Object store primitives, conditional-write startup probe, and local FS, S3, and HTTP gateway backends for Terrane |
+| `terrane-surfaces` | [terrane/terrane-surfaces](../../crates/terrane/terrane-surfaces/Cargo.toml) | Nix binary cache, REAPI v2, OCI Distribution v1.1, and GitHub Actions v2 protocol surfaces over Terrane trees |
 | `terrane-tiers` | [terrane/terrane-tiers](../../crates/terrane/terrane-tiers/Cargo.toml) | Verified read-through and write-home-first tiered content cache stack for Terrane |
 | `terrane-trust` | [terrane/terrane-trust](../../crates/terrane/terrane-trust/Cargo.toml) | Disclosure domain isolation, commit trust selectors, verified commit stores, and filtered tree views for Terrane |
 | `terrane-wire` | [terrane/terrane-wire](../../crates/terrane/terrane-wire/Cargo.toml) | HTTP routes, status and error codecs, canonical wire bodies, pure gateway semantics, and edge reader semantics for Terrane |
