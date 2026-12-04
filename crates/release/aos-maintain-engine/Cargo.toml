@@ -1,0 +1,43 @@
+[package]
+name = "aos-maintain-engine"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Package maintenance orchestration, upstream discovery, candidate materialization, and advisory workflows"
+
+[dependencies]
+alejandra.workspace = true
+anyhow.workspace = true
+aos-advisory.workspace = true
+aos-assessment.workspace = true
+aos-cli-ui.workspace = true
+aos-core.workspace = true
+aos-fs.workspace = true
+aos-nix.workspace = true
+aos-package-maintenance.workspace = true
+aos-sshsig.workspace = true
+base64.workspace = true
+crossterm.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+humantime.workspace = true
+ignore.workspace = true
+libc.workspace = true
+ratatui.workspace = true
+reqwest.workspace = true
+rnix.workspace = true
+rustix = { workspace = true, features = ["process"] }
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

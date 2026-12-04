@@ -1,0 +1,26 @@
+//! Authenticated Hub client resolution for pinned release destinations.
+
+use anyhow::Result;
+use aos_hub_client::HubClient;
+
+/// Resolves a bearer token from an explicit value, `AOS_HUB_TOKEN`, or `AOS_TOKEN`.
+fn resolve_hub_token(explicit: Option<&str>) -> Option<String> {
+    let primary = std::env::var("AOS_HUB_TOKEN").ok();
+    let fallback = std::env::var("AOS_TOKEN").ok();
+    explicit
+        .filter(|value| !value.is_empty())
+        .or_else(|| primary.as_deref().filter(|value| !value.is_empty()))
+        .or_else(|| fallback.as_deref().filter(|value| !value.is_empty()))
+        .map(str::to_owned)
+}
+
+/// Resolves authenticated renewable credentials for a pinned release destination origin.
+///
+/// # Errors
+///
+/// Returns an error when no explicit token or matching Hub profile is
+/// available, or when credential refresh or client configuration fails.
+pub(crate) async fn release_hub_client(origin: &str, token: Option<&str>) -> Result<HubClient> {
+    let resolved = resolve_hub_token(token);
+    aos_registry_client::hub_auth::authenticated_hub_client(origin, resolved.as_deref()).await
+}

@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail};
-use base64::Engine as _;
 use serde::Serialize;
 
+use crate::crypto::decode_trusted_ed25519_key_base64;
 use crate::digest::Sha256Digest;
 use crate::plan::ReleaseClass;
 use crate::registry::registry_policy;
@@ -13,6 +13,7 @@ use crate::signing::{
     SigningContext, SigningOperation, TrustedEd25519Key, validate_trusted_ed25519_keys,
     verify_ed25519_response,
 };
+use crate::validation::{parse_utc_rfc3339, require_strictly_sorted_unique};
 
 use super::metadata::{
     DelegatedTargetsMetadataV1, ImmutableTufSetV1, RootMetadataV1, SnapshotMetadataV1,
@@ -458,21 +459,16 @@ pub(super) fn validate_common(metadata: &impl SignedMetadata, schema: &str) -> R
 }
 
 pub(super) fn root_keys(root: &RootMetadataV1) -> Result<BTreeMap<&str, TrustedEd25519Key>> {
-    if root
-        .keys
-        .windows(2)
-        .any(|pair| pair[0].key_id >= pair[1].key_id)
-    {
-        bail!("TUF root keys must be unique and sorted");
-    }
+    require_strictly_sorted_unique(&root.keys, |key| key.key_id.as_str(), "TUF root keys")?;
     let keys = root
         .keys
         .iter()
         .map(|key| {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&key.public_key_base64)
-                .context("decoding TUF Ed25519 key")?;
-            let trusted = TrustedEd25519Key::from_encoded(key.key_id.clone(), &bytes)?;
+            let trusted = decode_trusted_ed25519_key_base64(
+                key.key_id.clone(),
+                &key.public_key_base64,
+                "TUF Ed25519 key",
+            )?;
             Ok((key.key_id.as_str(), trusted))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
@@ -482,13 +478,7 @@ pub(super) fn root_keys(root: &RootMetadataV1) -> Result<BTreeMap<&str, TrustedE
 }
 
 pub(super) fn root_policies(root: &RootMetadataV1) -> Result<BTreeMap<TufRole, &TufRolePolicyV1>> {
-    if root
-        .roles
-        .windows(2)
-        .any(|pair| pair[0].role >= pair[1].role)
-    {
-        bail!("TUF root role policies must be unique and sorted");
-    }
+    require_strictly_sorted_unique(&root.roles, |value| value.role, "TUF root role policies")?;
     Ok(root.roles.iter().map(|value| (value.role, value)).collect())
 }
 
@@ -503,10 +493,7 @@ pub(super) fn policy<'a>(
 }
 
 pub(super) fn parse_utc(value: &str, label: &str) -> Result<std::time::SystemTime> {
-    if !value.ends_with('Z') {
-        bail!("{label} must be RFC 3339 UTC");
-    }
-    humantime::parse_rfc3339(value).with_context(|| format!("parsing {label}"))
+    parse_utc_rfc3339(value, label)
 }
 
 pub(super) fn require_valid_expiry(value: &str) -> Result<()> {
@@ -515,10 +502,7 @@ pub(super) fn require_valid_expiry(value: &str) -> Result<()> {
 }
 
 pub(super) fn require_not_expired(value: &str, now: std::time::SystemTime) -> Result<()> {
-    if !value.ends_with('Z') {
-        bail!("TUF expiry must be RFC 3339 UTC");
-    }
-    let expiry = humantime::parse_rfc3339(value).context("parsing TUF expiry")?;
+    let expiry = parse_utc_rfc3339(value, "TUF expiry")?;
     if expiry <= now {
         bail!("TUF metadata is expired");
     }

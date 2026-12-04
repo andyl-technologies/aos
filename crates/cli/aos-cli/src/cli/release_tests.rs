@@ -407,9 +407,9 @@ fn signer_executable_is_optional_beside_a_signer_config() {
                     } = *command else {
         panic!("expected release finalize-cache command");
     };
-    assert_eq!(args.signer_executable, None);
+    assert_eq!(args.signer.base.signer_executable, None);
     assert_eq!(
-        args.signer_config,
+        args.signer.base.signer_config,
         Some(PathBuf::from("/etc/aos-release/signer.json"))
     );
 }
@@ -757,8 +757,11 @@ fn new_requires_registry_version_and_image_decisions() {
     assert_eq!(args.release_id, None);
     assert_eq!(args.images, PathBuf::from("images.json"));
     assert_eq!(args.override_dir, Some(PathBuf::from("approvals")));
-    assert_eq!(args.work, Some(PathBuf::from("work")));
-    assert_eq!(args.config, Some(PathBuf::from("maintainer.toml")));
+    assert_eq!(args.work_config.work, Some(PathBuf::from("work")));
+    assert_eq!(
+        args.work_config.config,
+        Some(PathBuf::from("maintainer.toml"))
+    );
     assert!(!args.first_release);
     assert_eq!(args.source_registry, None);
     assert!(!args.request_only);
@@ -840,7 +843,7 @@ fn advance_names_a_destination_and_optional_ring() {
     assert!(!args.stop_after_upload);
     assert!(args.accept_transaction);
     assert_eq!(args.override_dir, None);
-    assert_eq!(args.work, None);
+    assert_eq!(args.work_config.work, None);
 }
 
 #[test]
@@ -987,7 +990,7 @@ fn upload_stop_and_explicit_publication_are_distinct_commands() {
     .expect("explicit staged publication parses");
     assert!(matches!(
         release_command(parsed),
-        ReleaseCommand::Publish(args) if args.work == Some(PathBuf::from("release-work"))
+        ReleaseCommand::Publish(args) if args.work_config.work == Some(PathBuf::from("release-work"))
     ));
 }
 

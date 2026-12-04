@@ -1,0 +1,59 @@
+load("@aos_runtime_tools//:tools.bzl", "TEST_TOOLS_PATH")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-maintain-engine",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Package maintenance orchestration, upstream discovery, candidate materialization, and advisory workflows",
+)
+
+rust_library(
+    name = "aos_maintain_engine",
+    crate_name = "aos_maintain_engine",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = [
+        "//crates/cli/aos-cli-ui:aos_cli_ui",
+        "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
+        "//crates/core/aos-sshsig:aos_sshsig",
+        "//crates/nix/aos-nix:aos_nix",
+        "//crates/release/aos-advisory:aos_advisory",
+        "//crates/release/aos-assessment:aos_assessment",
+        "//crates/release/aos-package-maintenance:aos_package_maintenance",
+        "@aos_crates//:alejandra",
+        "@aos_crates//:anyhow",
+        "@aos_crates//:base64",
+        "@aos_crates//:crossterm",
+        "@aos_crates//:ed25519-dalek",
+        "@aos_crates//:futures-util",
+        "@aos_crates//:hex",
+        "@aos_crates//:humantime",
+        "@aos_crates//:ignore",
+        "@aos_crates//:libc",
+        "@aos_crates//:ratatui",
+        "@aos_crates//:reqwest",
+        "@aos_crates//:rnix",
+        "@aos_crates//:rustix",
+        "@aos_crates//:semver",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
+        "@aos_crates//:tempfile",
+        "@aos_crates//:tokio",
+        "@aos_crates//:url",
+    ],
+)
+
+rust_test(
+    name = "aos_maintain_engine_test",
+    crate = ":aos_maintain_engine",
+    env = {"PATH": TEST_TOOLS_PATH},
+)
