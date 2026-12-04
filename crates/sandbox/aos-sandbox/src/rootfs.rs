@@ -1,0 +1,789 @@
+//! Root filesystem, XFS project quota, snapshot, restore, fork, and cache helper (`aos-sbx-rootfs`).
+//!
+//! Stateless and idempotent: every verb takes `--id=ID` (plus `--name=NAME` or
+//! `--other=ID`) and reads its JSON job from standard input.
+
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, Read};
+use std::os::fd::{AsFd, BorrowedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use aos_sandbox_core::alloc::{UID_SPAN, host_uid};
+use aos_sandbox_core::layout::{Item, Runtime, STATE_ROOT, run_dir, sandbox_dir};
+use serde_json::Value;
+
+use crate::sys::{
+    atomic_write_file, create_idmap_userns, lchown_path, mount_idmapped_bind,
+    mount_idmapped_bind_fd, reflink_copy_tree,
+};
+use crate::xfs::{set_project_inherit, set_project_quota};
+
+/// Parsed CLI arguments for a privileged sandbox helper invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperArgs {
+    /// Subcommand verb (e.g., `"create"`, `"up"`, `"down"`).
+    pub verb: String,
+    /// Target sandbox identifier (`--id`).
+    pub id: u64,
+    /// Optional resource name (`--name`, e.g., snapshot or export name).
+    pub name: Option<String>,
+    /// Optional secondary sandbox identifier (`--other`, e.g., fork target).
+    pub other: Option<u64>,
+}
+
+/// Runs the `aos-sbx-rootfs` CLI helper.
+///
+/// # Errors
+/// Returns `(exit_code, message)` where exit code `2` indicates a malformed job
+/// and `1` indicates a runtime failure.
+pub fn run_rootfs_helper(args: &[String]) -> Result<(), (i32, String)> {
+    let parsed = parse_helper_args(args)?;
+    let job = read_stdin_json()?;
+
+    match parsed.verb.as_str() {
+        "create" => cmd_create(parsed.id, &job),
+        "destroy" => cmd_destroy(parsed.id, &job),
+        "up" => cmd_up(parsed.id, &job),
+        "down" => cmd_down(parsed.id),
+        "snapshot" => {
+            let snap = parsed
+                .name
+                .ok_or_else(|| (2, "missing --name".to_string()))?;
+            cmd_snapshot(parsed.id, &snap, &job)
+        }
+        "restore" => {
+            let snap = parsed
+                .name
+                .ok_or_else(|| (2, "missing --name".to_string()))?;
+            cmd_restore(parsed.id, &snap)
+        }
+        "snapshot-delete" => {
+            let snap = parsed
+                .name
+                .ok_or_else(|| (2, "missing --name".to_string()))?;
+            cmd_snapshot_delete(parsed.id, &snap)
+        }
+        "fork" => {
+            let child = parsed
+                .other
+                .ok_or_else(|| (2, "missing --other".to_string()))?;
+            cmd_fork(parsed.id, child, &job)
+        }
+        "cache-clear" => cmd_cache_clear(parsed.id),
+        unknown => Err((2, format!("unknown verb `{unknown}`"))),
+    }
+}
+
+fn cmd_create(id: u64, job: &Value) -> Result<(), (i32, String)> {
+    let project = job
+        .get("project")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| (2, "missing job.project".to_string()))?;
+    let quota = job
+        .get("quota")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| (2, "missing job.quota".to_string()))?;
+
+    let sbx_dir = PathBuf::from(sandbox_dir(id));
+    fs::create_dir_all(&sbx_dir).map_err(|e| (1, format!("create sandbox dir: {e}")))?;
+    fs::set_permissions(&sbx_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| (1, format!("chmod sandbox dir: {e}")))?;
+
+    // Set XFS project ID + inherit BEFORE creating subdirectories so every
+    // child directory inherits the project ID automatically.
+    set_project_inherit(&sbx_dir, project)
+        .map_err(|e| (1, format!("set XFS project ID {project}: {e}")))?;
+    set_project_quota(Path::new(STATE_ROOT), project, quota)
+        .map_err(|e| (1, format!("set XFS project quota {quota}: {e}")))?;
+
+    for item in [Item::Upper, Item::OverlayWork, Item::Work, Item::GcRoots] {
+        fs::create_dir_all(item.path(id)).map_err(|e| (1, format!("create dir: {e}")))?;
+    }
+    fs::create_dir_all(sbx_dir.join("snapshots"))
+        .map_err(|e| (1, format!("create snapshots: {e}")))?;
+    fs::create_dir_all(sbx_dir.join("exports")).map_err(|e| (1, format!("create exports: {e}")))?;
+    fs::create_dir_all(sbx_dir.join("caches")).map_err(|e| (1, format!("create caches: {e}")))?;
+
+    Ok(())
+}
+
+fn cmd_destroy(id: u64, job: &Value) -> Result<(), (i32, String)> {
+    let sbx_dir = PathBuf::from(sandbox_dir(id));
+    if sbx_dir.exists() {
+        // Exports are chmod 0555/0444; make owner-writable before removal.
+        make_tree_removable(&sbx_dir);
+        fs::remove_dir_all(&sbx_dir).map_err(|e| (1, format!("remove sandbox dir: {e}")))?;
+    }
+
+    if let Some(project) = job
+        .get("project")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    {
+        let _ = set_project_quota(Path::new(STATE_ROOT), project, 0);
+    }
+
+    Ok(())
+}
+
+fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
+    let slot = job
+        .get("slot")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| (2, "missing job.slot".to_string()))?;
+    let uid_base = job
+        .get("uidBase")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| (2, "missing job.uidBase".to_string()))?;
+    let base = job
+        .get("base")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (2, "missing job.base".to_string()))?;
+    let user = job.get("user").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let group = job.get("group").and_then(Value::as_u64).unwrap_or(0) as u32;
+
+    let rdir = PathBuf::from(run_dir(id));
+    let root_dir = PathBuf::from(Runtime::Root.path(id));
+    let store_dir = PathBuf::from(Runtime::Store.path(id));
+    let mnt_dir = PathBuf::from(Runtime::Mnt.path(id));
+    if is_mountpoint(&root_dir) {
+        // Only treat `up` as already complete when `/work` and both shared staging
+        // directories are also mounted; otherwise clean up partial crash residue first.
+        if is_mountpoint(&root_dir.join("work"))
+            && is_mountpoint(&store_dir)
+            && is_mountpoint(&mnt_dir)
+        {
+            return Ok(());
+        }
+        unmount_all_under(&rdir);
+    }
+
+    let lower_raw = rdir.join("lower-raw");
+    let lower_mapped = rdir.join("lower");
+    let rw_mapped = rdir.join("rw");
+
+    for dir in [
+        &rdir,
+        &lower_raw,
+        &lower_mapped,
+        &rw_mapped,
+        &root_dir,
+        &store_dir,
+        &mnt_dir,
+    ] {
+        fs::create_dir_all(dir).map_err(|e| (1, format!("mkdir {}: {e}", dir.display())))?;
+    }
+    let _ = fs::set_permissions(&rdir, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&mnt_dir, fs::Permissions::from_mode(0o755));
+
+    // Pre-create the empty mountpoint for `policy.init` inside the closure-mode
+    // `/nix/store` staging directory so `systemd-nspawn` can bind-mount `init`
+    // after mounting `store` read-only at `/nix/store`.
+    if let Some(init_path) = job.get("init").and_then(Value::as_str)
+        && let Some(init_name) = Path::new(init_path).file_name()
+    {
+        let mp = store_dir.join(init_name);
+        if !mp.exists() {
+            fs::write(&mp, b"").map_err(|e| (1, format!("touch store init mountpoint: {e}")))?;
+            let _ = fs::set_permissions(&mp, fs::Permissions::from_mode(0o444));
+        }
+    }
+
+    // Create the slot's userns FD for ID-mapped mounts (`0..65536 -> uid_first`).
+    let uid_first = host_uid(uid_base, slot, 0);
+    let userns_fd = create_idmap_userns(uid_first, UID_SPAN)
+        .map_err(|e| (1, format!("create idmap userns: {e}")))?;
+
+    // 1. Mount base image (EROFS image file or read-only directory store path).
+    let base_path = Path::new(base);
+    if base_path.is_file() {
+        run_mount_cmd(&[
+            "-t",
+            "erofs",
+            "-o",
+            "ro,loop",
+            base,
+            &lower_raw.to_string_lossy(),
+        ])?;
+    } else if base_path.is_dir() {
+        run_mount_cmd(&["--bind", base, &lower_raw.to_string_lossy()])?;
+        run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
+    } else {
+        return Err((1, format!("base image `{base}` not found")));
+    }
+
+    mount_idmapped_bind(
+        &lower_raw,
+        &lower_mapped,
+        Some(userns_fd.as_fd()),
+        true,
+        false,
+        false,
+        false,
+    )
+    .map_err(|e| (1, format!("idmap lower: {e}")))?;
+
+    // 2. ID-map sandbox persistent dir onto `rw_mapped` so upper/work/caches share one mount.
+    let sbx_dir = PathBuf::from(sandbox_dir(id));
+    fs::create_dir_all(Item::Upper.path(id)).map_err(|e| (1, format!("mkdir upper: {e}")))?;
+    fs::create_dir_all(Item::OverlayWork.path(id))
+        .map_err(|e| (1, format!("mkdir overlay-work: {e}")))?;
+    fs::create_dir_all(Item::Work.path(id)).map_err(|e| (1, format!("mkdir work: {e}")))?;
+    let _ = lchown_path(Path::new(&Item::Work.path(id)), user, group);
+
+    mount_idmapped_bind(
+        &sbx_dir,
+        &rw_mapped,
+        Some(userns_fd.as_fd()),
+        false,
+        false,
+        false,
+        false,
+    )
+    .map_err(|e| (1, format!("idmap rw layer: {e}")))?;
+
+    // 3. Mount overlayfs root at `runDir/root` with `fsuid/fsgid = uid_first`
+    //    so overlayfs's `creator_cred` and workdir creation map cleanly through
+    //    the slot's ID-mapped upper/work layer (`uid_first -> on-disk 0`).
+    let overlay_opts = format!(
+        "lowerdir={},upperdir={},workdir={},index=off,metacopy=off,redirect_dir=off",
+        lower_mapped.display(),
+        rw_mapped.join("upper").display(),
+        rw_mapped.join("overlay-work").display(),
+    );
+    mount_overlay_idmapped(uid_first, &overlay_opts, &root_dir)?;
+
+    // Ensure standard mountpoints exist inside the container root (owned by container 0:0).
+    with_idmap_fsuid(uid_first, || {
+        for sub in [
+            "work",
+            "mnt",
+            "nix/store",
+            "nix/var/nix/daemon-socket",
+            "run/host/sockets",
+            "etc",
+        ] {
+            let p = root_dir.join(sub);
+            if !p.exists() {
+                fs::create_dir_all(&p)
+                    .map_err(|e| io::Error::other(format!("mkdir root/{sub}: {e}")))?;
+            }
+        }
+        let resolv_target = root_dir.join("etc/resolv.conf");
+        if !resolv_target.exists() {
+            let _ = fs::write(&resolv_target, b"");
+        }
+        let nix_sock_target = root_dir.join("nix/var/nix/daemon-socket/socket");
+        if !nix_sock_target.exists() {
+            let _ = fs::write(&nix_sock_target, b"");
+        }
+        Ok(())
+    })
+    .map_err(|e| (1, e.to_string()))?;
+
+    // 4. Mount workspace at `/work` through the same ID-mapping.
+    mount_idmapped_bind(
+        Path::new(&Item::Work.path(id)),
+        &root_dir.join("work"),
+        Some(userns_fd.as_fd()),
+        false,
+        true,
+        false,
+        false,
+    )
+    .map_err(|e| (1, format!("mount workspace: {e}")))?;
+
+    // 5. Mount private build caches.
+    if let Some(caches) = job.get("caches").and_then(Value::as_array) {
+        for (index, cache) in caches.iter().enumerate() {
+            let rel_path = cache
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| (2, format!("cache {index} missing path")))?;
+            let cache_base = PathBuf::from(Item::Cache(index).path(id));
+            let cache_data = cache_base.join("data");
+            let cache_work = cache_base.join("overlay-work");
+            fs::create_dir_all(&cache_data).map_err(|e| (1, format!("mkdir cache data: {e}")))?;
+            fs::create_dir_all(&cache_work).map_err(|e| (1, format!("mkdir cache work: {e}")))?;
+            let _ = lchown_path(&cache_data, user, group);
+
+            let target = root_dir.join(rel_path.trim_start_matches('/'));
+            with_idmap_fsuid(uid_first, || fs::create_dir_all(&target))
+                .map_err(|e| (1, format!("mkdir cache target: {e}")))?;
+
+            if let Some(seed_fd_num) = cache
+                .get("seedFd")
+                .and_then(Value::as_u64)
+                .and_then(|v| RawFd::try_from(v).ok())
+            {
+                let seed_mapped = rdir.join(format!("cache-seed-{index}"));
+                fs::create_dir_all(&seed_mapped)
+                    .map_err(|e| (1, format!("mkdir cache seed mount: {e}")))?;
+                // SAFETY: `aos-sandboxd` opened the seed directory as the sandbox owner
+                // using `openat2(RESOLVE_BENEATH)` and inherited it onto `seed_fd_num`.
+                let seed_fd = unsafe { BorrowedFd::borrow_raw(seed_fd_num) };
+                mount_idmapped_bind_fd(
+                    seed_fd,
+                    &seed_mapped,
+                    Some(userns_fd.as_fd()),
+                    true,
+                    true,
+                    false,
+                    false,
+                )
+                .map_err(|e| (1, format!("idmap cache seed fd: {e}")))?;
+
+                let opts = format!(
+                    "lowerdir={},upperdir={},workdir={},index=off,metacopy=off,redirect_dir=off",
+                    seed_mapped.display(),
+                    rw_mapped.join(format!("caches/{index}/data")).display(),
+                    rw_mapped
+                        .join(format!("caches/{index}/overlay-work"))
+                        .display(),
+                );
+                mount_overlay_idmapped(uid_first, &opts, &target)?;
+            } else if let Some(seed_path) = cache.get("seed").and_then(Value::as_str) {
+                let seed_mapped = rdir.join(format!("cache-seed-{index}"));
+                fs::create_dir_all(&seed_mapped)
+                    .map_err(|e| (1, format!("mkdir cache seed mount: {e}")))?;
+                mount_idmapped_bind(
+                    Path::new(seed_path),
+                    &seed_mapped,
+                    Some(userns_fd.as_fd()),
+                    true,
+                    true,
+                    false,
+                    false,
+                )
+                .map_err(|e| (1, format!("idmap cache seed: {e}")))?;
+
+                let opts = format!(
+                    "lowerdir={},upperdir={},workdir={},index=off,metacopy=off,redirect_dir=off",
+                    seed_mapped.display(),
+                    rw_mapped.join(format!("caches/{index}/data")).display(),
+                    rw_mapped
+                        .join(format!("caches/{index}/overlay-work"))
+                        .display(),
+                );
+                mount_overlay_idmapped(uid_first, &opts, &target)?;
+            } else {
+                mount_idmapped_bind(
+                    &cache_data,
+                    &target,
+                    Some(userns_fd.as_fd()),
+                    false,
+                    true,
+                    false,
+                    false,
+                )
+                .map_err(|e| (1, format!("mount cache {index}: {e}")))?;
+            }
+        }
+    }
+
+    // 6. Make `store` and `mnt` staging directories shared mounts in their own
+    //    dedicated peer groups (`--make-private` detaches from `/run`'s shared group
+    //    before `--make-shared` creates a fresh group for this sandbox alone).
+    for staging in [&store_dir, &mnt_dir] {
+        let s = staging.to_string_lossy();
+        run_mount_cmd(&["--bind", &s, &s])?;
+        run_mount_cmd(&["--make-private", &s])?;
+        run_mount_cmd(&["--make-shared", &s])?;
+    }
+
+    Ok(())
+}
+
+fn cmd_down(id: u64) -> Result<(), (i32, String)> {
+    let rdir = PathBuf::from(run_dir(id));
+    if !rdir.exists() {
+        return Ok(());
+    }
+
+    unmount_all_under(&rdir);
+    let _ = fs::remove_dir_all(&rdir);
+    Ok(())
+}
+
+fn cmd_snapshot(id: u64, name: &str, job: &Value) -> Result<(), (i32, String)> {
+    let snaps_dir = PathBuf::from(sandbox_dir(id)).join("snapshots");
+    fs::create_dir_all(&snaps_dir).map_err(|e| (1, format!("mkdir snapshots: {e}")))?;
+    cleanup_dot_tmp(&snaps_dir);
+
+    let final_dir = snaps_dir.join(name);
+    if final_dir.exists() {
+        return Err((1, format!("snapshot `{name}` already exists")));
+    }
+
+    let tmp_dir = snaps_dir.join(format!(".{name}.tmp"));
+    fs::create_dir_all(&tmp_dir).map_err(|e| (1, format!("mkdir tmp snapshot: {e}")))?;
+
+    reflink_copy_tree(Path::new(&Item::Upper.path(id)), &tmp_dir.join("upper"))
+        .map_err(|e| (1, format!("reflink upper: {e}")))?;
+    reflink_copy_tree(Path::new(&Item::Work.path(id)), &tmp_dir.join("work"))
+        .map_err(|e| (1, format!("reflink work: {e}")))?;
+
+    let roots: Vec<String> = job
+        .get("roots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let roots_bytes =
+        serde_json::to_vec_pretty(&roots).map_err(|e| (1, format!("encode roots.json: {e}")))?;
+    atomic_write_file(&tmp_dir.join("roots.json"), &roots_bytes, 0o600)
+        .map_err(|e| (1, format!("write roots.json: {e}")))?;
+
+    let gcroots_dir = tmp_dir.join("gcroots");
+    fs::create_dir_all(&gcroots_dir).map_err(|e| (1, format!("mkdir snapshot gcroots: {e}")))?;
+    for (idx, root) in roots.iter().enumerate() {
+        let link_path = gcroots_dir.join(format!("root-{idx}"));
+        match Command::new("nix-store")
+            .args([
+                "--add-root",
+                &link_path.to_string_lossy(),
+                "--indirect",
+                "-r",
+                root,
+            ])
+            .status()
+        {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                return Err((
+                    1,
+                    format!(
+                        "nix-store --add-root failed for `{root}` with status {status}"
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                std::os::unix::fs::symlink(root, &link_path)
+                    .map_err(|e| (1, format!("symlink snapshot gcroot: {e}")))?;
+            }
+            Err(err) => {
+                return Err((1, format!("run nix-store --add-root: {err}")));
+            }
+        }
+    }
+
+    fs::rename(&tmp_dir, &final_dir).map_err(|e| (1, format!("commit snapshot: {e}")))?;
+    Ok(())
+}
+
+fn cmd_restore(id: u64, name: &str) -> Result<(), (i32, String)> {
+    let snap_dir = PathBuf::from(Item::Snapshot(name).path(id));
+    if !snap_dir.is_dir() {
+        return Err((1, format!("snapshot `{name}` not found")));
+    }
+
+    let sbx_dir = PathBuf::from(sandbox_dir(id));
+    let upper_tmp = sbx_dir.join(".upper.restore.tmp");
+    let work_tmp = sbx_dir.join(".work.restore.tmp");
+    let _ = fs::remove_dir_all(&upper_tmp);
+    let _ = fs::remove_dir_all(&work_tmp);
+
+    reflink_copy_tree(&snap_dir.join("upper"), &upper_tmp)
+        .map_err(|e| (1, format!("restore upper: {e}")))?;
+    reflink_copy_tree(&snap_dir.join("work"), &work_tmp)
+        .map_err(|e| (1, format!("restore work: {e}")))?;
+
+    let upper_old = sbx_dir.join(".upper.old");
+    let work_old = sbx_dir.join(".work.old");
+    let _ = fs::remove_dir_all(&upper_old);
+    let _ = fs::remove_dir_all(&work_old);
+
+    let upper_path = PathBuf::from(Item::Upper.path(id));
+    let work_path = PathBuf::from(Item::Work.path(id));
+    if upper_path.exists() {
+        fs::rename(&upper_path, &upper_old).map_err(|e| (1, format!("rotate upper: {e}")))?;
+    }
+    fs::rename(&upper_tmp, &upper_path).map_err(|e| (1, format!("swap upper: {e}")))?;
+    let _ = fs::remove_dir_all(&upper_old);
+
+    if work_path.exists() {
+        fs::rename(&work_path, &work_old).map_err(|e| (1, format!("rotate work: {e}")))?;
+    }
+    fs::rename(&work_tmp, &work_path).map_err(|e| (1, format!("swap work: {e}")))?;
+    let _ = fs::remove_dir_all(&work_old);
+
+    // Clear overlay-work and private cache data on restore.
+    let ow = PathBuf::from(Item::OverlayWork.path(id));
+    let _ = fs::remove_dir_all(&ow);
+    let _ = fs::create_dir_all(&ow);
+    cmd_cache_clear(id)?;
+    Ok(())
+}
+
+fn cmd_snapshot_delete(id: u64, name: &str) -> Result<(), (i32, String)> {
+    let snap_dir = PathBuf::from(Item::Snapshot(name).path(id));
+    if snap_dir.exists() {
+        fs::remove_dir_all(&snap_dir).map_err(|e| (1, format!("delete snapshot: {e}")))?;
+    }
+    Ok(())
+}
+
+fn cmd_fork(parent: u64, child: u64, job: &Value) -> Result<(), (i32, String)> {
+    cmd_create(child, job)?;
+    reflink_copy_tree(
+        Path::new(&Item::Upper.path(parent)),
+        Path::new(&Item::Upper.path(child)),
+    )
+    .map_err(|e| (1, format!("fork upper: {e}")))?;
+    reflink_copy_tree(
+        Path::new(&Item::Work.path(parent)),
+        Path::new(&Item::Work.path(child)),
+    )
+    .map_err(|e| (1, format!("fork work: {e}")))?;
+    Ok(())
+}
+
+fn cmd_cache_clear(id: u64) -> Result<(), (i32, String)> {
+    let caches_dir = PathBuf::from(sandbox_dir(id)).join("caches");
+    if !caches_dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&caches_dir).map_err(|e| (1, format!("read caches: {e}")))? {
+        let entry = entry.map_err(|e| (1, format!("cache entry: {e}")))?;
+        let data = entry.path().join("data");
+        if data.exists() {
+            let _ = fs::remove_dir_all(&data);
+            let _ = fs::create_dir_all(&data);
+        }
+        let ow = entry.path().join("overlay-work");
+        if ow.exists() {
+            let _ = fs::remove_dir_all(&ow);
+            let _ = fs::create_dir_all(&ow);
+        }
+    }
+    Ok(())
+}
+
+fn unmount_all_under(root: &Path) {
+    let prefix = root.to_string_lossy().into_owned();
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return;
+    };
+    let mut targets: Vec<String> = mountinfo
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split(' ').collect();
+            let mp = *parts.get(4)?;
+            if mp == prefix || mp.starts_with(&format!("{prefix}/")) {
+                Some(mp.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    // Unmount deepest paths first.
+    targets.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    for mp in targets {
+        if let Ok(c_mp) = CString::new(mp.as_bytes()) {
+            // SAFETY: Unmounting target under sandbox runtime directory.
+            let rc = unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH) };
+            if rc != 0 {
+                let _ = Command::new("umount").args(["-l", &mp]).status();
+            }
+        }
+    }
+}
+
+fn is_mountpoint(path: &Path) -> bool {
+    let target = path.to_string_lossy();
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    mountinfo.lines().any(|line| {
+        line.split(' ')
+            .nth(4)
+            .is_some_and(|mp| mp == target.as_ref())
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CapUserHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapUserData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+/// Runs `f` with `fsuid/fsgid = uid_first` while preserving full effective capabilities.
+///
+/// Overlayfs over ID-mapped upper/work layers requires the mounter's `fsuid`/`fsgid`
+/// to map inside the mount's user namespace (`uid_first -> on-disk 0`). Transitioning
+/// `fsuid` from 0 clears filesystem capabilities from the effective set, so we
+/// re-enable `permitted -> effective` via `capset(2)` before invoking `f`, then
+/// restore `0:0` and the original effective capabilities before returning.
+fn with_idmap_fsuid<T>(uid_first: u64, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let uid = u32::try_from(uid_first)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "uid_first out of u32 range"))?;
+    let mut hdr = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut orig_caps = [CapUserData::default(); 2];
+    // SAFETY: Standard Linux `capget(2)` with version 3 and 2-element data array.
+    if unsafe { libc::syscall(libc::SYS_capget, &raw mut hdr, orig_caps.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut full_caps = orig_caps;
+    for entry in &mut full_caps {
+        entry.effective = entry.permitted;
+    }
+
+    // SAFETY: Setting process fsuid/fsgid and re-raising permitted capabilities to effective.
+    unsafe {
+        libc::setfsgid(uid);
+        libc::setfsuid(uid);
+        let _ = libc::syscall(libc::SYS_capset, &raw mut hdr, full_caps.as_ptr());
+    }
+
+    let res = f();
+
+    // SAFETY: Restoring root fsuid/fsgid and original capability masks.
+    unsafe {
+        libc::setfsuid(0);
+        libc::setfsgid(0);
+        let _ = libc::syscall(libc::SYS_capset, &raw mut hdr, orig_caps.as_ptr());
+    }
+    res
+}
+
+fn mount_overlay_idmapped(uid_first: u64, opts: &str, target: &Path) -> Result<(), (i32, String)> {
+    with_idmap_fsuid(uid_first, || {
+        let c_src = CString::new("overlay").map_err(|_| io::Error::other("bad overlay src"))?;
+        let c_fstype =
+            CString::new("overlay").map_err(|_| io::Error::other("bad overlay fstype"))?;
+        let c_tgt = CString::new(target.to_string_lossy().as_bytes())
+            .map_err(|_| io::Error::other("bad overlay target"))?;
+        let c_opts = CString::new(opts).map_err(|_| io::Error::other("bad overlay opts"))?;
+        // SAFETY: Valid NUL-terminated C strings passed to `mount(2)`.
+        let rc = unsafe {
+            libc::mount(
+                c_src.as_ptr(),
+                c_tgt.as_ptr(),
+                c_fstype.as_ptr(),
+                0,
+                c_opts.as_ptr().cast(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
+    .map_err(|e| (1, format!("mount overlay on {}: {e}", target.display())))
+}
+
+fn run_mount_cmd(args: &[&str]) -> Result<(), (i32, String)> {
+    let output = Command::new("mount")
+        .args(args)
+        .output()
+        .map_err(|e| (1, format!("exec mount: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err((1, format!("mount {} failed: {stderr}", args.join(" "))));
+    }
+    Ok(())
+}
+
+fn cleanup_dot_tmp(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+fn make_tree_removable(dir: &Path) {
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p)
+            && meta.file_type().is_dir()
+        {
+            make_tree_removable(&p);
+        }
+    }
+}
+
+/// Parses standard helper CLI arguments: `VERB --id=ID [--name=NAME] [--other=ID]`.
+///
+/// # Errors
+/// Returns `(2, message)` if required arguments are missing or invalid.
+pub fn parse_helper_args(args: &[String]) -> Result<HelperArgs, (i32, String)> {
+    let Some(verb) = args.first() else {
+        return Err((2, "missing helper verb".to_string()));
+    };
+    let mut id: Option<u64> = None;
+    let mut name: Option<String> = None;
+    let mut other: Option<u64> = None;
+
+    for arg in &args[1..] {
+        if let Some(val) = arg.strip_prefix("--id=") {
+            id = Some(
+                val.parse::<u64>()
+                    .map_err(|_| (2, format!("invalid --id={val}")))?,
+            );
+        } else if let Some(val) = arg.strip_prefix("--name=") {
+            name = Some(val.to_string());
+        } else if let Some(val) = arg.strip_prefix("--other=") {
+            other = Some(
+                val.parse::<u64>()
+                    .map_err(|_| (2, format!("invalid --other={val}")))?,
+            );
+        } else {
+            return Err((2, format!("unknown helper flag `{arg}`")));
+        }
+    }
+
+    let id = id.ok_or_else(|| (2, "missing --id".to_string()))?;
+    Ok(HelperArgs {
+        verb: verb.clone(),
+        id,
+        name,
+        other,
+    })
+}
+
+/// Reads and parses a JSON job object from stdin (empty stdin yields `{}`).
+///
+/// # Errors
+/// Returns `(2, message)` on invalid JSON.
+pub fn read_stdin_json() -> Result<Value, (i32, String)> {
+    let mut raw = String::new();
+    io::stdin()
+        .read_to_string(&mut raw)
+        .map_err(|e| (2, format!("read stdin job: {e}")))?;
+    if raw.trim().is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    serde_json::from_str(&raw).map_err(|e| (2, format!("parse stdin job: {e}")))
+}

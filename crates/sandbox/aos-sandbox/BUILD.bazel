@@ -1,0 +1,56 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-sandbox",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "CLI, host daemon, confined PID 1, and privileged helpers for AOS local sandboxes",
+)
+
+LIB_DEPS = [
+    "//crates/sandbox/aos-sandbox-core:aos_sandbox_core",
+    "@aos_crates//:base64",
+    "@aos_crates//:libc",
+    "@aos_crates//:rustix",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:thiserror",
+    "@aos_crates//:tokio",
+    "@aos_crates//:zbus",
+]
+
+rust_library(
+    name = "aos_sandbox",
+    crate_name = "aos_sandbox",
+    srcs = glob(["src/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = LIB_DEPS,
+)
+
+[
+    rust_binary(
+        name = bin_name.replace("_", "-"),
+        srcs = ["src/bin/%s.rs" % bin_name],
+        crate_name = bin_name,
+        package = PACKAGE,
+        deps = [":aos_sandbox"] + LIB_DEPS,
+    )
+    for bin_name in [
+        "aos_sandbox",
+        "aos_sandboxd",
+        "aos_sbx_init",
+        "aos_sbx_rootfs",
+        "aos_sbx_exec",
+    ]
+]
+
+rust_test(
+    name = "aos_sandbox_test",
+    crate = ":aos_sandbox",
+)
