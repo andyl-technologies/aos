@@ -1,0 +1,125 @@
+load("@aos_runtime_tools//:tools.bzl", "NIX_STORE", "TEST_TOOLS_PATH")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-image-rollout",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "A/B system image rollout, boot configuration adoption, and rollout handlers",
+)
+
+COMMON_DEPS = [
+    "//crates/activation/aos-activation:aos_activation",
+    "//crates/artifacts/aos-nar:aos_nar",
+    "//crates/boot/aos-platform-metadata:aos_platform_metadata",
+    "//crates/boot/aos-storage-layout:aos_storage_layout",
+    "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-fs:aos_fs",
+    "//crates/modules/aos-module-format:aos_module_format",
+    "//crates/nix/aos-nix:aos_nix",
+    "//crates/packages/aos-deployment:aos_deployment",
+    "//crates/packages/aos-deployment-format:aos_deployment_format",
+    "//crates/packages/aos-package-attestation:aos_package_attestation",
+    "//crates/packages/aos-package-manager:aos_package_manager",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:base64",
+    "@aos_crates//:clap",
+    "@aos_crates//:hex",
+    "@aos_crates//:libc",
+    "@aos_crates//:rustix",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:tempfile",
+    "@aos_crates//:tokio",
+]
+
+rust_library(
+    name = "aos_image_rollout",
+    crate_name = "aos_image_rollout",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = COMMON_DEPS + [
+        "//crates/registry/aos-registry-client:aos_registry_client",
+    ],
+)
+
+rust_binary(
+    name = "aos-image-rollout-boot",
+    srcs = ["src/bin/aos-image-rollout-boot.rs"],
+    crate_root = "src/bin/aos-image-rollout-boot.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_image_rollout",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_binary(
+    name = "aos-image-rollout-observer",
+    srcs = ["src/bin/aos-image-rollout-observer.rs"],
+    crate_root = "src/bin/aos-image-rollout-observer.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_image_rollout",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_binary(
+    name = "aos-image-rollout-provider",
+    srcs = ["src/bin/aos-image-rollout-provider.rs"],
+    crate_root = "src/bin/aos-image-rollout-provider.rs",
+    package = PACKAGE,
+    deps = [
+        ":aos_image_rollout",
+        "@aos_crates//:anyhow",
+    ],
+)
+
+rust_test(
+    name = "aos_image_rollout_test",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    env = {
+        "AOS_NIX_STORE": NIX_STORE,
+        "PATH": TEST_TOOLS_PATH,
+    },
+    tags = ["aos-license:apache-host"],
+    deps = COMMON_DEPS + [
+        "//crates/registry/aos-registry-client:aos_registry_client_test_support",
+    ],
+)
+
+aos_package(
+    name = "boot_configuration_test_driver_package",
+    testonly = True,
+    artifacts = {
+        ":aos_image_rollout_test": "bin/aos_image_rollout-test",
+        "//crates/packages/aos-package-manager:aos_package_manager_test": "bin/aos_package_manager-test",
+    },
+    executables = [
+        "bin/aos_image_rollout-test",
+        "bin/aos_package_manager-test",
+    ],
+    license_domain = "apache-host",
+    license_expression = "Apache-2.0",
+    package_name = "aos-boot-configuration-test-driver",
+    version = "0",
+)

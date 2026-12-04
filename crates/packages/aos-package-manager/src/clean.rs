@@ -152,7 +152,7 @@ fn prune_package_generations(
             .context("system profile has no parent")?
             .join("image");
         if image_profile.join("state.json").is_file() {
-            let images = crate::sysroot::load_image_generation_state_pub(&image_profile)?;
+            let images = crate::sysroot_info::load_image_generation_state_pub(&image_profile)?;
             crate::store::reconcile_image_gc_roots(&image_profile, &images, &retained_inputs)?;
         }
     }

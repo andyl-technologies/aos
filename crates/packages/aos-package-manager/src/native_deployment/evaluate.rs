@@ -20,11 +20,11 @@ use aos_deployment_format::model::Deployment;
 mod validation;
 
 /// Contains declarations derived from original retained envelopes.
-pub(crate) struct RetainedDeclarations {
+pub struct RetainedDeclarations {
     /// Preserves host requirements from packages without module records.
-    pub(crate) os_requirements: Vec<aos_module_docs::runtime::OsRequirement>,
+    pub os_requirements: Vec<aos_module_docs::runtime::OsRequirement>,
     /// Preserves selected release coordinates and original recipe policy.
-    pub(crate) package_releases: Vec<aos_module_docs::runtime::PackageIdentity>,
+    pub package_releases: Vec<aos_module_docs::runtime::PackageIdentity>,
 }
 
 /// Replays one immutable source descriptor without building or applying effects.
@@ -170,7 +170,7 @@ pub(crate) fn validated_declarations(
 /// # Errors
 /// Returns an error for inaccessible or malformed envelope companions, changed
 /// payload identities, or constraints incompatible with the retained host.
-pub(crate) fn retained_declarations(
+pub fn retained_declarations(
     envelopes: &std::collections::BTreeMap<String, PathBuf>,
     release: Option<&aos_module_docs::runtime::OsRelease>,
     nix_store: &Path,

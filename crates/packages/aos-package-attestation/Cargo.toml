@@ -1,0 +1,25 @@
+[package]
+name = "aos-package-attestation"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+aos-core.workspace = true
+aos-fs.workspace = true
+aos-registry-format.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+aos-deployment-format.workspace = true
+tempfile.workspace = true
+
+[lints.clippy]
+disallowed_methods = "allow"
+disallowed_types = "allow"
+expect_used = "deny"
+unwrap_used = "deny"

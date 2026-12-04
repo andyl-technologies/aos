@@ -29,6 +29,7 @@ COMMON_DEPS = [
     "//crates/nix/aos-nix:aos_nix",
     "//crates/packages/aos-deployment:aos_deployment",
     "//crates/packages/aos-deployment-format:aos_deployment_format",
+    "//crates/packages/aos-package-attestation:aos_package_attestation",
     "//crates/registry/aos-registry-format:aos_registry_format",
     "//crates/transfer/aos-transfer:aos_transfer",
     "@aos_crates//:anyhow",
@@ -77,51 +78,6 @@ rust_binary(
         "//crates/packages/aos-deployment-format:aos_deployment_format",
         "@aos_crates//:anyhow",
         "@aos_crates//:serde",
-        "@aos_crates//:serde_json",
-    ],
-)
-
-rust_binary(
-    name = "aos-image-rollout-boot",
-    srcs = ["src/bin/aos-image-rollout-boot.rs"],
-    crate_root = "src/bin/aos-image-rollout-boot.rs",
-    package = PACKAGE,
-    deps = [
-        ":aos_package_manager",
-        "@aos_crates//:anyhow",
-    ],
-)
-
-rust_binary(
-    name = "aos-image-rollout-observer",
-    srcs = ["src/bin/aos-image-rollout-observer.rs"],
-    crate_root = "src/bin/aos-image-rollout-observer.rs",
-    package = PACKAGE,
-    deps = [
-        ":aos_package_manager",
-        "@aos_crates//:anyhow",
-    ],
-)
-
-rust_binary(
-    name = "aos-image-rollout-provider",
-    srcs = ["src/bin/aos-image-rollout-provider.rs"],
-    crate_root = "src/bin/aos-image-rollout-provider.rs",
-    package = PACKAGE,
-    deps = [
-        ":aos_package_manager",
-        "@aos_crates//:anyhow",
-    ],
-)
-
-rust_binary(
-    name = "aos-package-attestation-provider",
-    srcs = ["src/bin/aos-package-attestation-provider.rs"],
-    crate_root = "src/bin/aos-package-attestation-provider.rs",
-    package = PACKAGE,
-    deps = [
-        ":aos_package_manager",
-        "@aos_crates//:anyhow",
         "@aos_crates//:serde_json",
     ],
 )
@@ -200,18 +156,5 @@ aos_package(
     license_domain = "apache-host",
     license_expression = "Apache-2.0",
     package_name = "native-config-evaluation-driver",
-    version = "0",
-)
-
-aos_package(
-    name = "boot_configuration_test_driver_package",
-    testonly = True,
-    artifacts = {
-        ":aos_package_manager_test": "bin/aos_package_manager-test",
-    },
-    executables = ["bin/aos_package_manager-test"],
-    license_domain = "apache-host",
-    license_expression = "Apache-2.0",
-    package_name = "aos-boot-configuration-test-driver",
     version = "0",
 )

@@ -672,16 +672,16 @@ pub enum ImageCommand {
 pub struct ImageTransitionOptions {
     /// Reboot after selecting the image
     #[arg(long, group = "kernel_mode")]
-    pub(crate) reboot: bool,
+    pub reboot: bool,
     /// Drain workloads before rebooting
     #[arg(long)]
-    pub(crate) drain: bool,
+    pub drain: bool,
     /// Reject unsupported kexec transitions
     #[arg(long, group = "kernel_mode", hide = true)]
-    pub(crate) kexec: bool,
+    pub kexec: bool,
     /// Reject unsupported userspace-only transitions
     #[arg(long, group = "kernel_mode", hide = true)]
-    pub(crate) live: bool,
+    pub live: bool,
 }
 
 #[derive(Subcommand)]

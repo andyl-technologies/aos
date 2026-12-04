@@ -59,7 +59,7 @@ struct RootIdentity {
 /// image catalogs in [`TrustedRoots`](crate::native_deployment::TrustedRoots).
 /// Admission rechecks each root's NAR identity and rejects any store root that
 /// no authenticated catalog covers.
-pub(crate) struct VerifiedRegistryRoots {
+pub struct VerifiedRegistryRoots {
     executable: PathBuf,
     identities: BTreeMap<String, RootIdentity>,
     image: crate::native_deployment::TrustedRoots,
@@ -68,7 +68,7 @@ pub(crate) struct VerifiedRegistryRoots {
 
 impl VerifiedRegistryRoots {
     /// Returns the admitted NAR identity and original authority of `root` for a generation record.
-    pub(crate) fn input_identity(
+    pub fn input_identity(
         &mut self,
         root: &str,
     ) -> Result<crate::attestation::native::InputIdentity> {
@@ -96,7 +96,7 @@ impl VerifiedRegistryRoots {
         })
     }
 
-    pub(crate) fn new(executable: PathBuf, receipts: &Path) -> Result<Self> {
+    pub fn new(executable: PathBuf, receipts: &Path) -> Result<Self> {
         ensure!(
             executable.is_absolute(),
             "native store executable must be absolute"

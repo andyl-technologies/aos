@@ -38,17 +38,15 @@ in
           export AOS_BOOT_CONFIGURATION_FIXTURE=${fixture}/fixture.json
           export AOS_BOOT_HANDOFF_FIXTURE=${handoffFixture}/fixture.json
           export PATH=${pkgs.nix}/bin:$PATH
-          for executable in ${driver}/bin/aos_package_manager-*; do
-            "$executable" --exact \
-              boot_configuration::integration::checked_metadata_adoption_recovers_and_preserves_operator_sources \
-              --ignored --nocapture
-            "$executable" --exact \
-              config_eval::provisioning_evaluator::tests::source_built_provisioning_results_match_declared_wire_contracts \
-              --ignored --nocapture
-            "$executable" --exact \
-              boot_configuration::integration::committed_dynamic_receipts_cross_stores_with_exact_authority \
-              --ignored --nocapture
-          done
+          ${driver}/bin/aos_image_rollout-test --exact \
+            boot_configuration::integration::checked_metadata_adoption_recovers_and_preserves_operator_sources \
+            --ignored --nocapture
+          ${driver}/bin/aos_package_manager-test --exact \
+            config_eval::provisioning_evaluator::tests::source_built_provisioning_results_match_declared_wire_contracts \
+            --ignored --nocapture
+          ${driver}/bin/aos_image_rollout-test --exact \
+            boot_configuration::integration::committed_dynamic_receipts_cross_stores_with_exact_authority \
+            --ignored --nocapture
           echo PASS > "$out/result"
         '';
       }

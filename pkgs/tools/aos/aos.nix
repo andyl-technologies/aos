@@ -144,7 +144,7 @@
   # Build both command surfaces in one feature-unified Cargo invocation so
   # their shared dependencies are compiled only once.
   releaseBuildCommands = [
-    "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-cli -p aos-package-manager -p aos-image-finalizer --bins --features aos-cli/release-fleet-fixture"
+    "build --release --frozen --offline -j$NIX_BUILD_CORES -p aos-cli -p aos-package-manager -p aos-image-rollout -p aos-package-attestation -p aos-image-finalizer --bins --features aos-cli/release-fleet-fixture"
   ];
   cargoDeps = aosWorkspaceVendor;
   cargoArtifactContract = {

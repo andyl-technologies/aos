@@ -133,7 +133,7 @@ impl ImageGenerationState {
     /// Returns an error for an unsupported state schema, malformed contract or
     /// provider-schema identities, non-object provider evidence, duplicate
     /// generations, or state references to absent generations.
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.schema != "aos.image-generation-state/v1" {
             bail!("unsupported image generation state schema {}", self.schema);
         }
