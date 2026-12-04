@@ -26,9 +26,8 @@ The following are not end-user control-plane capabilities:
 - starting or configuring the native Hub process or Worker deployment;
 - schema migration, backup restoration, root recovery, or recovery of the
   key that seals secrets at rest;
-- controller reconciliation reports and storage-provider callbacks;
-- direct database inspection or repair; and
-- offline topology-cutover artifact generation and verification.
+- controller reconciliation reports and storage-provider callbacks; and
+- direct database inspection or repair.
 
 The checked capability manifest classifies these exclusions explicitly. A
 missing interface is never treated as an implicit exclusion.
@@ -394,12 +393,9 @@ aliases, dual-write paths, or feature flags; every management mutation is an
 - invitation and device-code activation; and
 - public registry, package, release, channel, image, and byte-delivery pages.
 
-The exact route classes and rejection rules are recorded in the
-[web route ledger](../../../crates/cli/aos-cli/hub-topology-cutover/web-route-ledger-v1.md).
-Repository guards in `crates/cli/aos-cli/tests/hub_topology_cutover.rs` and
-`crates/hub/aos-hub-api/tests/contract_inventory.rs` fail if a management
-handler outside these classes, a direct database mutation, or a management
-POST route appears.
+Repository guards in `crates/hub/aos-hub-api/tests/contract_inventory.rs` fail
+if a management handler outside these classes, a direct database mutation, or a
+management POST route appears.
 
 ## Public browser
 

@@ -232,7 +232,3 @@ This invariant is about the topology model, not about how many API methods
 reach it. `PublishService`, for example, offers a one-request and a resumable
 way to declare the same publication manifest
 ([delivery.md](delivery.md#registry-publication-transaction)).
-
-[topology-cutover.md](topology-cutover.md) specifies the signed evidence
-bundle for moving a deployment onto this model and the in-tree commands that
-generate and verify it.

@@ -176,11 +176,6 @@ pub enum HubCmd {
         #[command(subcommand)]
         command: Box<HubAccessTokenCmd>,
     },
-    /// Generate or verify topology cutover artifacts offline
-    Topology {
-        #[command(subcommand)]
-        command: Box<HubTopologyCmd>,
-    },
     /// View and edit deployment-wide instance settings (needs instance admin)
     Instance {
         #[command(subcommand)]

@@ -193,9 +193,6 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Runtime](hub/runtime.md) covers the shared application core, runtime ports,
   the database backend, the native and Worker runtimes, and the Worker
   outbound boundary.
-- [Topology cutover](hub/topology-cutover.md) covers the signed evidence
-  bundle for moving a deployment onto the topology model and the
-  `aos hub topology cutover` commands that generate and verify it.
 
 ## Release publishing
 

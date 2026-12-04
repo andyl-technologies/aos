@@ -30,7 +30,7 @@ use self::registry::registry;
 use self::route::route;
 use self::signing_key::signing_key;
 use self::surface::surface;
-use crate::cli::{HubCmd, HubTopologyCmd, HubTopologyCutoverCmd};
+use crate::cli::HubCmd;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -118,19 +118,6 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
         }
         HubCmd::AccessToken { command } => access_token(printer, command).await,
         HubCmd::Delivery { command } => delivery_workflow::run(printer, command).await,
-        HubCmd::Topology { command } => match command.as_ref() {
-            HubTopologyCmd::Cutover { command } => match command {
-                HubTopologyCutoverCmd::MaterializeVerifier(args) => {
-                    crate::commands::hub_cutover_verify::run_materialize_verifier(printer, args)
-                }
-                HubTopologyCutoverCmd::Generate(args) => {
-                    crate::commands::hub_cutover_verify::run_generate(printer, args)
-                }
-                HubTopologyCutoverCmd::Verify(args) => {
-                    crate::commands::hub_cutover_verify::run(printer, args)
-                }
-            },
-        },
         HubCmd::Registry { command } => registry(printer, command).await,
         HubCmd::Docs { command } => documentation(printer, command).await,
         HubCmd::Cache { command } => cache(printer, command).await,

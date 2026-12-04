@@ -68,7 +68,6 @@ aos-build-server = { workspace = true }
 aos-nix-cache = { workspace = true }
 aos-build-client = { workspace = true }
 aos-hub-client = { workspace = true }
-aos-hub-cutover = { workspace = true }
 aos-hub-api = { workspace = true }
 aos-nix-docs = { workspace = true }
 aos-module-docs = { workspace = true }

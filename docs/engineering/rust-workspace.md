@@ -148,7 +148,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 84 member packages. Packages inherit the workspace
+The workspace has 83 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -206,7 +206,6 @@ The workspace has 84 member packages. Packages inherit the workspace
 | `aos-hub-api` | [hub/aos-hub-api](../../crates/hub/aos-hub-api/Cargo.toml) | Portable Hub API messages, ProtoJSON codecs, and Connect descriptors |
 | `aos-hub-client` | [hub/aos-hub-client](../../crates/hub/aos-hub-client/Cargo.toml) | Typed Hub Connect-JSON client and OAuth login flows |
 | `aos-hub-console` | [hub/aos-hub-console](../../crates/hub/aos-hub-console/Cargo.toml) | Typed Leptos management application for the Hub control plane |
-| `aos-hub-cutover` | [hub/aos-hub-cutover](../../crates/hub/aos-hub-cutover/Cargo.toml) | Offline generation and verification of authenticated Hub topology-cutover bundles |
 | `aos-hub-db` | [hub/aos-hub-db](../../crates/hub/aos-hub-db/Cargo.toml) | Hub migrations, persistence queries, and portable SQL backend abstractions |
 | `aos-hub-model` | [hub/aos-hub-model](../../crates/hub/aos-hub-model/Cargo.toml) | Portable Hub domain values, credential primitives, and delivery policies |
 | `aos-hub-native` | [hub/aos-hub-native](../../crates/hub/aos-hub-native/Cargo.toml) | The `aos-hub` executable with native HTTP, database, and storage adapters |
