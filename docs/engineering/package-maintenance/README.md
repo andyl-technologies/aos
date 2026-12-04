@@ -6,7 +6,8 @@ isolated worktree, deterministic edits, optional confined repair, quick and
 final gates, and an explicitly published pull request. The operator workflow is
 in [Upgrade packages with `aos maintain`](../../maintainers/package-upgrades.md).
 The [update contract](update-contract.md) describes the package metadata the
-tool reads and edits.
+tool reads and edits, and [package assessment](assessment.md) covers the shared
+deterministic update and vulnerability assessment engine.
 
 ## Model
 

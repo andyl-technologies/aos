@@ -227,6 +227,7 @@ The workspace has 80 member packages. Packages inherit the workspace
 | `aos-registry-client` | [registry/aos-registry-client](../../crates/registry/aos-registry-client/Cargo.toml) | Native registry acquisition, verified catalog reads, trust pins, and provenance verification |
 | `aos-registry-format` | [registry/aos-registry-format](../../crates/registry/aos-registry-format/Cargo.toml) | Portable, I/O-free registry contracts, Git object formats, and signature verification |
 | `aos-registry-web` | [registry/aos-registry-web](../../crates/registry/aos-registry-web/Cargo.toml) | Browser registry navigation and verification of published static surfaces |
+| `aos-assessment` | [release/aos-assessment](../../crates/release/aos-assessment/Cargo.toml) | Pure deterministic package update and vulnerability assessment engine |
 | `aos-image-finalizer` | [release/aos-image-finalizer](../../crates/release/aos-image-finalizer/Cargo.toml) | External final-byte assembly and verification for release images |
 | `aos-package-maintenance` | [release/aos-package-maintenance](../../crates/release/aos-package-maintenance/Cargo.toml) | Pure contracts and policy for local package maintenance |
 | `aos-release-coordinator` | [release/aos-release-coordinator](../../crates/release/aos-release-coordinator/Cargo.toml) | Verified publication preparation, durable release journals, and external signing coordination |
