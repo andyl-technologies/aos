@@ -478,6 +478,7 @@ dependencies = [
  "aos-activation",
  "aos-advisory",
  "aos-artifact-evidence",
+ "aos-assessment",
  "aos-build-client",
  "aos-build-server",
  "aos-cli-ui",

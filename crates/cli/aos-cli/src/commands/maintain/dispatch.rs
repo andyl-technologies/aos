@@ -25,8 +25,8 @@ use super::pr_workflow::{
     handoff_command, observe_pr_command, prepare_pr_command, publish_pr_command,
 };
 use super::{
-    JsonlStream, MAX_SCAN_DIAGNOSTICS, advisory, completion, current_store, diagnostic, discovery,
-    inventory, migrate, resolve_run, run_view_completion, state, tui,
+    JsonlStream, MAX_SCAN_DIAGNOSTICS, advisory, assess, completion, current_store, diagnostic,
+    discovery, inventory, migrate, resolve_run, run_view_completion, state, tui,
 };
 
 /// result, which indicates a controller bug rather than an update outcome.
@@ -282,6 +282,7 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
         Some(MaintainCommand::Advisory(command)) => {
             advisory::run(cli, args, command, printer).await
         }
+        Some(MaintainCommand::Assess(command)) => assess::run(cli, args, command, printer).await,
         Some(MaintainCommand::Migrate(command)) => migrate::run(cli, args, command, printer),
     }
 }
@@ -291,7 +292,6 @@ pub async fn run(cli: &Cli, args: &MaintainArgs, printer: &Printer) -> Result<Co
 /// # Errors
 ///
 /// Returns an error only if the stable interruption result violates the CLI
-
 
 fn status_command(
     args: &MaintainArgs,
@@ -395,7 +395,6 @@ pub(super) fn snapshot_warning_banner(
     }
     Ok(None)
 }
-
 
 fn cached_completion(
     command: &str,
@@ -759,7 +758,6 @@ pub(super) fn scan_diagnostics(warnings: &[String]) -> Vec<Diagnostic> {
     diagnostics
 }
 
-
 pub(super) fn command_name(args: &MaintainArgs) -> &'static str {
     match &args.command {
         None => "home",
@@ -786,6 +784,7 @@ pub(super) fn command_name(args: &MaintainArgs) -> &'static str {
         Some(MaintainCommand::ObservePr(_)) => "observe-pr",
         Some(MaintainCommand::Handoff(_)) => "handoff",
         Some(MaintainCommand::Advisory(command)) => advisory::command_name(command),
+        Some(MaintainCommand::Assess(command)) => assess::command_name(command),
         Some(MaintainCommand::Migrate(_)) => "migrate",
     }
 }
@@ -818,6 +817,7 @@ pub(super) fn activity_label(args: &MaintainArgs) -> Option<&'static str> {
         | MaintainCommand::Handoff(_)
         | MaintainCommand::Migrate(_) => None,
         MaintainCommand::Advisory(command) => advisory::activity_label(command),
+        MaintainCommand::Assess(command) => assess::activity_label(command),
     }
 }
 

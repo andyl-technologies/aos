@@ -68,7 +68,6 @@ pub fn render(
     Ok(())
 }
 
-
 pub(super) fn render_human(result: &MaintainCommandResult, screen_reader: bool, printer: &Printer) {
     let title = if screen_reader {
         "AOS package maintenance"
@@ -554,6 +553,7 @@ fn disposition_name(disposition: CommandDisposition) -> &'static str {
         CommandDisposition::Quarantined => "quarantined",
         CommandDisposition::Stale => "stale",
         CommandDisposition::Interrupted => "interrupted",
+        CommandDisposition::PolicyFailed => "policy-failed",
     }
 }
 
