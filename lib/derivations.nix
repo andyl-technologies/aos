@@ -47,6 +47,7 @@
     constraintsCompatible
     ;
   hardening = import ./hardening.nix;
+  artifactLib = import ./packages/artifacts.nix {};
   packagePlatform = import ./package-platform.nix {
     lists = import ./lists.nix;
     platform = import ./platform.nix;
@@ -167,9 +168,10 @@
   };
 
   # Default fixup phase: strip and shrink-rpath. Runs after install in
-  # every derivation. Defined here (not imported from stdenv/phases.nix)
-  # so lib/ stays self-contained; stdenv/phases.nix has a matching copy
-  # used by the Cargo/Go/Bazel phase templates.
+  # every derivation. Defined here as the single source of truth;
+  # stdenv/phases.nix re-exports these phases for Cargo/Go/Bazel/autotools
+  # phase templates so multi-output stripping and cross-target validation
+  # cannot drift.
   #
   # Key for closure hygiene: `strip --strip-unneeded` on .so files removes
   # DWARF .debug_line tables that embed gcc's include-dir store path, and
@@ -181,8 +183,33 @@
   # would turn harmless `#!/usr/bin/env ...` references into live
   # `/nix/store/<hash>-python3/bin/python3` paths, pulling python/perl/etc.
   # into closures that never needed them.
-  fixupPhaseFor = stripCommand: {
+  fixupPhaseWith = {
+    stripCommand,
+    matchMachoHeaderWithCase ? false,
+  }: let
+    machoHeaderCheck = builtins.concatStringsSep "\n      " (
+      if matchMachoHeaderWithCase
+      then [
+        "case \"$header\" in"
+        "  *\"$expected_cpu\"*) ;;"
+        "  *)"
+        "    echo \"Mach-O architecture mismatch in $f: expected $expected_cpu\" >&2"
+        "    echo \"$header\" >&2"
+        "    exit 1"
+        "    ;;"
+        "esac"
+      ]
+      else [
+        "if ! echo \"$header\" | grep -q \"$expected_cpu\"; then"
+        "  echo \"Mach-O architecture mismatch in $f: expected $expected_cpu\" >&2"
+        "  echo \"$header\" >&2"
+        "  exit 1"
+        "fi"
+      ]
+    );
+  in {
     name = "fixup";
+    _aosStandardFixup = true;
     script = ''
       object_format="''${AOS_OBJECT_FORMAT:-elf}"
 
@@ -249,16 +276,14 @@
               fi
               continue
             fi
-            if ! echo "$header" | grep -q "$expected_cpu"; then
-              echo "Mach-O architecture mismatch in $f: expected $expected_cpu" >&2
-              echo "$header" >&2
-              exit 1
-            fi
+            ${machoHeaderCheck}
           done
         done
       fi
     '';
   };
+
+  fixupPhaseFor = stripCommand: fixupPhaseWith {inherit stripCommand;};
 
   fixupPhase = fixupPhaseFor "strip";
 
@@ -269,19 +294,10 @@
 
   # Preserve the native phase bytes while avoiding grep -q's intentional
   # early pipe close for large Mach-O archives in Darwin cross builds.
-  darwinCrossFixupPhase = let
-    script =
-      builtins.replaceStrings
-      [
-        "      if ! echo \"$header\" | grep -q \"$expected_cpu\"; then\n        echo \"Mach-O architecture mismatch in $f: expected $expected_cpu\" >&2\n        echo \"$header\" >&2\n        exit 1\n      fi"
-      ]
-      [
-        "      case \"$header\" in\n        *\"$expected_cpu\"*) ;;\n        *)\n          echo \"Mach-O architecture mismatch in $f: expected $expected_cpu\" >&2\n          echo \"$header\" >&2\n          exit 1\n          ;;\n      esac"
-      ]
-      fixupPhase.script;
-  in
-    assert script != fixupPhase.script;
-      fixupPhase // {inherit script;};
+  darwinCrossFixupPhase = fixupPhaseWith {
+    stripCommand = "strip";
+    matchMachoHeaderWithCase = true;
+  };
 
   # Scrub phase: rewrite build-time /nix/store/<hash>- references inside
   # the output so the Nix reference scanner doesn't pull build-only
@@ -471,7 +487,7 @@
   getOutput = name: drv:
     if (drv._type or null) == "aos-package-artifact"
     then
-      (import ./packages/artifacts.nix {}).value (builtins.removeAttrs (drv
+      artifactLib.value (builtins.removeAttrs (drv
         // {
           path = drv.outputs.${name} or drv.path;
         }) ["_type" "outPath" "__toString" "meta"])
@@ -1225,7 +1241,15 @@
           else mkDerivation (args // overrideArgs);
 
         # overrideAttrs for modifying the derivation attributes
-        overrideAttrs = f: mkDerivation (args // (f args));
+        overrideAttrs = f:
+          mkDerivation (
+            args
+            // (
+              if builtins.isFunction f
+              then f args
+              else f
+            )
+          );
 
         # passthru attributes (available without building the derivation)
         passthru =
@@ -1419,8 +1443,8 @@
         "-c"
         ''
           set -euo pipefail
-          export PATH="${gitPath}/bin:${coreutilsPath}/bin:$PATH"
-          export GIT_SSL_CAINFO="${caCertificatesPath}/etc/ssl/certs/ca-bundle.crt"
+          export PATH="${gitPath}/bin:${coreutilsPath}/bin"
+          export GIT_SSL_CAINFO="${caCertificatesPath}/etc/ssl/certs/ca-certificates.crt"
 
           ${
             if fetchCommit
@@ -2183,7 +2207,7 @@
         "-c"
         ''
           set -eu
-          export PATH="${toolsPath}:${jdk}/bin:${bazel}/bin:$PATH"
+          export PATH="${toolsPath}:${jdk}/bin:${bazel}/bin"
           export HOME="$TMPDIR/home"
           mkdir -p "$HOME"
           export JAVA_HOME="${jdk}"
@@ -2274,7 +2298,7 @@
           ${removeReposCmds}
 
           # Clear markers
-          find "$bazelOut/external" -name '@*.marker' -exec sh -c 'echo > "$1"' _ {} \;
+          find "$bazelOut/external" -name '@*.marker' -exec "${builderPath}" -c 'echo > "$1"' _ {} \;
 
           # Remove VCS dirs
           find "$bazelOut/external" -type d \( -name .git -o -name .svn -o -name .hg \) \
@@ -2285,14 +2309,16 @@
 
           # Patch symlinks to remove build dir references
           # Replace the source directory path first (more specific), then TMPDIR
-          find "$bazelOut/external" -type l | while read symlink; do
-            new_target="$(readlink "$symlink" | sed -e "s,$SRCDIR,__BAZEL_SRCDIR__,g" -e "s,$TMPDIR,__BAZEL_TMPDIR__,g")"
+          esc_srcdir=$(printf '%s\n' "$SRCDIR" | sed 's/[][\/.^$*|&]/\\&/g')
+          esc_tmpdir=$(printf '%s\n' "$TMPDIR" | sed 's/[][\/.^$*|&]/\\&/g')
+          find "$bazelOut/external" -type l | while IFS= read -r symlink; do
+            new_target="$(readlink "$symlink" | sed -e "s|$esc_srcdir|__BAZEL_SRCDIR__|g" -e "s|$esc_tmpdir|__BAZEL_TMPDIR__|g")"
             rm "$symlink"
             ln -sf "$new_target" "$symlink"
           done
 
           # Strip build location from requirements.bzl
-          find "$bazelOut/external" -name requirements.bzl | while read f; do
+          find "$bazelOut/external" -name requirements.bzl | while IFS= read -r f; do
             sed -i '/# Generated from /d' "$f"
           done
 
@@ -2311,11 +2337,11 @@
               find "$bazelOut/external" -type f -print0 \
                 | xargs -0 -r grep -aFlZ ${scrubMatchArgs} \
                 | xargs -0 -r grep -IlZ . \
-                | xargs -0 -r sh ${scrubTextFiles}
+                | xargs -0 -r "${builderPath}" ${scrubTextFiles}
               find "$bazelOut/external" -type f -print0 \
                 | xargs -0 -r grep -aFlZ ${scrubMatchArgs} \
                 | xargs -0 -r grep -ILZ . \
-                | xargs -0 -r sh ${scrubBinaryFiles}
+                | xargs -0 -r "${builderPath}" ${scrubBinaryFiles}
             ''
             else ""
           }
@@ -2385,6 +2411,10 @@ in {
       defaultConfigurePhase
       defaultBuildPhase
       defaultInstallPhase
+      fixupPhaseFor
+      fixupPhase
+      crossElfFixupPhase
+      darwinCrossFixupPhase
       ;
   };
 }

@@ -164,6 +164,8 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     then throw "Package '${packageName}' sets qualification; declare its smoke test as smokeTest."
     else attrs.smokeTest or null;
 
+  moduleDependencies = import ../lib/packages/module-dependencies.nix;
+
   # The companion document keeps its `aos.package.qualification` schema and
   # `qualificationDocument`/`qualificationArtifact` names, which published
   # packages already carry.
@@ -188,7 +190,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
           }) ((item.value.runtimeDeps or [])
             ++ (item.value.buildDeps or [])
             ++ (item.value.propagatedDeps or [])
-            ++ (map (import ../lib/packages/module-dependencies.nix).seed (item.value.moduleDeps or [])));
+            ++ (map moduleDependencies.seed (item.value.moduleDeps or [])));
       };
       retainOutput = item: knownOutputs: output: let
         selector = {
@@ -241,9 +243,9 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
   packageVersions = import ../lib/packages/version.nix;
   artifactLib = import ../lib/packages/artifacts.nix {};
   runtimeDependencySupport = import ../lib/packages/runtime-dependencies.nix;
+  deploymentLib = import ../lib {system = stdenv.hostPlatform.system;};
+  compatibility = import ../lib/packages/release-compatibility.nix {lib = deploymentLib;};
   nativeArtifactsFor = package: let
-    deploymentLib = import ../lib {system = stdenv.hostPlatform.system;};
-    compatibility = import ../lib/packages/release-compatibility.nix {lib = deploymentLib;};
     packageName = artifactLib.nameFor package;
     deployment = assert compatibility.checkSeeds [package]; artifactLib.envelope package;
     documentation =
@@ -513,8 +515,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       phase:
         if
           builtins.isAttrs phase
-          && (phase.name or null) == "fixup"
-          && (phase.script or null) == phases.fixupPhase.script
+          && (phase._aosStandardFixup or false)
         then crossFixupPhase
         else phase
     ) (args.phases or []);
@@ -1488,102 +1489,83 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     hash = "sha256-TldLqPJKnrGoLaRfT8EmHV/6kWidGl9tGn06uteb1A0=";
   };
 
-  # Auto-discover packages from subdirectories.
-  # Recursively scans for .nix files, skipping default.nix and _-prefixed
-  # files/directories (used for shared resources like _source.nix).
-  discoverPackages = dir: let
-    entries = builtins.readDir dir;
-    names = builtins.attrNames entries;
-
-    # .nix files → packages (skip default.nix and _-prefixed)
-    nixFiles =
-      builtins.filter (
-        name:
-          entries.${name}
-          == "regular"
-          && lib.hasSuffix ".nix" name
-          && name != "default.nix"
-          && builtins.substring 0 1 name != "_"
-      )
-      names;
-
-    # Subdirectories to recurse into (skip _-prefixed)
-    subdirs =
-      builtins.filter (
-        name: entries.${name} == "directory" && builtins.substring 0 1 name != "_"
-      )
-      names;
-
-    filePackages = builtins.listToAttrs (
-      map (name: {
-        name = lib.removeSuffix ".nix" name;
-        # The catalog name comes from the recipe path. Versioned variants may
-        # share a derivation pname but still need distinct contract identities.
-        value = let
-          path = dir + "/${name}";
-          acceptsMkDerivation = (builtins.functionArgs (import path)) ? mkDerivation;
-          # Recipes can build internal derivations. Stamp only the returned
-          # package so those dependencies keep their own contract identities.
-          package = callPackage path {};
-        in
-          if !acceptsMkDerivation
-          then package
-          else if package ? overrideAttrs
-          then package.overrideAttrs {catalogName = lib.removeSuffix ".nix" name;}
-          else throw "discovered package '${name}' cannot receive its catalog identity";
-      })
-      nixFiles
-    );
-
-    subdirPackages =
-      builtins.foldl' (
-        acc: subdir: acc // discoverPackages (dir + "/${subdir}")
-      ) {}
-      subdirs;
-  in
-    filePackages // subdirPackages;
-
-  # Preserve an explicit source-owner association for every auto-discovered
+  # Auto-discover package recipes and their source-owner paths in a single
+  # directory walk. Recursively scans for .nix files, skipping default.nix
+  # and _-prefixed files/directories (used for shared resources like _source.nix).
+  #
+  # Preserves an explicit source-owner association for every auto-discovered
   # package root. This is structural discovery of AOS source, not an upstream
   # name or URL heuristic. Reviewed mkUpstream metadata supersedes this
   # fail-closed manual census entry.
-  discoverPackageOwners = dir: let
-    entries = builtins.readDir dir;
-    names = builtins.attrNames entries;
-    nixFiles =
-      builtins.filter (
-        name:
-          entries.${name}
-          == "regular"
-          && lib.hasSuffix ".nix" name
-          && name != "default.nix"
-          && builtins.substring 0 1 name != "_"
-      )
-      names;
-    subdirs =
-      builtins.filter (
-        name: entries.${name} == "directory" && builtins.substring 0 1 name != "_"
-      )
-      names;
+  discoverPackageEntries = let
     root = (builtins.toString ./.) + "/";
-    fileOwners = builtins.listToAttrs (
-      builtins.map (name: {
-        name = lib.removeSuffix ".nix" name;
-        value = "pkgs/${lib.removePrefix root (builtins.toString (dir + "/${name}"))}";
-      })
-      nixFiles
-    );
-    subdirOwners =
-      builtins.foldl' (
-        acc: subdir: acc // discoverPackageOwners (dir + "/${subdir}")
-      ) {}
-      subdirs;
-  in
-    fileOwners // subdirOwners;
+    walk = dir: let
+      entries = builtins.readDir dir;
+      names = builtins.attrNames entries;
 
-  discoveredPackages = discoverPackages ./.;
+      # .nix files → packages (skip default.nix and _-prefixed)
+      nixFiles =
+        builtins.filter (
+          name:
+            entries.${name}
+            == "regular"
+            && lib.hasSuffix ".nix" name
+            && name != "default.nix"
+            && builtins.substring 0 1 name != "_"
+        )
+        names;
+
+      # Subdirectories to recurse into (skip _-prefixed)
+      subdirs =
+        builtins.filter (
+          name: entries.${name} == "directory" && builtins.substring 0 1 name != "_"
+        )
+        names;
+
+      fileEntries = builtins.listToAttrs (
+        builtins.map (name: let
+          pkgName = lib.removeSuffix ".nix" name;
+          path = dir + "/${name}";
+        in {
+          name = pkgName;
+          value = {
+            name = pkgName;
+            inherit path;
+            owner = "pkgs/${lib.removePrefix root (builtins.toString path)}";
+          };
+        })
+        nixFiles
+      );
+
+      subdirEntries =
+        builtins.foldl' (
+          acc: subdir: acc // walk (dir + "/${subdir}")
+        ) {}
+        subdirs;
+    in
+      fileEntries // subdirEntries;
+  in
+    walk;
+
+  discoveredPackageEntries = discoverPackageEntries ./.;
+
+  discoveredPackages = builtins.mapAttrs (pkgName: entry: let
+    acceptsMkDerivation = (builtins.functionArgs (import entry.path)) ? mkDerivation;
+    # The catalog name comes from the recipe path. Versioned variants may
+    # share a derivation pname but still need distinct contract identities.
+    # Recipes can build internal derivations. Stamp only the returned
+    # package so those dependencies keep their own contract identities.
+    package = callPackage entry.path {};
+  in
+    if !acceptsMkDerivation
+    then package
+    else if package ? overrideAttrs
+    then package.overrideAttrs {catalogName = pkgName;}
+    else throw "discovered package '${pkgName}.nix' cannot receive its catalog identity")
+  discoveredPackageEntries;
+
   discoveredPackageOwners =
-    discoverPackageOwners ./.
+    builtins.mapAttrs (_: entry: entry.owner) discoveredPackageEntries
     // builtins.mapAttrs (_: declaration: "pkgs/${lib.removePrefix ((builtins.toString ./.) + "/") (builtins.toString declaration.recipe)}")
     outputPackageDeclarations;
   outputPackageDeclarations = import ../lib/packages/discover-output-packages.nix {root = ./.;};
