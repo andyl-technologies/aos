@@ -1600,6 +1600,8 @@ pub struct RpcService {
     /// the Worker wires its Cloudflare queue so operators can run the OCI
     /// probe, inventory, and GC jobs without waiting for the cron schedule.
     pub maintenance_jobs: Option<Arc<dyn crate::jobs::Queue>>,
+    /// Runtime outbound provider transport for package assessment scans.
+    pub assessment_provider: Option<Arc<dyn crate::assessment::AssessmentProviderPort>>,
     /// Restricted deployment authority for release and channel evidence.
     pub release_evidence: Option<Arc<dyn crate::release_receipt_signer::ReleaseEvidenceAuthority>>,
     /// Serializes memory-bounded Git pack/index verification within the process or Worker isolate.

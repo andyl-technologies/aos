@@ -9,6 +9,7 @@ description = "Multi-tenant AOS registry management WebUI and read index"
 aos-registry-client = { workspace = true }
 aos-nar.workspace = true
 aos-hub-model = { workspace = true }
+aos-assessment = { workspace = true }
 aos-hub-db = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }

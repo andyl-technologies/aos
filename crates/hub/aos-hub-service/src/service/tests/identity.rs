@@ -465,12 +465,11 @@ async fn human_access_tokens_are_limited_to_the_authenticated_owner() {
         .await;
 
     assert!(matches!(result, Err(RpcError::PermissionDenied(_))));
-    assert!(
-        db.list_tokens_for(Principal::user(owner_id))
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(db
+        .list_tokens_for(Principal::user(owner_id))
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]

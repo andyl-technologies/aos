@@ -95,6 +95,10 @@ pub const SUPPORTED_EVENT_TYPES: &[&str] = &[
     "topology.endpoint.generation_activated",
     "topology.endpoint.reconciled",
     "topology.endpoint.deleted",
+    "assessment.scan.completed",
+    "assessment.scan.failed",
+    "assessment.alert.opened",
+    "assessment.alert.resolved",
 ];
 
 /// Returns whether `event_type` is a member of the closed webhook taxonomy.
@@ -158,6 +162,62 @@ pub enum WebhookEvent {
         /// Unix time the release was observed.
         at: i64,
     },
+    /// A package assessment scan completed for a registry.
+    AssessmentScanCompleted {
+        /// The registry's canonical slug.
+        registry: String,
+        /// Unique scan operation identifier.
+        scan_id: String,
+        /// Canonical SHA-256 digest of the produced assessment.
+        assessment_digest: String,
+        /// Number of subjects with eligible upstream updates.
+        updates: u32,
+        /// Number of unresolved vulnerabilities across assessed subjects.
+        unresolved_vulnerabilities: u32,
+        /// Number of subject profiles with coverage gaps.
+        coverage_gaps: u32,
+        /// Unix time the scan completed.
+        at: i64,
+    },
+    /// A package assessment scan terminated in failure.
+    AssessmentScanFailed {
+        /// The registry's canonical slug.
+        registry: String,
+        /// Unique scan operation identifier.
+        scan_id: String,
+        /// Bounded sanitized error summary.
+        error_summary: String,
+        /// Unix time the scan failed.
+        at: i64,
+    },
+    /// A new package assessment vulnerability or update alert opened.
+    AssessmentAlertOpened {
+        /// The registry's canonical slug.
+        registry: String,
+        /// Stable alert identifier.
+        alert_id: String,
+        /// Affected package subject reference.
+        subject_ref: String,
+        /// Finding identifier (advisory ID or component key).
+        finding_key: String,
+        /// Normalized severity level.
+        severity: String,
+        /// Unix time the alert opened.
+        at: i64,
+    },
+    /// A previously active package assessment alert resolved.
+    AssessmentAlertResolved {
+        /// The registry's canonical slug.
+        registry: String,
+        /// Stable alert identifier.
+        alert_id: String,
+        /// Affected package subject reference.
+        subject_ref: String,
+        /// Finding identifier (advisory ID or component key).
+        finding_key: String,
+        /// Unix time the alert resolved.
+        at: i64,
+    },
 }
 
 impl WebhookEvent {
@@ -171,6 +231,10 @@ impl WebhookEvent {
             WebhookEvent::IndexCompleted { .. } => "index.completed",
             WebhookEvent::ChannelAdvanced { .. } => "channel.advanced",
             WebhookEvent::ReleasePublished { .. } => "release.published",
+            WebhookEvent::AssessmentScanCompleted { .. } => "assessment.scan.completed",
+            WebhookEvent::AssessmentScanFailed { .. } => "assessment.scan.failed",
+            WebhookEvent::AssessmentAlertOpened { .. } => "assessment.alert.opened",
+            WebhookEvent::AssessmentAlertResolved { .. } => "assessment.alert.resolved",
         }
     }
 
@@ -180,7 +244,11 @@ impl WebhookEvent {
         match self {
             WebhookEvent::IndexCompleted { registry, .. }
             | WebhookEvent::ChannelAdvanced { registry, .. }
-            | WebhookEvent::ReleasePublished { registry, .. } => registry,
+            | WebhookEvent::ReleasePublished { registry, .. }
+            | WebhookEvent::AssessmentScanCompleted { registry, .. }
+            | WebhookEvent::AssessmentScanFailed { registry, .. }
+            | WebhookEvent::AssessmentAlertOpened { registry, .. }
+            | WebhookEvent::AssessmentAlertResolved { registry, .. } => registry,
         }
     }
 
@@ -204,6 +272,27 @@ impl WebhookEvent {
                 commit,
                 ..
             } => serde_json::json!([registry, semver, commit]),
+            WebhookEvent::AssessmentScanCompleted {
+                registry,
+                scan_id,
+                assessment_digest,
+                ..
+            } => serde_json::json!([registry, scan_id, assessment_digest]),
+            WebhookEvent::AssessmentScanFailed {
+                registry, scan_id, ..
+            } => serde_json::json!([registry, scan_id, "failed"]),
+            WebhookEvent::AssessmentAlertOpened {
+                registry,
+                alert_id,
+                at,
+                ..
+            } => serde_json::json!([registry, alert_id, "opened", at]),
+            WebhookEvent::AssessmentAlertResolved {
+                registry,
+                alert_id,
+                at,
+                ..
+            } => serde_json::json!([registry, alert_id, "resolved", at]),
         }
     }
 
@@ -259,6 +348,62 @@ impl WebhookEvent {
                 "registry": registry,
                 "semver": semver,
                 "commit": commit,
+                "at": at,
+            }),
+            WebhookEvent::AssessmentScanCompleted {
+                registry,
+                scan_id,
+                assessment_digest,
+                updates,
+                unresolved_vulnerabilities,
+                coverage_gaps,
+                at,
+            } => serde_json::json!({
+                "registry": registry,
+                "scan_id": scan_id,
+                "assessment_digest": assessment_digest,
+                "updates": updates,
+                "unresolved_vulnerabilities": unresolved_vulnerabilities,
+                "coverage_gaps": coverage_gaps,
+                "at": at,
+            }),
+            WebhookEvent::AssessmentScanFailed {
+                registry,
+                scan_id,
+                error_summary,
+                at,
+            } => serde_json::json!({
+                "registry": registry,
+                "scan_id": scan_id,
+                "error_summary": error_summary,
+                "at": at,
+            }),
+            WebhookEvent::AssessmentAlertOpened {
+                registry,
+                alert_id,
+                subject_ref,
+                finding_key,
+                severity,
+                at,
+            } => serde_json::json!({
+                "registry": registry,
+                "alert_id": alert_id,
+                "subject_ref": subject_ref,
+                "finding_key": finding_key,
+                "severity": severity,
+                "at": at,
+            }),
+            WebhookEvent::AssessmentAlertResolved {
+                registry,
+                alert_id,
+                subject_ref,
+                finding_key,
+                at,
+            } => serde_json::json!({
+                "registry": registry,
+                "alert_id": alert_id,
+                "subject_ref": subject_ref,
+                "finding_key": finding_key,
                 "at": at,
             }),
         };
