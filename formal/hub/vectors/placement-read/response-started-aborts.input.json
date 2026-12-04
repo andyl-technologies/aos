@@ -1,0 +1,43 @@
+{
+  "request": {
+    "known": true,
+    "bucket": 7,
+    "head": null,
+    "access": "remote"
+  },
+  "policy": {
+    "kind": "ordered_failover",
+    "members": [
+      1,
+      2
+    ]
+  },
+  "placements": [
+    {
+      "id": 1,
+      "kind": "complete",
+      "read_enabled": true,
+      "state": "ready",
+      "completeness": "complete",
+      "range": null,
+      "presence": "present",
+      "watermark": null
+    },
+    {
+      "id": 2,
+      "kind": "complete",
+      "read_enabled": true,
+      "state": "ready",
+      "completeness": "complete",
+      "range": null,
+      "presence": "present",
+      "watermark": null
+    }
+  ],
+  "outcomes": [
+    {
+      "placement": 1,
+      "failure": "after_response_started"
+    }
+  ]
+}

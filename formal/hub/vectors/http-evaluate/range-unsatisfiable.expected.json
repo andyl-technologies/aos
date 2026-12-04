@@ -1,0 +1,11 @@
+{"status": 416,
+ "sends_body": false,
+ "metadata":
+ {"last_modified": null,
+  "etag": null,
+  "content_range": "bytes */1000",
+  "content_length": null,
+  "cache_control": "no-store",
+  "accept_ranges": true},
+ "decision": "range_not_satisfiable",
+ "complete_length": 1000}

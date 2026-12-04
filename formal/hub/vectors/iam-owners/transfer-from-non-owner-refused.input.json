@@ -1,0 +1,31 @@
+{
+  "steps": [
+    {
+      "op": "createOrg",
+      "org": 1,
+      "founder": 7
+    },
+    {
+      "op": "setRole",
+      "org": 1,
+      "principal": 8,
+      "human": true,
+      "role": "admin",
+      "expected": 1
+    },
+    {
+      "op": "transfer",
+      "org": 1,
+      "source": 8,
+      "recipient": 9,
+      "expected": 2
+    },
+    {
+      "op": "transfer",
+      "org": 1,
+      "source": 7,
+      "recipient": 7,
+      "expected": 2
+    }
+  ]
+}

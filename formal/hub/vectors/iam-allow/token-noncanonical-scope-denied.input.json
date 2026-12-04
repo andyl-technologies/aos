@@ -1,0 +1,23 @@
+{
+  "grants": [
+    {
+      "scope": "instance",
+      "role": "owner"
+    }
+  ],
+  "permission": "read",
+  "token": {
+    "scope": "acme",
+    "perms": [
+      "read",
+      "not.a.permission"
+    ]
+  },
+  "target": "registry:000000000000000000000000000000d4",
+  "ancestors": [
+    "registry:000000000000000000000000000000d4",
+    "project:000000000000000000000000000000c3",
+    "org:000000000000000000000000000000a1",
+    "instance"
+  ]
+}

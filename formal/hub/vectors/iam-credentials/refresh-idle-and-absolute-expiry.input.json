@@ -1,0 +1,62 @@
+{
+  "steps": [
+    {
+      "op": "startFamily",
+      "clock": 0
+    },
+    {
+      "op": "present",
+      "family": 1,
+      "generation": 0,
+      "clock": 2592000
+    },
+    {
+      "op": "present",
+      "family": 1,
+      "generation": 0,
+      "clock": 2591999
+    },
+    {
+      "op": "present",
+      "family": 1,
+      "generation": 1,
+      "clock": 5097600
+    },
+    {
+      "op": "present",
+      "family": 1,
+      "generation": 2,
+      "clock": 7603200
+    },
+    {
+      "op": "present",
+      "family": 1,
+      "generation": 3,
+      "clock": 7776000
+    },
+    {
+      "op": "pruneFamily",
+      "family": 1,
+      "clock": 7776030
+    },
+    {
+      "op": "pruneFamily",
+      "family": 1,
+      "clock": 7776031
+    },
+    {
+      "op": "startFamily",
+      "clock": 0
+    },
+    {
+      "op": "revokeFamily",
+      "family": 2
+    },
+    {
+      "op": "present",
+      "family": 2,
+      "generation": 0,
+      "clock": 5
+    }
+  ]
+}

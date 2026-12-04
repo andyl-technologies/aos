@@ -1,0 +1,17 @@
+{"tokens": [],
+ "steps":
+ [{"key": 1, "accepted": true},
+  {"accepted": true},
+  {"reason": "alreadyConsumed", "accepted": false},
+  {"accepted": true},
+  {"reason": "unknown", "accepted": false}],
+ "sessions": [],
+ "passkeys": [],
+ "nonces": [],
+ "minted": [],
+ "families": [],
+ "effects": [1],
+ "devices": [],
+ "deliveries": [],
+ "artifacts": [],
+ "acceptedNonces": []}

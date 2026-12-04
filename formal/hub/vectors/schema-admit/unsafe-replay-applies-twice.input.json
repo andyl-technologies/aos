@@ -1,0 +1,64 @@
+{
+ "catalogue": {
+  "needs": [],
+  "lengths": [
+   {
+    "generation": 1,
+    "length": 2
+   }
+  ]
+ },
+ "rules": "unsafeReplay",
+ "steps": [
+  {
+   "op": "boot",
+   "replica": 1,
+   "binary": {
+    "lineage": 7,
+    "oldest": 0,
+    "newest": 1
+   }
+  },
+  {
+   "op": "acquire",
+   "replica": 1
+  },
+  {
+   "op": "create",
+   "replica": 1
+  },
+  {
+   "op": "start",
+   "replica": 1
+  },
+  {
+   "op": "statement",
+   "replica": 1
+  },
+  {
+   "op": "crash",
+   "replica": 1
+  },
+  {
+   "op": "boot",
+   "replica": 1,
+   "binary": {
+    "lineage": 7,
+    "oldest": 0,
+    "newest": 1
+   }
+  },
+  {
+   "op": "acquire",
+   "replica": 1
+  },
+  {
+   "op": "statement",
+   "replica": 1
+  },
+  {
+   "op": "statement",
+   "replica": 1
+  }
+ ]
+}

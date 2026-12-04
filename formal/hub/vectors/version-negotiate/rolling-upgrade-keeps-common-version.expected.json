@@ -1,0 +1,28 @@
+{"rollout":
+ {"steps":
+  [{"reason": "noComponent", "accepted": false},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true}],
+  "registered": [1, 1],
+  "issuable": [1, 2],
+  "inflight": [2],
+  "delivered":
+  [{"version": 2, "release": 1},
+   {"version": 1, "release": 1},
+   {"version": 1, "release": 0}]},
+ "operations": [],
+ "messages": [],
+ "failClosed": [],
+ "deletes": []}

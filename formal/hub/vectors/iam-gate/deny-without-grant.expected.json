@@ -1,0 +1,17 @@
+{"tokens":
+ [{"scope": "instance",
+   "revoked": false,
+   "perms": ["read"],
+   "owner": 7,
+   "incarnation": 1,
+   "id": 1}],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "notAuthorized", "decision": "deny"},
+  {"reason": "unknownCredential", "decision": "deny"}],
+ "principals": [{"incarnation": 1, "id": 7}],
+ "orgs": [{"status": "active", "id": 1}],
+ "memberships": []}

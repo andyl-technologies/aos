@@ -1,0 +1,16 @@
+{"rollout":
+ {"steps":
+  [{"accepted": true},
+   {"reason": "outsideWindow", "accepted": false},
+   {"accepted": true},
+   {"reason": "outsideWindow", "accepted": false},
+   {"accepted": true},
+   {"accepted": true}],
+  "registered": [2, 1],
+  "issuable": [2],
+  "inflight": [],
+  "delivered": []},
+ "operations": [],
+ "messages": [],
+ "failClosed": [],
+ "deletes": []}

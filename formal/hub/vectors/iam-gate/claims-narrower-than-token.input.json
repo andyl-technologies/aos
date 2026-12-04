@@ -1,0 +1,66 @@
+{
+  "steps": [
+    {
+      "op": "createPrincipal",
+      "id": 7
+    },
+    {
+      "op": "grant",
+      "principal": 7,
+      "scope": "instance",
+      "role": "owner"
+    },
+    {
+      "op": "issueToken",
+      "id": 1,
+      "owner": 7,
+      "scope": "instance",
+      "perms": [
+        "read",
+        "publish"
+      ]
+    },
+    {
+      "op": "gate",
+      "token": 1,
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 1000,
+      "clock": 10,
+      "permission": "publish",
+      "target": "instance"
+    },
+    {
+      "op": "gate",
+      "token": 1,
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "read"
+        ]
+      },
+      "expires": 1000,
+      "clock": 10,
+      "permission": "read",
+      "target": "instance"
+    },
+    {
+      "op": "gate",
+      "token": 1,
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "keys.manage"
+        ]
+      },
+      "expires": 1000,
+      "clock": 10,
+      "permission": "keys.manage",
+      "target": "instance"
+    }
+  ]
+}

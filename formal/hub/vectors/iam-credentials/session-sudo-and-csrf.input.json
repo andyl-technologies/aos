@@ -1,0 +1,71 @@
+{
+  "steps": [
+    {
+      "op": "login",
+      "user": 7,
+      "csrf": 11,
+      "clock": 0
+    },
+    {
+      "op": "request",
+      "id": 1,
+      "csrf": 11,
+      "need": "destructive",
+      "clock": 899
+    },
+    {
+      "op": "request",
+      "id": 1,
+      "csrf": 11,
+      "need": "destructive",
+      "clock": 900
+    },
+    {
+      "op": "request",
+      "id": 1,
+      "csrf": 11,
+      "need": "write",
+      "clock": 900
+    },
+    {
+      "op": "request",
+      "id": 1,
+      "csrf": 99,
+      "need": "write",
+      "clock": 900
+    },
+    {
+      "op": "request",
+      "id": 1,
+      "csrf": 99,
+      "need": "read",
+      "clock": 900
+    },
+    {
+      "op": "reauthenticate",
+      "id": 1,
+      "clock": 1000
+    },
+    {
+      "op": "request",
+      "id": 1,
+      "csrf": 11,
+      "need": "destructive",
+      "clock": 1500
+    },
+    {
+      "op": "request",
+      "id": 1,
+      "csrf": 99,
+      "need": "destructive",
+      "clock": 1500
+    },
+    {
+      "op": "request",
+      "id": 2,
+      "csrf": 11,
+      "need": "read",
+      "clock": 1500
+    }
+  ]
+}

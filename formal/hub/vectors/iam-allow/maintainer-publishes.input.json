@@ -1,0 +1,16 @@
+{
+  "grants": [
+    {
+      "scope": "registry:000000000000000000000000000000d4",
+      "role": "maintainer"
+    }
+  ],
+  "permission": "publish",
+  "target": "registry:000000000000000000000000000000d4",
+  "ancestors": [
+    "registry:000000000000000000000000000000d4",
+    "project:000000000000000000000000000000c3",
+    "org:000000000000000000000000000000a1",
+    "instance"
+  ]
+}

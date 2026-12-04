@@ -1,0 +1,15 @@
+{
+  "steps": [
+    {
+      "op": "createOrg",
+      "org": 1,
+      "founder": 7
+    },
+    {
+      "op": "loginMapping",
+      "org": 1,
+      "user": 7,
+      "role": "viewer"
+    }
+  ]
+}

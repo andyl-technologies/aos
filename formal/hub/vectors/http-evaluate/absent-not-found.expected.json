@@ -1,0 +1,10 @@
+{"status": 404,
+ "sends_body": false,
+ "metadata":
+ {"last_modified": null,
+  "etag": null,
+  "content_range": null,
+  "content_length": null,
+  "cache_control": "no-store",
+  "accept_ranges": false},
+ "decision": "not_found"}

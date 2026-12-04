@@ -1,0 +1,32 @@
+{
+  "steps": [
+    {
+      "op": "startFamily",
+      "clock": 0
+    },
+    {
+      "op": "present",
+      "family": 1,
+      "generation": 0,
+      "clock": 3600
+    },
+    {
+      "op": "present",
+      "family": 1,
+      "generation": 1,
+      "clock": 7200
+    },
+    {
+      "op": "present",
+      "family": 1,
+      "generation": 5,
+      "clock": 7300
+    },
+    {
+      "op": "present",
+      "family": 2,
+      "generation": 0,
+      "clock": 7300
+    }
+  ]
+}

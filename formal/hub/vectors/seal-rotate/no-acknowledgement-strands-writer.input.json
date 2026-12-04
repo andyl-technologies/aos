@@ -1,0 +1,42 @@
+{
+ "active": 10,
+ "rules": "noAcknowledgement",
+ "steps": [
+  {
+   "op": "boot",
+   "replica": 1,
+   "keys": [
+    10
+   ]
+  },
+  {
+   "op": "join",
+   "replica": 1
+  },
+  {
+   "op": "boot",
+   "replica": 2,
+   "keys": [
+    10,
+    20
+   ]
+  },
+  {
+   "op": "join",
+   "replica": 2
+  },
+  {
+   "op": "announce",
+   "key": 20
+  },
+  {
+   "op": "beginReseal"
+  },
+  {
+   "op": "seal",
+   "replica": 2,
+   "row": 5,
+   "plain": 99
+  }
+ ]
+}

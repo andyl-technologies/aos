@@ -1,0 +1,7 @@
+{"tokenAllows": true,
+ "justification":
+ {"scope": "org:000000000000000000000000000000a1", "role": "viewer"},
+ "effective": ["read"],
+ "context": "ok",
+ "authorize": true,
+ "allow": true}

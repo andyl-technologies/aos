@@ -1,0 +1,49 @@
+{
+  "steps": [
+    {
+      "op": "register",
+      "credential": 1,
+      "counter": 5
+    },
+    {
+      "op": "register",
+      "credential": 1,
+      "counter": 0
+    },
+    {
+      "op": "assert",
+      "credential": 1,
+      "counter": 7
+    },
+    {
+      "op": "assert",
+      "credential": 1,
+      "counter": 6
+    },
+    {
+      "op": "assert",
+      "credential": 1,
+      "counter": 7
+    },
+    {
+      "op": "assert",
+      "credential": 1,
+      "counter": 8
+    },
+    {
+      "op": "register",
+      "credential": 2,
+      "counter": 0
+    },
+    {
+      "op": "assert",
+      "credential": 2,
+      "counter": 0
+    },
+    {
+      "op": "assert",
+      "credential": 3,
+      "counter": 1
+    }
+  ]
+}

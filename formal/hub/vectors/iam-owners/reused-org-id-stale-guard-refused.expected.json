@@ -1,0 +1,16 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "guardMoved", "accepted": false},
+  {"accepted": true}],
+ "stamp": 5,
+ "orgs":
+ [{"phase": "active",
+   "owners": [9, 8],
+   "members":
+   [{"role": "owner", "principal": 9, "human": true},
+    {"role": "owner", "principal": 8, "human": true}],
+   "id": 1,
+   "guard": 5}]}

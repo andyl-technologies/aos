@@ -1,0 +1,90 @@
+{
+ "rollout": {
+  "releases": [
+   {
+    "release": 0,
+    "accepts": [
+     1
+    ]
+   },
+   {
+    "release": 1,
+    "accepts": [
+     1,
+     2
+    ]
+   },
+   {
+    "release": 2,
+    "accepts": [
+     2
+    ]
+   }
+  ],
+  "steps": [
+   {
+    "op": "issue",
+    "version": 1
+   },
+   {
+    "op": "join",
+    "release": 0
+   },
+   {
+    "op": "join",
+    "release": 0
+   },
+   {
+    "op": "issue",
+    "version": 1
+   },
+   {
+    "op": "deliver",
+    "release": 0,
+    "version": 1
+   },
+   {
+    "op": "expire",
+    "version": 1
+   },
+   {
+    "op": "join",
+    "release": 1
+   },
+   {
+    "op": "issue",
+    "version": 1
+   },
+   {
+    "op": "leave",
+    "release": 0
+   },
+   {
+    "op": "deliver",
+    "release": 1,
+    "version": 1
+   },
+   {
+    "op": "leave",
+    "release": 0
+   },
+   {
+    "op": "expire",
+    "version": 1
+   },
+   {
+    "op": "join",
+    "release": 1
+   },
+   {
+    "op": "issue",
+    "version": 2
+   },
+   {
+    "op": "deliver",
+    "release": 1,
+    "version": 2
+   }
+  ]
+ }
+}

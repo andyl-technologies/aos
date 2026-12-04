@@ -1,0 +1,14 @@
+{
+  "op": "partition",
+  "ranges": [
+    {
+      "start": 0,
+      "end": 32768
+    },
+    {
+      "start": 32768,
+      "end": 65536
+    }
+  ],
+  "selector_digest": "c84df95b5544ccded87876f4a24fc63445f48af7dcddac6af26f2a7a7742abda"
+}

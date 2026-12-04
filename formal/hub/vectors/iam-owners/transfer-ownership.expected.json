@@ -1,0 +1,12 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "lastOwner", "accepted": false}],
+ "stamp": 3,
+ "orgs":
+ [{"phase": "active",
+   "owners": [8],
+   "members": [{"role": "owner", "principal": 8, "human": true}],
+   "id": 1,
+   "guard": 3}]}

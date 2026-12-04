@@ -1,0 +1,25 @@
+{
+ "deletes": [
+  {
+   "executor": "legacy",
+   "receipt": false,
+   "key": 4,
+   "recorded": null,
+   "omitNull": true
+  },
+  {
+   "executor": "legacy",
+   "receipt": true,
+   "key": 4,
+   "recorded": null,
+   "omitNull": true
+  },
+  {
+   "executor": "legacy",
+   "receipt": false,
+   "key": 4,
+   "recorded": 9,
+   "omitNull": true
+  }
+ ]
+}

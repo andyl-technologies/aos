@@ -1,0 +1,17 @@
+{"tokens": [],
+ "steps": [{"key": 1, "accepted": true}, {"accepted": true}],
+ "sessions": [],
+ "passkeys": [],
+ "nonces": [],
+ "minted": [],
+ "families": [],
+ "effects": [],
+ "devices":
+ [{"requested": ["read", "publish", "iam.admin", "members.manage"],
+   "phase": "approved",
+   "perms": ["read", "publish"],
+   "expires": 900,
+   "code": 1}],
+ "deliveries": [],
+ "artifacts": [],
+ "acceptedNonces": []}

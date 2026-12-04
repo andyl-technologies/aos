@@ -1,0 +1,7 @@
+{"tokenAllows": false,
+ "justification":
+ {"scope": "org:000000000000000000000000000000a1", "role": "owner"},
+ "effective": ["read"],
+ "context": "ok",
+ "authorize": false,
+ "allow": true}
