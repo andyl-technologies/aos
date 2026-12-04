@@ -149,7 +149,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 110 member packages. Packages inherit the workspace
+The workspace has 113 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -252,9 +252,12 @@ The workspace has 110 member packages. Packages inherit the workspace
 | `terrane-core` | [terrane/terrane-core](../../crates/terrane/terrane-core/Cargo.toml) | Portable core data models, hashing, chunking, tree algebra, history, and ref rules for Terrane |
 | `terrane-edge` | [terrane/terrane-edge](../../crates/terrane/terrane-edge/Cargo.toml) | WebAssembly-clean read-only edge worker runtime and AWS SigV4 presigner for Terrane |
 | `terrane-format` | [terrane/terrane-format](../../crates/terrane/terrane-format/Cargo.toml) | Canonical wire formats, tree node codecs, commit signing, store keys, and records for Terrane |
+| `terrane-fuse` | [terrane/terrane-fuse](../../crates/terrane/terrane-fuse/Cargo.toml) | Read-only Linux FUSE 7.40 server over validated Terrane structural indexes with refcounted passthrough |
 | `terrane-gc` | [terrane/terrane-gc](../../crates/terrane/terrane-gc/Cargo.toml) | Two-mark garbage collection protocol state machine, lease-fenced collector engine, and `terrane-gc` binary |
 | `terrane-host-ipc` | [terrane/terrane-host-ipc](../../crates/terrane/terrane-host-ipc/Cargo.toml) | Canonical CBOR Unix-socket framing, `SCM_RIGHTS` descriptor handover, and `SO_PEERCRED` auth for Terrane host daemons |
 | `terrane-host-model` | [terrane/terrane-host-model](../../crates/terrane/terrane-host-model/Cargo.toml) | Pure state models for Terrane host sealing, cache ledger, S3-FIFO eviction, recovery, and quota setup |
+| `terrane-index` | [terrane/terrane-index](../../crates/terrane/terrane-index/Cargo.toml) | Binary structural index compiler, single-pass validator, and zero-copy metadata reader for Terrane mounts |
+| `terrane-mount` | [terrane/terrane-mount](../../crates/terrane/terrane-mount/Cargo.toml) | Mount configurations, view confinement, overlayfs upper-layer commits, composefs dumps, and Linux mount realization for Terrane |
 | `terrane-pack` | [terrane/terrane-pack](../../crates/terrane/terrane-pack/Cargo.toml) | Content-addressed pack framing, binary-search pack indexes, and hardened pack verification for Terrane |
 | `terrane-publish` | [terrane/terrane-publish](../../crates/terrane/terrane-publish/Cargo.toml) | Crash-safe commit publication planner, bounded multi-pack sharding, and suspend-aware publish sessions for Terrane |
 | `terrane-seal` | [terrane/terrane-seal](../../crates/terrane/terrane-seal/Cargo.toml) | Unprivileged network-less fs-verity file sealer daemon for Terrane host caches |

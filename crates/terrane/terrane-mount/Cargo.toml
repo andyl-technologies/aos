@@ -1,0 +1,22 @@
+[package]
+name = "terrane-mount"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Mount configurations, view confinement, overlayfs upper-layer commits, composefs dumps, and Linux mount realization for Terrane"
+
+[dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+terrane-core.workspace = true
+terrane-host-model.workspace = true
+terrane-index.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

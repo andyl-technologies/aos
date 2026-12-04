@@ -1,0 +1,57 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terrane-mount",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Mount configurations, view confinement, overlayfs upper-layer commits, composefs dumps, and Linux mount realization for Terrane",
+)
+
+rust_library(
+    name = "terrane_mount",
+    crate_name = "terrane_mount",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/terrane/terrane-core:terrane_core",
+        "//crates/terrane/terrane-host-model:terrane_host_model",
+        "//crates/terrane/terrane-index:terrane_index",
+    ] + aos_crates_deps([
+        "libc",
+        "rustix",
+        "thiserror",
+        "tracing",
+    ]),
+)
+
+rust_test(
+    name = "terrane_mount_test",
+    crate = ":terrane_mount",
+    deps = aos_crates_deps([
+        "tempfile",
+    ]),
+)
+
+aos_rust_clippy(
+    name = "terrane_mount_clippy",
+    deps = [":terrane_mount"],
+)
+
+aos_rust_doc(
+    name = "terrane_mount_doc",
+    crate = ":terrane_mount",
+)
+
+aos_rust_doc_test(
+    name = "terrane_mount_doc_test",
+    crate = ":terrane_mount",
+)
