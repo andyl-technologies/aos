@@ -1,0 +1,18 @@
+#!@BASH@
+exec @ENV@ \
+  -u AOS_CROSS_COMPILING \
+  -u AOS_HARDENING_ENABLE \
+  -u AOS_TARGET_ARCH \
+  -u AOS_TARGET_PLATFORM \
+  -u C_INCLUDE_PATH \
+  -u CPLUS_INCLUDE_PATH \
+  -u LIBRARY_PATH \
+  -u MACOSX_DEPLOYMENT_TARGET \
+  -u NIX_CFLAGS_COMPILE \
+  -u NIX_CFLAGS_LINK \
+  -u NIX_LDFLAGS \
+  -u SDKROOT \
+  @COMPILER@ \
+    -isystem @ALSA_FOR_BUILD@/include \
+    -L@ALSA_FOR_BUILD@/lib \
+    "$@"

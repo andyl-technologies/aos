@@ -1,0 +1,50 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ x86_64-macos, arm64-macos ]
+install-name: '/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit'
+current-version: 275.0.0
+compatibility-version: 1.0.0
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols:
+      - _IOBSDNameMatching
+      - _IOCreatePlugInInterfaceForService
+      - _IOConnectCallStructMethod
+      - _IODestroyPlugInInterface
+      - _IOHIDEventGetFloatValue
+      - _IOHIDEventSystemClientCopyServices
+      - _IOHIDEventSystemClientCreate
+      - _IOHIDEventSystemClientSetMatching
+      - _IOHIDServiceClientCopyEvent
+      - _IOHIDServiceClientCopyProperty
+      - _IOIteratorNext
+      - _IOIteratorReset
+      - _IOKitWaitQuiet
+      - _IOMainPort
+      - _IOMasterPort
+      - _IONotificationPortCreate
+      - _IONotificationPortDestroy
+      - _IONotificationPortGetRunLoopSource
+      - _IOObjectConformsTo
+      - _IOObjectRelease
+      - _IOObjectRetain
+      - _IORegistryEntryCreateCFProperty
+      - _IORegistryEntryCreateCFProperties
+      - _IORegistryEntryFromPath
+      - _IORegistryEntryGetChildEntry
+      - _IORegistryEntryIDMatching
+      - _IORegistryEntryGetParentEntry
+      - _IORegistryEntryGetPath
+      - _IORegistryEntryGetName
+      - _IORegistryEntrySearchCFProperty
+      - _IORegistryEntrySetCFProperty
+      - _IOServiceAddMatchingNotification
+      - _IOServiceAuthorize
+      - _IOServiceClose
+      - _IOServiceGetMatchingService
+      - _IOServiceGetMatchingServices
+      - _IOServiceMatching
+      - _IOServiceOpen
+      - _kIOMainPortDefault
+      - _kIOMasterPortDefault
+...

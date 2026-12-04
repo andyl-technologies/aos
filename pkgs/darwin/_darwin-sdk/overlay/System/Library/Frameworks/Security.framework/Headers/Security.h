@@ -1,0 +1,20 @@
+#ifndef _SECURITY_H_
+#define _SECURITY_H_
+#include <Security/AuthSession.h>
+#include <Security/SecBase.h>
+#include <Security/SecCertificate.h>
+#include <Security/SecImportExport.h>
+#include <Security/SecIdentity.h>
+#include <Security/SecIdentitySearch.h>
+#include <Security/SecItem.h>
+#include <Security/SecKey.h>
+#include <Security/SecKeychain.h>
+#include <Security/SecPolicy.h>
+#include <Security/SecPolicySearch.h>
+#include <Security/SecTask.h>
+#include <Security/SecTrust.h>
+#include <Security/SecTrustSettings.h>
+#include <Security/SecureTransport.h>
+#include <Security/cssmapple.h>
+#include <Security/oidsalg.h>
+#endif
