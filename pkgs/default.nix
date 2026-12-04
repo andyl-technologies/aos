@@ -1786,6 +1786,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     "crucible-qemu-trace-plugin"
     "desired-config-test"
     "desired-prune-test"
+    "terrane"
     "test-http-server"
     "test-static-cache-server"
     "upgrade-transition-fixture"

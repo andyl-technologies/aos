@@ -2205,6 +2205,7 @@ in rec {
         apm = apmTests;
         hub-native-operations = hubNativeOperationsTest;
         native-configuration-lower = import ./tests/vm/configuration-lower.nix {inherit pkgs testing;};
+        terrane-kernel-primitives = import ./tests/vm/terrane-kernel-primitives.nix {inherit pkgs testing;};
         hub-settings = hubSettingsTest;
         apm-install-at-boot = apmInstallAtBootCheck;
         homes-enabled = homesEnabledCheck;

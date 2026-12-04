@@ -7845,6 +7845,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-checkout"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-cli"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "ed25519-dalek",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "terrane-authz",
+ "terrane-cache-core",
+ "terrane-cbor",
+ "terrane-checkout",
+ "terrane-config",
+ "terrane-core",
+ "terrane-format",
+ "terrane-fuse",
+ "terrane-gc",
+ "terrane-index",
+ "terrane-jobs",
+ "terrane-mount",
+ "terrane-pack",
+ "terrane-procedure",
+ "terrane-publish",
+ "terrane-store",
+ "terrane-surfaces",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "terrane-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "terrane-core",
+ "terrane-format",
+ "thiserror 2.0.18",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "terrane-conformance"
 version = "0.1.0"
 dependencies = [
@@ -7853,15 +7908,20 @@ dependencies = [
  "terrane-authz",
  "terrane-cache-core",
  "terrane-cbor",
+ "terrane-checkout",
+ "terrane-cli",
+ "terrane-config",
  "terrane-core",
  "terrane-format",
  "terrane-fuse",
  "terrane-gc",
  "terrane-host-model",
  "terrane-index",
+ "terrane-jobs",
  "terrane-mount",
  "terrane-nar",
  "terrane-pack",
+ "terrane-procedure",
  "terrane-publish",
  "terrane-store",
  "terrane-surfaces",
@@ -7978,6 +8038,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-jobs"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "ed25519-dalek",
+ "serde_json",
+ "tempfile",
+ "terrane-authz",
+ "terrane-cbor",
+ "terrane-config",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-store",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "terrane-mount"
 version = "0.1.0"
 dependencies = [
@@ -8007,6 +8088,18 @@ dependencies = [
  "terrane-format",
  "thiserror 2.0.18",
  "zstd",
+]
+
+[[package]]
+name = "terrane-procedure"
+version = "0.1.0"
+dependencies = [
+ "terrane-config",
+ "terrane-core",
+ "terrane-format",
+ "terrane-gc",
+ "terrane-publish",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -8126,6 +8219,49 @@ dependencies = [
  "terrane-pack",
  "terrane-trust",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terraned"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "ed25519-dalek",
+ "http",
+ "http-body-util",
+ "hyper-util",
+ "lzma-rs",
+ "prost",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "terrane-authz",
+ "terrane-cache-core",
+ "terrane-config",
+ "terrane-core",
+ "terrane-edge",
+ "terrane-format",
+ "terrane-nar",
+ "terrane-pack",
+ "terrane-store",
+ "terrane-surfaces",
+ "terrane-wire",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tower-http",
+ "tracing",
+ "url",
+ "zstd",
 ]
 
 [[package]]

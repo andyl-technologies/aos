@@ -1,0 +1,85 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terrane-jobs",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Sharded resumable tree-job planner, canonical CBOR cursor codec, fold-back engine, and terrane-job runner",
+)
+
+LIB_SRCS = glob(
+    ["src/**/*.rs"],
+    exclude = ["src/main.rs"],
+)
+
+JOBS_DEPS = [
+    "//crates/terrane/terrane-authz:terrane_authz",
+    "//crates/terrane/terrane-cbor:terrane_cbor",
+    "//crates/terrane/terrane-config:terrane_config",
+    "//crates/terrane/terrane-core:terrane_core",
+    "//crates/terrane/terrane-format:terrane_format",
+    "//crates/terrane/terrane-pack:terrane_pack",
+    "//crates/terrane/terrane-store:terrane_store",
+    "//crates/terrane/terrane-wire:terrane_wire",
+] + aos_crates_deps([
+    "bytes",
+    "ed25519-dalek",
+    "serde_json",
+    "thiserror",
+    "tokio",
+    "url",
+])
+
+rust_library(
+    name = "terrane_jobs",
+    crate_name = "terrane_jobs",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = JOBS_DEPS,
+)
+
+rust_binary(
+    name = "terrane-job",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        ":terrane_jobs",
+    ] + JOBS_DEPS,
+)
+
+rust_test(
+    name = "terrane_jobs_test",
+    crate = ":terrane_jobs",
+    deps = aos_crates_deps([
+        "tempfile",
+    ]),
+)
+
+aos_rust_clippy(
+    name = "terrane_jobs_clippy",
+    deps = [
+        ":terrane-job",
+        ":terrane_jobs",
+    ],
+)
+
+aos_rust_doc(
+    name = "terrane_jobs_doc",
+    crate = ":terrane_jobs",
+)
+
+aos_rust_doc_test(
+    name = "terrane_jobs_doc_test",
+    crate = ":terrane_jobs",
+)

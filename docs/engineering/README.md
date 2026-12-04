@@ -127,6 +127,9 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 
 ## Terrane
 
+- [Terrane implementation architecture](terrane/README.md) covers the Rust crate
+  layers, eight-program privilege split, formal conformance completeness gate,
+  and AOS packaging and service module integration.
 - [`formal/terrane/Terrane.lean`](../../formal/terrane/Terrane.lean) is the
   specification of Terrane, the content-addressed store with branchable
   filesystem trees. The design, its theorems, and its platform assumptions
