@@ -7,15 +7,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
 use aos_core::Sha256Digest;
+use rustix::fs::{FlockOperation, OFlags, flock};
 use serde::{Deserialize, Serialize};
 
 mod native;
@@ -28,6 +30,7 @@ const STORE_ROOT: &str = "/nix/store";
 const PIN_ROOT: &str = "/sys/fs/bpf/aos/lsm";
 const STATE_ROOT: &str = "/run/aos/ebpf-lsm-policy";
 const MAX_MARKER_BYTES: u64 = 256 * 1024;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PolicySelection {
@@ -132,6 +135,7 @@ impl EbpfLsmProvider {
         let desired: PolicySetRequest = serde_json::from_value(invocation.input.clone())?;
         validate_request(&desired)?;
         let context = self.resolve_context(&desired)?;
+        let _lock = self.lock_state_root()?;
         let output = match purpose {
             "apply" => {
                 self.apply(
@@ -252,6 +256,7 @@ impl EbpfLsmProvider {
         })
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn apply(
         &self,
         context: &ProviderContext,
@@ -312,10 +317,35 @@ impl EbpfLsmProvider {
         };
         remove_pins(&self.pin_root, &marker.pins)?;
         match fs::remove_file(self.marker_path(target)?) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                File::open(&self.state_root)?.sync_all()?;
+                Ok(())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error).context("removing BPF-LSM ownership marker"),
         }
+    }
+
+    fn lock_state_root(&self) -> Result<File> {
+        fs::create_dir_all(&self.state_root)?;
+        ensure!(
+            !fs::symlink_metadata(&self.state_root)?
+                .file_type()
+                .is_symlink(),
+            "BPF-LSM state root is a symlink"
+        );
+        fs::set_permissions(&self.state_root, fs::Permissions::from_mode(0o700))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(self.state_root.join(".lock"))
+            .context("opening BPF-LSM state lock")?;
+        flock(&file, FlockOperation::LockExclusive).context("locking BPF-LSM state directory")?;
+        Ok(file)
     }
 
     fn marker_path(&self, target: &str) -> Result<PathBuf> {
@@ -326,11 +356,19 @@ impl EbpfLsmProvider {
     }
 
     fn read_marker(&self, target: &str) -> Result<Option<StateMarker>> {
-        let file = match fs::File::open(self.marker_path(target)?) {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(self.marker_path(target)?)
+        {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).context("opening BPF-LSM ownership marker"),
         };
+        ensure!(
+            file.metadata()?.is_file(),
+            "BPF-LSM ownership marker is not a regular file"
+        );
         let mut bytes = Vec::new();
         file.take(MAX_MARKER_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -347,21 +385,51 @@ impl EbpfLsmProvider {
     fn write_marker(&self, target: &str, marker: &StateMarker) -> Result<()> {
         validate_marker(marker)?;
         fs::create_dir_all(&self.state_root)?;
+        ensure!(
+            !fs::symlink_metadata(&self.state_root)?
+                .file_type()
+                .is_symlink(),
+            "BPF-LSM state root is a symlink"
+        );
         fs::set_permissions(&self.state_root, fs::Permissions::from_mode(0o700))?;
         let path = self.marker_path(target)?;
-        let temporary = path.with_extension("tmp");
+        let stem = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("BPF-LSM marker path has no UTF-8 file name")?;
         let bytes = aos_core::json::canonical_json(&serde_json::to_value(marker)?)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(temporary, path)?;
-        Ok(())
+        let (temporary, mut file) = create_temporary(&self.state_root, stem)?;
+        let result = (|| -> Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, &path)?;
+            File::open(&self.state_root)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
     }
+}
+
+fn create_temporary(root: &Path, stem: &str) -> Result<(PathBuf, File)> {
+    for _ in 0..1024 {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = root.join(format!(".{stem}.{}.{sequence}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("creating BPF-LSM marker temporary"),
+        }
+    }
+    bail!("BPF-LSM marker temporary names exhausted")
 }
 
 fn validate_request(request: &PolicySetRequest) -> Result<()> {

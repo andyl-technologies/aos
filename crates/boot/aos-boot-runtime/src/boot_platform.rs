@@ -9,6 +9,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -1327,31 +1328,47 @@ fn retired_payload_is_absent(
     Ok(true)
 }
 
+static WRITE_ATOMIC_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("boot platform path has no parent")?;
-    let temporary = parent.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .context("boot platform path is not UTF-8")?
-    ));
-    match fs::symlink_metadata(&temporary) {
-        Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(&temporary)?,
-        Ok(_) => bail!("boot platform temporary path is not a regular file"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("inspecting {}", temporary.display()));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("boot platform path is not UTF-8")?;
+    let (temporary, mut file) = create_atomic_temporary(parent, name)?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        sync_parent(path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn create_atomic_temporary(parent: &Path, name: &str) -> Result<(PathBuf, fs::File)> {
+    for _ in 0..1024 {
+        let sequence = WRITE_ATOMIC_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(".{name}.{}.{sequence}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating temporary file {}", temporary.display()));
+            }
         }
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    sync_parent(path)
+    bail!("boot platform temporary names exhausted")
 }
 
 fn validate_retention(
@@ -1833,8 +1850,8 @@ mod tests {
         let opposite = boot.join("EFI/AOS/recovery-a.efi");
         fs::write(&predecessor, b"predecessor normal").unwrap();
         fs::write(&opposite, b"predecessor recovery").unwrap();
-        let blocked_temporary = boot.join("loader/entries/.recovery-b.conf.tmp");
-        fs::create_dir(&blocked_temporary).unwrap();
+        let entries_dir = boot.join("loader/entries");
+        fs::set_permissions(&entries_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
         assert!(promote_staged_payload(&evidence, &boot, &profile, false).is_err());
         assert!(!boot.join(&evidence.installed_entry).exists());
@@ -1842,7 +1859,7 @@ mod tests {
             fs::read(boot.join(&recovery.uki_path)).unwrap(),
             recovery_pe("B")
         );
-        fs::remove_dir(blocked_temporary).unwrap();
+        fs::set_permissions(&entries_dir, fs::Permissions::from_mode(0o755)).unwrap();
         promote_staged_payload(&evidence, &boot, &profile, false).unwrap();
         assert_eq!(
             fs::read(boot.join(&recovery.entry_path)).unwrap(),
@@ -2100,6 +2117,32 @@ mod tests {
             fs::read(installed.join("foreign.efi")).unwrap(),
             b"foreign payload"
         );
+    }
+
+    #[test]
+    fn write_atomic_removes_temporary_file_when_rename_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocking_directory = dir.path().join("kernel.efi");
+        fs::create_dir(&blocking_directory)?;
+
+        assert!(write_atomic(&blocking_directory, b"payload").is_err());
+
+        let mut leftovers = Vec::new();
+        for entry in fs::read_dir(dir.path())? {
+            let name = entry?.file_name();
+            if name != "kernel.efi" {
+                leftovers.push(name);
+            }
+        }
+        assert!(
+            leftovers.is_empty(),
+            "failed write_atomic leaked temporary files: {leftovers:?}"
+        );
+
+        let target = dir.path().join("ok.efi");
+        write_atomic(&target, b"good payload")?;
+        assert_eq!(fs::read(&target)?, b"good payload");
+        Ok(())
     }
 }
 

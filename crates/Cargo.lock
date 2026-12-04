@@ -170,6 +170,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -182,6 +183,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -249,6 +251,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -290,6 +293,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -1340,11 +1344,13 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "ssh-key",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

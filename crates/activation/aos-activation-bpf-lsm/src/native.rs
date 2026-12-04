@@ -3,12 +3,14 @@
 use std::fs;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 
 const MAX_COMMAND_OUTPUT_BYTES: u64 = 256 * 1024;
@@ -44,11 +46,13 @@ impl Executable {
         &self.path
     }
 
+    #[allow(clippy::disallowed_methods)]
     pub(super) fn run(&self, arguments: &[&str], remaining_millis: u64) -> Result<Output> {
         ensure!(remaining_millis > 0, "BPF-LSM loader deadline expired");
         let mut child = Command::new(self.path())
             .args(arguments)
             .env_clear()
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -72,7 +76,10 @@ impl Executable {
                 break status;
             }
             if Instant::now() >= deadline {
-                child.kill().context("terminating expired BPF-LSM loader")?;
+                if let Some(pgid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+                    let _ = kill_process_group(pgid, Signal::KILL);
+                }
+                let _ = child.kill();
                 let _ = child.wait();
                 let _ = join_reader(stdout_reader, "stdout");
                 let _ = join_reader(stderr_reader, "stderr");
@@ -161,4 +168,29 @@ fn join_reader(reader: thread::JoinHandle<Result<Vec<u8>>>, stream: &str) -> Res
 
 pub(super) fn path_text(path: &Path) -> Result<&str> {
     path.to_str().context("BPF-LSM path is not UTF-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn timeout_kills_loader_process_group() {
+        let find_bin = |name: &str| {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(name))
+                    .find(|candidate| candidate.is_file())
+            })
+        };
+        let (Some(shell), Some(sleep)) = (find_bin("sh"), find_bin("sleep")) else {
+            return;
+        };
+        let executable = Executable { path: shell };
+        let script = format!("({} 30) & wait", sleep.display());
+        let started = Instant::now();
+        assert!(executable.run(&["-c", &script], 100).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

@@ -12,8 +12,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, ensure};
-use rustix::fs::fchown;
-use rustix::process::{Gid, Uid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -279,7 +277,7 @@ fn observe_removal(
 }
 
 fn save(path: &Path, receipt: &Receipt) -> Result<()> {
-    io::write(path, &serde_json::to_vec(receipt)?, 0o600)
+    io::write(path, &serde_json::to_vec(receipt)?, 0o600, None, None)
 }
 
 fn apply(
@@ -352,23 +350,17 @@ fn apply(
         previous_path_digest,
     };
     save(receipt_path, &pending)?;
-    io::write(path, contents, permissions)?;
-    if uid.is_some() || gid.is_some() {
-        let file =
-            io::regular(path)?.context("configuration disappeared before ownership update")?;
-        fchown(&file, uid.map(Uid::from_raw), gid.map(Gid::from_raw))?;
-        file.sync_all()?;
-    }
-    if let Some(old_path) = &pending.previous_path {
-        if old_path != &invocation.input.path {
-            let old_path = io::owned_path(old_path)?;
-            let observed = io::read_digest(old_path)?;
-            ensure!(
-                observed.is_none() || observed == pending.previous_path_digest,
-                "previous configuration path changed outside its effect"
-            );
-            io::unlink(old_path)?;
-        }
+    io::write(path, contents, permissions, uid, gid)?;
+    if let Some(old_path) = &pending.previous_path
+        && old_path != &invocation.input.path
+    {
+        let old_path = io::owned_path(old_path)?;
+        let observed = io::read_digest(old_path)?;
+        ensure!(
+            observed.is_none() || observed == pending.previous_path_digest,
+            "previous configuration path changed outside its effect"
+        );
+        io::unlink(old_path)?;
     }
     pending.pending = false;
     pending.owned_paths = BTreeSet::from([pending.path.clone()]);

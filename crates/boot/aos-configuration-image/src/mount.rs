@@ -32,7 +32,7 @@ pub fn current(lower: &Lower) -> Result<bool> {
     )
 }
 
-fn mounted_at(path: &Path, filesystem: &str, marker: &str) -> Result<bool> {
+fn mount_id(path: &Path) -> Result<u64> {
     let stat = rustix::fs::statx(
         rustix::fs::CWD,
         path,
@@ -43,6 +43,11 @@ fn mounted_at(path: &Path, filesystem: &str, marker: &str) -> Result<bool> {
         stat.stx_mask & rustix::fs::StatxFlags::MNT_ID.bits() != 0,
         "kernel did not report mount identity"
     );
+    Ok(stat.stx_mnt_id)
+}
+
+fn mounted_at(path: &Path, filesystem: &str, marker: &str) -> Result<bool> {
+    let id = mount_id(path)?;
     let topology = fs::read_to_string("/proc/self/mountinfo")?;
     Ok(topology.lines().any(|line| {
         let Some((fields, mounted)) = line.split_once(" - ") else {
@@ -52,11 +57,96 @@ fn mounted_at(path: &Path, filesystem: &str, marker: &str) -> Result<bool> {
             .split_whitespace()
             .next()
             .and_then(|value| value.parse::<u64>().ok())
-            == Some(stat.stx_mnt_id)
+            == Some(id)
             && fields.split_whitespace().nth(4) == path.to_str()
             && mounted.split_whitespace().next() == Some(filesystem)
             && mounted.contains(marker)
     }))
+}
+
+fn erofs_mounted_at(path: &Path, image: &Path) -> Result<bool> {
+    let id = mount_id(path)?;
+    let topology = fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(erofs_mount_matches_in(
+        &topology,
+        id,
+        path,
+        image,
+        Path::new("/sys/block"),
+    ))
+}
+
+/// Checks whether `mountinfo` reports `mountpoint` (with `mnt_id`) as an EROFS
+/// mount backed by `image`, resolving `/dev/loopN` via `<sys_block_root>/loopN/loop/backing_file`.
+fn erofs_mount_matches_in(
+    mountinfo: &str,
+    mnt_id: u64,
+    mountpoint: &Path,
+    image: &Path,
+    sys_block_root: &Path,
+) -> bool {
+    mountinfo.lines().any(|line| {
+        let Some((fields, mounted)) = line.split_once(" - ") else {
+            return false;
+        };
+        if fields
+            .split_whitespace()
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            != Some(mnt_id)
+            || fields.split_whitespace().nth(4) != mountpoint.to_str()
+        {
+            return false;
+        }
+        let mut mounted_fields = mounted.split_whitespace();
+        if mounted_fields.next() != Some("erofs") {
+            return false;
+        }
+        let Some(source) = mounted_fields.next() else {
+            return false;
+        };
+        let source_path = Path::new(source);
+        if same_backing_file(source_path, image) {
+            return true;
+        }
+        if let Some(loop_name) = loop_device_name(source_path) {
+            let backing_attr = sys_block_root
+                .join(loop_name)
+                .join("loop")
+                .join("backing_file");
+            if let Ok(backing) = fs::read_to_string(backing_attr) {
+                let backing = backing.trim_end_matches(['\n', '\r']);
+                if !backing.is_empty() && same_backing_file(Path::new(backing), image) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+}
+
+fn loop_device_name(source: &Path) -> Option<&str> {
+    let relative = source.strip_prefix("/dev").ok()?;
+    let mut components = relative.components();
+    let std::path::Component::Normal(name) = components.next()? else {
+        return None;
+    };
+    if components.next().is_some() {
+        return None;
+    }
+    let name = name.to_str()?;
+    let suffix = name.strip_prefix("loop")?;
+    (!suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())).then_some(name)
+}
+
+fn same_backing_file(candidate: &Path, target: &Path) -> bool {
+    if let (Ok(left), Ok(right)) = (fs::metadata(candidate), fs::metadata(target)) {
+        return (left.dev(), left.ino()) == (right.dev(), right.ino());
+    }
+    if let (Ok(left), Ok(right)) = (fs::canonicalize(candidate), fs::canonicalize(target)) {
+        return left == right;
+    }
+    false
 }
 
 // PID 1 makes mounts shared again at switch-root. Only the dedicated staging
@@ -120,7 +210,7 @@ pub fn apply(lower: &Lower, mount: &Path, tools: &Tools) -> Result<()> {
             "configuration staging path is not a real directory"
         );
     }
-    if !mounted_at(&configuration, "erofs", &lower.image)? {
+    if !erofs_mounted_at(&configuration, Path::new(&lower.image))? {
         let status = Command::new(mount)
             .env_clear()
             .args(["-t", "erofs", "-o", "ro,nodev,nosuid"])
@@ -356,5 +446,60 @@ mod tests {
         }
         assert!(!destination.join("instance").exists());
         assert!(!destination.join("retired").exists());
+    }
+
+    #[test]
+    fn loop_backed_erofs_mount_is_recognized_by_sysfs_backing_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let sys_block = directory.path().join("sys/block");
+        let loop_dir = sys_block.join("loop7/loop");
+        fs::create_dir_all(&loop_dir).unwrap();
+
+        let image = directory.path().join("config.erofs");
+        let other_image = directory.path().join("other.erofs");
+        let image_alias = directory.path().join("config-link.erofs");
+        fs::write(&image, b"erofs").unwrap();
+        fs::write(&other_image, b"other").unwrap();
+        std::os::unix::fs::symlink(&image, &image_alias).unwrap();
+
+        fs::write(
+            loop_dir.join("backing_file"),
+            format!("{}\n", image.display()),
+        )
+        .unwrap();
+
+        let mountpoint = Path::new("/run/etc/native-config-abc/etc");
+        let mountinfo = format!(
+            "42 17 7:7 / {} ro,nosuid,nodev - erofs /dev/loop7 ro\n",
+            mountpoint.display()
+        );
+
+        assert!(erofs_mount_matches_in(
+            &mountinfo, 42, mountpoint, &image, &sys_block
+        ));
+        assert!(erofs_mount_matches_in(
+            &mountinfo,
+            42,
+            mountpoint,
+            &image_alias,
+            &sys_block
+        ));
+        assert!(!erofs_mount_matches_in(
+            &mountinfo,
+            42,
+            mountpoint,
+            &other_image,
+            &sys_block
+        ));
+        assert!(!erofs_mount_matches_in(
+            &mountinfo, 99, mountpoint, &image, &sys_block
+        ));
+        assert!(!erofs_mount_matches_in(
+            &mountinfo,
+            42,
+            Path::new("/run/etc/other"),
+            &image,
+            &sys_block
+        ));
     }
 }

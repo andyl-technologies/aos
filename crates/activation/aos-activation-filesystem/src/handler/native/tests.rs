@@ -866,3 +866,114 @@ fn production_policy_realizes_var_and_gc_entries_without_adopting_existing_paths
     );
     assert!(!temporary.path().join("unowned").exists());
 }
+
+#[test]
+fn pending_claim_recovers_after_crash_between_creation_and_finalization() {
+    let (temporary, handler) = fixture();
+    let path = temporary.path().join("allocated");
+    let invocation = invocation(&path);
+    fs::create_dir_all(&handler.state_root).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Simulate a crash after persisting the pending claim and creating the
+    // live directory, before finalizing the claim or setting its final mode.
+    let pending = Claim {
+        id: invocation.id.clone(),
+        revision: invocation.revision.clone(),
+        path: path.clone(),
+        kind: "directory".into(),
+        mode: 0o700,
+        uid: None,
+        gid: None,
+        digest: None,
+        pending: true,
+        previous_path: None,
+        previous_kind: None,
+    };
+    write_private_record(
+        &handler.state_root,
+        &handler.claim_path(&invocation.id),
+        &pending,
+    )
+    .unwrap();
+
+    assert_eq!(
+        call(&handler, "observe", &invocation)["status"],
+        "retry-safe"
+    );
+
+    call(&handler, "apply", &invocation);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+    let finalized: Claim =
+        read_private_record(&handler.claim_path(&invocation.id), "finalized claim")
+            .unwrap()
+            .unwrap();
+    assert!(!finalized.pending);
+    assert!(finalized.previous_path.is_none());
+    assert_eq!(call(&handler, "observe", &invocation)["status"], "current");
+}
+
+#[test]
+fn pending_move_claim_recovers_on_retry_and_retires_both_paths_on_remove() {
+    for remove in [false, true] {
+        let (temporary, handler) = fixture();
+        let old = temporary.path().join("old-dir");
+        let new = temporary.path().join("new-dir");
+        let mut invocation = invocation(&new);
+        invocation.revision = "revision-two".into();
+        fs::create_dir_all(&handler.state_root).unwrap();
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+
+        let pending = Claim {
+            id: invocation.id.clone(),
+            revision: invocation.revision.clone(),
+            path: new.clone(),
+            kind: "directory".into(),
+            mode: 0o700,
+            uid: None,
+            gid: None,
+            digest: None,
+            pending: true,
+            previous_path: Some(old.clone()),
+            previous_kind: Some("directory".into()),
+        };
+        write_private_record(
+            &handler.state_root,
+            &handler.claim_path(&invocation.id),
+            &pending,
+        )
+        .unwrap();
+
+        if remove {
+            invocation.action = Action::Remove;
+            assert_eq!(
+                call(&handler, "observe", &invocation)["status"],
+                "retry-safe"
+            );
+            call(&handler, "remove", &invocation);
+            assert!(!old.exists());
+            assert!(!new.exists());
+            assert!(!handler.claim_path(&invocation.id).exists());
+        } else {
+            assert_eq!(
+                call(&handler, "observe", &invocation)["status"],
+                "retry-safe"
+            );
+            call(&handler, "apply", &invocation);
+            assert!(!old.exists());
+            assert!(new.is_dir());
+            assert_eq!(call(&handler, "observe", &invocation)["status"], "current");
+            let finalized: Claim =
+                read_private_record(&handler.claim_path(&invocation.id), "finalized claim")
+                    .unwrap()
+                    .unwrap();
+            assert!(!finalized.pending);
+            assert!(finalized.previous_path.is_none());
+        }
+    }
+}

@@ -39,6 +39,9 @@ pub const MAX_BATCH_ITEMS: u64 = 65_536;
 /// Largest detached payload accepted for one item in a batch exchange.
 pub const MAX_BATCH_PAYLOAD_BYTES: u64 = 1024 * 1024;
 
+/// Maximum combined request and payload bytes accepted across one batch exchange.
+pub const MAX_BATCH_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// One complete request read from the coordinator.
 #[derive(Debug)]
 pub struct ExchangeRequest {
@@ -97,6 +100,13 @@ pub fn write_response(writer: &mut impl Write, response: &[u8], output: &[u8]) -
 /// longer than its limit, a truncated stream, or trailing bytes after the last
 /// payload.
 pub fn read_batch_request(reader: &mut impl Read) -> Result<Vec<ExchangeRequest>> {
+    read_batch_request_with_limit(reader, MAX_BATCH_TOTAL_BYTES)
+}
+
+fn read_batch_request_with_limit(
+    reader: &mut impl Read,
+    max_total_bytes: u64,
+) -> Result<Vec<ExchangeRequest>> {
     let mut domain = vec![0_u8; BATCH_REQUEST_DOMAIN.len()];
     reader
         .read_exact(&mut domain)
@@ -118,16 +128,21 @@ pub fn read_batch_request(reader: &mut impl Read) -> Result<Vec<ExchangeRequest>
     }
 
     let count = usize::try_from(count)?;
-    let mut items = Vec::with_capacity(count);
+    let mut items = Vec::with_capacity(count.min(1024));
+    let mut remaining_budget = max_total_bytes;
     for index in 0..count {
-        let request = read_frame(
+        let request = read_frame_within_budget(
             reader,
             MAX_REQUEST_BYTES,
+            &mut remaining_budget,
+            max_total_bytes,
             &format!("batch signing request {index}"),
         )?;
-        let payload = read_frame(
+        let payload = read_frame_within_budget(
             reader,
             MAX_BATCH_PAYLOAD_BYTES,
+            &mut remaining_budget,
+            max_total_bytes,
             &format!("batch signing payload {index}"),
         )?;
         items.push(ExchangeRequest { request, payload });
@@ -157,6 +172,32 @@ pub fn write_batch_response(writer: &mut impl Write, responses: &[Vec<u8>]) -> R
     }
     writer.flush()?;
     Ok(())
+}
+
+fn read_frame_within_budget(
+    reader: &mut impl Read,
+    maximum: u64,
+    remaining_budget: &mut u64,
+    total_limit: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let mut length = [0_u8; 8];
+    reader
+        .read_exact(&mut length)
+        .with_context(|| format!("reading {label} length"))?;
+    let length = u64::from_be_bytes(length);
+    if length > maximum {
+        bail!("{label} exceeds its {maximum}-byte limit");
+    }
+    let Some(next_remaining) = remaining_budget.checked_sub(length) else {
+        bail!("signer batch request exceeds its {total_limit}-byte total limit");
+    };
+    *remaining_budget = next_remaining;
+    let mut bytes = vec![0_u8; usize::try_from(length)?];
+    reader
+        .read_exact(&mut bytes)
+        .with_context(|| format!("reading {label} bytes"))?;
+    Ok(bytes)
 }
 
 fn read_frame(reader: &mut impl Read, maximum: u64, label: &str) -> Result<Vec<u8>> {
@@ -265,5 +306,17 @@ mod tests {
         expected.extend(2_u64.to_be_bytes());
         expected.extend(b"r2");
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn batch_request_enforces_cumulative_total_byte_budget() {
+        let bytes = framed_batch(&[(b"{\"a\":1}", b"0123456789"), (b"{\"a\":2}", b"abcdefghij")]);
+        // Exact total is 7 + 10 + 7 + 10 = 34 bytes.
+        assert!(read_batch_request_with_limit(&mut bytes.as_slice(), 34).is_ok());
+        let error = read_batch_request_with_limit(&mut bytes.as_slice(), 33).unwrap_err();
+        assert!(
+            error.to_string().contains("total limit"),
+            "unexpected error: {error:#}"
+        );
     }
 }
