@@ -12,7 +12,6 @@ use aos_registry_client::config;
 use crate::cli::RuntimeConfigCommand;
 use crate::{
     install, native_deployment, profile, runtime_authoring, runtime_boundary, runtime_modules,
-    sysroot,
 };
 
 fn acquire_runtime_config_lock(worktree: &Path) -> Result<std::fs::File> {
@@ -73,9 +72,8 @@ pub(crate) async fn run_runtime_config_command(
     printer: &Printer,
 ) -> Result<()> {
     match command {
-        RuntimeConfigCommand::Rollback { generation, list } => {
-            let config = config::ApmConfig::load(runtime_boundary::configuration_scope())?;
-            sysroot::rollback_system(&config, *generation, *list, dry_run, printer).await
+        RuntimeConfigCommand::Rollback { .. } => {
+            bail!("configuration rollback commands must be dispatched through aos-image-rollout")
         }
         RuntimeConfigCommand::Status { worktree } => {
             let descriptor = runtime_boundary::configuration_scope()

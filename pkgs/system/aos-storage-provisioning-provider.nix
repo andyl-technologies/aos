@@ -66,19 +66,16 @@ in
           "$out/bin/aos-storage-repart" "$TMPDIR/repart-helper-check" "${coreutils}/bin/env" \
           "${util-linux}/sbin/sfdisk" "${jq}/bin/jq"
       ''}
+      ln -s aos-storage-activation "$out/bin/aos-storage-provisioning-provider"
+      ln -s aos-storage-activation "$out/bin/aos-storage-provisioning-marker-observer"
+      test -x "$out/bin/aos-storage-activation"
       test -x "$out/bin/aos-storage-provisioning-provider"
       test -x "$out/bin/aos-storage-provisioning-marker-observer"
       test -x "$out/bin/aos-installer"
-      if ${buildPackages.patchelf}/bin/patchelf --print-interpreter "$out/bin/aos-storage-provisioning-provider" \
-          > "$TMPDIR/provider.interpreter" 2>/dev/null; then
-        printf '%s unexpectedly has ELF interpreter: ' aos-storage-provisioning-provider
-        cat "$TMPDIR/provider.interpreter"
-        exit 1
-      fi
-      if ${buildPackages.patchelf}/bin/patchelf --print-interpreter "$out/bin/aos-storage-provisioning-marker-observer" \
-          > "$TMPDIR/marker-observer.interpreter" 2>/dev/null; then
-        printf '%s unexpectedly has ELF interpreter: ' aos-storage-provisioning-marker-observer
-        cat "$TMPDIR/marker-observer.interpreter"
+      if ${buildPackages.patchelf}/bin/patchelf --print-interpreter "$out/bin/aos-storage-activation" \
+          > "$TMPDIR/aos-storage-activation.interpreter" 2>/dev/null; then
+        printf '%s unexpectedly has ELF interpreter: ' aos-storage-activation
+        cat "$TMPDIR/aos-storage-activation.interpreter"
         exit 1
       fi
       if ${buildPackages.patchelf}/bin/patchelf --print-interpreter "$out/bin/aos-installer" \

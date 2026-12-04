@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod boot_transaction_storage;
+pub mod multicall;
 pub mod native_provisioning_marker;
 pub mod native_storage_format;
 pub mod native_storage_provisioning;

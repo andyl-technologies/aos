@@ -92,7 +92,7 @@ pub fn profile_scope(system: bool) -> aos_registry_client::types::ProfileScope {
 ///
 /// Container configuration extends the ordinary user package profile seeded by
 /// the image. Machine configuration continues to own the system profile.
-pub(crate) fn configuration_scope() -> aos_registry_client::types::ProfileScope {
+pub fn configuration_scope() -> aos_registry_client::types::ProfileScope {
     RuntimeBoundary::from_env().configuration_scope()
 }
 
@@ -122,7 +122,7 @@ pub fn validate_read_only_environment(command_is_read_only: bool) -> Result<()> 
 ///
 /// Returns an error when the command requires host boot or TPM facilities, or
 /// when read-only mode prohibits the requested mutation.
-pub(crate) fn validate(command: &PackageCommand) -> Result<()> {
+pub fn validate(command: &PackageCommand) -> Result<()> {
     let mut boundary = RuntimeBoundary::from_env();
     if boundary.container && requires_host_runtime(command) {
         bail!(CONTAINER_HOST_OPERATION_ERROR);

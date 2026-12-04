@@ -22,7 +22,7 @@
 //!    switch the profile's `current` link.
 //!
 //! Image/sysroot installs (`apm image install`) are handled by
-//! [`crate::sysroot`]. Profile installs handled here can still target the
+//! `aos-image-rollout`. Profile installs handled here can still target the
 //! system profile.
 
 use std::collections::{HashMap, HashSet};
@@ -58,7 +58,7 @@ use aos_registry_format::consumer::{
 };
 
 pub(crate) mod acquire;
-pub(crate) mod native;
+pub mod native;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SecondaryArtifactDownload {
@@ -252,7 +252,7 @@ async fn plan_install(
 
     // Base-provided roots need no profile entry, but must not skip other requested packages.
     let provided = partition_base_provided_closures(&mut closures, |closure| {
-        let (name, version) = crate::sysroot::check_sysroot_containment(&closure.root, config)?;
+        let (name, version) = crate::sysroot_info::check_sysroot_containment(&closure.root, config)?;
         if !json_mode {
             printer.info(&format!(
                 "{} {} already provided by sysroot {} {}",
@@ -924,7 +924,7 @@ fn install_package_json(registry: &str, meta: &PackageMeta, explicit: bool) -> s
 }
 
 /// Load registries from the config's cache directory.
-pub(crate) fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
+pub fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
     let reg_configs = config.enabled_registries();
     RegistrySet::load_for_package_operations(&config.cache_path(), &reg_configs, &native_platform())
 }
@@ -1919,7 +1919,7 @@ fn build_download_requests(
 }
 
 /// Format a Unix timestamp as an ISO 8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
-pub(crate) fn chrono_iso8601(epoch_secs: i64) -> String {
+pub fn chrono_iso8601(epoch_secs: i64) -> String {
     aos_core::time::format_iso8601_utc_signed(epoch_secs)
 }
 

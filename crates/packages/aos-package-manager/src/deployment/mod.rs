@@ -4,7 +4,7 @@
 //! handler transport, store retention, and transactions live in `aos-deployment`.
 //! This module adapts retained package generations to those shared libraries.
 
-pub(crate) mod retained;
+pub mod retained;
 
 #[cfg(test)]
 mod tests;
