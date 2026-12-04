@@ -174,37 +174,79 @@ impl SystemdClient {
         self.start_transient_and_wait(unit_name, props).await
     }
 
-    /// Starts a transient `.socket` unit listening on a stream address (`ListenStream=`).
+    /// Starts a transient `.socket` unit paired with an auxiliary socket-activated
+    /// `.service` unit (e.g. `systemd-socket-proxyd`).
+    ///
+    /// Both units must share the same unit prefix (`<base>.socket` and
+    /// `<base>.service`) so systemd routes incoming connections on the socket
+    /// directly to FD 3 (`SD_LISTEN_FDS_START`) of the auxiliary service on demand.
     ///
     /// # Errors
-    /// Returns an error if `StartTransientUnit` fails (e.g. address in use).
-    pub async fn start_transient_socket(
+    /// Returns an error if `StartTransientUnit` fails or the socket fails to bind
+    /// (for example on TCP port conflict).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_transient_socket_proxy(
         &self,
         socket_unit_name: &str,
         service_unit_name: &str,
-        description: &str,
+        socket_description: &str,
         listen_stream: &str,
         socket_mode: Option<u32>,
+        service_description: &str,
+        slice: &str,
+        exec_path: &str,
+        argv: Vec<String>,
+        service_extra_props: Vec<(String, Value<'_>)>,
     ) -> Result<(), String> {
         let _ = self.reset_failed_unit(socket_unit_name).await;
+        let _ = self.reset_failed_unit(service_unit_name).await;
 
         let listen: Vec<(String, String)> = vec![("Stream".to_string(), listen_stream.to_string())];
-        let mut props: Vec<(String, Value<'_>)> = vec![
+        let mut sock_props: Vec<(String, Value<'_>)> = vec![
             (
                 "Description".to_string(),
-                Value::from(description.to_string()),
+                Value::from(socket_description.to_string()),
             ),
             ("Listen".to_string(), Value::from(listen)),
             (
-                "Service".to_string(),
-                Value::from(service_unit_name.to_string()),
+                "CollectMode".to_string(),
+                Value::from("inactive-or-failed".to_string()),
             ),
         ];
         if let Some(mode) = socket_mode {
-            props.push(("SocketMode".to_string(), Value::U32(mode)));
+            sock_props.push(("SocketMode".to_string(), Value::U32(mode)));
         }
 
-        self.start_transient_and_wait(socket_unit_name, props).await
+        let mut svc_props: Vec<(String, Value<'_>)> = vec![
+            (
+                "Description".to_string(),
+                Value::from(service_description.to_string()),
+            ),
+            ("Slice".to_string(), Value::from(slice.to_string())),
+            ("Type".to_string(), Value::from("simple".to_string())),
+            (
+                "CollectMode".to_string(),
+                Value::from("inactive-or-failed".to_string()),
+            ),
+            (
+                "BindsTo".to_string(),
+                Value::from(vec![socket_unit_name.to_string()]),
+            ),
+            (
+                "After".to_string(),
+                Value::from(vec![socket_unit_name.to_string()]),
+            ),
+            (
+                "ExecStart".to_string(),
+                Value::from(vec![(exec_path.to_string(), argv, false)]),
+            ),
+        ];
+        svc_props.extend(service_extra_props);
+
+        let aux: Vec<(String, Vec<(String, Value<'_>)>)> =
+            vec![(service_unit_name.to_string(), svc_props)];
+        self.start_transient_with_aux(socket_unit_name, sock_props, aux)
+            .await
     }
 
     async fn start_transient_and_wait(
@@ -212,7 +254,16 @@ impl SystemdClient {
         unit_name: &str,
         props: Vec<(String, Value<'_>)>,
     ) -> Result<(), String> {
-        let aux: Vec<(String, Vec<(String, Value<'_>)>)> = Vec::new();
+        self.start_transient_with_aux(unit_name, props, Vec::new())
+            .await
+    }
+
+    async fn start_transient_with_aux(
+        &self,
+        unit_name: &str,
+        props: Vec<(String, Value<'_>)>,
+        aux: Vec<(String, Vec<(String, Value<'_>)>)>,
+    ) -> Result<(), String> {
         let reply = self
             .conn
             .call_method(
@@ -230,7 +281,7 @@ impl SystemdClient {
             .deserialize()
             .map_err(|e| format!("deserialize job path: {e}"))?;
         self.wait_for_job(&job_path, unit_name).await?;
-        if unit_name.ends_with(".service") {
+        if unit_name.ends_with(".service") || unit_name.ends_with(".socket") {
             let obs = self.observe_unit(unit_name).await;
             if obs.unit_state() == UnitState::Absent {
                 return Err(format!("unit {unit_name} failed to reach active state"));
