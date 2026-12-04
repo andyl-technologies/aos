@@ -1,0 +1,12 @@
+{"wellFormed": false,
+ "signed":
+ {"root":
+  "74657272616e652d746f6b656e2d726f6f742d763100846a7465616d2d6275696c648183008281656865616473018202011a713fb300421111",
+  "blocks": []},
+ "readBack": false,
+ "id":
+ "blake3:023862aa8321eb381b6979690cf572333a4ba69a7cfb6dd093f76e8a36168e20",
+ "bytes":
+ "83846a7465616d2d6275696c648183008281656865616473018202011a713fb3004211115840a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a180",
+ "authorization":
+ "Terrane g4RqdGVhbS1idWlsZIGDAIKBZWhlYWRzAYICARpxP7MAQhERWEChoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhgA"}

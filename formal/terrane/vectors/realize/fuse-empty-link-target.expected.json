@@ -1,0 +1,23 @@
+{"sees":
+ [{"path": ["link"],
+   "image":
+   {"uid": 0,
+    "time": 1,
+    "target": "",
+    "size": 0,
+    "nlink": 1,
+    "mode": "0777",
+    "kind": "symlink",
+    "gid": 0,
+    "bytes": null},
+   "fuse":
+   {"uid": 0,
+    "time": 1,
+    "target": "",
+    "size": 0,
+    "nlink": 1,
+    "mode": "0777",
+    "kind": "symlink",
+    "gid": 0,
+    "bytes": null}}],
+ "how": "fuse"}

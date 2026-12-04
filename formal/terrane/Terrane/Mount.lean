@@ -27,13 +27,50 @@ private upper and work directory, which must be two directories on one
 filesystem that supports `trusted.*` attributes. `Overlay` says how its
 upper directory becomes a commit.
 
-Every mount is made with `mount(2)`; this module fixes the filesystem type,
-flags, and data string of each (`MountCall`). Overlayfs splits its data
-string at commas and a `lowerdir` value at colons, and treats a backslash as
-escaping the next byte. A path therefore goes into the string with every
-backslash, comma, and colon preceded by a backslash (`escape`). A path that
-is not absolute or contains a NUL byte, and a data string longer than one
-page allows, are refused instead (`writableMount`, `imageMount`).
+The read-only mount is read by users other than the one the server runs
+as: build users, and the kernel acting for the overlayfs mounts above it. It
+is therefore mounted with `allow_other`, without which the kernel refuses
+every other user before looking at a mode, and with `default_permissions`,
+which makes the kernel check the reported modes itself. With the fixed
+attributes this gives one policy for every mount of every tree: anyone may
+read any file and enter any directory, and nobody may write.
+
+## How the overlay mounts are made
+
+The two overlay mounts are made with the new mount interface: `fsopen`, one
+`fsconfig` call per entry of `imageConfig` or `writableConfig`, `fsconfig`
+with `FSCONFIG_CMD_CREATE`, then `fsmount` and `move_mount`. Every layer is
+passed as an open directory descriptor (`FSCONFIG_SET_FD`), never as a path
+string. A descriptor carries no text for the kernel to parse, so no byte of
+a path can be read as a separator, there is nothing to escape, and no length
+limit applies (`config_layers`). This needs Linux 6.13 or later.
+
+Checked against the Linux 6.18 source (`fs/overlayfs/params.c`,
+`fs/fsopen.c`) and `Documentation/filesystems/overlayfs.rst`:
+
+* the keys `lowerdir+` and `datadir+` exist since 6.8, and each call appends
+  one layer; a `datadir+` layer is data-only;
+* all of `lowerdir+`, `datadir+`, `upperdir`, and `workdir` accept a
+  descriptor since 6.13;
+* a string value is at most 255 bytes, and a string `upperdir` or `workdir`
+  still has its backslashes removed, which is why strings are not used.
+
+On a kernel older than 6.13 the fallback is `mount(2)` with one data string
+(`imageCall`, `writableCall`). There the kernel splits the string at commas
+and a `lowerdir` value at colons, and a backslash makes the next byte
+ordinary (`splitFrom`, `unescapeFrom`, which follow `ovl_next_opt`,
+`ovl_parse_param_split_lowerdirs`, and `ovl_unescape` of that source). A
+path goes into the string with a backslash before every backslash, comma,
+and colon (`escape`). A path that is not absolute or contains a NUL byte,
+and a data string longer than a page allows, are refused (`writableMount`,
+`imageMount`).
+
+The model of the kernel's string parsing is a reading of one kernel
+version's source, not a kernel guarantee. An implementation must confirm it
+with a test in a virtual machine on each kernel it supports: mount with
+paths that contain a comma, a colon, a backslash, and the text of another
+option, and compare `/proc/self/mountinfo` with the intended layers. The
+same test covers the descriptor form.
 
 ## Theorems
 
@@ -44,15 +81,17 @@ page allows, are refused instead (`writableMount`, `imageMount`).
 * `open_valid`, `lookup_valid`, `lookup_assigns`, `lookup_stable`,
   `ino_distinct`: on one connection a node keeps its number, and two nodes
   never share one.
-* `unescape_escape`: the kernel recovers each path exactly.
-* `writable_options`, `image_options`, `image_layers`, `writable_layers`:
-  whatever bytes the paths hold, the kernel reads the data string as exactly
-  the intended options and the intended layers.
+* `everyone_reaches`, `everyone_reads`, `everyone_traverses`,
+  `nobody_writes`, `no_write_bits`: every user can read every file and list
+  and enter every directory of the read-only mount, and no user can write.
+* `config_layers`: with descriptors, the layers the kernel uses are the
+  given paths, for any bytes.
+* `unescape_escape`, `writable_options`, `image_options`, `image_layers`,
+  `writable_layers`: in the fallback, whatever bytes the paths hold, the
+  kernel reads the data string as exactly the intended options and layers.
 -/
 
 namespace Terrane.Mount
-
-open Surface (nodeAt)
 
 /-! ## Attributes -/
 
@@ -253,7 +292,7 @@ structure Stat where
 link: the report and the connection afterwards, or nothing when the path
 names no node. -/
 def stat (conn : Conn) (tree : Node) (path : Path) : Option (Conn × Stat) :=
-  match nodeAt path tree with
+  match Tree.lookup tree path with
   | some node => some ((conn.lookup path).1, { ino := (conn.lookup path).2, attr := attr node })
   | none => none
 
@@ -262,7 +301,7 @@ path: no connection state, mount, host, or time enters it. -/
 theorem stat_attr (first second : Conn) (tree : Node) (path : Path) :
     (stat first tree path).map (·.2.attr) = (stat second tree path).map (·.2.attr) := by
   unfold stat
-  cases nodeAt path tree <;> rfl
+  cases Tree.lookup tree path <;> rfl
 
 /-! ## Option strings -/
 
@@ -479,12 +518,13 @@ def MountCall.data (call : MountCall) : Bytes :=
 def dataLimit : Nat := 4095
 
 /-- The read-only mount: flags `ro,nosuid,nodev`; the kernel checks
-permissions from the reported modes (`default_permissions`). `fd` is the
-FUSE device descriptor, and `uid` and `gid` are the server's own. -/
+permissions from the reported modes (`default_permissions`) and lets users
+other than the server's reach the mount (`allow_other`). `fd` is the FUSE
+device descriptor, and `uid` and `gid` are the server's own. -/
 def readOnlyMount (fd uid gid : Nat) : MountCall :=
   { fstype := ascii "fuse.terrane", source := ascii "terrane", flags := [.readOnly, .noSuid, .noDev],
     options := [ascii "fd=" ++ decimal fd, ascii "rootmode=40000", ascii "user_id=" ++ decimal uid,
-      ascii "group_id=" ++ decimal gid, ascii "default_permissions"] }
+      ascii "group_id=" ++ decimal gid, ascii "default_permissions", ascii "allow_other"] }
 
 /-- The image mount. `image` is where the composefs image is mounted; it is
 the only metadata layer. `sealedDir` is the sealed directory; after `::` it
@@ -579,5 +619,158 @@ theorem image_layers (image sealedDir : Bytes) :
 /-- The kernel reads the writable mount's `lowerdir` value as one layer. -/
 theorem writable_layers (lower : Bytes) : split colon (escape lower) = [escape lower] :=
   splitFrom_sealed colon _ false (sealed_escape (.inr rfl) lower)
+
+/-! ## Who may do what on the read-only mount -/
+
+/-- A kind of access. -/
+inductive Access where
+  /-- Read a file's bytes or list a directory. -/
+  | read
+  /-- Change a file or a directory's entries. -/
+  | write
+  /-- Execute a file or look a name up in a directory. -/
+  | execute
+  deriving DecidableEq, Repr
+
+/-- The permission bit of an access within one class's three bits. -/
+def Access.bit : Access → Nat
+  | .read => 4
+  | .write => 2
+  | .execute => 1
+
+/-- The three permission bits that apply to a caller: the owner's when the
+caller's user is the owner, else the group's when the caller is in the
+group, else the others'. -/
+def classBits (attr : Attr) (uid : Nat) (groups : List Nat) : Nat :=
+  if uid = attr.uid then attr.mode / 64 % 8
+  else if attr.gid ∈ groups then attr.mode / 8 % 8
+  else attr.mode % 8
+
+/-- Whether the mode bits grant an access to a caller without privilege.
+This is the check `default_permissions` makes the kernel perform. -/
+def permits (attr : Attr) (uid : Nat) (groups : List Nat) (access : Access) : Bool :=
+  classBits attr uid groups / access.bit % 2 = 1
+
+/-- Whether the kernel lets a user reach a FUSE mount at all: the user is
+the server's, or the mount has `allow_other`. -/
+def reaches (call : MountCall) (server uid : Nat) : Bool :=
+  decide (uid = server ∨ ascii "allow_other" ∈ call.options)
+
+/-- Whether a caller may make an access to a node through a mount: the
+caller reaches the mount, a write is not to a read-only mount, and the mode
+bits grant it. -/
+def mayAccess (call : MountCall) (server : Nat) (attr : Attr) (uid : Nat) (groups : List Nat)
+    (access : Access) : Bool :=
+  reaches call server uid && !(decide (access = .write) && decide (Flag.readOnly ∈ call.flags)) &&
+    permits attr uid groups access
+
+/-- Every user reaches the read-only mount. -/
+theorem everyone_reaches (fd server gid uid : Nat) : reaches (readOnlyMount fd server gid) server uid = true := by
+  simp [reaches, readOnlyMount]
+
+/-- A file's or directory's mode gives the owner, the group, and everyone
+else the same three bits, so the caller's identity does not matter. -/
+theorem classBits_attr (node : Node) (uid : Nat) (groups : List Nat) :
+    classBits (attr node) uid groups = (attr node).mode % 8 := by
+  cases node with
+  | file executable size content =>
+    cases executable <;> simp only [classBits, attr] <;> by_cases owner : uid = 0 <;>
+      by_cases member : 0 ∈ groups <;> simp [owner, member]
+  | symlink target =>
+    simp only [classBits, attr]
+    by_cases owner : uid = 0 <;> by_cases member : 0 ∈ groups <;> simp [owner, member]
+  | dir entries =>
+    simp only [classBits, attr]
+    by_cases owner : uid = 0 <;> by_cases member : 0 ∈ groups <;> simp [owner, member]
+
+/-- Every user, in any groups, can read every file of the read-only mount. -/
+theorem everyone_reads (fd server gid uid : Nat) (groups : List Nat) (executable : Bool) (size : Nat)
+    (content : ContentRef) :
+    mayAccess (readOnlyMount fd server gid) server (attr (.file executable size content)) uid groups .read =
+      true := by
+  simp only [mayAccess, everyone_reaches, permits, classBits_attr]
+  cases executable <;> simp [attr, Access.bit]
+
+/-- Every user, in any groups, can list and enter every directory of the
+read-only mount. -/
+theorem everyone_traverses (fd server gid uid : Nat) (groups : List Nat) (entries : List (Bytes × Node)) :
+    mayAccess (readOnlyMount fd server gid) server (attr (.dir entries)) uid groups .read = true ∧
+      mayAccess (readOnlyMount fd server gid) server (attr (.dir entries)) uid groups .execute = true := by
+  simp only [mayAccess, everyone_reaches, permits, classBits_attr]
+  simp [attr, Access.bit]
+
+/-- Nobody can write through the read-only mount, whatever the node and
+whoever the caller: the mount is read-only. -/
+theorem nobody_writes (fd server gid uid : Nat) (groups : List Nat) (node : Node) :
+    mayAccess (readOnlyMount fd server gid) server (attr node) uid groups .write = false := by
+  simp [mayAccess, readOnlyMount]
+
+/-- No file or directory has a write bit for anyone, so the modes alone
+refuse a write, also through a mount stacked above this one. -/
+theorem no_write_bits (uid : Nat) (groups : List Nat) (node : Node) (notLink : (attr node).kind ≠ .symlink) :
+    permits (attr node) uid groups .write = false := by
+  simp only [permits, classBits_attr]
+  cases node with
+  | file executable size content => cases executable <;> simp [attr, Access.bit]
+  | symlink target => simp [attr] at notLink
+  | dir entries => simp [attr, Access.bit]
+
+/-! ## Overlay mounts by descriptor -/
+
+/-- One `fsconfig` call on an overlayfs context. -/
+inductive Config where
+  /-- `FSCONFIG_SET_FD`: the layer `key` is the directory at `path`, passed
+  as a descriptor opened with `O_PATH | O_DIRECTORY | O_CLOEXEC`. -/
+  | descriptor (key : Bytes) (path : Bytes)
+  /-- `FSCONFIG_SET_STRING` of a fixed value. -/
+  | string (key : Bytes) (value : Bytes)
+  /-- `FSCONFIG_SET_FLAG`. -/
+  | flag (key : Bytes)
+  deriving DecidableEq, Repr
+
+/-- The image mount's `fsconfig` calls, in order, before
+`FSCONFIG_CMD_CREATE`. The mount is then attached with `nosuid` and
+`nodev`. -/
+def imageConfig (image sealedDir : Bytes) : List Config :=
+  [.descriptor (ascii "lowerdir+") image, .descriptor (ascii "datadir+") sealedDir,
+    .string (ascii "metacopy") (ascii "on"), .string (ascii "redirect_dir") (ascii "follow"),
+    .string (ascii "verity") (ascii "require"), .flag (ascii "ro")]
+
+/-- The writable mount's `fsconfig` calls, in order, before
+`FSCONFIG_CMD_CREATE`. The mount is then attached with `nosuid` and
+`nodev`. -/
+def writableConfig (lower upper work : Bytes) : List Config :=
+  [.descriptor (ascii "lowerdir+") lower, .descriptor (ascii "upperdir") upper,
+    .descriptor (ascii "workdir") work, .string (ascii "redirect_dir") (ascii "off"),
+    .string (ascii "metacopy") (ascii "off"), .string (ascii "index") (ascii "off")]
+
+/-- The image mount's calls, or nothing when a path is not absolute or
+contains a NUL byte. -/
+def imageSetup (image sealedDir : Bytes) : Option (List Config) :=
+  if acceptable image && acceptable sealedDir then some (imageConfig image sealedDir) else none
+
+/-- The writable mount's calls, or nothing when a path is not absolute or
+contains a NUL byte. -/
+def writableSetup (lower upper work : Bytes) : Option (List Config) :=
+  if acceptable lower && acceptable upper && acceptable work then some (writableConfig lower upper work)
+  else none
+
+/-- The layer a call gives the kernel: its key and the directory the
+descriptor is open on. The kernel takes the directory from the descriptor
+and parses nothing. -/
+def Config.layer : Config → Option (Bytes × Bytes)
+  | .descriptor key path => some (key, path)
+  | .string _ _ => none
+  | .flag _ => none
+
+/-- With descriptors the kernel's layers are the given directories, in the
+given roles, for any bytes in their paths: nothing is escaped and nothing
+can be misread. -/
+theorem config_layers (image sealedDir lower upper work : Bytes) :
+    (imageConfig image sealedDir).filterMap Config.layer =
+        [(ascii "lowerdir+", image), (ascii "datadir+", sealedDir)] ∧
+      (writableConfig lower upper work).filterMap Config.layer =
+        [(ascii "lowerdir+", lower), (ascii "upperdir", upper), (ascii "workdir", work)] :=
+  ⟨rfl, rfl⟩
 
 end Terrane.Mount

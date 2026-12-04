@@ -1,0 +1,40 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": []
+ },
+ "requests": [
+  {
+   "call": "writeBlob",
+   "digest": {
+    "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "size": 5
+   },
+   "bytes": "hello"
+  },
+  {
+   "call": "writeBlob",
+   "digest": {
+    "hash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "size": 5
+   },
+   "bytes": "hello"
+  },
+  {
+   "call": "updateActionResult",
+   "action": {
+    "hash": "bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6",
+    "size": 8
+   },
+   "result": "result-of-action-1"
+  },
+  {
+   "call": "updateActionResult",
+   "action": {
+    "hash": "bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6",
+    "size": 8
+   },
+   "result": "result-of-action-1"
+  }
+ ]
+}

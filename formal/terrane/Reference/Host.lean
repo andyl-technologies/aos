@@ -3,13 +3,15 @@ import Terrane.Host.Seal
 import Terrane.Host.Cache
 import Terrane.Host.Evict
 import Terrane.Host.Recover
+import Terrane.Ident
 
 /-!
 # Reference commands: Host
 
 `seal` answers from `Terrane.Host.Seal`, `cache` from `Terrane.Host.Cache`,
-`evict` from `Terrane.Host.Evict`, and `recover` from `Terrane.Host.Recover`.
-This file only translates JSON; it decides nothing itself.
+`evict` and `reclaim` from `Terrane.Host.Evict`, and `recover` from
+`Terrane.Host.Recover`. This file only translates JSON; it decides nothing
+itself.
 
 The host cache model is parametric in the function that computes a content
 id from bytes. The vectors use the simplest one: the id of a body is the
@@ -19,6 +21,10 @@ so an implementation replays a vector by substituting its real id for each
 body. A body `TEXT` is a JSON string taken as UTF-8 bytes; an id or key `ID`
 is a JSON string. A file mode is a string of octal digits, for example
 `"400"`.
+
+`seal` can also run with real ids (`"ids": "blake3"`): the id of a body is
+then the text form of `Terrane.Ident.id .chunk`, which is the content id of
+a file no larger than the chunker's minimum.
 -/
 
 open Lean Terrane Terrane.Host
@@ -33,6 +39,9 @@ def text (b : Bytes) : String := (String.fromUTF8? ⟨b.toArray⟩).getD ""
 
 /-- The content id function of the vectors: a body's id is its text. -/
 def measure (b : Bytes) : String := text b
+
+/-- The real content id of a small file, in its text form. -/
+def measureBlake3 (b : Bytes) : String := text (Ident.text (Ident.id .chunk b))
 
 def field (τ : Type) [FromJson τ] (j : Json) (key : String) : Except String τ :=
   j.getObjValAs? τ key
@@ -53,7 +62,7 @@ def accepted (ok : Bool) : Json := if ok then "accepted" else "refused"
 /-! ## `seal`: the sealer's steps
 
 ```text
-input:  {"steps": [STEP, ...]}
+input:  {"steps": [STEP, ...], "ids": "text" | "blake3"}    ("ids" optional: "text")
 STEP:   {"do": "create", "name": N, "inode": I}
       | {"do": "write", "name": N, "bytes": TEXT}
       | {"do": "close" | "verity" | "chmod" | "fsync" | "unlink", "name": N}
@@ -111,6 +120,10 @@ def sealedJson (s : Fs String) (id : String) : Option Json := do
 
 def run (j : Json) : Except String Json := do
   let ops := (← (← field (List Json) j "steps").mapM parseStep).flatten
+  let measure ← match fieldOr String j "ids" "text" with
+    | "text" => pure measure
+    | "blake3" => pure measureBlake3
+    | other => throw s!"unknown ids {other}"
   let (final, results) := Seal.run measure Fs.empty ops
   let ids := (ops.flatMap fun op => (mentions op).1).eraseDups
   let names := (ops.flatMap fun op => (mentions op).2).eraseDups
@@ -230,7 +243,8 @@ end CacheCommand
 
 ```text
 input:  {"capacity": C, "probation": [ITEM, ...], "main": [ITEM, ...],
-         "events": [EVENT, ...], "pinned": [ID, ...], "need": N, "limit": K}
+         "events": [EVENT, ...], "pinned": [ID, ...], "need": N, "limit": K,
+         "covered": [ID, ...]}                                    optional
 ITEM:   {"key": ID, "size": N, "accessed": B}
 EVENT:  {"do": "insert", "key": ID, "size": N} | {"do": "access", "key": ID}
       | {"do": "forget", "key": ID}
@@ -241,7 +255,8 @@ output: {"victims": [{"key": ID, "size": N}, ...], "freed": N, "examined": N,
 Each queue lists its head first. The events, which may be omitted, are
 applied to the queues in order; then a plan is made to free `need` bytes
 examining at most `limit` queue heads, with the keys in `pinned` pinned or in
-grace. The output queues are those after the plan. -/
+grace. The output queues are those after the plan. With `covered`, the plan
+is `planPreferring`: covered, unpinned entries are taken first. -/
 
 namespace EvictCommand
 
@@ -267,7 +282,11 @@ def run (j : Json) : Except String Json := do
       main := ← (fieldOr (List Json) j "main" []).mapM parseItem }
   let queues ← (fieldOr (List Json) j "events" []).foldlM event start
   let pinned ← field (List String) j "pinned"
-  let result := plan pinned.contains (← field Nat j "limit") queues (← field Nat j "need")
+  let limit ← field Nat j "limit"
+  let need ← field Nat j "need"
+  let result := match (j.getObjValAs? (List String) "covered").toOption with
+    | some covered => planPreferring pinned.contains covered.contains limit queues need
+    | none => plan pinned.contains limit queues need
   return Json.mkObj
     [("victims", Json.arr (result.victims.map fun v =>
         Json.mkObj [("key", v.key), ("size", v.size)]).toArray),
@@ -377,9 +396,49 @@ def run (j : Json) : Except String Json := do
 
 end RecoverCommand
 
+/-! ## `reclaim`: reserve, evicting if needed
+
+```text
+input:  {"limit": L, "grace": G, "ops": [OP, ...],
+         "capacity": C, "probation": [ITEM, ...], "main": [ITEM, ...],
+         "scan": K, "reserve": {"id": R, "amount": A}}
+output: {"outcome": "reserved" | "refused",
+         "ledger": ..., "entries": [...], "leases": [...], "now": T,
+         "probation": [ITEM, ...], "main": [ITEM, ...]}
+```
+
+`ops` are `cache` operations that build the state, as in `cache`. The queues
+are the eviction queues over that state's resident entries. The reservation
+is then attempted with `reserveEvicting`, examining at most `scan` queue
+heads. When it is refused the output state and queues are the input ones. -/
+
+namespace ReclaimCommand
+
+open Cache Evict
+
+def run (j : Json) : Except String Json := do
+  let ops ← (← field (List Json) j "ops").mapM CacheCommand.parseOp
+  let start : State String := State.empty (← field Nat j "limit") (← field Nat j "grace")
+  let state := ops.foldl (fun s op => (CacheCommand.step s op).1) start
+  let queues : Queues String :=
+    { capacity := ← field Nat j "capacity"
+      probation := ← (fieldOr (List Json) j "probation" []).mapM EvictCommand.parseItem
+      main := ← (fieldOr (List Json) j "main" []).mapM EvictCommand.parseItem }
+  let request ← field Json j "reserve"
+  let result := reserveEvicting measure (← field Nat j "scan") state queues
+    (← field Nat request "id") (← field Nat request "amount")
+  let (outcome, state', queues') := match result with
+    | some (state', queues') => ("reserved", state', queues')
+    | none => ("refused", state, queues)
+  return Json.mkObj (("outcome", Json.str outcome) :: CacheCommand.stateFields state' ++
+    [("probation", Json.arr (queues'.probation.map EvictCommand.itemJson).toArray),
+     ("main", Json.arr (queues'.main.map EvictCommand.itemJson).toArray)])
+
+end ReclaimCommand
+
 /-- The `terrane-model` commands of this area: name and JSON function. -/
 def commands : List (String × (Json → Except String Json)) :=
   [("seal", SealCommand.run), ("cache", CacheCommand.run), ("evict", EvictCommand.run),
-   ("recover", RecoverCommand.run)]
+   ("reclaim", ReclaimCommand.run), ("recover", RecoverCommand.run)]
 
 end Reference.Host

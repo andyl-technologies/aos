@@ -1,0 +1,103 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "linux-deps-aaa",
+       "node": {
+        "type": "file",
+        "contents": "A"
+       }
+      },
+      {
+       "name": "linux-deps-bbb",
+       "node": {
+        "type": "file",
+        "contents": "B"
+       }
+      },
+      {
+       "name": "linux-deps-ccc",
+       "node": {
+        "type": "file",
+        "contents": "C"
+       }
+      },
+      {
+       "name": "linux-tools-x",
+       "node": {
+        "type": "file",
+        "contents": "X"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "db557911a56343389a95bb8fe53241aea9cb3eac59af76797ecf7e46c1440854",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "linux-deps-zzz",
+       "node": {
+        "type": "file",
+        "contents": "Z"
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "writtenAt": [
+  {
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-deps-aaa",
+   "position": 5
+  },
+  {
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-deps-bbb",
+   "position": 9
+  },
+  {
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-deps-ccc",
+   "position": 9
+  },
+  {
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-tools-x",
+   "position": 12
+  },
+  {
+   "version": "db557911a56343389a95bb8fe53241aea9cb3eac59af76797ecf7e46c1440854",
+   "key": "linux-deps-zzz",
+   "position": 20
+  }
+ ],
+ "requests": [
+  {
+   "call": "save",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-deps-aaa",
+   "chunks": [
+    "replacement"
+   ],
+   "size": 11,
+   "position": 30
+  },
+  {
+   "call": "lookup",
+   "version": "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "key": "linux-deps-aaa",
+   "restoreKeys": []
+  }
+ ]
+}

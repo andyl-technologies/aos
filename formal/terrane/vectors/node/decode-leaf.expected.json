@@ -1,0 +1,24 @@
+{"level": 0,
+ "items":
+ [{"name": "bin",
+   "entry":
+   {"type": "dir",
+    "root":
+    "blake3:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}},
+  {"name": "big.iso",
+   "entry":
+   {"type": "file",
+    "size": 5000000,
+    "executable": false,
+    "content":
+    {"chunked":
+     "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}},
+  {"name": "link", "entry": {"type": "symlink", "target": "bin/run"}},
+  {"name": "run",
+   "entry":
+   {"type": "file",
+    "size": 12,
+    "executable": true,
+    "content":
+    {"inline":
+     "blake3:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}}]}

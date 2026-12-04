@@ -1,0 +1,9 @@
+{"size": 5,
+ "ref":
+ {"inline":
+  "blake3:0234e862ccc9d0e05e80d57535bfb0a9bf36a8fd3d62b6b038d21038b1e0df79"},
+ "objects":
+ [{"length": 5,
+   "kind": "chunk",
+   "id":
+   "blake3:0234e862ccc9d0e05e80d57535bfb0a9bf36a8fd3d62b6b038d21038b1e0df79"}]}

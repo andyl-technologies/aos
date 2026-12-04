@@ -5,7 +5,9 @@
    "rootmode=40000",
    "user_id=991",
    "group_id=990",
-   "default_permissions"],
+   "default_permissions",
+   "allow_other"],
   "fstype": "fuse.terrane",
   "flags": ["ro", "nosuid", "nodev"],
-  "data": "fd=7,rootmode=40000,user_id=991,group_id=990,default_permissions"}}
+  "data":
+  "fd=7,rootmode=40000,user_id=991,group_id=990,default_permissions,allow_other"}}

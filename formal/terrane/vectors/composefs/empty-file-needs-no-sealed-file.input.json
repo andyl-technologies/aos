@@ -1,0 +1,19 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "empty",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 0,
+     "content": {
+      "inline": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+     }
+    }
+   }
+  ]
+ },
+ "files": []
+}

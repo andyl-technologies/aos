@@ -1,0 +1,7 @@
+{"probation": [],
+ "outcome": "reserved",
+ "now": 0,
+ "main": [{"size": 2, "key": "cc", "accessed": false}],
+ "ledger": {"resident": 2, "reserved": 5, "pending": 0},
+ "leases": [],
+ "entries": [{"size": 2, "place": "resident", "key": "cc"}]}

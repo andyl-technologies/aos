@@ -1,7 +1,7 @@
 import Lean.Data.Json
 import Terrane.Store
 import Terrane.Publish
-import Terrane.Collect
+import Terrane.Collect.Check
 import Terrane.Tiers
 
 /-!
@@ -112,13 +112,17 @@ input:  {"graph": [{"id": S, "refs": [S, ...]}, ...],
          "timing": {"window": N, "grace": N, "delay": N, "skew": N, "listLag": N},
          "state": {"now": N, "lease": N,
                    "packs": [{"id": S, "members": [S, ...], "born": N, "tombstone": N | null}, ...],
-                   "refs": [{"name": S, "created": N, "head": S | null}, ...],
-                   "writers": [{"id": S, "first": N, "known": [S, ...]}, ...],
+                   "refs": [REF, ...],
+                   "writers": [{"id": S, "first": N, "known": [S, ...], "seen": [S, ...]}, ...],
                    "mark": {"taken": N, "live": [S, ...]} | null},
          "steps": [STEP, ...]}
+REF:    {"name": S, "created": N, "head": S | null,
+         "retired": [{"commit": S, "at": N}, ...]}
 STEP:   {"op": "has", "writer": S, "object": S}
+      | {"op": "read", "writer": S, "ref": S}
       | {"op": "upload", "writer": S, "pack": S, "members": [S, ...]}
-      | {"op": "commit", "writer": S, "ref": S, "expect": S | null, "commit": S}
+      | {"op": "commit", "writer": S, "ref": S, "expect": S | null, "commit": S,
+         "descends": B}
       | {"op": "abandon", "writer": S}
       | {"op": "unref", "ref": S}
       | {"op": "mark", "epoch": N, "live": [S, ...]}
@@ -130,13 +134,14 @@ STEP:   {"op": "has", "writer": S, "object": S}
 output: {"steps": [{"accepted": true} | {"accepted": false, "reason": R}, ...],
          "now": N, "lease": N,
          "packs": [{"id": S, "members": [S, ...], "born": N, "tombstone": N | null}, ...],
-         "refs": [{"name": S, "created": N, "head": S | null}, ...],
+         "refs": [REF, ...],
          "resolvable": [S, ...], "readable": [S, ...]}
 ```
 
 `timing` may be omitted; the deployed constants apply. Fields of `state`
-other than `now` may be omitted and are then empty. A `mark` step without
-`live` takes the model's own mark of every ref. A refused step changes
+other than `now` may be omitted and are then empty. A `read` step reads
+whatever the ref holds. `descends` may be omitted and is then false. A `mark` step without `live` takes the model's own
+mark of every ref, retained values included. A refused step changes
 nothing and the steps after it still run. `R` is the name of a
 `Terrane.Collect.Refusal`. `resolvable` lists the objects `has` answers yes
 for at the end, and `readable` the objects some pack holds. -/
@@ -160,13 +165,16 @@ def parsePack (j : Json) : Except String (Pack String String) := do
            born := ← j.getObjValAs? Nat "born", tombstone := optional Nat j "tombstone" }
 
 def parseRef (j : Json) : Except String (Ref String String) := do
+  let retired ← (listed Json j "retired").mapM fun entry => do
+    return (← entry.getObjValAs? String "commit", ← entry.getObjValAs? Nat "at")
   return { name := ← j.getObjValAs? String "name", created := ← j.getObjValAs? Nat "created",
-           head := optional String j "head" }
+           head := optional String j "head", retired := retired }
 
 def parseState (j : Json) : Except String St := do
   let writers ← (listed Json j "writers").mapM fun w => do
     return (← w.getObjValAs? String "id",
-      ({ first := ← w.getObjValAs? Nat "first", known := listed String w "known" } : Writer String))
+      ({ first := ← w.getObjValAs? Nat "first", known := listed String w "known",
+         seen := listed String w "seen" } : Writer String))
   let mark ← match j.getObjVal? "mark" with
     | .ok (.obj m) =>
       pure (some ({ taken := ← (Json.obj m).getObjValAs? Nat "taken",
@@ -185,10 +193,11 @@ def parseStep (j : Json) : Except String (Input String String String String) := 
   let number := fun key => j.getObjValAs? Nat key
   match op with
   | "has" => return .event (.has (← text "writer") (← text "object"))
+  | "read" => return .readRef (← text "writer") (← text "ref")
   | "upload" => return .event (.upload (← text "writer") (← text "pack") (listed String j "members"))
   | "commit" =>
     return .event (.commit (← text "writer") (← text "ref") (optional String j "expect")
-      (← text "commit"))
+      (← text "commit") ((optional Bool j "descends").getD false))
   | "abandon" => return .event (.abandon (← text "writer"))
   | "unref" => return .event (.unref (← text "ref"))
   | "mark" =>
@@ -205,9 +214,11 @@ def parseStep (j : Json) : Except String (Input String String String String) := 
 
 def refusalName : Refusal → String
   | .notResolvable => "notResolvable"
+  | .noSuchRef => "noSuchRef"
   | .noSession => "noSession"
   | .windowExpired => "windowExpired"
   | .refMoved => "refMoved"
+  | .notDescendant => "notDescendant"
   | .closureMissing => "closureMissing"
   | .outOfFuel => "outOfFuel"
   | .staleLease => "staleLease"
@@ -231,7 +242,9 @@ def packJson (p : Pack String String) : Json :=
     ("tombstone", match p.tombstone with | some t => toJson t | none => Json.null)]
 
 def refJson (r : Ref String String) : Json :=
-  Json.mkObj [("name", r.name), ("created", toJson r.created), ("head", optionJson r.head)]
+  Json.mkObj [("name", r.name), ("created", toJson r.created), ("head", optionJson r.head),
+    ("retired", Json.arr (r.retired.map fun entry =>
+      Json.mkObj [("commit", entry.1), ("at", toJson entry.2)]).toArray)]
 
 def run (j : Json) : Except String Json := do
   let (g, fuel) ← parseGraph (listed Json j "graph")

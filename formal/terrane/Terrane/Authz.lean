@@ -1,4 +1,5 @@
 import Terrane.Domains
+import Terrane.Authz.Pattern
 
 /-!
 # Authorization
@@ -23,20 +24,21 @@ Commits are signed with the same key and record only the token's identifier
 and subject.
 
 A grant is a domain, a ref-name pattern, and verbs. The verbs are `read`,
-`fork`, `commit`, `tag`, and `admin`. `commit` and `fork` each imply `read`
-(writing or forking a branch exposes its content), and `admin` implies every
-verb. A fork is two requests: `fork` on the source ref and `commit` on the
+`fork`, `commit`, `tag`, and `admin`. `commit`, `fork`, and `tag` each imply
+`read`: a ref write succeeds or fails according to what the domain holds, so
+whoever may write a ref already learns what a reader learns. `admin` implies
+every verb. A fork is two requests: `fork` on the source ref and `commit` on the
 new ref. A request with no ref asks for the domain's objects: reading packs
 and indexes with `read`, uploading packs with `commit`. Objects are not
 divided by ref. Whoever may read one ref of a domain may fetch any object of
 that domain by identifier; content is separated by domain, never by ref.
 
-A pattern is a list of components, each a literal name or `*` (exactly one
-component), optionally ending in `**` (any number of further components,
-none included). A caveat is `before time`, `ref pattern`, or
-`epoch ref n`. The epoch caveat holds only while the named ref, in the
-request's domain, has epoch `n`; an administrator who raises a ref's epoch
-cuts off every token fenced on the old value at once.
+Patterns are defined in `Terrane.Authz.Pattern`: literal components, `*` for
+exactly one component, and a final `**` for any number more. A caveat is
+`before time`, `ref pattern`, or `epoch name n`. The epoch caveat holds only
+while the named ref, in the request's domain, has epoch `n`; an
+administrator who raises a ref's epoch cuts off every token fenced on the
+old value at once.
 
 The decision is `authorize`. It allows a request exactly when the chain
 verifies, the possession signature verifies, the clock is before the expiry,
@@ -53,16 +55,26 @@ An implementer must: verify the whole chain before reading any grant; verify
 the possession signature against the last holder key on every request; apply
 every block's grants and caveats, never only the last block's; answer a
 refused read as absent; treat the request encoding as covering everything
-the gateway acts on. Freshness of a signed request (a nonce or a signed
-time) belongs to that encoding and is not modeled here.
+the gateway acts on. Freshness of a signed request (its timestamp and nonce)
+is checked by the gateway before this decision and is specified with the
+wire protocol, not here.
+
+The domains a token can read (`Token.readable`) are a function of its grants
+alone: the domains in which every block has a grant that permits `read`.
+The gateway computes every existence answer from exactly these domains
+(`Terrane.Authz.Disclosure`).
 
 Theorems:
 
 * `Verb.implies_refl`, `Verb.implies_trans`, `mem_closure`,
   `permits_closure`: implication is a preorder and `closure` is its closure.
-* `commit_implies_read`, `fork_implies_read`, `admin_implies_all`,
+* `commit_implies_read`, `fork_implies_read`, `Verb.implies_read`,
+  `admin_implies_all`,
   `fork_never_commits`, `Scope.permits_weaker`: the verb rules.
-* `exact_covers`, `everything_covers`, `covers_subtree`: what patterns cover.
+* `Token.mem_readable`, `authorized_readable`, `unreadable_refused`,
+  `readable_no_grant`, `readable_append`: the readable domains are exactly
+  those with a read grant in every block, every allowed read is in one, and
+  attenuation never adds one.
 * `Scope.permits_meet`: a meet allows exactly what both sides allow.
 * `chainOk_iff`: a chain verifies exactly when every block is signed by the
   holder before it.
@@ -116,6 +128,7 @@ def Verb.implies : Verb → Verb → Bool
   | .admin, _ => true
   | .commit, .read => true
   | .fork, .read => true
+  | .tag, .read => true
   | held, wanted => decide (held = wanted)
 
 /-- Every verb. -/
@@ -144,6 +157,10 @@ theorem commit_implies_read : Verb.commit.implies .read = true := rfl
 
 /-- `fork` implies `read`. -/
 theorem fork_implies_read : Verb.fork.implies .read = true := rfl
+
+/-- Every verb implies `read`: whoever may change a ref may see it. -/
+theorem Verb.implies_read (verb : Verb) : verb.implies .read = true := by
+  cases verb <;> rfl
 
 /-- `admin` implies every verb. -/
 theorem admin_implies_all (verb : Verb) : Verb.admin.implies verb = true := rfl
@@ -174,112 +191,6 @@ theorem permits_weaker {verbs : List Verb} {wanted weaker : Verb}
   simp only [permits, List.any_eq_true] at enough ⊢
   obtain ⟨held, isHeld, first⟩ := enough
   exact ⟨held, isHeld, Verb.implies_trans first implied⟩
-
-/-! ## Patterns -/
-
-/-- One component of a pattern. -/
-inductive Segment where
-  /-- Exactly this component. -/
-  | literal (name : Bytes)
-  /-- Any one component, written `*`. -/
-  | any
-  deriving DecidableEq, Repr
-
-/-- A ref-name pattern. -/
-structure Pattern where
-  /-- The leading components, matched one for one. -/
-  segments : List Segment
-  /-- Whether the pattern ends in `**` and so covers every name that
-  continues past `segments`. -/
-  rest : Bool
-  deriving DecidableEq, Repr
-
-/-- Whether a segment accepts a component. -/
-def Segment.admits : Segment → Bytes → Bool
-  | .literal name, component => decide (component = name)
-  | .any, _ => true
-
-/-- Whether segments, followed by `**` when `rest` is set, cover a name. -/
-def coversFrom (rest : Bool) : List Segment → Path → Bool
-  | [], name => rest || name.isEmpty
-  | _ :: _, [] => false
-  | segment :: segments, component :: name =>
-    segment.admits component && coversFrom rest segments name
-
-/-- Whether a pattern covers a ref name. The matcher is total: every pattern
-and every name give an answer. -/
-def Pattern.covers (pattern : Pattern) (name : Path) : Bool :=
-  coversFrom pattern.rest pattern.segments name
-
-/-- The pattern that covers one name. -/
-def Pattern.exact (name : Path) : Pattern :=
-  ⟨name.map .literal, false⟩
-
-/-- The pattern `**`, which covers every name. -/
-def Pattern.everything : Pattern := ⟨[], true⟩
-
-/-- The components of a `/`-separated text. There is always at least one,
-and a component is empty where two separators meet or the text is empty. -/
-def components : Bytes → List Bytes
-  | [] => [[]]
-  | byte :: rest =>
-    if byte = 0x2F then [] :: components rest
-    else
-      match components rest with
-      | [] => [[byte]]
-      | head :: tail => (byte :: head) :: tail
-
-/-- One component of a pattern's text: `*`, or a valid name taken literally.
-`**` is not a segment. -/
-def parseSegment (component : Bytes) : Option Segment :=
-  if component = [0x2A] then some .any
-  else if component = [0x2A, 0x2A] then none
-  else if validName component then some (.literal component)
-  else none
-
-/-- A pattern from its components. `**` is accepted in the final position
-only. -/
-def parseSegments : List Bytes → Option Pattern
-  | [] => none
-  | [component] =>
-    if component = [0x2A, 0x2A] then some ⟨[], true⟩
-    else (parseSegment component).map fun segment => ⟨[segment], false⟩
-  | component :: more =>
-    match parseSegment component, parseSegments more with
-    | some segment, some pattern => some { pattern with segments := segment :: pattern.segments }
-    | _, _ => none
-
-/-- A pattern from its text, such as `heads/pr/*` or `heads/**`, or `none`
-when the text is not a pattern. -/
-def Pattern.parse (text : Bytes) : Option Pattern :=
-  parseSegments (components text)
-
-/-- An exact pattern covers its own name and no other. -/
-theorem exact_covers (name other : Path) :
-    (Pattern.exact name).covers other = decide (other = name) := by
-  simp only [Pattern.exact, Pattern.covers]
-  induction name generalizing other with
-  | nil => cases other <;> simp [coversFrom]
-  | cons head tail ih => cases other <;> simp [coversFrom, Segment.admits, ih]
-
-/-- `**` covers every name. -/
-theorem everything_covers (name : Path) : Pattern.everything.covers name = true := rfl
-
-/-- A pattern ending in `**` that covers a name covers everything under it. -/
-theorem covers_subtree {pattern : Pattern} (isOpen : pattern.rest = true) {name : Path}
-    (covered : pattern.covers name = true) (more : Path) :
-    pattern.covers (name ++ more) = true := by
-  obtain ⟨segments, rest⟩ := pattern
-  simp only [Pattern.covers] at isOpen covered ⊢
-  subst isOpen
-  induction segments generalizing name with
-  | nil => simp [coversFrom]
-  | cons segment segments ih =>
-    cases name with
-    | nil => simp [coversFrom] at covered
-    | cons component name =>
-      simp only [coversFrom, Bool.and_eq_true, List.cons_append] at covered ⊢
-      exact ⟨covered.1, ih covered.2⟩
 
 /-! ## Grants, caveats, requests -/
 
@@ -510,6 +421,62 @@ theorem Token.scope_permits (token : Token) (request : Request) :
 theorem Token.scope_append (token : Token) (block : Block) (signature : Signature) :
     (token.append block signature).scope = token.scope.meet block.scope := by
   simp [Token.scope, Token.append, List.foldl_append]
+
+/-- The grants of each block of a token, authority block first. -/
+theorem Token.scope_layers (token : Token) :
+    token.scope.layers = token.root.grants :: token.links.map fun link => link.block.grants := by
+  have general : ∀ (links : List Link) (init : Scope),
+      (links.foldl (fun scope link => scope.meet link.block.scope) init).layers =
+        init.layers ++ links.map fun link => link.block.grants := by
+    intro links
+    induction links with
+    | nil => simp
+    | cons link rest ih =>
+      intro init
+      rw [List.foldl_cons, ih]
+      simp [Scope.meet, Block.scope]
+  simp [Token.scope, general, RootBlock.scope]
+
+/-- The domains a token can read: those in which every block has a grant
+that permits `read`, on any ref pattern. Each is listed once. Caveats and
+the clock play no part, so the list is fixed for the life of the token. The
+gateway answers `has`, pack, index, presign, and ref queries from these
+domains only. -/
+def Token.readable (token : Token) : List Domain :=
+  ((token.root.grants.map fun grant => grant.domain).filter fun domain =>
+    token.scope.layers.all fun grants =>
+      grants.any fun grant => grant.covers ⟨domain, none, .read⟩).eraseDups
+
+/-- A domain is readable exactly when every block has a grant that covers a
+`read` of the domain's objects. -/
+theorem Token.mem_readable (token : Token) (domain : Domain) :
+    domain ∈ token.readable ↔
+      (token.scope.layers.all fun grants =>
+        grants.any fun grant => grant.covers ⟨domain, none, .read⟩) = true := by
+  simp only [Token.readable, List.mem_eraseDups, List.mem_filter, List.mem_map]
+  refine ⟨fun found => found.2, fun every => ⟨?_, every⟩⟩
+  rw [Token.scope_layers] at every
+  simp only [List.all_cons, Bool.and_eq_true, List.any_eq_true, Grant.covers,
+    decide_eq_true_eq] at every
+  obtain ⟨grant, isGrant, ⟨sameDomain, -⟩, -⟩ := every.1
+  exact ⟨grant, isGrant, sameDomain⟩
+
+/-- A domain no grant of the authority block names is not readable. -/
+theorem readable_no_grant {token : Token} {domain : Domain}
+    (unnamed : ∀ grant, grant ∈ token.root.grants → grant.domain ≠ domain) :
+    domain ∉ token.readable := by
+  simp only [Token.readable, List.mem_eraseDups, List.mem_filter, List.mem_map]
+  rintro ⟨⟨grant, isGrant, sameDomain⟩, -⟩
+  exact unnamed grant isGrant sameDomain
+
+/-- Attenuation never makes a domain readable. -/
+theorem readable_append {token : Token} {block : Block} {signature : Signature}
+    {domain : Domain} (readable : domain ∈ (token.append block signature).readable) :
+    domain ∈ token.readable := by
+  rw [Token.mem_readable] at readable ⊢
+  rw [Token.scope_append] at readable
+  simp only [Scope.meet, List.all_append, Bool.and_eq_true] at readable
+  exact readable.1
 
 /-! ## Chain verification -/
 
@@ -745,6 +712,27 @@ theorem authorize_issued {issued : RootBlock → Prop}
   obtain ⟨block, wasIssued, same⟩ := unforgeable key isIssuer _ _ signed
   cases injective _ _ same
   exact wasIssued
+
+/-- Every allowed request is in a readable domain. -/
+theorem authorized_readable {token : Token} {domain : Domain} {ref : Option Path} {verb : Verb}
+    {possession : Signature}
+    (allowed : authorize scheme issuers now epochs token ⟨domain, ref, verb⟩ possession = true) :
+    domain ∈ token.readable := by
+  simp only [authorize, Bool.and_eq_true] at allowed
+  have weaker := Scope.permits_weaker verb.implies_read allowed.2
+  rw [Token.mem_readable]
+  simp only [Scope.permits, Bool.and_eq_true, List.all_eq_true, List.any_eq_true, Grant.covers,
+    decide_eq_true_eq] at weaker ⊢
+  intro grants layer
+  obtain ⟨grant, isGrant, front, -⟩ := weaker.1 grants layer
+  exact ⟨grant, isGrant, front, rfl⟩
+
+/-- In a domain the token cannot read, every request is refused. -/
+theorem unreadable_refused {token : Token} {domain : Domain} (hidden : domain ∉ token.readable)
+    (ref : Option Path) (verb : Verb) (possession : Signature) :
+    authorize scheme issuers now epochs token ⟨domain, ref, verb⟩ possession = false := by
+  apply Bool.eq_false_iff.mpr
+  exact fun allowed => hidden (authorized_readable allowed)
 
 /-! ## The job token -/
 

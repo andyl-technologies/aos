@@ -1,0 +1,10 @@
+{
+ "key": {
+  "type": "log",
+  "domain": {
+   "private": "team-a"
+  },
+  "name": "heads/main",
+  "seq": 1234
+ }
+}

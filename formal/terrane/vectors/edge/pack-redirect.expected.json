@@ -1,0 +1,7 @@
+{"status": 307,
+ "outcome": "redirect",
+ "detail":
+ {"location":
+  "https://bucket.invalid/public/packs/blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1?expires=1900"},
+ "bytes": "",
+ "body": null}

@@ -1,4 +1,4 @@
-import Terrane.Base
+import Terrane.Tree
 import Terrane.Relation
 
 /-!
@@ -37,11 +37,8 @@ shows, so a stale answer from a cache or a slow tier never moves it
 backwards. A writer publishes its working tree either on an explicit commit
 (*manual*) or also on every `fsync` (*on fsync*); nothing else publishes.
 
-## Tree helpers
-
-`lookup`, `insert`, `erase`, `nodeAt`, and `graft` are the few tree
-operations this area needs. They are defined on any entry list, canonical or
-not, and the theorems about them assume no order.
+Trees are read with `Tree.lookup` and written with `Tree.put`; this module
+adds no tree operation of its own.
 
 ## Theorems
 
@@ -51,8 +48,9 @@ not, and the theorems about them assume no order.
   in the view's subdirectory, whatever `..` components and links it meets.
 * `resolve_outside_irrelevant`: a resolution's answer does not depend on
   anything outside the subdirectory.
-* `replace_root`, `replace_confined`: a write through a view changes the
-  subdirectory and nothing beside it.
+* `replace_root`, `replace_confined`, `replace_canonical`: a write through a
+  view changes the subdirectory and nothing beside it, and keeps the tree
+  canonical.
 * `pinned_fixed`, `reader_monotone`, `reader_shows_published`: a pinned
   reader never moves; a following reader's sequence number never decreases,
   and it always shows exactly one published commit.
@@ -63,174 +61,37 @@ not, and the theorems about them assume no order.
 
 namespace Terrane.Surface
 
-/-! ## Tree helpers -/
-
-/-- The entry with a given name in a directory's entry list. -/
-def lookup (name : Bytes) : List (Bytes × Node) → Option Node
-  | [] => none
-  | (key, node) :: rest => if name = key then some node else lookup name rest
-
-/-- Sets the entry with a given name, replacing one that exists and otherwise
-inserting before the first greater name, so an ascending list stays
-ascending. -/
-def insert (name : Bytes) (node : Node) : List (Bytes × Node) → List (Bytes × Node)
-  | [] => [(name, node)]
-  | (key, old) :: rest =>
-    if name = key then (name, node) :: rest
-    else if name < key then (name, node) :: (key, old) :: rest
-    else (key, old) :: insert name node rest
-
-/-- Removes the entry with a given name. -/
-def erase (name : Bytes) (entries : List (Bytes × Node)) : List (Bytes × Node) :=
-  entries.filter fun entry => entry.1 ≠ name
-
-/-- The node at a path below a node. Only a directory has anything below it;
-symbolic links are not followed. -/
-def nodeAt : Path → Node → Option Node
-  | [], node => some node
-  | name :: rest, .dir entries =>
-    match lookup name entries with
-    | some child => nodeAt rest child
-    | none => none
-  | _ :: _, _ => none
-
-/-- Replaces the node at a path. A path that does not exist leaves the tree
-unchanged. -/
-def graft : Path → Node → Node → Node
-  | [], new, _ => new
-  | name :: rest, new, .dir entries =>
-    match lookup name entries with
-    | some child => .dir (insert name (graft rest new child) entries)
-    | none => .dir entries
-  | _ :: _, _, tree => tree
-
-/-- A lookup finds what was just inserted under the same name. -/
-theorem lookup_insert_self (name : Bytes) (node : Node) (entries : List (Bytes × Node)) :
-    lookup name (insert name node entries) = some node := by
-  induction entries with
-  | nil => simp [insert, lookup]
-  | cons head rest ih =>
-    obtain ⟨key, old⟩ := head
-    by_cases same : name = key
-    · simp [insert, lookup, same]
-    · by_cases less : name < key <;> simp [insert, lookup, same, less, ih]
-
-/-- An insertion does not change what any other name finds. -/
-theorem lookup_insert_ne {name other : Bytes} (differ : other ≠ name) (node : Node)
-    (entries : List (Bytes × Node)) : lookup other (insert name node entries) = lookup other entries := by
-  induction entries with
-  | nil => simp [insert, lookup, differ]
-  | cons head rest ih =>
-    obtain ⟨key, old⟩ := head
-    by_cases same : name = key
-    · subst same
-      simp [insert, lookup, differ]
-    · by_cases less : name < key <;> simp [insert, lookup, same, less, ih, differ]
-
-/-- An insertion replaces an earlier insertion under the same name. -/
-theorem insert_insert (name : Bytes) (first second : Node) (entries : List (Bytes × Node)) :
-    insert name second (insert name first entries) = insert name second entries := by
-  induction entries with
-  | nil => simp [insert]
-  | cons head rest ih =>
-    obtain ⟨key, old⟩ := head
-    by_cases same : name = key
-    · simp [insert, same]
-    · by_cases less : name < key <;> simp [insert, same, less, ih]
-
-/-- Removal, one entry at a time. -/
-theorem erase_cons (name key : Bytes) (old : Node) (rest : List (Bytes × Node)) :
-    erase name ((key, old) :: rest) = if key = name then erase name rest else (key, old) :: erase name rest := by
-  by_cases same : key = name <;> simp [erase, List.filter, same]
-
-/-- A removed name finds nothing. -/
-theorem lookup_erase_self (name : Bytes) (entries : List (Bytes × Node)) :
-    lookup name (erase name entries) = none := by
-  induction entries with
-  | nil => rfl
-  | cons head rest ih =>
-    obtain ⟨key, old⟩ := head
-    rw [erase_cons]
-    split
-    · exact ih
-    · next differ =>
-      have skip : ¬name = key := fun h => differ h.symm
-      simp only [lookup, skip, ite_false]
-      exact ih
-
-/-- A removal does not change what any other name finds. -/
-theorem lookup_erase_ne {name other : Bytes} (differ : other ≠ name) (entries : List (Bytes × Node)) :
-    lookup other (erase name entries) = lookup other entries := by
-  induction entries with
-  | nil => rfl
-  | cons head rest ih =>
-    obtain ⟨key, old⟩ := head
-    rw [erase_cons]
-    split
-    · next same =>
-      have skip : ¬other = key := fun h => differ (h.trans same)
-      simp only [lookup, skip, ite_false]
-      exact ih
-    · simp only [lookup, ih]
+/-! ## Paths in trees -/
 
 /-- Walking a joined path is walking its first part and then its second. -/
-theorem nodeAt_append (first second : Path) (tree : Node) :
-    nodeAt (first ++ second) tree = (nodeAt first tree).bind (nodeAt second) := by
+theorem lookup_append (first second : Path) (tree : Node) :
+    Tree.lookup tree (first ++ second) = (Tree.lookup tree first).bind fun node => Tree.lookup node second := by
   induction first generalizing tree with
   | nil => rfl
   | cons name rest ih =>
-    cases tree with
-    | dir entries =>
-      simp only [List.cons_append, nodeAt]
-      cases lookup name entries with
-      | none => rfl
-      | some child => exact ih child
-    | file executable size content => rfl
-    | symlink target => rfl
+    simp only [List.cons_append, Tree.lookup]
+    cases Tree.child tree name with
+    | none => rfl
+    | some next => exact ih next
 
-/-- After a graft at an existing path, that path holds the new node. -/
-theorem graft_at {path : Path} {tree old : Node} (new : Node) (found : nodeAt path tree = some old) :
-    nodeAt path (graft path new tree) = some new := by
+/-- A `put` at a path that exists in a canonical tree is never refused. -/
+theorem put_exists {tree old : Node} {path : Path} (new : Node) (canonical : Tree.Canonical tree)
+    (found : Tree.lookup tree path = some old) : ∃ result, Tree.put tree path new = some result := by
   induction path generalizing tree with
-  | nil => rfl
+  | nil => exact ⟨new, rfl⟩
   | cons name rest ih =>
     cases tree with
     | dir entries =>
-      simp only [nodeAt] at found
-      simp only [graft]
-      cases child : lookup name entries with
+      simp only [Tree.lookup, Tree.child] at found
+      cases child : Tree.find name entries with
       | none => simp [child] at found
-      | some below =>
+      | some next =>
         simp only [child] at found
-        simp only [nodeAt, lookup_insert_self]
-        exact ih found
-    | file executable size content => simp [nodeAt] at found
-    | symlink target => simp [nodeAt] at found
-
-/-- A graft changes nothing at a path that is neither inside the grafted
-path nor on the way to it. -/
-theorem graft_elsewhere {path other : Path} (new tree : Node) (outside : ¬path <+: other)
-    (notAbove : ¬other <+: path) : nodeAt other (graft path new tree) = nodeAt other tree := by
-  induction path generalizing other tree with
-  | nil => exact absurd List.nil_prefix outside
-  | cons name rest ih =>
-    cases other with
-    | nil => exact absurd List.nil_prefix notAbove
-    | cons step more =>
-      cases tree with
-      | dir entries =>
-        simp only [graft]
-        cases child : lookup name entries with
-        | none => rfl
-        | some below =>
-          by_cases same : step = name
-          · subst same
-            simp only [nodeAt, lookup_insert_self, child]
-            exact ih below (fun h => outside (List.cons_prefix_cons.mpr ⟨rfl, h⟩))
-              (fun h => notAbove (List.cons_prefix_cons.mpr ⟨rfl, h⟩))
-          · simp only [nodeAt, lookup_insert_ne same]
-      | file executable size content => rfl
-      | symlink target => rfl
+        obtain ⟨below, stepped⟩ := ih (canonical.find child) found
+        have valid := (canonical.entry (Tree.mem_of_find child)).1
+        exact ⟨.dir (Tree.insert name below entries), by simp [Tree.put, valid, child, stepped]⟩
+    | file executable size content => simp [Tree.lookup, Tree.child] at found
+    | symlink target => simp [Tree.lookup, Tree.child] at found
 
 /-! ## Views -/
 
@@ -245,27 +106,47 @@ structure View where
 /-- The directory a view shows, or nothing when `subdir` does not name a
 directory. A surface refuses to open such a view. -/
 def View.root (view : View) : Option Node :=
-  match nodeAt view.subdir view.tree with
+  match Tree.lookup view.tree view.subdir with
   | some (.dir entries) => some (.dir entries)
   | _ => none
 
-/-- The view after a write replaced its directory with `root`. -/
+/-- The view after a write replaced its directory with `root`: one
+`Tree.put` at the subdirectory. A refused `put` leaves the view as it was;
+`replace_root` shows that an open view of a canonical tree is never
+refused. -/
 def View.replace (view : View) (root : Node) : View :=
-  { view with tree := graft view.subdir root view.tree }
+  { view with tree := (Tree.put view.tree view.subdir root).getD view.tree }
 
 /-- After a write, the view shows the directory that was written. -/
-theorem replace_root {view : View} {old : Node} (root : Node) (opened : view.root = some old) :
-    nodeAt view.subdir (view.replace root).tree = some root := by
-  unfold View.root at opened
-  split at opened
-  · next entries found => exact graft_at root found
-  · simp at opened
+theorem replace_root {view : View} {old : Node} (root : Node) (canonical : Tree.Canonical view.tree)
+    (opened : view.root = some old) : Tree.lookup (view.replace root).tree view.subdir = some root := by
+  have found : ∃ node, Tree.lookup view.tree view.subdir = some node := by
+    unfold View.root at opened
+    split at opened
+    · next entries found => exact ⟨_, found⟩
+    · simp at opened
+  obtain ⟨node, found⟩ := found
+  obtain ⟨result, done⟩ := put_exists root canonical found
+  have read := Tree.lookup_put [] done
+  simpa [View.replace, done, Tree.lookup] using read
 
 /-- A write through a view changes nothing beside the view's directory. -/
 theorem replace_confined (view : View) (root : Node) {other : Path} (outside : ¬view.subdir <+: other)
     (notAbove : ¬other <+: view.subdir) :
-    nodeAt other (view.replace root).tree = nodeAt other view.tree :=
-  graft_elsewhere root view.tree outside notAbove
+    Tree.lookup (view.replace root).tree other = Tree.lookup view.tree other := by
+  unfold View.replace
+  cases done : Tree.put view.tree view.subdir root with
+  | none => rfl
+  | some result => exact Tree.lookup_put_other done outside notAbove
+
+/-- A write of a canonical directory through a view of a canonical tree
+leaves a canonical tree. -/
+theorem replace_canonical (view : View) {root : Node} (canonical : Tree.Canonical view.tree)
+    (rootCanonical : Tree.Canonical root) : Tree.Canonical (view.replace root).tree := by
+  unfold View.replace
+  cases done : Tree.put view.tree view.subdir root with
+  | none => exact canonical
+  | some result => exact Tree.put_canonical canonical rootCanonical done
 
 /-! ## The surface abstraction -/
 
@@ -402,14 +283,14 @@ The answer is the place reached, as names from `root`, and the node there.
 Every lookup is made in `root`, so no input reaches a node outside it. -/
 def resolve (root : Node) : Nat → Path → List Bytes → Except ResolveError (Path × Node)
   | _, here, [] =>
-    match nodeAt here root with
+    match Tree.lookup root here with
     | some node => .ok (here, node)
     | none => .error .notFound
   | links, here, component :: rest =>
     if component = dot then resolve root links here rest
     else if component = dotDot then resolve root links here.dropLast rest
     else
-      match nodeAt (here ++ [component]) root with
+      match Tree.lookup root (here ++ [component]) with
       | none => .error .notFound
       | some (.dir _) => resolve root links (here ++ [component]) rest
       | some (.file executable size content) =>
@@ -425,7 +306,7 @@ termination_by links _ todo => (links, todo.length)
 place it reports. -/
 theorem resolve_inside (root : Node) (links : Nat) (here : Path) (todo : List Bytes) {place : Path}
     {node : Node} (resolved : resolve root links here todo = .ok (place, node)) :
-    nodeAt place root = some node := by
+    Tree.lookup root place = some node := by
   fun_induction resolve root links here todo <;> simp_all
 
 /-- Resolves path text through a view. The answer is the place reached, as
@@ -444,7 +325,7 @@ symbolic links the tree holds, the node a view resolves lies inside the
 view's subdirectory and is the node of the tree at the place reported. -/
 theorem resolve_confined {view : View} {path : Bytes} {place : Path} {node : Node}
     (resolved : view.resolve path = .ok (place, node)) :
-    view.subdir <+: place ∧ nodeAt place view.tree = some node := by
+    view.subdir <+: place ∧ Tree.lookup view.tree place = some node := by
   unfold View.resolve at resolved
   split at resolved
   · simp at resolved
@@ -453,13 +334,13 @@ theorem resolve_confined {view : View} {path : Bytes} {place : Path} {node : Nod
     · next inner found walked =>
       simp only [Except.ok.injEq, Prod.mk.injEq] at resolved
       have inside := resolve_inside root maxLinks [] (components path) walked
-      have atRoot : nodeAt view.subdir view.tree = some root := by
+      have atRoot : Tree.lookup view.tree view.subdir = some root := by
         unfold View.root at opened
         split at opened
         · next entries isDir => rw [isDir, ← Option.some.inj opened]
         · simp at opened
       refine ⟨resolved.1 ▸ List.prefix_append _ _, ?_⟩
-      rw [← resolved.1, ← resolved.2, nodeAt_append, atRoot]
+      rw [← resolved.1, ← resolved.2, lookup_append, atRoot]
       exact inside
     · simp at resolved
 
@@ -467,7 +348,7 @@ theorem resolve_confined {view : View} {path : Bytes} {place : Path} {node : Nod
 every path alike through it, up to the node reached: nothing outside the
 subdirectory influences a resolution. -/
 theorem resolve_outside_irrelevant (first second : Node) (subdir : Path) (path : Bytes)
-    (same : nodeAt subdir first = nodeAt subdir second) :
+    (same : Tree.lookup first subdir = Tree.lookup second subdir) :
     (View.mk first subdir).resolve path = (View.mk second subdir).resolve path := by
   simp only [View.resolve, View.root, same]
 

@@ -1,0 +1,175 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "README",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 5,
+     "content": {
+      "inline": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   {
+    "name": "bin",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "sub",
+       "node": {
+        "type": "dir",
+        "entries": []
+       }
+      },
+      {
+       "name": "tool",
+       "node": {
+        "type": "file",
+        "executable": true,
+        "size": 10,
+        "content": {
+         "inline": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "empty",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 0,
+     "content": {
+      "inline": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+     }
+    }
+   },
+   {
+    "name": "link",
+    "node": {
+     "type": "symlink",
+     "target": "bin/tool"
+    }
+   }
+  ]
+ },
+ "files": [
+  {
+   "content": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "bytes": "hello",
+   "verity": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  {
+   "content": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "sealed": "blake3:9999999999999999999999999999999999999999999999999999999999999999"
+  },
+  {
+   "content": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "bytes": "",
+   "verity": "3333333333333333333333333333333333333333333333333333333333333333"
+  }
+ ],
+ "requests": [
+  {
+   "op": "lookup",
+   "parent": 1,
+   "name": "README"
+  },
+  {
+   "op": "open",
+   "ino": 16,
+   "writing": false
+  },
+  {
+   "op": "read",
+   "ino": 16,
+   "handle": 1,
+   "offset": 0,
+   "size": 4096
+  },
+  {
+   "op": "read",
+   "ino": 16,
+   "handle": 1,
+   "offset": 1,
+   "size": 3
+  },
+  {
+   "op": "read",
+   "ino": 16,
+   "handle": 1,
+   "offset": 5,
+   "size": 3
+  },
+  {
+   "op": "release",
+   "ino": 16,
+   "handle": 1
+  },
+  {
+   "op": "read",
+   "ino": 16,
+   "handle": 1,
+   "offset": 0,
+   "size": 1
+  },
+  {
+   "op": "open",
+   "ino": 16,
+   "writing": true
+  },
+  {
+   "op": "open",
+   "ino": 1,
+   "writing": false
+  },
+  {
+   "op": "lookup",
+   "parent": 1,
+   "name": "link"
+  },
+  {
+   "op": "open",
+   "ino": 17,
+   "writing": false
+  },
+  {
+   "op": "lookup",
+   "parent": 1,
+   "name": "bin"
+  },
+  {
+   "op": "lookup",
+   "parent": 18,
+   "name": "tool"
+  },
+  {
+   "op": "open",
+   "ino": 19,
+   "writing": false
+  },
+  {
+   "op": "lookup",
+   "parent": 1,
+   "name": "empty"
+  },
+  {
+   "op": "open",
+   "ino": 20,
+   "writing": false
+  },
+  {
+   "op": "read",
+   "ino": 20,
+   "handle": 2,
+   "offset": 0,
+   "size": 16
+  }
+ ]
+}

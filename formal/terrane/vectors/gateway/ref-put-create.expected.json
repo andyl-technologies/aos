@@ -1,0 +1,32 @@
+{"status": 201,
+ "remembered": [{"timestamp": 1000, "nonce": "n-1"}],
+ "outcome": "created",
+ "effects":
+ [{"swapRef": "heads/pr/7",
+   "new":
+   {"target":
+    "blake3:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+    "seq": 1,
+    "retired": [],
+    "epoch": 0},
+   "expected": null,
+   "domain": "public"},
+  {"record":
+   {"target":
+    "blake3:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+    "seq": 1,
+    "retired": [],
+    "epoch": 0},
+   "domain": "public",
+   "appendLog": "heads/pr/7"}],
+ "detail": null,
+ "bytes":
+ "8482005820c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2010080",
+ "body":
+ {"record":
+  {"target":
+   "blake3:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+   "seq": 1,
+   "retired": [],
+   "epoch": 0},
+  "etag": "\"1\""}}

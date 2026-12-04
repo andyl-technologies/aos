@@ -250,7 +250,9 @@ input:  {"tree": TREE, "lookups": [PATH, ...], "list": PATH,
          "image": {"image": STRING, "sealed": STRING},
          "writable": {"lower": STRING, "upper": STRING, "work": STRING}}
 output: {"stats": [STAT | null, ...], "listing": [[NAME, KIND], ...],
-         "readOnly": CALL, "image": CALL | null, "writable": CALL | null}
+         "readOnly": CALL, "image": MOUNT, "writable": MOUNT}
+MOUNT = {"config": [CONFIG, ...] | null, "fallback": CALL | null}
+CONFIG = {"descriptor": KEY, "path": STRING} | {"string": KEY, "value": STRING} | {"flag": KEY}
 STAT  = {"ino": N, "kind": KIND, "mode": OCTAL, "uid": N, "gid": N, "nlink": N,
          "size": N, "blocks": N, "time": N}
 KIND  = "regular" | "symlink" | "directory"
@@ -261,7 +263,8 @@ CALL  = {"fstype": STRING, "source": STRING, "flags": [STRING, ...],
 Every input field is optional, and an output field is present when the
 input that asks for it is. `stats` answers the lookups in order on one new
 connection; `null` is a path that names nothing. `listing` is the directory
-at `list`. A `null` call is a refusal. -/
+at `list`. `config` is the `fsconfig` call list and `fallback` the
+`mount(2)` call for older kernels; `null` is a refusal. -/
 
 /-- A file type's name. -/
 def kindName : Mount.FileKind → String
@@ -295,6 +298,20 @@ def callOptionToJson : Option Mount.MountCall → Except String Json
   | some call => callToJson call
   | none => .ok Json.null
 
+/-- Writes a `CONFIG`. -/
+def configToJson : Mount.Config → Except String Json
+  | .descriptor key path => do return Json.mkObj [("descriptor", ← textOf key), ("path", ← textOf path)]
+  | .string key value => do return Json.mkObj [("string", ← textOf key), ("value", ← textOf value)]
+  | .flag key => do return Json.mkObj [("flag", ← textOf key)]
+
+/-- Writes a `MOUNT`. -/
+def mountToJson (config : Option (List Mount.Config)) (fallback : Option Mount.MountCall) :
+    Except String Json := do
+  let calls ← match config with
+    | some calls => Json.arr <$> (calls.mapM configToJson).map List.toArray
+    | none => pure Json.null
+  return Json.mkObj [("config", calls), ("fallback", ← callOptionToJson fallback)]
+
 /-- The `mount` command. -/
 def mount (j : Json) : Except String Json := do
   let mut fields : List (String × Json) := []
@@ -303,7 +320,7 @@ def mount (j : Json) : Except String Json := do
     if let .ok lookups := j.getObjValAs? (List String) "lookups" then
       fields := fields ++ [("stats", Json.arr (statsJson tree Mount.Conn.open (lookups.map pathOf)).toArray)]
     if let .ok list := j.getObjValAs? String "list" then
-      let entries ← match Surface.nodeAt (pathOf list) tree with
+      let entries ← match Tree.lookup tree (pathOf list) with
         | some node => (Mount.listing node).mapM fun (name, kind) => do
             return Json.arr #[Json.str (← textOf name), Json.str (kindName kind)]
         | none => throw s!"nothing at {list}"
@@ -313,13 +330,16 @@ def mount (j : Json) : Except String Json := do
       (← fuse.getObjValAs? Nat "gid")
     fields := fields ++ [("readOnly", ← callToJson call)]
   if let .ok image := j.getObjVal? "image" then
-    let call := Mount.imageMount (utf8 (← image.getObjValAs? String "image"))
-      (utf8 (← image.getObjValAs? String "sealed"))
-    fields := fields ++ [("image", ← callOptionToJson call)]
+    let layer := utf8 (← image.getObjValAs? String "image")
+    let sealedDir := utf8 (← image.getObjValAs? String "sealed")
+    fields := fields ++
+      [("image", ← mountToJson (Mount.imageSetup layer sealedDir) (Mount.imageMount layer sealedDir))]
   if let .ok writable := j.getObjVal? "writable" then
-    let call := Mount.writableMount (utf8 (← writable.getObjValAs? String "lower"))
-      (utf8 (← writable.getObjValAs? String "upper")) (utf8 (← writable.getObjValAs? String "work"))
-    fields := fields ++ [("writable", ← callOptionToJson call)]
+    let lower := utf8 (← writable.getObjValAs? String "lower")
+    let upper := utf8 (← writable.getObjValAs? String "upper")
+    let work := utf8 (← writable.getObjValAs? String "work")
+    fields := fields ++
+      [("writable", ← mountToJson (Mount.writableSetup lower upper work) (Mount.writableMount lower upper work))]
   return Json.mkObj fields
 
 /-! ## `view`: resolving a path through a view

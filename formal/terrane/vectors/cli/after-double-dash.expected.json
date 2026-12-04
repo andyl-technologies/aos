@@ -1,0 +1,3 @@
+{"words": ["job", "run"],
+ "flags": [{"value": "4", "name": "shards"}, {"value": "0", "name": "shard"}],
+ "args": ["reindex", "heads/main", "-n", "--verbose", "x"]}

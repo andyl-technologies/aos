@@ -1,0 +1,9 @@
+{"effects":
+ [{"site": "home", "ref": "heads/pr/7", "do": "readRef"},
+  {"site": "home",
+   "ref": "heads/pr/7",
+   "new": null,
+   "expect": "c2",
+   "do": "swapRef",
+   "descends": false},
+  {"site": "home", "ref": "heads/pr/7", "do": "writeLog"}]}

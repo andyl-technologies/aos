@@ -1,0 +1,20 @@
+{"signatures": [],
+ "served":
+ "StorePath: /gnu/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3\nURL: nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar\nCompression: none\nFileHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nFileSize: 472\nNarHash: sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5\nNarSize: 472\nReferences: \n",
+ "lines":
+ [["StorePath", "/gnu/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3"],
+  ["URL", "nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar"],
+  ["Compression", "none"],
+  ["FileHash", "sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5"],
+  ["FileSize", "472"],
+  ["NarHash", "sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5"],
+  ["NarSize", "472"],
+  ["References", ""]],
+ "fingerprint":
+ "1;/gnu/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3;sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5;472;",
+ "facts":
+ {"references": [],
+  "narSize": 472,
+  "narHash": "15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5",
+  "name": "libfoo-2.3",
+  "hash": "1b9p07z77phvv2hf6gm9f28syp39f1ag"}}

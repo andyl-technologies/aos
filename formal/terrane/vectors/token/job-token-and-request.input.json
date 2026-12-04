@@ -1,0 +1,64 @@
+{
+  "encode": {
+    "subject": "team-build",
+    "expiry": 1900000000,
+    "holder": "1111111111111111111111111111111111111111111111111111111111111111",
+    "signature": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "grants": [
+      {
+        "domain": "public",
+        "pattern": "heads/**",
+        "verbs": [
+          "commit",
+          "fork"
+        ]
+      }
+    ],
+    "blocks": [
+      {
+        "holder": "2222222222222222222222222222222222222222222222222222222222222222",
+        "signature": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "grants": [
+          {
+            "domain": "public",
+            "pattern": "heads/main",
+            "verbs": [
+              "fork"
+            ]
+          },
+          {
+            "domain": "public",
+            "pattern": "heads/pr/7",
+            "verbs": [
+              "commit"
+            ]
+          }
+        ],
+        "caveats": [
+          {
+            "before": 1800000000
+          },
+          {
+            "ref": "heads/**"
+          },
+          {
+            "epoch": {
+              "ref": "heads/pr/7",
+              "value": 2
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "request": {
+    "domain": "public",
+    "ref": "heads/pr/7",
+    "verb": "commit",
+    "method": "PUT",
+    "target": "/v1/public/refs/heads/pr/7",
+    "body": "record-bytes",
+    "timestamp": 1700000000,
+    "nonce": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+  }
+}

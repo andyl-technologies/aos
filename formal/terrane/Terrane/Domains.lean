@@ -75,7 +75,10 @@ Theorems:
 * `observe_hidden`: whatever an unreadable domain holds changes no answer.
 * `has_own_domain`: `has` reports what the named domain holds and nothing
   about any other domain.
-* `publish_step`: a ref write the gateway accepts is a step of the model.
+* `publish_resolved`, `publish_step`: a ref write the gateway accepts names
+  only objects held by the ref's domain or `public`, and is a step of the
+  model.
+* `publish_unreadable`: no ref write to an unreadable domain is accepted.
 -/
 
 namespace Terrane.Domains
@@ -309,6 +312,11 @@ theorem Sound.addPack (s : Store) (d : Domain) (pack : Digest) (members : List D
     (sound : Sound children s) : Sound children (s.addPack d pack members) :=
   sound.mono (fun e => addPack_refs s d e pack members) fun e x held => by
     simp [addPack_holds, held]
+
+/-- Writing a ref changes what no domain holds. -/
+theorem setRef_holds (s : Store) (d e : Domain) (name : Path) (commit x : Digest) :
+    ((s.setRef d name commit) e).holds x = (s e).holds x := by
+  by_cases same : e = d <;> simp [Store.setRef, Store.update, same, Shelf.holds]
 
 /-- Writing a ref whose commit resolves keeps the rule. -/
 theorem Sound.setRef (s : Store) (d : Domain) (name : Path) (commit : Digest)
@@ -624,15 +632,14 @@ theorem has_own_domain (fuel : Nat) {readable : List Domain} (s : Store) {d : Do
     observe children fuel readable s (.has d ids) = .bits (ids.map (s d).holds) := by
   simp [observe, answer, Query.domain, Store.masked, known]
 
-/-- A ref write the gateway accepts is a step of the model, so the gateway's
-check enforces the reference rule. The check counts `public` only when the
-caller may read it, which is why it reveals nothing about unreadable
+/-- A ref write the gateway accepts names a commit all of whose objects are
+held by the ref's domain or by `public`. The check counts `public` only when
+the caller may read it, which is why it reveals nothing about unreadable
 domains. -/
-theorem publish_step (fuel : Nat) {readable : List Domain} (s : Store) {d : Domain}
-    {commit : Digest} (name : Path)
-    (accepted : observe children fuel readable s (.publish d commit) = .accepted true) :
-    Step children s (s.setRef d name commit) := by
-  refine .publish s d name commit fun x reach => ?_
+theorem publish_resolved (fuel : Nat) {readable : List Domain} (s : Store) {d : Domain}
+    {commit : Digest}
+    (accepted : observe children fuel readable s (.publish d commit) = .accepted true)
+    {x : Digest} (reach : Reach children commit x) : s.visible d x = true := by
   have masked : (s.masked readable).visible d x = true := by
     by_cases known : d ∈ readable
     · simp only [observe, answer, Query.domain, known, ite_true, Answer.accepted.injEq] at accepted
@@ -648,5 +655,20 @@ theorem publish_step (fuel : Nat) {readable : List Domain} (s : Store) {d : Doma
   · by_cases known : Domain.public ∈ readable
     · simpa [known] using held
     · simp [known, Shelf.empty, Shelf.holds] at held
+
+/-- A ref write the gateway accepts is a step of the model, so the gateway's
+check enforces the reference rule. -/
+theorem publish_step (fuel : Nat) {readable : List Domain} (s : Store) {d : Domain}
+    {commit : Digest} (name : Path)
+    (accepted : observe children fuel readable s (.publish d commit) = .accepted true) :
+    Step children s (s.setRef d name commit) :=
+  .publish s d name commit fun _ reach => publish_resolved fuel s accepted reach
+
+/-- A ref write to a domain the caller may not read is never accepted. -/
+theorem publish_unreadable (fuel : Nat) {readable : List Domain} (s : Store) {d : Domain}
+    (hidden : d ∉ readable) (commit : Digest) :
+    observe children fuel readable s (.publish d commit) = .accepted false := by
+  cases fuel <;> simp [observe, answer, Query.domain, hidden, resolves, Store.visible,
+    Store.empty, Shelf.empty, Shelf.holds]
 
 end Terrane.Domains

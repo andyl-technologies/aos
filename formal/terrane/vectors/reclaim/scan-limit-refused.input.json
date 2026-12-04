@@ -1,0 +1,72 @@
+{
+  "limit": 10,
+  "grace": 0,
+  "ops": [
+    {
+      "do": "reserve",
+      "id": 1,
+      "amount": 4
+    },
+    {
+      "do": "admit",
+      "id": 1,
+      "key": "aaaa",
+      "body": "aaaa"
+    },
+    {
+      "do": "reserve",
+      "id": 2,
+      "amount": 4
+    },
+    {
+      "do": "admit",
+      "id": 2,
+      "key": "bbbb",
+      "body": "bbbb"
+    },
+    {
+      "do": "reserve",
+      "id": 3,
+      "amount": 2
+    },
+    {
+      "do": "admit",
+      "id": 3,
+      "key": "cc",
+      "body": "cc"
+    },
+    {
+      "do": "lease",
+      "id": 7,
+      "keys": [
+        "aaaa"
+      ],
+      "expiry": 10
+    }
+  ],
+  "capacity": 10,
+  "probation": [
+    {
+      "key": "aaaa",
+      "size": 4,
+      "accessed": false
+    },
+    {
+      "key": "bbbb",
+      "size": 4,
+      "accessed": false
+    }
+  ],
+  "main": [
+    {
+      "key": "cc",
+      "size": 2,
+      "accessed": false
+    }
+  ],
+  "scan": 1,
+  "reserve": {
+    "id": 9,
+    "amount": 3
+  }
+}

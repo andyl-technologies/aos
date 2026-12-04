@@ -1,0 +1,29 @@
+{"rows":
+ [{"offset": 8,
+   "length": 10,
+   "kind": "manifest",
+   "id":
+   "blake3:92d6bbcc4f559060d53bd44079dcfcfbcd3b267ba8a7549e822ddca44a939fb4",
+   "codec": 0},
+  {"offset": 56,
+   "length": 6,
+   "kind": "node",
+   "id":
+   "blake3:9731bacbb28ae97b9322dd58911ff60a090e6ab84919820b63fc8a6e0464d9ec",
+   "codec": 0},
+  {"offset": 100,
+   "length": 12,
+   "kind": "node",
+   "id":
+   "blake3:c8fe82cca7d97c5da538c811a95b2a305603e5608da14b3a6a17f28d84805314",
+   "codec": 0},
+  {"offset": 150,
+   "length": 8,
+   "kind": "commit",
+   "id":
+   "blake3:ee78922944356d3b4e8990e7cc384f7f440d8987bb70b7bbb27b9c0efe6c56e5",
+   "codec": 0}],
+ "packId":
+ "blake3:caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f",
+ "index":
+ "54524e504b494458caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f0192d6bbcc4f559060d53bd44079dcfcfbcd3b267ba8a7549e822ddca44a939fb400080000000a000000029731bacbb28ae97b9322dd58911ff60a090e6ab84919820b63fc8a6e0464d9ec00380000000600000002c8fe82cca7d97c5da538c811a95b2a305603e5608da14b3a6a17f28d8480531400640000000c00000003ee78922944356d3b4e8990e7cc384f7f440d8987bb70b7bbb27b9c0efe6c56e5009600000008000000"}

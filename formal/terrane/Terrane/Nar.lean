@@ -1,4 +1,5 @@
-import Terrane.Base
+import Terrane.Tree
+import Terrane.Content
 
 /-!
 # The Nix archive format
@@ -48,6 +49,13 @@ functions here fix the bytes.
   the node's literal form.
 * `serialize_injective`: two `Node`s with one archive are the same node,
   when a file's reference is a function of its bytes.
+* `expressible_iff`: the nodes an archive can express are exactly the
+  canonical trees (`Tree.Canonical`) whose sizes fit 64 bits.
+* `serialize_supplied`: such a node serializes whenever the reader returns
+  the bytes of every file in it.
+* `serialize_injective_content`, `serialize_store_content`: the same facts
+  for the content store's own reader and writer, with no hypothesis left
+  about references.
 * `serialize_store`, `store_expressible`: every accepted archive is a
   canonical `Node`, given a way to store file contents, and that node
   serializes to the same archive. `Node` holds exactly what NAR expresses.
@@ -856,5 +864,158 @@ theorem serialize_store {read : ContentRef → Option Bytes} {put : Bytes → Co
     (kept : ∀ bytes, read (put bytes) = some bytes) {bytes : Bytes} {tree : Lit}
     (parsed : parse bytes = some tree) : serialize read (store put tree) = some bytes := by
   simp [serialize, store_expressible put parsed, literal_store kept tree, (parse_sound parsed).2]
+
+/-! ## Canonical trees and the content store -/
+
+mutual
+
+/-- Whether every file size and link target in a node is below 2^64. -/
+def bounded : Node → Bool
+  | .file _ size _ => decide (size < limit)
+  | .symlink target => decide (target.length < limit)
+  | .dir entries => boundedEntries entries
+
+/-- The same for a directory's entries. -/
+def boundedEntries : List (Bytes × Node) → Bool
+  | [] => true
+  | (_, node) :: rest => bounded node && boundedEntries rest
+
+end
+
+/-- Entries are bounded when each is. -/
+theorem boundedEntries_iff (entries : List (Bytes × Node)) :
+    boundedEntries entries = true ↔ ∀ name node, (name, node) ∈ entries → bounded node = true := by
+  induction entries with
+  | nil => simp [boundedEntries]
+  | cons head rest ih =>
+    obtain ⟨key, value⟩ := head
+    simp only [boundedEntries, Bool.and_eq_true, ih]
+    constructor
+    · rintro ⟨first, others⟩ name node member
+      rcases List.mem_cons.mp member with isHead | inRest
+      · cases isHead
+        exact first
+      · exact others name node inRest
+    · intro all
+      exact ⟨all key value List.mem_cons_self,
+        fun name node member => all name node (List.mem_cons_of_mem _ member)⟩
+
+/-- The archive's entry order, each name greater than the one before, is
+the tree's: names strictly ascending. -/
+theorem expressibleEntries_iff (entries : List (Bytes × Node)) : ∀ previous : Option Bytes,
+    expressibleEntries previous entries = true ↔
+      (∀ before, previous = some before → ∀ entry ∈ entries, before < entry.1) ∧ Tree.Sorted entries ∧
+        ∀ name node, (name, node) ∈ entries → validName name = true ∧ expressible node = true := by
+  induction entries with
+  | nil => intro previous; simp [expressibleEntries, Tree.Sorted]
+  | cons head rest ih =>
+    intro previous
+    obtain ⟨key, value⟩ := head
+    have after : follows previous key = true ↔ ∀ before, previous = some before → before < key := by
+      cases previous <;> simp [follows]
+    simp only [expressibleEntries, Bool.and_eq_true, ih (some key), after]
+    constructor
+    · rintro ⟨⟨⟨valid, ordered⟩, good⟩, below, sorted, all⟩
+      refine ⟨?_, List.pairwise_cons.mpr ⟨fun entry member => below key rfl entry member, sorted⟩, ?_⟩
+      · intro before isBefore entry member
+        rcases List.mem_cons.mp member with isHead | inRest
+        · exact isHead ▸ ordered before isBefore
+        · exact List.lt_trans (ordered before isBefore) (below key rfl entry inRest)
+      · intro name node member
+        rcases List.mem_cons.mp member with isHead | inRest
+        · cases isHead
+          exact ⟨valid, good⟩
+        · exact all name node inRest
+    · rintro ⟨bound, sorted, all⟩
+      obtain ⟨below, sortedRest⟩ := List.pairwise_cons.mp sorted
+      exact ⟨⟨⟨(all key value List.mem_cons_self).1,
+        fun before isBefore => bound before isBefore (key, value) List.mem_cons_self⟩,
+        (all key value List.mem_cons_self).2⟩,
+        fun before isBefore entry member => Option.some.inj isBefore ▸ below entry member, sortedRest,
+        fun name node member => all name node (List.mem_cons_of_mem _ member)⟩
+
+/-- What an archive can express is exactly a canonical tree whose file sizes
+and link targets fit 64 bits. NAR adds no constraint of its own to the tree
+data model, and lifts none. -/
+theorem expressible_iff (node : Node) :
+    expressible node = true ↔ Tree.Canonical node ∧ bounded node = true := by
+  induction node using Tree.Node.induct with
+  | file executable size content => simp [expressible, bounded, Tree.Canonical.file]
+  | symlink target => simp [expressible, bounded, Tree.Canonical.symlink]
+  | dir entries ih =>
+    simp only [expressible, bounded, expressibleEntries_iff, boundedEntries_iff]
+    constructor
+    · rintro ⟨_, sorted, all⟩
+      exact ⟨.dir entries sorted (fun name node member => (all name node member).1)
+        (fun name node member => ((ih name node member).mp (all name node member).2).1),
+        fun name node member => ((ih name node member).mp (all name node member).2).2⟩
+    · rintro ⟨canonical, sized⟩
+      exact ⟨fun before isBefore => (by cases isBefore), canonical.sorted, fun name node member =>
+        ⟨(canonical.entry member).1,
+          (ih name node member).mpr ⟨(canonical.entry member).2, sized name node member⟩⟩⟩
+
+/-- Entries read in when each node does. -/
+theorem literalEntries_some {read : ContentRef → Option Bytes} : ∀ entries : List (Bytes × Node),
+    (∀ name node, (name, node) ∈ entries → ∃ tree, literal read node = some tree) →
+    ∃ trees, literalEntries read entries = some trees
+  | [], _ => ⟨[], rfl⟩
+  | (name, node) :: rest, each => by
+    obtain ⟨first, loaded⟩ := each name node List.mem_cons_self
+    obtain ⟨others, loadedRest⟩ := literalEntries_some rest fun other value member =>
+      each other value (List.mem_cons_of_mem _ member)
+    exact ⟨(name, first) :: others, by simp [literalEntries, loaded, loadedRest]⟩
+
+/-- A canonical node reads in whenever the reader returns, for every file at
+every path in it, bytes of the size the file records. -/
+theorem literal_supplied {read : ContentRef → Option Bytes} (node : Node) :
+    Tree.Canonical node →
+    (∀ path executable size content, Tree.lookup node path = some (.file executable size content) →
+      ∃ bytes, read content = some bytes ∧ bytes.length = size) →
+    ∃ tree, literal read node = some tree := by
+  induction node using Tree.Node.induct with
+  | file executable size content =>
+    intro _ supplied
+    obtain ⟨bytes, found, sized⟩ := supplied [] executable size content rfl
+    exact ⟨.file executable bytes, by simp [literal, found, sized]⟩
+  | symlink target => exact fun _ _ => ⟨.symlink target, rfl⟩
+  | dir entries ih =>
+    intro canonical supplied
+    obtain ⟨trees, loaded⟩ := literalEntries_some (read := read) entries fun name node member =>
+      ih name node member (canonical.entry member).2 fun path executable size content found =>
+        supplied (name :: path) executable size content
+          (by simp [Tree.lookup, Tree.child, Tree.find_of_mem canonical.sorted member, found])
+    exact ⟨.dir trees, by simp [literal, loaded]⟩
+
+/-- Every canonical node serializes, given a reader that returns the bytes of
+every file in it. -/
+theorem serialize_supplied {read : ContentRef → Option Bytes} {node : Node}
+    (valid : expressible node = true)
+    (supplied : ∀ path executable size content,
+      Tree.lookup node path = some (.file executable size content) →
+      ∃ bytes, read content = some bytes ∧ bytes.length = size) :
+    ∃ bytes, serialize read node = some bytes := by
+  obtain ⟨tree, loaded⟩ := literal_supplied node ((expressible_iff node).mp valid).1 supplied
+  exact ⟨encode tree, serialize_total valid loaded⟩
+
+/-- With the content store's reader, two nodes with the same archive are the
+same node. The reader verifies every body against its identifier, so a
+reference that reads is the one reference of those bytes. -/
+theorem serialize_injective_content (profile : Chunker.Profile) (hash : Hash) {codec : Content.Codec}
+    (lawful : codec.Lawful) (fetch : Content.Fetch) {first second : Node} {bytes : Bytes}
+    (one : serialize (Content.read profile hash codec fetch) first = some bytes)
+    (two : serialize (Content.read profile hash codec fetch) second = some bytes) : first = second :=
+  serialize_injective (put := fun contents => (Content.store profile hash codec contents).1)
+    (fun _ _ found => Content.read_canonical lawful found) one two
+
+/-- Unpacking an archive into the content store and serializing the result
+gives back the archive, from any source that holds the objects written. -/
+theorem serialize_store_content (profile : Chunker.Profile) (hash : Hash) {codec : Content.Codec}
+    (lawful : codec.Lawful) {fetch : Content.Fetch}
+    (holds : ∀ contents, ∀ object ∈ (Content.store profile hash codec contents).2,
+      fetch object.id = some object.body)
+    {bytes : Bytes} {tree : Lit} (parsed : parse bytes = some tree) :
+    serialize (Content.read profile hash codec fetch)
+      (store (fun contents => (Content.store profile hash codec contents).1) tree) = some bytes :=
+  serialize_store (fun contents => Content.read_store profile hash lawful contents (holds contents)) parsed
 
 end Terrane.Nar

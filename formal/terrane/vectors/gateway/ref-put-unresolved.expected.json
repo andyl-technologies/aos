@@ -1,0 +1,7 @@
+{"status": 404,
+ "remembered": [{"timestamp": 1000, "nonce": "n-1"}],
+ "outcome": "absent",
+ "effects": [],
+ "detail": null,
+ "bytes": "8105",
+ "body": null}

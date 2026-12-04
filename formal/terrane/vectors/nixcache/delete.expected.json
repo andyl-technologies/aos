@@ -1,0 +1,12 @@
+{"tree": {"dir": {"store": {"dir": {}}, "narinfo": {"dir": {}}}},
+ "staged": {"nars": [], "narinfos": []},
+ "responses":
+ [{"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 409, "result": "refused", "error": "referenced"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "read", "status": 404, "result": "absent"},
+  {"verb": "commit", "status": 200, "result": "done"},
+  {"verb": "commit", "status": 404, "result": "refused", "error": "absent"}]}

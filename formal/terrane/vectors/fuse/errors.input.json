@@ -1,0 +1,128 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "README",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 5,
+     "content": {
+      "inline": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     }
+    }
+   },
+   {
+    "name": "bin",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "sub",
+       "node": {
+        "type": "dir",
+        "entries": []
+       }
+      },
+      {
+       "name": "tool",
+       "node": {
+        "type": "file",
+        "executable": true,
+        "size": 10,
+        "content": {
+         "inline": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "empty",
+    "node": {
+     "type": "file",
+     "executable": false,
+     "size": 0,
+     "content": {
+      "inline": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+     }
+    }
+   },
+   {
+    "name": "link",
+    "node": {
+     "type": "symlink",
+     "target": "bin/tool"
+    }
+   }
+  ]
+ },
+ "files": [
+  {
+   "content": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "bytes": "hello",
+   "verity": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  {
+   "content": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "bytes": "#!/bin/sh\n",
+   "verity": "2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  {
+   "content": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+   "bytes": "",
+   "verity": "3333333333333333333333333333333333333333333333333333333333333333"
+  }
+ ],
+ "requests": [
+  {
+   "op": "lookup",
+   "parent": 1,
+   "name": "missing"
+  },
+  {
+   "op": "lookup",
+   "parent": 1,
+   "name": "README"
+  },
+  {
+   "op": "lookup",
+   "parent": 16,
+   "name": "x"
+  },
+  {
+   "op": "readlink",
+   "ino": 16
+  },
+  {
+   "op": "opendir",
+   "ino": 16
+  },
+  {
+   "op": "lookup",
+   "parent": 1,
+   "name": ".."
+  },
+  {
+   "op": "readdir",
+   "ino": 1,
+   "handle": 7,
+   "offset": 0,
+   "size": 4096
+  },
+  {
+   "op": "read",
+   "ino": 16,
+   "handle": 7,
+   "offset": 0,
+   "size": 10
+  },
+  {
+   "op": "release",
+   "ino": 16,
+   "handle": 7
+  }
+ ]
+}

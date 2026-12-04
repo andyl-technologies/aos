@@ -1,0 +1,22 @@
+{"tree":
+ {"type": "dir",
+  "entries":
+  [{"node":
+    {"type": "dir",
+     "entries":
+     [{"node":
+       {"type": "file",
+        "contents":
+        "950 5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80/linux-deps-bbb\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
+     [{"node": {"type": "file", "contents": "B"}, "name": "linux-deps-bbb"},
+      {"node": {"type": "file", "contents": "C"}, "name": "linux-deps-ccc"}]},
+    "name":
+    "5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80"}]},
+ "removed":
+ [["5edb7ed08ddca8303f3aab3e89a46615b88655a239cd53961ba03567ea240d80",
+   "linux-deps-aaa"]]}

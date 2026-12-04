@@ -1,17 +1,452 @@
 import Lean.Data.Json
-import Terrane
+import Reference.Tree
+import Terrane.Cli
+import Terrane.Config
+import Terrane.Procedure
+import Terrane.Checkout
 
 /-!
 # Reference commands: Cli
 
-Placeholder until the area's commands are written.
+`cli` answers from `Terrane.Cli`, `config` from `Terrane.Config`,
+`procedure` from `Terrane.Procedure`, and `checkout` from
+`Terrane.Checkout`. This file only translates JSON; it decides nothing
+itself. Trees, names, paths, and digests cross JSON in the forms
+`Reference.Tree` documents.
 -/
 
-open Lean
+open Lean Terrane
 
 namespace Reference.Cli
 
+open Reference.Tree (nameToJson nameFromJson pathToJson digestToJson contentToJson
+  contentFromJson nodeToJson nodeFromJson notCanonical)
+
+/-- Text as a JSON string. -/
+def textToJson (text : Cli.Text) : Json := Json.str (String.ofList text)
+
+/-- A ref name as a JSON string, in its text form. -/
+def refToJson (name : Refs.Name) : Json := nameToJson name.render
+
+/-- Reads a ref name from its text form. -/
+def refFromJson (j : Json) : Except String Refs.Name := do
+  let text ← j.getStr?
+  match Refs.Name.parse (Reference.Tree.utf8 text) with
+  | some name => pure name
+  | none => throw s!"not a ref name: {text}"
+
+/-! ## `cli`
+
+```text
+input:  {"args": [STRING, ...]}
+output: {"words": [STRING, ...], "args": [STRING, ...],
+         "flags": [{"name": STRING, "value": STRING | null}, ...]}
+     or {"error": CODE, "about": [STRING, ...], "status": 2}
+
+input:  {"view": STRING}
+output: {"ref": STRING, "subdir": PATH} or {"commit": D, "subdir": PATH}
+     or {"error": "badView"}
+
+input:  {"store": STRING}
+output: {"kind": "file", "path": STRING}
+     or {"kind": "s3" | "gs", "bucket": STRING, "prefix": STRING}
+     or {"kind": "gateway", "host": STRING}
+     or {"error": "badStoreUrl"}
+
+input:  {"failure": "usage" | "refused" | "conflict" | "notFound"
+                  | "unavailable" | "corrupt"}
+output: {"status": N}
+```
+
+`args` is the command line without the program name; the answer is
+`Terrane.Cli.parse`. `CODE` and `about` are `Terrane.Cli.Error.code`. `view`
+is answered by `view?`, `store` by `storeUrl?`, and `failure` by
+`Failure.status`. -/
+
+/-- A failure class by name. -/
+def failureFromJson (name : String) : Except String Cli.Failure :=
+  match name with
+  | "usage" => pure .usage
+  | "refused" => pure .refused
+  | "conflict" => pure .conflict
+  | "notFound" => pure .notFound
+  | "unavailable" => pure .unavailable
+  | "corrupt" => pure .corrupt
+  | other => throw s!"unknown failure {other}"
+
+/-- The `cli` command. -/
+def cli (j : Json) : Except String Json := do
+  if let .ok view := j.getObjValAs? String "view" then
+    match Cli.view? view.toList with
+    | some ⟨.ref name, subdir⟩ =>
+      return Json.mkObj [("ref", refToJson name), ("subdir", pathToJson subdir)]
+    | some ⟨.commit id, subdir⟩ =>
+      return Json.mkObj [("commit", digestToJson id), ("subdir", pathToJson subdir)]
+    | none => return Json.mkObj [("error", "badView")]
+  if let .ok store := j.getObjValAs? String "store" then
+    match Cli.storeUrl? store.toList with
+    | some (.file path) => return Json.mkObj [("kind", "file"), ("path", textToJson path)]
+    | some (.s3 bucket under) =>
+      return Json.mkObj
+        [("kind", "s3"), ("bucket", textToJson bucket), ("prefix", textToJson under)]
+    | some (.gs bucket under) =>
+      return Json.mkObj
+        [("kind", "gs"), ("bucket", textToJson bucket), ("prefix", textToJson under)]
+    | some (.gateway host) => return Json.mkObj [("kind", "gateway"), ("host", textToJson host)]
+    | none => return Json.mkObj [("error", "badStoreUrl")]
+  if let .ok failure := j.getObjValAs? String "failure" then
+    return Json.mkObj [("status", (← failureFromJson failure).status)]
+  let args ← j.getObjValAs? (List String) "args"
+  match Cli.parse (args.map String.toList) with
+  | .ok invocation =>
+    return Json.mkObj
+      [("words", Json.arr (invocation.command.words.map textToJson).toArray),
+       ("args", Json.arr (invocation.args.map textToJson).toArray),
+       ("flags", Json.arr (invocation.flags.map fun (name, value) =>
+          Json.mkObj [("name", textToJson name),
+            ("value", match value with
+              | some value => textToJson value
+              | none => Json.null)]).toArray)]
+  | .error error =>
+    return Json.mkObj
+      [("error", textToJson error.code.1),
+       ("about", Json.arr (error.code.2.map textToJson).toArray),
+       ("status", Cli.Failure.usage.status)]
+
+/-! ## `config`
+
+```text
+input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
+                    "location": STRING, "home": BOOL}, ...],
+         "issuers": [HEX, ...],
+         "cache": null | {"directory": STRING, "limit": N, "grace": N},
+         "exposures": [{"view": STRING,
+                        "surface": "mount" | "image" | "nix" | "reapi"
+                                 | "oci" | "actions",
+                        "endpoint": STRING,
+                        "reader": "pinned" | "following",
+                        "writer": null | "manual" | "onFsync",
+                        "tokenFile": STRING}, ...],
+         "timing": {"window": N, "grace": N, "delay": N, "skew": N,
+                    "listLag": N}}
+output: {"problems": [{"problem": CODE, "about": [STRING, ...]}, ...]}
+```
+
+The input is a `Terrane.Config` with the field names of the structure, which
+are also the keys of the TOML file. The answer is `Terrane.Config.problems`
+in order, each as `Problem.code`; an empty list is a valid configuration. A
+field that is missing or of the wrong JSON type is an error of the command,
+not a problem. -/
+
+/-- Reads one tier. -/
+def tierFromJson (j : Json) : Except String Config.Tier := do
+  let kind ← match ← j.getObjValAs? String "kind" with
+    | "directory" => pure Config.StoreKind.directory
+    | "shared" => pure .shared
+    | "bucket" => pure .bucket
+    | "gateway" => pure .gateway
+    | other => throw s!"unknown store kind {other}"
+  return ⟨kind, (← j.getObjValAs? String "location").toList, ← j.getObjValAs? Bool "home"⟩
+
+/-- Reads one exposure. -/
+def exposureFromJson (j : Json) : Except String Config.Exposure := do
+  let surface ← match ← j.getObjValAs? String "surface" with
+    | "mount" => pure Config.SurfaceKind.mount
+    | "image" => pure .image
+    | "nix" => pure .nix
+    | "reapi" => pure .reapi
+    | "oci" => pure .oci
+    | "actions" => pure .actions
+    | other => throw s!"unknown surface {other}"
+  let reader ← match ← j.getObjValAs? String "reader" with
+    | "pinned" => pure Surface.ReaderMode.pinned
+    | "following" => pure .following
+    | other => throw s!"unknown reader mode {other}"
+  let writer ← match ← j.getObjVal? "writer" with
+    | .null => pure none
+    | .str "manual" => pure (some Surface.WriterMode.manual)
+    | .str "onFsync" => pure (some .onFsync)
+    | other => throw s!"unknown writer mode {other}"
+  return {
+    view := (← j.getObjValAs? String "view").toList
+    surface
+    endpoint := (← j.getObjValAs? String "endpoint").toList
+    reader
+    writer
+    tokenFile := (← j.getObjValAs? String "tokenFile").toList
+  }
+
+/-- Reads a configuration. -/
+def configFromJson (j : Json) : Except String Terrane.Config := do
+  let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM tierFromJson
+  let issuers ← (← j.getObjValAs? (List String) "issuers").mapM fun digits =>
+    match Ident.hexDecode (Reference.Tree.utf8 digits) with
+    | some bytes => pure bytes
+    | none => throw s!"not lowercase hexadecimal: {digits}"
+  let cache ← match ← j.getObjVal? "cache" with
+    | .null => pure none
+    | cache => do
+      pure (some (Config.Cache.mk (← cache.getObjValAs? String "directory").toList
+        (← cache.getObjValAs? Nat "limit") (← cache.getObjValAs? Nat "grace")))
+  let exposures ← (← j.getObjValAs? (List Json) "exposures").mapM exposureFromJson
+  let timing ← j.getObjVal? "timing"
+  return {
+    tiers, issuers, cache, exposures
+    timing := {
+      window := ← timing.getObjValAs? Nat "window"
+      grace := ← timing.getObjValAs? Nat "grace"
+      delay := ← timing.getObjValAs? Nat "delay"
+      skew := ← timing.getObjValAs? Nat "skew"
+      listLag := ← timing.getObjValAs? Nat "listLag"
+    }
+  }
+
+/-- The `config` command. -/
+def config (j : Json) : Except String Json := do
+  let config ← configFromJson j
+  return Json.mkObj [("problems", Json.arr ((Config.problems config).map fun problem =>
+    Json.mkObj [("problem", textToJson problem.code.1),
+      ("about", Json.arr (problem.code.2.map textToJson).toArray)]).toArray)]
+
+/-! ## `procedure`
+
+```text
+input:  {"command": COMMAND,
+         "refs": [{"name": REF, "head": O}, ...],
+         "present": [O, ...],
+         "remoteRefs": [{"name": REF, "head": O}, ...],
+         "remotePresent": [O, ...],
+         "graph": [{"object": O, "refs": [O, ...], "data": BOOL}, ...]}
+output: {"effects": [EFFECT, ...]}
+     or {"refused": "wrongSpace" | "notFound" | "exists" | "tagFixed"
+                  | "diverged", "status": N}
+
+COMMAND: {"op": "commit", "ref": REF, "new": O, "objects": [O, ...]}
+       | {"op": "fork", "new": REF, "source": REF}
+       | {"op": "merge", "ref": REF, "theirs": O, "merged": O,
+          "objects": [O, ...]}
+       | {"op": "fold", "source": REF, "target": REF, "merged": O,
+          "objects": [O, ...]}
+       | {"op": "tag", "name": REF, "commit": O}
+       | {"op": "delete", "ref": REF}
+       | {"op": "push", "ref": REF} | {"op": "pull", "ref": REF}
+EFFECT:  {"do": "prepare", "objects": [O, ...]}
+       | {"do": "readRef", "site": SITE, "ref": REF}
+       | {"do": "fetch" | "has", "site": SITE, "objects": [O, ...]}
+       | {"do": "sign", "commit": O}
+       | {"do": "putPack" | "putIndex", "site": SITE, "members": [O, ...]}
+       | {"do": "swapRef", "site": SITE, "ref": REF, "expect": O | null,
+          "new": O | null, "descends": BOOL}
+       | {"do": "writeLog", "site": SITE, "ref": REF}
+SITE:    "home" | "remote"
+```
+
+`O` is any string naming an object; `REF` is a ref name's text. `refs` and
+`present` describe the home store, `remoteRefs` and `remotePresent` the
+other store of a push or pull; all four and `graph` may be omitted when
+empty. `graph` lists each object's direct references and whether it is a
+chunk. The world is `Terrane.Procedure.World.ofGraph` and the answer is
+`Terrane.Procedure.procedure`; `descends` is `claimsDescent`, and `status`
+is the exit status of `Refusal.failure`.
+
+```text
+input:  {"command": {"op": "cycle", "epoch": N, "first": [O, ...],
+                     "candidates": [P, ...], "second": [O, ...],
+                     "doomed": [P, ...]}}
+output: {"steps": [{"do": "mark", "epoch": N, "live": [O, ...]}
+                 | {"do": "tombstone" | "delete" | "restore", "epoch": N,
+                    "pack": P}
+                 | {"do": "wait", "seconds": N}, ...]}
+```
+
+The collector's cycle, `Terrane.Procedure.cycle`, with the constants of
+`Collect.Timing.standard`. `P` is any string naming a pack. -/
+
+/-- An optional object as JSON. -/
+def optionToJson : Option String → Json
+  | some object => Json.str object
+  | none => Json.null
+
+/-- A site as JSON. -/
+def siteToJson : Procedure.Site → Json
+  | .home => "home"
+  | .remote => "remote"
+
+/-- An effect as JSON. -/
+def effectToJson : Procedure.Effect String → Json
+  | .prepare objects => Json.mkObj [("do", "prepare"), ("objects", toJson objects)]
+  | .readRef site ref =>
+    Json.mkObj [("do", "readRef"), ("site", siteToJson site), ("ref", refToJson ref)]
+  | .fetch site objects =>
+    Json.mkObj [("do", "fetch"), ("site", siteToJson site), ("objects", toJson objects)]
+  | .sign commit => Json.mkObj [("do", "sign"), ("commit", commit)]
+  | .has site objects =>
+    Json.mkObj [("do", "has"), ("site", siteToJson site), ("objects", toJson objects)]
+  | .putPack site members =>
+    Json.mkObj [("do", "putPack"), ("site", siteToJson site), ("members", toJson members)]
+  | .putIndex site members =>
+    Json.mkObj [("do", "putIndex"), ("site", siteToJson site), ("members", toJson members)]
+  | .swapRef site ref expect new =>
+    Json.mkObj [("do", "swapRef"), ("site", siteToJson site), ("ref", refToJson ref),
+      ("expect", optionToJson expect), ("new", optionToJson new),
+      ("descends", Procedure.claimsDescent expect new)]
+  | .writeLog site ref =>
+    Json.mkObj [("do", "writeLog"), ("site", siteToJson site), ("ref", refToJson ref)]
+
+/-- Reads a field that may be omitted when empty. -/
+def listField (j : Json) (field : String) : Except String (List Json) :=
+  match j.getObjVal? field with
+  | .ok value => do return (← value.getArr?).toList
+  | .error _ => pure []
+
+/-- Reads the heads of a store's refs. -/
+def headsFromJson (j : Json) (field : String) : Except String (Refs.Name → Option String) := do
+  let heads ← (← listField j field).mapM fun item => do
+    return (← refFromJson (← item.getObjVal? "name"), ← item.getObjValAs? String "head")
+  return fun name => heads.lookup name
+
+/-- Reads a mutating command. -/
+def commandFromJson (j : Json) : Except String (Procedure.Command String) := do
+  let ref (field : String) : Except String Refs.Name := do refFromJson (← j.getObjVal? field)
+  let object (field : String) : Except String String := j.getObjValAs? String field
+  let objects : Except String (List String) := j.getObjValAs? (List String) "objects"
+  match ← j.getObjValAs? String "op" with
+  | "commit" => return .commit (← ref "ref") (← object "new") (← objects)
+  | "fork" => return .fork (← ref "new") (← ref "source")
+  | "merge" => return .merge (← ref "ref") (← object "theirs") (← object "merged") (← objects)
+  | "fold" => return .fold (← ref "source") (← ref "target") (← object "merged") (← objects)
+  | "tag" => return .tag (← ref "name") (← object "commit")
+  | "delete" => return .delete (← ref "ref")
+  | "push" => return .push (← ref "ref")
+  | "pull" => return .pull (← ref "ref")
+  | other => throw s!"unknown command {other}"
+
+/-- A refusal's name. -/
+def refusalName : Procedure.Refusal → String
+  | .wrongSpace => "wrongSpace"
+  | .notFound => "notFound"
+  | .exists => "exists"
+  | .tagFixed => "tagFixed"
+  | .diverged => "diverged"
+
+/-- A collector step as JSON, or nothing for a step the cycle never has. -/
+def stepToJson : Collect.Event String String Unit Unit → Option Json
+  | .mark epoch live => some (Json.mkObj [("do", "mark"), ("epoch", epoch), ("live", toJson live)])
+  | .tombstone epoch pack =>
+    some (Json.mkObj [("do", "tombstone"), ("epoch", epoch), ("pack", pack)])
+  | .delete epoch pack => some (Json.mkObj [("do", "delete"), ("epoch", epoch), ("pack", pack)])
+  | .restore epoch pack => some (Json.mkObj [("do", "restore"), ("epoch", epoch), ("pack", pack)])
+  | .tick elapsed => some (Json.mkObj [("do", "wait"), ("seconds", elapsed)])
+  | _ => none
+
+/-- The `procedure` command. -/
+def procedure (j : Json) : Except String Json := do
+  let command ← j.getObjVal? "command"
+  if (← command.getObjValAs? String "op") = "cycle" then
+    let doomed ← command.getObjValAs? (List String) "doomed"
+    let steps := Procedure.cycle (ρ := Unit) (ω := Unit) Collect.Timing.standard
+      (← command.getObjValAs? Nat "epoch") (← command.getObjValAs? (List String) "first")
+      (← command.getObjValAs? (List String) "candidates")
+      (← command.getObjValAs? (List String) "second") (fun pack => doomed.contains pack)
+    return Json.mkObj [("steps", Json.arr (steps.filterMap stepToJson).toArray)]
+  let graph ← (← listField j "graph").mapM fun item => do
+    return (← item.getObjValAs? String "object",
+      ← item.getObjValAs? (List String) "refs", ← item.getObjValAs? Bool "data")
+  let present ← (← listField j "present").mapM (·.getStr?)
+  let remotePresent ← (← listField j "remotePresent").mapM (·.getStr?)
+  let world := Procedure.World.ofGraph
+    ⟨fun object => ((graph.lookup object).map (·.1)).getD []⟩ (graph.length + 2)
+    (← headsFromJson j "refs") (← headsFromJson j "remoteRefs")
+    (fun object => present.contains object) (fun object => remotePresent.contains object)
+    (fun object => ((graph.lookup object).map (·.2)).getD false)
+  match Procedure.procedure world (← commandFromJson command) with
+  | .ok effects => return Json.mkObj [("effects", Json.arr (effects.map effectToJson).toArray)]
+  | .error refusal =>
+    return Json.mkObj [("refused", refusalName refusal), ("status", refusal.failure.status)]
+
+/-! ## `checkout`
+
+```text
+input:  {"tree": NODE, "target": "absent" | "empty" | "occupied"}
+output: {"ops": [{"op": "mkdir", "path": PATH}
+               | {"op": "write", "path": PATH, "mode": MODE, "size": N,
+                  "content": {"inline": D} | {"chunked": D}}
+               | {"op": "symlink", "path": PATH, "target": NAME}, ...]}
+     or {"refused": "targetNotEmpty" | "notDirectory"}
+     or {"error": "notCanonical", "input": "tree"}
+
+input:  {"found": FOUND}
+output: {"tree": NODE} or {"refused": PATH}
+
+FOUND: {"type": "file", "mode": MODE, "size": N,
+        "content": {"inline": D} | {"chunked": D}}
+     | {"type": "symlink", "target": NAME}
+     | {"type": "dir", "entries": [{"name": NAME, "node": FOUND}, ...]}
+     | {"type": "other"}
+MODE:  a string of octal digits, such as "0444"
+```
+
+The first form is `Terrane.Checkout.checkout`: the operations in order,
+paths relative to the target directory. The second is
+`Terrane.Checkout.ingest` of a directory as `lstat` shows it: the tree, or
+the path of the first entry that cannot be stored. -/
+
+/-- A mode as a string of four octal digits. -/
+def modeToJson (mode : Nat) : Json :=
+  let digits := (Nat.toDigits 8 mode)
+  Json.str (String.ofList (List.replicate (4 - digits.length) '0' ++ digits))
+
+/-- Reads a mode from a string of octal digits. -/
+def modeFromJson (j : Json) : Except String Nat := do
+  let text ← j.getStr?
+  if text.isEmpty || !text.toList.all (fun c => '0' ≤ c && c ≤ '7') then
+    throw s!"not an octal mode: {text}"
+  return text.toList.foldl (fun acc c => acc * 8 + (c.toNat - '0'.toNat)) 0
+
+/-- An operation as JSON. -/
+def opToJson : Checkout.Op → Json
+  | .mkdir path => Json.mkObj [("op", "mkdir"), ("path", pathToJson path)]
+  | .write path mode size content =>
+    Json.mkObj [("op", "write"), ("path", pathToJson path), ("mode", modeToJson mode),
+      ("size", size), ("content", contentToJson content)]
+  | .symlink path target =>
+    Json.mkObj [("op", "symlink"), ("path", pathToJson path), ("target", nameToJson target)]
+
+/-- Reads a directory node as `lstat` shows it. -/
+partial def foundFromJson (j : Json) : Except String Checkout.Found := do
+  match ← j.getObjValAs? String "type" with
+  | "file" =>
+    return .file (← modeFromJson (← j.getObjVal? "mode")) (← j.getObjValAs? Nat "size")
+      (← contentFromJson (← j.getObjVal? "content"))
+  | "symlink" => return .symlink (← nameFromJson (← j.getObjVal? "target"))
+  | "dir" =>
+    let entries ← (← j.getObjValAs? (Array Json) "entries").toList.mapM fun entry => do
+      return (← nameFromJson (← entry.getObjVal? "name"),
+        ← foundFromJson (← entry.getObjVal? "node"))
+    return .dir entries
+  | "other" => return .other
+  | other => throw s!"unknown node type {other}"
+
+/-- The `checkout` command. -/
+def checkout (j : Json) : Except String Json := do
+  if let .ok found := j.getObjVal? "found" then
+    match Checkout.ingest [] (← foundFromJson found) with
+    | .ok tree => return Json.mkObj [("tree", nodeToJson tree)]
+    | .error path => return Json.mkObj [("refused", pathToJson path)]
+  let tree ← nodeFromJson (← j.getObjVal? "tree")
+  if !Tree.canonical tree then return notCanonical "tree"
+  let target ← match ← j.getObjValAs? String "target" with
+    | "absent" => pure Checkout.Target.absent
+    | "empty" => pure .empty
+    | "occupied" => pure .occupied
+    | other => throw s!"unknown target {other}"
+  match Checkout.checkout target tree with
+  | .ok ops => return Json.mkObj [("ops", Json.arr (ops.map opToJson).toArray)]
+  | .error .targetNotEmpty => return Json.mkObj [("refused", "targetNotEmpty")]
+  | .error .notDirectory => return Json.mkObj [("refused", "notDirectory")]
+
 /-- The `terrane-model` commands of this area: name and JSON function. -/
-def commands : List (String × (Json → Except String Json)) := []
+def commands : List (String × (Json → Except String Json)) :=
+  [("cli", cli), ("config", config), ("procedure", procedure), ("checkout", checkout)]
 
 end Reference.Cli

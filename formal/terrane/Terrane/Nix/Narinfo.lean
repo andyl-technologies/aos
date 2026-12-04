@@ -1,0 +1,668 @@
+import Terrane.Nix.StorePath
+
+/-!
+# The narinfo format
+
+A narinfo is the text a Nix binary cache serves for one store path. It names
+the path, the archive (NAR) that holds it, the archive's hash and size, the
+store paths it refers to, and signatures.
+
+```text
+StorePath: /nix/store/7rjj86a15146cq1d3qy068lml7n7ykzm-hello-2.12.1
+URL: nar/1b4sb93wp679q4zx9k1ignby1yna3z7c4c2ri3wphylbc2dwsys0.nar
+Compression: none
+FileHash: sha256:1b4sb93wp679q4zx9k1ignby1yna3z7c4c2ri3wphylbc2dwsys0
+FileSize: 226552
+NarHash: sha256:1b4sb93wp679q4zx9k1ignby1yna3z7c4c2ri3wphylbc2dwsys0
+NarSize: 226552
+References: 7rjj86a15146cq1d3qy068lml7n7ykzm-hello-2.12.1 q2bkrzvh4n9q0sd5iqkvibwldv0szkpp-glibc-2.40
+Deriver: 3k1wymic8zsvjvmmm8c0ag7pjzw3vbdl-hello-2.12.1.drv
+Sig: cache.example.org-1:c2lnbmF0dXJl...
+CA: fixed:r:sha256:1b4sb93wp679q4zx9k1ignby1yna3z7c4c2ri3wphylbc2dwsys0
+```
+
+## Format
+
+The text is a sequence of lines. Each line is a key, the two bytes `: `, a
+value, and a newline. A key holds no `:`; the key ends at the first one. The
+last line ends with a newline like every other. `parse` accepts exactly
+this, so the text is recovered from the parsed lines byte for byte
+(`parse_sound`). Keys this module does not name (`Deriver`, `Sig`, `CA`, and
+any other) are kept and never interpreted.
+
+## What the cache checks on upload
+
+`check` applies these rules in order and reports the first that fails:
+
+1. No key other than `Sig` appears twice.
+2. `StorePath`, `URL`, `Compression`, `NarHash`, and `NarSize` are present.
+3. `StorePath` is a valid store path in this cache's store directory.
+4. `NarHash` is `sha256:` and the Nix base-32 of a 32-byte digest.
+5. `NarSize` is a decimal number with no sign and no leading zero.
+6. Each word of `References` (separated by spaces; absent means none) is a
+   valid base name.
+
+The result is the `Facts` the cache acts on. The cache does not verify
+signatures; a client does, against its own trusted keys.
+
+## What the cache serves
+
+The cache stores the uploaded text unchanged and serves it with exactly
+four lines rewritten (`serve`), because it serves the archive itself,
+uncompressed, at a path of its own choosing:
+
+```text
+URL: nar/<the 52 characters of NarHash>.nar
+Compression: none
+FileHash: <the NarHash value>
+FileSize: <the NarSize value>
+```
+
+Lines with these keys get these values; every other line is byte-identical
+and in the same place, and no line is added or removed. A signature covers
+the `fingerprint`: the store path, `NarHash`, `NarSize`, and the references.
+None of those lines is rewritten, so every `Sig` line an uploader wrote
+verifies against the served text exactly as it did against the uploaded one.
+
+## Theorems
+
+* `parse_sound`, `parse_render`: text and parsed lines correspond one to
+  one.
+* `rewriteLine_other`: a line with any other key is served unchanged.
+* `signed_rewrite`, `check_rewrite`, `fingerprint_rewrite`: the signed
+  fields, the cache's reading of them, and the signed bytes are the same
+  for the served narinfo and the uploaded one.
+* `parse_serve`, `read_serve`: the served text is a narinfo, with the same
+  `Facts`.
+* `serve_idempotent`: serving a served narinfo changes nothing.
+* `read_valid`: the store path of an accepted narinfo is valid.
+-/
+
+namespace Terrane.Nix.Narinfo
+
+open Ident (ascii)
+
+/-! ## Lines -/
+
+/-- One line: its key and its value. -/
+abbrev Line := Bytes × Bytes
+
+/-- The byte that ends a line. -/
+def newline : UInt8 := 0x0A
+
+/-- The byte that ends a key. -/
+def colon : UInt8 := 0x3A
+
+/-- The byte between the colon and the value. -/
+def space : UInt8 := 0x20
+
+/-- Reads up to the first newline: the line without it, and what follows.
+Fails when there is no newline. -/
+def takeLine : Bytes → Option (Bytes × Bytes)
+  | [] => none
+  | byte :: rest =>
+    if byte = newline then some ([], rest)
+    else
+      match takeLine rest with
+      | some (line, after) => some (byte :: line, after)
+      | none => none
+
+/-- Splits a line at its first colon, which a space must follow. -/
+def splitField : Bytes → Option Line
+  | [] => none
+  | byte :: rest =>
+    if byte = colon then
+      match rest with
+      | next :: value => if next = space then some ([], value) else none
+      | [] => none
+    else
+      match splitField rest with
+      | some (key, value) => some (byte :: key, value)
+      | none => none
+
+/-- Reads every line of a text. `fuel` bounds the number of lines; `parse`
+supplies enough. -/
+def parseLines : Nat → Bytes → Option (List Line)
+  | 0, text => if text = [] then some [] else none
+  | fuel + 1, text =>
+    if text = [] then some []
+    else
+      match takeLine text with
+      | none => none
+      | some (line, after) =>
+        match splitField line, parseLines fuel after with
+        | some field, some fields => some (field :: fields)
+        | _, _ => none
+
+/-- The text of lines. -/
+def render : List Line → Bytes
+  | [] => []
+  | line :: rest => (line.1 ++ colon :: space :: line.2) ++ newline :: render rest
+
+/-- A parsed narinfo: the text as uploaded and its lines in order. -/
+structure _root_.Terrane.Nix.Narinfo where
+  /-- The text, exactly as it was read. -/
+  text : Bytes
+  /-- The lines of the text. -/
+  lines : List Line
+  deriving DecidableEq
+
+/-- Reads a narinfo. Fails on a line with no `: ` and on text that does not
+end with a newline. -/
+def parse (text : Bytes) : Option Narinfo :=
+  match parseLines text.length text with
+  | some lines => some ⟨text, lines⟩
+  | none => none
+
+/-- A line that `render` writes so that it reads back: no colon or newline
+in the key, no newline in the value. -/
+def Clean (line : Line) : Prop :=
+  colon ∉ line.1 ∧ newline ∉ line.1 ∧ newline ∉ line.2
+
+/-- A line is read back up to its newline. -/
+theorem takeLine_append {line : Bytes} (rest : Bytes) (clean : newline ∉ line) :
+    takeLine (line ++ newline :: rest) = some (line, rest) := by
+  induction line with
+  | nil => simp [takeLine]
+  | cons byte more ih =>
+    have differ : byte ≠ newline := fun same => clean (same ▸ List.mem_cons_self)
+    simp [takeLine, differ, ih fun listed => clean (List.mem_cons_of_mem _ listed)]
+
+/-- Whatever `takeLine` reads was a line at the front. -/
+theorem takeLine_sound {text line rest : Bytes} (taken : takeLine text = some (line, rest)) :
+    text = line ++ newline :: rest ∧ newline ∉ line := by
+  induction text generalizing line with
+  | nil => simp [takeLine] at taken
+  | cons byte more ih =>
+    simp only [takeLine] at taken
+    split at taken
+    · next ends =>
+      simp only [Option.some.injEq, Prod.mk.injEq] at taken
+      simp [← taken.1, ← taken.2, ends]
+    · next differ =>
+      split at taken
+      · next inner after found =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at taken
+        obtain ⟨rfl, rfl⟩ := taken
+        obtain ⟨whole, clean⟩ := ih found
+        simp only [whole, List.cons_append, List.mem_cons, not_or, true_and]
+        exact ⟨fun same => differ same.symm, clean⟩
+      · simp at taken
+
+/-- A key and a value are read back from their line. -/
+theorem splitField_join {key : Bytes} (value : Bytes) (clean : colon ∉ key) :
+    splitField (key ++ colon :: space :: value) = some (key, value) := by
+  induction key with
+  | nil => simp [splitField]
+  | cons byte more ih =>
+    have differ : byte ≠ colon := fun same => clean (same ▸ List.mem_cons_self)
+    simp [splitField, differ, ih fun listed => clean (List.mem_cons_of_mem _ listed)]
+
+/-- Whatever `splitField` reads was a key, `: `, and a value. -/
+theorem splitField_sound {line key value : Bytes} (split : splitField line = some (key, value)) :
+    line = key ++ colon :: space :: value ∧ colon ∉ key := by
+  induction line generalizing key with
+  | nil => simp [splitField] at split
+  | cons byte more ih =>
+    simp only [splitField] at split
+    split at split
+    · next ends =>
+      split at split
+      · next next rest =>
+        split at split
+        · next isSpace =>
+          simp only [Option.some.injEq, Prod.mk.injEq] at split
+          simp [← split.1, ← split.2, ends, isSpace]
+        · simp at split
+      · simp at split
+    · next differ =>
+      split at split
+      · next inner rest found =>
+        simp only [Option.some.injEq, Prod.mk.injEq] at split
+        obtain ⟨rfl, rfl⟩ := split
+        obtain ⟨whole, clean⟩ := ih found
+        simp only [whole, List.cons_append, List.mem_cons, not_or, true_and]
+        exact ⟨fun same => differ same.symm, clean⟩
+      · simp at split
+
+/-- Clean lines are read back from their text, given fuel for each. -/
+theorem parseLines_render {lines : List Line} (clean : ∀ line ∈ lines, Clean line) {fuel : Nat}
+    (enough : lines.length ≤ fuel) : parseLines fuel (render lines) = some lines := by
+  induction lines generalizing fuel with
+  | nil => cases fuel <;> simp [parseLines, render]
+  | cons line rest ih =>
+    obtain ⟨keyClean, keyLine, valueLine⟩ := clean line List.mem_cons_self
+    cases fuel with
+    | zero => simp at enough
+    | succ fuel =>
+      have whole : newline ∉ line.1 ++ colon :: space :: line.2 := by
+        simp only [List.mem_append, List.mem_cons, not_or]
+        exact ⟨keyLine, by decide, by decide, valueLine⟩
+      have later := ih (fun other listed => clean other (List.mem_cons_of_mem _ listed))
+        (Nat.le_of_succ_le_succ enough)
+      rw [parseLines, render, takeLine_append _ whole]
+      simp [splitField_join _ keyClean, later]
+
+/-- Whatever `parseLines` reads renders to the text it read, and every line
+is clean. -/
+theorem parseLines_sound {fuel : Nat} {text : Bytes} {lines : List Line}
+    (parsed : parseLines fuel text = some lines) : render lines = text ∧ ∀ line ∈ lines, Clean line := by
+  induction fuel generalizing text lines with
+  | zero =>
+    simp only [parseLines] at parsed
+    split at parsed
+    · next empty =>
+      simp only [Option.some.injEq] at parsed
+      simp [← parsed, empty, render]
+    · simp at parsed
+  | succ fuel ih =>
+    simp only [parseLines] at parsed
+    split at parsed
+    · next empty =>
+      simp only [Option.some.injEq] at parsed
+      simp [← parsed, empty, render]
+    · split at parsed
+      · simp at parsed
+      · next line after taken =>
+        split at parsed
+        · next field fields split later =>
+          simp only [Option.some.injEq] at parsed
+          obtain ⟨whole, lineClean⟩ := takeLine_sound taken
+          obtain ⟨joined, keyClean⟩ := splitField_sound (key := field.1) (value := field.2) split
+          obtain ⟨rendered, restClean⟩ := ih later
+          rw [joined] at lineClean
+          simp only [List.mem_append, List.mem_cons, not_or] at lineClean
+          subst parsed
+          refine ⟨by rw [render, rendered, ← joined, ← whole], ?_⟩
+          intro other listed
+          rcases List.mem_cons.mp listed with same | inRest
+          · exact same ▸ ⟨keyClean, lineClean.1, lineClean.2.2.2⟩
+          · exact restClean other inRest
+        · simp at parsed
+
+/-- The text of lines is at least as long as their count. -/
+theorem render_length (lines : List Line) : lines.length ≤ (render lines).length := by
+  induction lines with
+  | nil => simp
+  | cons line rest ih =>
+    simp only [render, List.length_append, List.length_cons]
+    omega
+
+/-- `parse` keeps the text, and the lines it returns render to that text
+byte for byte. -/
+theorem parse_sound {text : Bytes} {info : Narinfo} (parsed : parse text = some info) :
+    info.text = text ∧ render info.lines = text ∧ ∀ line ∈ info.lines, Clean line := by
+  unfold parse at parsed
+  split at parsed
+  · next lines read =>
+    simp only [Option.some.injEq] at parsed
+    subst parsed
+    exact ⟨rfl, parseLines_sound read⟩
+  · simp at parsed
+
+/-- Clean lines are read back from their text. -/
+theorem parse_render {lines : List Line} (clean : ∀ line ∈ lines, Clean line) :
+    parse (render lines) = some ⟨render lines, lines⟩ := by
+  simp [parse, parseLines_render clean (render_length lines)]
+
+/-! ## Fields -/
+
+/-- The key `StorePath`: the full store path. -/
+def keyStorePath : Bytes := ascii "StorePath"
+
+/-- The key `URL`: where the archive file is, relative to the cache. -/
+def keyUrl : Bytes := ascii "URL"
+
+/-- The key `Compression`: how the archive file is compressed. -/
+def keyCompression : Bytes := ascii "Compression"
+
+/-- The key `FileHash`: the hash of the archive file as served. -/
+def keyFileHash : Bytes := ascii "FileHash"
+
+/-- The key `FileSize`: the size of the archive file as served. -/
+def keyFileSize : Bytes := ascii "FileSize"
+
+/-- The key `NarHash`: the hash of the uncompressed archive. -/
+def keyNarHash : Bytes := ascii "NarHash"
+
+/-- The key `NarSize`: the size of the uncompressed archive. -/
+def keyNarSize : Bytes := ascii "NarSize"
+
+/-- The key `References`: the base names of the store paths referred to. -/
+def keyReferences : Bytes := ascii "References"
+
+/-- The key `Sig`: one signature. The only key that may repeat. -/
+def keySig : Bytes := ascii "Sig"
+
+/-- The prefix of a `NarHash` value. -/
+def hashPrefix : Bytes := ascii "sha256:"
+
+/-- The value of the first line with a key. -/
+def field (key : Bytes) : List Line → Option Bytes
+  | [] => none
+  | line :: rest => if line.1 = key then some line.2 else field key rest
+
+/-- The values of every line with a key, in order. Used for `Sig`. -/
+def values (key : Bytes) (lines : List Line) : List Bytes :=
+  (lines.filter fun line => line.1 = key).map (·.2)
+
+/-- The fields a signature covers, as written. -/
+structure Signed where
+  /-- The `StorePath` value. -/
+  storePath : Option Bytes
+  /-- The `NarHash` value. -/
+  narHash : Option Bytes
+  /-- The `NarSize` value. -/
+  narSize : Option Bytes
+  /-- The `References` value. -/
+  references : Option Bytes
+  deriving DecidableEq
+
+/-- The signed fields of a narinfo's lines. -/
+def signed (lines : List Line) : Signed :=
+  ⟨field keyStorePath lines, field keyNarHash lines, field keyNarSize lines, field keyReferences lines⟩
+
+/-- The value found under a key belongs to one of the lines. -/
+theorem field_mem {key value : Bytes} {lines : List Line} (found : field key lines = some value) :
+    (key, value) ∈ lines := by
+  induction lines with
+  | nil => simp [field] at found
+  | cons line rest ih =>
+    simp only [field] at found
+    split at found
+    · next same =>
+      simp only [Option.some.injEq] at found
+      exact List.mem_cons.mpr (.inl (Prod.ext same.symm found.symm))
+    · exact List.mem_cons_of_mem _ (ih found)
+
+/-! ## The upload check -/
+
+/-- Why an uploaded narinfo is refused. -/
+inductive Problem where
+  /-- The text is not a sequence of `key: value` lines. -/
+  | malformed
+  /-- A key other than `Sig` appears twice. -/
+  | repeated (key : Bytes)
+  /-- A required key is absent. -/
+  | missing (key : Bytes)
+  /-- `StorePath` is not a valid store path in this cache's store
+  directory. -/
+  | storePath
+  /-- `NarHash` is not `sha256:` and a base-32 SHA-256 digest. -/
+  | narHash
+  /-- `NarSize` is not a canonical decimal number. -/
+  | narSize
+  /-- A word of `References` is not a valid base name. -/
+  | reference (word : Bytes)
+  deriving DecidableEq, Repr
+
+/-- What the cache acts on in an accepted narinfo. -/
+structure Facts where
+  /-- The store path. -/
+  path : StorePath
+  /-- The archive's SHA-256 digest in Nix base-32: 52 characters. -/
+  narHash : Bytes
+  /-- The archive's length in bytes. -/
+  narSize : Nat
+  /-- The store paths referred to, in the order written. -/
+  references : List StorePath
+  deriving DecidableEq
+
+/-- The keys every narinfo must have. -/
+def required : List Bytes :=
+  [keyStorePath, keyUrl, keyCompression, keyNarHash, keyNarSize]
+
+/-- The first key, other than `Sig`, that appears again later. -/
+def repeated : List Bytes → Option Bytes
+  | [] => none
+  | key :: rest => if key ≠ keySig ∧ key ∈ rest then some key else repeated rest
+
+/-- The number a decimal digit stands for. -/
+def digit (c : UInt8) : Option Nat :=
+  if 0x30 ≤ c ∧ c ≤ 0x39 then some (c.toNat - 0x30) else none
+
+/-- The number a canonical decimal text denotes: one or more digits, with no
+leading zero unless the text is `0`. -/
+def number (text : Bytes) : Option Nat :=
+  if text = [] ∨ (text.head? = some 0x30 ∧ text.length ≠ 1) then none
+  else text.foldlM (fun total c => (digit c).map (total * 10 + ·)) 0
+
+/-- The words of a value: the runs of bytes between spaces. `current` holds
+the word being read, newest byte first. -/
+def wordsFrom (current : Bytes) : Bytes → List Bytes
+  | [] => if current = [] then [] else [current.reverse]
+  | byte :: rest =>
+    if byte = space then
+      if current = [] then wordsFrom [] rest else current.reverse :: wordsFrom [] rest
+    else wordsFrom (byte :: current) rest
+
+/-- Reads base names, or reports the first that is not one. -/
+def readReferences : List Bytes → Except Problem (List StorePath)
+  | [] => .ok []
+  | word :: rest =>
+    match StorePath.parse word, readReferences rest with
+    | none, _ => .error (.reference word)
+    | some _, .error problem => .error problem
+    | some path, .ok paths => .ok (path :: paths)
+
+/-- The 52 base-32 characters of a `NarHash` value, when it is `sha256:` and
+the text of a 32-byte digest. -/
+def readNarHash (value : Bytes) : Option Bytes :=
+  (stripPrefix hashPrefix value).bind fun text => (Base32.decode 32 text).map fun _ => text
+
+/-- The upload check, as a function of the keys present and the signed
+fields. It reads nothing else, which is why rewriting the four served lines
+cannot change its answer. -/
+def checkWith (storeDir : Bytes) (keys : List Bytes) (fields : Signed) : Except Problem Facts :=
+  match repeated keys, required.find? (!keys.contains ·) with
+  | some key, _ => .error (.repeated key)
+  | none, some key => .error (.missing key)
+  | none, none =>
+    match fields.storePath.bind (StorePath.parseFull storeDir), fields.narHash.bind readNarHash,
+      fields.narSize.bind number, readReferences (wordsFrom [] (fields.references.getD [])) with
+    | none, _, _, _ => .error .storePath
+    | some _, none, _, _ => .error .narHash
+    | some _, some _, none, _ => .error .narSize
+    | some _, some _, some _, .error problem => .error problem
+    | some path, some narHash, some narSize, .ok references => .ok ⟨path, narHash, narSize, references⟩
+
+/-- The upload check on a narinfo's lines: the facts the cache acts on, or
+the first problem. -/
+def check (storeDir : Bytes) (lines : List Line) : Except Problem Facts :=
+  checkWith storeDir (lines.map (·.1)) (signed lines)
+
+/-- Reads and checks an uploaded narinfo. -/
+def read (storeDir : Bytes) (text : Bytes) : Except Problem (Narinfo × Facts) :=
+  match parse text with
+  | none => .error .malformed
+  | some info =>
+    match check storeDir info.lines with
+    | .ok facts => .ok (info, facts)
+    | .error problem => .error problem
+
+/-- Bytes joined with commas. -/
+def commaJoin : List Bytes → Bytes
+  | [] => []
+  | [only] => only
+  | first :: rest => first ++ 0x2C :: commaJoin rest
+
+/-- The bytes a signature covers:
+`1;<store path>;<NarHash value>;<NarSize value>;<full paths of the references, comma-separated>`.
+Defined for an accepted narinfo. -/
+def fingerprint (storeDir : Bytes) (lines : List Line) : Option Bytes :=
+  match check storeDir lines with
+  | .error _ => none
+  | .ok facts =>
+    some (ascii "1;" ++ facts.path.full storeDir ++ 0x3B :: (field keyNarHash lines).getD [] ++
+      0x3B :: (field keyNarSize lines).getD [] ++
+      0x3B :: commaJoin (facts.references.map (·.full storeDir)))
+
+/-- The store path of an accepted narinfo is valid. -/
+theorem check_valid {storeDir : Bytes} {lines : List Line} {facts : Facts}
+    (accepted : check storeDir lines = .ok facts) : facts.path.valid = true := by
+  unfold check checkWith at accepted
+  split at accepted
+  · simp at accepted
+  · simp at accepted
+  · split at accepted <;> try simp at accepted
+    next path _ _ _ found _ _ _ =>
+      obtain ⟨text, _, parsed⟩ := Option.bind_eq_some_iff.mp found
+      rw [← accepted]
+      exact (StorePath.full_of_parseFull parsed).2
+
+/-! ## Serving -/
+
+/-- The keys of the lines the cache rewrites. -/
+def rewritten : List Bytes :=
+  [keyUrl, keyCompression, keyFileHash, keyFileSize]
+
+/-- One line as served, given the narinfo's `NarHash` and `NarSize`
+values. -/
+def rewriteLine (narHash narSize : Bytes) (line : Line) : Line :=
+  if line.1 = keyUrl then (line.1, ascii "nar/" ++ (narHash.drop hashPrefix.length ++ ascii ".nar"))
+  else if line.1 = keyCompression then (line.1, ascii "none")
+  else if line.1 = keyFileHash then (line.1, narHash)
+  else if line.1 = keyFileSize then (line.1, narSize)
+  else line
+
+/-- A narinfo's lines as served. -/
+def rewrite (lines : List Line) : List Line :=
+  lines.map (rewriteLine ((field keyNarHash lines).getD []) ((field keyNarSize lines).getD []))
+
+/-- The text the cache serves for a stored narinfo. -/
+def serve (info : Narinfo) : Bytes :=
+  render (rewrite info.lines)
+
+/-- Rewriting keeps a line's key. -/
+theorem rewriteLine_key (narHash narSize : Bytes) (line : Line) :
+    (rewriteLine narHash narSize line).1 = line.1 := by
+  unfold rewriteLine
+  repeat' split
+  all_goals rfl
+
+/-- A line whose key is not one of the four is served unchanged. -/
+theorem rewriteLine_other (narHash narSize : Bytes) {line : Line} (other : line.1 ∉ rewritten) :
+    rewriteLine narHash narSize line = line := by
+  simp only [rewritten, List.mem_cons, List.not_mem_nil, or_false, not_or] at other
+  simp [rewriteLine, other]
+
+/-- Rewriting a rewritten line changes nothing. -/
+theorem rewriteLine_twice (narHash narSize : Bytes) (line : Line) :
+    rewriteLine narHash narSize (rewriteLine narHash narSize line) = rewriteLine narHash narSize line := by
+  unfold rewriteLine
+  repeat' split
+  all_goals simp_all
+
+/-- A field under any other key reads the same after rewriting. -/
+theorem field_rewriteLine (narHash narSize : Bytes) {key : Bytes} (other : key ∉ rewritten)
+    (lines : List Line) : field key (lines.map (rewriteLine narHash narSize)) = field key lines := by
+  induction lines with
+  | nil => rfl
+  | cons line rest ih =>
+    simp only [List.map, field, rewriteLine_key, ih]
+    split
+    · next same => rw [rewriteLine_other narHash narSize (same ▸ other)]
+    · rfl
+
+/-- Rewriting keeps the keys, in order. -/
+theorem keys_rewrite (lines : List Line) : (rewrite lines).map (·.1) = lines.map (·.1) := by
+  simp [rewrite, List.map_map, Function.comp_def, rewriteLine_key]
+
+/-- The signed fields of the served narinfo are those of the uploaded
+one. -/
+theorem signed_rewrite (lines : List Line) : signed (rewrite lines) = signed lines := by
+  simp [signed, rewrite, field_rewriteLine _ _ (by decide : keyStorePath ∉ rewritten),
+    field_rewriteLine _ _ (by decide : keyNarHash ∉ rewritten),
+    field_rewriteLine _ _ (by decide : keyNarSize ∉ rewritten),
+    field_rewriteLine _ _ (by decide : keyReferences ∉ rewritten)]
+
+/-- The cache reads the served narinfo exactly as it read the uploaded
+one. -/
+theorem check_rewrite (storeDir : Bytes) (lines : List Line) :
+    check storeDir (rewrite lines) = check storeDir lines := by
+  simp [check, keys_rewrite, signed_rewrite]
+
+/-- The bytes a signature covers are the same for the served narinfo and
+the uploaded one, so a signature valid for one is valid for the other. -/
+theorem fingerprint_rewrite (storeDir : Bytes) (lines : List Line) :
+    fingerprint storeDir (rewrite lines) = fingerprint storeDir lines := by
+  have fields := signed_rewrite lines
+  simp only [signed, Signed.mk.injEq] at fields
+  simp [fingerprint, check_rewrite, fields.2.1, fields.2.2.1]
+
+/-- Rewriting rewritten lines changes nothing. -/
+theorem rewrite_rewrite (lines : List Line) : rewrite (rewrite lines) = rewrite lines := by
+  have fields := signed_rewrite lines
+  simp only [signed, Signed.mk.injEq] at fields
+  rw [rewrite, fields.2.1, fields.2.2.1]
+  simp [rewrite, List.map_map, Function.comp_def, rewriteLine_twice]
+
+/-- Rewriting keeps lines clean. -/
+theorem rewrite_clean {lines : List Line} (clean : ∀ line ∈ lines, Clean line) :
+    ∀ line ∈ rewrite lines, Clean line := by
+  have value : ∀ key, newline ∉ (field key lines).getD [] := by
+    intro key
+    cases found : field key lines with
+    | none => simp
+    | some value => exact (clean _ (field_mem found)).2.2
+  intro line listed
+  obtain ⟨source, inLines, isLine⟩ := List.mem_map.mp listed
+  obtain ⟨keyClean, keyLine, valueLine⟩ := clean source inLines
+  have hash := value keyNarHash
+  have size := value keyNarSize
+  subst isLine
+  refine ⟨by rwa [rewriteLine_key], by rwa [rewriteLine_key], ?_⟩
+  unfold rewriteLine
+  repeat' split
+  · simp only [List.mem_append, not_or]
+    exact ⟨by decide, fun listed => hash (List.mem_of_mem_drop listed), by decide⟩
+  · show newline ∉ ascii "none"
+    decide
+  · exact hash
+  · exact size
+  · exact valueLine
+
+/-- The served text is a narinfo, and its lines are the rewritten lines. -/
+theorem parse_serve {text : Bytes} {info : Narinfo} (parsed : parse text = some info) :
+    parse (serve info) = some ⟨serve info, rewrite info.lines⟩ :=
+  parse_render (rewrite_clean (parse_sound parsed).2.2)
+
+/-- The cache accepts what it serves, with the same facts: a served narinfo
+can be uploaded to another cache with the same store directory. -/
+theorem read_serve {storeDir text : Bytes} {info : Narinfo} {facts : Facts}
+    (accepted : read storeDir text = .ok (info, facts)) :
+    read storeDir (serve info) = .ok (⟨serve info, rewrite info.lines⟩, facts) := by
+  unfold read at accepted
+  split at accepted
+  · simp at accepted
+  · next found parsed =>
+    split at accepted
+    · next checked =>
+      simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
+      obtain ⟨same, sameFacts⟩ := accepted
+      subst same sameFacts
+      simp [read, parse_serve parsed, check_rewrite, checked]
+    · simp at accepted
+
+/-- Serving is idempotent: what the cache serves for a served narinfo is
+that narinfo. -/
+theorem serve_idempotent (info : Narinfo) :
+    serve ⟨serve info, rewrite info.lines⟩ = serve info := by
+  simp [serve, rewrite_rewrite]
+
+/-- What `read` accepts parsed from the text given, and its store path is
+valid. -/
+theorem read_valid {storeDir text : Bytes} {info : Narinfo} {facts : Facts}
+    (accepted : read storeDir text = .ok (info, facts)) :
+    parse text = some info ∧ facts.path.valid = true := by
+  unfold read at accepted
+  split at accepted
+  · simp at accepted
+  · next found parsed =>
+    split at accepted
+    · next checked =>
+      simp only [Except.ok.injEq, Prod.mk.injEq] at accepted
+      exact ⟨accepted.1 ▸ parsed, accepted.2 ▸ check_valid checked⟩
+    · simp at accepted
+
+end Terrane.Nix.Narinfo

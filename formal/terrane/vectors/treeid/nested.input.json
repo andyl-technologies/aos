@@ -1,0 +1,44 @@
+{
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "README",
+    "node": {
+     "type": "file",
+     "text": "Terrane\n"
+    }
+   },
+   {
+    "name": "bin",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "run",
+       "node": {
+        "type": "file",
+        "executable": true,
+        "text": "#!/bin/sh\n"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "name": "empty",
+    "node": {
+     "type": "dir",
+     "entries": []
+    }
+   },
+   {
+    "name": "latest",
+    "node": {
+     "type": "symlink",
+     "target": "bin/run"
+    }
+   }
+  ]
+ }
+}

@@ -30,10 +30,14 @@ again from the first `has`.
 This module holds one writer and no collector. `Terrane.Collect` proves the
 same closure property when writers and the collector interleave; there the
 `has` answers also start the writer's commit window.
+`Terrane.Collect.Writer` reads this procedure's effects as steps of that
+protocol and proves they are allowed, so the collector's guarantee covers a
+publishing writer.
 
 ## Theorems
 
 * `held_iff_resolvable`: the store's `Held` is `Store.Resolvable` of its pack view.
+* `plan_covers`: every object the store lacks is in a planned pack.
 * `put_idempotent`: a repeated or late duplicate upload changes nothing.
 * `run_closed`: no sequence of effects breaks the closure invariant.
 * `crash_safe`: after any prefix of the procedure the closure invariant holds and each ref is unchanged or names the new commit.
@@ -150,6 +154,30 @@ def plan (isData : α → Bool) (present : α → Bool) (objects : List α) : Li
   let missing := objects.filter fun o => !present o
   [missing.filter isData, missing.filter fun o => !isData o].filter fun members =>
     !members.isEmpty
+
+omit [DecidableEq α] [DecidableEq ρ] in
+/-- Every object the store does not have is in one of the planned packs. -/
+theorem plan_covers (isData : α → Bool) {present : α → Bool} {objects : List α} {o : α}
+    (ho : o ∈ objects) (missing : present o = false) :
+    ∃ members ∈ plan isData present objects, o ∈ members := by
+  let members := (objects.filter fun o => !present o).filter fun x => isData x == isData o
+  have inside : o ∈ members :=
+    List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨ho, by simp [missing]⟩, by simp⟩
+  refine ⟨members, ?_, inside⟩
+  have nonempty : (!members.isEmpty) = true := by
+    cases h : members with
+    | nil => rw [h] at inside; cases inside
+    | cons _ _ => rfl
+  refine List.mem_filter.mpr ⟨?_, nonempty⟩
+  cases data : isData o with
+  | true =>
+    refine List.mem_cons.mpr (.inl ?_)
+    show List.filter _ _ = List.filter _ _
+    exact List.filter_congr fun x _ => by simp [data]
+  | false =>
+    refine List.mem_cons_of_mem _ (List.mem_singleton.mpr ?_)
+    show List.filter _ _ = List.filter _ _
+    exact List.filter_congr fun x _ => by simp [data]
 
 /-- The effects that publish commit `c` on ref `r`, in order. `objects` are
 the objects of the commit, `present` the store's `has` answers for them, and
@@ -363,24 +391,7 @@ theorem procedure_completes {isData present : α → Bool} {objects : List α} {
     intro o ho
     by_cases has : present o = true
     · exact (truthful o ho has).mono (run_grows puts s)
-    · let members := (objects.filter fun o => !present o).filter fun x => isData x == isData o
-      have inside : o ∈ members :=
-        List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨ho, by simpa using has⟩, by simp⟩
-      have planned : members ∈ plan isData present objects := by
-        have nonempty : (!members.isEmpty) = true := by
-          cases h : members with
-          | nil => rw [h] at inside; cases inside
-          | cons _ _ => rfl
-        refine List.mem_filter.mpr ⟨?_, nonempty⟩
-        cases data : isData o with
-        | true =>
-          refine List.mem_cons.mpr (.inl ?_)
-          show List.filter _ _ = List.filter _ _
-          exact List.filter_congr fun x _ => by simp [data]
-        | false =>
-          refine List.mem_cons_of_mem _ (List.mem_singleton.mpr ?_)
-          show List.filter _ _ = List.filter _ _
-          exact List.filter_congr fun x _ => by simp [data]
+    · obtain ⟨members, planned, inside⟩ := plan_covers isData ho (by simpa using has)
       have uploaded := mem_run_of_put (g := g) (fuel := fuel) puts s members
       exact ⟨members,
         uploaded.2 (List.mem_flatMap.mpr ⟨members, planned, by simp⟩),

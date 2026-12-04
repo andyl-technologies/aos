@@ -22,6 +22,13 @@ A ref's value is a record `{target, seq, epoch}`:
   count goes on. A name that is created again after deletion continues the
   same count. Because `seq` never repeats for a name, it identifies the
   record and serves as the entity tag of the HTTP protocol.
+* `retired` lists the commits the ref stopped reaching within the last
+  `delay` (the collector's wait, 8 hours), each with the time it was
+  replaced. A write that moves the ref to a commit that does not descend
+  from the old one, and every delete, puts the old commit there; every write
+  drops the entries that are `delay` old. The collector counts retired
+  commits as roots. This is what makes a fork, which uploads nothing, safe
+  against a concurrent delete or reset of the ref it read.
 * `epoch` fences writers. A token may carry a caveat naming a ref and an
   epoch `n`; such a write is accepted only while the record's epoch is `n`.
   The epoch never goes down, so an administrator who raises it cuts off every
@@ -52,6 +59,14 @@ Theorems:
 * `fenced_out`: once the epoch has passed `n`, no write fenced at `n` is
   accepted.
 * `tag_fixed`: a tag's record never changes.
+* `retired_young`: every retired entry is younger than `delay` at the write
+  that stored it, so the list stays short.
+* `replaced_retained`, `delete_retains`, `entry_kept`, `retained_until`,
+  `held_stays_root`: a commit a ref stops reaching stays in the record for
+  `delay`; only a write marked `descends` replaces a commit without
+  retaining it.
+* `created_empty`, `tag_no_retired`: a new name, and every tag, has nothing
+  retired.
 * `applied_not_expected`, `moved_never_applies`: what a writer may conclude
   after a lost reply.
 -/
@@ -248,6 +263,9 @@ structure Record where
   seq : Nat
   /-- The fencing epoch. -/
   epoch : Nat
+  /-- The commits this ref stopped reaching, each with the time it was
+  replaced, newest first. The collector treats every one as a root. -/
+  retired : List (Digest × Nat)
   deriving DecidableEq, Repr
 
 /-- The ref store: the record under each name; `none` for a name never
@@ -284,7 +302,27 @@ structure Write where
   /-- The epoch named by the writer's token for this ref, if its token
   carries such a caveat. -/
   fence : Option Nat
+  /-- The writer's claim that the new commit has the replaced commit as an
+  ancestor or is that commit, so the replaced commit stays reachable from
+  the ref. The gateway accepts the claim only after computing it itself
+  (`History.descends`). It has no meaning when the new target is `deleted`. -/
+  descends : Bool
+  /-- The store's time of the write, in seconds. -/
+  now : Nat
   deriving DecidableEq, Repr
+
+/-- The `retired` list a write must store. Nothing for a new name. Otherwise
+the old list without the entries that are `delay` old or older, and in front
+of it the replaced commit with the time of the write, unless the write
+descends from it. A delete never descends, so it always retains. -/
+def retiredAfter (delay : Nat) (current : Option Record) (w : Write) : List (Digest × Nat) :=
+  match current with
+  | none => []
+  | some old =>
+    let kept := old.retired.filter fun entry => decide (w.now < entry.2 + delay)
+    match old.target with
+    | .commit id => if w.descends && w.new.target != .deleted then kept else (id, w.now) :: kept
+    | .deleted => kept
 
 /-- The answer to an attempted write. -/
 inductive Outcome where
@@ -296,31 +334,38 @@ inductive Outcome where
   | fenced
   /-- The ref does not hold the expected record. The writer reads again. -/
   | conflict
-  /-- The new record breaks the rule in `allowed`. -/
+  /-- The new record breaks the rule in `allowed` or does not carry the
+  `retired` list that `retiredAfter` prescribes. -/
   | invalid
   deriving DecidableEq, Repr
 
 /-- Decides an attempted write against the current record. The checks run in
 this order, and the first that fails is the answer. The comparison and the
 store happen as one atomic step of the object store. -/
-def check (current : Option Record) (w : Write) : Outcome :=
+def check (delay : Nat) (current : Option Record) (w : Write) : Outcome :=
   if !w.name.valid then .badName
   else if w.fence.any (· != epochOf current) then .fenced
   else if w.expected != current then .conflict
   else if !allowed w.name current w.new then .invalid
+  else if w.new.retired != retiredAfter delay current w then .invalid
   else .written
 
+variable {delay : Nat}
+
 /-- A write is accepted exactly when the name is valid, the fence (if any)
-is the current epoch, the expected record is the current one, and the new
-record is allowed to follow it. -/
+is the current epoch, the expected record is the current one, the new record
+is allowed to follow it, and the new record retains what it must. -/
 theorem check_written {current : Option Record} {w : Write} :
-    check current w = .written ↔
+    check delay current w = .written ↔
       w.name.valid = true ∧ (∀ n, w.fence = some n → n = epochOf current) ∧
-        w.expected = current ∧ allowed w.name current w.new = true := by
+        w.expected = current ∧ allowed w.name current w.new = true ∧
+        w.new.retired = retiredAfter delay current w := by
   unfold check
   cases fence : w.fence <;> by_cases valid : w.name.valid = true <;>
     by_cases same : w.expected = current <;>
-    by_cases rule : allowed w.name current w.new = true <;> simp [*] <;> split <;> simp_all
+    by_cases rule : allowed w.name current w.new = true <;>
+    by_cases kept : w.new.retired = retiredAfter delay current w <;>
+    simp [*] <;> split <;> simp_all
 
 theorem allowed_seq {name : Name} {current : Option Record} {new : Record}
     (rule : allowed name current new = true) : new.seq = seqOf current + 1 := by
@@ -354,28 +399,28 @@ def State.write (s : State) (w : Write) : State :=
   ⟨fun name => if name = w.name then some w.new else s.refs name, w :: s.log⟩
 
 /-- The only transition: one accepted compare-and-swap. -/
-inductive Step : State → State → Prop where
-  | write {s : State} {w : Write} : check (s.refs w.name) w = .written → Step s (s.write w)
+inductive Step (delay : Nat) : State → State → Prop where
+  | write {s : State} {w : Write} : check delay (s.refs w.name) w = .written → Step delay s (s.write w)
 
 /-- Attempts a write: the answer and the state after it. A refused write
 changes nothing. -/
-def attempt (s : State) (w : Write) : Outcome × State :=
-  let outcome := check (s.refs w.name) w
+def attempt (delay : Nat) (s : State) (w : Write) : Outcome × State :=
+  let outcome := check delay (s.refs w.name) w
   (outcome, if outcome = .written then s.write w else s)
 
 /-- Attempts a write whose name arrives as text, as it does in a request.
 Text that is not a valid ref name is refused before anything is read. -/
-def attemptText (s : State) (name : Bytes) (expected : Option Record) (new : Record)
-    (fence : Option Nat) : Outcome × State :=
+def attemptText (delay : Nat) (s : State) (name : Bytes) (expected : Option Record) (new : Record)
+    (fence : Option Nat) (descends : Bool) (now : Nat) : Outcome × State :=
   match Name.parse name with
-  | some name => attempt s ⟨name, expected, new, fence⟩
+  | some name => attempt delay s ⟨name, expected, new, fence, descends, now⟩
   | none => (.badName, s)
 
 /-- An accepted attempt is a step; a refused one leaves the state alone. -/
 theorem attempt_step (s : State) (w : Write) :
-    ((attempt s w).1 = .written ∧ Step s (attempt s w).2) ∨
-      ((attempt s w).1 ≠ .written ∧ (attempt s w).2 = s) := by
-  by_cases ok : check (s.refs w.name) w = .written
+    ((attempt delay s w).1 = .written ∧ Step delay s (attempt delay s w).2) ∨
+      ((attempt delay s w).1 ≠ .written ∧ (attempt delay s w).2 = s) := by
+  by_cases ok : check delay (s.refs w.name) w = .written
   · exact .inl ⟨ok, by simpa [attempt, ok] using Step.write ok⟩
   · exact .inr ⟨ok, by simp [attempt, ok]⟩
 
@@ -384,11 +429,11 @@ not at all, or by a higher `seq` with an epoch not lower. -/
 def Advance (old new : Option Record) : Prop :=
   new = old ∨ (seqOf old < seqOf new ∧ epochOf old ≤ epochOf new)
 
-theorem Step.advance {s t : State} (step : Step s t) (name : Name) :
+theorem Step.advance {s t : State} (step : Step delay s t) (name : Name) :
     Advance (s.refs name) (t.refs name) := by
   cases step with
   | @write w ok =>
-    obtain ⟨_, _, _, rule⟩ := check_written.mp ok
+    obtain ⟨_, _, _, rule, _⟩ := check_written.mp ok
     by_cases here : name = w.name
     · subst here
       have stored : (s.write w).refs w.name = some w.new := by simp [State.write]
@@ -399,7 +444,7 @@ theorem Step.advance {s t : State} (step : Step s t) (name : Name) :
 
 /-- Along any run, each name's record is unchanged or has a higher `seq` and
 an epoch not lower. -/
-theorem advance {s t : State} (run : Star Step s t) (name : Name) :
+theorem advance {s t : State} (run : Star (Step delay) s t) (name : Name) :
     Advance (s.refs name) (t.refs name) := by
   induction run with
   | refl => exact .inl rfl
@@ -414,7 +459,7 @@ theorem advance {s t : State} (run : Star Step s t) (name : Name) :
 has one, and any different later record has a higher `seq`. In particular
 the record that follows a `deleted` record, and every record after it, has
 a higher `seq` than every record the name held before. -/
-theorem never_restarts {s t : State} (run : Star Step s t) {name : Name} {record : Record}
+theorem never_restarts {s t : State} (run : Star (Step delay) s t) {name : Name} {record : Record}
     (present : s.refs name = some record) :
     ∃ later, t.refs name = some later ∧ (later = record ∨ record.seq < later.seq) := by
   rcases advance run name with same | ⟨seqUp, _⟩
@@ -429,12 +474,12 @@ write is accepted, a write to the same name expecting the same record is
 refused in every later state. So is the first write itself if it is sent
 again, which makes repeating a compare-and-swap safe. -/
 theorem second_writer_fails {s t : State} {first second : Write}
-    (accepted : check (s.refs first.name) first = .written) (run : Star Step (s.write first) t)
+    (accepted : check delay (s.refs first.name) first = .written) (run : Star (Step delay) (s.write first) t)
     (sameName : second.name = first.name) (sameExpected : second.expected = first.expected) :
-    check (t.refs second.name) second ≠ .written := by
+    check delay (t.refs second.name) second ≠ .written := by
   intro again
-  obtain ⟨_, _, expected, rule⟩ := check_written.mp accepted
-  obtain ⟨_, _, expected', _⟩ := check_written.mp again
+  obtain ⟨_, _, expected, rule, _⟩ := check_written.mp accepted
+  obtain ⟨_, _, expected', _, _⟩ := check_written.mp again
   have stored : (s.write first).refs first.name = some first.new := by simp [State.write]
   have ⟨later, current, order⟩ := never_restarts run stored
   have seq := allowed_seq rule
@@ -444,11 +489,11 @@ theorem second_writer_fails {s t : State} {first second : Write}
 
 /-- A writer whose token names epoch `n` never succeeds once the ref's epoch
 has passed `n`. Raising the epoch is therefore a permanent cut-off. -/
-theorem fenced_out {s t : State} (run : Star Step s t) {w : Write} {n : Nat}
+theorem fenced_out {s t : State} (run : Star (Step delay) s t) {w : Write} {n : Nat}
     (fence : w.fence = some n) (passed : n < epochOf (s.refs w.name)) :
-    check (t.refs w.name) w ≠ .written := by
+    check delay (t.refs w.name) w ≠ .written := by
   intro accepted
-  obtain ⟨_, fenced, _, _⟩ := check_written.mp accepted
+  obtain ⟨_, fenced, _, _, _⟩ := check_written.mp accepted
   have current := fenced n fence
   rcases advance run w.name with same | ⟨_, epochUp⟩
   · rw [same] at current
@@ -456,7 +501,7 @@ theorem fenced_out {s t : State} (run : Star Step s t) {w : Write} {n : Nat}
   · omega
 
 /-- A tag's record never changes after creation. -/
-theorem tag_fixed {s t : State} (run : Star Step s t) {name : Name} {record : Record}
+theorem tag_fixed {s t : State} (run : Star (Step delay) s t) {name : Name} {record : Record}
     (tag : name.space = .tags) (present : s.refs name = some record) :
     t.refs name = some record := by
   induction run with
@@ -464,12 +509,137 @@ theorem tag_fixed {s t : State} (run : Star Step s t) {name : Name} {record : Re
   | tail _ step ih =>
     cases step with
     | @write w ok =>
-      obtain ⟨_, _, _, rule⟩ := check_written.mp ok
+      obtain ⟨_, _, _, rule, _⟩ := check_written.mp ok
       by_cases here : name = w.name
       · subst here
         rw [allowed_tag rule tag] at ih
         exact nomatch ih
       · simpa [State.write, here] using ih
+
+/-! ## Retention
+
+Forking is one ref write and uploads nothing, so a reader may be about to
+create a ref at a commit this ref is just letting go of. The record therefore
+keeps every commit it stops reaching for `delay`, the collector's wait, and
+the collector counts those commits as roots. -/
+
+/-- A new name starts with nothing retired. -/
+theorem created_empty {w : Write} (accepted : check delay none w = .written) :
+    w.new.retired = [] :=
+  (check_written.mp accepted).2.2.2.2
+
+/-- The bound on `retired`: every entry of an accepted record is younger
+than `delay` at the time of the write. The list holds at most the
+replacements of the last `delay` that did not descend. -/
+theorem retired_young (positive : 0 < delay) {current : Option Record} {w : Write}
+    (accepted : check delay current w = .written) :
+    ∀ entry ∈ w.new.retired, w.now < entry.2 + delay := by
+  obtain ⟨_, _, _, _, kept⟩ := check_written.mp accepted
+  intro entry mem
+  rw [kept] at mem
+  unfold retiredAfter at mem
+  cases current with
+  | none => exact nomatch mem
+  | some old =>
+    simp only at mem
+    cases target : old.target <;> simp only [target] at mem
+    · split at mem
+      · exact (by simpa using mem : _ ∧ _).2
+      · rcases List.mem_cons.mp mem with rfl | inKept
+        · exact Nat.lt_add_of_pos_right positive
+        · exact (by simpa using inKept : _ ∧ _).2
+    · exact (by simpa using mem : _ ∧ _).2
+
+/-- A write that replaces a commit either is marked `descends` and stores a
+commit, or retains the replaced commit with the time of the write. -/
+theorem replaced_retained {current : Record} {w : Write} {id : Digest}
+    (accepted : check delay (some current) w = .written) (held : current.target = .commit id) :
+    (w.descends = true ∧ w.new.target ≠ .deleted) ∨ (id, w.now) ∈ w.new.retired := by
+  obtain ⟨_, _, _, _, kept⟩ := check_written.mp accepted
+  rw [kept]
+  by_cases marked : w.descends = true ∧ w.new.target ≠ .deleted
+  · exact .inl marked
+  · refine .inr ?_
+    have unmarked : (w.descends && w.new.target != .deleted) = false := by
+      simpa [Bool.and_eq_false_iff] using marked
+    simp [retiredAfter, held, unmarked]
+
+/-- A delete always retains the commit it removes. -/
+theorem delete_retains {current : Record} {w : Write} {id : Digest}
+    (accepted : check delay (some current) w = .written) (held : current.target = .commit id)
+    (delete : w.new.target = .deleted) : (id, w.now) ∈ w.new.retired :=
+  (replaced_retained accepted held).resolve_left fun marked => marked.2 delete
+
+/-- A write keeps every retired entry that is still younger than `delay`. -/
+theorem entry_kept {current : Record} {w : Write} {entry : Digest × Nat}
+    (accepted : check delay (some current) w = .written) (mem : entry ∈ current.retired)
+    (young : w.now < entry.2 + delay) : entry ∈ w.new.retired := by
+  obtain ⟨_, _, _, _, kept⟩ := check_written.mp accepted
+  rw [kept]
+  have inKept : entry ∈ current.retired.filter fun e => decide (w.now < e.2 + delay) := by
+    simp [mem, young]
+  unfold retiredAfter
+  cases target : current.target <;> simp only [target]
+  · split
+    · exact inKept
+    · exact List.mem_cons_of_mem _ inKept
+  · exact inKept
+
+/-- A run in which every accepted write carries a time below `limit`. -/
+inductive RunBefore (delay limit : Nat) : State → State → Prop where
+  | refl (s : State) : RunBefore delay limit s s
+  | tail {s t : State} {w : Write} : RunBefore delay limit s t →
+    check delay (t.refs w.name) w = .written → w.now < limit →
+    RunBefore delay limit s (t.write w)
+
+/-- A retired entry stays in the record through every write made less than
+`delay` after the entry's time. -/
+theorem retained_until {s t : State} {name : Name} {record : Record} {entry : Digest × Nat}
+    (run : RunBefore delay (entry.2 + delay) s t) (present : s.refs name = some record)
+    (mem : entry ∈ record.retired) : ∃ later, t.refs name = some later ∧ entry ∈ later.retired := by
+  induction run with
+  | refl => exact ⟨record, present, mem⟩
+  | @tail t w _ accepted young ih =>
+    obtain ⟨later, current, inLater⟩ := ih
+    by_cases here : name = w.name
+    · subst here
+      rw [current] at accepted
+      exact ⟨w.new, by simp [State.write], entry_kept accepted inLater young⟩
+    · exact ⟨later, by simpa [State.write, here] using current, inLater⟩
+
+/-- Every commit a ref held is, for `delay` after the write that replaced
+it, still in the record's `retired` list, unless that write was marked
+`descends` and stored a commit, in which case the commit is still reachable
+from the ref's new value. The collector, which walks from every current and
+retired value, therefore reaches the commit for the whole of that span. -/
+theorem held_stays_root {s t : State} {w : Write} {current : Record} {id : Digest}
+    (present : s.refs w.name = some current) (held : current.target = .commit id)
+    (accepted : check delay (s.refs w.name) w = .written)
+    (run : RunBefore delay (w.now + delay) (s.write w) t) :
+    (w.descends = true ∧ w.new.target ≠ .deleted) ∨
+      ∃ later, t.refs w.name = some later ∧ (id, w.now) ∈ later.retired := by
+  rw [present] at accepted
+  rcases replaced_retained accepted held with marked | retained
+  · exact .inl marked
+  · exact .inr (retained_until (entry := (id, w.now)) run (by simp [State.write]) retained)
+
+/-- A tag never has retired entries: it is created with none and never
+written again. -/
+theorem tag_no_retired {s : State} (run : Star (Step delay) State.init s) {name : Name}
+    {record : Record} (tag : name.space = .tags) (present : s.refs name = some record) :
+    record.retired = [] := by
+  refine Star.invariant (inv := fun s => ∀ record, s.refs name = some record → record.retired = [])
+    ?_ run (fun _ absent => nomatch absent) record present
+  intro s _ before step record present
+  cases step with
+  | @write w ok =>
+    by_cases here : name = w.name
+    · subst here
+      have rule := (check_written.mp ok).2.2.2.1
+      rw [allowed_tag rule tag] at ok
+      simp only [State.write, ↓reduceIte, Option.some.injEq] at present
+      exact present ▸ created_empty ok
+    · exact before record (by simpa [State.write, here] using present)
 
 /-! ## The chain of accepted writes -/
 
@@ -488,14 +658,14 @@ inductive Chain : List Write → Prop where
 
 /-- In every reachable state the accepted writes form a chain, and each
 name holds what the newest write to it stored. -/
-theorem reachable_logged {s : State} (run : Star Step State.init s) :
+theorem reachable_logged {s : State} (run : Star (Step delay) State.init s) :
     Chain s.log ∧ ∀ name, s.refs name = latest s.log name := by
   refine Star.invariant (inv := fun s => Chain s.log ∧ ∀ name, s.refs name = latest s.log name)
     ?_ run ⟨.nil, fun _ => rfl⟩
   intro s _ ⟨chain, agrees⟩ step
   cases step with
   | @write w ok =>
-    obtain ⟨_, _, expected, rule⟩ := check_written.mp ok
+    obtain ⟨_, _, expected, rule, _⟩ := check_written.mp ok
     refine ⟨.cons chain (expected.trans (agrees _)) (expected ▸ rule), fun name => ?_⟩
     by_cases here : name = w.name <;> simp [State.write, latest, here, agrees]
 
@@ -574,7 +744,7 @@ def conclude (w : Write) (reread : Option Record) : Conclusion :=
 record it expected. So reading the expected record back proves the write was
 not applied. -/
 theorem applied_not_expected {s t : State} {w : Write}
-    (accepted : check (s.refs w.name) w = .written) (run : Star Step (s.write w) t) :
+    (accepted : check delay (s.refs w.name) w = .written) (run : Star (Step delay) (s.write w) t) :
     conclude w (t.refs w.name) ≠ .notApplied := by
   have refused := second_writer_fails accepted run rfl rfl
   intro concluded
@@ -583,19 +753,20 @@ theorem applied_not_expected {s t : State} {w : Write}
     split at concluded
     · assumption
     · split at concluded <;> exact nomatch concluded
-  obtain ⟨valid, fence, expected, rule⟩ := check_written.mp accepted
+  obtain ⟨valid, fence, expected, rule, kept⟩ := check_written.mp accepted
   -- The fence held at `s`, whose record `t` holds again, so the write would be accepted.
   exact refused (check_written.mpr ⟨valid, by rw [unchanged, expected]; exact fence,
-    unchanged.symm, by rw [unchanged, expected]; exact rule⟩)
+    unchanged.symm, by rw [unchanged, expected]; exact rule,
+    by rw [unchanged, expected]; exact kept⟩)
 
 /-- Once the ref has left the record a writer read, a write expecting that
 record is refused in every later state. A request still in flight is dead,
 and `movedOn` is final. -/
 theorem moved_never_applies {s t u : State} {w : Write} (read : s.refs w.name = w.expected)
-    (toReread : Star Step s t) (moved : t.refs w.name ≠ w.expected) (later : Star Step t u) :
-    check (u.refs w.name) w ≠ .written := by
+    (toReread : Star (Step delay) s t) (moved : t.refs w.name ≠ w.expected) (later : Star (Step delay) t u) :
+    check delay (u.refs w.name) w ≠ .written := by
   intro accepted
-  obtain ⟨_, _, expected, _⟩ := check_written.mp accepted
+  obtain ⟨_, _, expected, _, _⟩ := check_written.mp accepted
   rcases advance toReread w.name with same | ⟨seqUp, _⟩
   · exact moved (same.trans read)
   · rcases advance later w.name with same | ⟨seqUp', _⟩

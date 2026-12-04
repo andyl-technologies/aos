@@ -1,0 +1,19 @@
+{
+ "list": {
+  "domain": {
+   "private": "a"
+  }
+ },
+ "among": [
+  "STORE",
+  "gc/lease",
+  "gc/trash/private/a/64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5",
+  "public/refs/heads/main",
+  "private/a/refs/heads/main",
+  "private/a/logs/heads/main/00000000000000000001",
+  "private/a/packs/64/64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5.pack",
+  "private/a/packs/64/64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5.idx",
+  "private/ab/refs/heads/main",
+  "private/ab/packs/64/64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5.pack"
+ ]
+}
