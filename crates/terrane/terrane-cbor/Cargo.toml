@@ -1,0 +1,13 @@
+[package]
+name = "terrane-cbor"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Strict deterministic 5-type CBOR codec for Terrane objects"
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
