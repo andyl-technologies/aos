@@ -891,8 +891,6 @@
       # linked dependency DWARF in addition to the workspace's size-optimized
       # test profile. The shipped release artifact is built independently
       # above and is unaffected.
-      # SDK clients load trust roots even when tests use loopback HTTP.
-      export SSL_CERT_FILE="${ca-certificates}/etc/ssl/certs/ca-certificates.crt"
       export CARGO_PROFILE_TEST_STRIP=debuginfo
       export OPENSSL_DIR="${openssl}"
       export OPENSSL_LIB_DIR="${openssl}/lib"

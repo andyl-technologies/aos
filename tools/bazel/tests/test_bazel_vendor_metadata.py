@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).resolve().parents[2] / "pkgs/toolchain/generate-bazel-vendor.py"
+SCRIPT = Path(__file__).resolve().parents[3] / "pkgs/toolchain/generate-bazel-vendor.py"
 SPEC = importlib.util.spec_from_file_location("generate_bazel_vendor", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 generator = importlib.util.module_from_spec(SPEC)

@@ -2,10 +2,9 @@
 #
 # Provides parameterized phase functions for:
 #   autoconfPhases  — configure / make / make install
-#   cmakePhases     — cmake -B build / cmake --build / cmake --install
-#   mesonPhases     — meson setup / meson compile / meson install
 #   goPhases        — go build
 #   cargoPhases     — cargo build --release
+#   bazelPhases     — bazel build
 #
 # Each returns a list of { name; script; } records for mkDerivation's `phases`.
 #
@@ -304,107 +303,6 @@ in rec {
         '';
       }
       bootstrapAutotoolsFixupPhase
-    ];
-
-  # CMake
-  cmakePhases = {doCheck ? true}:
-    [
-      unpackPhase
-      {
-        name = "configure";
-        script = ''
-          cmake -B build \
-            -DCMAKE_INSTALL_PREFIX="$out" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_INSTALL_INCLUDEDIR=include \
-            -DCMAKE_C_FLAGS="-O2 -pipe" \
-            -DCMAKE_CXX_FLAGS="-O2 -pipe" \
-            $cmakeFlags
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          cmake --build build -j$NIX_BUILD_CORES
-        '';
-      }
-    ]
-    ++ (
-      if doCheck
-      then [
-        {
-          name = "check";
-          script = ''
-            if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-              echo "skipping target runtime checks while cross-compiling for $AOS_TARGET_PLATFORM"
-            else
-              cd build && ctest --output-on-failure -j$NIX_BUILD_CORES
-            fi
-          '';
-        }
-      ]
-      else []
-    )
-    ++ [
-      {
-        name = "install";
-        script = ''
-          cmake --install build
-        '';
-      }
-      fixupPhase
-    ];
-
-  # Meson + Ninja
-  mesonPhases = {
-    doCheck ? true,
-    mesonTestFlags ? "",
-  }:
-    [
-      unpackPhase
-      {
-        name = "configure";
-        script = ''
-          meson setup build \
-            --prefix="$out" \
-            --buildtype=release \
-            --libdir=lib \
-            -Ddefault_library=both \
-            $mesonFlags
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          meson compile -C build -j$NIX_BUILD_CORES
-        '';
-      }
-    ]
-    ++ (
-      if doCheck
-      then [
-        {
-          name = "check";
-          script = ''
-            if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-              echo "skipping target runtime checks while cross-compiling for $AOS_TARGET_PLATFORM"
-            else
-              meson test -C build --no-rebuild ${mesonTestFlags}
-            fi
-          '';
-        }
-      ]
-      else []
-    )
-    ++ [
-      {
-        name = "install";
-        script = ''
-          meson install -C build --no-rebuild
-        '';
-      }
-      fixupPhase
     ];
 
   # Go
@@ -975,86 +873,6 @@ in rec {
       }
       fixupPhase
     ];
-
-  # Python (setuptools / PEP 517)
-  pythonPhases = [
-    unpackPhase
-    {
-      name = "configure";
-      script = ''
-        export PYTHONDONTWRITEBYTECODE=1
-      '';
-    }
-    {
-      name = "build";
-      script = ''
-        if [ -f pyproject.toml ]; then
-          python3 -m build --no-isolation --wheel
-        elif [ -f setup.py ]; then
-          python3 setup.py build
-        fi
-      '';
-    }
-    {
-      name = "install";
-      script = ''
-        if [ -f pyproject.toml ]; then
-          python3 -m installer --destdir="$out" dist/*.whl
-        elif [ -f setup.py ]; then
-          python3 setup.py install --prefix="$out" --optimize=1
-        fi
-      '';
-    }
-    fixupPhase
-  ];
-
-  defaultPhases = autoconfPhases {};
-
-  copyPhases = [
-    unpackPhase
-    {
-      name = "install";
-      script = ''
-        mkdir -p "$out"
-        cp -r . "$out/"
-      '';
-    }
-  ];
-
-  kernelPhases = [
-    unpackPhase
-    {
-      name = "configure";
-      script = ''
-        if [ -f "$kernelConfig" ]; then
-          cp "$kernelConfig" .config
-        else
-          make defconfig ARCH=x86
-        fi
-      '';
-    }
-    {
-      name = "build";
-      script = ''
-        make -j$NIX_BUILD_CORES \
-          ARCH=x86 \
-          bzImage modules \
-          $makeFlags
-      '';
-    }
-    {
-      name = "install";
-      script = ''
-        mkdir -p "$out/boot" "$out/lib/modules"
-        make modules_install \
-          INSTALL_MOD_PATH="$out" \
-          ARCH=x86
-        cp arch/x86/boot/bzImage "$out/boot/vmlinuz"
-        cp System.map "$out/boot/System.map"
-        cp .config "$out/boot/config"
-      '';
-    }
-  ];
 
   # Bazel (two-phase: fetchBazelDeps FOD + offline build)
   #
