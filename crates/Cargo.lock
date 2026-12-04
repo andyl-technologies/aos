@@ -7802,6 +7802,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-cached"
+version = "0.1.0"
+dependencies = [
+ "aos-linux-fsverity",
+ "aos-linux-project-quota",
+ "aos-linux-seccomp",
+ "async-trait",
+ "blake3",
+ "bytes",
+ "clap",
+ "rustix",
+ "tempfile",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-format",
+ "terrane-host-ipc",
+ "terrane-host-model",
+ "terrane-seal",
+ "terrane-store",
+ "terrane-tiers",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "terrane-cbor"
 version = "0.1.0"
 dependencies = [
@@ -7819,6 +7845,7 @@ dependencies = [
  "terrane-core",
  "terrane-format",
  "terrane-gc",
+ "terrane-host-model",
  "terrane-pack",
  "terrane-publish",
  "terrane-store",
@@ -7888,6 +7915,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-host-ipc"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-host-model",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "terrane-host-model"
+version = "0.1.0"
+dependencies = [
+ "terrane-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "terrane-pack"
 version = "0.1.0"
 dependencies = [
@@ -7909,6 +7956,23 @@ dependencies = [
  "terrane-wire",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "terrane-seal"
+version = "0.1.0"
+dependencies = [
+ "aos-linux-fsverity",
+ "aos-linux-seccomp",
+ "blake3",
+ "clap",
+ "rustix",
+ "tempfile",
+ "terrane-core",
+ "terrane-host-ipc",
+ "terrane-host-model",
+ "thiserror 2.0.18",
  "tracing",
 ]
 
