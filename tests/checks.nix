@@ -307,6 +307,9 @@ in rec {
     # Design decisions live in docs/engineering/; the retired RFC series must
     # not return as a directory, a path, or a record citation.
     design-record-references = import ./docs/design-record-references.nix {inherit pkgs lib;};
+    # Relative markdown links, heading anchors, and literal repo paths in docs
+    # must resolve in the checked-in tree.
+    links-and-paths = import ./docs/links-and-paths.nix {inherit pkgs lib;};
     abilities-package-services = ability-suites.package-services;
     abilities-provider-realization = ability-suites.provider-realization;
     abilities-native-resources = ability-suites.native-resources;

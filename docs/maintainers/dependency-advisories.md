@@ -58,7 +58,7 @@ aos maintain advisory refresh-inventory
 aos maintain advisory refresh-snapshot --check
 aos maintain advisory refresh-snapshot --today 2026-10-25 --rustsec-rev <40-hex-commit>
 
-# Produce and verify canonical release advisory-disposition.json for `aos maintain release assemble`
+# Produce and verify canonical release advisory-disposition.json for `aos maintain release step assemble`
 aos maintain advisory generate-disposition \
   --plan plan.json \
   --sbom sbom.spdx.json \
@@ -89,7 +89,7 @@ standard OSV report JSON format directly consumable by `generate-disposition --o
 `scan` fails closed whenever any vulnerability remains unresolved.
 
 `generate-disposition` computes exact canonical `plan_digest` and `sbom_digest`
-identities matching `aos maintain release assemble`, validates snapshot
+identities matching `aos maintain release step assemble`, validates snapshot
 freshness and native patch integrity, optionally merges an offline OSV JSON
 report via `--osv-report <PATH>` or runs a live OSV/GHSA scan directly against
 the SBOM packages via `--live` (recording `osv-live` and optional `ghsa-live`
