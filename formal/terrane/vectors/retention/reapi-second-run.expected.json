@@ -4,6 +4,15 @@
   [{"node":
     {"type": "dir",
      "entries":
+     [{"node":
+       {"type": "file",
+        "contents":
+        "c 900 ac/500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9\nu 0 ac/500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9\nc 100 cas/486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7\nu 990 cas/486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7\nc 950 cas/b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927\nu 0 cas/b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
      [{"node": {"type": "file", "contents": "result-2"},
        "name":
        "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"}]},
@@ -18,4 +27,29 @@
        "name":
        "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"}]},
     "name": "cas"}]},
+ "side":
+ [{"time": 900,
+   "path":
+   ["ac", "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["ac", "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"],
+   "kind": "used"},
+  {"time": 100,
+   "path":
+   ["cas", "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"],
+   "kind": "carried"},
+  {"time": 990,
+   "path":
+   ["cas", "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"],
+   "kind": "used"},
+  {"time": 950,
+   "path":
+   ["cas", "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["cas", "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"],
+   "kind": "used"}],
  "removed": []}

@@ -1,5 +1,6 @@
 import Terrane.History
-import Terrane.Format.Manifest
+import Terrane.Ident
+import Terrane.Format.Layout
 
 /-!
 # The commit

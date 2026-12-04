@@ -1,4 +1,4 @@
-import Terrane.Fuse
+import Terrane.Fuse.Theorems
 import Terrane.Composefs
 
 /-!
@@ -35,6 +35,16 @@ at all for an empty file. Both are equal to `treeSees` at every path, so
 they are equal to each other. A path exists under one exactly when it
 exists under the other, so every directory has the same names.
 
+A directory read returns those names in the same order under both
+(`same_order`): ascending byte order. For the FUSE mount this is proved: the
+index keeps every run in that order and READDIR returns the run
+(`fuse_names`, `tree_names_ascending`). For the image mount it is assumed
+(`ImageOrder`): a directory read returns exactly the names that resolve, and
+EROFS returns them in ascending byte order because it stores a directory
+sorted and reads it in stored order. Where `.` and `..` appear is not
+compared: the FUSE mount returns them first, and EROFS keeps them in order
+among the other names.
+
 Three things are not compared, because the two realizations do differ in
 them and no caller may rely on them. Inode numbers: each realization
 numbers nodes its own way. A directory's size: the FUSE mount reports 0 and
@@ -61,6 +71,12 @@ reading the tree it was opened in.
   mode, link count, owner, time, payload, and digest, and a file's and a
   link's size; it replaces a directory's size.
 * `mkcomposefs` is deterministic: one dump gives one image.
+* `ImageOrder`: a directory read on the image mount returns the names that
+  resolve there, in ascending byte order. The VM test: build an image from a
+  tree whose names include bytes below and above `.`, non-ASCII bytes, and
+  names that are prefixes of one another; read every directory with
+  `getdents64` under both mounts; drop `.` and `..`; require the two name
+  sequences to be equal and equal to the tree's.
 * `move_mount` with `MOVE_MOUNT_BENEATH` (Linux 6.5) puts a mount under the
   top mount of a mount point in one step, and `umount2` with `MNT_DETACH` on
   the top mount reveals the one beneath in one step (`mountBeneath`,
@@ -75,6 +91,9 @@ reading the tree it was opened in.
 * `fuse_sees`, `image_sees`, `same_view`, `same_names`: both realizations
   present the tree: the same names, kinds, sizes, modes, link counts, link
   targets, and file bytes at every path.
+* `fuse_names`, `tree_names_ascending`, `same_order`: both realizations
+  return a directory's names in ascending byte order, the image mount's
+  under `ImageOrder`.
 * `expose_view`, `choice_not_identity`: the view an exposure shows does not
   depend on the host or on how it is realized.
 * `replace_visible`, `never_empty`: while a following exposure is replaced
@@ -280,6 +299,128 @@ theorem same_names {index : Index} (valid : Format.Index.Valid index) {store : D
     (fuseSees index store path).isSome =
       (imageSees (Composefs.lines index.sealing verity index.tree) sealedDir path).isSome := by
   rw [same_view valid faithful]
+
+/-! ## Directory order -/
+
+/-- The names of the tree's directory at a path, in stored order, or nothing
+when no directory is there. -/
+def treeNames (tree : Node) (path : Path) : Option (List Bytes) :=
+  match Tree.lookup tree path with
+  | some (.dir entries) => some (entries.map (·.1))
+  | _ => none
+
+/-- The names a full directory read returns from the FUSE server, after `.`
+and `..`. -/
+def fuseNames (index : Index) (path : Path) : Option (List Bytes) :=
+  (Fuse.listAt index path).map fun listing => (listing.drop 2).map (·.1)
+
+/-- The FUSE server returns a directory's names in the tree's order. -/
+theorem fuse_names {index : Index} (valid : Format.Index.Valid index) (path : Path) :
+    fuseNames index path = treeNames index.tree path := by
+  unfold fuseNames treeNames
+  rw [Fuse.listAt_tree valid]
+  cases Tree.lookup index.tree path with
+  | none => rfl
+  | some node => cases node <;> simp [Format.Index.listingOf, Mount.listing]
+
+/-- A canonical tree's directories hold their names in strictly ascending
+byte order. -/
+theorem tree_names_ascending {tree : Node} (canonical : Tree.Canonical tree) {path : Path} {names : List Bytes}
+    (listed : treeNames tree path = some names) : names.Pairwise (· < ·) := by
+  unfold treeNames at listed
+  split at listed
+  · next entries here =>
+    cases listed
+    exact List.pairwise_map.mpr (Tree.canonical_lookup canonical here).sorted
+  · cases listed
+
+/-- Two strictly ascending lists with the same members are the same list. -/
+theorem ascending_unique {first second : List Bytes} (firstAscending : first.Pairwise (· < ·))
+    (secondAscending : second.Pairwise (· < ·)) (same : ∀ name, name ∈ first ↔ name ∈ second) :
+    first = second := by
+  let tag : Bytes → Bytes × Node := fun name => (name, .symlink [])
+  have sorted : ∀ {names : List Bytes}, names.Pairwise (· < ·) → Tree.Sorted (names.map tag) :=
+    fun ascending => List.pairwise_map.mpr ascending
+  have found : ∀ {names : List Bytes}, names.Pairwise (· < ·) → ∀ name,
+      Tree.find name (names.map tag) = if name ∈ names then some (.symlink []) else none := by
+    intro names ascending name
+    by_cases member : name ∈ names
+    · simp only [member, ↓reduceIte]
+      exact Tree.find_of_mem (sorted ascending) (List.mem_map.mpr ⟨name, member, rfl⟩)
+    · simp only [member, ↓reduceIte]
+      refine Tree.find_eq_none fun item inList equal => ?_
+      obtain ⟨other, otherIn, rfl⟩ := List.mem_map.mp inList
+      exact member (equal ▸ otherIn)
+  have equal : first.map tag = second.map tag :=
+    Tree.canonical_unique (sorted firstAscending) (sorted secondAscending) (funext fun name => by
+      simp only [Tree.denote, found firstAscending, found secondAscending, same name])
+  have names : ∀ names : List Bytes, (names.map tag).map (·.1) = names := fun names => by
+    simp [tag, Function.comp_def]
+  rw [← names first, equal, names second]
+
+/-- What is assumed of a directory read on the image mount. `imageNames`
+gives the names `getdents64` returns at a path, without `.` and `..`, or
+nothing when the path is not a directory. -/
+structure ImageOrder (entries : List Composefs.Line) (sealedDir : Bytes → Option Bytes)
+    (imageNames : Path → Option (List Bytes)) : Prop where
+  /-- A read succeeds exactly at a directory. -/
+  directories : ∀ path, (imageNames path).isSome = true ↔
+    (imageSees entries sealedDir path).map (·.attr.kind) = some .directory
+  /-- A read returns a name exactly when the name resolves there. -/
+  complete : ∀ path names, imageNames path = some names →
+    ∀ name, name ∈ names ↔ (imageSees entries sealedDir (path ++ [name])).isSome = true
+  /-- EROFS directory order: names ascend strictly by bytes. -/
+  ascending : ∀ path names, imageNames path = some names → names.Pairwise (· < ·)
+
+/-- A directory read returns the same names in the same order under both
+realizations: the tree's names, ascending by bytes. -/
+theorem same_order {index : Index} (valid : Format.Index.Valid index) {store : Digest → Option Bytes}
+    {sealedDir : Bytes → Option Bytes} (faithful : Faithful index.sealing store sealedDir index.tree)
+    (verity : Digest → Bytes) {imageNames : Path → Option (List Bytes)}
+    (order : ImageOrder (Composefs.lines index.sealing verity index.tree) sealedDir imageNames) (path : Path) :
+    fuseNames index path = imageNames path := by
+  have sees := image_sees valid.canonical faithful verity
+  have kind := order.directories path
+  rw [fuse_names valid]
+  cases listed : imageNames path with
+  | none =>
+    rw [listed, sees] at kind
+    unfold treeNames
+    cases here : Tree.lookup index.tree path with
+    | none => rfl
+    | some node =>
+      cases node with
+      | dir entries => simp [treeSees, here, portable, Mount.attr] at kind
+      | file executable size content => rfl
+      | symlink target => rfl
+  | some names =>
+    rw [listed, sees] at kind
+    have directory := kind.mp rfl
+    unfold treeSees at directory
+    cases here : Tree.lookup index.tree path with
+    | none => simp [here] at directory
+    | some node =>
+      cases node with
+      | file executable size content => simp [here, portable, Mount.attr] at directory
+      | symlink target => simp [here, portable, Mount.attr] at directory
+      | dir entries =>
+        have canonical := Tree.canonical_lookup valid.canonical here
+        have own : treeNames index.tree path = some (entries.map (·.1)) := by simp [treeNames, here]
+        rw [own]
+        congr 1
+        refine ascending_unique (tree_names_ascending valid.canonical own) (order.ascending path names listed)
+          fun name => ?_
+        rw [order.complete path names listed name, sees, treeSees, Tree.lookup_append, here]
+        simp only [Option.bind_some, Option.isSome_map, Tree.lookup, Tree.child]
+        constructor
+        · intro member
+          obtain ⟨item, inEntries, rfl⟩ := List.mem_map.mp member
+          rw [Tree.find_of_mem canonical.sorted inEntries]
+          rfl
+        · intro resolves
+          cases found : Tree.find name entries with
+          | none => simp [found] at resolves
+          | some child => exact List.mem_map.mpr ⟨(name, child), Tree.mem_of_find found, rfl⟩
 
 /-! ## Exposures -/
 

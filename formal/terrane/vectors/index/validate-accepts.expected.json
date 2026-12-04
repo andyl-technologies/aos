@@ -12,4 +12,5 @@
    "first": 1,
    "count": 2},
   {"target": "x", "parent": 0, "name": "a", "kind": "symlink"},
-  {"target": "y", "parent": 0, "name": "b", "kind": "symlink"}]}
+  {"target": "y", "parent": 0, "name": "b", "kind": "symlink"}],
+ "checks": true}

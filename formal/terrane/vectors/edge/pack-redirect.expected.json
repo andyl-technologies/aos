@@ -2,6 +2,6 @@
  "outcome": "redirect",
  "detail":
  {"location":
-  "https://bucket.invalid/public/packs/blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1?expires=1900"},
+  "https://bucket.invalid/public/packs/19/19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5.pack?expires=1900"},
  "bytes": "",
  "body": null}

@@ -1,0 +1,34 @@
+{
+ "close": [
+  {
+   "kind": "commit",
+   "id": "blake3:ee78922944356d3b4e8990e7cc384f7f440d8987bb70b7bbb27b9c0efe6c56e5",
+   "codec": 0,
+   "stored": "6120636f6d6d6974"
+  },
+  {
+   "kind": "node",
+   "id": "blake3:9731bacbb28ae97b9322dd58911ff60a090e6ab84919820b63fc8a6e0464d9ec",
+   "codec": 0,
+   "stored": "61206e6f6465"
+  },
+  {
+   "kind": "manifest",
+   "id": "blake3:92d6bbcc4f559060d53bd44079dcfcfbcd3b267ba8a7549e822ddca44a939fb4",
+   "codec": 0,
+   "stored": "61206d616e6966657374"
+  },
+  {
+   "kind": "node",
+   "id": "blake3:c8fe82cca7d97c5da538c811a95b2a305603e5608da14b3a6a17f28d84805314",
+   "codec": 0,
+   "stored": "616e6f74686572206e6f6465"
+  },
+  {
+   "kind": "node",
+   "id": "blake3:9731bacbb28ae97b9322dd58911ff60a090e6ab84919820b63fc8a6e0464d9ec",
+   "codec": 0,
+   "stored": "61206e6f6465"
+  }
+ ]
+}

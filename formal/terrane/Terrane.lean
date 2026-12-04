@@ -4,10 +4,21 @@ import Terrane.Authz
 import Terrane.Authz.Pattern
 import Terrane.Base
 import Terrane.Blake3
+import Terrane.Cache.Actions.Key
 import Terrane.Cache.Actions
+import Terrane.Cache.Actions.Order
+import Terrane.Cache.Layout
+import Terrane.Cache.Oci.Invariant
 import Terrane.Cache.Oci
+import Terrane.Cache.Oci.Names
+import Terrane.Cache.Oci.Simulates
 import Terrane.Cache.Reapi
+import Terrane.Cache.Retention.Actions
 import Terrane.Cache.Retention
+import Terrane.Cache.Retention.Oci
+import Terrane.Cache.Retention.Reapi
+import Terrane.Cache.Retention.Side
+import Terrane.Cache.Store
 import Terrane.Cbor
 import Terrane.Checkout
 import Terrane.Chunker
@@ -24,15 +35,24 @@ import Terrane.Domains
 import Terrane.Edge
 import Terrane.Format.Commit
 import Terrane.Format.Gear
+import Terrane.Format.Index.Check
 import Terrane.Format.Index
+import Terrane.Format.Index.Limits
+import Terrane.Format.Index.Read
+import Terrane.Format.KeyListing
 import Terrane.Format.Keys
+import Terrane.Format.Layout
 import Terrane.Format.Manifest
 import Terrane.Format.Node
+import Terrane.Format.PackIndex
 import Terrane.Format.Pack
 import Terrane.Format.Records
 import Terrane.Format.RefRecord
 import Terrane.Format.Token
+import Terrane.Format.TreeId
+import Terrane.Format.TreeLoad
 import Terrane.Fuse
+import Terrane.Fuse.Theorems
 import Terrane.History
 import Terrane.Host.Cache
 import Terrane.Host.Evict
@@ -46,6 +66,7 @@ import Terrane.Nar
 import Terrane.Nix.Base32
 import Terrane.Nix.Cache
 import Terrane.Nix.Narinfo
+import Terrane.Nix.Serve
 import Terrane.Nix.StorePath
 import Terrane.Overlay
 import Terrane.Procedure
@@ -62,6 +83,206 @@ import Terrane.Tiers
 import Terrane.Tree
 import Terrane.Trust
 import Terrane.Trust.View
+import Terrane.Wire.Body
 import Terrane.Wire.Errors
 import Terrane.Wire.Gateway
+import Terrane.Wire.Gateway.Model
 import Terrane.Wire
+
+/-!
+# Terrane: reference
+
+Terrane is a content-addressed store with a filesystem namespace that behaves
+like a version-control branch. Bytes live in an object store, a bucket or a
+local directory, with no database beside it. A namespace is a Merkle tree, a
+view of it is a ref to a commit, and forking, merging, and diffing cost time
+proportional to what changed.
+
+This library is Terrane's specification, and the only one. An implementation
+is built from it alone: every format, name, order of operations, and decision
+is a definition here, and every guarantee is a theorem about those
+definitions. Each module's opening comment states its design and lists its
+theorems.
+
+## The five nouns
+
+| Noun | What it is | Specified by |
+| --- | --- | --- |
+| Chunk | A run of file bytes cut by content. | `Chunker`, `Format.Gear` |
+| File content | One chunk, or a manifest listing chunks. Its identity is a function of the bytes alone. | `Content`, `Format.Manifest` |
+| Tree | A directory of files, symlinks, and directories: the NAR data model. Each directory is its own search tree. | `Tree`, `Algebra`, `Prolly`, `Format.Node` |
+| Commit | A tree, its parents, and a signature. | `History`, `Format.Commit` |
+| Ref | A name whose record changes only by compare-and-swap. | `Refs`, `Format.RefRecord` |
+
+## What to build
+
+`Terrane.Programs.programs` is the table of programs: for each, its role, the
+modules that specify it, the `terrane-model` commands whose vectors it must
+reproduce, the user it runs as, and what it must never hold.
+
+| Program | Role |
+| --- | --- |
+| `terrane` | Command line: commit, checkout, fork, merge, fold, diff, log, blame, tag, push, pull, mount, token. |
+| `terraned` | Gateway: the HTTP protocol in front of a store, authorization, and the protocol surfaces. |
+| `terrane-gc` | The collector. |
+| `terrane-cached` | Host cache: verified chunks and sealed files on one machine, leases, eviction, quota. |
+| `terrane-seal` | The only writer of the sealed directory. |
+| `terrane-fuse` | Read-only FUSE server over a structural index and sealed files. |
+| `terrane-job` | Runs one shard of a tree job. |
+| `terrane-edge` | The read subset of the gateway, runnable in a WebAssembly worker. |
+
+## How to read it
+
+1. `Base`, `Ident`, `Cbor`: digests, the hash with its domains, and the one
+   canonical encoding everything structured is written in.
+2. `Chunker`, `Content`, `Tree`, `Algebra`, `Prolly`: what a file and a tree
+   are, and diff and three-way merge.
+3. `History`, `Refs`: commits, merge bases, blame, and the compare-and-swap
+   rule every ref change obeys.
+4. `Store`, `Publish`, `Collect`, `Tiers`: the object-store primitives
+   assumed, the order a commit is published in, and the collector. `Collect`
+   holds the central safety theorem and the two counterexamples that show
+   its rules are needed.
+5. `Authz`, `Trust`, `Domains`: tokens, who may do what, whose content a view
+   shows, and what a caller can learn about content it may not read.
+6. `Format.*`: the bytes of every stored object and every key.
+7. `Wire`, `Wire.Gateway`, `Edge`: the HTTP protocol and the gateway's
+   decision for each request.
+8. `Host.*`: the cache on one machine, sealing, eviction, and recovery.
+9. `Surface`, `Overlay`, `Mount`, `Format.Index`, `Fuse`, `Composefs`,
+   `Realize`: how a tree is mounted, read-only and writable.
+10. `Nar`, `Nix.*`, `Cache.*`: the Nix binary cache, the REAPI cache, the OCI
+    registry, the GitHub Actions cache, and cache retention.
+11. `Cli`, `Config`, `Procedure`, `Checkout`, `Jobs`: the command line, the
+    daemons' configuration, each command's ordered effects, and tree jobs.
+
+## The guarantees, in brief
+
+- **Identity.** Equal bytes give an equal file reference, and equal trees an
+  equal root, whatever sequence of edits produced them. Given no hash
+  collisions, an equal root means an equal tree, which is why diff and merge
+  may skip a subtree after one comparison (`Content.store_ref_injective`,
+  `Prolly.shape_unique`, `Format.Node.rootId_injective`).
+- **Merge.** Merge is a pure function of three trees and a policy. It keeps a
+  side unchanged where the other did not change, never fails under `ours` or
+  `theirs`, and under `fail` refuses exactly when some path conflicts
+  (`Algebra.merge_*`).
+- **Refs.** The successful writes of a ref form a chain. Two writers that
+  read the same record cannot both succeed, a fenced writer never succeeds,
+  and a tag never changes (`Refs.second_writer_fails`, `fenced_out`,
+  `tag_fixed`).
+- **Publication.** A crash at any point leaves a ref unchanged or fully
+  advanced with everything it reaches present (`Publish.crash_safe`).
+- **Collection.** Every object reachable from every ref is readable in every
+  reachable state, under any interleaving of writers and the collector
+  (`Collect.reachable_readable`). A single mark is unsafe
+  (`single_mark_unsafe`), and so is a ref that forgets a value it replaced
+  (`unretained_swap_unsafe`).
+- **Access.** A request is allowed only by a grant an issuer signed, narrowed
+  by every later block, and only with proof the caller holds the token's key.
+  A job token that may commit only its own branch cannot advance the baseline
+  (`Authz.authorize_iff`, `attenuation_monotone`,
+  `job_cannot_advance_baseline`).
+- **Disclosure.** Two stores that agree on what a caller may read give that
+  caller identical responses to every request, so nothing about another
+  domain can be learned, including whether content exists
+  (`Domains.observe_agree`, `Wire.Gateway.handle_agree`).
+- **Verification.** A client accepts only bytes that hash to the id it asked
+  for, whatever tier answered; a verified pack never makes a wrong object
+  resolvable; loading a tree returns that tree or nothing (`Tiers.read_exact`,
+  `Format.Pack.verify_sound`, `Format.Node.load_exact`).
+- **Host cache.** A sealed name always denotes a complete, immutable file
+  whose content matches its name; a pinned entry is never deleted; space in
+  use never exceeds the limit; recovery restores every invariant from any
+  state a crash can leave (`Host.Seal.reachable_inv`,
+  `Host.System.reachable_inv`, `Host.Recover.recover_inv`).
+- **Mounts.** Committing a writable mount publishes exactly what its
+  processes saw; no path escapes a view's subdirectory; the FUSE mount and
+  the image mount present the same tree (`Overlay.commit_eq_merged`,
+  `Surface.resolve_confined`, `Realize.same_view`).
+- **Protocol surfaces.** Each is a lawful surface over a tree. A Nix client's
+  verification of a served archive passes and existing signatures stay
+  valid; an action result is served only with all its outputs; a present OCI
+  manifest's blobs are present (`Nix.Cache.getNar_verifies`,
+  `Narinfo.fingerprint_rewrite`, `Cache.Reapi.getActionResult_complete`,
+  `Cache.Oci.blobs_present`).
+
+## What is assumed
+
+A theorem here is about these definitions. Facts about the platform enter as
+definitions or as hypotheses of the theorems that need them, never as axioms;
+`TerraneAudit` fails the build if any declaration depends on an axiom beyond
+Lean's standard three. An implementation must confirm each fact below with a
+test against the real system.
+
+| Fact | Where the model relies on it |
+| --- | --- |
+| BLAKE3 and SHA-256 have no collisions an adversary can find. | `CollisionFree`; every theorem that says an id determines its content. |
+| A signature verifies only for the message its key signed. | `Authz.authorize_issued`; `Format.Commit.Scheme.Binding`. |
+| zstd decompresses what it compressed. | `Format.Pack.Body.content`. |
+| The object store gives read-after-write, create-if-absent, and compare-and-swap, and its clock is monotone. | `Store.Bucket.apply`; `Store.probe` checks the two conditional writes at startup. |
+| A LIST returns every key older than one hour. | `Collect.Timing.listLag`. |
+| A writer's clock is within 300 seconds of the store's. | `Collect.Timing.skew`; `Format.Token.Replay`. |
+| A mark reads the refs as one snapshot, and the collector's lease check is atomic with the destructive request it guards. | `Collect.Allowed`. |
+| A file with fs-verity enabled cannot be written, and verity cannot be enabled while a writer has the file open. | `Host.Seal.File`. |
+| `link` never replaces a name, rename within one filesystem is atomic, and synced data and names survive a crash. | `Host.Seal.Op`; `Host.Cache.Op`. |
+| The kernel refuses writes beyond a project's hard limit, and only the denied system calls move a file between projects. | `Host.System.kernel`. |
+| overlayfs presents an upper entry over a lower one, a whiteout as absent, and an opaque directory without its lower entries; with layers passed as descriptors it interprets no path text (Linux 6.13). | `Overlay.merged`; `Mount.Config`. |
+| Mounting a new tree beneath a mount and detaching the top never shows an empty directory. | `Realize.replace`. |
+| `mkcomposefs` builds the same image from the same dump, and overlayfs over that image presents each line's attributes and its sealed file's bytes. | `Realize.imageSees`. |
+| A descriptor the cache returns for an id is that id's sealed file. | `Fuse.Env.Sound`. |
+
+## Limits
+
+- The vectors, not a proof, connect these definitions to an implementation,
+  and only on the inputs they list.
+- The executable hash functions are checked against independent
+  implementations by vectors; their conformance to the published algorithms
+  is not proved.
+- The model fixes what each program does and in what order, not how long it
+  takes. Performance is a property of the implementation.
+- The modules are joined where a property spans them (`Collect.Writer`,
+  `Host.System`, `Wire.Gateway`, `Authz.Disclosure`). There is no single
+  state machine over every module.
+- Timing through shared storage (whether a pack was already cached) is not
+  modeled. Separate domains share no packs, so what remains is the timing of
+  the caller's own domain and of `public`.
+- The edge reader keeps no state, so a captured signed read can be replayed
+  to it for the freshness window. It still must be authorized.
+
+## Not in Terrane
+
+Erasure coding, raw block-device stores, quorum refs, multi-region homes and
+replication, cost-based routing, match-and-rewrite rulesets, attribute index
+trees, git and block-device surfaces, and format migrations. Conflicts are a
+merge result and are never stored in a tree. Trees carry no owners, times,
+hard links, extended attributes, or access lists.
+
+## Conformance vectors
+
+`terrane-model COMMAND INPUT` reads one JSON input and prints the model's
+answer, computed by the definitions the theorems are about. `vectors/COMMAND/`
+holds `NAME.input.json` and `NAME.expected.json` pairs. An implementation of
+each program replays the vectors of the commands `Terrane.Programs` lists for
+it and must produce the same output, and where the output is a list of
+effects, in the same order. Each `Reference` module documents its commands'
+inputs and outputs. To add a vector, write the input, generate the expected
+file with `terrane-model`, and review it before committing.
+
+## Building and checking
+
+`nix-build -A checks.formal.terrane` builds the project, which checks every
+proof and treats every warning as an error, runs the axiom audit, and replays
+the vectors. To iterate:
+
+```text
+lean=$(nix-build -A pkgs.lean4 --no-out-link)
+cd formal/terrane
+PATH="$lean/bin:$PATH" lake build
+.lake/build/bin/terrane-model merge vectors/merge/NAME.input.json
+```
+
+Change a definition and its theorems in the same commit as the design change
+they describe. A new platform fact becomes a definition or a hypothesis,
+never an `axiom`, and gets a row in the table above.
+-/

@@ -24,18 +24,12 @@
       "domain": "public",
       "packs": [
         {
-          "id": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-          "members": [
-            "blake3:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
-            "blake3:d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
-          ]
+          "id": "blake3:19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5",
+          "index": "54524e504b49445819994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b500c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c100080000000000000000d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1002e00000000000000"
         },
         {
-          "id": "blake3:a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
-          "members": [
-            "blake3:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
-            "blake3:d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
-          ]
+          "id": "blake3:dcf786fc4ec69b557b9cd3037b238a84129854101f9103e0096e777a0b80788b",
+          "index": "54524e504b494458dcf786fc4ec69b557b9cd3037b238a84129854101f9103e0096e777a0b80788b00c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c200080000000000000000d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2002e00000000000000"
         }
       ],
       "refs": [
@@ -53,10 +47,8 @@
       "domain": "private:secret",
       "packs": [
         {
-          "id": "blake3:a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
-          "members": [
-            "blake3:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-          ]
+          "id": "blake3:9e169ffc8ded4de7d9e567b11b71b01eefbf73fc1363d849fd4aa39595633e29",
+          "index": "54524e504b4944589e169ffc8ded4de7d9e567b11b71b01eefbf73fc1363d849fd4aa39595633e2900eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee000800000000000000"
         }
       ]
     }
@@ -68,12 +60,12 @@
     "body": {
       "ranges": [
         {
-          "pack": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "pack": "blake3:19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5",
           "offset": 0,
           "length": 4096
         },
         {
-          "pack": "blake3:a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+          "pack": "blake3:9e169ffc8ded4de7d9e567b11b71b01eefbf73fc1363d849fd4aa39595633e29",
           "offset": 0,
           "length": 4096
         }

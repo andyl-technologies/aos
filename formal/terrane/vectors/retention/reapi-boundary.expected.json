@@ -4,6 +4,15 @@
   [{"node":
     {"type": "dir",
      "entries":
+     [{"node":
+       {"type": "file",
+        "contents":
+        "c 1000 ac/500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9\nu 0 ac/500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9\nc 1000 ac/bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6\nu 0 ac/bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6\nc 900 cas/486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7\nu 0 cas/486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7\nc 901 cas/b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927\nu 0 cas/b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927\n"},
+       "name": "used"}]},
+    "name": ".terrane"},
+   {"node":
+    {"type": "dir",
+     "entries":
      [{"node": {"type": "file", "contents": "result-2"},
        "name":
        "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"},
@@ -21,5 +30,38 @@
        "name":
        "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"}]},
     "name": "cas"}]},
+ "side":
+ [{"time": 1000,
+   "path":
+   ["ac", "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["ac", "500919b59d84baef88dbb44d9dfcdb366e95e089230be6b649accf77b29cdbc9"],
+   "kind": "used"},
+  {"time": 1000,
+   "path":
+   ["ac", "bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["ac", "bf0a9567032309b7baa0f4bd90dc12357f538dfe9ef120e5abd45d4c9b9039d6"],
+   "kind": "used"},
+  {"time": 900,
+   "path":
+   ["cas", "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["cas", "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7"],
+   "kind": "used"},
+  {"time": 901,
+   "path":
+   ["cas", "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"],
+   "kind": "carried"},
+  {"time": 0,
+   "path":
+   ["cas", "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"],
+   "kind": "used"}],
  "removed":
  [["cas", "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"]]}

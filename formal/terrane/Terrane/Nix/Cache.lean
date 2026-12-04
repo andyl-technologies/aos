@@ -1,4 +1,4 @@
-import Terrane.Authz
+import Terrane.Cache.Layout
 import Terrane.Mount
 import Terrane.Nar
 import Terrane.Sha256
@@ -24,47 +24,29 @@ serializes the subtree on demand (`Nar.serialize`). Because an archive has
 one canonical form, the bytes served are the bytes uploaded.
 
 The surface keeps no state beside the tree. `project` computes what a client
-sees; `apply` turns an upload or a deletion into a new tree, which the
-gateway commits with one compare-and-swap of the surface's ref.
+sees; `apply` turns a write into a new tree, which the gateway commits with
+one compare-and-swap of the surface's ref. The HTTP requests, and the
+staging of uploads that arrive in two parts, are in `Terrane.Nix.Serve`.
 
-## Requests
+## Writes
 
-```text
-GET|HEAD /nix-cache-info           StoreDir, WantMassQuery: 1, Priority
-GET|HEAD /<hash>.narinfo           the served narinfo (Narinfo.serve)
-GET|HEAD /nar/<narhash>.nar        the archive, uncompressed
-PUT      /nar/<narhash>.nar        upload an archive
-PUT      /<hash>.narinfo           upload a narinfo
-DELETE   /<hash>.narinfo           delete a store path
-```
-
-`GET` and `HEAD` need the `read` verb on the surface's ref; `PUT` and
-`DELETE` need `commit` (`verb`). `HEAD` answers as `GET` does, without the
-body. Any other path is absent for `GET` and `HEAD`.
-
-A client must upload uncompressed (`compression=none` in a stock client's
-store URL). A compressed body is not an archive and is refused.
-
-## Upload
-
-A store path arrives as two requests, in either order. An uploaded archive
-is parsed (`Nar.parse`, which accepts only the canonical form), its SHA-256
-must equal the hash in the request path, and it is *staged* under that
-hash. A staged archive is not in the tree and is not served. An uploaded
-narinfo is checked (`Narinfo.check`), and then bound to its archive by
-`NarHash`: the staged one, or one the tree already serves under that hash.
-Binding is the surface write `Op.put`: it writes `narinfo/<hash>` and
-`store/<base name>` in one commit. A narinfo that arrives before its
-archive is staged, and bound when the archive arrives.
-
-`Op.put` refuses when the narinfo fails its check, the archive is not
-canonical, its hash or length differs from the narinfo's, or (unless the
+`Op.put` adds a store path from its narinfo text and its archive. It writes
+`narinfo/<hash>` and `store/<base name>` together. It refuses when the
+narinfo fails its check (`Narinfo.check`), the archive is not canonical
+(`Nar.parse`), its hash or length differs from the narinfo's, or (unless the
 cache allows dangling references) a reference other than the path itself
-has no narinfo in the cache. A store path is immutable: a `put` for a hash
-part the cache already holds succeeds and changes nothing. `Op.delete`
-removes both entries; it refuses while another path refers to the one
-deleted, unless dangling references are allowed. A refused request changes
-neither the tree nor the staging state.
+has no narinfo in the cache. A store path's contents are immutable: a `put`
+for a hash part the cache already holds succeeds and changes nothing.
+
+`Op.delete` removes both entries. It refuses while another path refers to
+the one deleted, unless dangling references are allowed.
+
+`Op.addSignature` appends one `Sig` line to a stored narinfo, so a path can
+gain a signature without ever being absent. It refuses when the path is
+absent, when the line is malformed (`Narinfo.validSignature`), and when the
+narinfo already has that signature. It changes no signed field, no archive,
+and no other path. The cache never verifies a signature (see
+`Terrane.Nix.Narinfo`).
 
 A reference is present when the cache has a narinfo for its hash part. That
 is the question a client asks, and Nix identifies a store path by its hash
@@ -72,15 +54,18 @@ part.
 
 ## Well-formed trees
 
-`WellFormed` is the commit rule. Every `narinfo/<hash>` reads and checks as
-a narinfo for that hash part; its `store/` entry exists and serializes to an
-archive with the narinfo's `NarHash` and `NarSize`; every `store/` entry has
-its narinfo; and, unless dangling references are allowed, every reference
-of every narinfo is present.
+`WellFormed` is the commit rule. The tree is canonical. Every
+`narinfo/<hash>` reads and checks as a narinfo for that hash part; its
+`store/` entry exists and serializes to an archive with the narinfo's
+`NarHash` and `NarSize`; every `store/` entry has its narinfo; and, unless
+dangling references are allowed, every reference of every narinfo is
+present. The empty directory is a well-formed cache (`empty_wellFormed`),
+and the first `put` creates `store/` and `narinfo/`.
 
 ## Assumptions
 
-* `Content.Kept`: the content store returns the bytes it stored.
+* The content store returns the bytes it stored. This is part of the shared
+  `Terrane.Cache.Contents` (its field `round`), not a hypothesis here.
 * `put_getNar` alone assumes SHA-256 has no collision between the archive
   uploaded and one the cache already serves.
 
@@ -88,6 +73,11 @@ of every narinfo is present.
 
 * `lawful`: the surface is `Lawful`: writes keep the tree well formed, and a
   client sees exactly what the cache's own rules (`step`) say.
+* `WellFormed.canonical` (a field), `WellFormed.sortedInfos`,
+  `WellFormed.sortedStore`: a well-formed cache tree is canonical as a
+  whole, so it has one root identifier and commits like any other tree. An
+  uploaded archive contributes a canonical subtree because `Nar.parse`
+  accepts only canonical archives.
 * `put_refuses`: an upload whose archive is not canonical, or does not hash
   to the narinfo's `NarHash`, is refused.
 * `put_get`: after an accepted upload of a new path, the cache serves the
@@ -98,18 +88,17 @@ of every narinfo is present.
   names is served. `put_getNar`: after an upload it is the uploaded archive.
 * `references_present`, `delete_referenced`: the references of a present
   path are present, and a path something else refers to cannot be deleted.
+* `addSignature_get`, `addSignature_facts`: an added signature is the last
+  line of the served narinfo; the archive, the facts, and every other path
+  are unchanged.
 * `getNarinfo_entry`: `GET <hash>.narinfo` is one tree lookup at
   `narinfo/<hash>`, and agrees with `project`.
 * `store_lists`: the `store/` directory lists exactly the paths that have
   narinfos.
-* `putNar_staged`: an archive with no narinfo waiting changes no tree.
-* `refused_unchanged`: a refused request changes nothing.
-* `handle_wellFormed`: every request leaves the tree well formed.
-* `upload_either_order`: archive then narinfo, and narinfo then archive,
-  give the tree of the one surface write.
 
-The lemmas named `written_*` and `removed_*` state what a put and a delete
-change and what they leave alone; the theorems above are built from them.
+The lemmas named `written_*`, `removed_*`, and `resigned_*` state what a
+put, a delete, and an added signature change and what they leave alone; the
+theorems above are built from them.
 -/
 
 namespace Terrane.Nix.Cache
@@ -129,16 +118,10 @@ structure Config where
   When false the cache is closed under references. -/
   allowDangling : Bool
 
-/-- The content store the surface reads and writes file bytes through. -/
-structure Content where
-  /-- Stores bytes and returns their reference. -/
-  put : Bytes → ContentRef
-  /-- The bytes of a reference, when the store has them. -/
-  read : ContentRef → Option Bytes
-
-/-- The content store returns what it stored. -/
-def Content.Kept (c : Content) : Prop :=
-  ∀ bytes, c.read (c.put bytes) = some bytes
+/-- The content store the surface reads and writes file bytes through: the
+type every cache surface takes. It returns what it stored
+(`Terrane.Cache.Contents.round`). -/
+abbrev Content := Terrane.Cache.Contents
 
 /-- The directory of store paths, by base name. -/
 def storeName : Bytes := ascii "store"
@@ -204,6 +187,11 @@ structure Entry where
   /-- The archive. -/
   nar : Bytes
 
+/-- What is served for a store path after a signature is added: the `Sig`
+line appended to the narinfo, and the same archive. -/
+def Entry.signed (served : Entry) (signature : Bytes) : Entry :=
+  ⟨served.narinfo ++ Narinfo.render [(Narinfo.keySig, signature)], served.nar⟩
+
 /-- What a client sees of a cache. -/
 structure Foreign where
   /-- The `nix-cache-info` text. -/
@@ -244,6 +232,9 @@ inductive Op where
   | put (narinfo : Bytes) (nar : Bytes)
   /-- Removes the store path with a hash part. -/
   | delete (hash : Bytes)
+  /-- Appends one `Sig` line, given by its value, to the narinfo of a hash
+  part. -/
+  | addSignature (hash : Bytes) (signature : Bytes)
 
 /-- Why a request is refused. -/
 inductive Error where
@@ -263,6 +254,10 @@ inductive Error where
   | absent
   /-- Another store path refers to the one to delete. -/
   | referenced
+  /-- A signature to add is empty, holds a newline, or has no `:`. -/
+  | badSignature
+  /-- A signature to add is already one of the narinfo's. -/
+  | signaturePresent
   deriving DecidableEq, Repr
 
 /-- The checks on an upload that need no cache: the narinfo, the archive's
@@ -287,13 +282,18 @@ def missing (cfg : Config) (present : Bytes → Bool) (facts : Narinfo.Facts) : 
 /-- The tree with one store path added: its narinfo file and its unpacked
 archive. -/
 def written (c : Content) (tree : Node) (facts : Narinfo.Facts) (text : Bytes) (lit : Nar.Lit) : Node :=
-  rebuild tree (Tree.insert facts.path.hash (.file false text.length (c.put text)) (infoEntries tree))
-    (Tree.insert facts.path.base (Nar.store c.put lit) (storeEntries tree))
+  rebuild tree (Tree.insert facts.path.hash (.file false text.length (c.write text)) (infoEntries tree))
+    (Tree.insert facts.path.base (Nar.store c.write lit) (storeEntries tree))
 
 /-- The tree with one store path removed: its narinfo file and its
 subtree. -/
 def removed (tree : Node) (hash base : Bytes) : Node :=
   rebuild tree (Tree.erase hash (infoEntries tree)) (Tree.erase base (storeEntries tree))
+
+/-- The tree with the narinfo file of one hash part replaced by a new text.
+`store/` is untouched. -/
+def resigned (c : Content) (tree : Node) (hash text : Bytes) : Node :=
+  rebuild tree (Tree.insert hash (.file false text.length (c.write text)) (infoEntries tree)) (storeEntries tree)
 
 /-- Whether the narinfo of `other` refers to the store path `hash`. -/
 def refersTo (cfg : Config) (c : Content) (tree : Node) (hash other : Bytes) : Bool :=
@@ -322,6 +322,19 @@ def apply (cfg : Config) (c : Content) : Op → Node → Except Error Node
     | some (_, facts) =>
       if !cfg.allowDangling && referenced cfg c tree hash then .error .referenced
       else .ok (removed tree hash facts.path.base)
+  | .addSignature hash signature, tree =>
+    match record cfg c tree hash with
+    | none => .error .absent
+    | some (info, _) =>
+      if !Narinfo.validSignature signature then .error .badSignature
+      else if signature ∈ Narinfo.values Narinfo.keySig info.lines then .error .signaturePresent
+      else .ok (resigned c tree hash (Narinfo.addSignature info signature).text)
+
+/-- The signatures of a served narinfo. -/
+def signatures (text : Bytes) : List Bytes :=
+  match Narinfo.parse text with
+  | some info => Narinfo.values Narinfo.keySig info.lines
+  | none => []
 
 /-- The hash parts a served narinfo refers to. -/
 def references (cfg : Config) (text : Bytes) : List Bytes :=
@@ -333,7 +346,9 @@ open Classical in
 /-- The cache's own rule, on what a client sees and nothing else. A `put`
 that passes `admit` adds the path with its served narinfo and its archive,
 unless the path is there already or a reference is missing. A `delete`
-removes a path that is there and that no other path refers to. -/
+removes a path that is there and that no other path refers to. An
+`addSignature` appends a `Sig` line to the served narinfo of a path that is
+there, and leaves its archive and every other path alone. -/
 noncomputable def step (cfg : Config) : Op → Foreign → Except Error Foreign
   | .put text nar, seen =>
     match admit cfg text nar with
@@ -353,15 +368,23 @@ noncomputable def step (cfg : Config) : Op → Foreign → Except Error Foreign
       if cfg.allowDangling = false ∧ ∃ other served, other ≠ hash ∧ seen.paths other = some served ∧
           hash ∈ references cfg served.narinfo then .error .referenced
       else .ok { seen with paths := fun other => if other = hash then none else seen.paths other }
+  | .addSignature hash signature, seen =>
+    match seen.paths hash with
+    | none => .error .absent
+    | some served =>
+      if !Narinfo.validSignature signature then .error .badSignature
+      else if signature ∈ signatures served.narinfo then .error .signaturePresent
+      else
+        .ok { seen with paths := fun other =>
+          if other = hash then some (served.signed signature) else seen.paths other }
 
 /-- The commit rule: the trees the cache can present. -/
 structure WellFormed (cfg : Config) (c : Content) (tree : Node) : Prop where
   /-- The root is a directory. -/
   root : ∃ entries, tree = .dir entries
-  /-- `narinfo/` is in canonical order. -/
-  sortedInfos : Tree.Sorted (infoEntries tree)
-  /-- `store/` is in canonical order. -/
-  sortedStore : Tree.Sorted (storeEntries tree)
+  /-- The whole tree is canonical, so it has one encoding and one root
+  identifier and can be committed like any other tree. -/
+  canonical : Tree.Canonical tree
   /-- Every narinfo entry reads and checks as the narinfo of its own hash
   part, and its store path is there and serializes to an archive with the
   narinfo's hash and size. -/
@@ -419,6 +442,50 @@ theorem storeEntries_rebuild (root infos store : Tree.Entries) :
     storeEntries (rebuild (.dir root) infos store) = store := by
   have differ : storeName ≠ infoName := by decide
   simp [storeEntries, dirAt, rebuild, Tree.child, Tree.find_insert, differ]
+
+/-- The directory under a name at the root of a canonical tree is
+canonical. -/
+theorem dirAt_canonical (name : Bytes) (canonical : Tree.Canonical tree) :
+    Tree.Canonical (.dir (dirAt name tree)) := by
+  have empty : Tree.Canonical (.dir []) :=
+    .dir [] List.Pairwise.nil (fun _ _ listed => nomatch listed) (fun _ _ listed => nomatch listed)
+  unfold dirAt
+  cases tree with
+  | dir root =>
+    simp only [Tree.child]
+    cases found : Tree.find name root with
+    | none => exact empty
+    | some node =>
+      cases node with
+      | dir entries => exact canonical.find found
+      | file executable size content => exact empty
+      | symlink target => exact empty
+  | file executable size content => exact empty
+  | symlink target => exact empty
+
+/-- Rebuilding a canonical tree with canonical directories gives a canonical
+tree. -/
+theorem rebuild_canonical {root infos store : Tree.Entries} (canonical : Tree.Canonical (.dir root))
+    (canonInfos : Tree.Canonical (.dir infos)) (canonStore : Tree.Canonical (.dir store)) :
+    Tree.Canonical (rebuild (.dir root) infos store) :=
+  Tree.canonical_insert (Tree.canonical_insert canonical (by decide) canonStore) (by decide) canonInfos
+
+/-- `narinfo/` is in canonical order. -/
+theorem WellFormed.sortedInfos (wf : WellFormed cfg c tree) : Tree.Sorted (infoEntries tree) :=
+  (dirAt_canonical infoName wf.canonical).sorted
+
+/-- `store/` is in canonical order. -/
+theorem WellFormed.sortedStore (wf : WellFormed cfg c tree) : Tree.Sorted (storeEntries tree) :=
+  (dirAt_canonical storeName wf.canonical).sorted
+
+/-- The empty cache is well formed. -/
+theorem empty_wellFormed (cfg : Config) (c : Content) : WellFormed cfg c (.dir []) where
+  root := ⟨[], rfl⟩
+  canonical := .dir [] List.Pairwise.nil (fun _ _ listed => nomatch listed) (fun _ _ listed => nomatch listed)
+  bound := fun hash present => by simp [holds, infoEntries, dirAt, Tree.child, Tree.find] at present
+  closed := fun _ hash info facts read => by
+    simp [record, stored_find, infoEntries, dirAt, Tree.child, Tree.find] at read
+  listed := fun base present => by simp [storeEntries, dirAt, Tree.child, Tree.find] at present
 
 /-- A hash part with a record has a narinfo entry. -/
 theorem record_holds {hash : Bytes} {found : Narinfo × Narinfo.Facts}
@@ -535,23 +602,23 @@ section Put
 variable {text nar : Bytes} {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit}
 
 /-- The narinfo of every hash part after a put. -/
-theorem written_record (kept : c.Kept) (wf : WellFormed cfg c tree)
+theorem written_record (wf : WellFormed cfg c tree)
     (checked : Narinfo.read cfg.storeDir text = .ok (info, facts)) (hash : Bytes) :
     record cfg c (written c tree facts text lit) hash =
       if hash = facts.path.hash then some (info, facts) else record cfg c tree hash := by
   obtain ⟨root, rfl⟩ := wf.root
   by_cases same : hash = facts.path.hash <;>
-    simp [record, stored_find, written, infoEntries_rebuild, Tree.find_insert, same, kept text, checked,
+    simp [record, stored_find, written, infoEntries_rebuild, Tree.find_insert, same, c.round text, checked,
       Except.toOption]
 
 /-- The archive of every base name after a put. -/
-theorem written_archive (kept : c.Kept) (wf : WellFormed cfg c tree) (parsed : Nar.parse nar = some lit)
+theorem written_archive (wf : WellFormed cfg c tree) (parsed : Nar.parse nar = some lit)
     (base : Bytes) :
     archive c (written c tree facts text lit) base =
       if base = facts.path.base then some nar else archive c tree base := by
   obtain ⟨root, rfl⟩ := wf.root
   by_cases same : base = facts.path.base <;>
-    simp [archive, written, storeEntries_rebuild, Tree.find_insert, same, Nar.serialize_store kept parsed]
+    simp [archive, written, storeEntries_rebuild, Tree.find_insert, same, Nar.serialize_store c.round parsed]
 
 /-- The narinfo entries after a put. -/
 theorem written_holds (wf : WellFormed cfg c tree) (hash : Bytes) :
@@ -562,12 +629,12 @@ theorem written_holds (wf : WellFormed cfg c tree) (hash : Bytes) :
 
 /-- What is served after a put: the new path's narinfo and archive, and
 every other path as before. -/
-theorem written_entry (kept : c.Kept) (wf : WellFormed cfg c tree)
+theorem written_entry (wf : WellFormed cfg c tree)
     (admitted : admit cfg text nar = .ok (info, facts, lit)) (hash : Bytes) :
     entry cfg c (written c tree facts text lit) hash =
       if hash = facts.path.hash then some ⟨Narinfo.serve info, nar⟩ else entry cfg c tree hash := by
   obtain ⟨checked, parsed, _, _⟩ := admit_ok admitted
-  simp only [entry, written_record kept wf checked, written_archive kept wf parsed]
+  simp only [entry, written_record wf checked, written_archive wf parsed]
   by_cases same : hash = facts.path.hash
   · simp [same]
   · simp only [same, ↓reduceIte]
@@ -579,24 +646,26 @@ theorem written_entry (kept : c.Kept) (wf : WellFormed cfg c tree)
 
 /-- A put of a new path whose references are present keeps the tree well
 formed. -/
-theorem written_wellFormed (kept : c.Kept) (wf : WellFormed cfg c tree)
+theorem written_wellFormed (wf : WellFormed cfg c tree)
     (admitted : admit cfg text nar = .ok (info, facts, lit)) (fresh : holds tree facts.path.hash = false)
     (complete : missing cfg (holds tree) facts = none) :
     WellFormed cfg c (written c tree facts text lit) := by
   obtain ⟨checked, parsed, hashed, sized⟩ := admit_ok admitted
   have isValid := (Narinfo.read_valid checked).2
-  have record' := written_record (lit := lit) kept wf checked
-  have archive' := written_archive (facts := facts) (text := text) kept wf parsed
+  have record' := written_record (lit := lit) wf checked
+  have archive' := written_archive (facts := facts) (text := text) wf parsed
   have holds' := written_holds (facts := facts) (text := text) (lit := lit) wf
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · obtain ⟨root, rfl⟩ := wf.root
     exact ⟨_, rfl⟩
-  · obtain ⟨root, rfl⟩ := wf.root
-    rw [written, infoEntries_rebuild]
-    exact Tree.sorted_insert _ _ wf.sortedInfos
-  · obtain ⟨root, rfl⟩ := wf.root
-    rw [written, storeEntries_rebuild]
-    exact Tree.sorted_insert _ _ wf.sortedStore
+  · have unpacked : Tree.Canonical (Nar.store c.write lit) :=
+      ((Nar.expressible_iff _).mp (Nar.store_expressible c.write parsed)).1
+    have infos := dirAt_canonical infoName wf.canonical
+    have store := dirAt_canonical storeName wf.canonical
+    obtain ⟨root, rfl⟩ := wf.root
+    exact rebuild_canonical wf.canonical
+      (Tree.canonical_insert infos (StorePath.hash_validName isValid) (.file _ _ _))
+      (Tree.canonical_insert store (StorePath.base_validName isValid) unpacked)
   · intro hash present
     by_cases same : hash = facts.path.hash
     · exact ⟨info, facts, nar, by simp [record', same], same.symm, by simp [archive'], hashed, sized⟩
@@ -706,15 +775,13 @@ theorem removed_wellFormed (wf : WellFormed cfg c tree) (read : record cfg c tre
   obtain ⟨text, _, checked⟩ := record_read read
   obtain ⟨_, _, named, _⟩ := entry_of_record wf read
   have isValid := (Narinfo.read_valid checked).2
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · obtain ⟨root, rfl⟩ := wf.root
     exact ⟨_, rfl⟩
-  · obtain ⟨root, rfl⟩ := wf.root
-    rw [removed, infoEntries_rebuild]
-    exact Tree.sorted_erase _ wf.sortedInfos
-  · obtain ⟨root, rfl⟩ := wf.root
-    rw [removed, storeEntries_rebuild]
-    exact Tree.sorted_erase _ wf.sortedStore
+  · have infos := dirAt_canonical infoName wf.canonical
+    have store := dirAt_canonical storeName wf.canonical
+    obtain ⟨root, rfl⟩ := wf.root
+    exact rebuild_canonical wf.canonical (Tree.canonical_erase _ infos) (Tree.canonical_erase _ store)
   · intro other present
     rw [removed_holds wf] at present
     simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at present
@@ -755,10 +822,109 @@ theorem removed_wellFormed (wf : WellFormed cfg c tree) (read : record cfg c tre
 
 end Delete
 
+/-! ## The frame of an added signature -/
+
+section Sign
+
+variable {hash signature : Bytes} {info : Narinfo} {facts : Narinfo.Facts}
+
+/-- The signatures of a served narinfo are those of the stored one. -/
+theorem signatures_serve {text : Bytes} (parsed : Narinfo.parse text = some info) :
+    signatures (Narinfo.serve info) = Narinfo.values Narinfo.keySig info.lines := by
+  simp [signatures, Narinfo.parse_serve parsed, Narinfo.signatures_rewrite]
+
+/-- The narinfo of every hash part after a signature is added: the same
+facts, and the narinfo with the new line. -/
+theorem resigned_record (wf : WellFormed cfg c tree)
+    (read : record cfg c tree hash = some (info, facts)) (oneLine : Narinfo.newline ∉ signature)
+    (other : Bytes) :
+    record cfg c (resigned c tree hash (Narinfo.addSignature info signature).text) other =
+      if other = hash then some (Narinfo.addSignature info signature, facts)
+      else record cfg c tree other := by
+  obtain ⟨text, _, checked⟩ := record_read read
+  have added := Narinfo.read_addSignature checked oneLine
+  obtain ⟨root, rfl⟩ := wf.root
+  by_cases same : other = hash <;>
+    simp [record, stored_find, resigned, infoEntries_rebuild, Tree.find_insert, same, c.round _, added,
+      Except.toOption]
+
+/-- Adding a signature changes no archive. -/
+theorem resigned_archive (wf : WellFormed cfg c tree) (text base : Bytes) :
+    archive c (resigned c tree hash text) base = archive c tree base := by
+  obtain ⟨root, rfl⟩ := wf.root
+  simp [archive, resigned, storeEntries_rebuild]
+
+/-- What is served after a signature is added: the same archive, the served
+narinfo with the new `Sig` line appended, and every other path as before. -/
+theorem resigned_entry (wf : WellFormed cfg c tree)
+    (read : record cfg c tree hash = some (info, facts)) (oneLine : Narinfo.newline ∉ signature)
+    {nar : Bytes} (packed : archive c tree facts.path.base = some nar) (other : Bytes) :
+    entry cfg c (resigned c tree hash (Narinfo.addSignature info signature).text) other =
+      if other = hash then
+        some ⟨Narinfo.serve info ++ Narinfo.render [(Narinfo.keySig, signature)], nar⟩
+      else entry cfg c tree other := by
+  simp only [entry, resigned_record wf read oneLine, resigned_archive wf]
+  by_cases same : other = hash
+  · simp [same, packed, Narinfo.serve_addSignature]
+  · simp [same]
+
+/-- Adding a signature keeps the tree well formed. -/
+theorem resigned_wellFormed (wf : WellFormed cfg c tree)
+    (read : record cfg c tree hash = some (info, facts)) (oneLine : Narinfo.newline ∉ signature) :
+    WellFormed cfg c (resigned c tree hash (Narinfo.addSignature info signature).text) := by
+  obtain ⟨text, _, checked⟩ := record_read read
+  obtain ⟨nar, _, named, packed, hashed, sized⟩ := entry_of_record wf read
+  have isValid := (Narinfo.read_valid checked).2
+  have record' := resigned_record wf read oneLine
+  have present : ∀ other, holds tree other = true →
+      holds (resigned c tree hash (Narinfo.addSignature info signature).text) other = true := by
+    intro other held
+    obtain ⟨root, rfl⟩ := wf.root
+    by_cases same : other = hash <;>
+      simp_all [holds, resigned, infoEntries_rebuild, Tree.find_insert]
+  have absent : ∀ other, other ≠ hash →
+      holds (resigned c tree hash (Narinfo.addSignature info signature).text) other = true →
+      holds tree other = true := by
+    intro other differ held
+    obtain ⟨root, rfl⟩ := wf.root
+    simpa [holds, resigned, infoEntries_rebuild, Tree.find_insert, differ] using held
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · obtain ⟨root, rfl⟩ := wf.root
+    exact ⟨_, rfl⟩
+  · have infos := dirAt_canonical infoName wf.canonical
+    have store := dirAt_canonical storeName wf.canonical
+    obtain ⟨root, rfl⟩ := wf.root
+    exact rebuild_canonical wf.canonical
+      (Tree.canonical_insert infos (named ▸ StorePath.hash_validName isValid) (.file _ _ _)) store
+  · intro other held
+    by_cases same : other = hash
+    · exact ⟨Narinfo.addSignature info signature, facts, nar, by simp [record', same], named.trans same.symm,
+        by rw [resigned_archive wf]; exact packed, hashed, sized⟩
+    · obtain ⟨info', facts', nar', read', rest⟩ := wf.bound other (absent other same held)
+      exact ⟨info', facts', nar', by simp [record', same, read'], by rw [resigned_archive wf]; exact rest⟩
+  · intro strict other info' facts' read' reference listed
+    rw [record'] at read'
+    by_cases same : other = hash
+    · simp only [same, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at read'
+      exact present _ (wf.closed strict hash info facts read reference (read'.2 ▸ listed))
+    · simp only [same, ↓reduceIte] at read'
+      exact present _ (wf.closed strict other info' facts' read' reference listed)
+  · intro base held
+    obtain ⟨other, info', facts', read', named'⟩ := wf.listed base (by
+      obtain ⟨root, rfl⟩ := wf.root
+      simpa [resigned, storeEntries_rebuild] using held)
+    by_cases same : other = hash
+    · rw [same, read] at read'
+      simp only [Option.some.injEq, Prod.mk.injEq] at read'
+      exact ⟨hash, Narinfo.addSignature info signature, facts, by simp [record'], read'.2 ▸ named'⟩
+    · exact ⟨other, info', facts', by simp [record', same, read'], named'⟩
+
+end Sign
+
 /-! ## The surface is lawful -/
 
 /-- A write keeps the tree well formed. -/
-theorem apply_wellFormed (kept : c.Kept) (wf : WellFormed cfg c tree) {op : Op} {tree' : Node}
+theorem apply_wellFormed (wf : WellFormed cfg c tree) {op : Op} {tree' : Node}
     (applied : apply cfg c op tree = .ok tree') : WellFormed cfg c tree' := by
   cases op with
   | put text nar =>
@@ -774,7 +940,7 @@ theorem apply_wellFormed (kept : c.Kept) (wf : WellFormed cfg c tree) {op : Op} 
         · simp at applied
         · next complete =>
           simp only [Except.ok.injEq] at applied
-          exact applied ▸ written_wellFormed kept wf admitted (by simpa using fresh) complete
+          exact applied ▸ written_wellFormed wf admitted (by simpa using fresh) complete
   | delete hash =>
     simp only [apply] at applied
     split at applied
@@ -786,9 +952,22 @@ theorem apply_wellFormed (kept : c.Kept) (wf : WellFormed cfg c tree) {op : Op} 
         simp only [Except.ok.injEq] at applied
         refine applied ▸ removed_wellFormed wf read fun strict => ?_
         simpa [strict] using free
+  | addSignature hash signature =>
+    simp only [apply] at applied
+    split at applied
+    · simp at applied
+    · next info facts read =>
+      split at applied
+      · simp at applied
+      · next valid =>
+        split at applied
+        · simp at applied
+        · simp only [Except.ok.injEq] at applied
+          exact applied ▸ resigned_wellFormed wf read
+            (Narinfo.validSignature_oneLine (by simpa using valid))
 
 /-- A client sees after a write exactly what the cache's own rule says. -/
-theorem apply_simulates (kept : c.Kept) (wf : WellFormed cfg c tree) (op : Op) :
+theorem apply_simulates (wf : WellFormed cfg c tree) (op : Op) :
     (apply cfg c op tree).map (project cfg c) = step cfg op (project cfg c tree) := by
   cases op with
   | put text nar =>
@@ -805,7 +984,7 @@ theorem apply_simulates (kept : c.Kept) (wf : WellFormed cfg c tree) (op : Op) :
         | some base => rfl
         | none =>
           simp only [Except.map, project, Except.ok.injEq, Foreign.mk.injEq, true_and]
-          exact funext fun hash => written_entry kept wf admitted hash
+          exact funext fun hash => written_entry wf admitted hash
   | delete hash =>
     simp only [apply, step, project]
     cases read : record cfg c tree hash with
@@ -826,11 +1005,27 @@ theorem apply_simulates (kept : c.Kept) (wf : WellFormed cfg c tree) (op : Op) :
       · simp only [refers, Bool.false_eq_true, ↓reduceIte, Except.map, project]
         rw [funext after]
 
-/-- The surface is lawful, given a content store that returns what it
-stored. -/
-theorem lawful (cfg : Config) {c : Content} (kept : c.Kept) : Surface.Lawful (surface cfg c) where
-  preserves := fun _ _ _ wf applied => apply_wellFormed kept wf applied
-  simulates := fun op _ wf => apply_simulates kept wf op
+  | addSignature hash signature =>
+    simp only [apply, step, project]
+    cases read : record cfg c tree hash with
+    | none => simp [entry, read, Except.map]
+    | some found =>
+      obtain ⟨info, facts⟩ := found
+      obtain ⟨nar, served, _, packed, _⟩ := entry_of_record wf read
+      obtain ⟨text, _, checked⟩ := record_read read
+      simp only [served, signatures_serve (Narinfo.read_valid checked).1]
+      by_cases valid : Narinfo.validSignature signature = true
+      · by_cases present : signature ∈ Narinfo.values Narinfo.keySig info.lines
+        · simp [valid, present, Except.map]
+        · simp only [valid, present, Bool.not_true, Bool.false_eq_true, ↓reduceIte, Except.map, project,
+            Entry.signed]
+          rw [funext (resigned_entry wf read (Narinfo.validSignature_oneLine valid) packed)]
+      · simp [valid, Except.map]
+
+/-- The surface is lawful. -/
+theorem lawful (cfg : Config) (c : Content) : Surface.Lawful (surface cfg c) where
+  preserves := fun _ _ _ wf applied => apply_wellFormed wf applied
+  simulates := fun op _ wf => apply_simulates wf op
 
 /-! ## What clients rely on -/
 
@@ -865,12 +1060,12 @@ theorem put_written {text nar : Bytes} {info : Narinfo} {facts : Narinfo.Facts} 
 /-- Put then get: after an accepted upload of a path the cache did not
 hold, the cache serves that path's served narinfo and the uploaded archive,
 byte for byte. -/
-theorem put_get (kept : c.Kept) (wf : WellFormed cfg c tree) {text nar : Bytes} {info : Narinfo}
+theorem put_get (wf : WellFormed cfg c tree) {text nar : Bytes} {info : Narinfo}
     {facts : Narinfo.Facts} {lit : Nar.Lit} {tree' : Node}
     (admitted : admit cfg text nar = .ok (info, facts, lit)) (fresh : holds tree facts.path.hash = false)
     (applied : apply cfg c (.put text nar) tree = .ok tree') :
     entry cfg c tree' facts.path.hash = some ⟨Narinfo.serve info, nar⟩ := by
-  rw [put_written admitted fresh applied, written_entry kept wf admitted]
+  rw [put_written admitted fresh applied, written_entry wf admitted]
   simp
 
 /-- What `GET nar/<narhash>.nar` returns hashes to that NAR hash, and some
@@ -906,16 +1101,16 @@ theorem getNar_some (wf : WellFormed cfg c tree) {hash : Bytes} {info : Narinfo}
 
 /-- After an accepted upload, `GET nar/<narhash>.nar` returns the uploaded
 archive, when SHA-256 does not collide on it. -/
-theorem put_getNar (kept : c.Kept) (wf : WellFormed cfg c tree) {text nar : Bytes} {info : Narinfo}
+theorem put_getNar (wf : WellFormed cfg c tree) {text nar : Bytes} {info : Narinfo}
     {facts : Narinfo.Facts} {lit : Nar.Lit} {tree' : Node}
     (collisionFree : ∀ other, Sha256.hash other = Sha256.hash nar → other = nar)
     (admitted : admit cfg text nar = .ok (info, facts, lit)) (fresh : holds tree facts.path.hash = false)
     (applied : apply cfg c (.put text nar) tree = .ok tree') :
     getNar cfg c tree' facts.narHash = some nar := by
-  have wf' := apply_wellFormed kept wf applied
+  have wf' := apply_wellFormed wf applied
   obtain ⟨checked, _, hashed, _⟩ := admit_ok admitted
   have read : record cfg c tree' facts.path.hash = some (info, facts) := by
-    rw [put_written admitted fresh applied, written_record kept wf checked]
+    rw [put_written admitted fresh applied, written_record wf checked]
     simp
   have served := getNar_some wf' read
   cases got : getNar cfg c tree' facts.narHash with
@@ -949,6 +1144,42 @@ theorem delete_referenced (wf : WellFormed cfg c tree) (strict : cfg.allowDangli
       exact List.mem_map.mpr ⟨reference, listed, named⟩⟩
   simp [apply, read', strict, refers]
 
+/-- An accepted `addSignature` appends the `Sig` line to the served narinfo
+of its path and changes nothing else a client sees: the archive is the
+same, and so is every other path. The path is never absent. -/
+theorem addSignature_get (wf : WellFormed cfg c tree) {hash signature : Bytes}
+    {served : Entry} {tree' : Node} (found : entry cfg c tree hash = some served)
+    (applied : apply cfg c (.addSignature hash signature) tree = .ok tree') (other : Bytes) :
+    entry cfg c tree' other =
+      if other = hash then some (served.signed signature) else entry cfg c tree other := by
+  have simulated := apply_simulates wf (.addSignature hash signature)
+  rw [applied] at simulated
+  simp only [Except.map, step, project, found] at simulated
+  split at simulated
+  · simp at simulated
+  · split at simulated
+    · simp at simulated
+    · simp only [Except.ok.injEq, Foreign.mk.injEq, true_and] at simulated
+      exact congrFun simulated other
+
+/-- An accepted `addSignature` keeps the facts of its path: the store path,
+`NarHash`, `NarSize`, and references the cache acts on are the same, and the
+stored narinfo is the old one with the `Sig` line appended. -/
+theorem addSignature_facts (wf : WellFormed cfg c tree) {hash signature : Bytes}
+    {info : Narinfo} {facts : Narinfo.Facts} {tree' : Node}
+    (read : record cfg c tree hash = some (info, facts))
+    (applied : apply cfg c (.addSignature hash signature) tree = .ok tree') :
+    record cfg c tree' hash = some (Narinfo.addSignature info signature, facts) := by
+  simp only [apply, read] at applied
+  split at applied
+  · simp at applied
+  · next valid =>
+    split at applied
+    · simp at applied
+    · simp only [Except.ok.injEq] at applied
+      rw [← applied, resigned_record wf read (Narinfo.validSignature_oneLine (by simpa using valid))]
+      simp
+
 /-- `GET <hash>.narinfo` is one lookup at `narinfo/<hash>`, and it returns
 the narinfo `project` shows for that hash part. -/
 theorem getNarinfo_entry (wf : WellFormed cfg c tree) (hash : Bytes) :
@@ -956,9 +1187,9 @@ theorem getNarinfo_entry (wf : WellFormed cfg c tree) (hash : Bytes) :
   cases read : record cfg c tree hash with
   | some found =>
     obtain ⟨info, facts⟩ := found
-    obtain ⟨text, kept, checked⟩ := record_read read
+    obtain ⟨text, onDisk, checked⟩ := record_read read
     obtain ⟨nar, served, _⟩ := entry_of_record wf read
-    simp [getNarinfo, kept, (Narinfo.read_valid checked).1, served]
+    simp [getNarinfo, onDisk, (Narinfo.read_valid checked).1, served]
   | none =>
     have absent : holds tree hash = false := by
       cases present : holds tree hash with
@@ -983,296 +1214,5 @@ theorem store_lists (wf : WellFormed cfg c tree) (base : Bytes) :
   cases found : Tree.find facts.path.base (storeEntries tree) with
   | none => simp [found] at packed
   | some node => rfl
-
-/-! ## Requests and staging -/
-
-/-- An HTTP method the cache answers. -/
-inductive Method where
-  /-- `GET`. -/
-  | get
-  /-- `HEAD`. -/
-  | head
-  /-- `PUT`. -/
-  | put
-  /-- `DELETE`. -/
-  | delete
-  deriving DecidableEq, Repr
-
-/-- What a path names. -/
-inductive Target where
-  /-- `/nix-cache-info`. -/
-  | cacheInfo
-  /-- `/<hash>.narinfo`. -/
-  | narinfo (hash : Bytes)
-  /-- `/nar/<narhash>.nar`. -/
-  | nar (narHash : Bytes)
-  deriving DecidableEq, Repr
-
-/-- A request the cache answers. -/
-inductive Request where
-  /-- Fetch a target. -/
-  | get (target : Target)
-  /-- Ask whether a target is there. -/
-  | head (target : Target)
-  /-- Upload an archive under its NAR hash. -/
-  | putNar (narHash : Bytes) (body : Bytes)
-  /-- Upload a narinfo under its hash part. -/
-  | putNarinfo (hash : Bytes) (body : Bytes)
-  /-- Delete the store path with a hash part. -/
-  | delete (hash : Bytes)
-
-/-- The target of a request path. The hash part is the 32 bytes before
-`.narinfo`; the NAR hash is the 52 bytes before `.nar`. -/
-def target (path : Bytes) : Option Target :=
-  if path = ascii "/nix-cache-info" then some .cacheInfo
-  else
-    match stripPrefix (ascii "/nar/") path, stripPrefix (ascii "/") path with
-    | some rest, _ =>
-      if rest.drop (Base32.length 32) = ascii ".nar" then some (.nar (rest.take (Base32.length 32))) else none
-    | none, some rest =>
-      if rest.drop StorePath.hashLength = ascii ".narinfo" then some (.narinfo (rest.take StorePath.hashLength))
-      else none
-    | none, none => none
-
-/-- The request a method, path, and body make, or none when the cache has
-no such request. -/
-def route (method : Method) (path body : Bytes) : Option Request :=
-  match method, target path with
-  | .get, some found => some (.get found)
-  | .head, some found => some (.head found)
-  | .put, some (.nar narHash) => some (.putNar narHash body)
-  | .put, some (.narinfo hash) => some (.putNarinfo hash body)
-  | .delete, some (.narinfo hash) => some (.delete hash)
-  | _, _ => none
-
-/-- The verb a request needs on the surface's ref. -/
-def verb : Request → Authz.Verb
-  | .get _ => .read
-  | .head _ => .read
-  | .putNar _ _ => .commit
-  | .putNarinfo _ _ => .commit
-  | .delete _ => .commit
-
-/-- The gateway's state for one cache: the tree of the surface's ref, and
-the uploads not yet bound. Staging is not in the tree, is not served, and
-may be dropped at any time; a client then uploads again. -/
-structure State where
-  /-- The tree. -/
-  tree : Node
-  /-- Staged archives, by NAR hash, newest first. -/
-  nars : List (Bytes × Bytes)
-  /-- Staged narinfo texts waiting for their archive, oldest first. -/
-  infos : List Bytes
-
-/-- An answer. -/
-inductive Response where
-  /-- The body of a `GET`. Status 200. -/
-  | ok (body : Bytes)
-  /-- A `HEAD` of something that is there. Status 200. -/
-  | present
-  /-- An accepted `PUT` or `DELETE`. Status 200. -/
-  | done
-  /-- Nothing is there. Status 404. -/
-  | absent
-  /-- The request is refused. -/
-  | refused (error : Error)
-  /-- The cache has no such request. Status 405. -/
-  | unsupported
-  deriving DecidableEq, Repr
-
-/-- The HTTP status of an answer. -/
-def Response.status : Response → Nat
-  | .ok _ => 200
-  | .present => 200
-  | .done => 200
-  | .absent => 404
-  | .refused .absent => 404
-  | .refused .referenced => 409
-  | .refused (.missingReference _) => 409
-  | .refused _ => 400
-  | .unsupported => 405
-
-/-- What a target holds. -/
-def fetch (cfg : Config) (c : Content) (tree : Node) : Target → Option Bytes
-  | .cacheInfo => some (cacheInfo cfg)
-  | .narinfo hash => getNarinfo c tree hash
-  | .nar narHash => getNar cfg c tree narHash
-
-/-- A sequence of writes, stopping at the first refusal. -/
-def applyAll (cfg : Config) (c : Content) : List Op → Node → Except Error Node
-  | [], tree => .ok tree
-  | op :: ops, tree =>
-    match apply cfg c op tree with
-    | .ok next => applyAll cfg c ops next
-    | .error refusal => .error refusal
-
-/-- Commits writes as one change of the tree: `next` with the new tree when
-every write is accepted, and otherwise the refusal and `old`, unchanged. -/
-def commit (cfg : Config) (c : Content) (ops : List Op) (next old : State) : Response × State :=
-  match applyAll cfg c ops old.tree with
-  | .ok tree => (.done, { next with tree := tree })
-  | .error refusal => (.refused refusal, old)
-
-/-- Whether a staged narinfo text names a NAR hash. -/
-def names (cfg : Config) (narHash : Bytes) (text : Bytes) : Bool :=
-  match Narinfo.read cfg.storeDir text with
-  | .ok (_, facts) => facts.narHash = narHash
-  | .error _ => false
-
-/-- Answers a request.
-
-An archive must be canonical and must hash to the NAR hash in its path. If
-staged narinfos name it, all of them are bound to it in one commit, oldest
-first, and the request is refused if any is; otherwise the archive is
-staged. A narinfo must pass its check and be uploaded under its own hash
-part. It is bound to the staged archive with its `NarHash`, or else to the
-archive the tree already serves under that hash; with neither, it is
-staged. -/
-def handle (cfg : Config) (c : Content) : Request → State → Response × State
-  | .get found, state =>
-    match fetch cfg c state.tree found with
-    | some body => (.ok body, state)
-    | none => (.absent, state)
-  | .head found, state => (if (fetch cfg c state.tree found).isSome then .present else .absent, state)
-  | .delete hash, state => commit cfg c [.delete hash] state state
-  | .putNar narHash body, state =>
-    if (Nar.parse body).isNone then (.refused .notCanonical, state)
-    else if Base32.encode (Sha256.hash body) ≠ narHash then (.refused .hashMismatch, state)
-    else
-      match state.infos.filter (names cfg narHash) with
-      | [] => (.done, { state with nars := (narHash, body) :: state.nars })
-      | waiting =>
-        commit cfg c (waiting.map (Op.put · body))
-          { state with infos := state.infos.filter (!names cfg narHash ·) } state
-  | .putNarinfo hash text, state =>
-    match Narinfo.read cfg.storeDir text with
-    | .error problem => (.refused (.narinfo problem), state)
-    | .ok (_, facts) =>
-      if facts.path.hash ≠ hash then (.refused .wrongName, state)
-      else
-        match (state.nars.lookup facts.narHash).or (getNar cfg c state.tree facts.narHash) with
-        | some body =>
-          commit cfg c [.put text body]
-            { state with nars := state.nars.filter (·.1 ≠ facts.narHash) } state
-        | none => (.done, { state with infos := state.infos ++ [text] })
-
-/-- Answers an HTTP request. A path the cache does not know is absent for
-`GET` and `HEAD` and unsupported otherwise. -/
-def request (cfg : Config) (c : Content) (method : Method) (path body : Bytes) (state : State) :
-    Response × State :=
-  match route method path body with
-  | some found => handle cfg c found state
-  | none => (if method = .get ∨ method = .head then .absent else .unsupported, state)
-
-/-- `applyAll` is the surface's `run`. -/
-theorem applyAll_run (cfg : Config) (c : Content) (ops : List Op) (tree : Node) :
-    applyAll cfg c ops tree = Surface.run (surface cfg c) ops tree := by
-  induction ops generalizing tree with
-  | nil => rfl
-  | cons op ops ih =>
-    simp only [applyAll, Surface.run, surface]
-    cases apply cfg c op tree with
-    | ok next => exact ih next
-    | error refusal => rfl
-
-/-- A commit leaves a well-formed tree. -/
-theorem commit_wellFormed (kept : c.Kept) (ops : List Op) (next old : State)
-    (wf : WellFormed cfg c old.tree) : WellFormed cfg c (commit cfg c ops next old).2.tree := by
-  unfold commit
-  cases ran : applyAll cfg c ops old.tree with
-  | error refusal => exact wf
-  | ok tree => exact Surface.run_preserves (lawful cfg kept) ops wf (applyAll_run cfg c ops old.tree ▸ ran)
-
-/-- Every request leaves the tree well formed: staging never reaches the
-tree except through the surface's writes. -/
-theorem handle_wellFormed (kept : c.Kept) (found : Request) (state : State)
-    (wf : WellFormed cfg c state.tree) : WellFormed cfg c (handle cfg c found state).2.tree := by
-  cases found with
-  | get found => simp only [handle]; split <;> exact wf
-  | head found => exact wf
-  | delete hash => exact commit_wellFormed kept _ _ _ wf
-  | putNar narHash body =>
-    simp only [handle]
-    repeat' split
-    all_goals first | exact wf | exact commit_wellFormed kept _ _ _ wf
-  | putNarinfo hash text =>
-    simp only [handle]
-    repeat' split
-    all_goals first | exact wf | exact commit_wellFormed kept _ _ _ wf
-
-/-- An uploaded archive that no staged narinfo names is staged and nothing
-else: the tree, and so everything the cache serves, is unchanged. -/
-theorem putNar_staged (narHash body : Bytes) (state : State)
-    (unnamed : state.infos.filter (names cfg narHash) = []) :
-    (handle cfg c (.putNar narHash body) state).2.tree = state.tree := by
-  simp only [handle, unnamed]
-  repeat' split
-  all_goals rfl
-
-/-- A refused commit changes nothing. -/
-theorem commit_refused {ops : List Op} {next old : State} {error : Error}
-    (refused : (commit cfg c ops next old).1 = .refused error) : (commit cfg c ops next old).2 = old := by
-  unfold commit at refused ⊢
-  cases ran : applyAll cfg c ops old.tree with
-  | ok tree => simp [ran] at refused
-  | error refusal => rfl
-
-/-- A refused request changes neither the tree nor the staging state. -/
-theorem refused_unchanged {found : Request} {state : State} {error : Error}
-    (refused : (handle cfg c found state).1 = .refused error) : (handle cfg c found state).2 = state := by
-  generalize answered : handle cfg c found state = answer at refused ⊢
-  cases found with
-  | get found =>
-    simp only [handle] at answered
-    split at answered <;> subst answered <;> rfl
-  | head found =>
-    subst answered
-    rfl
-  | delete hash =>
-    subst answered
-    exact commit_refused refused
-  | putNar narHash body =>
-    simp only [handle] at answered
-    split at answered
-    · subst answered
-      rfl
-    · split at answered
-      · subst answered
-        rfl
-      · split at answered
-        · subst answered
-          simp at refused
-        · subst answered
-          exact commit_refused refused
-  | putNarinfo hash text =>
-    simp only [handle] at answered
-    split at answered
-    · subst answered
-      rfl
-    · split at answered
-      · subst answered
-        rfl
-      · split at answered
-        · subst answered
-          exact commit_refused refused
-        · subst answered
-          simp at refused
-
-/-- Upload order does not matter. With nothing staged and the archive not
-already served, uploading the archive and then the narinfo, or the narinfo
-and then the archive, both end with the tree of the one surface write and
-nothing staged. -/
-theorem upload_either_order {text nar : Bytes} {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit}
-    {tree' : Node} (admitted : admit cfg text nar = .ok (info, facts, lit))
-    (applied : apply cfg c (.put text nar) tree = .ok tree')
-    (unserved : getNar cfg c tree facts.narHash = none) :
-    (handle cfg c (.putNarinfo facts.path.hash text)
-        (handle cfg c (.putNar facts.narHash nar) ⟨tree, [], []⟩).2).2 = ⟨tree', [], []⟩ ∧
-      (handle cfg c (.putNar facts.narHash nar)
-        (handle cfg c (.putNarinfo facts.path.hash text) ⟨tree, [], []⟩).2).2 = ⟨tree', [], []⟩ := by
-  obtain ⟨checked, parsed, hashed, _⟩ := admit_ok admitted
-  constructor
-  · simp [handle, parsed, hashed, checked, commit, applyAll, applied]
-  · simp [handle, parsed, hashed, checked, commit, applyAll, applied, List.lookup, unserved, names]
 
 end Terrane.Nix.Cache

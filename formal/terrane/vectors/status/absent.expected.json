@@ -1,6 +1,7 @@
 {"status": 404,
  "retryAfter": null,
  "location": null,
+ "error": "ENOENT",
  "errno": 2,
  "code": 5,
  "body": "8105",

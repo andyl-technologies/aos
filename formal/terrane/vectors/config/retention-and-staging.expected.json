@@ -1,0 +1,4 @@
+{"problems":
+ [{"problem": "retentionNotCache", "about": ["/srv/main"]},
+  {"problem": "zeroRetention", "about": ["127.0.0.1:8980"]},
+  {"problem": "zeroStagingAge", "about": []}]}

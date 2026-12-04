@@ -1,5 +1,5 @@
 import Terrane.Refs
-import Terrane.Format.Manifest
+import Terrane.Format.Layout
 
 /-!
 # The ref record

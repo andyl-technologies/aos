@@ -1,0 +1,71 @@
+{
+ "surface": "actions",
+ "age": 100,
+ "now": 1000,
+ "tree": {
+  "type": "dir",
+  "entries": [
+   {
+    "name": "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "node": {
+     "type": "dir",
+     "entries": [
+      {
+       "name": "deps-a.",
+       "node": {
+        "type": "file",
+        "contents": "A"
+       }
+      },
+      {
+       "name": "deps-b.",
+       "node": {
+        "type": "file",
+        "contents": "B"
+       }
+      },
+      {
+       "name": "deps-c.",
+       "node": {
+        "type": "file",
+        "contents": "C"
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "added": [
+  {
+   "path": [
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "deps-a."
+   ],
+   "time": 850
+  },
+  {
+   "path": [
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "deps-b."
+   ],
+   "time": 950
+  },
+  {
+   "path": [
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "deps-c."
+   ],
+   "time": 920
+  }
+ ],
+ "record": [
+  {
+   "path": [
+    "1078e28d21ca8aa07926f3376648a7225fd027fd8c5ac5b2567f1d48005b4505",
+    "deps-a."
+   ],
+   "time": 990
+  }
+ ]
+}

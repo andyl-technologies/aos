@@ -87,7 +87,7 @@ def answer (reader : Reader) (readable : List Domain) (shelves : Domain → Shel
     (token : Authz.Token) (request : Request) : Route → Response
   | .packGet domain pack =>
     if (serveRead reader readable shelves now token request (.packGet domain pack)).outcome.success
-    then ⟨.redirect (reader.sign domain pack (now + presignLifetime)), .none⟩
+    then ⟨.redirect (reader.sign (.pack domain pack) (now + presignLifetime)), .none⟩
     else absent
   | route => serveRead reader readable shelves now token request route
 
@@ -156,7 +156,7 @@ theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
     (parsed : parse request.method request.path request.query = some (.packGet domain pack)) :
     handle config.toReader home shelves now request =
       if (Gateway.handle config ⟨shelves, Replay.empty⟩ now request).response.outcome.success then
-        ⟨.redirect (config.sign domain pack (now + presignLifetime)), .none⟩
+        ⟨.redirect (config.sign (.pack domain pack) (now + presignLifetime)), .none⟩
       else absent := by
   unfold handle Gateway.handle
   simp only [parsed, served, Bool.not_true, Bool.false_eq_true, ↓reduceIte, reduceCtorEq]

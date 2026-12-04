@@ -3,14 +3,15 @@ import Terrane.Domains
 import Terrane.Ident
 import Terrane.Authz
 import Terrane.Cbor
+import Terrane.Format.Keys
 
 /-!
-# The HTTP protocol: routes and bodies
+# The HTTP protocol: routes
 
-The gateway speaks plain HTTP. This module fixes every URL it answers, what
-each one requires of the caller's token, and the bytes of each request and
-response body. `Terrane.Wire.Errors` fixes the status codes and
-`Terrane.Wire.Gateway` what the gateway does.
+The gateway speaks plain HTTP. This module fixes every URL it answers and
+what each one requires of the caller's token. `Terrane.Wire.Body` fixes the
+bytes of each request and response body, `Terrane.Wire.Errors` the status
+codes, and `Terrane.Wire.Gateway` what the gateway does.
 
 ## Routes
 
@@ -27,10 +28,14 @@ GET  /v1/<domain>/logs/<name>?from=<seq>  ref log entries from a seq on
 POST /v1/<domain>/presign                 ranges -> short-lived bucket URLs
 ```
 
-`<domain>` is `public` or `private:<name>`, where the name is a valid entry
-name. `<id>` is an identifier's text, `blake3:<64 hex>`. `<name>` is a ref
-name, `heads/...`, `tags/...`, or `jobs/...`: it is the tail of the path and
-takes one path component per name component. The prefix of a listing is zero
+`<domain>` is `public` or `private/<name>`, where the name is a valid entry
+name: exactly the components a domain has in every store key
+(`Format.Keys.domainParts`), read by the same function (`Format.Keys.domain?`).
+A URL path below `/v1/` and the key of the object it serves therefore begin
+with the same text (`Route.components_domain`, `key_domain`). `<id>` is an
+identifier's text, `blake3:<64 hex>`. `<name>` is a ref name, `heads/...`,
+`tags/...`, or `jobs/...`: it is the tail of the path and takes one path
+component per name component. The prefix of a listing is zero
 or more whole components; it is not a prefix of the text.
 
 ## Percent-encoding
@@ -57,19 +62,7 @@ decimal, in double quotes.
 
 ## Bodies
 
-```text
-has request        [bytes id, ...]
-has response       bytes bitmap: bit (i mod 8) of byte (i / 8), least
-                   significant first, is set when id i is resolvable
-presign request    [[bytes pack id, uint offset, uint length], ...]
-presign response   [[] | [text url, uint expires], ...]   one per range
-ref listing        [[[text component, ...], bytes commit id], ...]
-pack, index        the object's bytes
-ref GET, ref PUT   the ref record's bytes
-```
-
-The structured bodies are canonical CBOR. A digest of the wrong length in a
-request names nothing and is answered as absent.
+Request and response bodies are in `Terrane.Wire.Body`.
 
 ## What an implementer must do
 
@@ -92,8 +85,11 @@ Theorems:
 * `digit_ofNat`, `readDigits_append`, `readDigits_decimal`,
   `parseDecimal_decimal`, `decimal_of_parseDecimal`, `parseEtag_etag`: a
   number and an entity tag have one text each.
-* `parseDomain_domainText`, `parseDomain_valid`, `domainText_no_slash`: a
-  valid domain is read back from its text, and only valid domains are read.
+* `parseDomain_domainText`, `parseDomain_valid`: a valid domain is read
+  back from its text, and only valid domains are read.
+* `Route.components_domain`, `key_domain`, `route_domain`: a route's path
+  and a store key spell the domain with the same components, and both are
+  read by `Format.Keys.domain?`.
 * `idText_length`, `hexEncode_no_slash`, `idText_no_slash`,
   `refPath_no_slash`, `Route.components_clean`, `parsePrefix_query`: what
   `parse_render` needs of each component.
@@ -106,9 +102,6 @@ Theorems:
 * `required_domain`: what a route requires is about the route's domain.
 * `Condition.parse_headers`, `Condition.parse_neither`,
   `Condition.parse_both`: exactly one condition.
-* `Bitmap.bits_byte`, `Bitmap.unpack_pack`, `decodeWith_encode`,
-  `ids_roundtrip`, `ranges_roundtrip`, `links_roundtrip`,
-  `listing_roundtrip`, `bits_roundtrip`: each body is read back.
 -/
 
 namespace Terrane.Wire
@@ -116,6 +109,7 @@ namespace Terrane.Wire
 open Terrane.Domains (Domain)
 open Terrane.Cbor (Value)
 open Terrane.Ident (ascii)
+open Terrane.Format
 
 /-! ## Lists of optional readings -/
 
@@ -426,60 +420,43 @@ theorem parseEtag_etag (seq : Nat) : parseEtag (etag seq) = some seq := by
 
 /-! ## Domains in URLs -/
 
-/-- The text of the public domain: `public`. -/
-def publicText : Bytes := [0x70, 0x75, 0x62, 0x6C, 0x69, 0x63]
+/-- Whether a domain can be named in a URL or a key: a private domain's name
+is a valid entry name. This is `Format.Keys.domainValid`. -/
+abbrev validDomain (domain : Domain) : Bool :=
+  Keys.domainValid domain
 
-/-- What the text of a private domain begins with: `private:`. -/
-def privatePrefix : Bytes := [0x70, 0x72, 0x69, 0x76, 0x61, 0x74, 0x65, 0x3A]
+/-- The text of a domain: `public` or `private/<name>`. These are the
+components the domain has in every store key, joined by `/`. -/
+def domainText (domain : Domain) : Bytes :=
+  Refs.join (Keys.domainParts domain)
 
-/-- Whether a domain can be named in a URL: a private domain's name is a
-valid entry name. -/
-def validDomain : Domain → Bool
-  | .public => true
-  | .private name => validName name
-
-/-- The text of a domain in URLs: `public` or `private:<name>`. -/
-def domainText : Domain → Bytes
-  | .public => publicText
-  | .private name => privatePrefix ++ name
-
-/-- The domain a text denotes. Answers only for a valid domain. -/
+/-- The domain a text denotes, read with the reader of store keys. Answers
+only for a valid domain and only when nothing follows it. -/
 def parseDomain (text : Bytes) : Option Domain :=
-  if text = publicText then some .public
-  else if text.take 8 = privatePrefix ∧ validName (text.drop 8) = true then
-    some (.private (text.drop 8))
-  else none
+  match Keys.domain? (Refs.split text) with
+  | some (domain, []) => if Keys.domainValid domain then some domain else none
+  | _ => none
 
 /-- A valid domain is read back from its text. -/
 theorem parseDomain_domainText {domain : Domain} (valid : validDomain domain = true) :
     parseDomain (domainText domain) = some domain := by
-  cases domain with
-  | «public» => simp [parseDomain, domainText]
-  | «private» name =>
-    have valid' : validName name = true := valid
-    simp [parseDomain, domainText, privatePrefix, publicText, valid']
+  have split := Refs.split_join (Keys.domainParts_ne_nil domain) (Keys.domainParts_noSlash valid)
+  have read := Keys.domain?_parts domain []
+  rw [List.append_nil] at read
+  have valid' : Keys.domainValid domain = true := valid
+  simp [parseDomain, domainText, split, read, valid']
 
 /-- Whatever is read as a domain is valid. -/
 theorem parseDomain_valid {text : Bytes} {domain : Domain} (read : parseDomain text = some domain) :
     validDomain domain = true := by
   unfold parseDomain at read
   split at read
-  · cases read
-    rfl
   · split at read
     · next ok =>
       cases read
-      exact ok.2
+      exact ok
     · cases read
-
-/-- The text of a valid domain holds no `/`. -/
-theorem domainText_no_slash {domain : Domain} (valid : validDomain domain = true) :
-    0x2F ∉ domainText domain := by
-  cases domain with
-  | «public» => decide
-  | «private» name =>
-    have clean := Refs.validName_no_slash (name := name) valid
-    simp [domainText, privatePrefix, clean]
+  · cases read
 
 /-! ## Routes -/
 
@@ -589,16 +566,18 @@ def Route.method : Route → Method
 /-- The decoded path components of a route. -/
 def Route.components : Route → List Bytes
   | .store => [versionText, storeText]
-  | .has domain => [versionText, domainText domain, Collection.has.text]
-  | .presign domain => [versionText, domainText domain, Collection.presign.text]
+  | .has domain => versionText :: (Keys.domainParts domain ++ [Collection.has.text])
+  | .presign domain => versionText :: (Keys.domainParts domain ++ [Collection.presign.text])
   | .packGet domain pack | .packPut domain pack =>
-    [versionText, domainText domain, Collection.packs.text, Ident.text pack]
+    versionText :: (Keys.domainParts domain ++ [Collection.packs.text, Ident.text pack])
   | .index domain pack =>
-    [versionText, domainText domain, Collection.packs.text, Ident.text pack ++ indexSuffix]
+    versionText ::
+      (Keys.domainParts domain ++ [Collection.packs.text, Ident.text pack ++ indexSuffix])
   | .refGet domain name | .refPut domain name =>
-    versionText :: domainText domain :: Collection.refs.text :: refPath name
-  | .refList domain _ => [versionText, domainText domain, Collection.refs.text]
-  | .log domain name _ => versionText :: domainText domain :: Collection.logs.text :: refPath name
+    versionText :: (Keys.domainParts domain ++ Collection.refs.text :: refPath name)
+  | .refList domain _ => versionText :: (Keys.domainParts domain ++ [Collection.refs.text])
+  | .log domain name _ =>
+    versionText :: (Keys.domainParts domain ++ Collection.logs.text :: refPath name)
 
 /-- The path of a route. -/
 def Route.path (route : Route) : Bytes :=
@@ -658,18 +637,22 @@ def resource (method : Method) (query : Bytes) (domain : Domain) (tail : List By
     | some name, .get => (parseStart query).map (.log domain name)
     | _, _ => none
 
-/-- The route of a method, decoded path components, and query. -/
+/-- The route of a method, decoded path components, and query. After `v1`
+comes `store`, or a domain as `Format.Keys.domain?` reads it and then a
+collection. -/
 def route (method : Method) (query : Bytes) : List Bytes → Option Route
-  | [version, last] =>
-    if version = versionText ∧ last = storeText ∧ method = .get ∧ query = [] then some .store
-    else none
-  | version :: domain :: collection :: tail =>
-    if version = versionText then
-      match parseDomain domain, Collection.parse collection with
-      | some domain, some collection => resource method query domain tail collection
-      | _, _ => none
-    else none
-  | _ => none
+  | [] => none
+  | version :: rest =>
+    if version ≠ versionText then none
+    else if rest = [storeText] then
+      if method = .get ∧ query = [] then some .store else none
+    else
+      match Keys.domain? rest with
+      | some (domain, collection :: tail) =>
+        if Keys.domainValid domain then
+          (Collection.parse collection).bind (resource method query domain tail)
+        else none
+      | _ => none
 
 /-- The route a request line names, or `none` when it names none. `path` is
 the target up to `?` and `query` what follows it, both as sent. -/
@@ -716,34 +699,32 @@ theorem Route.components_clean {route : Route} (wf : route.wellFormed = true) :
   have collection : ∀ k : Collection, 0x2F ∉ k.text := by
     intro k
     cases k <;> decide
-  intro c mem
-  cases route <;>
-    simp only [Route.wellFormed, Bool.and_eq_true] at wf <;>
-    simp only [Route.components, List.mem_cons, List.not_mem_nil, or_false] at mem
-  case store => rcases mem with rfl | rfl <;> assumption
-  case has | presign | refList =>
-    rcases mem with rfl | rfl | rfl
-    · exact version
-    · first | exact domainText_no_slash wf | exact domainText_no_slash wf.1
-    · exact collection _
-  case packGet | packPut =>
-    rcases mem with rfl | rfl | rfl | rfl
-    · exact version
-    · exact domainText_no_slash wf.1
-    · exact collection _
-    · exact idText_no_slash _
+  have under : ∀ {domain : Domain}, Keys.domainValid domain = true → ∀ {tail : List Bytes},
+      Keys.NoSlash tail → Keys.NoSlash (versionText :: (Keys.domainParts domain ++ tail)) :=
+    fun valid _ clean => .cons version ((Keys.domainParts_noSlash valid).append clean)
+  cases route <;> simp only [Route.wellFormed, Bool.and_eq_true] at wf
+  case store => exact Keys.NoSlash.cons version (.cons store .nil)
+  case has => exact under wf (.cons (collection _) .nil)
+  case presign => exact under wf (.cons (collection _) .nil)
+  case refList => exact under wf.1 (.cons (collection _) .nil)
+  case packGet => exact under wf.1 (.cons (collection _) (.cons (idText_no_slash _) .nil))
+  case packPut => exact under wf.1 (.cons (collection _) (.cons (idText_no_slash _) .nil))
   case index =>
-    rcases mem with rfl | rfl | rfl | rfl
-    · exact version
-    · exact domainText_no_slash wf.1
-    · exact collection _
-    · simp [idText_no_slash, suffix]
-  case refGet | refPut | log =>
-    rcases mem with rfl | rfl | rfl | inName
-    · exact version
-    · exact domainText_no_slash wf.1
-    · exact collection _
-    · exact refPath_no_slash wf.2 c inName
+    exact under wf.1 (.cons (collection _) (.cons (by simp [idText_no_slash, suffix]) .nil))
+  case refGet => exact under wf.1 (.cons (collection _) (refPath_no_slash wf.2))
+  case refPut => exact under wf.1 (.cons (collection _) (refPath_no_slash wf.2))
+  case log => exact under wf.1 (.cons (collection _) (refPath_no_slash wf.2))
+
+/-- Below `v1`, a valid domain's components and a collection are read as
+that domain's resource: the URL's domain is read by the reader of store
+keys. -/
+theorem route_domain (method : Method) (query : Bytes) {domain : Domain}
+    (valid : Keys.domainValid domain = true) (collection : Collection) (tail : List Bytes) :
+    route method query (versionText :: (Keys.domainParts domain ++ collection.text :: tail)) =
+      resource method query domain tail collection := by
+  have notStore : Keys.domainParts domain ++ collection.text :: tail ≠ [storeText] := by
+    cases domain <;> simp [Keys.domainParts]
+  simp [route, notStore, Keys.domain?_parts, valid, Collection.parse_text]
 
 /-- A listing prefix is read back from its query. -/
 theorem parsePrefix_query {pre : Path} (valid : pre.all validName = true) :
@@ -775,60 +756,57 @@ theorem parsePrefix_query {pre : Path} (valid : pre.all validName = true) :
 theorem parse_render {route : Route} (wf : route.wellFormed = true) :
     parse route.method route.path route.query = some route := by
   have path : parsePath route.path = some route.components :=
-    parsePath_renderPath (by cases route <;> simp [Route.components, refPath])
+    parsePath_renderPath (by cases route <;> simp [Route.components])
       (Route.components_clean wf)
   simp only [parse, path, Option.bind_some]
-  have notStore : ∀ tail : List Bytes, Collection.refs.text :: tail ≠ [storeText] := by
-    intro tail same
-    exact absurd (List.cons.inj same).1 (by decide)
   cases route <;> simp only [Route.wellFormed, Bool.and_eq_true, beq_iff_eq] at wf
   case store => simp [Route.components, Wire.route, Route.method, Route.query]
   case has domain =>
-    simp [Route.components, Wire.route, Route.method, Route.query, parseDomain_domainText wf,
-      Collection.parse_text, resource]
+    simp only [Route.components, route_domain _ _ wf]
+    simp [Route.method, Route.query, resource]
   case presign domain =>
-    simp [Route.components, Wire.route, Route.method, Route.query, parseDomain_domainText wf,
-      Collection.parse_text, resource]
+    simp only [Route.components, route_domain _ _ wf]
+    simp [Route.method, Route.query, resource]
   case packGet domain pack =>
     have length := idText_length wf.2
     have noSuffix : (Ident.text pack).drop idTextLength ≠ indexSuffix := by
       rw [List.drop_of_length_le (Nat.le_of_eq length)]
       decide
-    simp [Route.components, Wire.route, Route.method, Route.query, parseDomain_domainText wf.1,
-      Collection.parse_text, resource, packRoute, noSuffix, Ident.parse_text wf.2]
+    simp only [Route.components, route_domain _ _ wf.1]
+    simp [Route.method, Route.query, resource, packRoute, noSuffix, Ident.parse_text wf.2]
   case packPut domain pack =>
     have length := idText_length wf.2
     have noSuffix : (Ident.text pack).drop idTextLength ≠ indexSuffix := by
       rw [List.drop_of_length_le (Nat.le_of_eq length)]
       decide
-    simp [Route.components, Wire.route, Route.method, Route.query, parseDomain_domainText wf.1,
-      Collection.parse_text, resource, packRoute, noSuffix, Ident.parse_text wf.2]
+    simp only [Route.components, route_domain _ _ wf.1]
+    simp [Route.method, Route.query, resource, packRoute, noSuffix, Ident.parse_text wf.2]
   case index domain pack =>
     have length := idText_length wf.2
-    simp [Route.components, Wire.route, Route.method, Route.query, parseDomain_domainText wf.1,
-      Collection.parse_text, resource, packRoute, List.drop_left' length, List.take_left' length,
-      Ident.parse_text wf.2]
+    simp only [Route.components, route_domain _ _ wf.1]
+    simp [Route.method, Route.query, resource, packRoute, List.drop_left' length,
+      List.take_left' length, Ident.parse_text wf.2]
   case refGet domain name =>
     have named : Refs.Name.parse (Refs.join (refPath name)) = some name :=
       Refs.Name.parse_render wf.2
     have nonempty : refPath name ≠ [] := by simp [refPath]
-    simp [Route.components, Wire.route, Route.method, Route.query, parseDomain_domainText wf.1,
-      Collection.parse_text, resource, named, nonempty]
+    simp only [Route.components, route_domain _ _ wf.1]
+    simp [Route.method, Route.query, resource, named, nonempty]
   case refPut domain name =>
     have named : Refs.Name.parse (Refs.join (refPath name)) = some name :=
       Refs.Name.parse_render wf.2
     have nonempty : refPath name ≠ [] := by simp [refPath]
-    simp [Route.components, Wire.route, Route.method, Route.query, parseDomain_domainText wf.1,
-      Collection.parse_text, resource, named, nonempty]
+    simp only [Route.components, route_domain _ _ wf.1]
+    simp [Route.method, Route.query, resource, named, nonempty]
   case refList domain pre =>
-    simp [Route.components, Wire.route, Route.method, Route.query, parseDomain_domainText wf.1,
-      Collection.parse_text, resource, parsePrefix_query wf.2]
+    simp only [Route.components, route_domain _ _ wf.1]
+    simp [Route.method, Route.query, resource, parsePrefix_query wf.2]
   case log domain name start =>
     have named : Refs.Name.parse (Refs.join (refPath name)) = some name :=
       Refs.Name.parse_render wf.2
     have length : startKey.length = 5 := by decide
-    simp [Route.components, Wire.route, Route.method, Route.query, parseDomain_domainText wf.1,
-      Collection.parse_text, resource, named, parseStart, List.take_left' length,
+    simp only [Route.components, route_domain _ _ wf.1]
+    simp [Route.method, Route.query, resource, named, parseStart, List.take_left' length,
       List.drop_left' length, parseDecimal_decimal]
 
 /-- No two well-formed routes render alike: the method, path, and query
@@ -926,16 +904,21 @@ theorem parse_wellFormed {method : Method} {path query : Bytes} {route : Route}
   obtain ⟨components, -, read⟩ := Option.bind_eq_some_iff.mp parsed
   unfold Wire.route at read
   split at read
-  · split at read
-    · cases read
-      rfl
-    · cases read
-  · split at read
-    · split at read
-      · exact resource_wellFormed (parseDomain_valid (by assumption)) read
-      · cases read
-    · cases read
   · cases read
+  · split at read
+    · cases read
+    · split at read
+      · split at read
+        · cases read
+          rfl
+        · cases read
+      · split at read
+        · split at read
+          · next valid =>
+            obtain ⟨collection, -, found⟩ := Option.bind_eq_some_iff.mp read
+            exact resource_wellFormed valid found
+          · cases read
+        · cases read
 
 /-! ## What each route requires -/
 
@@ -972,6 +955,23 @@ theorem required_domain {route : Route} {request : Authz.Request}
     (needed : route.required = some request) : route.domain = some request.domain := by
   cases route <;> simp only [Route.required, Option.some.injEq, reduceCtorEq] at needed <;>
     (subst needed; rfl)
+
+/-- The path of a route about a domain begins, below `v1`, with that
+domain's key components. -/
+theorem Route.components_domain {route : Route} {domain : Domain}
+    (about : route.domain = some domain) :
+    ∃ rest, route.components = versionText :: (Keys.domainParts domain ++ rest) := by
+  cases route <;> simp only [Route.domain, Option.some.injEq, reduceCtorEq] at about <;>
+    subst about <;> exact ⟨_, rfl⟩
+
+/-- Every key of a domain begins with the same components, so the domain
+text of a URL and the domain prefix of the key it serves are one spelling,
+and `Format.Keys.domain?` reads the same domain from both. -/
+theorem key_domain {key : Keys.Key} {domain : Domain} (about : key.domain? = some domain) :
+    ∃ rest, key.parts = Keys.domainParts domain ++ rest ∧
+      Keys.domain? key.parts = some (domain, rest) := by
+  cases key <;> simp only [Keys.Key.domain?, Option.some.injEq, reduceCtorEq] at about <;>
+    subst about <;> exact ⟨_, rfl, Keys.domain?_parts _ _⟩
 
 /-! ## Conditions on a ref write -/
 
@@ -1016,208 +1016,5 @@ theorem Condition.parse_neither : Condition.parse none none = none := rfl
 /-- A ref PUT with both headers states no condition. -/
 theorem Condition.parse_both (ifMatch ifNoneMatch : Bytes) :
     Condition.parse (some ifMatch) (some ifNoneMatch) = none := rfl
-
-/-! ## Bodies -/
-
-/-- Reads a CBOR body with `read`. -/
-def decodeWith {α : Type} (read : Value → Option α) (bytes : Bytes) : Option α :=
-  (Cbor.decode bytes).bind read
-
-/-- A body written as a well-formed value is read back by a reader that
-inverts the writer. -/
-theorem decodeWith_encode {α : Type} {write : α → Value} {read : Value → Option α}
-    (inverse : ∀ a, read (write a) = some a) (a : α) (wf : (write a).wellFormed = true) :
-    decodeWith read (Cbor.encode (write a)) = some a := by
-  simp [decodeWith, Cbor.decode_encode _ wf, inverse]
-
-/-- The body of a `has` request: the identifiers asked about. -/
-def idsValue (ids : List Digest) : Value :=
-  .array (ids.map fun id => .bytes id.bytes)
-
-/-- Reads one identifier. -/
-def idOf : Value → Option Digest
-  | .bytes content => some ⟨content⟩
-  | _ => none
-
-/-- Reads the body of a `has` request. -/
-def idsOf : Value → Option (List Digest)
-  | .array items => each idOf items
-  | _ => none
-
-/-- The identifiers of a `has` request are read back. -/
-theorem ids_roundtrip (ids : List Digest) : idsOf (idsValue ids) = some ids := by
-  simp only [idsValue, idsOf]
-  exact each_map ids fun _ _ => rfl
-
-/-- One byte range of one pack. -/
-structure Range where
-  /-- The pack. -/
-  pack : Digest
-  /-- The first byte wanted. -/
-  offset : Nat
-  /-- The number of bytes wanted. -/
-  length : Nat
-  deriving DecidableEq, Repr
-
-/-- A range: pack identifier, offset, length. -/
-def rangeValue (range : Range) : Value :=
-  .array [.bytes range.pack.bytes, .uint range.offset, .uint range.length]
-
-/-- Reads a range. -/
-def rangeOf : Value → Option Range
-  | .array [.bytes pack, .uint offset, .uint length] => some ⟨⟨pack⟩, offset, length⟩
-  | _ => none
-
-/-- The body of a `presign` request. -/
-def rangesValue (ranges : List Range) : Value :=
-  .array (ranges.map rangeValue)
-
-/-- Reads the body of a `presign` request. -/
-def rangesOf : Value → Option (List Range)
-  | .array items => each rangeOf items
-  | _ => none
-
-/-- The ranges of a `presign` request are read back. -/
-theorem ranges_roundtrip (ranges : List Range) : rangesOf (rangesValue ranges) = some ranges := by
-  simp only [rangesValue, rangesOf]
-  exact each_map ranges fun _ _ => rfl
-
-/-- A short-lived URL for reading one pack straight from the bucket. The
-caller sends its byte range in a `Range` header. -/
-structure Link where
-  /-- The URL. -/
-  url : Bytes
-  /-- The time, in seconds, after which the bucket refuses the URL. -/
-  expires : Nat
-  deriving DecidableEq, Repr
-
-/-- The answer for one range: the empty array when the pack is absent, else
-the URL and its expiry. -/
-def linkValue : Option Link → Value
-  | none => .array []
-  | some link => .array [.text link.url, .uint link.expires]
-
-/-- Reads the answer for one range. -/
-def linkOf : Value → Option (Option Link)
-  | .array [] => some none
-  | .array [.text url, .uint expires] => some (some ⟨url, expires⟩)
-  | _ => none
-
-/-- The body of a `presign` response: one answer per range, in order. -/
-def linksValue (links : List (Option Link)) : Value :=
-  .array (links.map linkValue)
-
-/-- Reads the body of a `presign` response. -/
-def linksOf : Value → Option (List (Option Link))
-  | .array items => each linkOf items
-  | _ => none
-
-/-- The answers of a `presign` response are read back. -/
-theorem links_roundtrip (links : List (Option Link)) : linksOf (linksValue links) = some links := by
-  simp only [linksValue, linksOf]
-  exact each_map links fun link _ => by cases link <;> rfl
-
-/-- One row of a ref listing: the name's components and the commit. -/
-def rowValue (row : Path × Digest) : Value :=
-  .array [.array (row.1.map .text), .bytes row.2.bytes]
-
-/-- Reads one text item. -/
-def textOf : Value → Option Bytes
-  | .text content => some content
-  | _ => none
-
-/-- Reads one row of a ref listing. -/
-def rowOf : Value → Option (Path × Digest)
-  | .array [.array components, .bytes commit] =>
-    (each textOf components).map fun name => (name, ⟨commit⟩)
-  | _ => none
-
-/-- The body of a ref listing. -/
-def listingValue (rows : List (Path × Digest)) : Value :=
-  .array (rows.map rowValue)
-
-/-- Reads the body of a ref listing. -/
-def listingOf : Value → Option (List (Path × Digest))
-  | .array items => each rowOf items
-  | _ => none
-
-/-- The rows of a ref listing are read back. -/
-theorem listing_roundtrip (rows : List (Path × Digest)) :
-    listingOf (listingValue rows) = some rows := by
-  simp only [listingValue, listingOf]
-  refine each_map rows fun row _ => ?_
-  have name := each_map (write := Value.text) (one := textOf) row.1 fun _ _ => rfl
-  simp [rowValue, rowOf, name]
-
-/-! ## The `has` bitmap -/
-
-namespace Bitmap
-
-/-- The number whose binary digits, least significant first, are `bits`. -/
-def weigh : List Bool → Nat
-  | [] => 0
-  | bit :: rest => bit.toNat + 2 * weigh rest
-
-/-- Up to eight bits as one byte, the first bit least significant. -/
-def byte (bits : List Bool) : UInt8 :=
-  UInt8.ofNat (weigh bits)
-
-/-- Bits as bytes, eight to a byte. A final group of fewer than eight is
-padded with zero bits. -/
-def pack : List Bool → Bytes
-  | a :: b :: c :: d :: e :: f :: g :: h :: rest => byte [a, b, c, d, e, f, g, h] :: pack rest
-  | [] => []
-  | short => [byte short]
-
-/-- The eight bits of a byte, least significant first. -/
-def bits (b : UInt8) : List Bool :=
-  (List.range 8).map fun i => b.toNat / 2 ^ i % 2 == 1
-
-/-- The first `count` bits of some bytes. -/
-def unpack (count : Nat) (bytes : Bytes) : List Bool :=
-  (bytes.flatMap bits).take count
-
-/-- A full byte is read back as its eight bits. -/
-theorem bits_byte (a b c d e f g h : Bool) :
-    bits (byte [a, b, c, d, e, f, g, h]) = [a, b, c, d, e, f, g, h] := by
-  cases a <;> cases b <;> cases c <;> cases d <;> cases e <;> cases f <;> cases g <;> cases h <;>
-    decide
-
-/-- Bits are read back from their bytes, given their count. -/
-theorem unpack_pack : ∀ bits : List Bool, unpack bits.length (pack bits) = bits
-  | a :: b :: c :: d :: e :: f :: g :: h :: rest => by
-    have ih := unpack_pack rest
-    simp only [unpack] at ih
-    simp [pack, unpack, bits_byte, ih]
-  | [] => rfl
-  | [a] => by cases a <;> decide
-  | [a, b] => by cases a <;> cases b <;> decide
-  | [a, b, c] => by cases a <;> cases b <;> cases c <;> decide
-  | [a, b, c, d] => by cases a <;> cases b <;> cases c <;> cases d <;> decide
-  | [a, b, c, d, e] => by cases a <;> cases b <;> cases c <;> cases d <;> cases e <;> decide
-  | [a, b, c, d, e, f] => by
-    cases a <;> cases b <;> cases c <;> cases d <;> cases e <;> cases f <;> decide
-  | [a, b, c, d, e, f, g] => by
-    cases a <;> cases b <;> cases c <;> cases d <;> cases e <;> cases f <;> cases g <;> decide
-
-end Bitmap
-
-/-- The body of a `has` response: the bitmap as one byte string. -/
-def bitsValue (present : List Bool) : Value :=
-  .bytes (Bitmap.pack present)
-
-/-- Reads the body of a `has` response for a request of `count`
-identifiers. Refuses bytes that are not the bitmap of exactly `count` bits:
-a wrong length or a padding bit that is set. -/
-def bitsOf (count : Nat) : Value → Option (List Bool)
-  | .bytes content =>
-    let present := Bitmap.unpack count content
-    if present.length = count ∧ Bitmap.pack present = content then some present else none
-  | _ => none
-
-/-- The bitmap of a `has` response is read back. -/
-theorem bits_roundtrip (present : List Bool) :
-    bitsOf present.length (bitsValue present) = some present := by
-  simp [bitsValue, bitsOf, Bitmap.unpack_pack]
 
 end Terrane.Wire

@@ -58,10 +58,9 @@ method, URL, body, time, or nonce does not verify (`request_bound`).
 
 Different well-formed messages have different bytes (`Message.bytes_injective`),
 which is the property `Authz.authorize_issued` and `Authz.Token.id_inj` ask
-of the encoding. Those two theorems assume it for every preimage; no
-encoding with 64-bit lengths can give that for values too large to write, so
-they are restated here for well-formed tokens (`issued_of_authorize`,
-`tokenId_injective`).
+of the encoding: injectivity on the preimages it can write. `encode_injective`
+proves it, and `issued_of_authorize` and `tokenId_injective` are those two
+theorems for this encoding.
 
 ## Headers
 
@@ -108,8 +107,8 @@ Theorems:
 * `encode_injective`: the scheme's encoding tells well-formed preimages
   apart.
 * `request_bound`: a possession signature's bytes determine the envelope.
-* `issued_of_authorize`, `tokenId_injective`: the two `Authz` theorems that
-  need the encoding, for well-formed tokens.
+* `issued_of_authorize`, `tokenId_injective`: `Authz.authorize_issued` and
+  `Authz.Token.id_inj` instantiated with this encoding.
 * `Base64.value_symbol`, `Base64.decode_encode`: base64url is read back.
 * `parseAuthorization_authorization`, `Proof.parse_header`: the two headers
   are read back.
@@ -547,7 +546,7 @@ variable {verify : Key → Bytes → Signature → Bool} {envelope : Envelope}
 issuer really signed. `issued` is the set of authority blocks the issuers
 have signed, all of them well-formed; the hypothesis says a signature that
 verifies under an issuer key exists only for those. This is
-`Authz.authorize_issued` with the encoding's injectivity proved. -/
+`Authz.authorize_issued` for the concrete encoding. -/
 theorem issued_of_authorize {issued : RootBlock → Prop} {issuers : List Key} {now : Nat}
     {epochs : Domain → Path → Nat}
     (unforgeable : ∀ key, key ∈ issuers → ∀ message signature,
@@ -558,24 +557,21 @@ theorem issued_of_authorize {issued : RootBlock → Prop} {issuers : List Key} {
     {possession : Signature}
     (allowed : authorize (scheme verify envelope) issuers now epochs token request possession =
       true) :
-    issued token.root := by
-  obtain ⟨key, isIssuer, signed⟩ := ((authorize_iff token request possession).mp allowed).issued
-  obtain ⟨block, wasIssued, blockWf, same⟩ := unforgeable key isIssuer _ _ signed
-  have message := Message.bytes_injective (a := .root token.root) (b := .root block) wf blockWf same
-  rw [Message.root.inj message]
-  exact wasIssued
+    issued token.root :=
+  authorize_issued (formed := fun preimage => preimageWellFormed envelope preimage = true)
+    (fun _ _ wa wb same => encode_injective verify envelope wa wb same) unforgeable wf allowed
 
 /-- Tokens with the same identifier have the same authority block, given a
-collision-free hash. This is `Authz.Token.id_inj` with the encoding's
-injectivity proved. The identifier does not depend on the envelope. -/
+collision-free hash. This is `Authz.Token.id_inj` for the concrete encoding.
+The identifier does not depend on the envelope or the signature algorithm. -/
 theorem tokenId_injective {hash : Hash} (collisionFree : CollisionFree hash)
     {verify' : Key → Bytes → Signature → Bool} {envelope' : Envelope} {a b : Token}
     (wa : (rootValue a.root).wellFormed = true) (wb : (rootValue b.root).wellFormed = true)
     (same : a.id hash (scheme verify envelope) = b.id hash (scheme verify' envelope')) :
-    a.root = b.root := by
-  have encoded := (collisionFree _ _ _ _ same).2
-  exact Message.root.inj
-    (Message.bytes_injective (a := .root a.root) (b := .root b.root) wa wb encoded)
+    a.root = b.root :=
+  Token.id_inj (scheme := scheme verify envelope) collisionFree
+    (formed := fun preimage => preimageWellFormed envelope preimage = true)
+    (fun _ _ wa wb same => encode_injective verify envelope wa wb same) wa wb same
 
 /-! ## Base64url -/
 

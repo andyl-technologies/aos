@@ -1,0 +1,15 @@
+{"effects":
+ [{"site": "home", "ref": "heads/reapi", "do": "readRef"},
+  {"site": "home", "objects": ["c2"], "do": "fetch"},
+  {"objects": ["r", "t1", "f1"], "do": "prepare"},
+  {"do": "sign", "commit": "r"},
+  {"site": "home", "objects": ["r", "t1", "f1"], "do": "has"},
+  {"site": "home", "members": ["r"], "do": "putPack"},
+  {"site": "home", "members": ["r"], "do": "putIndex"},
+  {"site": "home",
+   "ref": "heads/reapi",
+   "new": "r",
+   "expect": "c2",
+   "do": "swapRef",
+   "descends": false},
+  {"site": "home", "ref": "heads/reapi", "do": "writeLog"}]}
