@@ -112,6 +112,8 @@ members = [
     "terrane/terrane-cbor",
     "terrane/terrane-conformance",
     "terrane/terrane-core",
+    "terrane/terrane-format",
+    "terrane/terrane-pack",
 
     "transfer/aos-transfer",
 ]
@@ -346,6 +348,8 @@ aos-sandbox = { path = "sandbox/aos-sandbox" }
 terrane-cbor = { path = "terrane/terrane-cbor" }
 terrane-conformance = { path = "terrane/terrane-conformance" }
 terrane-core = { path = "terrane/terrane-core" }
+terrane-format = { path = "terrane/terrane-format" }
+terrane-pack = { path = "terrane/terrane-pack" }
 
 [patch.crates-io]
 libssh2-sys = { path = "bindings/libssh2-sys" }

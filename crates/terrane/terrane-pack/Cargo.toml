@@ -1,0 +1,20 @@
+[package]
+name = "terrane-pack"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Content-addressed pack framing, binary-search pack indexes, and hardened pack verification for Terrane"
+
+[features]
+default = ["zstd"]
+zstd = ["dep:zstd"]
+
+[dependencies]
+terrane-core.workspace = true
+terrane-format.workspace = true
+thiserror.workspace = true
+zstd = { workspace = true, optional = true }
+
+[lints]
+workspace = true
