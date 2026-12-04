@@ -5,7 +5,8 @@
 //! - `aos-sandboxd`: socket-activated root daemon;
 //! - `aos-sbx-init`: confined container PID 1;
 //! - `aos-sbx-rootfs`: EROFS + overlayfs + ID-mapped mount and XFS quota helper;
-//! - `aos-sbx-exec`: command and port-dial handoff helper.
+//! - `aos-sbx-exec`: command and port-dial handoff helper;
+//! - `aos-sbx-net`: network namespace, veth, nftables, and conntrack helper.
 
 pub mod audit;
 pub mod cli_app;
@@ -14,6 +15,7 @@ pub mod exec_helper;
 pub mod init_engine;
 pub mod ipc;
 pub mod nar;
+pub mod net_helper;
 pub mod rootfs;
 pub mod state;
 pub mod sys;

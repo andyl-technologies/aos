@@ -114,6 +114,10 @@
     inherit lib pkgs testing;
     mkSystem = mkFixtureSystem;
   };
+  sandboxNetworkTest = import ./vm/sandbox-network.nix {
+    inherit lib pkgs testing;
+    mkSystem = mkFixtureSystem;
+  };
 
   # Stdenv cross-cutting integration check.
   stdenvChecks = {
@@ -832,6 +836,7 @@ in rec {
       apm-install-at-boot = apmInstallAtBootCheck;
       homes-enabled = homesEnabledCheck;
       sandbox-lifecycle = sandboxLifecycleTest;
+      sandbox-network = sandboxNetworkTest;
       selinux-base = selinuxBaseCheck;
     };
 

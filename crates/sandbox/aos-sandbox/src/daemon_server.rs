@@ -228,7 +228,11 @@ async fn run_startup_recovery(config: &DaemonConfig, systemd: &SystemdClient) {
                 .and_then(|s| s.parse::<u64>().ok())
                 && !dir_ids.contains(&id)
             {
-                let _ = run_helper(config, &HelperCall::NetDown(id), &json!({}), None);
+                let job = match &policy {
+                    Some(pol) => json!({"script": fw_remove(pol.subnet, id)}),
+                    None => json!({}),
+                };
+                let _ = run_helper(config, &HelperCall::NetDown(id), &job, None);
                 let _ = unmount_and_remove_netns(id);
             }
         }
@@ -2202,20 +2206,12 @@ async fn start_sandbox_resources(
         let ns_path = netns(id);
 
         systemd
-            .start_transient_socket(
+            .start_transient_socket_proxy(
                 &sock_unit,
                 &svc_unit,
                 &format!("AOS sandbox {id} published port {idx}"),
                 &listen_addr,
                 None,
-            )
-            .await
-            .map_err(|e| ("publish", e))?;
-
-        // Prepare matching proxy service (activated on connect via socket).
-        let _ = systemd
-            .start_transient_service(
-                &svc_unit,
                 &format!("AOS sandbox {id} publish proxy {idx}"),
                 SLICE,
                 &config.socket_proxyd_bin,
@@ -2225,7 +2221,8 @@ async fn start_sandbox_resources(
                     zbus::zvariant::Value::from(ns_path),
                 )],
             )
-            .await;
+            .await
+            .map_err(|e| ("publish", e))?;
     }
 
     // 6. unit: stage secrets -> start proxy -> start sockets -> start sandbox -> unstage secrets
@@ -2297,16 +2294,6 @@ async fn start_sandbox_resources(
             let listen_path = Runtime::Socket(&sock.name).path(id);
             let _ = fs::remove_file(&listen_path);
 
-            systemd
-                .start_transient_socket(
-                    &sock_unit,
-                    &svc_unit,
-                    &format!("AOS sandbox {id} forwarded socket {}", sock.name),
-                    &listen_path,
-                    Some(0o666),
-                )
-                .await
-                .map_err(|e| ("sockets", e))?;
             let mut proxy_props = vec![
                 (
                     "User".to_string(),
@@ -2324,16 +2311,22 @@ async fn start_sandbox_resources(
                     zbus::zvariant::Value::from(supp),
                 ));
             }
-            let _ = systemd
-                .start_transient_service(
+
+            systemd
+                .start_transient_socket_proxy(
+                    &sock_unit,
                     &svc_unit,
+                    &format!("AOS sandbox {id} forwarded socket {}", sock.name),
+                    &listen_path,
+                    Some(0o666),
                     &format!("AOS sandbox {id} forwarded socket proxy {}", sock.name),
                     SLICE,
                     &config.socket_proxyd_bin,
                     vec![config.socket_proxyd_bin.clone(), sock.path.clone()],
                     proxy_props,
                 )
-                .await;
+                .await
+                .map_err(|e| ("sockets", e))?;
         }
     }
 

@@ -47,6 +47,7 @@ rust_library(
         "aos_sbx_init",
         "aos_sbx_rootfs",
         "aos_sbx_exec",
+        "aos_sbx_net",
     ]
 ]
 

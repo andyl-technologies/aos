@@ -41,3 +41,7 @@ path = "src/bin/aos_sbx_rootfs.rs"
 [[bin]]
 name = "aos-sbx-exec"
 path = "src/bin/aos_sbx_exec.rs"
+
+[[bin]]
+name = "aos-sbx-net"
+path = "src/bin/aos_sbx_net.rs"

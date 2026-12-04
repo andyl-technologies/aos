@@ -495,3 +495,61 @@ fn detect_residue_reports_lingering_publish_units() {
     let residue = aos_sandbox::state::detect_residue_with_units(999999, &units);
     assert!(residue.contains(&aos_sandbox_core::report::Residue::Publish));
 }
+
+#[test]
+fn net_helper_job_validation_and_script_formatting() {
+    use aos_sandbox::net_helper::{
+        format_nft_script, is_conntrack_empty_error, parse_net_down_job, parse_net_rules_job,
+        parse_net_up_job,
+    };
+
+    let up_json = json!({
+        "address": "10.200.0.2",
+        "gateway": "10.200.0.1",
+        "script": ["add table inet aos_sbx", "add chain inet aos_sbx e_1"],
+    });
+    let up = parse_net_up_job(&up_json).expect("valid up job");
+    assert_eq!(up.address, "10.200.0.2");
+    assert_eq!(up.gateway, "10.200.0.1");
+    assert_eq!(
+        format_nft_script(&up.script),
+        "add table inet aos_sbx\nadd chain inet aos_sbx e_1\n"
+    );
+
+    assert_eq!(
+        parse_net_up_job(&json!({"address": "bad", "gateway": "10.200.0.1", "script": ["x"]}))
+            .unwrap_err()
+            .0,
+        2
+    );
+    assert_eq!(
+        parse_net_up_job(&json!({"address": "10.200.0.2", "gateway": "10.200.0.1", "script": []}))
+            .unwrap_err()
+            .0,
+        2
+    );
+
+    let rules = parse_net_rules_job(&json!({
+        "address": "10.200.0.2",
+        "script": ["flush chain inet aos_sbx e_1"],
+    }))
+    .expect("valid rules job");
+    assert_eq!(rules.address, "10.200.0.2");
+
+    let empty_down = parse_net_down_job(&json!({})).expect("orphan down job");
+    assert_eq!(empty_down.address, None);
+    assert!(empty_down.script.is_empty());
+
+    let full_down = parse_net_down_job(&json!({
+        "address": "10.200.0.2",
+        "script": ["delete chain inet aos_sbx e_1"],
+    }))
+    .expect("full down job");
+    assert_eq!(full_down.address.as_deref(), Some("10.200.0.2"));
+    assert_eq!(full_down.script.len(), 1);
+
+    assert!(is_conntrack_empty_error(
+        "conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.\n"
+    ));
+    assert!(!is_conntrack_empty_error("permission denied"));
+}
