@@ -450,8 +450,9 @@ def direct_provider_original_mapping(path, publications, bucket, events):
     return report
 
 
-def classify_direct_provider_object_receipts(boundary, mapping):
+def classify_direct_provider_object_receipts(boundary, mapping, optional_absent_probes=None):
     """Classify known physical paths without converting incomplete traffic to zero."""
+    absent_probes = set(optional_absent_probes or ())
     paths = {}
     for original in mapping["originals"]:
         for name in ("stage", "final"):
@@ -465,7 +466,24 @@ def classify_direct_provider_object_receipts(boundary, mapping):
     classified, unresolved = [], []
     for index, receipt in enumerate(boundary["receipts"]):
         original = paths.get(receipt["pathSha256"])
-        if original is None or receipt["caller"] not in {"client", "worker"}:
+        if original is None:
+            if (receipt["pathSha256"] in absent_probes
+                    and receipt["caller"] == "worker"
+                    and receipt["method"] == "HEAD"
+                    and receipt["operation"] == "object"
+                    and receipt["status"] == 404
+                    and receipt["request_body_bytes"] == 0
+                    and receipt["response_body_bytes"] == 0):
+                classified.append({"receiptIndex": index, "caller": "worker",
+                    "method": "HEAD", "status": 404, "location": "absent_probe",
+                    "operation": "object", "sessionDigest": None, "originalDigest": None,
+                    "placementDigest": None, "publicationId": None, "dependencyPhase": None,
+                    "objectTransferBytes": 0, "boundedProviderProtocolMetadataBytes": 0,
+                    "classification": "exact optional registry-index absent metadata HEAD 404 probe"})
+                continue
+            unresolved.append(index)
+            continue
+        if receipt["caller"] not in {"client", "worker"}:
             unresolved.append(index)
             continue
         request_bytes = receipt["request_body_bytes"]
@@ -571,6 +589,11 @@ def summarize_direct_provider_throughput(boundary, classification, mapping, corp
         receipt = boundary["receipts"][index]
         if any(item[name] != receipt[name] for name in ("caller", "method", "status")):
             raise ValueError("publication throughput classification differs from its provider receipt")
+        if item["location"] == "absent_probe":
+            if (item["caller"] != "worker" or item["method"] != "HEAD"
+                    or item["status"] != 404 or item["objectTransferBytes"] != 0):
+                raise ValueError("publication throughput absent probe differs from HEAD 404")
+            continue
         coordinate = (item["sessionDigest"], item["originalDigest"], item["placementDigest"])
         if coordinate not in originals:
             raise ValueError("publication throughput receipt has no retained original")

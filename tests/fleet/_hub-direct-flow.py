@@ -974,7 +974,17 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
         "nativeBulkBytes": None,
         "scope": "actual private controls and authenticated consumed Copy/OCI projection metadata; actor/purpose/object/provider attribution and final-source codec joins pending"}
     retain_direct_flow("actual-storage-workflow-captures.json", workflow_capture)
-    provider_classification = classify_direct_provider_object_receipts(provider_boundary, original_mapping)
+    bucket = credentials["binding"]["spec"]["s3"]["bucket"]
+    binding_prefix = credentials["binding"]["spec"]["s3"]["prefix"].strip("/")
+    optional_absent_probes = {
+        hashlib.sha256(
+            f"/{bucket}/{binding_prefix}/{registry['placement']['prefix'].strip('/')}/releases/{channel}/1.0.0/release-record.json".encode()
+        ).hexdigest()
+        for registry in registries.values()
+        for channel in ("stable", "candidate", "edge")
+    }
+    provider_classification = classify_direct_provider_object_receipts(
+        provider_boundary, original_mapping, optional_absent_probes=optional_absent_probes)
     throughput = summarize_direct_provider_throughput(provider_boundary, provider_classification,
         original_mapping, corpus, workload_interval)
     retain_direct_flow("actual-production-transfer-throughput.json", throughput)
