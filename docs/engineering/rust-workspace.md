@@ -149,7 +149,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 92 member packages. Packages inherit the workspace
+The workspace has 96 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -241,7 +241,11 @@ The workspace has 92 member packages. Packages inherit the workspace
 | `terrane-core` | [terrane/terrane-core](../../crates/terrane/terrane-core/Cargo.toml) | Portable core data models, hashing, chunking, tree algebra, history, and ref rules for Terrane |
 | `terrane-edge` | [terrane/terrane-edge](../../crates/terrane/terrane-edge/Cargo.toml) | WebAssembly-clean read-only edge worker runtime and AWS SigV4 presigner for Terrane |
 | `terrane-format` | [terrane/terrane-format](../../crates/terrane/terrane-format/Cargo.toml) | Canonical wire formats, tree node codecs, commit signing, store keys, and records for Terrane |
+| `terrane-gc` | [terrane/terrane-gc](../../crates/terrane/terrane-gc/Cargo.toml) | Two-mark garbage collection protocol state machine, lease-fenced collector engine, and `terrane-gc` binary |
 | `terrane-pack` | [terrane/terrane-pack](../../crates/terrane/terrane-pack/Cargo.toml) | Content-addressed pack framing, binary-search pack indexes, and hardened pack verification for Terrane |
+| `terrane-publish` | [terrane/terrane-publish](../../crates/terrane/terrane-publish/Cargo.toml) | Crash-safe commit publication planner, bounded multi-pack sharding, and suspend-aware publish sessions for Terrane |
+| `terrane-store` | [terrane/terrane-store](../../crates/terrane/terrane-store/Cargo.toml) | Object store primitives, conditional-write startup probe, and local FS, S3, and HTTP gateway backends for Terrane |
+| `terrane-tiers` | [terrane/terrane-tiers](../../crates/terrane/terrane-tiers/Cargo.toml) | Verified read-through and write-home-first tiered content cache stack for Terrane |
 | `terrane-trust` | [terrane/terrane-trust](../../crates/terrane/terrane-trust/Cargo.toml) | Disclosure domain isolation, commit trust selectors, verified commit stores, and filtered tree views for Terrane |
 | `terrane-wire` | [terrane/terrane-wire](../../crates/terrane/terrane-wire/Cargo.toml) | HTTP routes, status and error codecs, canonical wire bodies, pure gateway semantics, and edge reader semantics for Terrane |
 | `aos-transfer` | [transfer/aos-transfer](../../crates/transfer/aos-transfer/Cargo.toml) | Reusable HTTP, streaming transfer, and transport utilities |
