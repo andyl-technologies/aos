@@ -65,6 +65,7 @@ rust_library(
         "//crates/registry/aos-registry-client:aos_registry_client",
         "//crates/registry/aos-registry-format:aos_registry_format",
         "//crates/release/aos-advisory:aos_advisory",
+        "//crates/release/aos-assessment:aos_assessment",
         "//crates/release/aos-image-finalizer:aos_image_finalizer",
         "//crates/release/aos-package-maintenance:aos_package_maintenance",
         "//crates/release/aos-release-coordinator:aos_release_coordinator",

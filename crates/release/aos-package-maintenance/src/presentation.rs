@@ -37,6 +37,8 @@ pub enum CommandDisposition {
     Quarantined,
     /// Immutable plan inputs no longer match current state.
     Stale,
+    /// One or more explicit `--fail-on` assessment policy conditions matched.
+    PolicyFailed,
     /// The invocation stopped after checkpointing its durable boundary.
     Interrupted,
 }
@@ -54,6 +56,7 @@ impl CommandDisposition {
             Self::UpstreamUnknown => 12,
             Self::Quarantined => 13,
             Self::Stale => 14,
+            Self::PolicyFailed => 20,
             Self::Interrupted => 130,
             Self::InvalidInvocation => 2,
         }
