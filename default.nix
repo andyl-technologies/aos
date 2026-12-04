@@ -444,17 +444,19 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     ) (builtins.attrNames entries);
   in
     builtins.listToAttrs (
-      map (name: {
-        name = lib.removeSuffix ".nix" name;
+      map (name: let
+        systemName = lib.removeSuffix ".nix" name;
+      in {
+        name = systemName;
         value = let
           variant = ./systems + "/${name}";
           evaluated =
-            if name == "server"
+            if systemName == "server"
             then serverSystem
             else
               mkSystem {
                 modules = [variant];
-                systemName = lib.removeSuffix ".nix" name;
+                inherit systemName;
               };
         in {
           config = evaluated.config;

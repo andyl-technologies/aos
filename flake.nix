@@ -65,7 +65,10 @@
         crossSystem = system;
       };
 
-    aosFor = system: import ./. (aosArgsFor system);
+    aosBySystem = genAttrs systems (system: import ./. (aosArgsFor system));
+
+    aosFor = system:
+      aosBySystem.${system} or (import ./. (aosArgsFor system));
 
     coordinatorOnly = system: attrs:
       if system == coordinatorSystem
@@ -82,12 +85,7 @@
         then
           builtins.listToAttrs (map (target: {
               name = "qualification-executor-${target}";
-              value =
-                (import ./. {
-                  inherit system;
-                  crossSystem = target;
-                })
-                .releaseQualificationExecutor;
+              value = (aosFor target).releaseQualificationExecutor;
             }) [
               "aarch64-linux"
               "x86_64-darwin"
