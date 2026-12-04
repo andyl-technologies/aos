@@ -910,6 +910,12 @@ pub(in crate::external_object) async fn verify_observable_destination(
                 "metadata publication receipt differs"
             );
         }
+        super::super::state::VisibleKind::InlineDirect => {
+            let receipt = super::load_inline_visible_receipt(storage, &visible.operation_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("inline publication receipt absent"))?;
+            receipt.validate(head, visible)?;
+        }
         super::super::state::VisibleKind::DestinationClose => {
             let config = config::configured(env, object)?
                 .ok_or_else(|| anyhow::anyhow!("stage configuration unavailable"))?;

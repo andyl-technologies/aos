@@ -9,9 +9,9 @@
 mod closed;
 mod config;
 #[cfg(any(test, target_arch = "wasm32"))]
-mod inline;
-#[cfg(any(test, target_arch = "wasm32"))]
 mod diagnostics;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod inline;
 #[cfg(all(feature = "do-e2e", any(test, target_arch = "wasm32")))]
 pub(super) mod lease_scale;
 mod protocol;
@@ -34,6 +34,8 @@ mod profiles;
 #[cfg(target_arch = "wasm32")]
 mod storage;
 
+#[cfg(target_arch = "wasm32")]
+pub(in crate::external_object) use inline::load_inline_visible_receipt;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use inline::{InlineWrite, PreparedInlineWrite};
 

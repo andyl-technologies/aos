@@ -95,7 +95,7 @@ impl Provider for Managed<'_> {
         }))
     }
 
-    async fn record_applied(&self) -> Result<()> {
+    async fn record_applied(&self, _applied: &super::journal::InlineEffect) -> Result<()> {
         Ok(())
     }
 }

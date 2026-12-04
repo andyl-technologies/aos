@@ -25,12 +25,16 @@ use aos_hub_db::storage_work::StorageCredentialSelector;
 use aos_hub_service::s3surface::S3Surface;
 use worker::{Env, Method, Request, RequestInit, RequestRedirect, Storage};
 
-use super::{checksum_header, classify_put, observe_head, write_condition, Response};
-use crate::direct_guard::inline::journal::{Observed, Written};
+use super::{
+    checksum_header, classify_put, inline_visible_receipt_key, load_inline_visible_receipt,
+    observe_head, write_condition, InlineVisibleReceipt, Response,
+};
+use crate::direct_guard::inline::journal::{InlineEffect, InlineState, Observed, Written};
 use crate::direct_upload::provider_capacity::{policy, Class, Permit};
 use crate::external_object::config::{configured, Config as ObjectConfig};
+use crate::external_object::protocol::digest;
 use crate::external_object::request_capacity::raw;
-use crate::external_object::state::{Head, VisibleKind};
+use crate::external_object::state::{Head, VisibleKind, VisibleReceipt};
 use crate::external_object::storage::{load_head, HEAD};
 
 use super::super::config::{self, Domain};
@@ -314,28 +318,83 @@ impl InlineWrite<'_> {
         .await
     }
 
-    /// Advances the guard record past every staged receipt of this key.
+    /// Advances the guard record and retains a positive inline closure receipt.
     ///
-    /// The destination now holds an object no staged receipt describes, so
-    /// the record gets a fresh incarnation and no current visible receipt. A
-    /// staged final of an older incarnation can then never be confirmed, and
-    /// a later staged baseline observes the actual object.
+    /// The destination now holds the provider-acknowledged inline object, so
+    /// the record gets a fresh incarnation and an immutable
+    /// [`InlineVisibleReceipt`] pointed to by `head.visible_receipt`. A staged
+    /// final of an older incarnation can never be confirmed, and protected
+    /// inspection (`absence.rs` / `closure.rs`) can positively verify and read
+    /// the inline-written object on versionless buckets.
+    ///
+    /// Idempotent across crashes between `record_applied` and `settle`.
     ///
     /// # Errors
-    /// Returns an error for an absent or exhausted guard record or a storage
-    /// failure.
-    pub(crate) async fn record_applied(&self) -> Result<()> {
+    /// Returns an error for a non-applied effect, an absent or exhausted guard
+    /// record, a conflicting prior receipt, or a storage failure.
+    pub(crate) async fn record_applied(&self, applied: &InlineEffect) -> Result<()> {
+        let InlineState::Applied { final_etag, .. } = &applied.state else {
+            anyhow::bail!("external inline applied state absent");
+        };
         let mut head = load_head(self.storage)
             .await?
             .ok_or_else(|| anyhow::anyhow!("external inline guard record absent"))?;
+
+        if let Some(existing) = head.visible_receipt.as_ref() {
+            if existing.kind == VisibleKind::InlineDirect
+                && existing.operation_id == applied.operation_id
+            {
+                let receipt = load_inline_visible_receipt(self.storage, &applied.operation_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("external inline visible receipt absent"))?;
+                receipt.validate(&head, existing)?;
+                ensure!(
+                    receipt.context_digest == applied.intent_digest
+                        && receipt.sha256 == self.admission.intent.expected_sha256
+                        && receipt.byte_size == self.admission.intent.byte_size
+                        && receipt.etag == *final_etag,
+                    "external inline visible receipt differs"
+                );
+                return Ok(());
+            }
+        }
+
         let next = head
             .incarnation
             .get()
             .checked_add(1)
             .filter(|next| *next <= MAX_INCARNATION)
             .ok_or_else(|| anyhow::anyhow!("external inline incarnation exhausted"))?;
-        head.incarnation = WireInteger::new(next);
-        head.visible_receipt = None;
+        let incarnation = WireInteger::new(next);
+        let receipt = InlineVisibleReceipt {
+            version: 1,
+            operation_id: applied.operation_id.clone(),
+            scope: head.scope.clone(),
+            context_digest: applied.intent_digest.clone(),
+            incarnation,
+            sha256: self.admission.intent.expected_sha256.clone(),
+            byte_size: self.admission.intent.byte_size,
+            etag: final_etag.clone(),
+        };
+        let visible = VisibleReceipt {
+            kind: VisibleKind::InlineDirect,
+            operation_id: receipt.operation_id.clone(),
+            receipt_digest: digest(&receipt)?,
+            context_digest: receipt.context_digest.clone(),
+            incarnation,
+            stage_configuration: None,
+        };
+        head.incarnation = incarnation;
+        head.stage = None;
+        head.visible_receipt = Some(visible.clone());
+        receipt.validate(&head, &visible)?;
+
+        self.storage
+            .put(
+                &inline_visible_receipt_key(&receipt.operation_id),
+                serde_json::to_string(&receipt)?,
+            )
+            .await?;
         self.storage
             .put(HEAD, serde_json::to_string(&head)?)
             .await?;

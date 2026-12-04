@@ -74,7 +74,7 @@ impl Provider for External<'_> {
         self.0.head().await
     }
 
-    async fn record_applied(&self) -> Result<()> {
-        self.0.record_applied().await
+    async fn record_applied(&self, applied: &super::journal::InlineEffect) -> Result<()> {
+        self.0.record_applied(applied).await
     }
 }

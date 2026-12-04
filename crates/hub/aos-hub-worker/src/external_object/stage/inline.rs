@@ -34,10 +34,17 @@
 
 use anyhow::{ensure, Result};
 use aos_hub_db::direct_upload::*;
+use aos_hub_db::storage_authority::control::StorageAuthorityObjectScope;
+use aos_hub_db::storage_authority::external_object::copy::source::CopySourceClosure;
+use aos_hub_db::storage_authority::lease::LeaseInteger;
+use aos_hub_db::storage_authority::{GuardIncarnation, StorageGuardStamp};
 use aos_hub_service::sigv4::DirectWriteCondition;
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 
 use crate::direct_guard::inline::journal::{Observed, Written};
+use crate::external_object::protocol::digest;
+use crate::external_object::state::{Head, VisibleKind, VisibleReceipt};
 
 #[cfg(target_arch = "wasm32")]
 mod runtime;
@@ -169,4 +176,105 @@ fn version(raw: Option<&str>) -> Result<Option<String>> {
         "external inline provider version invalid"
     );
     Ok(Some(value.to_owned()))
+}
+
+/// Immutable positive closure proof recorded when an inline Direct write applies.
+///
+/// Stored under [`inline_visible_receipt_key`] inside the final key's
+/// `ExternalObjectGuard` Durable Object so protected inspection and copy
+/// sources can positively verify inline-written objects on versionless buckets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::external_object) struct InlineVisibleReceipt {
+    /// Record format version.
+    pub(in crate::external_object) version: u32,
+    /// Stable inline operation identifier (`direct_inline_operation_id`).
+    pub(in crate::external_object) operation_id: String,
+    /// Exact physical key scope guarded by this Durable Object.
+    pub(in crate::external_object) scope: StorageAuthorityObjectScope,
+    /// Digest of the inline effect intent (`InlineEffect::intent_digest`).
+    pub(in crate::external_object) context_digest: String,
+    /// Guard incarnation produced by this applied inline write.
+    pub(in crate::external_object) incarnation: WireInteger,
+    /// Exact declared and provider-verified lowercase hex SHA-256.
+    pub(in crate::external_object) sha256: String,
+    /// Exact declared object byte length.
+    pub(in crate::external_object) byte_size: WireInteger,
+    /// Exact strong quoted provider ETag acknowledged by the PUT/HEAD.
+    pub(in crate::external_object) etag: String,
+}
+
+/// Returns the Durable Object KV storage key for one inline visible receipt.
+pub(in crate::external_object) fn inline_visible_receipt_key(operation_id: &str) -> String {
+    format!("external-object/inline-visible-receipt/v1/{operation_id}")
+}
+
+impl InlineVisibleReceipt {
+    /// Validates that this receipt matches the guard head's current visible pointer.
+    ///
+    /// # Errors
+    /// Returns an error for any version, kind, digest, scope, incarnation, or
+    /// ETag/checksum mismatch.
+    pub(in crate::external_object) fn validate(
+        &self,
+        head: &Head,
+        visible: &VisibleReceipt,
+    ) -> Result<()> {
+        visible.validate(head)?;
+        let normalized_etag = aos_hub_model::delivery_http::strong_if_match_etag(&self.etag)?;
+        ensure!(
+            self.version == 1
+                && visible.kind == VisibleKind::InlineDirect
+                && self.operation_id == visible.operation_id
+                && self.scope == head.scope
+                && self.context_digest == visible.context_digest
+                && self.incarnation == head.incarnation
+                && digest(self)? == visible.receipt_digest
+                && valid_direct_digest(&self.sha256)
+                && valid_direct_etag(&self.etag)
+                && normalized_etag == self.etag
+                && i64::try_from(self.byte_size.get()).is_ok(),
+            "inline publication receipt differs"
+        );
+        Ok(())
+    }
+
+    /// Projects this validated inline receipt into a protected [`CopySourceClosure`].
+    ///
+    /// # Errors
+    /// Returns an error if the receipt fails validation or overflows bounds.
+    pub(in crate::external_object) fn to_closure(
+        &self,
+        head: &Head,
+        visible: &VisibleReceipt,
+    ) -> Result<CopySourceClosure> {
+        self.validate(head, visible)?;
+        let closure = CopySourceClosure {
+            guard_stamp: StorageGuardStamp {
+                physical_authority_id: head.scope.physical_authority_id.clone(),
+                incarnation: GuardIncarnation::parse(head.incarnation.get().to_string())?,
+            },
+            receipt_digest: visible.receipt_digest.clone(),
+            sha256: self.sha256.clone(),
+            bytes: LeaseInteger::new(i64::try_from(self.byte_size.get())?)?,
+            etag: Some(self.etag.clone()),
+        };
+        closure.validate()?;
+        Ok(closure)
+    }
+}
+
+/// Loads one immutable inline visible receipt from Durable Object storage.
+///
+/// # Errors
+/// Returns an error for a storage failure or malformed JSON.
+#[cfg(target_arch = "wasm32")]
+pub(in crate::external_object) async fn load_inline_visible_receipt(
+    storage: &worker::Storage,
+    operation_id: &str,
+) -> Result<Option<InlineVisibleReceipt>> {
+    let raw = storage
+        .get::<String>(&inline_visible_receipt_key(operation_id))
+        .await?;
+    crate::external_object::storage::decode(raw, 16 * 1024)
 }

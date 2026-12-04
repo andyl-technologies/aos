@@ -49,7 +49,7 @@ pub(super) trait Provider {
     /// It runs before the terminal record is retained, so a crash in between
     /// repeats it rather than leaving a terminal record whose provider state
     /// was never advanced.
-    async fn record_applied(&self) -> Result<()>;
+    async fn record_applied(&self, applied: &InlineEffect) -> Result<()>;
 }
 
 /// Publishes one inline pointer to one placement through `provider`.
@@ -114,7 +114,7 @@ pub(super) async fn publish<P: Provider>(
             provider_version,
         }) => {
             let next = expected.applied(final_etag.clone(), provider_version.clone())?;
-            provider.record_applied().await?;
+            provider.record_applied(&next).await?;
             settle(storage, &key, &next).await?;
             applied(env, turn, deployment, final_etag, provider_version)
         }
@@ -157,7 +157,7 @@ async fn resolve<P: Provider>(
         anyhow::bail!(journal::UNKNOWN);
     };
 
-    provider.record_applied().await?;
+    provider.record_applied(&next).await?;
     settle(storage, key, &next).await?;
     applied(env, turn, deployment, final_etag, provider_version)
 }

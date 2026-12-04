@@ -250,3 +250,103 @@ fn replay_accepts_only_the_original_checksum_and_length() {
     }
     assert_eq!(resolve_refused(&pending, &intent, None).unwrap(), None);
 }
+
+#[test]
+fn inline_visible_receipt_projects_closed_copy_source_and_rejects_tampering() {
+    use aos_hub_db::storage_authority::control::StorageAuthorityObjectScope;
+    use aos_hub_db::storage_authority::lease::{
+        EpochLeaseFloor, LeaseClock, LeaseInteger, LeaseTimingProfile,
+    };
+    use aos_hub_db::storage_authority::{
+        CreatePhysicalStorageAuthority, PhysicalStorageAuthorityId,
+    };
+
+    let authority_id =
+        PhysicalStorageAuthorityId::parse("00000000-0000-4000-8000-000000000001").unwrap();
+    let scope = StorageAuthorityObjectScope {
+        guard_namespace_id: "permanent-guard-namespace".into(),
+        physical_authority_id: authority_id.clone(),
+        full_key: "tenant/prefix/registry-a/info/refs".into(),
+    };
+    let authority = CreatePhysicalStorageAuthority {
+        authority_id,
+        guard_namespace_id: "permanent-guard-namespace".into(),
+        physical_resource_evidence_digest: "1".repeat(64),
+        qualification_digest: "2".repeat(64),
+        qualified_managed_prefix: "tenant/prefix".into(),
+    };
+    let profile = LeaseTimingProfile {
+        profile_id: "fixture-reviewed-clock".into(),
+        review_digest: "9".repeat(64),
+        maximum_lifetime: LeaseInteger::new(30).unwrap(),
+        maximum_clock_uncertainty: LeaseInteger::new(2).unwrap(),
+    };
+    let floor = EpochLeaseFloor::initialize_fresh_guard(
+        authority,
+        "exec-1".into(),
+        scope.full_key.clone(),
+        &profile,
+        LeaseClock {
+            observed_at: 100,
+            uncertainty: 1,
+        },
+    )
+    .unwrap();
+
+    let receipt = InlineVisibleReceipt {
+        version: 1,
+        operation_id: "22".repeat(32),
+        scope: scope.clone(),
+        context_digest: "33".repeat(32),
+        incarnation: WireInteger::new(1),
+        sha256: SHA256.into(),
+        byte_size: WireInteger::new(42),
+        etag: "\"0123abcd\"".into(),
+    };
+    let visible = VisibleReceipt {
+        kind: VisibleKind::InlineDirect,
+        operation_id: receipt.operation_id.clone(),
+        receipt_digest: digest(&receipt).unwrap(),
+        context_digest: receipt.context_digest.clone(),
+        incarnation: receipt.incarnation,
+        stage_configuration: None,
+    };
+    let head = Head {
+        version: 1,
+        scope,
+        configuration: "44".repeat(32),
+        floor,
+        pending: None,
+        observation: None,
+        visible_receipt: Some(visible.clone()),
+        receipts: LeaseInteger::new(0).unwrap(),
+        incarnation: WireInteger::new(1),
+        stage: None,
+        copy: None,
+        oci: None,
+        mirror: None,
+    };
+
+    let closure = receipt.to_closure(&head, &visible).unwrap();
+    assert_eq!(closure.sha256, SHA256);
+    assert_eq!(closure.bytes.get(), 42);
+    assert_eq!(closure.etag.as_deref(), Some("\"0123abcd\""));
+    assert_eq!(closure.guard_stamp.incarnation.as_str(), "1");
+    assert_eq!(closure.receipt_digest, visible.receipt_digest);
+
+    let mut wrong_incarnation = head.clone();
+    wrong_incarnation.incarnation = WireInteger::new(2);
+    assert!(receipt.to_closure(&wrong_incarnation, &visible).is_err());
+
+    let mut tampered = receipt.clone();
+    tampered.byte_size = WireInteger::new(43);
+    assert!(tampered.to_closure(&head, &visible).is_err());
+
+    let mut weak_etag = receipt;
+    weak_etag.etag = "W/\"0123abcd\"".into();
+    let weak_visible = VisibleReceipt {
+        receipt_digest: digest(&weak_etag).unwrap(),
+        ..visible
+    };
+    assert!(weak_etag.to_closure(&head, &weak_visible).is_err());
+}

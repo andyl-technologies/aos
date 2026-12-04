@@ -69,6 +69,13 @@ pub(in crate::external_object) async fn current(
                 etag: None,
             }
         }
+        VisibleKind::InlineDirect => {
+            let receipt =
+                super::super::stage::load_inline_visible_receipt(storage, &visible.operation_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("protected inline receipt absent"))?;
+            receipt.to_closure(head, visible)?
+        }
         VisibleKind::DestinationClose => {
             super::super::stage::closed_copy_source(env, storage, head, object).await?
         }
