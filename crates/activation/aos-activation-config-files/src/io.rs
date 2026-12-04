@@ -1,12 +1,11 @@
 //! Publishes synchronized files and shares the service ownership lock.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Read as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
+use rustix::fs::{Mode, OFlags, openat};
 use sha2::{Digest as _, Sha256};
 
 pub(crate) fn digest(contents: &[u8]) -> String {
@@ -112,28 +111,6 @@ pub(crate) fn write(
     }
     aos_fs::write_atomic(path, contents, options)
         .with_context(|| format!("atomically writing configuration file {}", path.display()))
-}
-
-pub(crate) fn lock(directory: &Path) -> Result<File> {
-    if let Some(parent) = directory.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(directory.is_dir(), "configuration state is not a directory");
-        }
-        Err(error) => return Err(error).context("creating configuration state directory"),
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(directory.join(".lock"))?;
-    flock(&file, FlockOperation::LockExclusive)?;
-    Ok(file)
 }
 
 #[cfg(test)]

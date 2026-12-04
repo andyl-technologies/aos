@@ -164,20 +164,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "aos-activation-bpf-lsm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aos-activation",
- "aos-core",
- "rustix",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "aos-activation-bpf-network"
+name = "aos-activation-bpf"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -194,6 +181,7 @@ name = "aos-activation-config-files"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-activation",
  "aos-fs",
  "rustix",
  "serde",
@@ -294,6 +282,7 @@ name = "aos-activation-sysctl"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-activation",
  "aos-core",
  "rustix",
  "serde",

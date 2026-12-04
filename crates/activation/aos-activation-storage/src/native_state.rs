@@ -1,16 +1,17 @@
 //! Durable native storage claims keyed by logical effect identity.
 
-use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
+use aos_activation::provider::{LockMode, StateDirLock};
 use aos_core::Sha256Digest;
 use serde::{Serialize, de::DeserializeOwned};
 
 /// Holds an exclusive storage-domain mutation lock.
 pub struct Lock {
-    _file: File,
+    _guard: StateDirLock,
 }
 
 impl Lock {
@@ -19,36 +20,8 @@ impl Lock {
     /// # Errors
     /// Returns an error for an unsafe state root or an occupied lock.
     pub fn acquire(root: &Path) -> Result<Self> {
-        ensure!(root.is_absolute(), "state root is not absolute");
-        let mut current = PathBuf::from("/");
-        for component in root.components().skip(1) {
-            ensure!(
-                matches!(component, std::path::Component::Normal(_)),
-                "state path is not normalized"
-            );
-            current.push(component);
-            match fs::symlink_metadata(&current) {
-                Ok(metadata) => ensure!(
-                    metadata.is_dir() && !metadata.file_type().is_symlink(),
-                    "state root crosses a non-directory"
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir(&current)?
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(root.join("mutation.lock"))?;
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
-        Ok(Self { _file: file })
+        let guard = StateDirLock::acquire_with(root, "mutation.lock", LockMode::NonBlocking)?;
+        Ok(Self { _guard: guard })
     }
 }
 

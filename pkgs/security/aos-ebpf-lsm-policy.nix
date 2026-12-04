@@ -31,9 +31,8 @@ in
       role = "public-package";
     };
     pname = "aos-ebpf-lsm-policy";
-    packageName = "aos-activation-bpf-lsm";
     inherit version;
-    packageLabel = "//crates/activation/aos-activation-bpf-lsm:package";
+    packageLabel = "//crates/activation/aos-activation-bpf:lsm_package";
     smokeTest = lib.qualification.providerExecutableProbe {
       name = "aos-ebpf-lsm-provider";
       entryPoint = "bin/aos-ebpf-lsm-provider";

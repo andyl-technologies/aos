@@ -18,6 +18,18 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// GPT partition label marking an in-progress one-time storage provisioning transaction.
+pub const PENDING_LABEL: &str = "aos-provisioning-pending-v1";
+
+/// GPT partition label marking storage provisioned from authenticated operator input.
+pub const OPERATOR_LABEL: &str = "aos-provenance-operator-v1";
+
+/// GPT partition label marking storage provisioned from image fallback defaults.
+pub const FALLBACK_LABEL: &str = "aos-provenance-fallback-v1";
+
+/// All GPT partition labels that mark durable AOS provisioning state.
+pub const PROVENANCE_LABELS: [&str; 3] = [PENDING_LABEL, OPERATOR_LABEL, FALLBACK_LABEL];
+
 /// Carries the fixed-point storage policy into one runtime provisioning transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

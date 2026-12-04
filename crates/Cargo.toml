@@ -3,8 +3,7 @@ resolver = "2"
 exclude = ["accache"]
 members = [
     "activation/aos-activation",
-    "activation/aos-activation-bpf-lsm",
-    "activation/aos-activation-bpf-network",
+    "activation/aos-activation-bpf",
     "activation/aos-activation-config-files",
     "activation/aos-activation-crucible",
     "activation/aos-activation-filesystem",

@@ -11,19 +11,20 @@
 //!
 //! - [`config`] describes the JSON configuration that maps key ids to files.
 //! - [`keys`] loads private keys and derives their public identities.
-//! - [`exchange`] frames requests and responses on standard input and output.
 //! - [`sign`] authorizes a request and selects the signature mechanism.
 //! - [`image`] performs Authenticode, kernel-module, and PCR-policy transforms.
 //! - [`envelope`] signs operator approvals as release-evidence envelopes.
 //!
-//! The configuration path comes from `--config` or the
-//! `AOS_RELEASE_SIGNER_CONFIG` environment variable. A successful
-//! `sign-exchange-v1` writes nothing to standard error, because the
+//! Binary request/response framing lives in
+//! [`aos_release_format::signing::exchange`]. The configuration path comes from
+//! `--config` or the `AOS_RELEASE_SIGNER_CONFIG` environment variable. A
+//! successful `sign-exchange-v1` writes nothing to standard error, because the
 //! coordinator treats any diagnostic as a failed operation.
+
+#![forbid(unsafe_code)]
 
 mod config;
 mod envelope;
-mod exchange;
 mod image;
 mod keys;
 mod sign;
@@ -35,6 +36,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use aos_release_format::canonical;
+use aos_release_format::signing::exchange;
 use clap::{Parser, Subcommand};
 
 use crate::config::SignerConfigV1;

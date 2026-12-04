@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+aos-activation.workspace = true
 aos-fs.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true

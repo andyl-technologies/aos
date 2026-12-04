@@ -11,14 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_boot_media::device::{self, INSTALLED_PARTITION_LABELS};
-use aos_storage_layout::{CanonicalPartitionTarget, CanonicalProvisioningPlan};
-
-/// GPT labels that mark durable AOS provisioning state.
-pub(crate) const PROVENANCE_LABELS: [&str; 3] = [
-    "aos-provisioning-pending-v1",
-    "aos-provenance-operator-v1",
-    "aos-provenance-fallback-v1",
-];
+use aos_storage_layout::{CanonicalPartitionTarget, CanonicalProvisioningPlan, PROVENANCE_LABELS};
 
 /// Reports whether a GPT partition label belongs to an AOS installation or
 /// provisioning provenance record.

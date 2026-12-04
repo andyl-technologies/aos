@@ -14,8 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use aos_activation::activation::Action;
+use aos_activation::provider::{
+    NativeProvider, ProviderInvocation, StateDirLock, validate_purpose_action,
+};
 use aos_core::Sha256Digest;
-use rustix::fs::{FlockOperation, OFlags, flock};
+use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -31,13 +35,7 @@ struct TunableRequest {
     values: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
-struct Invocation {
-    id: String,
-    revision: String,
-    action: String,
-    input: TunableRequest,
-}
+type Invocation = ProviderInvocation<TunableRequest>;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -82,23 +80,12 @@ impl KernelTunableProvider {
             "invalid effect identity"
         );
         ensure!(
-            matches!(invocation.action.as_str(), "apply" | "remove"),
-            "invalid action"
-        );
-        ensure!(
             !invocation.revision.is_empty() && invocation.revision.len() <= 128,
             "invalid revision"
         );
-        ensure!(
-            purpose == "observe" || purpose == invocation.action,
-            "action differs from argv"
-        );
-        ensure!(
-            matches!(purpose, "apply" | "remove" | "observe"),
-            "unsupported operation {purpose:?}"
-        );
+        validate_purpose_action(purpose, invocation.action)?;
 
-        let _lock = self.lock_state_root()?;
+        let _lock = StateDirLock::acquire_exclusive(&self.state_root)?;
 
         let response = match purpose {
             "apply" => {
@@ -116,7 +103,7 @@ impl KernelTunableProvider {
             }
             "observe" => {
                 let marker = self.read_marker(&invocation.id)?;
-                if invocation.action == "remove" {
+                if invocation.action == Action::Remove {
                     json!({"status": if marker.is_none() { "absent" } else { "retry-safe" }})
                 } else if self
                     .conflicting_owner_key(&invocation.id, &invocation.input)?
@@ -146,29 +133,6 @@ impl KernelTunableProvider {
         };
 
         serde_json::to_vec(&response).context("encoding native handler response")
-    }
-
-    fn lock_state_root(&self) -> Result<File> {
-        fs::create_dir_all(&self.state_root)?;
-        ensure!(
-            !fs::symlink_metadata(&self.state_root)?
-                .file_type()
-                .is_symlink(),
-            "kernel-tunable state root is a symlink"
-        );
-        fs::set_permissions(&self.state_root, fs::Permissions::from_mode(0o700))?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(self.state_root.join(".lock"))
-            .context("opening kernel-tunable state lock")?;
-        flock(&file, FlockOperation::LockExclusive)
-            .context("locking kernel-tunable state directory")?;
-        Ok(file)
     }
 
     fn observed_values(&self, desired: &TunableRequest) -> Result<BTreeMap<String, String>> {
@@ -359,6 +323,12 @@ impl KernelTunableProvider {
             let _ = fs::remove_file(&temporary);
         }
         result
+    }
+}
+
+impl NativeProvider for KernelTunableProvider {
+    fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
+        Self::handle(self, purpose, input)
     }
 }
 

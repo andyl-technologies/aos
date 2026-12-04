@@ -21,7 +21,7 @@ use ed25519_dalek::Signer as _;
 use ssh_key::{HashAlg, LineEnding};
 
 use crate::config::SignerConfigV1;
-use crate::exchange::ExchangeRequest;
+use aos_release_format::signing::exchange::ExchangeRequest;
 use crate::image;
 use crate::keys::LoadedKey;
 

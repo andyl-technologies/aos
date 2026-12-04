@@ -8,7 +8,7 @@ license.workspace = true
 aos-core.workspace = true
 anyhow.workspace = true
 aos-activation.workspace = true
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -33,7 +33,7 @@ pub(super) fn seed_text(input: &ResourceGroup) -> Result<String> {
 /// # Errors
 /// Returns an error for malformed inputs, duplicate names, unsafe output paths,
 /// or failure to write the exact shared seed definitions.
-pub(crate) fn render_resource_groups(bytes: &[u8], output: &Path) -> Result<()> {
+pub fn render_resource_groups(bytes: &[u8], output: &Path) -> Result<()> {
     let inputs: Vec<ResourceGroup> = serde_json::from_slice(bytes)?;
     let mut names = BTreeSet::new();
     let mut definitions = Vec::new();

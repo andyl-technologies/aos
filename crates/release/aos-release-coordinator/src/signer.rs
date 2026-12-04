@@ -45,13 +45,14 @@ const SIGNER_EXCHANGE_OPERATION: &str = "sign-exchange-v1";
 /// Batch detached Ed25519 operation used for signing many narinfos in one call.
 const SIGNER_BATCH_OPERATION: &str = "sign-ed25519-batch";
 
-const MAX_SIGNER_RESPONSE_BYTES: u64 = 1024 * 1024;
+use aos_release_format::signing::exchange::{
+    BATCH_REQUEST_DOMAIN as SIGNER_BATCH_REQUEST_DOMAIN,
+    BATCH_RESPONSE_DOMAIN as SIGNER_BATCH_RESPONSE_DOMAIN,
+    MAX_BATCH_ITEMS as MAX_SIGNER_BATCH_ITEMS, MAX_RESPONSE_BYTES as MAX_SIGNER_RESPONSE_BYTES,
+    REQUEST_DOMAIN as SIGNER_EXCHANGE_DOMAIN, RESPONSE_DOMAIN as SIGNER_RESPONSE_DOMAIN,
+};
+
 const MAX_SIGNER_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
-const MAX_SIGNER_BATCH_ITEMS: u64 = 65_536;
-const SIGNER_EXCHANGE_DOMAIN: &[u8] = b"aos.release.signer-exchange/v1\0";
-const SIGNER_RESPONSE_DOMAIN: &[u8] = b"aos.release.signer-exchange-response/v1\0";
-const SIGNER_BATCH_REQUEST_DOMAIN: &[u8] = b"aos.release.signer-batch-exchange/v1\0";
-const SIGNER_BATCH_RESPONSE_DOMAIN: &[u8] = b"aos.release.signer-batch-exchange-response/v1\0";
 
 /// The signer executable the coordinator spawns and the configuration it
 /// hands to that executable.

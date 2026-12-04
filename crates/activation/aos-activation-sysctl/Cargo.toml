@@ -5,6 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+aos-activation.workspace = true
 aos-core.workspace = true
 anyhow.workspace = true
 rustix = { workspace = true, features = ["fs"] }

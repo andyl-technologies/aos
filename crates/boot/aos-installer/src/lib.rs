@@ -345,13 +345,13 @@ mod tests {
     use anyhow::Result;
     use aos_boot_media::device::INSTALLED_PARTITION_LABELS;
 
-    use super::{disk_is_untouched, drain_bounded_stderr, target};
+    use super::{disk_is_untouched, drain_bounded_stderr};
 
     #[test]
     fn untouched_disk_check_rejects_installed_and_provenance_labels() -> Result<()> {
         for label in INSTALLED_PARTITION_LABELS
             .iter()
-            .chain(target::PROVENANCE_LABELS.iter())
+            .chain(aos_storage_layout::PROVENANCE_LABELS.iter())
         {
             let disk = tempfile::tempdir()?;
             let part = disk.path().join("nvme0n1p1");

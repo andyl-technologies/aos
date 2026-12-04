@@ -10,19 +10,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::{
+    LockMode, NativeProvider, StateDirLock, run_command_bounded, validate_purpose_action,
+};
 use aos_core::Sha256Digest;
 use rustix::fs::OFlags;
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -129,18 +129,7 @@ impl NetworkRulesetProvider {
     #[allow(clippy::disallowed_methods)]
     pub fn handle(&self, purpose: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let invocation: Invocation = serde_json::from_slice(bytes)?;
-        ensure!(
-            matches!(purpose, "apply" | "remove" | "observe"),
-            "unsupported handler action"
-        );
-        ensure!(
-            purpose == "observe"
-                || matches!(
-                    (purpose, invocation.action),
-                    ("apply", Action::Apply) | ("remove", Action::Remove)
-                ),
-            "action differs from invocation"
-        );
+        validate_purpose_action(purpose, invocation.action)?;
         let identity = &invocation.effect.identity;
         ensure!(
             identity.len() >= 3
@@ -151,23 +140,8 @@ impl NetworkRulesetProvider {
         let request: RulesetRequest = serde_json::from_value(invocation.input.clone())?;
         validate_request(&request)?;
 
-        fs::create_dir_all(&self.state_root)?;
-        ensure!(
-            !fs::symlink_metadata(&self.state_root)?
-                .file_type()
-                .is_symlink(),
-            "state root is a symlink"
-        );
-        fs::set_permissions(&self.state_root, fs::Permissions::from_mode(0o700))?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(self.state_root.join("lock"))?;
-        lock.try_lock().context("locking the host ruleset")?;
+        let _lock = StateDirLock::acquire_with(&self.state_root, "lock", LockMode::NonBlocking)
+            .context("locking the host ruleset")?;
 
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(invocation.effect.timeout_ms))
@@ -318,76 +292,22 @@ impl NetworkRulesetProvider {
         stdin_bytes: Option<Vec<u8>>,
         deadline: Instant,
     ) -> Result<Output> {
-        ensure!(
-            Instant::now() < deadline,
-            "nftables command deadline expired"
-        );
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .context("nftables command deadline expired")?;
+        let timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        ensure!(timeout_ms > 0, "nftables command deadline expired");
+
         let mut command = Command::new(&self.nft);
-        command
-            .args(args)
-            .env_clear()
-            .process_group(0)
-            .stdin(if stdin_bytes.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().context("starting nftables executable")?;
-
-        let stdin_writer = if let Some(bytes) = stdin_bytes {
-            let mut stdin = child.stdin.take().context("nftables omitted stdin")?;
-            Some(thread::spawn(move || -> Result<()> {
-                stdin.write_all(&bytes)?;
-                Ok(())
-            }))
-        } else {
-            None
-        };
-        let stdout = child.stdout.take().context("nftables omitted stdout")?;
-        let stderr = child.stderr.take().context("nftables omitted stderr")?;
-        let stdout_reader =
-            thread::spawn(move || read_bounded(stdout, MAX_OBSERVATION_BYTES as u64, "stdout"));
-        let stderr_reader = thread::spawn(move || read_bounded(stderr, MAX_STDERR_BYTES, "stderr"));
-
-        let status = loop {
-            if let Some(status) = child.try_wait().context("waiting for nftables")? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                if let Some(pgid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
-                    let _ = kill_process_group(pgid, Signal::KILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(writer) = stdin_writer {
-                    let _ = writer.join();
-                }
-                let _ = join_reader(stdout_reader, "stdout");
-                let _ = join_reader(stderr_reader, "stderr");
-                bail!("nftables command deadline expired");
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-
-        let write_result = stdin_writer
-            .map(|writer| {
-                writer
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("nftables stdin writer panicked"))?
-            })
-            .transpose();
-        let stdout = join_reader(stdout_reader, "stdout")?;
-        let stderr = join_reader(stderr_reader, "stderr")?;
-        if status.success() {
-            write_result.context("writing nftables ruleset")?;
-        }
-        Ok(Output {
-            status,
-            stdout,
-            stderr,
-        })
+        command.args(args);
+        run_command_bounded(
+            command,
+            stdin_bytes.as_deref(),
+            timeout_ms,
+            MAX_OBSERVATION_BYTES as u64,
+            MAX_STDERR_BYTES,
+        )
+        .context("running nftables executable")
     }
 
     fn read_marker(&self) -> Result<Option<StateMarker>> {
@@ -430,6 +350,12 @@ impl NetworkRulesetProvider {
     }
 }
 
+impl NativeProvider for NetworkRulesetProvider {
+    fn handle(&self, purpose: &str, input: &[u8]) -> Result<Vec<u8>> {
+        Self::handle(self, purpose, input)
+    }
+}
+
 fn create_temporary(root: &Path, prefix: &str) -> Result<(PathBuf, File)> {
     for _ in 0..1024 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -447,23 +373,6 @@ fn create_temporary(root: &Path, prefix: &str) -> Result<(PathBuf, File)> {
         }
     }
     bail!("ruleset receipt temporary names exhausted")
-}
-
-fn read_bounded(reader: impl std::io::Read, max_bytes: u64, stream: &str) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max_bytes,
-        "nftables {stream} exceeds its bound"
-    );
-    Ok(bytes)
-}
-
-fn join_reader(reader: thread::JoinHandle<Result<Vec<u8>>>, stream: &str) -> Result<Vec<u8>> {
-    reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("nftables {stream} reader panicked"))?
-        .with_context(|| format!("reading nftables {stream}"))
 }
 
 // Receipts bind mutations to the current or explicitly retained previous
