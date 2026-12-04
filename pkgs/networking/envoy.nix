@@ -1078,85 +1078,28 @@
     '';
 in
   mkBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "envoy";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Envoy accepts the complete offline configuration.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An Envoy bootstrap configuration with empty static listener and cluster sets.";
+        operation = "Validate the bootstrap configuration without starting the proxy.";
+        expected = "Envoy accepts the complete offline configuration.";
+        argv = ["@out@/bin/envoy" "--mode" "validate" "--config-path" "envoy.yaml"];
+        files = {
           "envoy.yaml" = "static_resources:\n  listeners: []\n  clusters: []\n";
         };
-        "input" = "An Envoy bootstrap configuration with empty static listener and cluster sets.";
-        "operation" = "Validate the bootstrap configuration without starting the proxy.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/envoy"
-              "--mode"
-              "validate"
-              "--config-path"
-              "envoy.yaml"
-            ];
-            "exit_code" = 0;
-            "timeout_seconds" = 120;
-          }
-        ];
+        timeoutSeconds = 120;
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Envoy rejects the unknown field with status 1.";
-        "files" = {
+      badInput = {
+        input = "An Envoy bootstrap with an unknown top-level field.";
+        operation = "Validate the malformed bootstrap configuration.";
+        expected = "Envoy rejects the unknown field with status 1.";
+        argv = ["@out@/bin/envoy" "--mode" "validate" "--config-path" "invalid.yaml"];
+        files = {
           "invalid.yaml" = "aos_unknown_field: 42\n";
         };
-        "input" = "An Envoy bootstrap with an unknown top-level field.";
-        "operation" = "Validate the malformed bootstrap configuration.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/envoy"
-              "--mode"
-              "validate"
-              "--config-path"
-              "invalid.yaml"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "timeout_seconds" = 120;
-          }
-        ];
+        timeoutSeconds = 120;
       };
     };
 
@@ -1957,7 +1900,10 @@ in
         (evalConfig {
           enable = true;
           admin.accessLog = "stderr";
-        }).config.aos.envoy
+        })
+        .config
+        .aos
+        .envoy
         true);
       validSds = evalConfig {
         enable = true;

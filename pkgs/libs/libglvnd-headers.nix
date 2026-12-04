@@ -1,31 +1,13 @@
 ##! Khronos GL, EGL and GLES headers distributed by libglvnd
 {
+  lib,
   mkDerivation,
   fetchurl,
 }: let
   version = "1.7.0";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinAnyCpuPublic;
     pname = "libglvnd-headers";
     inherit version;
 

@@ -16,64 +16,36 @@
   version = "4.11.0";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "findutils";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Find emits only the matching file name.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A directory containing one matching and one nonmatching file.";
+        operation = "Select regular files with the .txt suffix and print only their base name.";
+        expected = "Find emits only the matching file name.";
+        argv = [
+          "@out@/bin/find"
+          "@work@/primary/tree"
+          "-type"
+          "f"
+          "-name"
+          "*.txt"
+          "-printf"
+          "%f\\n"
+        ];
+        files = {
           "tree/answer.txt" = "42\n";
           "tree/ignored.log" = "no\n";
         };
-        "input" = "A directory containing one matching and one nonmatching file.";
-        "operation" = "Select regular files with the .txt suffix and print only their base name.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/find"
-              "@work@/primary/tree"
-              "-type"
-              "f"
-              "-name"
-              "*.txt"
-              "-printf"
-              "%f\\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "answer.txt\n";
-            };
-          }
-        ];
+        stdout = "answer.txt\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Find rejects the missing traversal root with status 1.";
-        "files" = {};
-        "input" = "A directory path that does not exist.";
-        "operation" = "Traverse the missing path.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/find"
-              "@work@/bad-input/missing"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A directory path that does not exist.";
+        operation = "Traverse the missing path.";
+        expected = "Find rejects the missing traversal root with status 1.";
+        argv = ["@out@/bin/find" "@work@/bad-input/missing"];
+        stdout = "";
       };
     };
 

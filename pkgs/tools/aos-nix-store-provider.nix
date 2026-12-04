@@ -12,23 +12,7 @@
   version = "0.1.0";
 in
   mkAosBazelPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "aos-nix-store-provider";
     packageName = "aos-activation-nix-store";
     inherit version;

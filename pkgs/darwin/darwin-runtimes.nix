@@ -1,5 +1,6 @@
 ##! Darwin C, C++, unwind, and compiler runtime libraries from LLVM sources.
 {
+  lib,
   mkDerivation,
   fetchurl,
   cmake,
@@ -10,12 +11,7 @@
   version = "22.1.0";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.darwinPublic;
     pname = "darwin-runtimes";
     inherit version;
 

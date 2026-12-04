@@ -9,52 +9,22 @@
   version = "2.25";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "which";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Which returns the same executable path exactly.";
-        "files" = {};
-        "input" = "The absolute path of the packaged which executable.";
-        "operation" = "Resolve the already-absolute executable name.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/which"
-              "@out@/bin/which"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "The absolute path of the packaged which executable.";
+        operation = "Resolve the already-absolute executable name.";
+        expected = "Which returns the same executable path exactly.";
+        argv = ["@out@/bin/which" "@out@/bin/which"];
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Which reports the failed lookup with status 1.";
-        "files" = {};
-        "input" = "A command name absent from the qualification profile.";
-        "operation" = "Search for the nonexistent command.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/which"
-              "qualification-command-does-not-exist"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A command name absent from the qualification profile.";
+        operation = "Search for the nonexistent command.";
+        expected = "Which reports the failed lookup with status 1.";
+        argv = ["@out@/bin/which" "qualification-command-does-not-exist"];
+        stdout = "";
       };
     };
 

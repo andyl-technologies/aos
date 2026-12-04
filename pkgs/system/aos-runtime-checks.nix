@@ -1,12 +1,10 @@
 ##! Native interface for package-owned runtime test specifications.
-{mkDerivation}:
+{
+  lib,
+  mkDerivation,
+}:
 mkDerivation {
-  platformSupport = {
-    build = [{os = ["linux" "darwin"];}];
-    host = [{os = ["linux" "darwin"];}];
-    target = [];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxAndDarwinPortablePublic;
   pname = "aos-runtime-checks";
   version = "1";
   module = ./_aos-runtime-checks;

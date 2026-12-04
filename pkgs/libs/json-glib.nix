@@ -20,53 +20,27 @@
   glib = callPackage ./_image-glib.nix {};
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "json-glib";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "JSON-GLib accepts the complete document.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A JSON object mapping answer to the number 42.";
+        operation = "Parse and validate the document through json-glib-validate.";
+        expected = "JSON-GLib accepts the complete document.";
+        argv = ["@out@/bin/json-glib-validate" "answer.json"];
+        files = {
           "answer.json" = "{\"answer\":42}\n";
         };
-        "input" = "A JSON object mapping answer to the number 42.";
-        "operation" = "Parse and validate the document through json-glib-validate.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/json-glib-validate"
-              "answer.json"
-            ];
-            "exit_code" = 0;
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stdout = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "JSON-GLib rejects the syntax with status 1.";
-        "files" = {
+      badInput = {
+        input = "A JSON object with an unquoted member name and no closing brace.";
+        operation = "Parse and validate the malformed document through json-glib-validate.";
+        expected = "JSON-GLib rejects the syntax with status 1.";
+        argv = ["@out@/bin/json-glib-validate" "invalid.json"];
+        files = {
           "invalid.json" = "{answer:42\n";
         };
-        "input" = "A JSON object with an unquoted member name and no closing brace.";
-        "operation" = "Parse and validate the malformed document through json-glib-validate.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/json-glib-validate"
-              "invalid.json"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

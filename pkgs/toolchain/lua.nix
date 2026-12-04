@@ -12,54 +12,22 @@
   abiVersion = "5.5";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "lua";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Lua prints the exact integer result 42.";
-        "files" = {};
-        "input" = "A Lua expression that adds 19 and 23.";
-        "operation" = "Evaluate the expression with the packaged Lua interpreter.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/lua"
-              "-e"
-              "print(19 + 23)"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "42\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A Lua expression that adds 19 and 23.";
+        operation = "Evaluate the expression with the packaged Lua interpreter.";
+        expected = "Lua prints the exact integer result 42.";
+        argv = ["@out@/bin/lua" "-e" "print(19 + 23)"];
+        stdout = "42\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Lua exits with its syntax-error status.";
-        "files" = {};
-        "input" = "A Lua function declaration with an unclosed parameter list.";
-        "operation" = "Parse the malformed expression with the packaged interpreter.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/lua"
-              "-e"
-              "function broken("
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
+      badInput = {
+        input = "A Lua function declaration with an unclosed parameter list.";
+        operation = "Parse the malformed expression with the packaged interpreter.";
+        expected = "Lua exits with its syntax-error status.";
+        argv = ["@out@/bin/lua" "-e" "function broken("];
       };
     };
 

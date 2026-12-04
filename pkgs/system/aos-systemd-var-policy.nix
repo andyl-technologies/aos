@@ -14,73 +14,24 @@
   util-linux,
 }:
 mkDerivation {
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-    ];
-    target = [];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxPublic;
   pname = "aos-systemd-var-policy";
   module = ./_aos-systemd-var-policy;
   moduleDeps = [service-management aos-boot-storage];
-  smokeTest = lib.qualification.commandProbe {
-    "primary" = {
-      "artifacts" = [];
-      "expected" = "Bash accepts the installed migration program's syntax.";
-      "files" = {};
-      "input" = "The installed TPM policy migration script.";
-      "operation" = "Parse the complete script with its packaged Bash interpreter.";
-      "steps" = [
-        {
-          "argv" = [
-            "@python@"
-            "-c"
-            "import subprocess\nresult = subprocess.run([\"@bash@\", \"-n\", \"@out@/bin/aos-var-policy-migrate\"], capture_output=True)\nassert result.returncode == 0, result.stderr\nprint(\"aos-var-policy-migrate operation passed\")\n"
-          ];
-          "exit_code" = 0;
-          "stderr" = {
-            "exact" = "";
-          };
-          "stdout" = {
-            "exact" = "aos-var-policy-migrate operation passed\n";
-          };
-        }
-      ];
+  smokeTest = lib.qualification.pythonScriptProbe {
+    primary = {
+      input = "The installed TPM policy migration script.";
+      operation = "Parse the complete script with its packaged Bash interpreter.";
+      expected = "Bash accepts the installed migration program's syntax.";
+      script = "import subprocess\nresult = subprocess.run([\"@bash@\", \"-n\", \"@out@/bin/aos-var-policy-migrate\"], capture_output=True)\nassert result.returncode == 0, result.stderr\nprint(\"aos-var-policy-migrate operation passed\")\n";
+      stdout = "aos-var-policy-migrate operation passed\n";
     };
-    "badInput" = {
-      "artifacts" = [];
-      "expected" = "The script rejects the request with its usage status before touching a TPM.";
-      "files" = {};
-      "input" = "A migration invocation without the five required arguments.";
-      "operation" = "Validate the incomplete request.";
-      "steps" = [
-        {
-          "argv" = [
-            "@python@"
-            "-c"
-            "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-var-policy-migrate\"], capture_output=True, text=True)\nassert result.returncode == 2 and \"usage:\" in result.stderr, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-var-policy-migrate rejected invalid input\\n\")\nraise SystemExit(7)\n"
-          ];
-          "exit_code" = 7;
-          "observes_rejection" = true;
-          "stderr" = {
-            "exact" = "aos-var-policy-migrate rejected invalid input\n";
-          };
-          "stdout" = {
-            "exact" = "";
-          };
-        }
-      ];
+    badInput = {
+      input = "A migration invocation without the five required arguments.";
+      operation = "Validate the incomplete request.";
+      expected = "The script rejects the request with its usage status before touching a TPM.";
+      script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/aos-var-policy-migrate\"], capture_output=True, text=True)\nassert result.returncode == 2 and \"usage:\" in result.stderr, (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"aos-var-policy-migrate rejected invalid input\\n\")\nraise SystemExit(7)\n";
+      stderr = "aos-var-policy-migrate rejected invalid input\n";
     };
   };
 

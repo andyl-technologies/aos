@@ -11,100 +11,56 @@
   version = "1.49.3";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "help2man";
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.pythonScriptProbe {
       primary = {
         input = "The installed help2man command as a documented executable.";
         operation = "Generate a manual page from its help and version output.";
         expected = "The page contains a help2man title and NAME section.";
-        files = {};
-        artifacts = [];
-        steps = [
-          {
-            argv = [
-              "@python@"
-              "-c"
-              ''
-                import os
-                import subprocess
+        script = ''
+          import os
+          import subprocess
 
-                environment = os.environ.copy()
-                environment["LC_ALL"] = "C"
-                executable = "@out@/bin/help2man"
-                result = subprocess.run(
-                    [executable, "--no-info", executable],
-                    capture_output=True,
-                    text=True,
-                    env=environment,
-                )
-                assert result.returncode == 0, result.stderr
-                assert ".TH HELP2MAN" in result.stdout
-                assert ".SH NAME" in result.stdout
-                print("help2man generated manual page")
-              ''
-            ];
-            exit_code = 0;
-            stdout.exact = "help2man generated manual page\n";
-            stderr.exact = "";
-          }
-        ];
+          environment = os.environ.copy()
+          environment["LC_ALL"] = "C"
+          executable = "@out@/bin/help2man"
+          result = subprocess.run(
+              [executable, "--no-info", executable],
+              capture_output=True,
+              text=True,
+              env=environment,
+          )
+          assert result.returncode == 0, result.stderr
+          assert ".TH HELP2MAN" in result.stdout
+          assert ".SH NAME" in result.stdout
+          print("help2man generated manual page")
+        '';
+        stdout = "help2man generated manual page\n";
       };
       badInput = {
         input = "A missing executable.";
         operation = "Request help and version output from that executable.";
         expected = "Help2man rejects the missing executable with status 127.";
-        files = {};
-        artifacts = [];
-        steps = [
-          {
-            argv = [
-              "@python@"
-              "-c"
-              ''
-                import os
-                import subprocess
+        script = ''
+          import os
+          import subprocess
 
-                environment = os.environ.copy()
-                environment["LC_ALL"] = "C"
-                result = subprocess.run(
-                    ["@out@/bin/help2man", "--no-info", "./qualification-missing"],
-                    capture_output=True,
-                    text=True,
-                    env=environment,
-                )
-                assert result.returncode == 127, result.stderr
-                assert "can't get `--help' info" in result.stderr
-                print("help2man rejected missing executable")
-              ''
-            ];
-            exit_code = 0;
-            observes_rejection = true;
-            stdout.exact = "help2man rejected missing executable\n";
-            stderr.exact = "";
-          }
-        ];
+          environment = os.environ.copy()
+          environment["LC_ALL"] = "C"
+          result = subprocess.run(
+              ["@out@/bin/help2man", "--no-info", "./qualification-missing"],
+              capture_output=True,
+              text=True,
+              env=environment,
+          )
+          assert result.returncode == 127, result.stderr
+          assert "can't get `--help' info" in result.stderr
+          print("help2man rejected missing executable")
+        '';
+        exitCode = 0;
+        stdout = "help2man rejected missing executable\n";
+        stderr = "";
       };
     };
     # Keep module compatibility at this release until a broader policy is reviewed.

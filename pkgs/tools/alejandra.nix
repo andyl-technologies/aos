@@ -14,61 +14,34 @@
   };
 in
   mkCargoPackage {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "alejandra";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [
-          {
-            "path" = "expression.nix";
-            "text" = "{\n  a = 1;\n  b = [2 3];\n}\n";
-          }
-        ];
-        "expected" = "Alejandra accepts the expression and writes its canonical layout.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "An unformatted Nix attribute set.";
+        operation = "Format the Nix expression in place.";
+        expected = "Alejandra accepts the expression and writes its canonical layout.";
+        argv = ["@out@/bin/alejandra" "@work@/primary/expression.nix"];
+        files = {
           "expression.nix" = "{a=1;b=[2 3];}\n";
         };
-        "input" = "An unformatted Nix attribute set.";
-        "operation" = "Format the Nix expression in place.";
-        "steps" = [
+        artifacts = [
           {
-            "argv" = [
-              "@out@/bin/alejandra"
-              "@work@/primary/expression.nix"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
+            path = "expression.nix";
+            text = "{\n  a = 1;\n  b = [2 3];\n}\n";
           }
         ];
+        stdout = "";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Alejandra rejects the syntax error.";
-        "files" = {
+      badInput = {
+        input = "A Nix expression with an unterminated list.";
+        operation = "Attempt to format the malformed expression.";
+        expected = "Alejandra rejects the syntax error.";
+        argv = ["@out@/bin/alejandra" "@work@/bad-input/invalid.nix"];
+        files = {
           "invalid.nix" = "{ value = [ 1 2; }\n";
         };
-        "input" = "A Nix expression with an unterminated list.";
-        "operation" = "Attempt to format the malformed expression.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/alejandra"
-              "@work@/bad-input/invalid.nix"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

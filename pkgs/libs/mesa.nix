@@ -73,23 +73,7 @@
 in
   mkDerivation {
     # The enabled DRM, udev and Rusticl driver stack requires GNU/Linux.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
 
     pname = "mesa";
     inherit version;

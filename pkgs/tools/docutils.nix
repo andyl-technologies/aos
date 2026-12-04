@@ -28,54 +28,27 @@
   };
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "docutils";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "Docutils emits a successful document-tree representation.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "A reStructuredText document with a heading and emphasized text.";
+        operation = "Parse and transform the document to Docutils pseudo-XML.";
+        expected = "Docutils emits a successful document-tree representation.";
+        argv = ["@out@/bin/rst2pseudoxml" "document.rst"];
+        files = {
           "document.rst" = "Heading\n=======\n\nA **bold** word.\n";
         };
-        "input" = "A reStructuredText document with a heading and emphasized text.";
-        "operation" = "Parse and transform the document to Docutils pseudo-XML.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/rst2pseudoxml"
-              "document.rst"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-          }
-        ];
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "Docutils rejects the unknown directive with status 1.";
-        "files" = {
+      badInput = {
+        input = "A reStructuredText document containing an unknown directive.";
+        operation = "Parse the document with errors configured to halt transformation.";
+        expected = "Docutils rejects the unknown directive with status 1.";
+        argv = ["@out@/bin/rst2pseudoxml" "--halt=2" "invalid.rst"];
+        files = {
           "invalid.rst" = ".. aos-unknown-directive:: value\n";
         };
-        "input" = "A reStructuredText document containing an unknown directive.";
-        "operation" = "Parse the document with errors configured to halt transformation.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/rst2pseudoxml"
-              "--halt=2"
-              "invalid.rst"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 

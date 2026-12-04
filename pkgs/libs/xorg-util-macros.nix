@@ -1,5 +1,6 @@
 ##! Xorg Autoconf macros
 {
+  lib,
   mkDerivation,
   fetchurl,
   buildPackages,
@@ -8,17 +9,7 @@
 in
   mkDerivation {
     # The installed Autoconf macros and pkg-config metadata contain no host machine code.
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.anyHostPublic;
 
     pname = "xorg-util-macros";
     inherit version;

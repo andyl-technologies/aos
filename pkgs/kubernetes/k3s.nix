@@ -42,60 +42,22 @@
   };
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "k3s";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The command describes its supported invocation contract.";
-        "files" = {};
-        "input" = "The packaged k3s command-line interface.";
-        "operation" = "Request its offline command inventory.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess\nresult = subprocess.run([\"@out@/bin/k3s\"] + [\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"kubernetes, but small and simple\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"k3s primary passed\")\n"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "k3s primary passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.pythonScriptProbe {
+      primary = {
+        input = "The packaged k3s command-line interface.";
+        operation = "Request its offline command inventory.";
+        expected = "The command describes its supported invocation contract.";
+        script = "import subprocess\nresult = subprocess.run([\"@out@/bin/k3s\"] + [\"--help\"], capture_output=True, text=True)\nassert result.returncode == 0 and \"kubernetes, but small and simple\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nprint(\"k3s primary passed\")\n";
+        stdout = "k3s primary passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The command rejects the unsupported operation.";
-        "files" = {};
-        "input" = "A k3s invocation naming an unsupported command.";
-        "operation" = "Parse the unknown command without starting a service.";
-        "steps" = [
-          {
-            "argv" = [
-              "@python@"
-              "-c"
-              "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/k3s\"] + [\"aos-invalid-command\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"no help topic\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"k3s rejected invalid input\\n\")\nraise SystemExit(7)\n"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "k3s rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A k3s invocation naming an unsupported command.";
+        operation = "Parse the unknown command without starting a service.";
+        expected = "The command rejects the unsupported operation.";
+        script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/k3s\"] + [\"aos-invalid-command\"], capture_output=True, text=True)\nassert result.returncode != 0 and \"no help topic\" in (result.stdout + result.stderr).lower(), (result.returncode, result.stdout, result.stderr)\nsys.stderr.write(\"k3s rejected invalid input\\n\")\nraise SystemExit(7)\n";
+        stderr = "k3s rejected invalid input\n";
       };
     };
 

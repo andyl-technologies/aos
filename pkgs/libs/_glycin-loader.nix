@@ -1,5 +1,6 @@
 ##! Build an individual Glycin loader process and format registration.
 {
+  lib,
   mkCargoPackage,
   callPackage,
   buildPackages,
@@ -12,23 +13,7 @@
   sources = callPackage ./_glycin-sources.nix {};
 in
   mkCargoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = loaderName;
     inherit smokeTest;
     # Keep module compatibility at this release until a broader policy is reviewed.

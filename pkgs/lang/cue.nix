@@ -13,39 +13,7 @@
   };
 in
   mkGoPackage {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      target = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-        {
-          abi = ["darwin"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["darwin"];
-        }
-      ];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
     pname = "cue";
     # CUE is pre-1.0: minor releases can change language semantics.
@@ -85,11 +53,12 @@ in
       cp LICENSE "$out/share/licenses/cue/"
     '';
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.singleCommandProbe {
       primary = {
         input = "A CUE schema unified with concrete data.";
         operation = "Export the unified value as JSON.";
         expected = "CUE emits the concrete, validated document.";
+        argv = ["@out@/bin/cue" "export" "--out" "json" "config.cue"];
         files = {
           "config.cue" = ''
             #Service: {
@@ -102,20 +71,14 @@ in
             }
           '';
         };
-        steps = [
-          {
-            argv = ["@out@/bin/cue" "export" "--out" "json" "config.cue"];
-            exit_code = 0;
-            stdout.exact = "{\n    \"service\": {\n        \"name\": \"web\",\n        \"port\": 8080\n    }\n}\n";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+        stdout = "{\n    \"service\": {\n        \"name\": \"web\",\n        \"port\": 8080\n    }\n}\n";
+        stderr = "";
       };
       badInput = {
         input = "Concrete data that violates the schema's port bound.";
         operation = "Validate the conflicting value with cue vet.";
         expected = "CUE reports the constraint violation and fails.";
+        argv = ["@python@" "probe.py"];
         files = {
           "config.cue" = ''
             #Service: port: int & <65536
@@ -133,16 +96,9 @@ in
             raise SystemExit(7)
           '';
         };
-        steps = [
-          {
-            argv = ["@python@" "probe.py"];
-            exit_code = 7;
-            observes_rejection = true;
-            stdout.exact = "";
-            stderr.exact = "cue rejected invalid input\n";
-          }
-        ];
-        artifacts = [];
+        exitCode = 7;
+        stdout = "";
+        stderr = "cue rejected invalid input\n";
       };
     };
 

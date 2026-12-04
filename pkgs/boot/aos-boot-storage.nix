@@ -14,90 +14,49 @@
   version = "0.1.0";
 in
   mkDerivation {
-    platformSupport = {
-      build = [
-        {
-          abi = ["gnu"];
-          os = ["linux"];
-        }
-      ];
-      host = [
-        {
-          abi = ["gnu"];
-          cpu = ["x86_64" "aarch64"];
-          os = ["linux"];
-        }
-      ];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "aos-boot-storage";
     inherit version;
     src = null;
 
-    smokeTest = lib.qualification.commandProbe {
+    smokeTest = lib.qualification.pythonScriptProbe {
       primary = {
         input = "The installed boot-storage helper package.";
         operation = "Verify every package-owned helper is executable.";
         expected = "Every boot-storage entry point is a regular executable file.";
-        files = {};
-        steps = [
-          {
-            argv = [
-              "@python@"
-              "-c"
-              ''
-                import os
+        script = ''
+          import os
 
-                paths = [
-                    "@out@/bin/aos-mount-esp",
-                    "@out@/bin/aos-mount-transaction-storage",
-                    "@out@/bin/aos-seal-boot-transaction-storage",
-                    "@out@/bin/aos-stage-zfs-credential",
-                    "@out@/bin/aos-sync-esps",
-                    "@out@/bin/aos-zfs-unlock",
-                ]
-                assert all(os.path.isfile(path) and os.access(path, os.X_OK) for path in paths)
-                print("aos-boot-storage executables passed")
-              ''
-            ];
-            exit_code = 0;
-            stdout.exact = "aos-boot-storage executables passed\n";
-            stderr.exact = "";
-          }
-        ];
-        artifacts = [];
+          paths = [
+              "@out@/bin/aos-mount-esp",
+              "@out@/bin/aos-mount-transaction-storage",
+              "@out@/bin/aos-seal-boot-transaction-storage",
+              "@out@/bin/aos-stage-zfs-credential",
+              "@out@/bin/aos-sync-esps",
+              "@out@/bin/aos-zfs-unlock",
+          ]
+          assert all(os.path.isfile(path) and os.access(path, os.X_OK) for path in paths)
+          print("aos-boot-storage executables passed")
+        '';
+        stdout = "aos-boot-storage executables passed\n";
       };
       badInput = {
         input = "An incomplete ZFS unlock invocation.";
         operation = "Invoke the unlock helper without its required storage arguments.";
         expected = "The helper rejects the incomplete invocation before touching storage.";
-        files = {};
-        steps = [
-          {
-            argv = [
-              "@python@"
-              "-c"
-              ''
-                import subprocess
-                import sys
+        script = ''
+          import subprocess
+          import sys
 
-                result = subprocess.run(
-                    ["@out@/bin/aos-zfs-unlock", "--aos-qualification-invalid"],
-                    capture_output=True,
-                )
-                assert result.returncode == 2
-                sys.stderr.write("aos-boot-storage rejected incomplete ZFS input\n")
-                raise SystemExit(7)
-              ''
-            ];
-            exit_code = 7;
-            stdout.exact = "";
-            stderr.exact = "aos-boot-storage rejected incomplete ZFS input\n";
-            observes_rejection = true;
-          }
-        ];
-        artifacts = [];
+          result = subprocess.run(
+              ["@out@/bin/aos-zfs-unlock", "--aos-qualification-invalid"],
+              capture_output=True,
+          )
+          assert result.returncode == 2
+          sys.stderr.write("aos-boot-storage rejected incomplete ZFS input\n")
+          raise SystemExit(7)
+        '';
+        stderr = "aos-boot-storage rejected incomplete ZFS input\n";
       };
     };
 

@@ -12,98 +12,26 @@
   version = "0.20260803.0";
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "boringssl";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "The API returns the expected value and the consumer prints the fixed success line.";
-        "files" = {
-          "primary.c" = "#include <stdio.h>\n#include <string.h>\n#include <openssl/evp.h>\n\nint main(void) {\n    unsigned char output[8] = {0};\n    int length = EVP_DecodeBlock(output, (const unsigned char *)\"NDI=\", 4);\n    if (length != 3 || memcmp(output, \"42\", 2) != 0) {\n        return 2;\n    }\n    return puts(\"boringssl api passed\") == EOF;\n}\n";
-        };
-        "input" = "The Base64 text NDI=, which encodes the ASCII bytes 42.";
-        "operation" = "Decode the text with EVP_DecodeBlock and verify the decoded prefix.";
-        "steps" = [
-          {
-            "argv" = [
-              "@cc@"
-              "primary.c"
-              "-I@out@/include"
-              "-L@out@/lib"
-              "-lcrypto"
-              "-lpthread"
-              "-o"
-              "primary-consumer"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-          {
-            "argv" = [
-              "@work@/primary/primary-consumer"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "boringssl api passed\n";
-            };
-          }
-        ];
+    smokeTest = lib.qualification.cCompileProbe {
+      compileFlags = ["-I@out@/include" "-L@out@/lib" "-lcrypto" "-lpthread"];
+      compileStderr = "";
+      primary = {
+        input = "The Base64 text NDI=, which encodes the ASCII bytes 42.";
+        operation = "Decode the text with EVP_DecodeBlock and verify the decoded prefix.";
+        expected = "The API returns the expected value and the consumer prints the fixed success line.";
+        source = "#include <stdio.h>\n#include <string.h>\n#include <openssl/evp.h>\n\nint main(void) {\n    unsigned char output[8] = {0};\n    int length = EVP_DecodeBlock(output, (const unsigned char *)\"NDI=\", 4);\n    if (length != 3 || memcmp(output, \"42\", 2) != 0) {\n        return 2;\n    }\n    return puts(\"boringssl api passed\") == EOF;\n}\n";
+        output = "primary-consumer";
+        stdout = "boringssl api passed\n";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "The API reports rejection and the consumer emits the fixed diagnostic and rejection status.";
-        "files" = {
-          "bad-input.c" = "#include <stdio.h>\n#include <openssl/evp.h>\n\nint main(void) {\n    unsigned char output[8] = {0};\n    if (EVP_DecodeBlock(output, (const unsigned char *)\"%%%?\", 4) != -1) {\n        return 2;\n    }\n    fputs(\"boringssl rejected invalid input\\n\", stderr);\n    return 7;\n}\n";
-        };
-        "input" = "A Base64 string containing characters outside the alphabet.";
-        "operation" = "Decode the malformed text with EVP_DecodeBlock.";
-        "steps" = [
-          {
-            "argv" = [
-              "@cc@"
-              "bad-input.c"
-              "-I@out@/include"
-              "-L@out@/lib"
-              "-lcrypto"
-              "-lpthread"
-              "-o"
-              "bad-input-consumer"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-          {
-            "argv" = [
-              "@work@/bad-input/bad-input-consumer"
-            ];
-            "exit_code" = 7;
-            "observes_rejection" = true;
-            "stderr" = {
-              "exact" = "boringssl rejected invalid input\n";
-            };
-            "stdout" = {
-              "exact" = "";
-            };
-          }
-        ];
+      badInput = {
+        input = "A Base64 string containing characters outside the alphabet.";
+        operation = "Decode the malformed text with EVP_DecodeBlock.";
+        expected = "The API reports rejection and the consumer emits the fixed diagnostic and rejection status.";
+        source = "#include <stdio.h>\n#include <openssl/evp.h>\n\nint main(void) {\n    unsigned char output[8] = {0};\n    if (EVP_DecodeBlock(output, (const unsigned char *)\"%%%?\", 4) != -1) {\n        return 2;\n    }\n    fputs(\"boringssl rejected invalid input\\n\", stderr);\n    return 7;\n}\n";
+        output = "bad-input-consumer";
+        stderr = "boringssl rejected invalid input\n";
       };
     };
 

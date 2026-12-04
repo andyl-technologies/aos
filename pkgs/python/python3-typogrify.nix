@@ -8,83 +8,39 @@
   python3-smartypants,
 }:
 mkDerivation {
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-      {
-        abi = ["darwin"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["darwin"];
-      }
-    ];
-    target = [];
-    role = "public-package";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
   pname = "python3-typogrify";
-  smokeTest = lib.qualification.commandProbe {
+  smokeTest = lib.qualification.pythonScriptProbe {
     primary = {
       input = "Quoted text, a double hyphen, and an acronym.";
       operation = "Transform the text through the installed typogrify filters.";
       expected = "The result applies quote, dash, and acronym typography.";
-      files = {};
-      artifacts = [];
-      steps = [
-        {
-          argv = [
-            "@python@"
-            "-c"
-            ''
-              from typogrify.filters import typogrify
+      script = ''
+        from typogrify.filters import typogrify
 
-              expected = '<span class="dquo">&#8220;</span>Hello&#8221; &#8212; <span class="caps">AOS</span>'
-              assert typogrify('"Hello" -- AOS') == expected
-              print("typogrify typography passed")
-            ''
-          ];
-          exit_code = 0;
-          stdout.exact = "typogrify typography passed\n";
-          stderr.exact = "";
-        }
-      ];
+        expected = '<span class="dquo">&#8220;</span>Hello&#8221; &#8212; <span class="caps">AOS</span>'
+        assert typogrify('"Hello" -- AOS') == expected
+        print("typogrify typography passed")
+      '';
+      stdout = "typogrify typography passed\n";
     };
     badInput = {
       input = "A non-text value.";
       operation = "Pass the value to the installed typogrify filter.";
       expected = "The filter rejects it with TypeError.";
-      files = {};
-      artifacts = [];
-      steps = [
-        {
-          argv = [
-            "@python@"
-            "-c"
-            ''
-              from typogrify.filters import typogrify
+      script = ''
+        from typogrify.filters import typogrify
 
-              try:
-                  typogrify(None)
-              except TypeError:
-                  print("typogrify rejected non-text input")
-              else:
-                  raise SystemExit(1)
-            ''
-          ];
-          exit_code = 0;
-          observes_rejection = true;
-          stdout.exact = "typogrify rejected non-text input\n";
-          stderr.exact = "";
-        }
-      ];
+        try:
+            typogrify(None)
+        except TypeError:
+            print("typogrify rejected non-text input")
+        else:
+            raise SystemExit(1)
+      '';
+      exitCode = 0;
+      stdout = "typogrify rejected non-text input\n";
+      stderr = "";
     };
   };
   # Keep the exact release until a broader upstream compatibility policy is verified.

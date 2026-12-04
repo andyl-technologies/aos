@@ -16,75 +16,13 @@
   withPlatformSupport,
   withBootstrapPublication,
 }: let
-  linuxDarwinToolchainSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-      {
-        abi = ["darwin"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["darwin"];
-      }
-    ];
-    target = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-      {
-        abi = ["darwin"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["darwin"];
-      }
-    ];
-    role = "public-package";
-  };
+  linuxDarwinToolchainSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
 
-  linuxOnlyPublicSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-    ];
-    target = [];
-    role = "public-package";
-  };
+  linuxOnlyPublicSupport = lib.packagePlatform.presets.linuxPublic;
 
-  darwinRuntimePlatformSupport = lib.packagePlatform.normalize "package 'darwin-runtimes' platformSupport" {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["darwin"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["darwin"];
-      }
-    ];
-    target = [];
-    role = "public-package";
-  };
+  darwinRuntimePlatformSupport =
+    lib.packagePlatform.normalize "package 'darwin-runtimes' platformSupport"
+    lib.packagePlatform.presets.darwinPublic;
 
   cCompilerProbe = tool:
     lib.qualification.commandProbe {
@@ -152,63 +90,28 @@
       };
     };
 
-  qemuCompareProbe = lib.qualification.commandProbe {
-    "primary" = {
-      "artifacts" = [];
-      "expected" = "qemu-img reports the two images as identical.";
-      "files" = {
+  qemuCompareProbe = lib.qualification.singleCommandProbe {
+    primary = {
+      input = "Two raw disk-image byte streams with identical contents.";
+      operation = "Compare the images byte for byte through qemu-img's raw-image reader.";
+      expected = "qemu-img reports the two images as identical.";
+      argv = ["@out@/bin/qemu-img" "compare" "-f" "raw" "-F" "raw" "left.raw" "right.raw"];
+      files = {
         "left.raw" = "AOS raw image payload\n";
         "right.raw" = "AOS raw image payload\n";
       };
-      "input" = "Two raw disk-image byte streams with identical contents.";
-      "operation" = "Compare the images byte for byte through qemu-img's raw-image reader.";
-      "steps" = [
-        {
-          "argv" = [
-            "@out@/bin/qemu-img"
-            "compare"
-            "-f"
-            "raw"
-            "-F"
-            "raw"
-            "left.raw"
-            "right.raw"
-          ];
-          "exit_code" = 0;
-          "stderr" = {
-            "exact" = "";
-          };
-          "stdout" = {
-            "exact" = "Images are identical.\n";
-          };
-        }
-      ];
+      stdout = "Images are identical.\n";
+      stderr = "";
     };
-    "badInput" = {
-      "artifacts" = [];
-      "expected" = "qemu-img identifies the content mismatch and returns its comparison status.";
-      "files" = {
+    badInput = {
+      input = "Two raw disk-image byte streams that differ in one value.";
+      operation = "Compare the mismatched images through qemu-img.";
+      expected = "qemu-img identifies the content mismatch and returns its comparison status.";
+      argv = ["@out@/bin/qemu-img" "compare" "-f" "raw" "-F" "raw" "left.raw" "right.raw"];
+      files = {
         "left.raw" = "answer=41\n";
         "right.raw" = "answer=42\n";
       };
-      "input" = "Two raw disk-image byte streams that differ in one value.";
-      "operation" = "Compare the mismatched images through qemu-img.";
-      "steps" = [
-        {
-          "argv" = [
-            "@out@/bin/qemu-img"
-            "compare"
-            "-f"
-            "raw"
-            "-F"
-            "raw"
-            "left.raw"
-            "right.raw"
-          ];
-          "exit_code" = 1;
-          "observes_rejection" = true;
-        }
-      ];
     };
   };
 
@@ -342,80 +245,36 @@ in
     nuke-references =
       withQualification {
         packageName = "nuke-references";
-        platformSupport = {
-          build = [
-            {
-              abi = ["gnu"];
-              os = ["linux"];
-            }
-          ];
-          host = [
-            {
-              abi = ["gnu"];
-              cpu = ["x86_64" "aarch64"];
-              os = ["linux"];
-            }
-          ];
-          target = [];
-          role = "build-input";
-        };
+        platformSupport = lib.packagePlatform.presets.linuxBuildInput;
         version = "0";
-        packageProbe = lib.qualification.commandProbe {
-          "primary" = {
-            "artifacts" = [
-              {
-                "path" = "reference.txt";
-                "text" = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-package/data\n";
-              }
-            ];
-            "expected" = "The hash is replaced by 32 e characters while surrounding bytes remain unchanged.";
-            "files" = {
+        packageProbe = lib.qualification.singleCommandProbe {
+          primary = {
+            input = "Text containing one syntactically valid Nix store reference.";
+            operation = "Rewrite the store hash through nuke-refs.";
+            expected = "The hash is replaced by 32 e characters while surrounding bytes remain unchanged.";
+            argv = ["@out@/bin/nuke-refs" "reference.txt"];
+            files = {
               "reference.txt" = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-package/data\n";
             };
-            "input" = "Text containing one syntactically valid Nix store reference.";
-            "operation" = "Rewrite the store hash through nuke-refs.";
-            "steps" = [
+            artifacts = [
               {
-                "argv" = [
-                  "@out@/bin/nuke-refs"
-                  "reference.txt"
-                ];
-                "exit_code" = 0;
-                "stderr" = {
-                  "exact" = "";
-                };
-                "stdout" = {
-                  "exact" = "";
-                };
+                path = "reference.txt";
+                text = "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-package/data\n";
               }
             ];
+            stdout = "";
+            stderr = "";
           };
-          "badInput" = {
-            "artifacts" = [];
-            "expected" = "nuke-refs rejects the exclusion with status 1.";
-            "files" = {
+          badInput = {
+            input = "An exclusion value that is not a complete Nix store path.";
+            operation = "Parse the malformed exclusion through nuke-refs.";
+            expected = "nuke-refs rejects the exclusion with status 1.";
+            argv = ["@out@/bin/nuke-refs" "-e" "not-a-store-path" "reference.txt"];
+            files = {
               "reference.txt" = "unchanged\n";
             };
-            "input" = "An exclusion value that is not a complete Nix store path.";
-            "operation" = "Parse the malformed exclusion through nuke-refs.";
-            "steps" = [
-              {
-                "argv" = [
-                  "@out@/bin/nuke-refs"
-                  "-e"
-                  "not-a-store-path"
-                  "reference.txt"
-                ];
-                "exit_code" = 1;
-                "observes_rejection" = true;
-                "stderr" = {
-                  "exact" = "nuke-refs: -e needs a store path\n";
-                };
-                "stdout" = {
-                  "exact" = "";
-                };
-              }
-            ];
+            stdout = "";
+            stderr = "nuke-refs: -e needs a store path\n";
           };
         };
       } (import ../../lib/build-support/nuke-references {
@@ -476,53 +335,20 @@ in
           packageName = "darwin-runtimes";
           platformSupport = darwinRuntimePlatformSupport;
           version = stdenv.darwinRuntimes.version or "0";
-          packageProbe = lib.qualification.commandProbe {
-            "primary" = {
-              "artifacts" = [];
-              "expected" = "All three public runtime libraries resolve to Mach-O binaries.";
-              "files" = {};
-              "input" = "The installed Darwin libc++, libc++abi, and libunwind libraries.";
-              "operation" = "Resolve their dylinks and inspect the Mach-O library magic.";
-              "steps" = [
-                {
-                  "argv" = [
-                    "@python@"
-                    "-c"
-                    "import pathlib\nroot = pathlib.Path(\"@out@\")\nmacho_magic = {bytes.fromhex(\"cffaedfe\"), bytes.fromhex(\"feedfacf\")}\nlibraries = [next(root.rglob(name)).resolve() for name in [\"libc++.dylib\", \"libc++abi.dylib\", \"libunwind.dylib\"]]\nassert all(library.read_bytes()[:4] in macho_magic for library in libraries)\nprint(\"darwin-runtimes data passed\")\n"
-                  ];
-                  "exit_code" = 0;
-                  "stderr" = {
-                    "exact" = "";
-                  };
-                  "stdout" = {
-                    "exact" = "darwin-runtimes data passed\n";
-                  };
-                }
-              ];
+          packageProbe = lib.qualification.pythonScriptProbe {
+            primary = {
+              input = "The installed Darwin libc++, libc++abi, and libunwind libraries.";
+              operation = "Resolve their dylinks and inspect the Mach-O library magic.";
+              expected = "All three public runtime libraries resolve to Mach-O binaries.";
+              script = "import pathlib\nroot = pathlib.Path(\"@out@\")\nmacho_magic = {bytes.fromhex(\"cffaedfe\"), bytes.fromhex(\"feedfacf\")}\nlibraries = [next(root.rglob(name)).resolve() for name in [\"libc++.dylib\", \"libc++abi.dylib\", \"libunwind.dylib\"]]\nassert all(library.read_bytes()[:4] in macho_magic for library in libraries)\nprint(\"darwin-runtimes data passed\")\n";
+              stdout = "darwin-runtimes data passed\n";
             };
-            "badInput" = {
-              "artifacts" = [];
-              "expected" = "The runtime set rejects the disabled sanitizer artifact.";
-              "files" = {};
-              "input" = "A request for the disabled AddressSanitizer Darwin runtime.";
-              "operation" = "Resolve an undeclared sanitizer dynamic library.";
-              "steps" = [
-                {
-                  "argv" = [
-                    "@python@"
-                    "-c"
-                    "import pathlib, sys\nif pathlib.Path(\"@out@/lib/libclang_rt.asan_osx_dynamic.dylib\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"darwin-runtimes rejected invalid input\\n\")\nraise SystemExit(7)\n"
-                  ];
-                  "exit_code" = 7;
-                  "observes_rejection" = true;
-                  "stderr" = {
-                    "exact" = "darwin-runtimes rejected invalid input\n";
-                  };
-                  "stdout" = {
-                    "exact" = "";
-                  };
-                }
-              ];
+            badInput = {
+              input = "A request for the disabled AddressSanitizer Darwin runtime.";
+              operation = "Resolve an undeclared sanitizer dynamic library.";
+              expected = "The runtime set rejects the disabled sanitizer artifact.";
+              script = "import pathlib, sys\nif pathlib.Path(\"@out@/lib/libclang_rt.asan_osx_dynamic.dylib\").exists():\n    raise SystemExit(2)\nsys.stderr.write(\"darwin-runtimes rejected invalid input\\n\")\nraise SystemExit(7)\n";
+              stderr = "darwin-runtimes rejected invalid input\n";
             };
           };
         }
@@ -684,54 +510,27 @@ in
         platformSupport = linuxDarwinToolchainSupport;
         # No broader interface guarantee is assumed for the tool suite.
         version = "=2.41.0";
-        packageProbe = lib.qualification.commandProbe {
-          "primary" = {
-            "artifacts" = [];
-            "expected" = "Strings emits exactly the two qualifying runs.";
-            "files" = {
+        packageProbe = lib.qualification.singleCommandProbe {
+          primary = {
+            input = "Data containing printable runs above and below a five-byte threshold.";
+            operation = "Extract printable runs of at least five bytes with GNU strings.";
+            expected = "Strings emits exactly the two qualifying runs.";
+            argv = ["@out@/bin/strings" "--bytes=5" "@work@/primary/sample.bin"];
+            files = {
               "sample.bin" = "alpha\nxy\nbravo\n";
             };
-            "input" = "Data containing printable runs above and below a five-byte threshold.";
-            "operation" = "Extract printable runs of at least five bytes with GNU strings.";
-            "steps" = [
-              {
-                "argv" = [
-                  "@out@/bin/strings"
-                  "--bytes=5"
-                  "@work@/primary/sample.bin"
-                ];
-                "exit_code" = 0;
-                "stderr" = {
-                  "exact" = "";
-                };
-                "stdout" = {
-                  "exact" = "alpha\nbravo\n";
-                };
-              }
-            ];
+            stdout = "alpha\nbravo\n";
+            stderr = "";
           };
-          "badInput" = {
-            "artifacts" = [];
-            "expected" = "Strings rejects the bound with status 1.";
-            "files" = {
+          badInput = {
+            input = "A minimum string length of zero, outside the accepted positive range.";
+            operation = "Invoke strings with the invalid length bound.";
+            expected = "Strings rejects the bound with status 1.";
+            argv = ["@out@/bin/strings" "--bytes=0" "@work@/bad-input/sample.bin"];
+            files = {
               "sample.bin" = "alpha\n";
             };
-            "input" = "A minimum string length of zero, outside the accepted positive range.";
-            "operation" = "Invoke strings with the invalid length bound.";
-            "steps" = [
-              {
-                "argv" = [
-                  "@out@/bin/strings"
-                  "--bytes=0"
-                  "@work@/bad-input/sample.bin"
-                ];
-                "exit_code" = 1;
-                "observes_rejection" = true;
-                "stdout" = {
-                  "exact" = "";
-                };
-              }
-            ];
+            stdout = "";
           };
         };
       } (
@@ -826,53 +625,20 @@ in
         platformSupport = linuxOnlyPublicSupport;
         # The selected libc output inherits its owning package policy.
         version = self.glibc.versionRequirement;
-        packageProbe = lib.qualification.commandProbe {
-          "primary" = {
-            "artifacts" = [];
-            "expected" = "Getent returns the protocol number 6 record for TCP.";
-            "files" = {};
-            "input" = "The TCP protocol key in the files-backed protocols database.";
-            "operation" = "Resolve the key through getent with the files service selected explicitly.";
-            "steps" = [
-              {
-                "argv" = [
-                  "@python@"
-                  "-c"
-                  "import subprocess\nresult = subprocess.run([\"@out@/bin/getent\", \"--service=files\", \"protocols\", \"tcp\"], capture_output=True, text=True)\nassert result.returncode == 0, result.stderr\nfields = result.stdout.split()\nassert fields[0] == \"tcp\" and fields[1] == \"6\"\nprint(\"getent operation passed\")\n"
-                ];
-                "exit_code" = 0;
-                "stderr" = {
-                  "exact" = "";
-                };
-                "stdout" = {
-                  "exact" = "getent operation passed\n";
-                };
-              }
-            ];
+        packageProbe = lib.qualification.pythonScriptProbe {
+          primary = {
+            input = "The TCP protocol key in the files-backed protocols database.";
+            operation = "Resolve the key through getent with the files service selected explicitly.";
+            expected = "Getent returns the protocol number 6 record for TCP.";
+            script = "import subprocess\nresult = subprocess.run([\"@out@/bin/getent\", \"--service=files\", \"protocols\", \"tcp\"], capture_output=True, text=True)\nassert result.returncode == 0, result.stderr\nfields = result.stdout.split()\nassert fields[0] == \"tcp\" and fields[1] == \"6\"\nprint(\"getent operation passed\")\n";
+            stdout = "getent operation passed\n";
           };
-          "badInput" = {
-            "artifacts" = [];
-            "expected" = "Getent rejects the unknown database name.";
-            "files" = {};
-            "input" = "A database name that getent does not support.";
-            "operation" = "Resolve a key through the unknown database.";
-            "steps" = [
-              {
-                "argv" = [
-                  "@python@"
-                  "-c"
-                  "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/getent\", \"aos-unknown-database\", \"key\"], capture_output=True)\nif result.returncode == 0:\n    raise SystemExit(2)\nsys.stderr.write(\"getent rejected invalid input\\n\")\nraise SystemExit(7)\n"
-                ];
-                "exit_code" = 7;
-                "observes_rejection" = true;
-                "stderr" = {
-                  "exact" = "getent rejected invalid input\n";
-                };
-                "stdout" = {
-                  "exact" = "";
-                };
-              }
-            ];
+          badInput = {
+            input = "A database name that getent does not support.";
+            operation = "Resolve a key through the unknown database.";
+            expected = "Getent rejects the unknown database name.";
+            script = "import subprocess, sys\nresult = subprocess.run([\"@out@/bin/getent\", \"aos-unknown-database\", \"key\"], capture_output=True)\nif result.returncode == 0:\n    raise SystemExit(2)\nsys.stderr.write(\"getent rejected invalid input\\n\")\nraise SystemExit(7)\n";
+            stderr = "getent rejected invalid input\n";
           };
         };
       } (

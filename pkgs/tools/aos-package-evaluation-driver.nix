@@ -1,5 +1,6 @@
 ##! Builds the production package-evaluation fixture driver from source.
 {
+  lib,
   mkAosBazelPackage,
   gcc-libs,
   openssl,
@@ -11,23 +12,7 @@
 mkAosBazelPackage {
   pname = "native-config-evaluation-driver";
   version = "0";
-  platformSupport = {
-    build = [
-      {
-        abi = ["gnu"];
-        os = ["linux"];
-      }
-    ];
-    host = [
-      {
-        abi = ["gnu"];
-        cpu = ["x86_64" "aarch64"];
-        os = ["linux"];
-      }
-    ];
-    target = [];
-    role = "build-input";
-  };
+  platformSupport = lib.packagePlatform.presets.linuxBuildInput;
   packageLabel = "//crates/packages/aos-package-manager:evaluation_driver_package";
   runtimeDeps = [gcc-libs openssl sqlite libssh2 zlib zstd];
   meta = {

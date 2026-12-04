@@ -31,70 +31,30 @@
     ++ lib.optionals stdenv.hostPlatform.isLinux [gcc-libs bzip2];
 in
   mkDerivation {
-    platformSupport = {
-      build = [{abi = ["gnu"]; os = ["linux"];}];
-      host = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      target = [{abi = ["gnu"]; cpu = ["x86_64" "aarch64"]; os = ["linux"];} {abi = ["darwin"]; cpu = ["x86_64" "aarch64"]; os = ["darwin"];}];
-      role = "public-package";
-    };
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "qemu-img";
-    smokeTest = lib.qualification.commandProbe {
-      "primary" = {
-        "artifacts" = [];
-        "expected" = "qemu-img reports the two images as identical.";
-        "files" = {
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "Two raw disk-image byte streams with identical contents.";
+        operation = "Compare the images byte for byte through qemu-img's raw-image reader.";
+        expected = "qemu-img reports the two images as identical.";
+        argv = ["@out@/bin/qemu-img" "compare" "-f" "raw" "-F" "raw" "left.raw" "right.raw"];
+        files = {
           "left.raw" = "AOS raw image payload\n";
           "right.raw" = "AOS raw image payload\n";
         };
-        "input" = "Two raw disk-image byte streams with identical contents.";
-        "operation" = "Compare the images byte for byte through qemu-img's raw-image reader.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/qemu-img"
-              "compare"
-              "-f"
-              "raw"
-              "-F"
-              "raw"
-              "left.raw"
-              "right.raw"
-            ];
-            "exit_code" = 0;
-            "stderr" = {
-              "exact" = "";
-            };
-            "stdout" = {
-              "exact" = "Images are identical.\n";
-            };
-          }
-        ];
+        stdout = "Images are identical.\n";
+        stderr = "";
       };
-      "badInput" = {
-        "artifacts" = [];
-        "expected" = "qemu-img identifies the content mismatch and returns its comparison status.";
-        "files" = {
+      badInput = {
+        input = "Two raw disk-image byte streams that differ in one value.";
+        operation = "Compare the mismatched images through qemu-img.";
+        expected = "qemu-img identifies the content mismatch and returns its comparison status.";
+        argv = ["@out@/bin/qemu-img" "compare" "-f" "raw" "-F" "raw" "left.raw" "right.raw"];
+        files = {
           "left.raw" = "answer=41\n";
           "right.raw" = "answer=42\n";
         };
-        "input" = "Two raw disk-image byte streams that differ in one value.";
-        "operation" = "Compare the mismatched images through qemu-img.";
-        "steps" = [
-          {
-            "argv" = [
-              "@out@/bin/qemu-img"
-              "compare"
-              "-f"
-              "raw"
-              "-F"
-              "raw"
-              "left.raw"
-              "right.raw"
-            ];
-            "exit_code" = 1;
-            "observes_rejection" = true;
-          }
-        ];
       };
     };
 
