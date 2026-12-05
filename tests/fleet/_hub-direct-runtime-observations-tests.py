@@ -208,6 +208,28 @@ class EvidenceRefusals(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse(too_many)
 
+        # An inline batch that starts before or during a bulk attempt and commits
+        # after the bulk attempt finishes still overlapped that bulk interval on
+        # the same isolate; disjoint batches and other-isolate batches must not.
+        spanning_auth = control("control_request", "inline_authorize", 120, "c" * 64, "5" * 64, [], "pending")
+        spanning_commit = control("control_reply", "inline_commit", 400, "c" * 64, "6" * 64,
+                                  [{"sessionDigest": "1" * 64, "originalDigest": "2" * 64}], "positive")
+        after_auth = control("control_request", "inline_authorize", 300, "d" * 64, "7" * 64, [], "pending")
+        after_commit = control("control_reply", "inline_commit", 450, "d" * 64, "8" * 64,
+                               [{"sessionDigest": "3" * 64, "originalDigest": "4" * 64}], "positive")
+        other_auth = control("control_request", "inline_authorize", 120, "e" * 64, "9" * 64, [], "pending")
+        other_commit = control("control_reply", "inline_commit", 400, "e" * 64, "a" * 64,
+                               [{"sessionDigest": "5" * 64, "originalDigest": "6" * 64}], "positive")
+        other_auth["isolateDigest"] = other_commit["isolateDigest"] = "d" * 64
+        span_summary = observations.summarize_direct_runtime(parse(
+            bulk_start, bulk_finish, spanning_auth, spanning_commit,
+            after_auth, after_commit, other_auth, other_commit,
+        ))
+        self.assertEqual(
+            [item["attempt_digest"] for item in span_summary["inline_overlap"]["positive_inline_completions_during_bulk"]],
+            ["6" * 64],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

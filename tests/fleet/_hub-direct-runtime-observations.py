@@ -286,8 +286,8 @@ def summarize_direct_runtime(events):
         interval for interval in queue_overlap["complete_local_attempt_intervals"]
         if interval["queue_class"] == "bulk"
     ]
-    inline_during_bulk = []
     inline_starts, inline_finishes = {}, {}
+    inline_commits = []
     for event in events:
         if event["scope"] != "native_control":
             continue
@@ -298,18 +298,36 @@ def summarize_direct_runtime(events):
         elif (event["kind"] == "control_reply" and event["outcome"] == "positive"
               and control["step"] == "inline_commit" and control["sessions"]):
             inline_finishes[key] = max(inline_finishes.get(key, event["atMillis"]), event["atMillis"])
-            matches = [
-                bulk["attempt_digest"] for bulk in bulk_intervals
-                if bulk["isolate_digest"] == event["isolateDigest"]
-                and bulk["started_at_millis"] < event["atMillis"] < bulk["finished_at_millis"]
-            ]
-            if matches:
-                inline_during_bulk.append({
-                    "attempt_digest": event["attemptDigest"],
-                    "isolate_digest": event["isolateDigest"],
-                    "bulk_attempt_digests": matches,
-                    "session_count": len(control["sessions"]),
-                })
+            inline_commits.append((key, event))
+    # Match a positive inline batch against bulk verification on the same
+    # isolate using its full [inline_authorize, inline_commit] execution span
+    # when available, since a 48-object inline batch can outlast individual
+    # bulk queue attempts that ran concurrently with it.
+    inline_during_bulk = []
+    for key, event in inline_commits:
+        control = event["control"]
+        finished = event["atMillis"]
+        started = inline_starts.get(key)
+        matches = []
+        for bulk in bulk_intervals:
+            if bulk["isolate_digest"] != event["isolateDigest"]:
+                continue
+            if started is not None and started < finished:
+                overlaps = (
+                    max(started, bulk["started_at_millis"])
+                    < min(finished, bulk["finished_at_millis"])
+                )
+            else:
+                overlaps = bulk["started_at_millis"] < finished < bulk["finished_at_millis"]
+            if overlaps:
+                matches.append(bulk["attempt_digest"])
+        if matches:
+            inline_during_bulk.append({
+                "attempt_digest": event["attemptDigest"],
+                "isolate_digest": event["isolateDigest"],
+                "bulk_attempt_digests": matches,
+                "session_count": len(control["sessions"]),
+            })
     per_isolate_sweeps = collections.defaultdict(list)
     completed_inline_batches = 0
     for key, started in inline_starts.items():
