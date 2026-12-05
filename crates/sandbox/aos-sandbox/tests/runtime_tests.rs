@@ -9,7 +9,7 @@ use std::io::{Cursor, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aos_sandbox::audit::write_audit;
 use aos_sandbox::init_engine::run_init_with_config;
@@ -1069,4 +1069,152 @@ fn init_engine_enforces_command_timeout_exit_124() {
         let mut st = 0;
         libc::waitpid(init_pid, &raw mut st, 0);
     }
+}
+
+#[test]
+fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
+    use aos_sandbox::terrane_bridge::{
+        materialize_terrane_tree, publish_dir_to_terrane, resolve_terrane_tree,
+        resolve_terrane_tree_verified,
+    };
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::spec::{AttachSource, Attachment, StoreMode, valid_terrane_domain};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().expect("terrane bridge tmp");
+    let store_dir = tmp.path().join("store");
+    let store_url = format!("file://{}", store_dir.display());
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(src_dir.join("sub")).expect("mkdir src");
+    fs::write(src_dir.join("sub/data.txt"), b"v1-payload\n").expect("write data");
+    fs::write(src_dir.join("sub/run.sh"), b"#!/bin/sh\necho hi\n").expect("write run.sh");
+    fs::set_permissions(src_dir.join("sub/run.sh"), fs::Permissions::from_mode(0o755))
+        .expect("chmod run.sh");
+    std::os::unix::fs::symlink("data.txt", src_dir.join("sub/link.txt")).expect("symlink");
+
+    // 1. Publish v1 to `heads/artifacts` in `public`.
+    let pub1 = publish_dir_to_terrane(
+        &store_url,
+        "public",
+        "heads/artifacts",
+        &src_dir,
+        "sandbox:1:uid:1000",
+        "initial export",
+    )
+    .expect("publish v1");
+    assert_eq!(pub1.seq, 1);
+    assert_eq!(pub1.files, 2);
+
+    // 2. Resolve with subpath `sub` and materialize + write TRNINDEX.
+    let resolved1 =
+        resolve_terrane_tree(&store_url, "public", "heads/artifacts", "sub").expect("resolve v1");
+    assert_eq!(resolved1.commit_hex, pub1.commit);
+    assert!(resolved1.structural_index.starts_with(b"TRNINDEX"));
+
+    let out1 = tmp.path().join("out1");
+    let idx1 = tmp.path().join("out1.trnindex");
+    materialize_terrane_tree(&resolved1, &out1, Some(&idx1)).expect("materialize v1");
+    assert_eq!(fs::read_to_string(out1.join("data.txt")).expect("read"), "v1-payload\n");
+    assert_eq!(
+        fs::read_link(out1.join("link.txt")).expect("readlink"),
+        PathBuf::from("data.txt")
+    );
+    assert!(idx1.exists());
+
+    // 3. Publish v2 and verify ref advances to seq=2 and resolves v2.
+    fs::write(src_dir.join("sub/data.txt"), b"v2-payload\n").expect("write v2");
+    let pub2 = publish_dir_to_terrane(
+        &store_url,
+        "public",
+        "heads/artifacts",
+        &src_dir,
+        "sandbox:1:uid:1000",
+        "second export",
+    )
+    .expect("publish v2");
+    assert_eq!(pub2.seq, 2);
+    assert_ne!(pub1.commit, pub2.commit);
+
+    let resolved2 =
+        resolve_terrane_tree(&store_url, "public", "heads/artifacts", "sub").expect("resolve v2");
+    let out2 = tmp.path().join("out2");
+    materialize_terrane_tree(&resolved2, &out2, None).expect("materialize v2");
+    assert_eq!(fs::read_to_string(out2.join("data.txt")).expect("read"), "v2-payload\n");
+
+    // 4. Verify CLI parsing for new Terrane commands and attachment JSON roundtrip.
+    let inv = parse(&[
+        "attach".to_string(),
+        "--terrane".to_string(),
+        "--follow".to_string(),
+        "--domain".to_string(),
+        "public".to_string(),
+        "--subpath".to_string(),
+        "sub".to_string(),
+        "--noexec".to_string(),
+        "alpha".to_string(),
+        "art".to_string(),
+        "heads/artifacts".to_string(),
+    ])
+    .expect("parse attach --terrane");
+    assert_eq!(inv.command.words, &["attach"]);
+
+    let exp_inv = parse(&[
+        "export".to_string(),
+        "terrane".to_string(),
+        "--freeze".to_string(),
+        "--subpath".to_string(),
+        "out".to_string(),
+        "--json".to_string(),
+        "alpha".to_string(),
+        "heads/artifacts".to_string(),
+    ])
+    .expect("parse export terrane");
+    assert_eq!(exp_inv.command.words, &["export", "terrane"]);
+
+    let att = Attachment {
+        name: "art".to_string(),
+        source: AttachSource::Terrane {
+            reference: "heads/artifacts".to_string(),
+            domain: "public".to_string(),
+            subpath: "sub".to_string(),
+            follow: true,
+        },
+        write: false,
+        noexec: true,
+    };
+    assert_eq!(Attachment::from_json(&att.to_json()).expect("roundtrip"), att);
+
+    // 5. Verify fail-closed issuer trust rejection (`terrane-trust` policy).
+    let fake_issuer = vec!["0000000000000000000000000000000000000000000000000000000000000000".to_string()];
+    let untrusted = resolve_terrane_tree_verified(
+        &store_url,
+        "public",
+        "heads/artifacts",
+        "sub",
+        &fake_issuer,
+        false,
+    );
+    assert!(untrusted.is_err(), "commit from untrusted signer must fail closed");
+
+    // 6. Verify canonical Terrane domain syntax (`public` / `private/<name>`) and `StoreMode::Local`.
+    assert!(valid_terrane_domain("public"));
+    assert!(valid_terrane_domain("private/alice"));
+    assert!(!valid_terrane_domain("private:alice"));
+    assert_eq!(StoreMode::Local.as_str(), "local");
+
+    let ref_inv = parse(&[
+        "refresh".to_string(),
+        "alpha".to_string(),
+        "art".to_string(),
+    ])
+    .expect("parse refresh");
+    assert_eq!(ref_inv.command.words, &["refresh"]);
+    let local_inv = parse(&[
+        "create".to_string(),
+        "builder".to_string(),
+        "--store".to_string(),
+        "local".to_string(),
+    ])
+    .expect("parse create --store local");
+    assert_eq!(local_inv.command.words, &["create"]);
 }

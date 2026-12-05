@@ -21,17 +21,25 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use aos_sandbox_core::alloc::{UID_SPAN, host_uid};
 use aos_sandbox_core::attach::{Access, AttachStep, Mounted, reconcile};
-use aos_sandbox_core::layout::{Item, Runtime};
+use aos_sandbox_core::layout::{Item, Runtime, run_dir, sandbox_dir};
 use aos_sandbox_core::spec::{AttachSource, Attachment};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::rootfs::{parse_helper_args, read_stdin_json};
 use crate::sys::{create_idmap_userns, create_pipe, recv_msg_with_fds, send_msg_with_fds};
+use crate::terrane_bridge::{
+    SANDBOX_CACHE_LEASE_TTL_SECS, materialize_terrane_tree, release_cache_lease,
+    resolve_terrane_tree_verified, try_acquire_cache_lease,
+};
 
 const RESOLVE_BENEATH: u64 = 0x08;
 const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
@@ -82,6 +90,12 @@ pub struct BindSyncJob {
     pub uid_base: u64,
     /// Expanded allowed host attachment roots.
     pub attach_roots: Vec<String>,
+    /// Configured Terrane store URL (empty when Terrane is disabled).
+    pub terrane_store: String,
+    /// Configured Terrane IPC directory (`/run/terrane`).
+    pub terrane_ipc_dir: String,
+    /// Trusted 64-hex Ed25519 issuer public keys for commit verification.
+    pub terrane_issuers: Vec<String>,
     /// Desired attachment specifications.
     pub attachments: Vec<Attachment>,
 }
@@ -162,6 +176,24 @@ pub fn parse_bind_sync_job(job: &Value) -> Result<BindSyncJob, (i32, String)> {
         attachments.push(att);
     }
 
+    let terrane_store = job
+        .get("terraneStore")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let terrane_ipc_dir = job
+        .get("terraneIpcDir")
+        .and_then(Value::as_str)
+        .unwrap_or("/run/terrane")
+        .to_string();
+    let terrane_issuers: Vec<String> = job
+        .get("terraneIssuers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+
     Ok(BindSyncJob {
         owner: OwnerCreds { uid, gid, groups },
         user,
@@ -169,6 +201,9 @@ pub fn parse_bind_sync_job(job: &Value) -> Result<BindSyncJob, (i32, String)> {
         slot,
         uid_base,
         attach_roots,
+        terrane_store,
+        terrane_ipc_dir,
+        terrane_issuers,
         attachments,
     })
 }
@@ -287,8 +322,11 @@ fn cmd_sync(id: u64, job: &BindSyncJob) -> Result<(), (i32, String)> {
 
     for att in &job.attachments {
         desired_names.insert(att.name.clone());
-        let stack_ro = mounted_stacks.get(&att.name).map(Vec::as_slice).unwrap_or(&[]);
-        sync_one_attachment(&mnt_dir, job, uid_first, att, stack_ro)?;
+        let stack_ro = mounted_stacks
+            .get(&att.name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        sync_one_attachment(id, &mnt_dir, job, uid_first, att, stack_ro)?;
     }
 
     // Remove mounts that are no longer present in `spec.attachments` (popping any crash-stacked layers).
@@ -297,6 +335,8 @@ fn cmd_sync(id: u64, job: &BindSyncJob) -> Result<(), (i32, String)> {
             for _ in 0..layers.len().max(1) {
                 unmount_attachment(&mnt_dir, stale);
             }
+            release_terrane_lease_record(id, stale);
+            prune_terrane_staged_dirs(id, stale, None);
         }
     }
 
@@ -305,25 +345,35 @@ fn cmd_sync(id: u64, job: &BindSyncJob) -> Result<(), (i32, String)> {
 
 fn cmd_down(id: u64) -> Result<(), (i32, String)> {
     let mnt_dir = PathBuf::from(Runtime::Mnt.path(id));
-    if !mnt_dir.exists() {
-        return Ok(());
-    }
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    for (name, layers) in parse_mounted_attachment_stacks(&mountinfo, &mnt_dir) {
-        for _ in 0..layers.len().max(1) {
-            unmount_attachment(&mnt_dir, &name);
+    if mnt_dir.exists() {
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        for (name, layers) in parse_mounted_attachment_stacks(&mountinfo, &mnt_dir) {
+            for _ in 0..layers.len().max(1) {
+                unmount_attachment(&mnt_dir, &name);
+            }
         }
     }
+    release_all_terrane_leases(id);
+    let xfs_trees = PathBuf::from(sandbox_dir(id)).join("terrane-trees");
+    if xfs_trees.exists() {
+        make_tree_writable_for_remove(&xfs_trees);
+        let _ = fs::remove_dir_all(&xfs_trees);
+    }
+    let legacy_run_trees = PathBuf::from(run_dir(id)).join("terrane-trees");
+    let _ = fs::remove_dir_all(&legacy_run_trees);
     Ok(())
 }
 
 fn sync_one_attachment(
+    id: u64,
     mnt_dir: &Path,
     job: &BindSyncJob,
     uid_first: u64,
     att: &Attachment,
     stack_ro: &[bool],
 ) -> Result<(), (i32, String)> {
+    let mut active_terrane_dir: Option<String> = None;
+    let mut pending_terrane_record: Option<TerraneMountRecord> = None;
     let (src_fd, is_dir, read_only, userns_fd) = match &att.source {
         AttachSource::Host(abs_path) => {
             let (root_dir, rel_path) = split_under_allowed_root(abs_path, &job.attach_roots)
@@ -344,7 +394,7 @@ fn sync_one_attachment(
             let ns =
                 create_single_idmap_userns(job.owner.uid, mapped_uid, job.owner.gid, mapped_gid)
                     .map_err(|e| (1, format!("create attachment idmap userns: {e}")))?;
-            (fd, is_dir, !att.write, ns)
+            (fd, is_dir, !att.write, Some(ns))
         }
         AttachSource::Export { exporter, name } => {
             let export_path = PathBuf::from(Item::Exported(name).path(*exporter));
@@ -356,13 +406,140 @@ fn sync_one_attachment(
             })?;
             let ns = create_idmap_userns(uid_first, UID_SPAN)
                 .map_err(|e| (1, format!("create export idmap userns: {e}")))?;
-            (fd, true, true, ns)
+            (fd, true, true, Some(ns))
         }
-        AttachSource::Terrane { .. } => {
-            return Err((
-                1,
-                "Terrane attachments are enabled by the Terrane runtime bridge".to_string(),
-            ));
+        AttachSource::Terrane {
+            reference,
+            domain,
+            subpath,
+            ..
+        } => {
+            if job.terrane_store.is_empty() {
+                return Err((
+                    1,
+                    format!(
+                        "Terrane attachment `{}` requires policy.terrane.store",
+                        att.name
+                    ),
+                ));
+            }
+            let resolved = resolve_terrane_tree_verified(
+                &job.terrane_store,
+                domain,
+                reference,
+                subpath,
+                &job.terrane_issuers,
+                true,
+            )
+            .map_err(|e| (1, format!("resolve Terrane attachment `{}`: {e}", att.name)))?;
+            let hex_part = resolved
+                .commit_hex
+                .strip_prefix("blake3:")
+                .unwrap_or(&resolved.commit_hex);
+            let short = &hex_part[..16.min(hex_part.len())];
+
+            // Prepare XFS staging root (never `/run` tmpfs RAM) and persist the compiled
+            // binary structural index (`.trnindex`) for both FUSE and XFS modes.
+            let trees_root = PathBuf::from(sandbox_dir(id)).join("terrane-trees");
+            fs::create_dir_all(&trees_root)
+                .map_err(|e| (1, format!("mkdir terrane-trees dir: {e}")))?;
+            let current_dir_name = format!("{}-{short}", att.name);
+            active_terrane_dir = Some(current_dir_name.clone());
+            let index_path = trees_root.join(format!("{current_dir_name}.trnindex"));
+            if !index_path.exists() {
+                fs::write(&index_path, &resolved.structural_index).map_err(|e| {
+                    (
+                        1,
+                        format!(
+                            "write Terrane structural index {}: {e}",
+                            index_path.display()
+                        ),
+                    )
+                })?;
+                let _ = fs::set_permissions(&index_path, fs::Permissions::from_mode(0o644));
+            }
+
+            // Acquire a durable `terrane-cached` lease pinning all sealed files in this tree
+            // so S3-FIFO eviction cannot drop entries while mounted in the sandbox.
+            let acquired_lease = if !job.terrane_ipc_dir.is_empty() {
+                try_acquire_cache_lease(
+                    Path::new(&job.terrane_ipc_dir),
+                    &resolved.sealed_file_ids,
+                    SANDBOX_CACHE_LEASE_TTL_SECS,
+                )
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+
+            // Fast path: when serving the `public` domain with a live `terrane-cached`
+            // lease and `/dev/fuse` + `terrane-fuse` available, mount the tree lazily
+            // through `terrane-fuse` (zero-copy fs-verity page-cache sharing).
+            let existing_fuse_mp = terrane_fuse_dir(id).join(&current_dir_name);
+            if domain == "public"
+                && is_fuse_mountpoint(&existing_fuse_mp)
+                && fs::read_dir(&existing_fuse_mp).is_ok()
+            {
+                if let Some(dup_lease) = acquired_lease {
+                    release_cache_lease(Path::new(&job.terrane_ipc_dir), dup_lease);
+                }
+                let fd = open_dir_readonly(&existing_fuse_mp)
+                    .map_err(|e| (1, format!("open Terrane FUSE mount `{}`: {e}", att.name)))?;
+                (fd, true, true, None)
+            } else if domain == "public"
+                && let Some(lease_id) = acquired_lease
+                && let Some((fuse_pid, fuse_mount)) = try_start_terrane_fuse(
+                    id,
+                    &current_dir_name,
+                    &index_path,
+                    Path::new(&job.terrane_ipc_dir),
+                    lease_id,
+                )
+            {
+                let fd = open_dir_readonly(&fuse_mount)
+                    .map_err(|e| (1, format!("open Terrane FUSE mount `{}`: {e}", att.name)))?;
+                pending_terrane_record = Some(TerraneMountRecord {
+                    ipc_dir: job.terrane_ipc_dir.clone(),
+                    lease_id: Some(lease_id),
+                    fuse_pid: Some(fuse_pid),
+                    fuse_mount: Some(fuse_mount.to_string_lossy().into_owned()),
+                });
+                (fd, true, true, None)
+            } else {
+                // Fallback path: stage verified tree on the sandbox's XFS directory
+                // so large trees are charged to XFS project quota rather than host RAM.
+                if let Some(lease_id) = acquired_lease {
+                    pending_terrane_record = Some(TerraneMountRecord {
+                        ipc_dir: job.terrane_ipc_dir.clone(),
+                        lease_id: Some(lease_id),
+                        fuse_pid: None,
+                        fuse_mount: None,
+                    });
+                }
+                let staged_dir = trees_root.join(&current_dir_name);
+                if !staged_dir.exists() {
+                    let tmp_dir = trees_root.join(format!("{current_dir_name}.tmp"));
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    materialize_terrane_tree(&resolved, &tmp_dir, None).map_err(|e| {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        (
+                            1,
+                            format!("materialize Terrane attachment `{}`: {e}", att.name),
+                        )
+                    })?;
+                    normalize_terrane_readonly_modes(&tmp_dir);
+                    fs::rename(&tmp_dir, &staged_dir).map_err(|e| {
+                        let _ = fs::remove_dir_all(&tmp_dir);
+                        (1, format!("commit Terrane staged tree `{}`: {e}", att.name))
+                    })?;
+                }
+                let fd = open_dir_readonly(&staged_dir)
+                    .map_err(|e| (1, format!("open Terrane attachment `{}`: {e}", att.name)))?;
+                let ns = create_idmap_userns(uid_first, UID_SPAN)
+                    .map_err(|e| (1, format!("create Terrane idmap userns: {e}")))?;
+                (fd, true, true, Some(ns))
+            }
         }
     };
 
@@ -406,12 +583,20 @@ fn sync_one_attachment(
 
     let steps = reconcile(Some(want), &stack);
     if steps.is_empty() {
+        if let Some(new_rec) = pending_terrane_record {
+            // Attachment already points at this commit; avoid leaking duplicate lease/FUSE.
+            teardown_terrane_record(&new_rec);
+        }
         return Ok(());
     }
 
-    let tree_fd =
-        clone_and_configure_mount(src_fd.as_fd(), userns_fd.as_fd(), read_only, att.noexec)
-            .map_err(|e| (1, format!("prepare attachment `{}` mount: {e}", att.name)))?;
+    let tree_fd = clone_and_configure_mount(
+        src_fd.as_fd(),
+        userns_fd.as_ref().map(AsFd::as_fd),
+        read_only,
+        att.noexec,
+    )
+    .map_err(|e| (1, format!("prepare attachment `{}` mount: {e}", att.name)))?;
 
     if !already_mounted {
         if dst.exists() {
@@ -444,6 +629,17 @@ fn sync_one_attachment(
                 detach_mount(&dst);
             }
         }
+    }
+
+    if let Some(new_rec) = pending_terrane_record {
+        // Release the previous lease and stop the previous `terrane-fuse` server only
+        // AFTER `MOVE_MOUNT_BENEATH` has atomically swapped in the new mount.
+        release_terrane_lease_record(id, &att.name);
+        record_terrane_mount(id, &att.name, &new_rec);
+    }
+
+    if let Some(keep_name) = active_terrane_dir.as_deref() {
+        prune_terrane_staged_dirs(id, &att.name, Some(keep_name));
     }
 
     Ok(())
@@ -659,7 +855,7 @@ fn open_dir_readonly(path: &Path) -> io::Result<OwnedFd> {
 
 fn clone_and_configure_mount(
     src_fd: BorrowedFd<'_>,
-    userns_fd: BorrowedFd<'_>,
+    userns_fd: Option<BorrowedFd<'_>>,
     read_only: bool,
     noexec: bool,
 ) -> io::Result<OwnedFd> {
@@ -682,7 +878,13 @@ fn clone_and_configure_mount(
     // SAFETY: Valid newly opened detached mount tree FD.
     let tree = unsafe { OwnedFd::from_raw_fd(tree_fd as RawFd) };
 
-    let mut attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_IDMAP;
+    let mut attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
+    let ns_raw = if let Some(ns) = userns_fd {
+        attr_set |= MOUNT_ATTR_IDMAP;
+        u64::try_from(ns.as_raw_fd()).unwrap_or(0)
+    } else {
+        0
+    };
     if read_only {
         attr_set |= MOUNT_ATTR_RDONLY;
     }
@@ -696,7 +898,7 @@ fn clone_and_configure_mount(
         attr_set,
         attr_clr: 0,
         propagation: 0,
-        userns_fd: u64::try_from(userns_fd.as_raw_fd()).unwrap_or(0),
+        userns_fd: ns_raw,
     };
     // SAFETY: Applying `mount_setattr` on detached mount FD `tree`.
     let rc = unsafe {
@@ -825,4 +1027,274 @@ fn create_single_idmap_userns(
     uid_res?;
     gid_res?;
     Ok(OwnedFd::from(ns_res?))
+}
+
+/// Normalizes permissions of a materialized read-only Terrane tree to match
+/// `Terrane.Mount.attr` (`0555` for directories and executable files, `0444`
+/// for non-executable files, leaving symlinks untouched).
+fn normalize_terrane_readonly_modes(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut dirs = vec![root.to_path_buf()];
+    let mut visited_dirs = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        visited_dirs.push(dir.clone());
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                dirs.push(path);
+            } else if ft.is_file() {
+                let exec = (meta.permissions().mode() & 0o111) != 0;
+                let mode = if exec { 0o555 } else { 0o444 };
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    // Set directory modes bottom-up so child permissions can be updated first.
+    for dir in visited_dirs.into_iter().rev() {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o555));
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TerraneMountRecord {
+    ipc_dir: String,
+    lease_id: Option<u64>,
+    fuse_pid: Option<u32>,
+    fuse_mount: Option<String>,
+}
+
+fn terrane_leases_dir(id: u64) -> PathBuf {
+    PathBuf::from(run_dir(id)).join("terrane-leases")
+}
+
+fn terrane_fuse_dir(id: u64) -> PathBuf {
+    PathBuf::from(run_dir(id)).join("terrane-fuse")
+}
+
+fn is_fuse_mountpoint(path: &Path) -> bool {
+    let target = path.to_string_lossy();
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    mountinfo.lines().any(|line| {
+        let mut parts = line.split(' ');
+        parts.nth(4) == Some(target.as_ref())
+    })
+}
+
+/// Attempts to launch a detached `terrane-fuse` FUSE 7.40 server serving the
+/// validated structural index lazily from `terrane-cached` over `cache.sock`.
+///
+/// Returns `Some((pid, mountpoint))` once the FUSE mount is active and
+/// readable, or `None` if `/dev/fuse` or `terrane-fuse` is unavailable so the
+/// caller falls back cleanly to XFS-backed tree staging.
+fn try_start_terrane_fuse(
+    id: u64,
+    dir_name: &str,
+    index_path: &Path,
+    ipc_dir: &Path,
+    lease_id: u64,
+) -> Option<(u32, PathBuf)> {
+    if !Path::new("/dev/fuse").exists() {
+        return None;
+    }
+    let cache_sock = ipc_dir.join("cache.sock");
+    if !cache_sock.exists() {
+        return None;
+    }
+
+    let fuse_root = terrane_fuse_dir(id);
+    fs::create_dir_all(&fuse_root).ok()?;
+    let mp = fuse_root.join(dir_name);
+    fs::create_dir_all(&mp).ok()?;
+    let _ = fs::set_permissions(&mp, fs::Permissions::from_mode(0o755));
+
+    // If a FUSE mount for this exact commit is already live (e.g. idempotent sync),
+    // reuse it directly without spawning a duplicate server.
+    if is_fuse_mountpoint(&mp) && fs::read_dir(&mp).is_ok() {
+        return None;
+    }
+
+    let mut cmd = Command::new("terrane-fuse");
+    cmd.arg("--index")
+        .arg(index_path)
+        .arg("--mountpoint")
+        .arg(&mp)
+        .arg("--cache-socket")
+        .arg(&cache_sock)
+        .arg("--lease")
+        .arg(lease_id.to_string())
+        .arg("--workers")
+        .arg("2")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    // SAFETY: Calling `setsid()` in the child after fork detaches the FUSE
+    // daemon from `aos-sbx-bind`'s session so it remains alive serving reads.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            detach_mount(&mp);
+            let _ = fs::remove_dir(&mp);
+            return None;
+        }
+        if is_fuse_mountpoint(&mp) && fs::read_dir(&mp).is_ok() {
+            return Some((pid, mp));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    detach_mount(&mp);
+    let _ = fs::remove_dir(&mp);
+    None
+}
+
+fn record_terrane_mount(id: u64, att_name: &str, rec: &TerraneMountRecord) {
+    let dir = terrane_leases_dir(id);
+    if fs::create_dir_all(&dir).is_ok() {
+        let payload = json!({
+            "ipcDir": rec.ipc_dir,
+            "leaseId": rec.lease_id,
+            "fusePid": rec.fuse_pid,
+            "fuseMount": rec.fuse_mount,
+        });
+        let _ = fs::write(dir.join(format!("{att_name}.json")), payload.to_string());
+    }
+}
+
+fn teardown_terrane_record(rec: &TerraneMountRecord) {
+    if let Some(mp) = &rec.fuse_mount {
+        let mp_path = Path::new(mp);
+        detach_mount(mp_path);
+        let _ = fs::remove_dir(mp_path);
+    }
+    if let Some(pid) = rec.fuse_pid
+        && let Ok(raw_pid) = i32::try_from(pid)
+        && raw_pid > 1
+    {
+        // SAFETY: Sending SIGTERM to the detached `terrane-fuse` server we spawned.
+        unsafe {
+            let _ = libc::kill(raw_pid, libc::SIGTERM);
+        }
+    }
+    if let Some(lease_id) = rec.lease_id
+        && !rec.ipc_dir.is_empty()
+    {
+        release_cache_lease(Path::new(&rec.ipc_dir), lease_id);
+    }
+}
+
+fn parse_terrane_record_json(val: &Value) -> TerraneMountRecord {
+    TerraneMountRecord {
+        ipc_dir: val
+            .get("ipcDir")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        lease_id: val.get("leaseId").and_then(Value::as_u64),
+        fuse_pid: val
+            .get("fusePid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        fuse_mount: val
+            .get("fuseMount")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+fn release_terrane_lease_record(id: u64, att_name: &str) {
+    let path = terrane_leases_dir(id).join(format!("{att_name}.json"));
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
+        teardown_terrane_record(&parse_terrane_record_json(&val));
+    }
+    let _ = fs::remove_file(&path);
+}
+
+fn release_all_terrane_leases(id: u64) {
+    let dir = terrane_leases_dir(id);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if let Ok(raw) = fs::read_to_string(entry.path())
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                teardown_terrane_record(&parse_terrane_record_json(&val));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(terrane_fuse_dir(id));
+}
+
+fn make_tree_writable_for_remove(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p)
+                && meta.file_type().is_dir()
+            {
+                stack.push(p);
+            }
+        }
+    }
+}
+
+fn prune_terrane_staged_dirs(id: u64, att_name: &str, keep_name: Option<&str>) {
+    let trees_root = PathBuf::from(sandbox_dir(id)).join("terrane-trees");
+    let prefix = format!("{att_name}-");
+    let Ok(entries) = fs::read_dir(&trees_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(&prefix) {
+            continue;
+        }
+        if let Some(keep) = keep_name
+            && (name_str == keep || name_str == format!("{keep}.trnindex"))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            make_tree_writable_for_remove(&path);
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
