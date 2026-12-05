@@ -1,0 +1,71 @@
+{
+ "hashes": [
+  1
+ ],
+ "steps": [
+  {
+   "op": "ticketBegin",
+   "id": 1,
+   "key": {
+    "kind": "narinfo",
+    "hash": 1
+   },
+   "placement": "primary",
+   "size": 10,
+   "now": 0
+  },
+  {
+   "op": "ticketBegin",
+   "id": 2,
+   "key": {
+    "kind": "nar",
+    "nar": 1
+   },
+   "placement": "replica",
+   "size": 100,
+   "now": 1
+  },
+  {
+   "op": "upload",
+   "id": 2,
+   "etag": 501
+  },
+  {
+   "op": "ticketComplete",
+   "id": 2,
+   "now": 2
+  },
+  {
+   "op": "ticketBegin",
+   "id": 3,
+   "key": {
+    "kind": "narinfo",
+    "hash": 1
+   },
+   "placement": "primary",
+   "size": 10,
+   "now": 3
+  },
+  {
+   "op": "ticketBegin",
+   "id": 4,
+   "key": {
+    "kind": "narinfo",
+    "hash": 1
+   },
+   "placement": "replica",
+   "size": 10,
+   "now": 4
+  },
+  {
+   "op": "upload",
+   "id": 4,
+   "etag": 101
+  },
+  {
+   "op": "ticketComplete",
+   "id": 4,
+   "now": 5
+  }
+ ]
+}

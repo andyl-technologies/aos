@@ -1,0 +1,10 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "identityReused", "accepted": false}],
+ "jobs": [],
+ "issued": ["root"],
+ "domain": ["p"],
+ "applied": ["root"]}

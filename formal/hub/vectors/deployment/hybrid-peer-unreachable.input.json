@@ -1,0 +1,15 @@
+{
+ "build": "specified",
+ "mode": "hybrid",
+ "database": "postgres",
+ "localFiles": false,
+ "needs": {
+  "protocol": 2,
+  "capabilities": [
+   "storageWork",
+   "metadataBatch"
+  ],
+  "consoleAsset": 7
+ },
+ "peer": null
+}

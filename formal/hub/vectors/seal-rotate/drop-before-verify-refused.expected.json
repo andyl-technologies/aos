@@ -1,0 +1,21 @@
+{"undecryptable": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "notRetired", "accepted": false}],
+ "rows": [{"row": 5, "plain": 99, "key": 10}],
+ "rotation": {"phase": "resealing", "old": 10, "new": 20},
+ "retired": [],
+ "replicas":
+ [{"up": true,
+   "serving": true,
+   "replica": 1,
+   "keys": [10, 20],
+   "joined": true}],
+ "members": [1],
+ "firstUse": {"views": [], "steps": [], "slot": null},
+ "acks": [1]}

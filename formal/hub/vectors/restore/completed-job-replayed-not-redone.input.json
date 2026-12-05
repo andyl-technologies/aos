@@ -1,0 +1,37 @@
+{
+ "steps": [
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "op": "runJob",
+   "deployment": 0,
+   "job": 3
+  },
+  {
+   "op": "runJob",
+   "deployment": 0,
+   "job": 3
+  },
+  {
+   "op": "restore",
+   "snapshot": 0
+  },
+  {
+   "op": "runJob",
+   "deployment": 0,
+   "job": 4
+  },
+  {
+   "op": "runJob",
+   "deployment": 1,
+   "job": 3
+  },
+  {
+   "op": "runJob",
+   "deployment": 1,
+   "job": 4
+  }
+ ]
+}

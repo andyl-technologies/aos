@@ -1,0 +1,16 @@
+{"webhooks": [],
+ "webhook_deliveries": [],
+ "topology_event_outbox":
+ [{"well_formed": true,
+   "state": "pending",
+   "event_id": 0,
+   "dead_reason": null,
+   "audit_discipline": "derived",
+   "attempts": 0}],
+ "steps":
+ [{"reason": "noSuchEvent", "accepted": false},
+  {"reason": "noSuchEvent", "accepted": false},
+  {"reason": "noSuchEvent", "accepted": false},
+  {"accepted": true},
+  {"reason": "noSuchEvent", "accepted": false}],
+ "audit_log": []}

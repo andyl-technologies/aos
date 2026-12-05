@@ -1,0 +1,38 @@
+{
+ "rules": "unfenced",
+ "steps": [
+  {
+   "op": "stage",
+   "deployment": 0,
+   "object": 1
+  },
+  {
+   "op": "stage",
+   "deployment": 0,
+   "object": 2
+  },
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "op": "restore",
+   "snapshot": 0
+  },
+  {
+   "op": "publish",
+   "deployment": 0,
+   "object": 1
+  },
+  {
+   "op": "publish",
+   "deployment": 1,
+   "object": 2
+  },
+  {
+   "op": "publish",
+   "deployment": 0,
+   "object": 2
+  }
+ ]
+}

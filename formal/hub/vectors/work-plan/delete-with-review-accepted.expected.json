@@ -1,0 +1,12 @@
+{"resultCap": 262144,
+ "reply": null,
+ "mutates": true,
+ "mayRetry": false,
+ "access":
+ {"snapshot": 9,
+  "placement": "pl-1",
+  "key": ["tenant", "reg", "packs", "abc.pack"],
+  "credentials":
+  [{"reference": "cred-d", "purpose": "delete", "generation": 3}],
+  "binding": "bind-1"},
+ "accepted": true}

@@ -1,0 +1,46 @@
+{
+ "steps": [
+  {
+   "op": "decide",
+   "expectedGeneration": 0,
+   "expected": null,
+   "decision": {
+    "state": "admitted",
+    "digest": 1
+   }
+  },
+  {
+   "op": "decide",
+   "expectedGeneration": 0,
+   "expected": null,
+   "decision": {
+    "state": "blocked",
+    "digest": 2
+   }
+  },
+  {
+   "op": "decide",
+   "expectedGeneration": 1,
+   "expected": {
+    "state": "admitted",
+    "digest": 9
+   },
+   "decision": {
+    "state": "blocked",
+    "digest": 2
+   }
+  },
+  {
+   "op": "decide",
+   "expectedGeneration": 1,
+   "expected": {
+    "state": "admitted",
+    "digest": 1
+   },
+   "decision": {
+    "state": "blocked",
+    "digest": 2
+   }
+  }
+ ]
+}

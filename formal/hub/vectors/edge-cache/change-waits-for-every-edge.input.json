@@ -1,0 +1,80 @@
+{
+ "edges": [
+  "e1",
+  "e2"
+ ],
+ "steps": [
+  {
+   "op": "announce"
+  },
+  {
+   "op": "adopt",
+   "edge": "e1"
+  },
+  {
+   "op": "adopt",
+   "edge": "e2"
+  },
+  {
+   "op": "change",
+   "resource": {
+    "authority": "hub.example",
+    "path": "/pkg/foo",
+    "query": "",
+    "encoding": "gzip"
+   },
+   "to": {
+    "content": "v1",
+    "immutable": false
+   }
+  },
+  {
+   "op": "change",
+   "resource": {
+    "authority": "hub.example",
+    "path": "/pkg/foo",
+    "query": "",
+    "encoding": "gzip"
+   },
+   "to": null
+  },
+  {
+   "op": "announce"
+  },
+  {
+   "op": "announce"
+  },
+  {
+   "op": "adopt",
+   "edge": "e1"
+  },
+  {
+   "op": "change",
+   "resource": {
+    "authority": "hub.example",
+    "path": "/pkg/foo",
+    "query": "",
+    "encoding": "gzip"
+   },
+   "to": null
+  },
+  {
+   "op": "adopt",
+   "edge": "e3"
+  },
+  {
+   "op": "adopt",
+   "edge": "e2"
+  },
+  {
+   "op": "change",
+   "resource": {
+    "authority": "hub.example",
+    "path": "/pkg/foo",
+    "query": "",
+    "encoding": "gzip"
+   },
+   "to": null
+  }
+ ]
+}

@@ -1,0 +1,17 @@
+{"turns": [
+  {"now": 9, "op": "register", "part": 1, "checksum": 41, "length": 50},
+  {"now": 10, "op": "admit", "expiresAt": 1000},
+  {"now": 11, "op": "register", "part": 1, "checksum": 41, "length": 50},
+  {"now": 12, "op": "register", "part": 1, "checksum": 41, "length": 50},
+  {"now": 13, "op": "register", "part": 1, "checksum": 99, "length": 50},
+  {"now": 14, "op": "report", "part": 2, "etag": 142},
+  {"now": 15, "op": "report", "part": 1, "etag": 141},
+  {"now": 16, "op": "report", "part": 1, "etag": 141},
+  {"now": 17, "op": "report", "part": 1, "etag": 777},
+  {"now": 18, "op": "freeze", "manifest": [777]},
+  {"now": 19, "op": "freeze", "manifest": [141, 142]},
+  {"now": 20, "op": "freeze", "manifest": [141]},
+  {"now": 21, "op": "freeze", "manifest": [141]},
+  {"now": 22, "op": "register", "part": 2, "checksum": 42, "length": 50},
+  {"now": 23, "op": "report", "part": 1, "etag": 141}
+]}

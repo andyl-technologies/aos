@@ -1,0 +1,57 @@
+{
+ "hashes": [
+  1
+ ],
+ "steps": [
+  {
+   "op": "inventoryBegin",
+   "now": 0
+  },
+  {
+   "op": "inventoryHeartbeat",
+   "token": 1,
+   "now": 300
+  },
+  {
+   "op": "inventoryHeartbeat",
+   "token": 1,
+   "now": 1200
+  },
+  {
+   "op": "inventoryScan",
+   "token": 1,
+   "placement": "primary"
+  },
+  {
+   "op": "inventoryScan",
+   "token": 1,
+   "placement": "replica"
+  },
+  {
+   "op": "inventoryPublish",
+   "token": 1,
+   "now": 1200
+  },
+  {
+   "op": "inventoryReap",
+   "now": 1199
+  },
+  {
+   "op": "inventoryReap",
+   "now": 1200
+  },
+  {
+   "op": "inventoryReap",
+   "now": 1201
+  },
+  {
+   "op": "inventoryHeartbeat",
+   "token": 1,
+   "now": 1201
+  },
+  {
+   "op": "inventoryBegin",
+   "now": 1201
+  }
+ ]
+}

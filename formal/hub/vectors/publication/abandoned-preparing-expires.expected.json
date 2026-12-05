@@ -1,0 +1,30 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "notOverdue", "accepted": false},
+  {"accepted": true},
+  {"reason": "wrongState", "accepted": false},
+  {"reason": "wrongState", "accepted": false},
+  {"accepted": true},
+  {"reason": "wrongState", "accepted": false}],
+ "registry_publications":
+ [{"state": "retired",
+   "required_placements": [1],
+   "publication_id": 1,
+   "present": [],
+   "parent_publication_id": null,
+   "objects": [10],
+   "deadline": 86400}],
+ "registry_publication_state":
+ {"pointer_publication_id": null,
+  "pointer_expires_at": 0,
+  "pointer_epoch": 1,
+  "current_publication_id": null},
+ "registry_placement_publication_watermarks":
+ [{"store_pointer": null,
+   "servable": false,
+   "restore_publication_id": null,
+   "placement_id": 1,
+   "pending_publication_id": null,
+   "mutable_publication_id": null,
+   "effect": null}]}

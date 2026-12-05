@@ -1,0 +1,4 @@
+{"steps":
+ [{"reason": "notInstalled", "accepted": false},
+  {"reason": "usedNamespace", "accepted": false}],
+ "journal": null}

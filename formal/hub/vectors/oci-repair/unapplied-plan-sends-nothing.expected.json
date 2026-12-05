@@ -1,0 +1,13 @@
+{"steps":
+ [{"reason": "notApplying", "accepted": false},
+  {"reason": "notApplying", "accepted": false},
+  {"reason": "notApplying", "accepted": false},
+  {"reason": "notApplying", "accepted": false},
+  {"accepted": true},
+  {"reason": "notApplying", "accepted": false}],
+ "oci_untracked_repair_plans":
+ {"state": "aborted", "expires_at": 1000, "captured_epoch": 5},
+ "oci_registry_state": {"mutation_epoch": 5, "locked_or_fenced": false},
+ "actions":
+ [{"version": 3, "state": "waiting", "placement": 0, "digest": 7},
+  {"version": 4, "state": "waiting", "placement": 0, "digest": 8}]}

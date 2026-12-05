@@ -1,0 +1,72 @@
+{
+ "hashes": [
+  1
+ ],
+ "steps": [
+  {
+   "op": "ticketBegin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 1
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 0
+  },
+  {
+   "op": "ticketBegin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 2
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 0
+  },
+  {
+   "op": "ticketBegin",
+   "id": 2,
+   "key": {
+    "kind": "nar",
+    "nar": 1
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 1
+  },
+  {
+   "op": "ticketBegin",
+   "id": 2,
+   "key": {
+    "kind": "nar",
+    "nar": 1
+   },
+   "placement": "replica",
+   "size": 100,
+   "now": 1
+  },
+  {
+   "op": "upload",
+   "id": 1,
+   "etag": 501
+  },
+  {
+   "op": "ticketComplete",
+   "id": 1,
+   "now": 2
+  },
+  {
+   "op": "ticketBegin",
+   "id": 2,
+   "key": {
+    "kind": "nar",
+    "nar": 1
+   },
+   "placement": "replica",
+   "size": 100,
+   "now": 3
+  }
+ ]
+}

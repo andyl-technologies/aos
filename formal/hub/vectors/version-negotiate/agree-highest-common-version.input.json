@@ -1,0 +1,64 @@
+{
+ "issuer": {
+  "versions": [
+   {
+    "family": "storage-work",
+    "version": 1
+   },
+   {
+    "family": "storage-work",
+    "version": 2
+   },
+   {
+    "family": "console",
+    "version": 3
+   }
+  ],
+  "capabilities": []
+ },
+ "peer": {
+  "versions": [
+   {
+    "family": "storage-work",
+    "version": 1
+   },
+   {
+    "family": "storage-work",
+    "version": 2
+   },
+   {
+    "family": "storage-work",
+    "version": 3
+   },
+   {
+    "family": "console",
+    "version": 3
+   }
+  ],
+  "capabilities": [
+   "r2_gc_incarnation_v1",
+   "console_asset_version:3f9a"
+  ]
+ },
+ "operations": [
+  {
+   "name": "versioned-gc",
+   "family": "storage-work",
+   "needs": [
+    "r2_gc_incarnation_v1"
+   ]
+  },
+  {
+   "name": "inventory",
+   "family": "storage-work",
+   "needs": []
+  },
+  {
+   "name": "serve-console",
+   "family": "console",
+   "needs": [
+    "console_asset_version:3f9a"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,30 @@
+{
+ "steps": [
+  {
+   "op": "attest",
+   "release": 5
+  },
+  {
+   "op": "attest",
+   "release": 6
+  },
+  {
+   "op": "advance",
+   "source": "projection",
+   "expected": 0,
+   "target": 5
+  },
+  {
+   "op": "advance",
+   "source": "ledger",
+   "expected": 0,
+   "target": 6
+  },
+  {
+   "op": "advance",
+   "source": "ledger",
+   "expected": 1,
+   "target": 6
+  }
+ ]
+}

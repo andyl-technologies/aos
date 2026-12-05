@@ -1,0 +1,25 @@
+{
+ "expires": 3600,
+ "steps": [
+  {
+   "op": "fail",
+   "now": 100
+  },
+  {
+   "op": "fail",
+   "now": 3600
+  },
+  {
+   "op": "fail",
+   "now": 3700
+  },
+  {
+   "op": "cancel"
+  },
+  {
+   "op": "claim",
+   "now": 3700,
+   "work": 1
+  }
+ ]
+}

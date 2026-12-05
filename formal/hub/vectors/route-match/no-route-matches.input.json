@@ -1,0 +1,15 @@
+{
+  "op": "match",
+  "target": "/other/nix-cache-info",
+  "surface": "registry",
+  "routes": [
+    {
+      "id": 2,
+      "base_path": "/acme"
+    },
+    {
+      "id": 3,
+      "base_path": "/acme/prod"
+    }
+  ]
+}

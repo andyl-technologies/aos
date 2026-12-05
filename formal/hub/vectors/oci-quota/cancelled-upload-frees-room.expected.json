@@ -1,0 +1,12 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "overLimit", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "org_usage": {"used_bytes": 10, "max_bytes": 100},
+ "oci_quota_reservations":
+ [{"state": "released", "id": 0, "digest": 7, "bytes": 100},
+  {"state": "committed", "id": 1, "digest": 8, "bytes": 10}]}

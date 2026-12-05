@@ -1,0 +1,18 @@
+{"steps":
+ [{"state": "admitted", "resource_version": 1, "accepted": true},
+  {"state": "staged_verified", "resource_version": 2, "accepted": true},
+  {"state": "staged_verified", "resource_version": 2, "accepted": true},
+  {"state": "abort_pending", "resource_version": 3, "accepted": true},
+  {"reason": "refused", "accepted": false},
+  {"state": "aborted", "resource_version": 4, "accepted": true}],
+ "row":
+ {"state": "aborted",
+  "resource_version": 4,
+  "quota_state": "released",
+  "promote_by": 60,
+  "pins": 1,
+  "expires_at": 1000,
+  "declared": {"size": 100, "digest": 7},
+  "completion_receipt": null,
+  "completion_intent": true,
+  "active_slot": false}}

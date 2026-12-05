@@ -1,0 +1,60 @@
+{
+ "steps": [
+  {
+   "op": "stage",
+   "deployment": 0,
+   "object": 1
+  },
+  {
+   "op": "publish",
+   "deployment": 0,
+   "object": 1
+  },
+  {
+   "op": "stage",
+   "deployment": 0,
+   "object": 2
+  },
+  {
+   "op": "capture",
+   "deployment": 0
+  },
+  {
+   "op": "restore",
+   "snapshot": 0
+  },
+  {
+   "op": "publish",
+   "deployment": 0,
+   "object": 2
+  },
+  {
+   "op": "stage",
+   "deployment": 0,
+   "object": 3
+  },
+  {
+   "op": "collect",
+   "deployment": 0,
+   "object": 2
+  },
+  {
+   "op": "unpublish",
+   "deployment": 0,
+   "object": 1
+  },
+  {
+   "op": "reconcile",
+   "deployment": 0
+  },
+  {
+   "op": "reconcile",
+   "deployment": 1
+  },
+  {
+   "op": "publish",
+   "deployment": 1,
+   "object": 2
+  }
+ ]
+}

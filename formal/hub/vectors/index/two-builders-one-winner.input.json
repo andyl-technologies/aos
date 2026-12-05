@@ -1,0 +1,38 @@
+{
+ "steps": [
+  {
+   "op": "install",
+   "base": 0,
+   "candidate": {
+    "source": 0,
+    "content": 10,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  },
+  {
+   "op": "install",
+   "base": 0,
+   "candidate": {
+    "source": 0,
+    "content": 11,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  },
+  {
+   "op": "install",
+   "base": 1,
+   "candidate": {
+    "source": 0,
+    "content": 11,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  }
+ ],
+ "snapshots": []
+}

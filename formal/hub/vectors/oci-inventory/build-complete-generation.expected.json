@@ -1,0 +1,12 @@
+{"usable": true,
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "replicas": [{"token": 0, "replica": 1, "cursor": 2}],
+ "oci_provider_inventory_generations":
+ {"state": "complete", "start_epoch": 0, "objects": [10, 11]},
+ "objects": [10, 11],
+ "mutation_epoch": 0,
+ "claim_token": 0}

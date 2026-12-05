@@ -200,6 +200,13 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Topology cutover](hub/topology-cutover.md) covers the signed evidence
   bundle for moving a deployment onto the topology model and the
   `aos hub topology cutover` commands that generate and verify it.
+- [Formal model](hub/formal-model.md) covers the Lean specification of the
+  Hub as a distributed system, the longevity rules it holds every protocol
+  to, its platform assumptions, and the conformance vectors.
+- [Formal model: what is proved](hub/formal-model-theorems.md) lists the
+  model's theorems, exits, and counterexamples by area.
+- [Formal model: conformance](hub/formal-model-conformance/README.md) records where
+  the implementation differs from the specification today, as a work list.
 
 ## Release publishing
 

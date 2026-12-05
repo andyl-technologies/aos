@@ -1,0 +1,7 @@
+{"model": "current",
+ "row": {"declared": {"digest": 7, "size": 100}, "pins": 1, "expiresAt": 1000},
+ "steps": [
+  {"op": "abort", "expected": 1},
+  {"op": "markUnknown", "expected": 2},
+  {"op": "reapClaim", "expected": 3, "now": 1300}
+]}

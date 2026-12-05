@@ -1,0 +1,14 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "superseded", "accepted": false},
+  {"reason": "superseded", "accepted": false},
+  {"accepted": true}],
+ "resource": "b-1",
+ "memory":
+ [{"token": "t1", "expires": 300, "actor": "a"},
+  {"token": "t2", "expires": 600, "actor": "b"}],
+ "log": [{"value": "b-1", "token": "t2", "generation": 2, "actor": "b"}],
+ "holder": {"token": "t2", "expires": 600},
+ "generation": 2,
+ "answers": []}

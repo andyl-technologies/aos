@@ -1,0 +1,18 @@
+{"tokens":
+ [{"scope": "instance",
+   "revoked": false,
+   "perms": ["read", "publish"],
+   "owner": 7,
+   "incarnation": 1,
+   "id": 1}],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "notAuthorized", "decision": "deny"},
+  {"grant": {"scope": "instance", "role": "owner"}, "decision": "admit"},
+  {"reason": "notAuthorized", "decision": "deny"}],
+ "principals": [{"incarnation": 1, "id": 7}],
+ "orgs": [],
+ "memberships":
+ [{"scope": "instance", "role": "owner", "principal": 7, "incarnation": 1}]}

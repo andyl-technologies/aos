@@ -1,0 +1,48 @@
+{
+ "steps": [
+  {
+   "op": "acquire",
+   "actor": "a",
+   "now": 0,
+   "token": "t1"
+  },
+  {
+   "op": "acquire",
+   "actor": "c",
+   "now": 10,
+   "token": "t9"
+  }
+ ],
+ "ask": [
+  {
+   "actor": "a",
+   "now": 100,
+   "budget": 60
+  },
+  {
+   "actor": "a",
+   "now": 200,
+   "budget": 100
+  },
+  {
+   "actor": "a",
+   "now": 215,
+   "budget": 10
+  },
+  {
+   "actor": "a",
+   "now": 269,
+   "budget": 0
+  },
+  {
+   "actor": "a",
+   "now": 270,
+   "budget": 0
+  },
+  {
+   "actor": "c",
+   "now": 100,
+   "budget": 0
+  }
+ ]
+}

@@ -1,0 +1,7 @@
+{"operations": [],
+ "messages": [],
+ "failClosed": [],
+ "deletes":
+ [{"key": 4, "effect": "deleteAny"},
+  {"effect": "replayed"},
+  {"effect": "rejected"}]}

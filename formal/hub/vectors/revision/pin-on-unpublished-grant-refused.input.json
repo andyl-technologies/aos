@@ -1,0 +1,82 @@
+{
+ "steps": [
+  {
+   "op": "define",
+   "resource": "grant/x",
+   "needsPin": false
+  },
+  {
+   "op": "stage",
+   "resource": "grant/x",
+   "content": "c"
+  },
+  {
+   "op": "define",
+   "resource": "route/r",
+   "needsPin": true
+  },
+  {
+   "op": "stage",
+   "resource": "route/r",
+   "content": "c"
+  },
+  {
+   "op": "publish",
+   "resource": "route/r",
+   "revision": 1,
+   "expected": 0
+  },
+  {
+   "op": "observe",
+   "resource": "route/r",
+   "revision": 1,
+   "ready": true
+  },
+  {
+   "op": "enable",
+   "resource": "route/r",
+   "pin": {
+    "target": "grant/x",
+    "revision": 1
+   }
+  },
+  {
+   "op": "enable",
+   "resource": "route/r",
+   "pin": {
+    "target": "grant/missing",
+    "revision": 1
+   }
+  },
+  {
+   "op": "define",
+   "resource": "gateway/g",
+   "needsPin": false
+  },
+  {
+   "op": "stage",
+   "resource": "gateway/g",
+   "content": "c"
+  },
+  {
+   "op": "publish",
+   "resource": "gateway/g",
+   "revision": 1,
+   "expected": 0
+  },
+  {
+   "op": "observe",
+   "resource": "gateway/g",
+   "revision": 1,
+   "ready": true
+  },
+  {
+   "op": "enable",
+   "resource": "gateway/g",
+   "pin": {
+    "target": "grant/x",
+    "revision": 1
+   }
+  }
+ ]
+}

@@ -1,0 +1,19 @@
+{
+  "op": "match",
+  "target": "/acme/production/HEAD",
+  "surface": "registry",
+  "routes": [
+    {
+      "id": 1,
+      "base_path": "/"
+    },
+    {
+      "id": 2,
+      "base_path": "/acme"
+    },
+    {
+      "id": 3,
+      "base_path": "/acme/prod"
+    }
+  ]
+}

@@ -1,0 +1,65 @@
+{
+ "timing": {
+  "removalGrace": 100
+ },
+ "ask": [
+  149,
+  150
+ ],
+ "steps": [
+  {
+   "op": "subscribe",
+   "sub": 1,
+   "index": 5
+  },
+  {
+   "op": "refreshBegin",
+   "id": 10,
+   "sub": 1,
+   "owner": 7,
+   "now": 0
+  },
+  {
+   "op": "refreshStage",
+   "id": 10,
+   "owner": 7,
+   "hash": 100
+  },
+  {
+   "op": "refreshPublish",
+   "id": 10,
+   "owner": 7,
+   "now": 5
+  },
+  {
+   "op": "subRetire",
+   "sub": 1,
+   "expectVersion": 0,
+   "now": 50
+  },
+  {
+   "op": "subRetire",
+   "sub": 1,
+   "expectVersion": 1,
+   "now": 50
+  },
+  {
+   "op": "subRetire",
+   "sub": 1,
+   "expectVersion": 2,
+   "now": 60
+  },
+  {
+   "op": "subSet",
+   "sub": 1,
+   "expectVersion": 2
+  },
+  {
+   "op": "refreshBegin",
+   "id": 11,
+   "sub": 1,
+   "owner": 7,
+   "now": 60
+  }
+ ]
+}

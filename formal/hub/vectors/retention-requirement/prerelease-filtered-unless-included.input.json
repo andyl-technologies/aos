@@ -1,0 +1,17 @@
+{
+  "expression": ">=1.0.0-alpha",
+  "candidates": [
+    {
+      "version": "1.0.0-beta",
+      "include_prereleases": false
+    },
+    {
+      "version": "1.0.0-beta",
+      "include_prereleases": true
+    },
+    {
+      "version": "1.0.0",
+      "include_prereleases": false
+    }
+  ]
+}

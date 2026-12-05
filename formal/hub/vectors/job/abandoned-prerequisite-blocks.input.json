@@ -1,0 +1,60 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "id": "a",
+   "payload": "",
+   "needs": []
+  },
+  {
+   "op": "submit",
+   "id": "b",
+   "payload": "",
+   "needs": [
+    "a"
+   ]
+  },
+  {
+   "op": "submit",
+   "id": "c",
+   "payload": "",
+   "needs": [
+    "b"
+   ]
+  },
+  {
+   "op": "abandon",
+   "id": "a",
+   "now": 5
+  },
+  {
+   "op": "release",
+   "id": "b"
+  },
+  {
+   "op": "claim",
+   "id": "b",
+   "worker": "w1",
+   "now": 6
+  },
+  {
+   "op": "cascade",
+   "id": "c",
+   "now": 6
+  },
+  {
+   "op": "cascade",
+   "id": "b",
+   "now": 6
+  },
+  {
+   "op": "release",
+   "id": "c"
+  },
+  {
+   "op": "cascade",
+   "id": "c",
+   "now": 7
+  }
+ ]
+}

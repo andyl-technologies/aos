@@ -1,0 +1,39 @@
+{
+ "steps": [
+  {
+   "op": "acquire",
+   "actor": "a",
+   "now": 0,
+   "token": "t1"
+  },
+  {
+   "op": "release",
+   "actor": "a"
+  },
+  {
+   "op": "acquire",
+   "actor": "b",
+   "now": 10,
+   "token": "t2"
+  },
+  {
+   "op": "renew",
+   "actor": "a",
+   "now": 11
+  },
+  {
+   "op": "write",
+   "actor": "a",
+   "now": 11,
+   "value": "a-late"
+  },
+  {
+   "op": "release",
+   "actor": "b"
+  },
+  {
+   "op": "release",
+   "actor": "b"
+  }
+ ]
+}

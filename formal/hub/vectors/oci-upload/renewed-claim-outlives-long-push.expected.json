@@ -1,0 +1,16 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "notExpired", "accepted": false},
+  {"reason": "notExpired", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "oci_upload_sessions":
+ {"uploaded_size": 0,
+  "state": "complete",
+  "expires_at": 1900,
+  "completion_claim": 1,
+  "canonical_written": true},
+ "oci_upload_chunks": [],
+ "oci_quota_reservations": {"state": "committed", "bytes": 0}}

@@ -1,0 +1,42 @@
+{
+ "rows": [
+  {
+   "table": "gc_state",
+   "key": "c1",
+   "version": 5,
+   "value": "idle"
+  }
+ ],
+ "transactions": [
+  {
+   "name": "refresh",
+   "locks": [],
+   "observe": [],
+   "statements": [
+    {
+     "op": "update",
+     "table": "gc_state",
+     "key": "c1",
+     "value": "refresh",
+     "when": [
+      {
+       "is": "version",
+       "table": "gc_state",
+       "key": "c1",
+       "version": 5
+      }
+     ],
+     "expect": 1
+    }
+   ]
+  }
+ ],
+ "schedule": [
+  {
+   "commit": "refresh"
+  },
+  {
+   "abort": "refresh"
+  }
+ ]
+}

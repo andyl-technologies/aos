@@ -1,0 +1,34 @@
+{"steps":
+ [{"sweep":
+   {"visited": [1, 2], "replica": "a", "cursor": 2, "candidates": [1, 2]}},
+  {"accepted": true},
+  {"reason": "staleVersion", "accepted": false},
+  {"accepted": true},
+  {"reason": "staleVersion", "accepted": false},
+  {"sweep": {"visited": [2], "replica": "a", "cursor": 2, "candidates": [2]}}],
+ "sessions":
+ [{"session": 1,
+   "row":
+   {"state": "committed",
+    "resource_version": 5,
+    "quota_state": "committed",
+    "promote_by": 60,
+    "pins": 1,
+    "expires_at": 100,
+    "declared": {"size": 100, "digest": 7},
+    "completion_receipt": {"upload": 0, "incarnation": 1},
+    "completion_intent": true,
+    "active_slot": false}},
+  {"session": 2,
+   "row":
+   {"state": "abort_pending",
+    "resource_version": 4,
+    "quota_state": "reserved",
+    "promote_by": null,
+    "pins": 1,
+    "expires_at": 100,
+    "declared": {"size": 100, "digest": 7},
+    "completion_receipt": null,
+    "completion_intent": true,
+    "active_slot": true}}],
+ "cursors": [{"replica": "a", "cursor": 2}]}

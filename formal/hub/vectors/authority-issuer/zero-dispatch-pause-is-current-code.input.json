@@ -1,0 +1,112 @@
+{
+ "timing": {
+  "dispatchPause": 0
+ },
+ "steps": [
+  {
+   "op": "install",
+   "publication": {
+    "generation": 1,
+    "state": "blocked",
+    "digest": 10,
+    "expectedGeneration": 0,
+    "expected": null,
+    "validUntil": 0
+   },
+   "clock": {
+    "observedAt": 100,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 2,
+    "state": "admitted",
+    "digest": 20,
+    "expectedGeneration": 1,
+    "expected": {
+     "state": "blocked",
+     "digest": 10
+    },
+    "validUntil": 10000
+   },
+   "clock": {
+    "observedAt": 110,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "issue",
+   "head": {
+    "generation": 2,
+    "state": "admitted",
+    "digest": 20
+   },
+   "cohort": 1,
+   "purposes": [
+    "write"
+   ],
+   "keyId": 1,
+   "requestedNotAfter": 200,
+   "clock": {
+    "observedAt": 120,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 3,
+    "state": "blocked",
+    "digest": 30,
+    "expectedGeneration": 2,
+    "expected": {
+     "state": "admitted",
+     "digest": 20
+    },
+    "validUntil": 0
+   },
+   "clock": {
+    "observedAt": 130,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 4,
+    "state": "admitted",
+    "digest": 40,
+    "expectedGeneration": 3,
+    "expected": {
+     "state": "blocked",
+     "digest": 30
+    },
+    "validUntil": 20000
+   },
+   "clock": {
+    "observedAt": 201,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 4,
+    "state": "admitted",
+    "digest": 40,
+    "expectedGeneration": 3,
+    "expected": {
+     "state": "blocked",
+     "digest": 30
+    },
+    "validUntil": 20000
+   },
+   "clock": {
+    "observedAt": 202,
+    "uncertainty": 2
+   }
+  }
+ ]
+}

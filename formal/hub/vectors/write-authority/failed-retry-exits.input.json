@@ -1,0 +1,74 @@
+{
+ "placements": [
+  1,
+  2
+ ],
+ "writer": {
+  "placement": 1,
+  "spec": 0,
+  "binding": 0
+ },
+ "steps": [
+  {
+   "op": "fence",
+   "placement": 1,
+   "generation": 1
+  },
+  {
+   "op": "fence",
+   "placement": 2,
+   "generation": 1
+  },
+  {
+   "op": "recordFence",
+   "generation": 1
+  },
+  {
+   "op": "confirm",
+   "generation": 1
+  },
+  {
+   "op": "request",
+   "generation": 1,
+   "candidate": {
+    "placement": 2,
+    "spec": 0,
+    "binding": 0
+   }
+  },
+  {
+   "op": "fail",
+   "generation": 2
+  },
+  {
+   "op": "openTicket",
+   "placement": 1
+  },
+  {
+   "op": "retry",
+   "generation": 2
+  },
+  {
+   "op": "fence",
+   "placement": 1,
+   "generation": 3
+  },
+  {
+   "op": "fence",
+   "placement": 2,
+   "generation": 3
+  },
+  {
+   "op": "recordFence",
+   "generation": 3
+  },
+  {
+   "op": "confirm",
+   "generation": 3
+  },
+  {
+   "op": "openTicket",
+   "placement": 2
+  }
+ ]
+}

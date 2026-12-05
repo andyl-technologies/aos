@@ -1,0 +1,32 @@
+{
+ "rows": [
+  {
+   "table": "tickets",
+   "key": "k1",
+   "version": 2,
+   "value": "t1"
+  },
+  {
+   "table": "jobs",
+   "key": "k2",
+   "version": 1,
+   "value": "active"
+  }
+ ],
+ "statements": [
+  {
+   "op": "delete",
+   "table": "tickets",
+   "key": "k1",
+   "when": [
+    {
+     "is": "version",
+     "table": "tickets",
+     "key": "k1",
+     "version": 2
+    }
+   ],
+   "expect": 1
+  }
+ ]
+}

@@ -1,0 +1,16 @@
+{"statementSnapshot":
+ {"waited": [],
+  "rows":
+  [{"version": 6, "value": "apply", "table": "gc_state", "key": "c1"},
+   {"version": 1, "value": "t1", "table": "tickets", "key": "k1"},
+   {"version": 1, "value": "delete", "table": "jobs", "key": "k1"}],
+  "committed": ["ticket", "apply"],
+  "aborted": []},
+ "serializable":
+ {"waited": [],
+  "rows":
+  [{"version": 5, "value": "idle", "table": "gc_state", "key": "c1"},
+   {"version": 1, "value": "t1", "table": "tickets", "key": "k1"}],
+  "committed": ["ticket"],
+  "aborted": ["apply"]},
+ "agree": false}

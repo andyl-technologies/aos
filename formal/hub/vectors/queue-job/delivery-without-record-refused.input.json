@@ -1,0 +1,18 @@
+{
+ "steps": [
+  {
+   "op": "deliver",
+   "id": "ghost",
+   "worker": "c1",
+   "now": 10
+  },
+  {
+   "op": "finish",
+   "id": "ghost",
+   "claim": 1,
+   "result": "ok",
+   "now": 11,
+   "children": []
+  }
+ ]
+}

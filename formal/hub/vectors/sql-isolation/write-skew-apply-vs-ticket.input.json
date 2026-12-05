@@ -1,0 +1,98 @@
+{
+ "rows": [
+  {
+   "table": "gc_state",
+   "key": "c1",
+   "version": 5,
+   "value": "idle"
+  }
+ ],
+ "transactions": [
+  {
+   "name": "apply",
+   "locks": [],
+   "observe": [
+    {
+     "is": "absent",
+     "table": "tickets",
+     "key": "k1"
+    },
+    {
+     "is": "version",
+     "table": "gc_state",
+     "key": "c1",
+     "version": 5
+    }
+   ],
+   "statements": [
+    {
+     "op": "update",
+     "table": "gc_state",
+     "key": "c1",
+     "value": "apply",
+     "when": [
+      {
+       "is": "version",
+       "table": "gc_state",
+       "key": "c1",
+       "version": 5
+      }
+     ],
+     "expect": 1
+    },
+    {
+     "op": "insert",
+     "table": "jobs",
+     "key": "k1",
+     "value": "delete",
+     "when": [],
+     "expect": 1
+    }
+   ]
+  },
+  {
+   "name": "ticket",
+   "locks": [
+    "gc_state/c1"
+   ],
+   "observe": [
+    {
+     "is": "absent",
+     "table": "jobs",
+     "key": "k1"
+    }
+   ],
+   "statements": [
+    {
+     "op": "touch",
+     "table": "gc_state",
+     "key": "c1",
+     "when": [],
+     "expect": 1
+    },
+    {
+     "op": "insert",
+     "table": "tickets",
+     "key": "k1",
+     "value": "t1",
+     "when": [],
+     "expect": 1
+    }
+   ]
+  }
+ ],
+ "schedule": [
+  {
+   "begin": "apply"
+  },
+  {
+   "begin": "ticket"
+  },
+  {
+   "commit": "ticket"
+  },
+  {
+   "commit": "apply"
+  }
+ ]
+}

@@ -1,0 +1,36 @@
+{
+ "steps": [
+  {
+   "op": "acquire",
+   "now": 0
+  },
+  {
+   "op": "admit",
+   "token": 1
+  },
+  {
+   "op": "acquire",
+   "now": 100
+  },
+  {
+   "op": "acquire",
+   "now": 300
+  },
+  {
+   "op": "stage",
+   "token": 1
+  },
+  {
+   "op": "abort",
+   "token": 1
+  },
+  {
+   "op": "stage",
+   "token": 2
+  },
+  {
+   "op": "publish",
+   "token": 2
+  }
+ ]
+}

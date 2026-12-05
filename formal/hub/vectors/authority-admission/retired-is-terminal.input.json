@@ -1,0 +1,25 @@
+{
+ "steps": [
+  {
+   "op": "decide",
+   "expectedGeneration": 0,
+   "expected": null,
+   "decision": {
+    "state": "retired",
+    "digest": 5
+   }
+  },
+  {
+   "op": "decide",
+   "expectedGeneration": 1,
+   "expected": {
+    "state": "retired",
+    "digest": 5
+   },
+   "decision": {
+    "state": "admitted",
+    "digest": 1
+   }
+  }
+ ]
+}

@@ -1,0 +1,8 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "staleVersion", "accepted": false},
+  {"accepted": true}],
+ "channels": {"resource_version": 2, "frontier": 6, "floor": 6},
+ "attested": [5, 6]}

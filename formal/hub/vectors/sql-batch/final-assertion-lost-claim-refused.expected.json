@@ -1,0 +1,7 @@
+{"statement": 4,
+ "rows":
+ [{"version": 6, "value": "other", "table": "gc_state", "key": "cache1"},
+  {"version": 1, "value": "planned", "table": "plans", "key": "p1"},
+  {"version": 2, "value": "active", "table": "objects", "key": "o1"}],
+ "reason": "check-failed",
+ "committed": false}

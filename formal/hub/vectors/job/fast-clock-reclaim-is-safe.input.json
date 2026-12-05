@@ -1,0 +1,42 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "id": "d1",
+   "payload": "",
+   "needs": []
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w1",
+   "now": 0
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w2",
+   "now": 100000
+  },
+  {
+   "op": "heartbeat",
+   "id": "d1",
+   "claim": 1,
+   "now": 5
+  },
+  {
+   "op": "complete",
+   "id": "d1",
+   "claim": 1,
+   "result": "from-w1",
+   "now": 6
+  },
+  {
+   "op": "complete",
+   "id": "d1",
+   "claim": 2,
+   "result": "from-w2",
+   "now": 100001
+  }
+ ]
+}

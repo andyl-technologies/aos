@@ -1,0 +1,60 @@
+{
+ "ask": [
+  20
+ ],
+ "steps": [
+  {
+   "op": "subscribe",
+   "sub": 1,
+   "index": 5
+  },
+  {
+   "op": "refreshBegin",
+   "id": 10,
+   "sub": 1,
+   "owner": 7,
+   "now": 0
+  },
+  {
+   "op": "refreshStage",
+   "id": 10,
+   "owner": 7,
+   "hash": 100
+  },
+  {
+   "op": "refreshPublish",
+   "id": 10,
+   "owner": 7,
+   "now": 5
+  },
+  {
+   "op": "subscribe",
+   "sub": 2,
+   "index": 1
+  },
+  {
+   "op": "subRetire",
+   "sub": 2,
+   "expectVersion": 0,
+   "now": 10
+  },
+  {
+   "op": "index",
+   "sub": 2,
+   "rev": 2
+  },
+  {
+   "op": "indexFail",
+   "sub": 2
+  },
+  {
+   "op": "indexFail",
+   "sub": 1
+  },
+  {
+   "op": "index",
+   "sub": 1,
+   "rev": 6
+  }
+ ]
+}

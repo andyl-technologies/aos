@@ -1,0 +1,45 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "id": "d1",
+   "payload": "",
+   "needs": []
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w1",
+   "now": 0
+  },
+  {
+   "op": "abandon",
+   "id": "d1",
+   "now": 3
+  },
+  {
+   "op": "complete",
+   "id": "d1",
+   "claim": 1,
+   "result": "late",
+   "now": 4
+  },
+  {
+   "op": "fail",
+   "id": "d1",
+   "claim": 1,
+   "now": 4
+  },
+  {
+   "op": "abandon",
+   "id": "d1",
+   "now": 5
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w2",
+   "now": 100
+  }
+ ]
+}

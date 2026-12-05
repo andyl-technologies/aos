@@ -1,0 +1,15 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "staleToken", "accepted": false},
+  {"accepted": true}],
+ "registry_publication_manifest_sessions":
+ {"state": "accepting",
+  "required_placements": [],
+  "next_chunk_index": 1,
+  "manifest": [11],
+  "lease_token": 2,
+  "lease_expires_at": 900,
+  "chunks": [11]},
+ "epochs_issued": 2}

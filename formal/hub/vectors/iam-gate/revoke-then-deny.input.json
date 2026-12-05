@@ -1,0 +1,71 @@
+{
+  "steps": [
+    {
+      "op": "createPrincipal",
+      "id": 7
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "scope": "org:000000000000000000000000000000a1"
+    },
+    {
+      "op": "addScope",
+      "scope": "registry:000000000000000000000000000000d4",
+      "parent": "org:000000000000000000000000000000a1"
+    },
+    {
+      "op": "grant",
+      "principal": 7,
+      "scope": "org:000000000000000000000000000000a1",
+      "role": "maintainer"
+    },
+    {
+      "op": "issueToken",
+      "id": 1,
+      "owner": 7,
+      "scope": "instance",
+      "perms": [
+        "publish"
+      ]
+    },
+    {
+      "op": "gate",
+      "token": 1,
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 1000,
+      "clock": 10,
+      "permission": "publish",
+      "target": "registry:000000000000000000000000000000d4"
+    },
+    {
+      "op": "revoke",
+      "principal": 7,
+      "scope": "org:000000000000000000000000000000a1"
+    },
+    {
+      "op": "gate",
+      "token": 1,
+      "claims": {
+        "scope": "instance",
+        "perms": [
+          "publish"
+        ]
+      },
+      "expires": 1000,
+      "clock": 10,
+      "permission": "publish",
+      "target": "registry:000000000000000000000000000000d4"
+    },
+    {
+      "op": "revoke",
+      "principal": 7,
+      "scope": "org:000000000000000000000000000000a1"
+    }
+  ]
+}

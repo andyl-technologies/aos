@@ -1,0 +1,9 @@
+{"statement": 4,
+ "rows":
+ [{"version": 6, "value": "claim-a", "table": "gc_state", "key": "cache1"},
+  {"version": 2, "value": "applied", "table": "plans", "key": "p1"},
+  {"version": 3, "value": "tombstoned", "table": "objects", "key": "o1"},
+  {"version": 1, "value": "claim-a", "table": "claims", "key": "p1"},
+  {"version": 1, "value": "ok", "table": "assertions", "key": "p1"}],
+ "reason": "unique-violation",
+ "committed": false}

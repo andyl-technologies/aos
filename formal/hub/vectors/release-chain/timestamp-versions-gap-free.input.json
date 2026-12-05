@@ -1,0 +1,32 @@
+{
+ "steps": [
+  {
+   "op": "commitPublication",
+   "publication": 1
+  },
+  {
+   "op": "commitPublication",
+   "publication": 2
+  },
+  {
+   "op": "timestamp",
+   "version": 1,
+   "publication": 1
+  },
+  {
+   "op": "timestamp",
+   "version": 3,
+   "publication": 2
+  },
+  {
+   "op": "timestamp",
+   "version": 1,
+   "publication": 2
+  },
+  {
+   "op": "timestamp",
+   "version": 2,
+   "publication": 2
+  }
+ ]
+}

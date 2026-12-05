@@ -1,0 +1,28 @@
+{"steps":
+ [{"accepted": true},
+  {"reason": "substituted", "accepted": false},
+  {"reason": "substituted", "accepted": false}],
+ "observed": [],
+ "issued":
+ {"planId": 0,
+  "fence":
+  {"snapshot": 9,
+   "placementVersion": 2,
+   "placement": "pl-1",
+   "job": 1,
+   "bindingVersion": 4,
+   "binding": "bind-1",
+   "authority": 1},
+  "expires": 130,
+  "cursor": 0},
+ "cursor": 0,
+ "current":
+ {"snapshot": 9,
+  "placementVersion": 2,
+  "placement": "pl-1",
+  "job": 1,
+  "bindingVersion": 4,
+  "binding": "bind-1",
+  "authority": 1},
+ "complete": false,
+ "commits": []}

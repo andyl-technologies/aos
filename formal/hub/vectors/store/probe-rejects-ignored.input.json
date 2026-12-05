@@ -1,0 +1,31 @@
+{
+ "class": "ignored",
+ "steps": [
+  {
+   "op": "positiveProbe",
+   "key": "probe",
+   "a": {
+    "digest": 11,
+    "size": 4
+   },
+   "stamp": 0
+  },
+  {
+   "op": "probe",
+   "key": "probe",
+   "a": {
+    "digest": 11,
+    "size": 4
+   },
+   "b": {
+    "digest": 22,
+    "size": 4
+   },
+   "stamp": 0
+  },
+  {
+   "op": "head",
+   "key": "probe"
+  }
+ ]
+}

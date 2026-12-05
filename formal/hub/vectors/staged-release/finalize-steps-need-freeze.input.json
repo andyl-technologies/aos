@@ -1,0 +1,17 @@
+{
+ "steps": [
+  {
+   "op": "writePointers"
+  },
+  {
+   "op": "commit"
+  },
+  {
+   "op": "complete",
+   "now": 1
+  },
+  {
+   "op": "index"
+  }
+ ]
+}

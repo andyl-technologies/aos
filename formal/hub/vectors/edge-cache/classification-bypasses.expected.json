@@ -1,0 +1,17 @@
+{"views": [{"view": 0, "edge": "e1"}, {"view": 0, "edge": "e2"}],
+ "steps":
+ [{"store": true, "bypass": null},
+  {"store": false, "bypass": "writeMethod"},
+  {"store": false, "bypass": "privateRoute"},
+  {"store": false, "bypass": "privateRoute"},
+  {"store": false, "bypass": "authorization"},
+  {"store": false, "bypass": "sessionCookie"},
+  {"store": false, "bypass": "setCookie"},
+  {"store": false, "bypass": "notPublic"},
+  {"store": false, "bypass": "notPublic"},
+  {"store": false, "bypass": "notPublic"},
+  {"store": false, "bypass": "notPublic"}],
+ "originUp": true,
+ "entries": [],
+ "effective": 0,
+ "announced": 0}

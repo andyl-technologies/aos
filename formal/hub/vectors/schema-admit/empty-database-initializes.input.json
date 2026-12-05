@@ -1,0 +1,103 @@
+{
+ "binary": {
+  "lineage": 7,
+  "oldest": 0,
+  "newest": 2
+ },
+ "database": null,
+ "catalogue": {
+  "needs": [],
+  "lengths": [
+   {
+    "generation": 1,
+    "length": 1
+   },
+   {
+    "generation": 2,
+    "length": 2
+   }
+  ]
+ },
+ "steps": [
+  {
+   "op": "boot",
+   "replica": 1,
+   "binary": {
+    "lineage": 7,
+    "oldest": 0,
+    "newest": 2
+   }
+  },
+  {
+   "op": "register",
+   "replica": 1,
+   "now": 0
+  },
+  {
+   "op": "acquire",
+   "replica": 1
+  },
+  {
+   "op": "create",
+   "replica": 1
+  },
+  {
+   "op": "start",
+   "replica": 1
+  },
+  {
+   "op": "finish",
+   "replica": 1
+  },
+  {
+   "op": "statement",
+   "replica": 1
+  },
+  {
+   "op": "finish",
+   "replica": 1
+  },
+  {
+   "op": "start",
+   "replica": 1
+  },
+  {
+   "op": "statement",
+   "replica": 1
+  },
+  {
+   "op": "statement",
+   "replica": 1
+  },
+  {
+   "op": "statement",
+   "replica": 1
+  },
+  {
+   "op": "finish",
+   "replica": 1
+  },
+  {
+   "op": "start",
+   "replica": 1
+  },
+  {
+   "op": "release",
+   "replica": 1
+  },
+  {
+   "op": "register",
+   "replica": 1,
+   "now": 100
+  },
+  {
+   "op": "begin",
+   "replica": 1,
+   "now": 110
+  },
+  {
+   "op": "commit",
+   "replica": 1
+  }
+ ]
+}

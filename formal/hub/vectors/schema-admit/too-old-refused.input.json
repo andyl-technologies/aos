@@ -1,0 +1,15 @@
+{
+ "binary": {
+  "lineage": 7,
+  "oldest": 3,
+  "newest": 6
+ },
+ "database": {
+  "lineage": 7,
+  "generation": 1,
+  "requires": 1,
+  "migrating": false,
+  "progress": 0
+ },
+ "steps": []
+}

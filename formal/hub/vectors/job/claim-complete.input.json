@@ -1,0 +1,23 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "id": "d1",
+   "payload": "POST /hook",
+   "needs": []
+  },
+  {
+   "op": "claim",
+   "id": "d1",
+   "worker": "w1",
+   "now": 100
+  },
+  {
+   "op": "complete",
+   "id": "d1",
+   "claim": 1,
+   "result": "200",
+   "now": 101
+  }
+ ]
+}

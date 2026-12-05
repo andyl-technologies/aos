@@ -1,0 +1,11 @@
+{"unreferenced": [],
+ "steps":
+ [{"reason": "notLinked", "accepted": false},
+  {"reason": "notLinked", "accepted": false},
+  {"reason": "notLinked", "accepted": false},
+  {"accepted": true},
+  {"reason": "notLinked", "accepted": false}],
+ "oci_tags": [],
+ "oci_tag_history": [],
+ "oci_repository_objects": [{"repository": 2, "digest": 7}],
+ "oci_release_roots": []}

@@ -1,0 +1,12 @@
+{"steps":
+ [{"context":
+   {"requestId": 1, "client": "203.0.113.9", "authority": "hub.example"},
+   "accepted": true},
+  {"context": null, "accepted": true},
+  {"context": null, "accepted": true},
+  {"reason": "replayed", "accepted": false},
+  {"context": null, "accepted": true},
+  {"context": null, "accepted": true},
+  {"reason": "expired", "accepted": false}],
+ "nonces": [],
+ "handled": [1]}

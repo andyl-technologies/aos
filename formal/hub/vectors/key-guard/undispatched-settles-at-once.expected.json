@@ -1,0 +1,41 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "notRunning", "accepted": false},
+  {"accepted": true},
+  {"receipt":
+   {"result": {"result": "notPerformed"},
+    "released": null,
+    "kind": {"size": 4, "kind": "put", "digest": 11}},
+   "accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "keys":
+ [{"runs": [{"id": 11, "count": 1}],
+   "running": false,
+   "receipts":
+   [{"receipt":
+     {"result": {"result": "notPerformed"},
+      "released": null,
+      "kind": {"size": 4, "kind": "put", "digest": 11}},
+     "id": 10},
+    {"receipt":
+     {"result": {"upload": 0, "result": "stored", "incarnation": 1},
+      "released": null,
+      "kind": {"size": 4, "kind": "put", "digest": 11}},
+     "id": 11}],
+   "pending": null,
+   "object":
+   {"written": 0, "upload": 0, "stamp": 1, "size": 4, "etag": 11, "digest": 11},
+   "now": 0,
+   "nextUpload": 1,
+   "live": true,
+   "landings": 1,
+   "landed": null,
+   "key": "k",
+   "incarnation": 1,
+   "flights": [],
+   "done": [],
+   "attempts": 2}]}

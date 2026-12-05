@@ -1,0 +1,52 @@
+{
+ "active": 10,
+ "steps": [
+  {
+   "op": "boot",
+   "replica": 1,
+   "keys": [
+    10
+   ]
+  },
+  {
+   "op": "join",
+   "replica": 1
+  },
+  {
+   "op": "cancel"
+  },
+  {
+   "op": "announce",
+   "key": 20
+  },
+  {
+   "op": "announce",
+   "key": 30
+  },
+  {
+   "op": "cancel"
+  },
+  {
+   "op": "announce",
+   "key": 30
+  },
+  {
+   "op": "learn",
+   "replica": 1,
+   "key": 30
+  },
+  {
+   "op": "ack",
+   "replica": 1
+  },
+  {
+   "op": "beginReseal"
+  },
+  {
+   "op": "cancel"
+  },
+  {
+   "op": "verify"
+  }
+ ]
+}

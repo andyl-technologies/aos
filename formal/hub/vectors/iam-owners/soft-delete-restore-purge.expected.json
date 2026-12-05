@@ -1,0 +1,12 @@
+{"steps":
+ [{"accepted": true},
+  {"reason": "wrongPhase", "accepted": false},
+  {"reason": "wrongPhase", "accepted": false},
+  {"accepted": true},
+  {"reason": "wrongPhase", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "noSuchOrg", "accepted": false}],
+ "stamp": 5,
+ "orgs": []}

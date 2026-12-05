@@ -1,0 +1,13 @@
+{"statementSnapshot":
+ {"waited": [],
+  "rows":
+  [{"version": 6, "value": "refresh", "table": "gc_state", "key": "c1"}],
+  "committed": ["refresh"],
+  "aborted": ["apply"]},
+ "serializable":
+ {"waited": [],
+  "rows":
+  [{"version": 6, "value": "refresh", "table": "gc_state", "key": "c1"}],
+  "committed": ["refresh"],
+  "aborted": ["apply"]},
+ "agree": true}

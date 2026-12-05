@@ -1,0 +1,20 @@
+{
+ "rows": [
+  {
+   "table": "claims",
+   "key": "p1",
+   "version": 1,
+   "value": "claim-a"
+  }
+ ],
+ "statements": [
+  {
+   "op": "insert",
+   "table": "claims",
+   "key": "p1",
+   "value": "claim-b",
+   "when": [],
+   "expect": 1
+  }
+ ]
+}

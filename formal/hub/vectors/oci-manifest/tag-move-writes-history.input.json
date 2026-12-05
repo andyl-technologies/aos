@@ -1,0 +1,32 @@
+{
+ "steps": [
+  {
+   "op": "link",
+   "repository": 1,
+   "digest": 7
+  },
+  {
+   "op": "link",
+   "repository": 1,
+   "digest": 8
+  },
+  {
+   "op": "setTag",
+   "repository": 1,
+   "tag": 0,
+   "digest": 7
+  },
+  {
+   "op": "setTag",
+   "repository": 1,
+   "tag": 0,
+   "digest": 8
+  },
+  {
+   "op": "setTag",
+   "repository": 1,
+   "tag": 0,
+   "digest": 8
+  }
+ ]
+}

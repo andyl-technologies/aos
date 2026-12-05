@@ -1,0 +1,28 @@
+{
+  "steps": [
+    {
+      "op": "issue",
+      "kind": "oidcFlow",
+      "binding": 5,
+      "clock": 0
+    },
+    {
+      "op": "consume",
+      "key": 1,
+      "binding": 5,
+      "clock": 600
+    },
+    {
+      "op": "issue",
+      "kind": "webauthnChallenge",
+      "binding": 5,
+      "clock": 0
+    },
+    {
+      "op": "consume",
+      "key": 2,
+      "binding": 5,
+      "clock": 299
+    }
+  ]
+}

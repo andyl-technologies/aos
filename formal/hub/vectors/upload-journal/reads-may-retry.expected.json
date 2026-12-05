@@ -1,0 +1,18 @@
+{"turns":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "attemptDiffers", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "journal":
+ {"settled": null,
+  "part/v1": [],
+  "effect/v1":
+  [{"terminal": 5, "read": true, "pending": null, "effect": 3, "attempts": 2}],
+  "complete/v1": null,
+  "clock-floor/v1": 15,
+  "cleanup-at/v1": 87400,
+  "busy": null,
+  "admission/v1": 1000,
+  "abort/v1": null}}

@@ -1,0 +1,108 @@
+{
+ "world": {
+  "quota": 200
+ },
+ "hashes": [
+  1,
+  2,
+  3
+ ],
+ "steps": [
+  {
+   "op": "ticketBegin",
+   "id": 1,
+   "key": {
+    "kind": "nar",
+    "nar": 1
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 0
+  },
+  {
+   "op": "ticketBegin",
+   "id": 2,
+   "key": {
+    "kind": "nar",
+    "nar": 2
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 0
+  },
+  {
+   "op": "upload",
+   "id": 2,
+   "etag": 502
+  },
+  {
+   "op": "ticketRecover",
+   "id": 1,
+   "now": 360
+  },
+  {
+   "op": "ticketRecover",
+   "id": 2,
+   "now": 360
+  },
+  {
+   "op": "ticketBegin",
+   "id": 3,
+   "key": {
+    "kind": "nar",
+    "nar": 3
+   },
+   "placement": "primary",
+   "size": 100,
+   "now": 361
+  },
+  {
+   "op": "ticketAbort",
+   "id": 3,
+   "now": 362
+  },
+  {
+   "op": "ticketBegin",
+   "id": 4,
+   "key": {
+    "kind": "nar",
+    "nar": 2
+   },
+   "placement": "primary",
+   "size": 70,
+   "now": 363
+  },
+  {
+   "op": "upload",
+   "id": 4,
+   "etag": 602
+  },
+  {
+   "op": "ticketComplete",
+   "id": 4,
+   "now": 364
+  },
+  {
+   "op": "ticketBegin",
+   "id": 5,
+   "key": {
+    "kind": "nar",
+    "nar": 4
+   },
+   "placement": "primary",
+   "size": 131,
+   "now": 365
+  },
+  {
+   "op": "ticketBegin",
+   "id": 5,
+   "key": {
+    "kind": "nar",
+    "nar": 4
+   },
+   "placement": "primary",
+   "size": 130,
+   "now": 366
+  }
+ ]
+}

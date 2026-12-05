@@ -1,0 +1,18 @@
+{"views": [{"view": 2, "edge": "e1"}, {"view": 2, "edge": "e2"}],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "notAnnounced", "accepted": false},
+  {"accepted": true},
+  {"reason": "changePending", "accepted": false},
+  {"accepted": true},
+  {"reason": "edgeBehind", "accepted": false},
+  {"reason": "unknownEdge", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "originUp": true,
+ "entries": [],
+ "effective": 2,
+ "announced": 2}

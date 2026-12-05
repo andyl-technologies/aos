@@ -1,0 +1,20 @@
+{
+  "grants": [
+    {
+      "scope": "org:000000000000000000000000000000a1",
+      "role": "viewer"
+    },
+    {
+      "scope": "project:000000000000000000000000000000c3",
+      "role": "maintainer"
+    }
+  ],
+  "permission": "channel.advance",
+  "target": "registry:000000000000000000000000000000d4",
+  "ancestors": [
+    "registry:000000000000000000000000000000d4",
+    "project:000000000000000000000000000000c3",
+    "org:000000000000000000000000000000a1",
+    "instance"
+  ]
+}

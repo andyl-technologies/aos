@@ -1,0 +1,46 @@
+{
+ "deletes": [
+  {
+   "executor": "conditional",
+   "receipt": false,
+   "key": 4,
+   "recorded": 9,
+   "omitNull": false
+  },
+  {
+   "executor": "conditional",
+   "receipt": false,
+   "key": 4,
+   "recorded": null,
+   "omitNull": false
+  },
+  {
+   "executor": "conditional",
+   "receipt": true,
+   "key": 4,
+   "recorded": null,
+   "omitNull": false
+  },
+  {
+   "executor": "conditional",
+   "receipt": true,
+   "key": 4,
+   "recorded": 9,
+   "omitNull": false
+  },
+  {
+   "executor": "conditional",
+   "receipt": false,
+   "key": 4,
+   "recorded": null,
+   "omitNull": true
+  },
+  {
+   "executor": "conditional",
+   "receipt": true,
+   "key": 4,
+   "recorded": null,
+   "omitNull": true
+  }
+ ]
+}

@@ -1,0 +1,15 @@
+{"views": [{"view": 1, "edge": "e1"}, {"view": 1, "edge": "e2"}],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "bypass:authorization", "accepted": false},
+  {"reason": "bypass:sessionCookie", "accepted": false},
+  {"reason": "bypass:setCookie", "accepted": false},
+  {"reason": "bypass:notPublic", "accepted": false},
+  {"hit": null}],
+ "originUp": true,
+ "entries": [],
+ "effective": 1,
+ "announced": 1}

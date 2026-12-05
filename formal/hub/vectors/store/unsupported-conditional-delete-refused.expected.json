@@ -1,0 +1,12 @@
+{"objects": [{"object": null, "key": "k"}],
+ "now": 0,
+ "nextUpload": 1,
+ "answers":
+ [{"upload": 0, "etag": 7, "answer": "stored"},
+  {"answer": "unsupported"},
+  {"object":
+   {"written": 0, "upload": 0, "stamp": 0, "size": 3, "etag": 7, "digest": 7},
+   "answer": "found"},
+  {"answer": "deleted"},
+  {"answer": "deleted"},
+  {"answer": "absent"}]}

@@ -1,0 +1,44 @@
+{
+ "placements": [
+  0
+ ],
+ "objects": [
+  {
+   "placement": 0,
+   "digest": 7
+  }
+ ],
+ "steps": [
+  {
+   "op": "retire"
+  },
+  {
+   "op": "fence"
+  },
+  {
+   "op": "inventory",
+   "placement": 0
+  },
+  {
+   "op": "fail"
+  },
+  {
+   "op": "remove",
+   "placement": 0,
+   "digest": 7
+  },
+  {
+   "op": "retry"
+  },
+  {
+   "op": "fence"
+  },
+  {
+   "op": "inventory",
+   "placement": 0
+  },
+  {
+   "op": "commit"
+  }
+ ]
+}

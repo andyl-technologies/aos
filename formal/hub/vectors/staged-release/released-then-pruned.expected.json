@@ -1,0 +1,14 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "tooRecent", "accepted": false},
+  {"reason": "wrongState", "accepted": false},
+  {"accepted": true}],
+ "staged_releases":
+ {"updated_at": 20,
+  "state": null,
+  "publication_state": "ready",
+  "indexed": true}}

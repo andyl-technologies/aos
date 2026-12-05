@@ -1,0 +1,60 @@
+{
+ "steps": [
+  {
+   "op": "define",
+   "resource": "gateway/g",
+   "needsPin": false
+  },
+  {
+   "op": "stage",
+   "resource": "gateway/g",
+   "content": "c"
+  },
+  {
+   "op": "enable",
+   "resource": "gateway/g"
+  },
+  {
+   "op": "publish",
+   "resource": "gateway/g",
+   "revision": 1,
+   "expected": 0
+  },
+  {
+   "op": "enable",
+   "resource": "gateway/g"
+  },
+  {
+   "op": "observe",
+   "resource": "gateway/g",
+   "revision": 1,
+   "ready": false
+  },
+  {
+   "op": "enable",
+   "resource": "gateway/g"
+  },
+  {
+   "op": "observe",
+   "resource": "gateway/g",
+   "revision": 1,
+   "ready": true
+  },
+  {
+   "op": "enable",
+   "resource": "gateway/g"
+  },
+  {
+   "op": "enable",
+   "resource": "gateway/g"
+  },
+  {
+   "op": "disable",
+   "resource": "gateway/g"
+  },
+  {
+   "op": "disable",
+   "resource": "gateway/g"
+  }
+ ]
+}

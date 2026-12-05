@@ -1,0 +1,3 @@
+{"matches": [false, true, true],
+ "conjunctions": [[{"version": "1.0.0-alpha", "operator": ">="}]],
+ "canonical": ">=1.0.0-alpha"}

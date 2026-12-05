@@ -1,0 +1,10 @@
+{"status": 304,
+ "sends_body": false,
+ "metadata":
+ {"last_modified": 150,
+  "etag": {"weak": false, "opaque": "v1"},
+  "content_range": null,
+  "content_length": null,
+  "cache_control": "public, max-age=60, must-revalidate",
+  "accept_ranges": true},
+ "decision": "not_modified"}

@@ -1,0 +1,28 @@
+{
+  "releases": [
+    {
+      "release_id": 1,
+      "tag": "1.0.0",
+      "verified_tag_oid": {
+        "algorithm": "sha1",
+        "digest": "0202020202020202020202020202020202020202"
+      },
+      "tagged_at": 100,
+      "verified": true,
+      "complete_artifact_snapshot": true
+    },
+    {
+      "release_id": 2,
+      "tag": "1.0.0",
+      "verified_tag_oid": {
+        "algorithm": "sha1",
+        "digest": "0101010101010101010101010101010101010101"
+      },
+      "tagged_at": 100,
+      "verified": true,
+      "complete_artifact_snapshot": true
+    }
+  ],
+  "count": 2,
+  "include_prereleases": false
+}

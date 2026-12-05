@@ -1,0 +1,37 @@
+{
+ "state": {
+  "epoch": 0,
+  "stored": [
+   "a",
+   "b"
+  ],
+  "referenced": [
+   "a"
+  ]
+ },
+ "steps": [
+  {
+   "op": "capture",
+   "collector": "gc"
+  },
+  {
+   "op": "plan",
+   "collector": "gc",
+   "delete": [
+    "a",
+    "b"
+   ]
+  },
+  {
+   "op": "plan",
+   "collector": "gc",
+   "delete": [
+    "b"
+   ]
+  },
+  {
+   "op": "apply",
+   "collector": "gc"
+  }
+ ]
+}

@@ -1,0 +1,23 @@
+{"webhook_deliveries":
+ [{"webhook_id": "hook-1",
+   "state": "pending",
+   "outbox_event_id": 1,
+   "next_attempt_at": null,
+   "finished_at": null,
+   "failure": null,
+   "claims": 2,
+   "claim_owner": "w-2",
+   "claim_expires_at": 60,
+   "attempts": 0}],
+ "verify": [],
+ "steps":
+ [{"accepted": true},
+  {"reason": "webhookActive", "accepted": false},
+  {"accepted": true},
+  {"reason": "stillClaimed", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "posts": [],
+ "posting": {"valid": true, "may_post": []},
+ "deleted_webhooks": [],
+ "backoff_secs": []}

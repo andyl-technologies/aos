@@ -1,0 +1,28 @@
+{
+ "steps": [
+  {
+   "op": "acquire",
+   "actor": "a",
+   "now": 0,
+   "token": "t1"
+  },
+  {
+   "op": "acquire",
+   "actor": "b",
+   "now": 299,
+   "token": "t2"
+  },
+  {
+   "op": "acquire",
+   "actor": "b",
+   "now": 300,
+   "token": "t2"
+  },
+  {
+   "op": "write",
+   "actor": "b",
+   "now": 300,
+   "value": "from-b"
+  }
+ ]
+}

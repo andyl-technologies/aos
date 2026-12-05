@@ -1,0 +1,15 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "versionNotNext", "accepted": false},
+  {"reason": "versionNotNext", "accepted": false},
+  {"accepted": true}],
+ "release_timestamp_publications":
+ [{"timestamp_version": 1, "publication": 1},
+  {"timestamp_version": 2, "publication": 2}],
+ "release_channel_advances": [],
+ "release_bundles": [],
+ "publications":
+ [{"state": "committed", "publication": 1},
+  {"state": "committed", "publication": 2}]}

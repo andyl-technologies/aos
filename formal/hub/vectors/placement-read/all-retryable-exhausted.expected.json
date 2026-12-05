@@ -1,0 +1,5 @@
+{"status": 502,
+ "reason": "exhausted",
+ "plan": [1, 2],
+ "order": [1, 2],
+ "answer": "failure"}

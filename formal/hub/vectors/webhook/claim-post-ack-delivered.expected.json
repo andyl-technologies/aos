@@ -1,0 +1,21 @@
+{"webhook_deliveries":
+ [{"webhook_id": "hook-1",
+   "state": "delivered",
+   "outbox_event_id": 1,
+   "next_attempt_at": null,
+   "finished_at": 3,
+   "failure": null,
+   "claims": 1,
+   "claim_owner": null,
+   "claim_expires_at": null,
+   "attempts": 0}],
+ "verify": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true}],
+ "posts": [{"delivery_id": {"webhook": "hook-1", "event": 1}, "claim": 1}],
+ "posting": {"valid": true, "may_post": []},
+ "deleted_webhooks": [],
+ "backoff_secs": []}

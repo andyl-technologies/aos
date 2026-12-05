@@ -1,0 +1,34 @@
+{
+ "steps": [
+  {
+   "op": "publicationBegins"
+  },
+  {
+   "op": "publicationEnds",
+   "committed": true
+  },
+  {
+   "op": "install",
+   "base": 0,
+   "candidate": {
+    "source": 1,
+    "content": 20,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  },
+  {
+   "op": "install",
+   "base": 0,
+   "candidate": {
+    "source": 0,
+    "content": 10,
+    "roster": 1,
+    "rosterChained": true,
+    "tagsVerified": true
+   }
+  }
+ ],
+ "snapshots": []
+}

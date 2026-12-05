@@ -1,0 +1,81 @@
+{
+ "rules": "fenceExpires",
+ "steps": [
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "overwritten"
+  },
+  {
+   "op": "dispatch",
+   "key": "overwritten"
+  },
+  {
+   "op": "crash",
+   "key": "overwritten"
+  },
+  {
+   "op": "settle",
+   "key": "overwritten"
+  },
+  {
+   "op": "begin",
+   "id": 20,
+   "kind": "put",
+   "digest": 22,
+   "size": 4,
+   "key": "overwritten"
+  },
+  {
+   "op": "dispatch",
+   "key": "overwritten"
+  },
+  {
+   "op": "land",
+   "attempt": 1,
+   "key": "overwritten"
+  },
+  {
+   "op": "acknowledge",
+   "key": "overwritten"
+  },
+  {
+   "op": "land",
+   "attempt": 0,
+   "key": "overwritten"
+  },
+  {
+   "op": "begin",
+   "id": 10,
+   "kind": "put",
+   "digest": 11,
+   "size": 4,
+   "key": "forgotten"
+  },
+  {
+   "op": "dispatch",
+   "key": "forgotten"
+  },
+  {
+   "op": "land",
+   "attempt": 0,
+   "key": "forgotten"
+  },
+  {
+   "op": "crash",
+   "key": "forgotten"
+  },
+  {
+   "op": "advance",
+   "elapsed": 86400,
+   "key": "forgotten"
+  },
+  {
+   "op": "settle",
+   "key": "forgotten"
+  }
+ ]
+}

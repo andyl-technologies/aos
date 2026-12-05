@@ -1,0 +1,56 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "kind": "reconcile",
+   "target": "route/a",
+   "needs": []
+  },
+  {
+   "op": "retry",
+   "id": 0,
+   "key": "r-0"
+  },
+  {
+   "op": "cancel",
+   "id": 0,
+   "key": "c-1",
+   "now": 5
+  },
+  {
+   "op": "advance",
+   "target": "route/a"
+  },
+  {
+   "op": "retry",
+   "id": 0,
+   "key": "r-1"
+  },
+  {
+   "op": "retry",
+   "id": 0,
+   "key": "r-1"
+  },
+  {
+   "op": "retry",
+   "id": 0,
+   "key": "r-2"
+  },
+  {
+   "op": "retry",
+   "id": 1,
+   "key": "r-1"
+  },
+  {
+   "op": "claim",
+   "id": 1,
+   "worker": "ctl-1",
+   "now": 10
+  },
+  {
+   "op": "child",
+   "id": 1,
+   "claim": 1
+  }
+ ]
+}

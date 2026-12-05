@@ -33,6 +33,9 @@ earlier one defines. Terms used across pages are collected in the
 | [configuration.md](configuration.md) | SQL configuration change-sets and revert, git-backed change requests, and webhook events, signing, and durable delivery. |
 | [control-plane.md](control-plane.md) | The API, CLI, and web console parity contract, the plan/apply mutation protocol, CLI and browser authentication flows, the checked manifests, and the public browser's release, support, and Docs views. |
 | [topology-cutover.md](topology-cutover.md) | The signed evidence bundle for moving a deployment onto the topology model: its artifact and semantic validation rules, and the commands that generate and verify it. |
+| [formal-model.md](formal-model.md) | The Lean specification the Hub is being brought into conformance with: how it is organized, the longevity rules every protocol is held to, its modules, platform assumptions, limits, and conformance vectors. |
+| [formal-model-theorems.md](formal-model-theorems.md) | The theorems, exits, and counterexamples of the formal model, by area. |
+| [formal-model-conformance/README.md](formal-model-conformance/README.md) | Where the implementation stands against the formal model today: a ranked summary and one page per area, each difference with its code location, status, consequence, and supporting theorem. |
 
 ## Crates
 

@@ -1,0 +1,80 @@
+{
+ "steps": [
+  {
+   "op": "claim",
+   "digest": 7
+  },
+  {
+   "op": "put",
+   "digest": 7,
+   "placement": 0
+  },
+  {
+   "op": "releaseClaim",
+   "digest": 7
+  },
+  {
+   "op": "repair",
+   "placement": 0,
+   "digest": 7,
+   "version": 5
+  },
+  {
+   "op": "claim",
+   "digest": 7
+  },
+  {
+   "op": "repair",
+   "placement": 0,
+   "digest": 7,
+   "version": 0
+  },
+  {
+   "op": "releaseClaim",
+   "digest": 7
+  },
+  {
+   "op": "providerDelete",
+   "placement": 0,
+   "digest": 7,
+   "version": 0
+  },
+  {
+   "op": "repair",
+   "placement": 0,
+   "digest": 7,
+   "version": 0
+  },
+  {
+   "op": "providerDelete",
+   "placement": 0,
+   "digest": 7,
+   "version": 0
+  },
+  {
+   "op": "claim",
+   "digest": 8
+  },
+  {
+   "op": "put",
+   "digest": 8,
+   "placement": 0
+  },
+  {
+   "op": "catalog",
+   "digest": 8,
+   "children": [],
+   "placements": [
+    0
+   ],
+   "size": 10,
+   "now": 100
+  },
+  {
+   "op": "repair",
+   "placement": 0,
+   "digest": 8,
+   "version": 1
+  }
+ ]
+}

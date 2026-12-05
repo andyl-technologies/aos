@@ -1,0 +1,17 @@
+{"steps": [{"accepted": true}],
+ "manual_retention_roots":
+ [{"version": 0,
+   "protection": "leased",
+   "lease": {"id": 1, "expires": 20, "begins": 10},
+   "id": 1,
+   "hash": 100,
+   "deleted": false}],
+ "epoch": 1,
+ "cache_retention_subscriptions": [],
+ "cache_retention_refreshes": [],
+ "answers":
+ [{"cutoff": 9, "active": []},
+  {"cutoff": 10, "active": [100]},
+  {"cutoff": 19, "active": [100]},
+  {"cutoff": 20, "active": []}],
+ "all_fresh": true}

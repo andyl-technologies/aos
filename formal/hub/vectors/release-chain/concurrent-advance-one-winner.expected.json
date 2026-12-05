@@ -1,0 +1,23 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "staleGeneration", "accepted": false},
+  {"accepted": true}],
+ "release_timestamp_publications": [],
+ "release_channel_advances":
+ [{"prior_generation": 0, "new_generation": 1, "bundle": 1},
+  {"prior_generation": 1, "new_generation": 2, "bundle": 2}],
+ "release_bundles":
+ [{"stage": "promoted", "bundle": 1}, {"stage": "promoted", "bundle": 2}],
+ "publications":
+ [{"state": "committed", "publication": 1},
+  {"state": "committed", "publication": 2}]}

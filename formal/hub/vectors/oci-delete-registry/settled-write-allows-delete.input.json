@@ -1,0 +1,29 @@
+{
+ "placements": [
+  0
+ ],
+ "objects": [],
+ "steps": [
+  {
+   "op": "write",
+   "placement": 0,
+   "digest": 7
+  },
+  {
+   "op": "retire"
+  },
+  {
+   "op": "fence"
+  },
+  {
+   "op": "settle"
+  },
+  {
+   "op": "inventory",
+   "placement": 0
+  },
+  {
+   "op": "commit"
+  }
+ ]
+}

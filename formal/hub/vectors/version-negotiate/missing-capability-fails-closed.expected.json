@@ -1,0 +1,9 @@
+{"operations":
+ [{"outcome": "missingCapability",
+   "name": "versioned-gc",
+   "capability": "r2_gc_incarnation_v1"},
+  {"version": 2, "outcome": "agreed", "name": "inventory"},
+  {"version": 3, "outcome": "agreed", "name": "serve-console"}],
+ "messages": [],
+ "failClosed": ["versioned-gc"],
+ "deletes": []}

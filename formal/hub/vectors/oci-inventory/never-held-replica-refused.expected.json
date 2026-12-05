@@ -1,0 +1,15 @@
+{"usable": false,
+ "steps":
+ [{"reason": "notHolder", "accepted": false},
+  {"reason": "notHolder", "accepted": false},
+  {"accepted": true},
+  {"reason": "notHolder", "accepted": false},
+  {"reason": "notHolder", "accepted": false}],
+ "replicas":
+ [{"token": null, "replica": 3, "cursor": 0},
+  {"token": 0, "replica": 1, "cursor": 0}],
+ "oci_provider_inventory_generations":
+ {"state": "building", "start_epoch": 0, "objects": []},
+ "objects": [10],
+ "mutation_epoch": 0,
+ "claim_token": 0}

@@ -1,0 +1,47 @@
+{
+ "steps": [
+  {
+   "op": "submit",
+   "kind": "reconcile",
+   "target": "route/a",
+   "needs": []
+  },
+  {
+   "op": "claim",
+   "id": 0,
+   "worker": "ctl-1",
+   "now": 0
+  },
+  {
+   "op": "claim",
+   "id": 0,
+   "worker": "ctl-2",
+   "now": 120
+  },
+  {
+   "op": "claim",
+   "id": 0,
+   "worker": "ctl-3",
+   "now": 240
+  },
+  {
+   "op": "lapse",
+   "id": 0,
+   "now": 239
+  },
+  {
+   "op": "lapse",
+   "id": 0,
+   "now": 240
+  },
+  {
+   "op": "child",
+   "id": 0,
+   "claim": 2
+  }
+ ],
+ "timing": {
+  "maxClaims": 2,
+  "maxAttempts": 2
+ }
+}

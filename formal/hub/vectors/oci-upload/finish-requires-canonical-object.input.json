@@ -1,0 +1,31 @@
+{
+ "expires": 3600,
+ "steps": [
+  {
+   "op": "materialize"
+  },
+  {
+   "op": "renew",
+   "claim": 0,
+   "now": 0
+  },
+  {
+   "op": "claim",
+   "now": 0,
+   "work": 0
+  },
+  {
+   "op": "finish",
+   "claim": 1,
+   "now": 0
+  },
+  {
+   "op": "materialize"
+  },
+  {
+   "op": "finish",
+   "claim": 1,
+   "now": 0
+  }
+ ]
+}

@@ -1,0 +1,84 @@
+{
+ "executor": {
+  "audience": "worker",
+  "deployment": "dep-1",
+  "issuers": [
+   "native-key"
+  ],
+  "versions": [
+   1
+  ],
+  "parsers": [
+   1
+  ],
+  "snapshots": [
+   {
+    "binding": "bind-1",
+    "bindingVersion": 4,
+    "revision": 9,
+    "root": [
+     "tenant",
+     "reg"
+    ],
+    "credentials": [
+     {
+      "purpose": "read",
+      "reference": "cred-r",
+      "generation": 3
+     },
+     {
+      "purpose": "delete",
+      "reference": "cred-d",
+      "generation": 3
+     },
+     {
+      "purpose": "write",
+      "reference": "cred-w",
+      "generation": 3
+     }
+    ],
+    "withdrawn": false
+   }
+  ]
+ },
+ "clock": 101,
+ "plan": {
+  "version": 1,
+  "planId": 11,
+  "operationId": 21,
+  "signer": "native-key",
+  "audience": "worker",
+  "deployment": "dep-1",
+  "issued": 100,
+  "expires": 130,
+  "placement": "pl-1",
+  "placementVersion": 2,
+  "binding": "bind-1",
+  "bindingVersion": 4,
+  "snapshot": 9,
+  "credentials": [
+   {
+    "purpose": "read",
+    "reference": "cred-r",
+    "generation": 3
+   }
+  ],
+  "root": [
+   "tenant",
+   "reg"
+  ],
+  "operation": "run_script",
+  "selector": [
+   "packs",
+   "abc.pack"
+  ],
+  "parser": 1,
+  "cursor": 0,
+  "limits": {
+   "objects": 1,
+   "sourceBytes": 1024,
+   "resultBytes": 1024
+  },
+  "review": null
+ }
+}

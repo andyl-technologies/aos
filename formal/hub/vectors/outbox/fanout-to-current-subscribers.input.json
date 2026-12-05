@@ -1,0 +1,46 @@
+{
+ "steps": [
+  {
+   "op": "subscribe",
+   "webhook": "hook-1"
+  },
+  {
+   "op": "subscribe",
+   "webhook": "hook-2"
+  },
+  {
+   "op": "subscribe",
+   "webhook": "hook-1"
+  },
+  {
+   "op": "commit",
+   "discipline": "derived",
+   "wellFormed": true
+  },
+  {
+   "op": "unsubscribe",
+   "webhook": "hook-2"
+  },
+  {
+   "op": "unsubscribe",
+   "webhook": "hook-3"
+  },
+  {
+   "op": "drain",
+   "id": 0
+  },
+  {
+   "op": "subscribe",
+   "webhook": "hook-3"
+  },
+  {
+   "op": "commit",
+   "discipline": "derived",
+   "wellFormed": true
+  },
+  {
+   "op": "drain",
+   "id": 1
+  }
+ ]
+}

@@ -1,0 +1,46 @@
+{
+ "steps": [
+  {
+   "op": "validate",
+   "lease": {
+    "generation": 3,
+    "state": "admitted",
+    "digest": 3,
+    "cohort": 1,
+    "purposes": [
+     "write"
+    ],
+    "keyId": 1,
+    "issuedAt": 40,
+    "notAfter": 100,
+    "sequence": 7
+   },
+   "purpose": "write",
+   "clock": {
+    "observedAt": 50,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "validate",
+   "lease": {
+    "generation": 1,
+    "state": "admitted",
+    "digest": 1,
+    "cohort": 1,
+    "purposes": [
+     "write"
+    ],
+    "keyId": 1,
+    "issuedAt": 5,
+    "notAfter": 80,
+    "sequence": 2
+   },
+   "purpose": "write",
+   "clock": {
+    "observedAt": 51,
+    "uncertainty": 2
+   }
+  }
+ ]
+}

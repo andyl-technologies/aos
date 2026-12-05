@@ -1,0 +1,8 @@
+{"turns": [
+  {"now": 100, "op": "admit", "expiresAt": 1000},
+  {"now": 97, "op": "admit", "expiresAt": 1000},
+  {"now": 94, "op": "admit", "expiresAt": 1000},
+  {"now": 100, "op": "admit", "expiresAt": 2000},
+  {"now": 95, "op": "retainAbort", "request": 1},
+  {"now": 200, "op": "markSettled", "committed": false}
+]}

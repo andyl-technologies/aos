@@ -1,0 +1,21 @@
+{
+  "op": "access",
+  "visibility": "public",
+  "routes": [
+    {
+      "id": 1,
+      "posture": "public",
+      "mode": "direct",
+      "origin_enforces_boundary": false,
+      "enabled": false
+    }
+  ],
+  "events": [
+    {
+      "set_visibility": "private"
+    },
+    {
+      "enable": 1
+    }
+  ]
+}

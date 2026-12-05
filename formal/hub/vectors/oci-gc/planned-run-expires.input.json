@@ -1,0 +1,123 @@
+{
+ "steps": [
+  {
+   "op": "claim",
+   "digest": 7
+  },
+  {
+   "op": "put",
+   "digest": 7,
+   "placement": 0
+  },
+  {
+   "op": "catalog",
+   "digest": 7,
+   "children": [],
+   "placements": [
+    0
+   ],
+   "size": 10,
+   "now": 100
+  },
+  {
+   "op": "plan",
+   "run": 1,
+   "captured": 2,
+   "candidates": [
+    7
+   ],
+   "targets": [
+    {
+     "digest": 7,
+     "placement": 0,
+     "version": 0
+    }
+   ],
+   "retire": false,
+   "expires": 500
+  },
+  {
+   "op": "expire",
+   "run": 1,
+   "now": 100
+  },
+  {
+   "op": "apply",
+   "run": 1,
+   "now": 600
+  },
+  {
+   "op": "expire",
+   "run": 1,
+   "now": 600
+  },
+  {
+   "op": "apply",
+   "run": 1,
+   "now": 600
+  },
+  {
+   "op": "abort",
+   "run": 1
+  },
+  {
+   "op": "planBlocked",
+   "run": 2
+  },
+  {
+   "op": "plan",
+   "run": 2,
+   "captured": 2,
+   "candidates": [],
+   "targets": [],
+   "retire": false,
+   "expires": 1000
+  },
+  {
+   "op": "apply",
+   "run": 2,
+   "now": 0
+  },
+  {
+   "op": "apply",
+   "run": 3,
+   "now": 0
+  },
+  {
+   "op": "plan",
+   "run": 4,
+   "captured": 0,
+   "candidates": [],
+   "targets": [],
+   "retire": false,
+   "expires": 1000
+  },
+  {
+   "op": "plan",
+   "run": 5,
+   "captured": 2,
+   "candidates": [
+    7
+   ],
+   "targets": [
+    {
+     "digest": 7,
+     "placement": 0,
+     "version": 9
+    }
+   ],
+   "retire": false,
+   "expires": 1000
+  },
+  {
+   "op": "dispatch",
+   "run": 1,
+   "action": 0
+  },
+  {
+   "op": "dispatch",
+   "run": 9,
+   "action": 0
+  }
+ ]
+}

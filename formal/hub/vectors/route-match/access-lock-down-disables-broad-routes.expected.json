@@ -1,0 +1,12 @@
+{"visibility": "private",
+ "routes":
+ [{"posture": "public",
+   "origin_enforces_boundary": false,
+   "mode": "direct",
+   "id": 1,
+   "enabled": false},
+  {"posture": "hub_auth",
+   "origin_enforces_boundary": false,
+   "mode": "proxy",
+   "id": 2,
+   "enabled": true}]}

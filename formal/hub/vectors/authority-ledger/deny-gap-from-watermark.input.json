@@ -1,0 +1,85 @@
+{
+ "requests": [
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 1,
+    "state": "admitted",
+    "digest": 1,
+    "expectedGeneration": 0,
+    "expected": null,
+    "validUntil": 1000
+   }
+  },
+  {
+   "op": "deny",
+   "publication": {
+    "generation": 4,
+    "state": "blocked",
+    "digest": 4,
+    "expectedGeneration": 3,
+    "expected": {
+     "state": "admitted",
+     "digest": 3
+    },
+    "validUntil": 0
+   },
+   "expectedRemote": {
+    "generation": 1,
+    "state": "admitted",
+    "digest": 1
+   }
+  },
+  {
+   "op": "deny",
+   "publication": {
+    "generation": 4,
+    "state": "blocked",
+    "digest": 4,
+    "expectedGeneration": 3,
+    "expected": {
+     "state": "admitted",
+     "digest": 3
+    },
+    "validUntil": 0
+   },
+   "expectedRemote": {
+    "generation": 1,
+    "state": "admitted",
+    "digest": 1
+   }
+  },
+  {
+   "op": "deny",
+   "publication": {
+    "generation": 4,
+    "state": "blocked",
+    "digest": 4,
+    "expectedGeneration": 3,
+    "expected": {
+     "state": "admitted",
+     "digest": 3
+    },
+    "validUntil": 0
+   },
+   "expectedRemote": null
+  },
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 4,
+    "state": "blocked",
+    "digest": 4,
+    "expectedGeneration": 3,
+    "expected": {
+     "state": "admitted",
+     "digest": 3
+    },
+    "validUntil": 0
+   }
+  },
+  {
+   "op": "watermark"
+  }
+ ]
+}

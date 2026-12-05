@@ -1,0 +1,29 @@
+{
+ "steps": [
+  {
+   "op": "subscribe",
+   "webhook": "hook-1"
+  },
+  {
+   "op": "commit",
+   "discipline": "derived",
+   "wellFormed": true
+  },
+  {
+   "op": "drain",
+   "id": 0
+  },
+  {
+   "op": "drain",
+   "id": 0
+  },
+  {
+   "op": "poison",
+   "id": 0
+  },
+  {
+   "op": "stumble",
+   "id": 0
+  }
+ ]
+}

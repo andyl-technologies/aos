@@ -1,0 +1,27 @@
+{
+ "class": "conditional",
+ "steps": [
+  {
+   "op": "put",
+   "key": "k",
+   "digest": 7,
+   "size": 3,
+   "stamp": 0
+  },
+  {
+   "op": "getIfMatch",
+   "key": "k",
+   "etag": 7
+  },
+  {
+   "op": "getIfMatch",
+   "key": "k",
+   "etag": 8
+  },
+  {
+   "op": "getIfMatch",
+   "key": "missing",
+   "etag": 7
+  }
+ ]
+}

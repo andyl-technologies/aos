@@ -1,0 +1,76 @@
+{
+  "steps": [
+    {
+      "op": "createPrincipal",
+      "id": 7
+    },
+    {
+      "op": "createPrincipal",
+      "id": 7
+    },
+    {
+      "op": "deletePrincipal",
+      "id": 8
+    },
+    {
+      "op": "grant",
+      "principal": 8,
+      "scope": "instance",
+      "role": "viewer"
+    },
+    {
+      "op": "issueToken",
+      "id": 1,
+      "owner": 8,
+      "scope": "instance",
+      "perms": []
+    },
+    {
+      "op": "issueToken",
+      "id": 1,
+      "owner": 7,
+      "scope": "instance",
+      "perms": []
+    },
+    {
+      "op": "issueToken",
+      "id": 1,
+      "owner": 7,
+      "scope": "instance",
+      "perms": []
+    },
+    {
+      "op": "revokeToken",
+      "id": 9
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "scope": "org:000000000000000000000000000000a1"
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "scope": "org:000000000000000000000000000000b2"
+    },
+    {
+      "op": "addScope",
+      "scope": "org:000000000000000000000000000000a1",
+      "parent": "instance"
+    },
+    {
+      "op": "addScope",
+      "scope": "registry:000000000000000000000000000000d4",
+      "parent": "project:000000000000000000000000000000c3"
+    },
+    {
+      "op": "softDeleteOrg",
+      "org": 2,
+      "clock": 1
+    },
+    {
+      "op": "restoreOrg",
+      "org": 1
+    }
+  ]
+}

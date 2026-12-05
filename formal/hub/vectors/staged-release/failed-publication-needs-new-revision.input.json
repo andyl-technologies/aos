@@ -1,0 +1,22 @@
+{
+ "steps": [
+  {
+   "op": "failPublication"
+  },
+  {
+   "op": "failPublication"
+  },
+  {
+   "op": "freeze",
+   "now": 1
+  },
+  {
+   "op": "edit",
+   "now": 5
+  },
+  {
+   "op": "freeze",
+   "now": 6
+  }
+ ]
+}

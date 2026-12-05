@@ -1,0 +1,186 @@
+{
+ "edges": [
+  "e1",
+  "e2"
+ ],
+ "steps": [
+  {
+   "op": "announce"
+  },
+  {
+   "op": "adopt",
+   "edge": "e1"
+  },
+  {
+   "op": "adopt",
+   "edge": "e2"
+  },
+  {
+   "op": "change",
+   "resource": {
+    "authority": "hub.example",
+    "path": "/pkg/foo",
+    "query": "",
+    "encoding": "gzip"
+   },
+   "to": {
+    "content": "v1",
+    "immutable": false
+   }
+  },
+  {
+   "op": "announce"
+  },
+  {
+   "op": "adopt",
+   "edge": "e1"
+  },
+  {
+   "op": "adopt",
+   "edge": "e2"
+  },
+  {
+   "op": "change",
+   "resource": {
+    "authority": "hub.example",
+    "path": "/blobs/sha256-ab",
+    "query": "",
+    "encoding": ""
+   },
+   "to": {
+    "content": "blob",
+    "immutable": true
+   }
+  },
+  {
+   "op": "fill",
+   "request": {
+    "resource": {
+     "authority": "hub.example",
+     "path": "/pkg/foo",
+     "query": "",
+     "encoding": "gzip"
+    },
+    "method": "GET",
+    "route": "publicPage",
+    "authorization": false,
+    "sessionCookie": false
+   },
+   "response": {
+    "content": "v1",
+    "generation": 2,
+    "directive": {
+     "maxAge": 30
+    },
+    "setCookie": false,
+    "originIndependent": false
+   },
+   "now": 0
+  },
+  {
+   "op": "fill",
+   "request": {
+    "resource": {
+     "authority": "hub.example",
+     "path": "/blobs/sha256-ab",
+     "query": "",
+     "encoding": ""
+    },
+    "method": "GET",
+    "route": "publicObject",
+    "authorization": false,
+    "sessionCookie": false
+   },
+   "response": {
+    "content": "blob",
+    "generation": 2,
+    "directive": "immutable",
+    "setCookie": false,
+    "originIndependent": true
+   },
+   "now": 0
+  },
+  {
+   "op": "originDown"
+  },
+  {
+   "op": "lookup",
+   "edge": "e1",
+   "request": {
+    "resource": {
+     "authority": "hub.example",
+     "path": "/pkg/foo",
+     "query": "",
+     "encoding": "gzip"
+    },
+    "method": "GET",
+    "route": "publicPage",
+    "authorization": false,
+    "sessionCookie": false
+   },
+   "now": 5
+  },
+  {
+   "op": "lookup",
+   "edge": "e1",
+   "request": {
+    "resource": {
+     "authority": "hub.example",
+     "path": "/blobs/sha256-ab",
+     "query": "",
+     "encoding": ""
+    },
+    "method": "GET",
+    "route": "publicObject",
+    "authorization": false,
+    "sessionCookie": false
+   },
+   "now": 5
+  },
+  {
+   "op": "fill",
+   "request": {
+    "resource": {
+     "authority": "hub.example",
+     "path": "/pkg/foo",
+     "query": "",
+     "encoding": "gzip"
+    },
+    "method": "GET",
+    "route": "publicPage",
+    "authorization": false,
+    "sessionCookie": false
+   },
+   "response": {
+    "content": "v1",
+    "generation": 2,
+    "directive": {
+     "maxAge": 30
+    },
+    "setCookie": false,
+    "originIndependent": false
+   },
+   "now": 6
+  },
+  {
+   "op": "originUp"
+  },
+  {
+   "op": "lookup",
+   "edge": "e1",
+   "request": {
+    "resource": {
+     "authority": "hub.example",
+     "path": "/pkg/foo",
+     "query": "",
+     "encoding": "gzip"
+    },
+    "method": "GET",
+    "route": "publicPage",
+    "authorization": false,
+    "sessionCookie": false
+   },
+   "now": 7
+  }
+ ]
+}

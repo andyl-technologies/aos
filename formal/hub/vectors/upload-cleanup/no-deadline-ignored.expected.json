@@ -1,0 +1,5 @@
+{"specified": {"action": "ignore"},
+ "deadlines": {"terminal": 86900, "abort": null, "abandoned": null},
+ "deadline": null,
+ "current": {"action": "ignore"},
+ "admissible": false}

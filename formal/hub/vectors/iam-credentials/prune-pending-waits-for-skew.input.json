@@ -1,0 +1,31 @@
+{
+  "steps": [
+    {
+      "op": "issue",
+      "kind": "magicLink",
+      "binding": 5,
+      "clock": 0
+    },
+    {
+      "op": "pruneArtifact",
+      "key": 1,
+      "clock": 930
+    },
+    {
+      "op": "pruneArtifact",
+      "key": 1,
+      "clock": 931
+    },
+    {
+      "op": "consume",
+      "key": 1,
+      "binding": 5,
+      "clock": 10
+    },
+    {
+      "op": "pruneArtifact",
+      "key": 1,
+      "clock": 1000
+    }
+  ]
+}

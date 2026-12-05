@@ -1,0 +1,108 @@
+{
+ "steps": [
+  {
+   "op": "catalog",
+   "digest": 9,
+   "children": [
+    5
+   ],
+   "placements": [
+    0
+   ],
+   "size": 1,
+   "now": 0
+  },
+  {
+   "op": "put",
+   "digest": 9,
+   "placement": 0
+  },
+  {
+   "op": "claim",
+   "digest": 9
+  },
+  {
+   "op": "claim",
+   "digest": 9
+  },
+  {
+   "op": "catalog",
+   "digest": 9,
+   "children": [],
+   "placements": [
+    0
+   ],
+   "size": 1,
+   "now": 0
+  },
+  {
+   "op": "put",
+   "digest": 9,
+   "placement": 0
+  },
+  {
+   "op": "catalog",
+   "digest": 9,
+   "children": [
+    5
+   ],
+   "placements": [
+    0
+   ],
+   "size": 1,
+   "now": 0
+  },
+  {
+   "op": "claim",
+   "digest": 5
+  },
+  {
+   "op": "put",
+   "digest": 5,
+   "placement": 0
+  },
+  {
+   "op": "catalog",
+   "digest": 5,
+   "children": [],
+   "placements": [
+    0
+   ],
+   "size": 10,
+   "now": 100
+  },
+  {
+   "op": "claim",
+   "digest": 5
+  },
+  {
+   "op": "catalog",
+   "digest": 9,
+   "children": [
+    5
+   ],
+   "placements": [
+    0
+   ],
+   "size": 1,
+   "now": 0
+  },
+  {
+   "op": "releaseClaim",
+   "digest": 9
+  },
+  {
+   "op": "addRoot",
+   "kind": "tag",
+   "source": 1,
+   "digest": 99
+  },
+  {
+   "op": "dropRoot",
+   "kind": "tag",
+   "source": 1,
+   "digest": 9,
+   "now": 0
+  }
+ ]
+}

@@ -1,0 +1,30 @@
+{"steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "missingEvidence", "accepted": false},
+  {"accepted": true},
+  {"accepted": true}],
+ "scans":
+ [{"placement": "p1",
+   "phase": "claimed",
+   "owner": "r1",
+   "operation": 1,
+   "expires": 600,
+   "claims": 1}],
+ "placements":
+ [{"store":
+   [{"size": 3, "key": "k1", "digest": 7},
+    {"size": 4, "key": "k2", "digest": 8}],
+   "status": "complete",
+   "placement": "p1",
+   "evidence":
+   [{"size": 3, "key": "k1", "digest": 7},
+    {"size": 4, "key": "k2", "digest": 8}]},
+  {"store": [], "status": "syncing", "placement": "p2", "evidence": []}],
+ "live":
+ [{"size": 3, "key": "k1", "digest": 7}, {"size": 4, "key": "k2", "digest": 8}]}

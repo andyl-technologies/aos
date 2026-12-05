@@ -1,0 +1,44 @@
+{
+ "steps": [],
+ "snapshots": [
+  {
+   "op": "begin",
+   "id": 1,
+   "release": 7
+  },
+  {
+   "op": "complete",
+   "id": 1
+  },
+  {
+   "op": "begin",
+   "id": 2,
+   "release": 8
+  },
+  {
+   "op": "begin",
+   "id": 2,
+   "release": 9
+  },
+  {
+   "op": "fail",
+   "id": 2
+  },
+  {
+   "op": "complete",
+   "id": 2
+  },
+  {
+   "op": "prune",
+   "id": 2
+  },
+  {
+   "op": "complete",
+   "id": 9
+  },
+  {
+   "op": "fail",
+   "id": 9
+  }
+ ]
+}

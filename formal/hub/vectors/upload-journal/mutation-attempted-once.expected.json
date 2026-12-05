@@ -1,0 +1,27 @@
+{"turns":
+ [{"accepted": true},
+  {"accepted": true},
+  {"reason": "outcomeUnknown", "accepted": false},
+  {"reason": "effectBusy", "accepted": false},
+  {"reason": "attemptDiffers", "accepted": false},
+  {"reason": "effectBusy", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "originalDiffers", "accepted": false},
+  {"accepted": true}],
+ "journal":
+ {"settled": null,
+  "part/v1": [],
+  "effect/v1":
+  [{"terminal": 900,
+    "read": false,
+    "pending": null,
+    "effect": 1,
+    "attempts": 1},
+   {"terminal": null, "read": false, "pending": 9, "effect": 2, "attempts": 1}],
+  "complete/v1": null,
+  "clock-floor/v1": 19,
+  "cleanup-at/v1": 87400,
+  "busy": 2,
+  "admission/v1": 1000,
+  "abort/v1": null}}

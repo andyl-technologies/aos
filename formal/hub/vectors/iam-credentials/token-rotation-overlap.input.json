@@ -1,0 +1,52 @@
+{
+  "steps": [
+    {
+      "op": "issueToken",
+      "perms": [
+        "read",
+        "publish"
+      ],
+      "clock": 0
+    },
+    {
+      "op": "rotateToken",
+      "id": 1,
+      "clock": 1000
+    },
+    {
+      "op": "tokenLive",
+      "id": 1,
+      "clock": 4599
+    },
+    {
+      "op": "tokenLive",
+      "id": 1,
+      "clock": 4600
+    },
+    {
+      "op": "tokenLive",
+      "id": 2,
+      "clock": 4600
+    },
+    {
+      "op": "rotateToken",
+      "id": 1,
+      "clock": 1001
+    },
+    {
+      "op": "pruneToken",
+      "id": 1,
+      "clock": 4630
+    },
+    {
+      "op": "pruneToken",
+      "id": 1,
+      "clock": 4631
+    },
+    {
+      "op": "tokenLive",
+      "id": 1,
+      "clock": 1001
+    }
+  ]
+}

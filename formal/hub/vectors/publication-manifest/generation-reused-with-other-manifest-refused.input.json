@@ -1,0 +1,20 @@
+{
+ "steps": [
+  {
+   "op": "begin",
+   "now": 0,
+   "manifest": [
+    11,
+    12
+   ]
+  },
+  {
+   "op": "begin",
+   "now": 5000,
+   "manifest": [
+    21,
+    22
+   ]
+  }
+ ]
+}

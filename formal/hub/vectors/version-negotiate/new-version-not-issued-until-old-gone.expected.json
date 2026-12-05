@@ -1,0 +1,20 @@
+{"rollout":
+ {"steps":
+  [{"accepted": true},
+   {"accepted": true},
+   {"reason": "notCommon", "accepted": false},
+   {"accepted": true},
+   {"accepted": true},
+   {"accepted": true},
+   {"reason": "notRegistered", "accepted": false},
+   {"accepted": true},
+   {"reason": "notRegistered", "accepted": false},
+   {"accepted": true}],
+  "registered": [1],
+  "issuable": [1, 2],
+  "inflight": [2],
+  "delivered": [{"version": 2, "release": 1}]},
+ "operations": [],
+ "messages": [],
+ "failClosed": [],
+ "deletes": []}

@@ -1,0 +1,177 @@
+{
+ "steps": [
+  {
+   "op": "install",
+   "publication": {
+    "generation": 1,
+    "state": "blocked",
+    "digest": 10,
+    "expectedGeneration": 0,
+    "expected": null,
+    "validUntil": 0
+   },
+   "clock": {
+    "observedAt": 100,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "publish",
+   "publication": {
+    "generation": 2,
+    "state": "admitted",
+    "digest": 20,
+    "expectedGeneration": 1,
+    "expected": {
+     "state": "blocked",
+     "digest": 10
+    },
+    "validUntil": 10000
+   },
+   "clock": {
+    "observedAt": 110,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "issue",
+   "head": {
+    "generation": 2,
+    "state": "admitted",
+    "digest": 20
+   },
+   "cohort": 1,
+   "purposes": [
+    "write"
+   ],
+   "keyId": 1,
+   "requestedNotAfter": 200,
+   "clock": {
+    "observedAt": 120,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "denyGap",
+   "publication": {
+    "generation": 5,
+    "state": "blocked",
+    "digest": 50,
+    "expectedGeneration": 4,
+    "expected": {
+     "state": "admitted",
+     "digest": 44
+    },
+    "validUntil": 0
+   },
+   "expectedRemote": {
+    "generation": 1,
+    "state": "blocked",
+    "digest": 10
+   },
+   "clock": {
+    "observedAt": 125,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "denyGap",
+   "publication": {
+    "generation": 5,
+    "state": "admitted",
+    "digest": 50,
+    "expectedGeneration": 4,
+    "expected": {
+     "state": "blocked",
+     "digest": 44
+    },
+    "validUntil": 9000
+   },
+   "expectedRemote": {
+    "generation": 2,
+    "state": "admitted",
+    "digest": 20
+   },
+   "clock": {
+    "observedAt": 125,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "denyGap",
+   "publication": {
+    "generation": 2,
+    "state": "blocked",
+    "digest": 22,
+    "expectedGeneration": 1,
+    "expected": {
+     "state": "blocked",
+     "digest": 10
+    },
+    "validUntil": 0
+   },
+   "expectedRemote": {
+    "generation": 2,
+    "state": "admitted",
+    "digest": 20
+   },
+   "clock": {
+    "observedAt": 125,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "denyGap",
+   "publication": {
+    "generation": 3,
+    "state": "blocked",
+    "digest": 33,
+    "expectedGeneration": 2,
+    "expected": {
+     "state": "admitted",
+     "digest": 99
+    },
+    "validUntil": 0
+   },
+   "expectedRemote": {
+    "generation": 2,
+    "state": "admitted",
+    "digest": 20
+   },
+   "clock": {
+    "observedAt": 125,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "denyGap",
+   "publication": {
+    "generation": 5,
+    "state": "blocked",
+    "digest": 50,
+    "expectedGeneration": 4,
+    "expected": {
+     "state": "admitted",
+     "digest": 44
+    },
+    "validUntil": 0
+   },
+   "expectedRemote": {
+    "generation": 2,
+    "state": "admitted",
+    "digest": 20
+   },
+   "clock": {
+    "observedAt": 125,
+    "uncertainty": 2
+   }
+  },
+  {
+   "op": "cutoff",
+   "clock": {
+    "observedAt": 125,
+    "uncertainty": 2
+   }
+  }
+ ]
+}

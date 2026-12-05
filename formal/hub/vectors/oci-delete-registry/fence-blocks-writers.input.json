@@ -1,0 +1,35 @@
+{
+ "placements": [
+  0
+ ],
+ "objects": [],
+ "steps": [
+  {
+   "op": "fence"
+  },
+  {
+   "op": "write",
+   "placement": 0,
+   "digest": 7
+  },
+  {
+   "op": "remove",
+   "placement": 0,
+   "digest": 7
+  },
+  {
+   "op": "retire"
+  },
+  {
+   "op": "fail"
+  },
+  {
+   "op": "write",
+   "placement": 0,
+   "digest": 7
+  },
+  {
+   "op": "land"
+  }
+ ]
+}

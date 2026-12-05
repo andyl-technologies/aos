@@ -1,0 +1,61 @@
+{
+ "steps": [
+  {
+   "op": "commitPublication",
+   "publication": 1
+  },
+  {
+   "op": "commitPublication",
+   "publication": 2
+  },
+  {
+   "op": "admit",
+   "bundle": 1,
+   "publication": 1
+  },
+  {
+   "op": "stage",
+   "bundle": 1
+  },
+  {
+   "op": "qualify",
+   "bundle": 1
+  },
+  {
+   "op": "promote",
+   "bundle": 1
+  },
+  {
+   "op": "admit",
+   "bundle": 2,
+   "publication": 2
+  },
+  {
+   "op": "stage",
+   "bundle": 2
+  },
+  {
+   "op": "qualify",
+   "bundle": 2
+  },
+  {
+   "op": "promote",
+   "bundle": 2
+  },
+  {
+   "op": "advance",
+   "prior": 0,
+   "bundle": 1
+  },
+  {
+   "op": "advance",
+   "prior": 0,
+   "bundle": 2
+  },
+  {
+   "op": "advance",
+   "prior": 1,
+   "bundle": 2
+  }
+ ]
+}

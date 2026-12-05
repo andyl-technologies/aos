@@ -1,0 +1,17 @@
+{"unknown_outcome": false,
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "alreadyImported", "accepted": false},
+  {"accepted": true}],
+ "stage_object": false,
+ "registry_deleted": true,
+ "pins_current": true,
+ "mirror_scheduler_leases": {"expires_at": 300, "epoch": 1},
+ "mirror_import_objects": null,
+ "final_object": true,
+ "catalogued": true}

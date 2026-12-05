@@ -1,0 +1,11 @@
+{"steps":
+ [{"accepted": true},
+  {"reason": "frozen", "accepted": false},
+  {"reason": "frozen", "accepted": false},
+  {"reason": "frozen", "accepted": false},
+  {"reason": "frozen", "accepted": false}],
+ "staged_releases":
+ {"updated_at": 10,
+  "state": "releasing",
+  "publication_state": "preparing",
+  "indexed": false}}

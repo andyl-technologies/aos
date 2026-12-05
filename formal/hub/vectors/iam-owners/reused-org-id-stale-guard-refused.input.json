@@ -1,0 +1,39 @@
+{
+  "steps": [
+    {
+      "op": "createOrg",
+      "org": 1,
+      "founder": 7
+    },
+    {
+      "op": "softDelete",
+      "org": 1,
+      "expected": 1
+    },
+    {
+      "op": "purge",
+      "org": 1
+    },
+    {
+      "op": "createOrg",
+      "org": 1,
+      "founder": 9
+    },
+    {
+      "op": "setRole",
+      "org": 1,
+      "principal": 8,
+      "human": true,
+      "role": "owner",
+      "expected": 1
+    },
+    {
+      "op": "setRole",
+      "org": 1,
+      "principal": 8,
+      "human": true,
+      "role": "owner",
+      "expected": 4
+    }
+  ]
+}

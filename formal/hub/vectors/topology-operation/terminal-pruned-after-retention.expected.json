@@ -1,0 +1,19 @@
+{"topology_operations": [],
+ "topology_operation_mutations": [],
+ "steps":
+ [{"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "retained", "accepted": false},
+  {"reason": "stillReferenced", "accepted": false},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"accepted": true},
+  {"reason": "noSuchJob", "accepted": false}],
+ "desired_generation":
+ [{"target": "route/a", "generation": 0},
+  {"target": "boundary/b", "generation": 0}],
+ "child_actions": []}

@@ -1,0 +1,40 @@
+{
+ "objects": [
+  10,
+  11
+ ],
+ "steps": [
+  {
+   "op": "begin",
+   "replica": 1
+  },
+  {
+   "op": "append",
+   "replica": 1
+  },
+  {
+   "op": "complete",
+   "replica": 1
+  },
+  {
+   "op": "append",
+   "replica": 1
+  },
+  {
+   "op": "append",
+   "replica": 1
+  },
+  {
+   "op": "complete",
+   "replica": 1
+  },
+  {
+   "op": "append",
+   "replica": 1
+  },
+  {
+   "op": "complete",
+   "replica": 1
+  }
+ ]
+}
