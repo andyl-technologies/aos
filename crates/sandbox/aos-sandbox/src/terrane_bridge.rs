@@ -1,0 +1,1086 @@
+//! Native Terrane content-addressed tree store integration for AOS sandboxes.
+//!
+//! Bridges `aos-sandboxd` and `aos-sbx-bind` directly to Terrane's full storage,
+//! verification, and host-cache stack (`terrane-store`, `terrane-pack` with
+//! hardened RFC 8878 Zstd, `terrane-checkout`, `terrane-index`,
+//! `terrane-host-ipc`), while `aos-sbx-init` remains isolated in its own
+//! minimal static crate (`allowedReferences = []`).
+//!
+//! # Capabilities
+//!
+//! - **Real `terrane-store` backends**: reads and writes through `FsStore`
+//!   (`file://` or absolute path) with full `.idx` pack-index filtering and
+//!   support for both raw and hardened Zstd pack frames.
+//! - **Commit issuer trust & ref-log provenance**: verifies Ed25519 commit
+//!   signatures against configured `aos.terrane.issuers` (fail-closed) and
+//!   emits canonical `StoreKey::Log` ref-log entries on publication.
+//! - **NAR-sanitized sandbox exports (`publish_dir_to_terrane`)**: ingests a
+//!   sandbox directory via `terrane-checkout` (stripping setuid/setgid, device
+//!   nodes, FIFOs, ownership, and timestamps by construction), chunks files
+//!   with FastCDC + BLAKE3, builds a canonical Prolly tree, signs an Ed25519
+//!   commit, writes verified data/metadata packs and sibling indexes, advances
+//!   the target ref via CAS, and records the ref log entry.
+//! - **Host-cache lease IPC (`acquire_cache_lease` / `release_cache_lease`)**:
+//!   communicates with `terrane-cached` over `terrane-host-ipc` to pin sealed
+//!   files for live sandboxes and prevent S3-FIFO eviction while mounted.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aos_sandbox_core::host_policy::TerranePolicy;
+use aos_sandbox_core::layout::STATE_ROOT;
+use bytes::Bytes;
+use ed25519_dalek::SigningKey;
+use serde_json::{Value, json};
+use terrane_checkout::fs::{CheckoutError, execute_checkout, scan_directory};
+use terrane_checkout::model::ingest_root;
+use terrane_core::base::{ContentRef, Digest, Kind};
+use terrane_core::history::Commit;
+use terrane_core::ident::{format_digest, hex_decode, hex_encode, object_id, parse_digest};
+use terrane_core::refs::{RefName, RefRecord, RefTarget};
+use terrane_core::tree::Node;
+use terrane_format::commit::{
+    Ed25519StrictScheme, SignatureScheme, StoredCommit, commit_id, decode_commit, encode_commit,
+    preimage,
+};
+use terrane_format::domain::Domain;
+use terrane_format::keys::{NONCE_BYTES, StoreKey};
+use terrane_format::manifest::{decode_manifest, read_file, store_file};
+use terrane_format::records::LogEntry;
+use terrane_format::ref_record::{decode_ref_record, encode_ref_record};
+use terrane_format::tree_id::{root_id, tree_depth, written_nodes};
+use terrane_format::tree_load::tree_load;
+use terrane_host_ipc::{CacheRequest, CacheResponse, recv_cache_response, send_cache_request};
+use terrane_index::{IndexBuilder, IndexView, file_id};
+use terrane_pack::{
+    HardenedZstdCodec, PackBody, PackBuilder, PackCodec, PackScanner, PackVerifier, ZstdCodec,
+    decode_index, encode_index, max_decompressed,
+};
+use terrane_store::{CreateOutcome, FsStore, ObjectStore, SwapOutcome};
+
+/// Default TTL in seconds requested when acquiring a `terrane-cached` lease
+/// for a mounted sandbox attachment (24 hours).
+pub const SANDBOX_CACHE_LEASE_TTL_SECS: u64 = 86_400;
+
+/// Result metadata returned after publishing a sandbox tree to Terrane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedCommit {
+    /// Canonical `blake3:<64-hex>` commit digest.
+    pub commit: String,
+    /// Canonical `blake3:<64-hex>` Prolly tree root digest.
+    pub tree: String,
+    /// Target Terrane ref name (`heads/...`, `tags/...`, `jobs/...`).
+    pub ref_name: String,
+    /// Target disclosure domain (`public` or `private/<name>`).
+    pub domain: String,
+    /// Resulting monotonic ref sequence number.
+    pub seq: u64,
+    /// Number of regular files ingested.
+    pub files: u64,
+    /// Total regular-file payload bytes ingested.
+    pub bytes: u64,
+}
+
+/// Verified, in-memory resolved Terrane tree ready for checkout or FUSE serving.
+#[derive(Debug, Clone)]
+pub struct ResolvedTree {
+    /// Canonical `blake3:<64-hex>` commit digest.
+    pub commit_hex: String,
+    /// Canonical Prolly tree root (or narrowed subpath subtree).
+    pub tree: Node,
+    /// Compiled, validated binary `TRNINDEX` structural index bytes.
+    pub structural_index: Vec<u8>,
+    /// Sealed `file_id` digests for every regular file in `tree`.
+    pub sealed_file_ids: Vec<Digest>,
+    /// Verified object payloads keyed by content digest.
+    objects: BTreeMap<Digest, Vec<u8>>,
+}
+
+impl ResolvedTree {
+    /// Reads and verifies raw file bytes for `content_ref` from the resolved object map.
+    ///
+    /// # Errors
+    /// Returns [`CheckoutError::Content`] if any chunk or manifest is missing or corrupt.
+    pub fn read_content(&self, content_ref: &ContentRef) -> Result<Vec<u8>, CheckoutError> {
+        read_file(|id| self.objects.get(id).cloned(), content_ref)
+            .map_err(|err| CheckoutError::Content(format!("read Terrane content: {err}")))
+    }
+}
+
+/// Maps a canonical sandbox Terrane disclosure domain (`public` or
+/// `private/<name>`) to Terrane's [`Domain`].
+///
+/// # Errors
+/// Returns an error string if `domain` is not a valid disclosure domain.
+pub fn parse_sandbox_domain(domain: &str) -> Result<Domain, String> {
+    if domain == "public" {
+        return Ok(Domain::Public);
+    }
+    if let Some(rest) = domain.strip_prefix("private/") {
+        return Domain::private_from_str(rest).map_err(|e| format!("invalid private domain: {e}"));
+    }
+    Err(format!(
+        "invalid Terrane disclosure domain `{domain}` (expected `public` or `private/<name>`)"
+    ))
+}
+
+/// Parses a Terrane ref name (`heads/...`, `tags/...`, `jobs/...`).
+///
+/// # Errors
+/// Returns an error string if `raw` is not a valid [`RefName`].
+pub fn parse_terrane_ref_name(raw: &str) -> Result<RefName, String> {
+    RefName::parse(raw).map_err(|e| {
+        format!(
+            "invalid Terrane ref `{raw}` ({e}; expected heads/<name>, tags/<name>, or jobs/<job>/<shard>)"
+        )
+    })
+}
+
+/// Resolves a configured `file://` store URL or clean absolute path to a local
+/// filesystem directory.
+///
+/// # Errors
+/// Returns an error string if the store URL is empty or not a local `file://` path.
+pub fn parse_store_dir(store_url: &str) -> Result<PathBuf, String> {
+    let trimmed = store_url.trim();
+    if trimmed.is_empty() {
+        return Err("Terrane store URL is not configured".to_string());
+    }
+    let path_str = if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest
+    } else if trimmed.starts_with('/') {
+        trimmed
+    } else {
+        return Err(format!(
+            "unsupported Terrane store URL `{trimmed}` (expected file://<path>)"
+        ));
+    };
+    if !path_str.starts_with('/') {
+        return Err(format!("Terrane store path `{path_str}` must be absolute"));
+    }
+    Ok(PathBuf::from(path_str))
+}
+
+/// Runs an async `terrane-store` future synchronously, safely cooperating with
+/// an outer Tokio runtime if present.
+fn block_on_store<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + Send,
+    T: Send,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| handle.block_on(fut));
+        }
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("build Tokio runtime for Terrane store: {e}"))?;
+                    rt.block_on(fut)
+                })
+                .join()
+                .map_err(|_| "Terrane store worker thread panicked".to_string())?
+        });
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("build Tokio runtime for Terrane store: {e}"))?;
+    rt.block_on(fut)
+}
+
+/// Returns the 64-lowercase-hex public verifying key of the local host daemon's
+/// persistent Ed25519 Terrane signer if present on disk.
+#[must_use]
+pub fn local_daemon_signer_pubkey_hex() -> Option<String> {
+    let key_path = Path::new(STATE_ROOT).join("terrane-signer.key");
+    let raw = fs::read(key_path).ok()?;
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&raw);
+    let key = SigningKey::from_bytes(&seed);
+    Some(hex_encode(&key.verifying_key().to_bytes()))
+}
+
+/// Loads or initializes the host daemon's persistent Ed25519 commit signing key.
+fn load_or_create_signing_key() -> Result<SigningKey, String> {
+    let key_path = Path::new(STATE_ROOT).join("terrane-signer.key");
+    if let Ok(raw) = fs::read(&key_path)
+        && raw.len() == 32
+    {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&raw);
+        return Ok(SigningKey::from_bytes(&seed));
+    }
+    let mut seed = [0u8; 32];
+    fill_os_random(&mut seed)?;
+    if let Some(parent) = key_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&key_path)
+    {
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        let _ = f.write_all(&seed);
+        let _ = f.sync_all();
+    } else if let Ok(raw) = fs::read(&key_path)
+        && raw.len() == 32
+    {
+        seed.copy_from_slice(&raw);
+    }
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
+    use std::io::Read;
+    let mut urandom = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+    urandom
+        .read_exact(buf)
+        .map_err(|e| format!("read /dev/urandom: {e}"))
+}
+
+fn random_nonce() -> Result<[u8; NONCE_BYTES], String> {
+    let mut nonce = [0u8; NONCE_BYTES];
+    fill_os_random(&mut nonce)?;
+    Ok(nonce)
+}
+
+fn now_unix_secs() -> u64 {
+    #[allow(clippy::disallowed_methods)]
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Scans `source_dir` through `terrane-checkout` (enforcing the NAR tree model),
+/// builds chunks/manifests/Prolly nodes, signs an Ed25519 commit, writes
+/// content-addressed data and metadata packs + indexes through `FsStore`,
+/// advances `ref_name` via compare-and-swap, and writes the `StoreKey::Log`
+/// provenance entry.
+///
+/// # Errors
+/// Returns a descriptive error string if ingestion, packing, signing, or CAS
+/// ref publication fails.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_dir_to_terrane(
+    store_url: &str,
+    domain_str: &str,
+    ref_raw: &str,
+    source_dir: &Path,
+    author: &str,
+    message: &str,
+) -> Result<PublishedCommit, String> {
+    let store_dir = parse_store_dir(store_url)?;
+    let store = FsStore::open(&store_dir)
+        .map_err(|e| format!("open Terrane FsStore {}: {e}", store_dir.display()))?;
+    let domain = parse_sandbox_domain(domain_str)?;
+    let ref_name = parse_terrane_ref_name(ref_raw)?;
+
+    let mut data_builder = PackBuilder::new();
+    let mut meta_builder = PackBuilder::new();
+    let mut file_count: u64 = 0;
+    let mut total_bytes: u64 = 0;
+
+    let found = scan_directory(source_dir, |bytes| {
+        let (content_ref, stored_objects) = store_file(bytes)
+            .map_err(|err| CheckoutError::Content(format!("chunk file: {err}")))?;
+        file_count = file_count.saturating_add(1);
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        for obj in stored_objects {
+            let body = PackBody {
+                kind: obj.kind,
+                id: obj.id,
+                codec: PackCodec::Raw,
+                stored: obj.body,
+            };
+            match obj.kind {
+                Kind::Chunk => {
+                    data_builder
+                        .add(body)
+                        .map_err(|err| CheckoutError::Content(format!("pack chunk: {err:?}")))?;
+                }
+                Kind::Manifest => {
+                    meta_builder
+                        .add(body)
+                        .map_err(|err| CheckoutError::Content(format!("pack manifest: {err:?}")))?;
+                }
+                other => {
+                    return Err(CheckoutError::Content(format!(
+                        "unexpected content object kind {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(content_ref)
+    })
+    .map_err(|e| format!("scan directory {}: {e}", source_dir.display()))?;
+
+    let tree = ingest_root(&found).map_err(|bad_path| {
+        let joined = bad_path
+            .iter()
+            .map(|seg| String::from_utf8_lossy(seg))
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("directory contains unsupported entry `{joined}` for Terrane NAR tree")
+    })?;
+
+    let tree_digest = root_id(&tree).map_err(|e| format!("compute Prolly root id: {e}"))?;
+    let tree_nodes = written_nodes(&tree).map_err(|e| format!("encode Prolly nodes: {e}"))?;
+    for obj in tree_nodes {
+        meta_builder
+            .add(PackBody {
+                kind: obj.kind,
+                id: obj.id,
+                codec: PackCodec::Raw,
+                stored: obj.body,
+            })
+            .map_err(|e| format!("pack tree node: {e:?}"))?;
+    }
+
+    let ref_key = StoreKey::Ref {
+        domain: domain.clone(),
+        name: ref_name.clone(),
+    }
+    .render()
+    .map_err(|e| format!("render ref key: {e}"))?;
+
+    let signing_key = load_or_create_signing_key()?;
+    let signer_pub = signing_key.verifying_key().to_bytes().to_vec();
+    let token_id = Digest::new(*blake3::hash(author.as_bytes()).as_bytes());
+    let commit_time = now_unix_secs();
+
+    let (commit_digest, next_seq) = block_on_store(async move {
+        let existing = store
+            .get(&ref_key)
+            .await
+            .map_err(|e| format!("read existing Terrane ref `{ref_key}`: {e}"))?;
+        let (parents, prev_seq, prev_epoch, mut retired, expected_etag) = match existing {
+            Some(got) => {
+                let rec = decode_ref_record(&got.value)
+                    .map_err(|e| format!("decode existing Terrane ref record: {e}"))?;
+                let (parents, retired_entry) = match rec.target {
+                    RefTarget::Commit(parent_id) => {
+                        (vec![parent_id], Some((parent_id, commit_time)))
+                    }
+                    RefTarget::Deleted => (Vec::new(), None),
+                };
+                let mut ret = rec.retired;
+                if let Some(entry) = retired_entry {
+                    ret.insert(0, entry);
+                }
+                (parents, rec.seq, rec.epoch, ret, Some(got.etag))
+            }
+            None => (Vec::new(), 0, 0, Vec::new(), None),
+        };
+        retired.truncate(64);
+
+        let mut commit: StoredCommit = Commit {
+            tree: tree_digest,
+            parents,
+            author: author.to_string(),
+            time: commit_time,
+            message: message.to_string(),
+            token: token_id,
+            signer: signer_pub,
+            signature: Vec::new(),
+        };
+        let msg_bytes = preimage(&commit).map_err(|e| format!("encode commit preimage: {e}"))?;
+        commit.signature = Ed25519StrictScheme
+            .sign(&signing_key.to_bytes(), &msg_bytes)
+            .map_err(|e| format!("sign commit: {e}"))?;
+        let commit_bytes = encode_commit(&commit).map_err(|e| format!("encode commit: {e}"))?;
+        let commit_digest = commit_id(&commit).map_err(|e| format!("hash commit: {e}"))?;
+
+        meta_builder
+            .add(PackBody {
+                kind: Kind::Commit,
+                id: commit_digest,
+                codec: PackCodec::Raw,
+                stored: commit_bytes,
+            })
+            .map_err(|e| format!("pack commit: {e:?}"))?;
+
+        // Crash-safe publication order: putPack -> putIndex (data first, then metadata) -> swapRef -> putLog.
+        if !data_builder.is_empty() {
+            write_pack_and_index_async(&store, &domain, data_builder).await?;
+        }
+        write_pack_and_index_async(&store, &domain, meta_builder).await?;
+
+        let next_seq = prev_seq.saturating_add(1);
+        let next_rec = RefRecord {
+            target: RefTarget::Commit(commit_digest),
+            seq: next_seq,
+            epoch: prev_epoch,
+            retired,
+        };
+        let next_rec_bytes =
+            encode_ref_record(&next_rec).map_err(|e| format!("encode ref record: {e}"))?;
+        if let Some(etag) = expected_etag.as_deref() {
+            match store
+                .swap(&ref_key, etag, Bytes::from(next_rec_bytes))
+                .await
+                .map_err(|e| format!("swap Terrane ref `{ref_key}`: {e}"))?
+            {
+                SwapOutcome::Swapped { .. } => {}
+                SwapOutcome::Mismatch => {
+                    return Err(format!("CAS conflict updating Terrane ref `{ref_key}`"));
+                }
+            }
+        } else {
+            match store
+                .create(&ref_key, Bytes::from(next_rec_bytes))
+                .await
+                .map_err(|e| format!("create Terrane ref `{ref_key}`: {e}"))?
+            {
+                CreateOutcome::Created { .. } => {}
+                CreateOutcome::Taken => {
+                    return Err(format!("CAS conflict creating Terrane ref `{ref_key}`"));
+                }
+            }
+        }
+
+        // Write immutable provenance log entry (`<domain>/logs/<ref>/<seq>`).
+        let log_entry = LogEntry {
+            record: next_rec,
+            commit: Some((token_id, commit_time)),
+        };
+        if let Ok(log_key) = log_entry.key(domain.clone(), ref_name.clone()).render()
+            && let Ok(log_bytes) = log_entry.encode()
+        {
+            let _ = store.create(&log_key, Bytes::from(log_bytes)).await;
+        }
+
+        Ok((commit_digest, next_seq))
+    })?;
+
+    Ok(PublishedCommit {
+        commit: format_digest(&commit_digest),
+        tree: format_digest(&tree_digest),
+        ref_name: ref_raw.to_string(),
+        domain: domain_str.to_string(),
+        seq: next_seq,
+        files: file_count,
+        bytes: total_bytes,
+    })
+}
+
+async fn write_pack_and_index_async(
+    store: &FsStore,
+    domain: &Domain,
+    builder: PackBuilder,
+) -> Result<Digest, String> {
+    let pack_bytes = builder
+        .close()
+        .map_err(|e| format!("close Terrane pack: {e:?}"))?;
+    let pack_id = object_id(Kind::Pack, &pack_bytes);
+    let codec = HardenedZstdCodec::default();
+    let idx = PackVerifier::verify(pack_id, &pack_bytes, &codec)
+        .map_err(|e| format!("self-verify Terrane pack: {e:?}"))?;
+    let idx_bytes = encode_index(&idx).map_err(|e| format!("encode Terrane pack index: {e:?}"))?;
+    let nonce = random_nonce()?;
+
+    let pack_key = StoreKey::Pack {
+        domain: domain.clone(),
+        id: pack_id,
+        nonce,
+    }
+    .render()
+    .map_err(|e| format!("render pack key: {e}"))?;
+    let idx_key = StoreKey::Index {
+        domain: domain.clone(),
+        id: pack_id,
+        nonce,
+    }
+    .render()
+    .map_err(|e| format!("render pack index key: {e}"))?;
+
+    match store
+        .create(&pack_key, Bytes::from(pack_bytes))
+        .await
+        .map_err(|e| format!("create pack `{pack_key}`: {e}"))?
+    {
+        CreateOutcome::Created { .. } | CreateOutcome::Taken => {}
+    }
+    match store
+        .create(&idx_key, Bytes::from(idx_bytes))
+        .await
+        .map_err(|e| format!("create pack index `{idx_key}`: {e}"))?
+    {
+        CreateOutcome::Created { .. } | CreateOutcome::Taken => {}
+    }
+    Ok(pack_id)
+}
+
+/// Resolves a Terrane ref (`heads/...`, `tags/...`, `jobs/...`) or commit
+/// digest within `domain_str`, verifies pack hashes (including Zstd frames),
+/// Ed25519 commit signature + issuer trust policy, canonical Prolly tree nodes,
+/// narrows to `subpath` if non-empty, and compiles + validates a binary
+/// `TRNINDEX` structural index.
+///
+/// When `trusted_issuers` is non-empty, the commit's Ed25519 signer public key
+/// MUST appear in `trusted_issuers` (or match the local daemon signer when
+/// `allow_local_daemon_signer` is `true`).
+///
+/// # Errors
+/// Returns a descriptive error string on missing ref/commit, untrusted signer,
+/// signature/hash failure, corrupt pack, invalid subpath, or non-directory root.
+pub fn resolve_terrane_tree_verified(
+    store_url: &str,
+    domain_str: &str,
+    reference: &str,
+    subpath: &str,
+    trusted_issuers: &[String],
+    allow_local_daemon_signer: bool,
+) -> Result<ResolvedTree, String> {
+    let store_dir = parse_store_dir(store_url)?;
+    let store = FsStore::open(&store_dir)
+        .map_err(|e| format!("open Terrane FsStore {}: {e}", store_dir.display()))?;
+    let domain = parse_sandbox_domain(domain_str)?;
+
+    let (commit_digest, objects) = block_on_store(async move {
+        let commit_digest = if let Ok(digest) = parse_digest(reference) {
+            digest
+        } else if reference.len() == 64
+            && let Ok(raw) = hex_decode(reference)
+            && let Ok(digest) = Digest::try_from(raw.as_slice())
+        {
+            digest
+        } else {
+            let ref_name = parse_terrane_ref_name(reference)?;
+            let ref_key = StoreKey::Ref {
+                domain: domain.clone(),
+                name: ref_name,
+            }
+            .render()
+            .map_err(|e| format!("render ref key: {e}"))?;
+            let Some(got) = store
+                .get(&ref_key)
+                .await
+                .map_err(|e| format!("read Terrane ref `{ref_key}`: {e}"))?
+            else {
+                return Err(format!(
+                    "Terrane ref `{reference}` not found in domain `{domain_str}`"
+                ));
+            };
+            let rec = decode_ref_record(&got.value)
+                .map_err(|e| format!("decode Terrane ref record: {e}"))?;
+            match rec.target {
+                RefTarget::Commit(digest) => digest,
+                RefTarget::Deleted => {
+                    return Err(format!("Terrane ref `{reference}` has been deleted"));
+                }
+            }
+        };
+
+        // Build pack index catalog across `domain` + `Domain::Public` (per `Domain::may_reference`),
+        // then fetch ONLY the packs whose `.idx` covers the objects we actually traverse.
+        let mut search_domains = vec![domain.clone()];
+        if domain != Domain::Public {
+            search_domains.push(Domain::Public);
+        }
+
+        let mut index_map: BTreeMap<Digest, (String, Digest)> = BTreeMap::new();
+        let mut unindexed_packs: Vec<(String, Digest)> = Vec::new();
+        for dom in &search_domains {
+            let prefix = format!(
+                "{}/packs/",
+                dom.render().map_err(|e| format!("domain render: {e}"))?
+            );
+            let entries = store
+                .list_prefix(&prefix)
+                .await
+                .map_err(|e| format!("list Terrane packs under `{prefix}`: {e}"))?;
+            let mut pack_keys: BTreeMap<String, Digest> = BTreeMap::new();
+            let mut idx_keys: Vec<String> = Vec::new();
+            for entry in entries {
+                if let Some(stem) = entry.key.strip_suffix(".pack") {
+                    if let Some(id) = parse_pack_id_from_key(&entry.key) {
+                        pack_keys.insert(stem.to_string(), id);
+                    }
+                } else if entry.key.ends_with(".idx") {
+                    idx_keys.push(entry.key);
+                }
+            }
+            let mut covered_stems: BTreeSet<String> = BTreeSet::new();
+            for idx_key in idx_keys {
+                let Some(stem) = idx_key.strip_suffix(".idx") else {
+                    continue;
+                };
+                let Some(&pack_id) = pack_keys.get(stem) else {
+                    continue;
+                };
+                if let Some(got) = store
+                    .get(&idx_key)
+                    .await
+                    .map_err(|e| format!("read pack index `{idx_key}`: {e}"))?
+                    && let Ok(parsed_idx) = decode_index(&got.value)
+                {
+                    let pack_key = format!("{stem}.pack");
+                    for row in &parsed_idx.rows {
+                        index_map.insert(row.id, (pack_key.clone(), pack_id));
+                    }
+                    covered_stems.insert(stem.to_string());
+                }
+            }
+            for (stem, pack_id) in pack_keys {
+                if !covered_stems.contains(&stem) {
+                    unindexed_packs.push((format!("{stem}.pack"), pack_id));
+                }
+            }
+        }
+
+        let mut loaded_packs: BTreeSet<String> = BTreeSet::new();
+        let mut objects: BTreeMap<Digest, Vec<u8>> = BTreeMap::new();
+        let codec = HardenedZstdCodec::default();
+
+        // Helper closure to demand-load the pack containing `wanted_id`.
+        async fn ensure_object(
+            store: &FsStore,
+            codec: &HardenedZstdCodec,
+            index_map: &BTreeMap<Digest, (String, Digest)>,
+            unindexed_packs: &[(String, Digest)],
+            loaded_packs: &mut BTreeSet<String>,
+            objects: &mut BTreeMap<Digest, Vec<u8>>,
+            wanted_id: &Digest,
+        ) -> Result<(), String> {
+            if objects.contains_key(wanted_id) {
+                return Ok(());
+            }
+            if let Some((pack_key, pack_id)) = index_map.get(wanted_id) {
+                load_verified_pack(store, codec, pack_key, *pack_id, loaded_packs, objects).await?;
+                if objects.contains_key(wanted_id) {
+                    return Ok(());
+                }
+            }
+            for (pack_key, pack_id) in unindexed_packs {
+                if !loaded_packs.contains(pack_key) {
+                    load_verified_pack(store, codec, pack_key, *pack_id, loaded_packs, objects)
+                        .await?;
+                    if objects.contains_key(wanted_id) {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        // 1. Load commit object.
+        ensure_object(
+            &store,
+            &codec,
+            &index_map,
+            &unindexed_packs,
+            &mut loaded_packs,
+            &mut objects,
+            &commit_digest,
+        )
+        .await?;
+        let commit_bytes = objects
+            .get(&commit_digest)
+            .ok_or_else(|| {
+                format!(
+                    "Terrane commit `{}` not found",
+                    format_digest(&commit_digest)
+                )
+            })?
+            .clone();
+        let commit = decode_commit(&commit_bytes).map_err(|e| format!("decode commit: {e}"))?;
+
+        // 2. Load Prolly tree closure + file manifests/chunks on demand.
+        let mut pending_nodes: Vec<Digest> = vec![commit.tree];
+        let mut visited_nodes: BTreeSet<Digest> = BTreeSet::new();
+        while let Some(node_id) = pending_nodes.pop() {
+            if !visited_nodes.insert(node_id) {
+                continue;
+            }
+            ensure_object(
+                &store,
+                &codec,
+                &index_map,
+                &unindexed_packs,
+                &mut loaded_packs,
+                &mut objects,
+                &node_id,
+            )
+            .await?;
+            // Load referenced child digests from the decoded Prolly node if needed.
+            if let Some(node_bytes) = objects.get(&node_id).cloned()
+                && let Ok(decoded_node) = terrane_format::node::decode_node(&node_bytes)
+            {
+                match decoded_node {
+                    terrane_format::node::StoredNode::Leaf(entries) => {
+                        for (_, entry) in entries {
+                            match entry {
+                                terrane_format::node::StoredEntry::File { content, .. } => {
+                                    match content {
+                                        ContentRef::Inline(chunk_id) => {
+                                            ensure_object(
+                                                &store,
+                                                &codec,
+                                                &index_map,
+                                                &unindexed_packs,
+                                                &mut loaded_packs,
+                                                &mut objects,
+                                                &chunk_id,
+                                            )
+                                            .await?;
+                                        }
+                                        ContentRef::Chunked(manifest_id) => {
+                                            ensure_object(
+                                                &store,
+                                                &codec,
+                                                &index_map,
+                                                &unindexed_packs,
+                                                &mut loaded_packs,
+                                                &mut objects,
+                                                &manifest_id,
+                                            )
+                                            .await?;
+                                            if let Some(m_bytes) =
+                                                objects.get(&manifest_id).cloned()
+                                                && let Ok(manifest) = decode_manifest(&m_bytes)
+                                            {
+                                                for (chunk_id, _len) in manifest.chunks {
+                                                    ensure_object(
+                                                        &store,
+                                                        &codec,
+                                                        &index_map,
+                                                        &unindexed_packs,
+                                                        &mut loaded_packs,
+                                                        &mut objects,
+                                                        &chunk_id,
+                                                    )
+                                                    .await?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                terrane_format::node::StoredEntry::Dir(child_root) => {
+                                    pending_nodes.push(child_root);
+                                }
+                                terrane_format::node::StoredEntry::Symlink(_) => {}
+                            }
+                        }
+                    }
+                    terrane_format::node::StoredNode::Inner { children, .. } => {
+                        for child in children {
+                            pending_nodes.push(child.id);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((commit_digest, objects))
+    })?;
+
+    let commit_bytes = objects.get(&commit_digest).ok_or_else(|| {
+        format!(
+            "Terrane commit `{}` not found",
+            format_digest(&commit_digest)
+        )
+    })?;
+    if object_id(Kind::Commit, commit_bytes) != commit_digest {
+        return Err("Terrane commit digest mismatch".to_string());
+    }
+    let commit = decode_commit(commit_bytes).map_err(|e| format!("decode commit: {e}"))?;
+    let pre = preimage(&commit).map_err(|e| format!("commit preimage: {e}"))?;
+    if !Ed25519StrictScheme.verify(&commit.signer, &pre, &commit.signature) {
+        return Err(format!(
+            "Terrane commit `{}` failed Ed25519 signature verification",
+            format_digest(&commit_digest)
+        ));
+    }
+
+    // Fail-closed issuer trust verification (`aos.terrane.issuers`).
+    if !trusted_issuers.is_empty() {
+        let signer_hex = hex_encode(&commit.signer);
+        let matches_configured = trusted_issuers.iter().any(|k| k == &signer_hex);
+        let matches_local = allow_local_daemon_signer
+            && local_daemon_signer_pubkey_hex().is_some_and(|local| local == signer_hex);
+        if !matches_configured && !matches_local {
+            return Err(format!(
+                "Terrane commit `{}` signed by untrusted key `{signer_hex}`",
+                format_digest(&commit_digest)
+            ));
+        }
+    }
+
+    let full_tree = tree_load(&mut |id| objects.get(id).cloned(), &commit.tree, 128)
+        .map_err(|e| format!("load canonical Terrane tree: {e}"))?;
+    let _ = tree_depth(&full_tree);
+
+    let narrowed = if subpath.is_empty() {
+        full_tree
+    } else {
+        select_subpath(&full_tree, subpath)?
+    };
+    if !matches!(narrowed, Node::Dir(_)) {
+        return Err(format!(
+            "Terrane subpath `{subpath}` must resolve to a directory"
+        ));
+    }
+
+    let mut sealed_ids: BTreeMap<(bool, Digest), Digest> = BTreeMap::new();
+    collect_sealed_file_ids(&narrowed, &objects, &mut sealed_ids)?;
+    let sealed_file_ids: Vec<Digest> = sealed_ids.values().copied().collect();
+
+    let structural_index = IndexBuilder::compile(&narrowed, |cref| {
+        let key = content_ref_key(cref);
+        sealed_ids
+            .get(&key)
+            .copied()
+            .unwrap_or(Digest::new([0u8; 32]))
+    })
+    .map_err(|e| format!("compile Terrane structural index: {e}"))?;
+    let _view = IndexView::validate(&structural_index)
+        .map_err(|e| format!("validate Terrane structural index: {e}"))?;
+
+    Ok(ResolvedTree {
+        commit_hex: format_digest(&commit_digest),
+        tree: narrowed,
+        structural_index,
+        sealed_file_ids,
+        objects,
+    })
+}
+
+/// Convenience wrapper for [`resolve_terrane_tree_verified`] with no issuer
+/// restriction (for unit tests and offline local inspection).
+///
+/// # Errors
+/// Propagates any resolution or verification failure.
+pub fn resolve_terrane_tree(
+    store_url: &str,
+    domain_str: &str,
+    reference: &str,
+    subpath: &str,
+) -> Result<ResolvedTree, String> {
+    resolve_terrane_tree_verified(store_url, domain_str, reference, subpath, &[], true)
+}
+
+async fn load_verified_pack(
+    store: &FsStore,
+    codec: &HardenedZstdCodec,
+    pack_key: &str,
+    pack_id: Digest,
+    loaded_packs: &mut BTreeSet<String>,
+    objects: &mut BTreeMap<Digest, Vec<u8>>,
+) -> Result<(), String> {
+    if !loaded_packs.insert(pack_key.to_string()) {
+        return Ok(());
+    }
+    let Some(got) = store
+        .get(pack_key)
+        .await
+        .map_err(|e| format!("read Terrane pack `{pack_key}`: {e}"))?
+    else {
+        return Ok(());
+    };
+    let pack_bytes = got.value;
+    let _idx = PackVerifier::verify(pack_id, &pack_bytes, codec)
+        .map_err(|e| format!("verify Terrane pack {}: {e:?}", format_digest(&pack_id)))?;
+    let bodies = PackScanner::scan(&pack_bytes)
+        .map_err(|e| format!("scan Terrane pack {}: {e:?}", format_digest(&pack_id)))?;
+    for body in bodies {
+        let decoded = match body.codec {
+            PackCodec::Raw => body.stored,
+            PackCodec::Zstd => codec
+                .decompress_bounded(&body.stored, max_decompressed(body.kind))
+                .map_err(|e| {
+                    format!(
+                        "decompress zstd pack body {} in {}: {e:?}",
+                        format_digest(&body.id),
+                        format_digest(&pack_id)
+                    )
+                })?,
+        };
+        if object_id(body.kind, &decoded) != body.id {
+            return Err(format!(
+                "pack body digest mismatch for {} in {}",
+                format_digest(&body.id),
+                format_digest(&pack_id)
+            ));
+        }
+        objects.insert(body.id, decoded);
+    }
+    Ok(())
+}
+
+fn parse_pack_id_from_key(key: &str) -> Option<Digest> {
+    let leaf = key.rsplit('/').next()?;
+    let stem = leaf.strip_suffix(".pack")?;
+    let (id_hex, _nonce) = stem.split_once('-')?;
+    let raw = hex_decode(id_hex).ok()?;
+    Digest::try_from(raw.as_slice()).ok()
+}
+
+fn content_ref_key(cref: &ContentRef) -> (bool, Digest) {
+    match cref {
+        ContentRef::Inline(d) => (false, *d),
+        ContentRef::Chunked(d) => (true, *d),
+    }
+}
+
+fn collect_sealed_file_ids(
+    node: &Node,
+    objects: &BTreeMap<Digest, Vec<u8>>,
+    out: &mut BTreeMap<(bool, Digest), Digest>,
+) -> Result<(), String> {
+    match node {
+        Node::File { content, .. } => {
+            let key = content_ref_key(content);
+            if !out.contains_key(&key) {
+                let bytes = read_file(|id| objects.get(id).cloned(), content)
+                    .map_err(|e| format!("read Terrane file content for sealing: {e}"))?;
+                out.insert(key, file_id(&bytes));
+            }
+            Ok(())
+        }
+        Node::Symlink(_) => Ok(()),
+        Node::Dir(entries) => {
+            for (_, child) in entries {
+                collect_sealed_file_ids(child, objects, out)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn select_subpath(root: &Node, subpath: &str) -> Result<Node, String> {
+    let mut current = root;
+    for seg in subpath.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            return Err(format!("invalid subpath segment `{seg}`"));
+        }
+        let Node::Dir(entries) = current else {
+            return Err(format!("subpath `{subpath}` traverses non-directory"));
+        };
+        let Some((_, child)) = entries
+            .iter()
+            .find(|(name, _)| name.as_slice() == seg.as_bytes())
+        else {
+            return Err(format!("subpath `{subpath}` not found in Terrane tree"));
+        };
+        current = child;
+    }
+    Ok(current.clone())
+}
+
+/// Checks out a verified [`ResolvedTree`] into an empty or absent `target_dir`
+/// using strictly descriptor-relative operations (`terrane-checkout`), and
+/// optionally writes the validated binary structural index to `index_out`.
+///
+/// # Errors
+/// Returns a descriptive error string if checkout or index persistence fails.
+pub fn materialize_terrane_tree(
+    resolved: &ResolvedTree,
+    target_dir: &Path,
+    index_out: Option<&Path>,
+) -> Result<(), String> {
+    execute_checkout(target_dir, &resolved.tree, |cref| {
+        resolved.read_content(cref)
+    })
+    .map_err(|e| format!("checkout Terrane tree to {}: {e}", target_dir.display()))?;
+    if let Some(idx_path) = index_out {
+        if let Some(parent) = idx_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(idx_path, &resolved.structural_index)
+            .map_err(|e| format!("write structural index {}: {e}", idx_path.display()))?;
+    }
+    Ok(())
+}
+
+/// Acquires a durable lease from `terrane-cached` over `terrane-host-ipc`
+/// pinning all `keys` for `ttl_secs`, preventing S3-FIFO eviction while a
+/// sandbox mount is active.
+///
+/// Returns `Ok(Some(lease_id))` on success, or `Ok(None)` if `cache.sock` is
+/// unreachable.
+///
+/// # Errors
+/// Returns an error string if the cache daemon returned a protocol error.
+pub fn try_acquire_cache_lease(
+    ipc_dir: &Path,
+    keys: &[Digest],
+    ttl_secs: u64,
+) -> Result<Option<u64>, String> {
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let cache_sock = ipc_dir.join("cache.sock");
+    let Ok(stream) = UnixStream::connect(&cache_sock) else {
+        return Ok(None);
+    };
+    let req = CacheRequest::AcquireLease {
+        keys: keys.to_vec(),
+        ttl_secs,
+    };
+    send_cache_request(stream.as_fd(), &req)
+        .map_err(|e| format!("send AcquireLease to terrane-cached: {e}"))?;
+    let (resp, _fd) = recv_cache_response(stream.as_fd())
+        .map_err(|e| format!("recv AcquireLease from terrane-cached: {e}"))?;
+    match resp {
+        CacheResponse::LeaseAcquired { lease_id, .. } => Ok(Some(lease_id)),
+        CacheResponse::Error { code, message } => Err(format!(
+            "terrane-cached AcquireLease error ({code:?}): {message}"
+        )),
+        other => Err(format!(
+            "unexpected terrane-cached AcquireLease reply: {other:?}"
+        )),
+    }
+}
+
+/// Releases a previously acquired `terrane-cached` lease (`ReleaseLease`),
+/// starting its configured grace period before S3-FIFO may evict its keys.
+pub fn release_cache_lease(ipc_dir: &Path, lease_id: u64) {
+    let cache_sock = ipc_dir.join("cache.sock");
+    let Ok(stream) = UnixStream::connect(&cache_sock) else {
+        return;
+    };
+    let req = CacheRequest::ReleaseLease { lease_id };
+    if send_cache_request(stream.as_fd(), &req).is_ok() {
+        let _ = recv_cache_response(stream.as_fd());
+    }
+}
+
+/// Probes Terrane store and host daemon IPC readiness for `aos sandbox limits`.
+#[must_use]
+pub fn probe_terrane_health(policy: &TerranePolicy) -> Value {
+    let store_initialized = parse_store_dir(&policy.store)
+        .ok()
+        .is_some_and(|dir| dir.join("objects").join("f_STORE.obj").is_file());
+
+    let ipc_dir = Path::new(&policy.ipc_dir);
+    let cache_sock = ipc_dir.join("cache.sock");
+    let seal_sock = ipc_dir.join("seal.sock");
+    let cache_socket_ready = UnixStream::connect(&cache_sock).is_ok() || cache_sock.exists();
+    let seal_socket_ready = UnixStream::connect(&seal_sock).is_ok() || seal_sock.exists();
+
+    json!({
+        "enabled": policy.enabled,
+        "store": policy.store,
+        "store_initialized": store_initialized,
+        "ipc_dir": policy.ipc_dir,
+        "cache_socket_ready": cache_socket_ready,
+        "seal_socket_ready": seal_socket_ready,
+        "domains": policy.domains,
+        "issuers": policy.issuers,
+        "daemon_signer_pubkey": local_daemon_signer_pubkey_hex(),
+    })
+}

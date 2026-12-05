@@ -29,5 +29,6 @@ pub mod state;
 pub mod store_helper;
 pub mod sys;
 pub mod systemd;
+pub mod terrane_bridge;
 pub mod tree_helper;
 pub mod xfs;
