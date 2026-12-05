@@ -12,9 +12,13 @@
     printf '\n%s\n' '// This source snapshot belongs to the fleet revision-refusal fixture.' \
       >> "$out/crates/hub/aos-hub-worker/src/lib.rs"
   '';
-  defaultDistribution = worker.override {
-    workerSourceOverride = variantSource;
-  };
+  defaultDistribution =
+    if worker ? passthru && worker.passthru ? withWorkerSource
+    then worker.passthru.withWorkerSource variantSource
+    else
+      worker.override {
+        workerSourceOverride = variantSource;
+      };
   selection =
     if selected == null
     then {
