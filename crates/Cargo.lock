@@ -1668,6 +1668,7 @@ name = "aos-sandbox"
 version = "0.1.0"
 dependencies = [
  "aos-sandbox-core",
+ "aos-sbx-init",
  "base64 0.22.1",
  "libc",
  "rustix",
@@ -1686,6 +1687,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aos-sbx-init"
+version = "0.1.0"
+dependencies = [
+ "aos-sandbox-core",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

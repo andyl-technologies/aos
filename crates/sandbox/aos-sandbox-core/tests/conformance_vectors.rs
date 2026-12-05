@@ -1861,7 +1861,7 @@ fn run_proxy_session_vector(input: &Value) -> Value {
                         mounted.clear();
                         "ok"
                     }
-                    StoreMode::Closure => {
+                    StoreMode::Closure | StoreMode::Local => {
                         if let Some(target) = store_closure(&graph, &next_desired, fuel) {
                             if let Some(actions) =
                                 store_procedure(&graph, &roots, &mounted, &next_desired, &target)
