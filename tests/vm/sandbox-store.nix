@@ -93,6 +93,17 @@ in
           done
           NIX_CONFIG= NIX_REMOTE=daemon {NIX_PKG}/bin/nix store ping
 
+          # Keep the running VM system and host os-release rooted so nix-collect-garbage
+          # only sweeps the unrooted test victim path.
+          for p in /run/current-system /etc/os-release /usr/lib/os-release; do
+            if [ -e "$p" ]; then
+              target=$(readlink -f "$p")
+              case "$target" in
+                /nix/store/*) ln -sfn "$target" "/nix/var/nix/gcroots/host-$(basename "$p")" ;;
+              esac
+            fi
+          done
+
           systemctl stop aos-sandboxd.service || true
           modprobe xfs || true
           mkfs.xfs -f -m reflink=1,crc=1 /dev/vdb
@@ -242,5 +253,35 @@ in
       assert run_as("alice", f"aos-sandbox exec alpha -- cat {shlex.quote(guest_added[0])}").strip() == "from-guest"
       run_as("alice", "aos-sandbox stop alpha")
       run_as("alice", "aos-sandbox remove alpha")
+
+      # 9. In-sandbox local Nix builds (`--store local`):
+      #    - No host nix-daemon socket and no aos-sbx-nixproxy unit
+      #    - Lower closure (`nix`) is mounted read-only while `/nix/store` is writable on XFS
+      #    - `nix-store --add` inside the sandbox writes to the sandbox's own local store DB
+      #      and NEVER leaks into the host `/nix/store`.
+      local_id = int(run_as(
+          "alice",
+          f"aos-sandbox create local-builder --image {shlex.quote(BASE_IMAGE)} "
+          f"--store local --root {shlex.quote(NIX_PKG)} "
+          "--disk 64M --memory 256M --cpu 100 --tasks 64",
+      ).strip())
+      run_as("alice", "aos-sandbox start local-builder")
+      vm.fail(f"systemctl is-active --quiet aos-sandbox-{local_id}-nix.service")
+      fail_as("alice", "aos-sandbox exec local-builder -- test -S /nix/var/nix/daemon-socket/socket")
+
+      local_added = run_as(
+          "alice",
+          f"aos-sandbox exec --env HOME=/tmp local-builder -- "
+          f"/bin/sh -c 'printf \"isolated-local-build\\n\" > /tmp/local.txt && "
+          f"p=$({shlex.quote(NIX_PKG)}/bin/nix-store --add /tmp/local.txt) && "
+          "echo \"$p\" && cat \"$p\"'",
+      ).strip().splitlines()
+      assert len(local_added) == 2 and local_added[0].startswith("/nix/store/"), local_added
+      assert local_added[1] == "isolated-local-build", local_added
+      # Host `/nix/store` MUST NOT contain the sandbox's local build output.
+      vm.fail(f"test -e {shlex.quote(local_added[0])}")
+
+      run_as("alice", "aos-sandbox stop local-builder")
+      run_as("alice", "aos-sandbox remove local-builder")
     '';
   }
