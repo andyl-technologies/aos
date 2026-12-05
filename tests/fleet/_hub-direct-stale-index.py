@@ -129,9 +129,12 @@ def _guest_action(selected):
         if not terminal.exists():
             return None
         result = json.loads(terminal.read_bytes())
+        # A full hybrid index run emits structured INFO telemetry per storage
+        # work operation on stderr, easily exceeding 64 KiB on a real corpus.
+        max_stderr = 4 * 1024 * 1024
         with (root / "index.stderr.private").open("rb") as source:
-            body = source.read(65537)
-        if len(body) > 65536:
+            body = source.read(max_stderr + 1)
+        if len(body) > max_stderr:
             raise ValueError("Stale-index stderr exceeds its result bound")
         return {**result, "stderrBase64": base64.b64encode(body).decode()}
     if action == "advance":
