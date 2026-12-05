@@ -101,6 +101,19 @@ class ProcessCustody(unittest.TestCase):
         with patch.object(process.os, "getuid", return_value=1000), patch.object(process.os, "geteuid", return_value=1000):
             self.assertFalse(process._may_observe_owner(802))
 
+    def test_child_credentials_drop_to_native_service_uid_when_root(self):
+        fake_stat = type("Stat", (), {"st_uid": 802, "st_gid": 802})()
+        with (patch.object(process.os, "getuid", return_value=0),
+              patch.object(process.os, "geteuid", return_value=0),
+              patch.object(process.Path, "stat", return_value=fake_stat)):
+            uid, creds = process._child_credentials({"pid": 1234, "ownerUid": 802})
+            self.assertEqual(uid, 802)
+            self.assertEqual(creds, {"user": 802, "group": 802, "extra_groups": []})
+        with patch.object(process.os, "getuid", return_value=1000), patch.object(process.os, "geteuid", return_value=1000):
+            uid, creds = process._child_credentials({"pid": 1234, "ownerUid": 1000})
+            self.assertEqual(uid, 1000)
+            self.assertEqual(creds, {})
+
 
 class ControllerGates(unittest.TestCase):
     def fixture(self):
