@@ -74,7 +74,7 @@ the operator's release.
 
 ### Maintainer configuration
 
-The porcelain reads one `aos.release.maintainer-config/v1` TOML file: the path
+The release workflow reads one `aos.release.maintainer-config/v1` TOML file: the path
 in `$AOS_RELEASE_CONFIG`, else `/etc/aos-release/maintainer.toml`, else
 `~/.config/aos/release.toml`. `--config` overrides the search. One
 configuration serves one registry, so experimental and main keep separate files,
@@ -196,7 +196,7 @@ appears in the file itself.
 
 #### Hub credentials
 
-Every porcelain command that reaches a Hub surface (`new`, `advance`,
+Every workflow command that reaches a Hub surface (`new`, `advance`,
 `publish`, and the steps they run) resolves that surface's token in this
 order:
 

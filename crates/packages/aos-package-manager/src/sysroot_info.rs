@@ -257,7 +257,7 @@ pub fn show_sysroot_info(meta: &PackageMeta, printer: &Printer) {
         printer.kv("Previous version", prev);
     }
 
-    printer.kv("Closure packages", &format!("{}", meta.references.len()));
+    printer.kv("Closure packages", &meta.references.len().to_string());
 
     if !meta.images.is_empty() {
         let formats: Vec<&str> = meta.images.iter().map(|i| i.format.as_str()).collect();

@@ -14,6 +14,8 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+//! Shared C and C++ compilation metadata and parsed argument structures.
+
 use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 use super::{ColorMode,Language};
 

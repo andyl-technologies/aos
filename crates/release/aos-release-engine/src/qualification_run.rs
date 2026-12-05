@@ -50,7 +50,7 @@ use super::qualification_transition::{self, AdmissionSigning, STAGING_POLICY_ID}
 use super::surface::{self, SignedReceipt};
 use super::verify::{VerifiedBundle, verified_bundle};
 use aos_release_coordinator::signer::ExternalSigner;
-use aos_release_coordinator::{projection as project, readback};
+use aos_release_coordinator::{readback, surface_layout};
 
 const MAX_EXECUTOR_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EXECUTOR_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
@@ -346,7 +346,7 @@ async fn collect_observations(
     };
 
     let base = objects_base(plan, role)?;
-    let projection = project::plan_projection(&args.bundle, &bundle.manifest.payload)?;
+    let projection = surface_layout::plan_surface_layout(&args.bundle, &bundle.manifest.payload)?;
     let mut evidence = Vec::with_capacity(cases.len());
     let mut reports = BTreeMap::new();
     for case in cases {

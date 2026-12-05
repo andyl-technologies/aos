@@ -57,7 +57,9 @@ use crate::options::ReleasePublishArgs;
 use aos_registry_authoring::registry::hub_publication::inventory::{
     publication_from_root, snapshot_publication_object,
 };
-use aos_release_coordinator::projection::{self as project, Overlay, ProjectedSurface};
+use aos_release_coordinator::surface_layout::{
+    self, Overlay, ProjectedSurface, SurfaceLayout,
+};
 use aos_release_coordinator::readback::SurfaceObject;
 
 /// Path of the only mutable TUF pointer in a composed surface.
@@ -122,8 +124,8 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
     let overlay = composed
         .as_ref()
         .map(|(root, additions)| Overlay { root, additions });
-    let projection = project::plan_projection(&args.bundle, &bundle.manifest.payload)?;
-    let projected = project::materialize(
+    let projection = surface_layout::plan_surface_layout(&args.bundle, &bundle.manifest.payload)?;
+    let projected = surface_layout::materialize(
         &args.bundle,
         &bundle.captured.files,
         &projection,
@@ -528,7 +530,7 @@ fn captured_finalization(
 fn materialize_container_stage(
     args: &ReleasePublishArgs,
     root: &Path,
-    projection: &project::Projection,
+    projection: &SurfaceLayout,
     bundle: &VerifiedBundle,
 ) -> Result<()> {
     let finalized = captured_finalization(args, bundle)?;
@@ -578,8 +580,8 @@ pub(super) fn inspect_staged_upload(args: &ReleasePublishArgs) -> Result<StageRe
         .as_deref()
         .zip(additions.as_ref())
         .map(|(root, additions)| Overlay { root, additions });
-    let projection = project::plan_projection(&args.bundle, &bundle.manifest.payload)?;
-    let projected = project::materialize(
+    let projection = surface_layout::plan_surface_layout(&args.bundle, &bundle.manifest.payload)?;
+    let projected = surface_layout::materialize(
         &args.bundle,
         &bundle.captured.files,
         &projection,
@@ -744,7 +746,7 @@ fn verify_overlay(
 
     // The projection writes the public manifest itself; a composed copy must
     // be the verified envelope.
-    let manifest_path = project::manifest_path(&bundle.manifest.payload);
+    let manifest_path = surface_layout::manifest_path(&bundle.manifest.payload);
     if surface.join(&manifest_path).exists() {
         let bytes =
             capture::control_file(&surface.join(&manifest_path), "public release manifest")?;

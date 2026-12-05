@@ -1,7 +1,7 @@
 [package]
 name = "aos-registry-client"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "Native registry acquisition, verified catalog reads, trust pins, and provenance verification"
 

@@ -50,9 +50,7 @@ use aos_cli_ui::format_size;
 
 mod module_upgrade;
 
-// ---------------------------------------------------------------------------
 // Public types
-// ---------------------------------------------------------------------------
 
 /// An upgrade candidate: a package with a newer root.
 pub struct UpgradeCandidate {
@@ -70,9 +68,7 @@ pub struct UpgradeCandidate {
     pub registry: String,
 }
 
-// ---------------------------------------------------------------------------
 // Public API
-// ---------------------------------------------------------------------------
 
 /// Run `apm upgrade [packages]`.
 ///
@@ -102,7 +98,7 @@ pub async fn run(
     printer: &Printer,
 ) -> Result<()> {
     let json_mode = printer.mode() == OutputMode::Json;
-    // Step 1: Inspect profile and load installed metadata.
+    // Inspect profile and load installed metadata.
     printer.step(1, 7, "Loading installed packages...");
     let inspect_profile = Profile::open_readonly(config.scope);
     let _profile_guard = if !dry_run {
@@ -115,14 +111,14 @@ pub async fn run(
     }
     let installed = list_meta(&inspect_profile)?;
 
-    // Step 2: Load registries from cache.
+    // Load registries from cache.
     printer.step(2, 7, "Loading registries...");
     let registries = load_registries(config)?;
 
-    // Step 3: Find upgradable packages.
+    // Find upgradable packages.
     let candidates = find_upgradable(&installed, &registries, packages);
 
-    // Step 4: Filter held and excluded packages.
+    // Filter held and excluded packages.
     let (to_upgrade, held_back) = filter_held_and_excluded(candidates, &installed, exclude);
     let allowed_names = module_upgrade::refresh_names(&installed, packages, exclude);
 
@@ -218,10 +214,10 @@ pub async fn run(
         );
     }
 
-    // Step 5: Print upgrade summary.
+    // Print upgrade summary.
     print_upgrade_summary(&to_upgrade, &held_back, printer);
 
-    // Step 6: Resolve new closures for each upgraded package.
+    // Resolve new closures for each upgraded package.
     printer.step(3, 7, "Resolving dependencies...");
     let mut all_new_metas: Vec<PackageMeta> = Vec::new();
     let mut upgrade_closures: Vec<(String, Vec<PackageMeta>)> = Vec::new();
@@ -377,7 +373,7 @@ pub async fn run(
         return Ok(());
     }
 
-    // Step 7: Prompt for confirmation (unless --yes).
+    // Prompt for confirmation (unless --yes).
     if !yes && !config.settings.assume_yes {
         crate::confirm::confirm()?;
     }
@@ -445,7 +441,7 @@ pub async fn run(
         .await?,
     );
 
-    // Step 8: Create new generation.
+    // Create new generation.
     printer.step(6, 7, "Updating profile...");
     let profile = Profile::open(config.scope)?;
     let prev_gen = profile.current_generation()?;
@@ -585,9 +581,7 @@ pub async fn run(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Upgrade detection
-// ---------------------------------------------------------------------------
 
 /// Compare installed packages against registries to find upgradable ones.
 ///
@@ -774,9 +768,7 @@ pub fn filter_held_and_excluded(
     (to_upgrade, held_back)
 }
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
 /// Build the JSON document for `apm upgrade` (planned, held_back, current,
 /// or upgraded).
@@ -958,10 +950,6 @@ fn collect_closure_secondary_artifacts(
 fn format_iso8601(epoch_secs: i64) -> String {
     aos_core::time::format_iso8601_utc_signed(epoch_secs)
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

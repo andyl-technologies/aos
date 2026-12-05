@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
 use aos_activation::adapter::RuntimeControl;
@@ -30,8 +30,7 @@ pub(crate) struct OperatorDiagnostics {
 impl OperatorDiagnostics {
     /// Creates a nonblocking diagnostic sink for the operator's standard error.
     pub(crate) fn stderr() -> Self {
-        static SENDER: OnceLock<Option<mpsc::SyncSender<Vec<u8>>>> = OnceLock::new();
-        let sender = SENDER.get_or_init(|| {
+        static SENDER: LazyLock<Option<mpsc::SyncSender<Vec<u8>>>> = LazyLock::new(|| {
             let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(DIAGNOSTIC_QUEUE_CHUNKS);
             std::thread::Builder::new()
                 .name("handler-diagnostics".into())
@@ -47,7 +46,7 @@ impl OperatorDiagnostics {
                 .map(|_| sender)
         });
         Self {
-            sender: sender.as_ref().cloned(),
+            sender: SENDER.as_ref().cloned(),
         }
     }
 }

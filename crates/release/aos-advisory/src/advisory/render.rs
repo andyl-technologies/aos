@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// Renders an [`AdvisoryStatusReport`] for interactive or screen-reader terminals.
 pub fn render_status_human(report: &AdvisoryStatusReport, screen_reader: bool, printer: &Printer) {
     printer.header("AOS Dependency Advisory Status");
     printer.kv("Date (UTC)", &report.today);
@@ -111,6 +112,7 @@ pub fn render_status_human(report: &AdvisoryStatusReport, screen_reader: bool, p
     }
 }
 
+/// Renders an [`AdvisoryCheckReport`] with pass/fail markers and remediation guidance.
 pub fn render_check_human(report: &AdvisoryCheckReport, screen_reader: bool, printer: &Printer) {
     printer.header("AOS Dependency Advisory Check");
     printer.kv("Date (UTC)", &report.today);
@@ -149,6 +151,7 @@ pub fn render_check_human(report: &AdvisoryCheckReport, screen_reader: bool, pri
     }
 }
 
+/// Renders a native inventory refresh report to `printer`.
 pub fn render_refresh_human(report: &InventoryRefreshReport, _screen_reader: bool, printer: &Printer) {
     printer.header("AOS Native Advisory Inventory Refresh");
     if !report.drifted {
@@ -174,6 +177,7 @@ pub fn render_refresh_human(report: &InventoryRefreshReport, _screen_reader: boo
     }
 }
 
+/// Renders an advisory snapshot refresh report to `printer`.
 pub fn render_refresh_snapshot_human(
     report: &SnapshotRefreshReport,
     _screen_reader: bool,
@@ -213,6 +217,7 @@ pub fn render_refresh_snapshot_human(
     }
 }
 
+/// Renders a generated release advisory disposition summary to `printer`.
 pub fn render_generate_human(
     report: &GenerateDispositionReport,
     _screen_reader: bool,
@@ -242,6 +247,7 @@ pub fn render_generate_human(
     }
 }
 
+/// Renders an advisory disposition verification result to `printer`.
 pub fn render_verify_human(report: &VerifyDispositionReport, _screen_reader: bool, printer: &Printer) {
     printer.header("AOS Release Advisory Disposition Verification");
     if !report.registry.is_empty() {

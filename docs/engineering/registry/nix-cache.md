@@ -25,7 +25,7 @@ resolved in order from:
 
 1. **Committed `registry.toml` `[caches]`** (authoritative, authenticated
    transitively by the signed tag; parsed as `RegistryRootConfig` in
-   `crates/registry/aos-registry-format/src/manifest.rs`). Must be a single
+   `crates/registry/aos-registry-format/src/manifest/root.rs`). Must be a single
    stack expression (`endpoint`, `try`, or `mirror` in
    `crates/registry/aos-registry-format/src/stack.rs` — array `[[caches]]` is a
    schema error):
@@ -49,7 +49,7 @@ resolved in order from:
 3. **Registry URL fallback:** if neither lists a cache, `apm` uses the registry
    URL itself.
 
-In `crates/packages/aos-package-manager/src/download.rs`, `apm` fetches
+In `crates/packages/aos-package-manager/src/download/`, `apm` fetches
 `<base>/<storehash>.narinfo` across the mirror chain (falling through on 404),
 joins `narinfo.url` via `join_cache_url`, prechecks wire bytes against
 `FileHash`, and verifies decompressed NAR bytes against the signed `store/`
@@ -162,7 +162,7 @@ can commit the root `registry.toml` `[caches]` pointer.
 | Static narinfo rendering, `nar_url`, `nix_cache_info`, `NarInfoSigner` | `crates/artifacts/aos-nar/src/cache.rs` |
 | `apr cache generate` orchestration and completeness checks | `crates/registry/aos-registry-authoring/src/registry/nixcache/`, `registry_ops/distribution.rs` |
 | Static object upload backends (`fs`, `http`, `s3`, `sftp`) | `crates/packages/aos-nix-cache/src/backend/` |
-| Narinfo-driven consumer download | `crates/packages/aos-package-manager/src/download.rs` |
+| Narinfo-driven consumer download | `crates/packages/aos-package-manager/src/download/` |
 
 End-to-end validation runs in VM check
 `checks.vm.apm.registry-validation-stock-nix-backend-array` (stock Nix with

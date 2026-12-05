@@ -25,9 +25,7 @@ use super::{Generation, Profile, atomic_write};
 use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
 use aos_registry_client::registry::{RegistrySet, store_path_hash};
 
-// ---------------------------------------------------------------------------
 // Write / read / delete individual metadata entries
-// ---------------------------------------------------------------------------
 
 /// Write metadata for a store path hash.
 ///
@@ -122,9 +120,7 @@ pub(crate) fn read_generation_meta(
     Ok(Some(meta))
 }
 
-// ---------------------------------------------------------------------------
 // Listing and filtering
-// ---------------------------------------------------------------------------
 
 /// List all metadata entries in the profile.
 ///
@@ -234,8 +230,7 @@ pub fn orphaned_by_registry(
         .filter(|m| {
             m.apm
                 .as_ref()
-                .map(|a| !configured_registries.contains(a.registry.as_str()))
-                .unwrap_or(false)
+                .is_some_and(|a| !configured_registries.contains(a.registry.as_str()))
         })
         .collect())
 }
@@ -249,13 +244,11 @@ pub fn held_packages(profile: &Profile) -> Result<Vec<InstalledPackageRecord>> {
     let all = list_meta(profile)?;
     Ok(all
         .into_iter()
-        .filter(|m| m.apm.as_ref().map(|a| a.held).unwrap_or(false))
+        .filter(|m| m.apm.as_ref().is_some_and(|a| a.held))
         .collect())
 }
 
-// ---------------------------------------------------------------------------
 // Mutations
-// ---------------------------------------------------------------------------
 
 /// Set the held flag on a package's metadata.
 ///
@@ -291,9 +284,7 @@ pub fn set_held(profile: &Profile, hash: &str, held: bool) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Rebuild meta/ from a generation + registries
-// ---------------------------------------------------------------------------
 
 /// Rebuild `meta/` from a generation's `usr/` roots and registry data.
 ///
@@ -390,9 +381,7 @@ pub fn rebuild_meta(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Internal helpers
-// ---------------------------------------------------------------------------
 
 /// Read and parse a single JSON metadata file.
 fn read_and_parse(path: &Path) -> Result<InstalledPackageRecord> {
@@ -402,10 +391,6 @@ fn read_and_parse(path: &Path) -> Result<InstalledPackageRecord> {
         serde_json::from_str(&data).with_context(|| format!("parsing {}", path.display()))?;
     Ok(meta)
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

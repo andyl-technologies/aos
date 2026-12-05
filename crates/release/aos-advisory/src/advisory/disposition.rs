@@ -44,6 +44,7 @@ pub struct AdvisorySource {
 }
 
 
+/// Summary emitted after generating a release advisory disposition artifact.
 #[derive(Clone, Debug, Serialize)]
 pub struct GenerateDispositionReport {
     pub output: String,
@@ -58,6 +59,7 @@ pub struct GenerateDispositionReport {
     pub draft_with_unresolved: bool,
 }
 
+/// Result of offline verification of an advisory disposition against a plan and SBOM.
 #[derive(Clone, Debug, Serialize)]
 pub struct VerifyDispositionReport {
     pub valid: bool,
@@ -72,7 +74,13 @@ pub struct VerifyDispositionReport {
     pub error: Option<String>,
 }
 
-
+/// Generates and writes a canonical `aos.release.advisory-disposition/v1` file.
+///
+/// # Errors
+///
+/// Returns an error if the authority identifier is invalid, inputs fail
+/// canonical validation, live queries fail, unresolved advisories are disallowed,
+/// or writing the disposition fails.
 pub async fn generate_disposition(
     repo: &Path,
     plan_path: &Path,
@@ -288,6 +296,7 @@ pub async fn generate_disposition(
     })
 }
 
+/// Verifies an advisory disposition file against the release plan and SBOM on disk.
 pub fn verify_disposition_files(
     plan_path: &Path,
     sbom_path: &Path,
@@ -355,6 +364,11 @@ pub fn verify_disposition_files(
 
 /// Validates an [`AdvisoryDispositionV1`] using the exact contract enforced by
 /// `aos maintain release assemble`.
+///
+/// # Errors
+///
+/// Returns an error if the authority ID, schema version, bound plan/SBOM
+/// digests, sources, or tier-specific unresolved-advisory rules fail validation.
 pub fn validate_advisory_disposition(
     advisory: &AdvisoryDispositionV1,
     plan_digest: Sha256Digest,

@@ -17,7 +17,7 @@ pub mod s3;
 pub mod sftp;
 
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -133,30 +133,28 @@ pub fn for_url(url: &str) -> Result<Arc<dyn Protocol>> {
 /// Returns the shared HTTP(S) handler, whose `reqwest::Client` pools
 /// connections across all transfers.
 fn http_protocol() -> Arc<dyn Protocol> {
-    static HTTP: OnceLock<Arc<dyn Protocol>> = OnceLock::new();
-    HTTP.get_or_init(|| Arc::new(http::HttpProtocol::new()))
-        .clone()
+    static HTTP: LazyLock<Arc<dyn Protocol>> = LazyLock::new(|| Arc::new(http::HttpProtocol::new()));
+    Arc::clone(&HTTP)
 }
 
 /// Returns the shared S3 handler, whose internal client cache persists
 /// across requests.
 fn s3_protocol() -> Arc<dyn Protocol> {
-    static S3: OnceLock<Arc<dyn Protocol>> = OnceLock::new();
-    S3.get_or_init(|| Arc::new(s3::S3Protocol::new())).clone()
+    static S3: LazyLock<Arc<dyn Protocol>> = LazyLock::new(|| Arc::new(s3::S3Protocol::new()));
+    Arc::clone(&S3)
 }
 
 /// Returns the shared SFTP/SSH handler, whose per-host session cache
 /// persists across requests.
 fn sftp_protocol() -> Arc<dyn Protocol> {
-    static SFTP: OnceLock<Arc<dyn Protocol>> = OnceLock::new();
-    SFTP.get_or_init(|| Arc::new(sftp::SftpProtocol::new()))
-        .clone()
+    static SFTP: LazyLock<Arc<dyn Protocol>> = LazyLock::new(|| Arc::new(sftp::SftpProtocol::new()));
+    Arc::clone(&SFTP)
 }
 
 /// Returns the shared (stateless) filesystem handler.
 fn fs_protocol() -> Arc<dyn Protocol> {
-    static FS: OnceLock<Arc<dyn Protocol>> = OnceLock::new();
-    FS.get_or_init(|| Arc::new(fs::FsProtocol::new())).clone()
+    static FS: LazyLock<Arc<dyn Protocol>> = LazyLock::new(|| Arc::new(fs::FsProtocol::new()));
+    Arc::clone(&FS)
 }
 
 #[cfg(test)]

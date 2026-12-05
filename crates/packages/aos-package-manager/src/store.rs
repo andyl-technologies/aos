@@ -29,9 +29,7 @@ use super::registry::store_path_hash;
 use super::verify::verify_store_path;
 use aos_registry_format::consumer::PackageMeta;
 
-// ---------------------------------------------------------------------------
 // NAR import
-// ---------------------------------------------------------------------------
 
 /// Imports a downloaded NAR with its complete cache metadata.
 ///
@@ -277,9 +275,7 @@ fn parse_import_output(stdout: &str) -> Result<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Store path validity checking
-// ---------------------------------------------------------------------------
 
 /// Check which store paths from a list are missing (not yet in the store).
 ///
@@ -314,9 +310,7 @@ pub async fn filter_missing(store_paths: &[String]) -> Result<Vec<String>> {
     Ok(missing)
 }
 
-// ---------------------------------------------------------------------------
 // GC root management
-// ---------------------------------------------------------------------------
 
 /// Create GC roots for installed packages in a profile generation directory.
 ///
@@ -558,9 +552,7 @@ fn atomic_symlink(target: &str, link_path: &Path) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Store closure queries
-// ---------------------------------------------------------------------------
 
 /// Walk the store reference graph for a store path.
 ///
@@ -628,10 +620,6 @@ fn parse_path_lines(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,9 +684,7 @@ mod tests {
         assert!(!staged_path.exists());
     }
 
-    // -----------------------------------------------------------------------
     // Helper: build a PackageMeta for testing
-    // -----------------------------------------------------------------------
     fn test_package(name: &str, hash: &str, source_drv: &str) -> PackageMeta {
         PackageMeta {
             named_outputs: Default::default(),
@@ -731,9 +717,7 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
     // create_gc_roots tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn create_gc_roots_creates_usr_and_src_dirs() {
@@ -866,9 +850,7 @@ mod tests {
         assert_eq!(target.to_string_lossy(), "/var/lib/store/abc123-curl-1.0.0");
     }
 
-    // -----------------------------------------------------------------------
     // Symlink naming convention tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn usr_symlink_uses_store_path_hash() {
@@ -906,9 +888,7 @@ mod tests {
         assert!(src_link.symlink_metadata().is_ok());
     }
 
-    // -----------------------------------------------------------------------
     // parse_import_output tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn parse_import_output_single_path() {
@@ -947,9 +927,7 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("unexpected"));
     }
 
-    // -----------------------------------------------------------------------
     // parse_path_lines tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn parse_path_lines_basic() {
@@ -984,9 +962,7 @@ mod tests {
         assert_eq!(paths[1], "/var/lib/store/bbb-bar-2.0");
     }
 
-    // -----------------------------------------------------------------------
     // atomic_symlink tests
-    // -----------------------------------------------------------------------
 
     #[test]
     fn atomic_symlink_creates_new() {

@@ -327,7 +327,7 @@ pub type libssh2_socket_t = u32;
 #[cfg(all(windows, target_pointer_width = "64"))]
 pub type libssh2_socket_t = u64;
 
-extern "C" {
+unsafe extern "C" {
     // misc
     pub fn libssh2_init(flag: c_int) -> c_int;
     pub fn libssh2_exit();
@@ -801,7 +801,7 @@ pub fn init() {
 
         // SAFETY: OpenSSL is initialized above, so libssh2 must skip its own
         // crypto initialization while setting up its remaining global state.
-        assert_eq!(libssh2_init(LIBSSH2_INIT_NO_CRYPTO), 0);
+        assert_eq!(unsafe { libssh2_init(LIBSSH2_INIT_NO_CRYPTO) }, 0);
     }
 
     #[cfg(windows)]
@@ -810,6 +810,6 @@ pub fn init() {
         // everything, as we're not managing crypto elsewhere ourselves. Also to
         // fix alexcrichton/git2-rs#202
         // SAFETY: The zero flag asks libssh2 to initialize all global state.
-        assert_eq!(libssh2_init(0), 0);
+        assert_eq!(unsafe { libssh2_init(0) }, 0);
     }
 }

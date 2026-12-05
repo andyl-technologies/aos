@@ -268,9 +268,8 @@ impl AuthStore {
         url: &str,
         mut builder: reqwest::RequestBuilder,
     ) -> Result<reqwest::RequestBuilder> {
-        let cred = match self.get(url) {
-            Some(c) => c,
-            None => return Ok(builder),
+        let Some(cred) = self.get(url) else {
+            return Ok(builder);
         };
 
         match cred {
@@ -334,9 +333,8 @@ impl AuthStore {
             }
         };
 
-        let refresh = match refresh_config {
-            Some(rc) => rc,
-            None => return Ok(false),
+        let Some(refresh) = refresh_config else {
+            return Ok(false);
         };
 
         let mut resp = client

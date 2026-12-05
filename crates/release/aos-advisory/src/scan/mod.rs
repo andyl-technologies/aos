@@ -27,8 +27,11 @@ use crate::advisory::snapshot::{
 };
 use crate::advisory::{CalendarDate, MAX_EXCEPTION_DAYS};
 
+/// Schema identifier for JSON reports produced by `aos maintain advisory scan`.
 pub const ADVISORY_SCAN_SCHEMA: &str = "aos.maintain.advisory-scan/v1";
+/// Default OSV REST API base URL used for live scans.
 pub const DEFAULT_OSV_API_URL: &str = "https://api.osv.dev";
+/// Default GitHub Security Advisory API base URL used for live scans.
 pub const DEFAULT_GHSA_API_URL: &str = "https://api.github.com";
 
 const OSV_BATCH_CHUNK_SIZE: usize = 1000;
@@ -63,6 +66,7 @@ pub struct LiveQueryConfig {
 }
 
 impl LiveQueryConfig {
+    /// Creates a live query configuration, falling back to the default API endpoints.
     pub fn new(
         osv_url: Option<&str>,
         query_ghsa: bool,
@@ -115,6 +119,7 @@ pub struct AdvisoryScanFinding {
 }
 
 impl AdvisoryScanFinding {
+    /// Formats an unresolved finding as `<ecosystem>:<component>: <id>`.
     pub fn format_unresolved(&self) -> String {
         format!("{}:{}: {}", self.ecosystem, self.component, self.id)
     }
@@ -153,6 +158,12 @@ pub struct RawVulnerability {
 
 
 /// Core evaluator for `aos maintain advisory scan`.
+///
+/// # Errors
+///
+/// Returns an error if input SBOM or inventory files cannot be loaded, live
+/// advisory queries fail, exception dates are malformed, or writing the
+/// optional OSV output report fails.
 pub async fn evaluate_scan(
     repo: Option<&Path>,
     sbom_path: Option<&Path>,
@@ -258,6 +269,11 @@ pub struct LiveQueryOutcome {
 }
 
 /// Queries live OSV (and optionally GHSA) databases for the given packages.
+///
+/// # Errors
+///
+/// Returns an error if an API base URL is invalid, HTTP client construction
+/// fails, or any upstream advisory query fails or returns malformed data.
 pub async fn query_live_advisories(
     packages: &[ScanPackage],
     config: &LiveQueryConfig,
@@ -283,12 +299,20 @@ pub async fn query_live_advisories(
 
 /// Extracts scannable packages from an SPDX JSON file (supports both canonical
 /// AOS `SpdxDocument` and generic SPDX 2.3 JSON with PURL/CPE externalRefs).
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or contains invalid SPDX JSON.
 pub fn extract_packages_from_sbom_file(path: &Path) -> Result<Vec<ScanPackage>> {
     let bytes = fs::read(path).with_context(|| format!("reading SPDX SBOM {}", path.display()))?;
     extract_packages_from_sbom_bytes(&bytes)
 }
 
 /// Extracts scannable packages from raw SPDX JSON bytes.
+///
+/// # Errors
+///
+/// Returns an error if `bytes` is not valid JSON or lacks a `packages` array.
 pub fn extract_packages_from_sbom_bytes(bytes: &[u8]) -> Result<Vec<ScanPackage>> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).context("parsing SPDX SBOM JSON")?;

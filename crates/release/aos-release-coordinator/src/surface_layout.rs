@@ -1,8 +1,8 @@
-//! Projection of a captured release bundle into the machine surface layout.
+//! Mapping of a captured release bundle into the consumer-facing machine surface layout.
 //!
 //! A bundle groups its members by producer (`registry/`, `cache/`, `packages/`,
 //! `images/`, ...); consumers read a machine surface rooted at the registry.
-//! The projection is derived from the signed manifest's artifact records:
+//! The surface layout is derived from the signed manifest's artifact records:
 //!
 //! ```text
 //! bundle member                          surface path
@@ -51,7 +51,7 @@ pub struct ProjectedObject {
 
 /// Complete bundle-to-surface mapping of one release.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Projection {
+pub struct SurfaceLayout {
     /// Every published member, one entry per distinct surface path.
     pub objects: Vec<ProjectedObject>,
     /// Surface path of each artifact id, including duplicates.
@@ -98,13 +98,13 @@ fn release_prefix(manifest: &ReleaseManifestV1) -> String {
     )
 }
 
-/// Derives the projection from the manifest and the bundle's narinfo bytes.
+/// Derives the surface layout from the manifest and the bundle's narinfo bytes.
 ///
 /// # Errors
 /// Returns an error for a narinfo that is unreadable or names a NAR whose
 /// identity differs from the artifact it authenticates, a NAR without its
-/// narinfo, or two different objects projected to one surface path.
-pub fn plan_projection(bundle: &Path, manifest: &ReleaseManifestV1) -> Result<Projection> {
+/// narinfo, or two different objects mapped to one surface path.
+pub fn plan_surface_layout(bundle: &Path, manifest: &ReleaseManifestV1) -> Result<SurfaceLayout> {
     let narinfo_urls = narinfo_urls(bundle, manifest)?;
     let by_id: BTreeMap<&str, &ArtifactRecord> = manifest
         .artifacts
@@ -148,7 +148,7 @@ pub fn plan_projection(bundle: &Path, manifest: &ReleaseManifestV1) -> Result<Pr
         }
     }
     objects.sort_by(|left, right| left.surface_path.cmp(&right.surface_path));
-    Ok(Projection {
+    Ok(SurfaceLayout {
         objects,
         by_artifact,
         manifest_path,
@@ -278,7 +278,7 @@ fn narinfo_urls<'a>(
 pub fn materialize(
     bundle: &Path,
     verified_files: &[CapturedFile],
-    projection: &Projection,
+    layout: &SurfaceLayout,
     manifest_bytes: &[u8],
     overlay: Option<&Overlay<'_>>,
 ) -> Result<ProjectedSurface> {
@@ -294,18 +294,18 @@ pub fn materialize(
 
     let root = temporary.path().join("surface");
     fs::create_dir(&root)?;
-    for object in &projection.objects {
+    for object in &layout.objects {
         let source = snapshot.join(&object.bundle_path);
         let destination = root.join(&object.surface_path);
         create_parent(&destination)?;
         fs::rename(&source, &destination).with_context(|| {
             format!(
-                "projecting {} to {}",
+                "placing {} at {}",
                 object.bundle_path, object.surface_path
             )
         })?;
     }
-    write_new(&root.join(&projection.manifest_path), manifest_bytes)?;
+    write_new(&root.join(&layout.manifest_path), manifest_bytes)?;
 
     if let Some(overlay) = overlay {
         let copy = temporary.path().join("overlay");

@@ -16,7 +16,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
 use bytes::BytesMut;
@@ -689,8 +689,7 @@ struct HuffmanNode {
 }
 
 fn huffman_trie() -> &'static [HuffmanNode] {
-    static TRIE: OnceLock<Vec<HuffmanNode>> = OnceLock::new();
-    TRIE.get_or_init(|| {
+    static TRIE: LazyLock<Vec<HuffmanNode>> = LazyLock::new(|| {
         let mut nodes = vec![HuffmanNode {
             children: [0, 0],
             symbol: None,
@@ -715,7 +714,8 @@ fn huffman_trie() -> &'static [HuffmanNode] {
             nodes[cur].symbol = u8::try_from(sym).ok();
         }
         nodes
-    })
+    });
+    &TRIE
 }
 
 fn huffman_decode(bytes: &[u8]) -> Result<Vec<u8>, ()> {
