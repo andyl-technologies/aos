@@ -87,22 +87,27 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
         ),
         format!("--bind-ro={}", host.init),
         format!("--bind-ro={}:/mnt", Runtime::Mnt.path(host.id)),
-        format!(
-            "--bind={}:/nix/var/nix/daemon-socket/socket",
-            Runtime::NixSocket.path(host.id)
-        ),
     ];
 
     match spec.store {
         StoreMode::Closure => {
+            args.push(format!(
+                "--bind={}:/nix/var/nix/daemon-socket/socket",
+                Runtime::NixSocket.path(host.id)
+            ));
             args.push(format!(
                 "--bind-ro={}:/nix/store",
                 Runtime::Store.path(host.id)
             ));
         }
         StoreMode::Open => {
+            args.push(format!(
+                "--bind={}:/nix/var/nix/daemon-socket/socket",
+                Runtime::NixSocket.path(host.id)
+            ));
             args.push("--bind-ro=/nix/store".to_string());
         }
+        StoreMode::Local => {}
     }
 
     if !spec.sockets.is_empty() {

@@ -480,7 +480,6 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
     }
 
     if detach {
-
         let job_id = state.next_job_id;
         state.next_job_id = state.next_job_id.wrapping_add(1).max(1);
         let job_dir = state.jobs_dir.join(job_id.to_string());
@@ -670,12 +669,11 @@ fn spawn_child_process(
         let val = match spec {
             EnvSpec::Literal(k, v) => format!("{k}={v}"),
             EnvSpec::Credential(k, cred) => {
-                let raw = fs::read_to_string(format!("/run/host/credentials/{cred}")).map_err(
-                    |err| {
+                let raw =
+                    fs::read_to_string(format!("/run/host/credentials/{cred}")).map_err(|err| {
                         u16::try_from(err.raw_os_error().unwrap_or(libc::ENOENT))
                             .unwrap_or(libc::EIO as u16)
-                    },
-                )?;
+                    })?;
                 format!("{k}={raw}")
             }
         };

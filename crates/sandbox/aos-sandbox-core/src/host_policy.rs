@@ -36,6 +36,33 @@ impl Root {
     }
 }
 
+/// Host Terrane integration settings rendered into `/etc/aos/sandbox/policy.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerranePolicy {
+    /// Whether Terrane integration is enabled on this host.
+    pub enabled: bool,
+    /// Terrane store URL (e.g. `file:///var/lib/terrane/store` or gateway URL).
+    pub store: String,
+    /// Host Terrane IPC socket directory (default `/run/terrane`).
+    pub ipc_dir: String,
+    /// Allowed Terrane disclosure domains (empty allows any valid domain when enabled).
+    pub domains: Vec<String>,
+    /// Trusted 64-hex Ed25519 issuer public keys for commit verification.
+    pub issuers: Vec<String>,
+}
+
+impl Default for TerranePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            store: String::new(),
+            ipc_dir: "/run/terrane".to_string(),
+            domains: Vec::new(),
+            issuers: Vec::new(),
+        }
+    }
+}
+
 /// Host-wide policy ceilings and allowlists (`/etc/aos/sandbox/policy.json`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPolicy {
@@ -81,6 +108,8 @@ pub struct HostPolicy {
     pub publish_high: u32,
     /// Store path of `aos-sbx-init`.
     pub init: String,
+    /// Optional Terrane content-addressed tree store integration policy.
+    pub terrane: TerranePolicy,
 }
 
 /// Policy refusal reason produced by [`HostPolicy::refusals`].
@@ -228,10 +257,21 @@ impl HostPolicy {
         }
 
         for att in &spec.attachments {
-            if let AttachSource::Host(path) = &att.source
-                && !under(home, &self.attach_roots, path)
-            {
-                out.push(Refusal::Attachment(att.name.clone()));
+            match &att.source {
+                AttachSource::Host(path) => {
+                    if !under(home, &self.attach_roots, path) {
+                        out.push(Refusal::Attachment(att.name.clone()));
+                    }
+                }
+                AttachSource::Export { .. } => {}
+                AttachSource::Terrane { domain, .. } => {
+                    let allowed = self.terrane.enabled
+                        && (self.terrane.domains.is_empty()
+                            || self.terrane.domains.iter().any(|d| d == domain));
+                    if !allowed {
+                        out.push(Refusal::Attachment(att.name.clone()));
+                    }
+                }
             }
         }
         for secret in &spec.secrets {
@@ -307,6 +347,43 @@ impl HostPolicy {
             .and_then(Value::as_bool)
             .ok_or_else(|| field_err("internet", "expected boolean"))?;
 
+        let terrane = match obj.get("terrane") {
+            Some(Value::Object(tobj)) => {
+                let enabled = tobj
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let store = tobj
+                    .get("store")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let ipc_dir = tobj
+                    .get("ipcDir")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/run/terrane")
+                    .to_string();
+                let domains = tobj
+                    .get("domains")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                TerranePolicy {
+                    enabled,
+                    store,
+                    ipc_dir,
+                    domains,
+                    issuers: get_str_list(tobj, "issuers")?,
+                }
+            }
+            _ => TerranePolicy::default(),
+        };
+
         Ok(Self {
             users: get_u32(obj, "users")?,
             admins: get_u32(obj, "admins")?,
@@ -329,6 +406,7 @@ impl HostPolicy {
             publish_low: get_u32(obj, "publishLow")?,
             publish_high: get_u32(obj, "publishHigh")?,
             init: get_str(obj, "init")?.to_string(),
+            terrane,
         })
     }
 
@@ -367,6 +445,13 @@ impl HostPolicy {
             "publishLow": self.publish_low,
             "publishHigh": self.publish_high,
             "init": self.init,
+            "terrane": {
+                "enabled": self.terrane.enabled,
+                "store": self.terrane.store,
+                "ipcDir": self.terrane.ipc_dir,
+                "domains": self.terrane.domains,
+                "issuers": self.terrane.issuers,
+            },
         })
     }
 }

@@ -51,6 +51,8 @@ inductive Source where
   | host (path : Nat)
   /-- An export of a sandbox; always read-only. -/
   | export (exporter name : Nat)
+  /-- A content-addressed Terrane exposure; always read-only. -/
+  | terrane (commit : Nat)
   deriving Repr, DecidableEq
 
 /-- One attachment in a spec. -/
@@ -72,10 +74,12 @@ abbrev Opens := Nat → Source → Access → Option Nat
 
 /-! ## Opening -/
 
-/-- Opens one attachment as the owner. An export is never opened writable. -/
+/-- Opens one attachment as the owner. An export or Terrane exposure is never
+opened writable. -/
 def openOne (opens : Opens) (owner : Nat) (attachment : Attachment) : Option Mounted :=
   match attachment.source, attachment.access with
   | .export _ _, .write => none
+  | .terrane _, .write => none
   | source, access => (opens owner source access).map fun object => ⟨object, access⟩
 
 /-- Opens every attachment of a spec at a start, or returns `none` when the
@@ -102,6 +106,7 @@ theorem openOne_permitted {attachment : Attachment} {mounted : Mounted}
   unfold openOne at h
   split at h
   · simp at h
+  · simp at h
   · simp only [Option.map_eq_some_iff] at h
     obtain ⟨object, opened, rfl⟩ := h
     exact ⟨opened, rfl⟩
@@ -113,6 +118,17 @@ theorem export_read_only {attachment : Attachment} {mounted : Mounted} {exporter
   obtain ⟨source, access⟩ := attachment
   simp only at isExport
   subst isExport
+  cases access with
+  | read => exact (openOne_permitted h).2
+  | write => simp [openOne] at h
+
+/-- A Terrane attachment is only ever mounted read-only. -/
+theorem terrane_read_only {attachment : Attachment} {mounted : Mounted} {commit : Nat}
+    (h : openOne opens owner attachment = some mounted)
+    (isTerrane : attachment.source = .terrane commit) : mounted.access = .read := by
+  obtain ⟨source, access⟩ := attachment
+  simp only at isTerrane
+  subst isTerrane
   cases access with
   | read => exact (openOne_permitted h).2
   | write => simp [openOne] at h

@@ -6,6 +6,7 @@
   aosWorkspaceVendor,
   binutils,
   bash,
+  cmake,
   coreutils,
   gcc-libs,
   glibc,
@@ -50,7 +51,7 @@
     pname = "aos-sbx-init";
     cargoDeps = aosWorkspaceVendor;
     cargoRoot = "crates";
-    cargoFlags = "-p aos-sandbox --bin aos-sbx-init --target ${rustTarget}";
+    cargoFlags = "-p aos-sbx-init --bin aos-sbx-init --target ${rustTarget}";
     doCheck = false;
     installBins = false;
     installLibs = false;
@@ -103,19 +104,15 @@ in
     cargoFlags = "-p aos-sandbox";
     cargoTestFlags = "-p aos-sandbox -p aos-sandbox-core";
     doCheck = true;
-    buildDeps = [bash coreutils util-linux];
+    buildDeps = [bash cmake coreutils util-linux];
     runtimeDeps = [gcc-libs];
     postInstall = ''
       mkdir -p "$out/libexec/aos-sandbox"
+      ln -s ${initBinary} "$out/libexec/aos-sandbox/aos-sbx-init"
       for helper in "$out/bin/aos-sbx-"*; do
         [ -e "$helper" ] || continue
         base="$(basename "$helper")"
-        if [ "$base" = "aos-sbx-init" ]; then
-          rm -f "$helper"
-          ln -s ${initBinary} "$out/libexec/aos-sandbox/aos-sbx-init"
-        else
-          mv "$helper" "$out/libexec/aos-sandbox/$base"
-        fi
+        mv "$helper" "$out/libexec/aos-sandbox/$base"
       done
     '';
     passthru = {

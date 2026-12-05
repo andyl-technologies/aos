@@ -18,7 +18,7 @@ pub mod bind_helper;
 pub mod cli_app;
 pub mod daemon_server;
 pub mod exec_helper;
-pub mod init_engine;
+pub use aos_sbx_init::init_engine;
 pub mod ipc;
 pub mod logs_helper;
 pub mod nar;
