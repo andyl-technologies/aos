@@ -301,6 +301,7 @@ class ReadParityTests(unittest.TestCase):
         self.assertNotIn("'--documentation-base-lib'", guest)
         self.assertIn("module_documentation", guest)
         self.assertIn("options.json", guest)
+        self.assertIn("'--channel', 'stable', '--count', '256'", guest)
         self.assertIn("'--upload-url', 'file://' + selected['surface']", guest)
         self.assertNotIn("shell=True", guest)
         self.assertFalse(any(isinstance(node, ast.keyword) and node.arg == "HOME"

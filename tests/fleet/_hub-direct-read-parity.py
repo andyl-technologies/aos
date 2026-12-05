@@ -546,7 +546,7 @@ def prepare_direct_documented_surface(client, tools):
             [selected['apr'], 'publish', selected['hubPackage'], '--registry', 'external-direct-docs',
                 '--key-id', 'initial'],
             [selected['apr'], 'release', '1.0.1', '--registry', 'external-direct-docs', '--key-id', 'initial',
-                '--channel', 'stable', '--cache-url', selected['cacheUrl'],
+                '--channel', 'stable', '--count', '256', '--cache-url', selected['cacheUrl'],
                 '--upload-url', 'file://' + selected['surface']],
             [selected['apr'], 'verify', '--registry', 'external-direct-docs'],
         ]
