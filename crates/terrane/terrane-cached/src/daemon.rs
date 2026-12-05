@@ -211,7 +211,12 @@ struct DaemonState {
     conn_handles: BTreeMap<u64, BTreeSet<u64>>,
     /// Unlinked inodes still open: `inode -> charged_bytes`.
     draining: BTreeMap<u64, u64>,
+    /// Debounced last-access timestamp (60-second buckets) per digest for LRU telemetry.
+    last_access: BTreeMap<Digest, u64>,
 }
+
+/// Access-timestamp debounce granularity in seconds (one write per 60s bucket per digest).
+const ACCESS_BUCKET_SECS: u64 = 60;
 
 impl DaemonState {
     fn new(limit_bytes: u64) -> Self {
@@ -231,6 +236,20 @@ impl DaemonState {
             next_handle: 1,
             conn_handles: BTreeMap::new(),
             draining: BTreeMap::new(),
+            last_access: BTreeMap::new(),
+        }
+    }
+
+    /// Records a debounced access timestamp for `key`, returning `true` when
+    /// `key` advanced to a newer 60-second bucket.
+    fn record_access(&mut self, key: Digest, now: u64) -> bool {
+        let bucket = now - (now % ACCESS_BUCKET_SECS);
+        match self.last_access.get(&key).copied() {
+            Some(prev) if prev >= bucket => false,
+            _ => {
+                self.last_access.insert(key, bucket);
+                true
+            }
         }
     }
 
@@ -488,7 +507,7 @@ impl HostCacheDaemon {
         let now = self.clock.now_secs();
         let expiry = now.saturating_add(ttl_secs);
 
-        let (lease_id, snapshot) = {
+        let (lease_id, snapshot, access_advanced) = {
             let mut st = self.lock_state()?;
             // Drop expired non-pinning leases opportunistically before persisting.
             st.leases.retain(|l| l.pins(now));
@@ -502,6 +521,12 @@ impl HostCacheDaemon {
                     });
                 }
             }
+            let mut access_advanced = false;
+            for key in &keys {
+                if st.record_access(*key, now) {
+                    access_advanced = true;
+                }
+            }
             let id = st.next_lease;
             st.next_lease = id.saturating_add(1);
             st.leases.insert(
@@ -513,7 +538,7 @@ impl HostCacheDaemon {
                     released: false,
                 },
             );
-            (id, st.leases.clone())
+            (id, st.leases.clone(), access_advanced)
         };
 
         if let Err(err) = self.persist_leases(snapshot).await {
@@ -521,6 +546,9 @@ impl HostCacheDaemon {
                 st.leases.retain(|l| l.id != lease_id);
             }
             return Err(err);
+        }
+        if access_advanced {
+            self.flush_access_log();
         }
         Ok((lease_id, expiry))
     }
@@ -634,8 +662,9 @@ impl HostCacheDaemon {
             Err(err) => return Err(err),
         };
 
-        let handle_id = {
+        let (handle_id, access_advanced) = {
             let mut st = self.lock_state()?;
+            let advanced = st.record_access(file_id, now);
             let hid = st.next_handle;
             st.next_handle = hid.saturating_add(1);
             st.handles.insert(
@@ -659,10 +688,44 @@ impl HostCacheDaemon {
             } else {
                 st.draining.entry(inode).or_insert(opened_charge);
             }
-            hid
+            (hid, advanced)
         };
+        if access_advanced {
+            self.flush_access_log();
+        }
 
         Ok((handle_id, fd))
+    }
+
+    /// Returns a snapshot of the debounced last-access timestamps (seconds,
+    /// 60-second buckets) recorded on leases, sealed opens, and range reads.
+    #[must_use]
+    pub fn access_snapshot(&self) -> BTreeMap<Digest, u64> {
+        self.lock_state()
+            .map(|st| st.last_access.clone())
+            .unwrap_or_default()
+    }
+
+    /// Atomically persists the debounced LRU access telemetry map to
+    /// `<root>/state/access-log.txt` (`<hex-digest> <epoch-bucket-secs>`).
+    pub fn flush_access_log(&self) {
+        let snapshot = self.access_snapshot();
+        if snapshot.is_empty() {
+            return;
+        }
+        let mut buf = String::with_capacity(snapshot.len() * 80);
+        for (digest, ts) in snapshot {
+            buf.push_str(&hex_encode(digest.as_bytes()));
+            buf.push(' ');
+            buf.push_str(&ts.to_string());
+            buf.push('\n');
+        }
+        let state_dir = self.config.root.join("state");
+        let tmp = state_dir.join(".access-log.txt.tmp");
+        let dst = state_dir.join("access-log.txt");
+        if std::fs::write(&tmp, buf.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
     }
 
     async fn open_sealed_fd_blocking(
@@ -799,11 +862,15 @@ impl HostCacheDaemon {
             ContentRef::Inline(id) | ContentRef::Chunked(id) => id,
         };
         let now = self.clock.now_secs();
-        {
-            let st = self.lock_state()?;
+        let access_advanced = {
+            let mut st = self.lock_state()?;
             if !st.has_live_lease(now, lease_id, &ref_digest) {
                 return Err(CacheDaemonError::LeaseRequired);
             }
+            st.record_access(ref_digest, now)
+        };
+        if access_advanced {
+            self.flush_access_log();
         }
 
         match content_ref {

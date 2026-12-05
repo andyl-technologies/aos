@@ -9,6 +9,7 @@
 {
   config,
   lib,
+  options,
   pkgs,
   ...
 }: let
@@ -526,10 +527,12 @@ in {
               SupplementaryGroups = ["terrane-cache"];
               PrivateNetwork = "yes";
               RestrictAddressFamilies = ["AF_UNIX"];
+              # Mount the shared cache root as a single ReadWritePaths bind so
+              # `linkat(staging -> sealed)` and `renameat(sealed -> pending)` stay
+              # within one mount instead of failing with EXDEV; DAC ownership and
+              # modes still isolate `chunks/`, `quarantine/`, and `state/`.
               ReadWritePaths = [
-                "${cfg.cache.directory}/staging"
-                "${cfg.cache.directory}/sealed"
-                "${cfg.cache.directory}/pending"
+                cfg.cache.directory
                 cfg.ipcDir
               ];
               Restart = "on-failure";
@@ -558,10 +561,13 @@ in {
               User = "terrane-cache";
               Group = "terrane-cache";
               RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
+              # Mount the shared cache root as a single ReadWritePaths bind so
+              # `renameat(chunks -> quarantine)` stays within one mount instead
+              # of failing with EXDEV; DAC ownership (`terrane-seal:terrane-cache`
+              # `2700`/`2750`/`0700`) keeps `staging/`, `sealed/`, and `pending/`
+              # non-writable to `terrane-cache`.
               ReadWritePaths = [
-                "${cfg.cache.directory}/chunks"
-                "${cfg.cache.directory}/quarantine"
-                "${cfg.cache.directory}/state"
+                cfg.cache.directory
                 cfg.ipcDir
               ];
               Restart = "on-failure";
@@ -576,7 +582,7 @@ in {
               --grace-secs ${toString cfg.cache.grace} \
               --store ${lib.escapeShellArg cfg.storeLocation} \
               --sealer-uid 423 \
-              --reader-uid 424
+              --reader-uid 424${lib.optionalString ((options.aos ? sandbox) && config.aos.sandbox.enable) " \\\n              --reader-uid 0"}
           '';
         };
       })

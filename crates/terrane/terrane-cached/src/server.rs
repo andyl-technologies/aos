@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use terrane_host_ipc::{
     CacheRequest, CacheResponse, IpcError, MAX_IPC_FRAME, decode_cache_request,
-    encode_cache_response, try_recv_with_fds, try_send_with_fd, verify_peer_uid_fd,
+    encode_cache_response, peer_credentials, try_recv_with_fds, try_send_with_fd,
 };
 use tokio::io::Interest;
 use tokio::net::{UnixListener, UnixStream};
@@ -166,8 +166,31 @@ pub async fn serve_connection(
     expected_peer_uid: Option<u32>,
     daemon: Arc<HostCacheDaemon>,
 ) -> Result<(), CacheDaemonError> {
-    if let Some(uid) = expected_peer_uid {
-        verify_peer_uid_fd(stream.as_fd(), uid)?;
+    let allowed: Vec<u32> = expected_peer_uid.into_iter().collect();
+    serve_connection_for_uids(stream, &allowed, daemon).await
+}
+
+/// Serves one connected reader on `stream` until EOF or transport error,
+/// verifying via `SO_PEERCRED` that the peer UID belongs to `allowed_uids`
+/// whenever `allowed_uids` is non-empty.
+///
+/// # Errors
+///
+/// Returns [`CacheDaemonError::Ipc`] if `SO_PEERCRED` verification fails or
+/// framing fails. Clean EOF returns `Ok(())`.
+pub async fn serve_connection_for_uids(
+    stream: UnixStream,
+    allowed_uids: &[u32],
+    daemon: Arc<HostCacheDaemon>,
+) -> Result<(), CacheDaemonError> {
+    if !allowed_uids.is_empty() {
+        let creds = peer_credentials(stream.as_fd())?;
+        if !allowed_uids.contains(&creds.uid) {
+            return Err(CacheDaemonError::Ipc(IpcError::UnauthorizedPeerUid {
+                expected: allowed_uids[0],
+                actual: creds.uid,
+            }));
+        }
     }
 
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
@@ -218,13 +241,16 @@ pub async fn serve_connection(
                     .await
                 {
                     Ok((handle_id, fd)) => (CacheResponse::SealedOpened { handle_id }, Some(fd)),
-                    Err(err) => (
-                        CacheResponse::Error {
-                            code: err.wire_code(),
-                            message: err.to_string(),
-                        },
-                        None,
-                    ),
+                    Err(err) => {
+                        tracing::warn!(%file_id, lease_id, error = %err, "OpenSealed failed");
+                        (
+                            CacheResponse::Error {
+                                code: err.wire_code(),
+                                message: err.to_string(),
+                            },
+                            None,
+                        )
+                    }
                 }
             }
             CacheRequest::CloseHandle { handle_id } => {
@@ -285,6 +311,23 @@ pub async fn serve_listener(
     expected_peer_uid: Option<u32>,
     daemon: Arc<HostCacheDaemon>,
 ) -> Result<(), CacheDaemonError> {
+    let allowed: Vec<u32> = expected_peer_uid.into_iter().collect();
+    serve_listener_for_uids(listener, allowed, daemon).await
+}
+
+/// Accepts reader connections on `listener` and spawns one bounded task per
+/// connection, enforcing `allowed_uids` via `SO_PEERCRED` when non-empty.
+///
+/// # Errors
+///
+/// Returns [`CacheDaemonError::Io`] only if `listener.accept()` fails
+/// irrecoverably.
+pub async fn serve_listener_for_uids(
+    listener: UnixListener,
+    allowed_uids: Vec<u32>,
+    daemon: Arc<HostCacheDaemon>,
+) -> Result<(), CacheDaemonError> {
+    let allowed_uids = Arc::new(allowed_uids);
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
         let permit =
@@ -308,9 +351,10 @@ pub async fn serve_listener(
         };
 
         let daemon = Arc::clone(&daemon);
+        let allowed_uids = Arc::clone(&allowed_uids);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(err) = serve_connection(stream, expected_peer_uid, daemon).await {
+            if let Err(err) = serve_connection_for_uids(stream, &allowed_uids, daemon).await {
                 tracing::warn!(error = %err, "reader connection terminated with error");
             }
         });
