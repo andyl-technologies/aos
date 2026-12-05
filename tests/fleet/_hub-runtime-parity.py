@@ -309,16 +309,21 @@ def setup_and_publish_same_registry(
     def command(subcommand, mutation=""):
         return f"{tools['aos']} --json hub {subcommand} --hub {origin} --token {shlex.quote(token)} {mutation}"
 
-    def reviewed(label, subcommand):
+    def reviewed(label, action_path, plan_args, apply_args=""):
         planned = json.loads(machine.succeed(command(
-            subcommand, "--plan --idempotency-key " + shlex.quote(label + "-plan"),
+            f"{action_path} plan {plan_args}",
+            "--idempotency-key " + shlex.quote(label + "-plan"),
         ), timeout=180))["data"]["plan"]
         assert planned["effects"], planned
-        return json.loads(machine.succeed(command(
-            subcommand,
+        apply_flags = (
             f"--plan-id {shlex.quote(planned['plan_id'])} "
             f"--confirm-hash {shlex.quote(planned['confirmation_hash'])} "
-            f"--yes --idempotency-key {shlex.quote(label + '-apply')}",
+            f"--yes --idempotency-key {shlex.quote(label + '-apply')}"
+        )
+        if apply_args:
+            apply_flags = apply_flags + " " + apply_args
+        return json.loads(machine.succeed(command(
+            f"{action_path} apply", apply_flags,
         ), timeout=180))
 
     # Native provisions its filesystem binding at startup. A fresh Worker uses
@@ -326,31 +331,35 @@ def setup_and_publish_same_registry(
     if provision_worker_binding:
         reviewed(
             "parity-worker-storage",
-            "binding create --name default --stable-id instance-default "
+            "binding create",
+            "--name default --stable-id instance-default "
             "--kind deployment-r2 --bucket-binding REGISTRY_BUCKET",
         )
 
     org_slug, registry_name = registry_slug.split("/")
-    reviewed("parity-org", "org create --slug " + shlex.quote(org_slug) + " --display-name 'Hybrid fleet'")
+    reviewed("parity-org", "org create", "--slug " + shlex.quote(org_slug) + " --display-name 'Hybrid fleet'")
     org = json.loads(machine.succeed(command("org show " + shlex.quote(org_slug))))["data"]["organization"]
-    reviewed("parity-binding", "binding grant instance:default --consumer-scope " + shlex.quote(org["stable_id"]))
-    reviewed("parity-network", "network-policy grant instance:public --consumer-scope " + shlex.quote(org["stable_id"]))
+    reviewed("parity-binding", "binding grant", "instance:default --consumer-scope " + shlex.quote(org["stable_id"]))
+    reviewed("parity-network", "network-policy grant", "instance:public --consumer-scope " + shlex.quote(org["stable_id"]))
     visibility = "public" if include_container else "private"
-    reviewed("parity-registry", "registry create --org " + shlex.quote(org_slug)
+    reviewed("parity-registry", "registry create", "--org " + shlex.quote(org_slug)
         + " --name " + shlex.quote(registry_name) + " --visibility " + visibility + " --trust-key " + shlex.quote(trust_key))
     reviewed(
         "parity-placement",
-        "placement add " + shlex.quote("registry:" + registry_slug) + " primary --binding instance-default "
+        "placement add",
+        shlex.quote("registry:" + registry_slug) + " primary --binding instance-default "
         "--prefix " + shlex.quote("registries/" + registry_slug.replace("/", "-"))
         + " --kind complete --desired-state active --read enabled",
     )
     placement = json.loads(machine.succeed(command("placement show " + shlex.quote("registry:" + registry_slug) + " primary")))["data"]["placement"]
     reviewed(
-        "parity-scan", "placement scan " + shlex.quote("registry:" + registry_slug) + " primary --wait --timeout 2m "
-        "--if-version " + shlex.quote(placement["resource_version"]),
+        "parity-scan",
+        "placement scan",
+        shlex.quote("registry:" + registry_slug) + " primary --if-version " + shlex.quote(placement["resource_version"]),
+        apply_args="--wait --timeout 2m",
     )
     placement = json.loads(machine.succeed(command("placement show " + shlex.quote("registry:" + registry_slug) + " primary")))["data"]["placement"]
-    reviewed("parity-promote", "placement promote " + shlex.quote("registry:" + registry_slug) + " primary --if-version " + shlex.quote(placement["resource_version"]))
+    reviewed("parity-promote", "placement promote", shlex.quote("registry:" + registry_slug) + " primary --if-version " + shlex.quote(placement["resource_version"]))
 
     token = refresh_token()
     if include_container:
@@ -402,7 +411,7 @@ def configure_oci_parity_route(
 
     hostname = urllib.parse.urlsplit(origin).hostname
     assert hostname, origin
-    reviewed("parity-oci-domain", "domain add " + shlex.quote(hostname) + " --org fleet")
+    reviewed("parity-oci-domain", "domain add", shlex.quote(hostname) + " --org fleet")
     reviewed_control(
         "parity-oci-controller", "org service-account create plan fleet parity-controller",
         "org service-account create apply",
@@ -437,7 +446,9 @@ def configure_oci_parity_route(
     listener_provider = "hub-worker" if worker_ingress else "hub-native"
     listener_resource = "parity-runner" if worker_ingress else "aos-hub.service"
     reviewed(
-        "parity-oci-endpoint", "endpoint add " + shlex.quote(origin) +
+        "parity-oci-endpoint",
+        "endpoint add",
+        shlex.quote(origin) +
         " --stable-id parity-oci --org fleet --network-policy instance:public@1 "
         f"--ingress {ingress} --listener-provider {listener_provider} "
         f"--listener-resource-id {listener_resource} "
@@ -467,14 +478,16 @@ def configure_oci_parity_route(
         timeout=60,
     )
     reviewed(
-        "parity-oci-route", f"route add registry:fleet/containers --stable-id parity-oci-route "
+        "parity-oci-route",
+        "route add",
+        f"registry:fleet/containers --stable-id parity-oci-route "
         f"--endpoint parity-oci@{generation} --base-path / --mode hub-proxy "
         "--placement primary --serves oci --access public",
     )
     route = next(row for row in json.loads(machine.succeed(command(
         "route list registry:fleet/containers",
     )))["data"]["routes"] if row["stable_id"] == "parity-oci-route")
-    reviewed("parity-oci-route-enable", "route enable parity-oci-route --if-version " + shlex.quote(route["resource_version"]))
+    reviewed("parity-oci-route-enable", "route enable", "parity-oci-route --if-version " + shlex.quote(route["resource_version"]))
     machine.wait_until_succeeds(f"{tools['curl']} -fsS {origin}/v2/", timeout=180)
 
 
