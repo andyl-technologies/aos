@@ -186,7 +186,10 @@ def run_direct_worker_revision_case(native, worker, s3, tools, process, registry
     query = DirectStaleIndexSql(native, tools, label="read-revision")
     literal = lambda value: "'" + value.replace("'", "''") + "'"
     slug = registry["registry"]["slug"]
-    selection_query = ("SELECT placement.id, placement.resource_version, binding.id, binding.resource_version, "
+    # Alias joined id/resource_version columns so PostgreSQL row_to_json emits
+    # eight distinct JSON keys instead of collapsing duplicate column names.
+    selection_query = ("SELECT placement.id AS placement_id, placement.resource_version AS placement_resource_version, "
+        "binding.id AS binding_id, binding.resource_version AS binding_resource_version, "
         "binding.kind, placement.prefix, binding.object_bucket, binding.object_prefix FROM surface_placements placement "
         "JOIN bindings binding ON binding.id=placement.binding_id JOIN registries registry "
         "ON registry.id=placement.registry_id WHERE registry.slug=" + literal(slug)
