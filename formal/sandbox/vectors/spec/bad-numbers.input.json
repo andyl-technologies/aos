@@ -1,0 +1,43 @@
+{
+  "spec": {
+    "version": 2,
+    "name": "dev",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 1024,
+      "cpu": 0,
+      "tasks": 0,
+      "disk": 1
+    },
+    "user": 70000,
+    "network": {
+      "allow": [
+        {
+          "to": "internet",
+          "port": 0
+        },
+        {
+          "to": "internet",
+          "port": 70000
+        }
+      ],
+      "publish": [
+        {
+          "hostAddress": "127.0.0.1",
+          "hostPort": 0,
+          "sandboxPort": 99999
+        }
+      ]
+    },
+    "env": [
+      {
+        "name": "lower",
+        "value": "x"
+      },
+      {
+        "name": "1X",
+        "value": "y"
+      }
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "do": "attach",
+  "sandbox": 42,
+  "attachment": {
+    "name": "src",
+    "host": "/home/u/src",
+    "write": true
+  }
+}

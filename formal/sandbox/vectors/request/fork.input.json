@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "do": "fork",
+  "sandbox": 42,
+  "name": "copy"
+}

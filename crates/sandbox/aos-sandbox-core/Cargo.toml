@@ -1,0 +1,14 @@
+[package]
+name = "aos-sandbox-core"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Core schemas, policy, authorization, firewall, store planning, and protocol logic for AOS local sandboxes"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

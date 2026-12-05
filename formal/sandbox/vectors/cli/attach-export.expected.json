@@ -1,0 +1,5 @@
+{"words": ["attach"],
+ "sends": "attach",
+ "rest": [],
+ "flags": [{"value": null, "name": "export"}],
+ "args": ["dev", "deps", "build/r1"]}

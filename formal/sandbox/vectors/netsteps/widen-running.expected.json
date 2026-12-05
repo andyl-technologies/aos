@@ -1,0 +1,9 @@
+{"host":
+ {"spec":
+  [{"to": "external", "port": 443, "address": 900},
+   {"to": "external", "address": 901}],
+  "link": true,
+  "flows": true,
+  "chain":
+  [{"to": "external", "port": 443, "address": 900},
+   {"to": "external", "address": 901}]}}

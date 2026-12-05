@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "do": "restore",
+  "sandbox": 1,
+  "name": "snap1"
+}

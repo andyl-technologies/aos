@@ -1,0 +1,9 @@
+{
+  "effects": [
+    "lock 5",
+    "check authorize",
+    "audit",
+    "call aos-sbx-rootfs snapshot-delete --id=5 --name=s1",
+    "reply"
+  ]
+}

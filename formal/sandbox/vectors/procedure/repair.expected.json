@@ -1,0 +1,15 @@
+{"effects":
+ ["lock 42",
+  "check authorize",
+  "audit",
+  "thaw 42",
+  "stop sandbox 42",
+  "stop sockets 42",
+  "stop proxy 42",
+  "unstage 42",
+  "stop publish 42",
+  "call aos-sbx-bind down --id=42",
+  "call aos-sbx-store down --id=42",
+  "call aos-sbx-net down --id=42",
+  "call aos-sbx-rootfs down --id=42",
+  "reply"]}

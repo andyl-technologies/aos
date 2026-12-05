@@ -510,6 +510,8 @@ dependencies = [
  "aos-registry-format",
  "aos-release-coordinator",
  "aos-release-format",
+ "aos-sandbox",
+ "aos-sandbox-core",
  "aos-sshsig",
  "aos-transfer",
  "async-trait",
@@ -1427,6 +1429,31 @@ dependencies = [
  "ssh-key",
  "tempfile",
  "zeroize",
+]
+
+[[package]]
+name = "aos-sandbox"
+version = "0.1.0"
+dependencies = [
+ "aos-sandbox-core",
+ "base64 0.22.1",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "zbus",
+]
+
+[[package]]
+name = "aos-sandbox-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

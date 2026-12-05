@@ -1,0 +1,18 @@
+{"results":
+ [{"to": "internet"},
+  {"to": "internet", "port": 443},
+  {"to": "internet", "proto": "tcp", "port": 443},
+  {"to": "internet", "proto": "udp"},
+  {"to": "cidr", "range": "198.51.100.0/24", "proto": "tcp", "port": 5432},
+  {"to": "cidr", "range": "10.0.0.1/32"},
+  {"to": "sandbox", "name": "db"},
+  {"to": "sandbox", "proto": "tcp", "port": 5432, "name": "db"},
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null]}

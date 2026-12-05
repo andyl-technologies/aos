@@ -1,0 +1,17 @@
+{
+  "kind": "name",
+  "inputs": [
+    "dev",
+    "build-1.x_y",
+    "a",
+    "A",
+    "-a",
+    ".a",
+    "_a",
+    "a b",
+    "a/b",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ""
+  ]
+}

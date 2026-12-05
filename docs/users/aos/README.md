@@ -93,6 +93,9 @@ and [Recover an AOS host](recovery.md) at hand for the first boot.
   typed package requests become concrete host resources.
 - [Packages in AOS containers](containers.md) covers installing packages in
   container images, init selection, and startup recovery.
+- [Local sandboxes](sandbox.md) covers creating, configuring, snapshotting,
+  hibernating, and exchanging code with isolated single-host Linux sandboxes
+  (see also the [agent skill workflow](sandbox-skill.md)).
 - [Operate an AOS host](operations.md) covers services, logs, storage,
   packages, monitoring, and maintenance.
 - [Configure redundant and encrypted storage](host-nix.md#mirror-the-system-state)

@@ -41,6 +41,14 @@ pub async fn aos_main() {
         progress,
         color,
     );
+    if let Commands::Sandbox { args } = &cli.command {
+        let mut forwarded = args.clone();
+        if cli.json && !forwarded.iter().any(|a| a == "--json") {
+            forwarded.push("--json".to_string());
+        }
+        let code = aos_sandbox::cli_app::run_cli_with_name("aos sandbox", &forwarded);
+        process::exit(code);
+    }
     if let Commands::Maintain(args) = &cli.command {
         if let Some(MaintainCommand::Release { command }) = &args.command {
             let result = tokio::select! {
@@ -574,7 +582,7 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
         Commands::Hub { .. } => unreachable!(),
         Commands::Image { .. } => unreachable!(),
         Commands::Container { .. } => unreachable!(),
-        Commands::Vm { .. } => unreachable!(),
+        Commands::Vm { .. } | Commands::Sandbox { .. } => unreachable!(),
         Commands::LanguageServer { .. } => unreachable!(),
         Commands::Ability { .. } => unreachable!(),
     }

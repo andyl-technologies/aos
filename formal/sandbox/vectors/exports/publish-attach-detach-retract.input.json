@@ -1,0 +1,48 @@
+{
+  "owners": [
+    {
+      "id": 1,
+      "owner": 1000
+    },
+    {
+      "id": 2,
+      "owner": 1000
+    }
+  ],
+  "ops": [
+    {
+      "do": "publish",
+      "id": 1,
+      "name": 10,
+      "tree": "build-v1"
+    },
+    {
+      "do": "publish",
+      "id": 1,
+      "name": 10,
+      "tree": "overwrite-attempt"
+    },
+    {
+      "do": "attach",
+      "consumer": 2,
+      "exporter": 1,
+      "name": 10
+    },
+    {
+      "do": "retract",
+      "id": 1,
+      "name": 10
+    },
+    {
+      "do": "detach",
+      "consumer": 2,
+      "exporter": 1,
+      "name": 10
+    },
+    {
+      "do": "retract",
+      "id": 1,
+      "name": 10
+    }
+  ]
+}

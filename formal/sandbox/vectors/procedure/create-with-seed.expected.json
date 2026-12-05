@@ -1,0 +1,16 @@
+{"effects":
+ ["lock host",
+  "check authorize",
+  "check spec",
+  "check policy",
+  "check nameFree",
+  "check references",
+  "check admission",
+  "audit",
+  "write next-id",
+  "call aos-sbx-rootfs create --id=43",
+  "write record 43",
+  "write spec 43",
+  "write access 43",
+  "call aos-sbx-tree seed --id=43",
+  "reply"]}

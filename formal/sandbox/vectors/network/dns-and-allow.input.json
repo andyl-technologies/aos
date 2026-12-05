@@ -1,0 +1,54 @@
+{
+  "address": 12,
+  "sameOwner": [],
+  "spec": {
+    "dns": true,
+    "allow": [
+      {
+        "to": "external",
+        "address": 900,
+        "port": 443
+      },
+      {
+        "to": "external",
+        "address": 901
+      }
+    ]
+  },
+  "packets": [
+    {
+      "source": 12,
+      "to": "resolver",
+      "port": 53
+    },
+    {
+      "source": 12,
+      "to": "resolver",
+      "port": 80
+    },
+    {
+      "source": 12,
+      "to": "external",
+      "address": 900,
+      "port": 443
+    },
+    {
+      "source": 12,
+      "to": "external",
+      "address": 900,
+      "port": 80
+    },
+    {
+      "source": 12,
+      "to": "external",
+      "address": 901,
+      "port": 22
+    },
+    {
+      "source": 12,
+      "to": "external",
+      "address": 902,
+      "port": 443
+    }
+  ]
+}

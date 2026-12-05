@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "do": "share",
+  "sandbox": 42,
+  "grants": [
+    {
+      "user": 1,
+      "group": 2,
+      "role": "viewer"
+    }
+  ]
+}

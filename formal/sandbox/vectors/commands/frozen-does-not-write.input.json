@@ -1,0 +1,22 @@
+{
+  "events": [
+    {
+      "event": "op",
+      "op": "start"
+    },
+    {
+      "event": "spawn",
+      "detached": true,
+      "limit": 10
+    },
+    {
+      "event": "op",
+      "op": "freeze"
+    },
+    {
+      "event": "write",
+      "id": 0,
+      "bytes": 1
+    }
+  ]
+}

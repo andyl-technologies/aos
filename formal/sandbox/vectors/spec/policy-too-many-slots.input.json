@@ -1,0 +1,49 @@
+{
+  "spec": {
+    "version": 1,
+    "name": "dev",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 2147483648,
+      "cpu": 200,
+      "tasks": 4096,
+      "disk": 10737418240
+    }
+  },
+  "policy": {
+    "users": 100,
+    "admins": 10,
+    "uidBase": 1073741824,
+    "projectBase": 5000,
+    "subnet": "10.207.0.0/24",
+    "capacity": 300,
+    "pool": 42949672960,
+    "maxPerUser": 2,
+    "maxDisk": 21474836480,
+    "maxMemory": 8589934592,
+    "maxCpu": 400,
+    "maxTasks": 8192,
+    "images": [
+      "/nix/store/7z1c5l2w9kq3-aos-base-image"
+    ],
+    "attachRoots": [
+      "~",
+      "/srv/cache"
+    ],
+    "secretRoots": [
+      "/home/u/.config/aos"
+    ],
+    "socketRoots": [
+      "/run/user/1000"
+    ],
+    "destinations": [
+      "198.51.100.0/24",
+      "10.50.0.0/16"
+    ],
+    "internet": true,
+    "publishLow": 8000,
+    "publishHigh": 8999,
+    "init": "/nix/store/3kq9d0v1m2xa-aos-sbx-init"
+  },
+  "home": "/home/u"
+}

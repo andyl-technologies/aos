@@ -1,0 +1,19 @@
+{
+  "base": "/nix/store/base-img",
+  "forkRoots": [
+    "/nix/store/pkg"
+  ],
+  "forkUpper": "mutated",
+  "results": [
+    "ok",
+    "ok",
+    "ok"
+  ],
+  "roots": [
+    "/nix/store/pkg"
+  ],
+  "snapshots": [
+    7
+  ],
+  "upper": "mutated"
+}

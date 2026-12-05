@@ -1,0 +1,622 @@
+//! Systemd D-Bus client for sandbox transient units, freezing, and cgroup metrics.
+//!
+//! Talks directly to `org.freedesktop.systemd1` over the system bus via `zbus`,
+//! passing `ExtraFileDescriptors` (`a(hs)`) for `exec.sock` and enforcing an
+//! empty environment on every `systemd-nspawn` transient unit.
+
+use std::fs;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+
+use aos_sandbox_core::layout::unit;
+use aos_sandbox_core::report::UnitState;
+use aos_sandbox_core::spec::Spec;
+use aos_sandbox_core::unit::{UnitHost, argv as unit_argv, properties as unit_properties};
+use zbus::Connection;
+use zbus::zvariant::{Fd as ZFd, OwnedObjectPath, Value};
+
+/// Live cgroup and unit metadata observed for one sandbox unit.
+#[derive(Debug, Clone, Default)]
+pub struct ObservedUnit {
+    /// Running, frozen, or absent.
+    pub state: Option<UnitState>,
+    /// Cgroup v2 path relative to `/sys/fs/cgroup`.
+    pub cgroup: String,
+    /// Current memory usage in bytes.
+    pub memory_current: u64,
+    /// Peak memory usage in bytes.
+    pub memory_peak: u64,
+    /// Cumulative CPU usage in microseconds.
+    pub cpu_usage: u64,
+    /// Cumulative CPU throttled time in microseconds.
+    pub cpu_throttled: u64,
+    /// Current cgroup task count.
+    pub tasks_current: u64,
+    /// OOM kills recorded since the unit started.
+    pub oom_kills: u64,
+}
+
+impl ObservedUnit {
+    /// Returns the observed [`UnitState`], defaulting to [`UnitState::Absent`].
+    #[must_use]
+    pub fn unit_state(&self) -> UnitState {
+        self.state.unwrap_or(UnitState::Absent)
+    }
+}
+
+/// Thin async wrapper around the system D-Bus connection to `systemd`.
+#[derive(Clone)]
+pub struct SystemdClient {
+    conn: Connection,
+}
+
+impl SystemdClient {
+    /// Connects to the host system D-Bus.
+    ///
+    /// # Errors
+    /// Returns an error if connecting to the system bus fails.
+    pub async fn connect() -> Result<Self, String> {
+        let conn = Connection::system()
+            .await
+            .map_err(|e| format!("connect system D-Bus: {e}"))?;
+        Ok(Self { conn })
+    }
+
+    /// Starts the transient `systemd-nspawn` service for a sandbox, passing
+    /// `exec_sock` via `ExtraFileDescriptors` so PID 1 inherits it as FD 3.
+    ///
+    /// # Errors
+    /// Returns an error if `StartTransientUnit` or waiting for the start job fails.
+    pub async fn start_sandbox_unit(
+        &self,
+        host: &UnitHost,
+        spec: &Spec,
+        nspawn_bin: &str,
+        exec_sock: OwnedFd,
+    ) -> Result<(), String> {
+        let unit_name = unit(host.id);
+        let _ = self.reset_failed_unit(&unit_name).await;
+
+        let mut full_argv = Vec::new();
+        full_argv.push(nspawn_bin.to_string());
+        full_argv.extend(unit_argv(host, spec));
+
+        let mut props: Vec<(String, Value<'_>)> = Vec::new();
+        let mut device_allow: Vec<(String, String)> = Vec::new();
+        let mut log_extra_fields: Vec<Vec<u8>> = Vec::new();
+
+        for (key, val) in unit_properties(host, spec) {
+            match key.as_str() {
+                "MemoryMax" | "MemorySwapMax" | "TasksMax" | "LimitCORE" => {
+                    let num = val
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid {key}={val}: {e}"))?;
+                    props.push((key, Value::U64(num)));
+                }
+                "CPUQuota" => {
+                    let pct = val
+                        .trim_end_matches('%')
+                        .parse::<u64>()
+                        .map_err(|e| format!("invalid CPUQuota={val}: {e}"))?;
+                    // systemd encodes CPUQuota=N% as CPUQuotaPerSecUSec = N * 10_000 usec.
+                    props.push((
+                        "CPUQuotaPerSecUSec".to_string(),
+                        Value::U64(pct.saturating_mul(10_000)),
+                    ));
+                }
+                "Delegate" => {
+                    props.push((key, Value::Bool(val == "yes")));
+                }
+                "DeviceAllow" => {
+                    if let Some((dev, perms)) = val.split_once(' ') {
+                        device_allow.push((dev.to_string(), perms.to_string()));
+                    }
+                }
+                "LogExtraFields" => {
+                    log_extra_fields.push(val.into_bytes());
+                }
+                _ => {
+                    props.push((key, Value::from(val)));
+                }
+            }
+        }
+
+        if !device_allow.is_empty() {
+            props.push(("DeviceAllow".to_string(), Value::from(device_allow)));
+        }
+        if !log_extra_fields.is_empty() {
+            props.push(("LogExtraFields".to_string(), Value::from(log_extra_fields)));
+        }
+
+        // Empty environment so no SYSTEMD_NSPAWN_* switch reaches nspawn.
+        let empty_env: Vec<String> = Vec::new();
+        props.push(("Environment".to_string(), Value::from(empty_env)));
+
+        let exec_start: Vec<(String, Vec<String>, bool)> =
+            vec![(nspawn_bin.to_string(), full_argv, false)];
+        props.push(("ExecStart".to_string(), Value::from(exec_start)));
+
+        let extra_fds: Vec<(ZFd<'_>, String)> = vec![(ZFd::from(&exec_sock), "exec".to_string())];
+        props.push(("ExtraFileDescriptors".to_string(), Value::from(extra_fds)));
+
+        self.start_transient_and_wait(&unit_name, props).await
+    }
+
+    /// Starts a generic transient service unit and waits for activation.
+    ///
+    /// # Errors
+    /// Returns an error if `StartTransientUnit` or waiting for completion fails.
+    pub async fn start_transient_service(
+        &self,
+        unit_name: &str,
+        description: &str,
+        slice: &str,
+        exec_path: &str,
+        argv: Vec<String>,
+        extra_props: Vec<(String, Value<'_>)>,
+    ) -> Result<(), String> {
+        let _ = self.reset_failed_unit(unit_name).await;
+
+        let mut props: Vec<(String, Value<'_>)> = vec![
+            (
+                "Description".to_string(),
+                Value::from(description.to_string()),
+            ),
+            ("Slice".to_string(), Value::from(slice.to_string())),
+            ("Type".to_string(), Value::from("simple".to_string())),
+            (
+                "ExecStart".to_string(),
+                Value::from(vec![(exec_path.to_string(), argv, false)]),
+            ),
+        ];
+        props.extend(extra_props);
+        self.start_transient_and_wait(unit_name, props).await
+    }
+
+    /// Starts a transient service unit with inherited `ExtraFileDescriptors` (`FD 3+`).
+    ///
+    /// # Errors
+    /// Returns an error if `StartTransientUnit` or waiting for activation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_transient_service_with_fds(
+        &self,
+        unit_name: &str,
+        description: &str,
+        slice: &str,
+        exec_path: &str,
+        argv: Vec<String>,
+        extra_props: Vec<(String, Value<'_>)>,
+        fds: Vec<(OwnedFd, String)>,
+    ) -> Result<(), String> {
+        let _ = self.reset_failed_unit(unit_name).await;
+
+        let mut props: Vec<(String, Value<'_>)> = vec![
+            (
+                "Description".to_string(),
+                Value::from(description.to_string()),
+            ),
+            ("Slice".to_string(), Value::from(slice.to_string())),
+            ("Type".to_string(), Value::from("simple".to_string())),
+            (
+                "CollectMode".to_string(),
+                Value::from("inactive-or-failed".to_string()),
+            ),
+            (
+                "ExecStart".to_string(),
+                Value::from(vec![(exec_path.to_string(), argv, false)]),
+            ),
+        ];
+        props.extend(extra_props);
+
+        if !fds.is_empty() {
+            let extra_fds: Vec<(ZFd<'_>, String)> = fds
+                .iter()
+                .map(|(fd, name)| (ZFd::from(fd), name.clone()))
+                .collect();
+            props.push(("ExtraFileDescriptors".to_string(), Value::from(extra_fds)));
+        }
+
+        self.start_transient_and_wait(unit_name, props).await
+    }
+
+    /// Starts a transient `.socket` unit paired with an auxiliary socket-activated
+    /// `.service` unit (e.g. `systemd-socket-proxyd`).
+    ///
+    /// Both units must share the same unit prefix (`<base>.socket` and
+    /// `<base>.service`) so systemd routes incoming connections on the socket
+    /// directly to FD 3 (`SD_LISTEN_FDS_START`) of the auxiliary service on demand.
+    ///
+    /// # Errors
+    /// Returns an error if `StartTransientUnit` fails or the socket fails to bind
+    /// (for example on TCP port conflict).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_transient_socket_proxy(
+        &self,
+        socket_unit_name: &str,
+        service_unit_name: &str,
+        socket_description: &str,
+        listen_stream: &str,
+        socket_mode: Option<u32>,
+        service_description: &str,
+        slice: &str,
+        exec_path: &str,
+        argv: Vec<String>,
+        service_extra_props: Vec<(String, Value<'_>)>,
+    ) -> Result<(), String> {
+        let _ = self.reset_failed_unit(socket_unit_name).await;
+        let _ = self.reset_failed_unit(service_unit_name).await;
+
+        let listen: Vec<(String, String)> = vec![("Stream".to_string(), listen_stream.to_string())];
+        let mut sock_props: Vec<(String, Value<'_>)> = vec![
+            (
+                "Description".to_string(),
+                Value::from(socket_description.to_string()),
+            ),
+            ("Listen".to_string(), Value::from(listen)),
+            (
+                "CollectMode".to_string(),
+                Value::from("inactive-or-failed".to_string()),
+            ),
+        ];
+        if let Some(mode) = socket_mode {
+            sock_props.push(("SocketMode".to_string(), Value::U32(mode)));
+        }
+
+        let mut svc_props: Vec<(String, Value<'_>)> = vec![
+            (
+                "Description".to_string(),
+                Value::from(service_description.to_string()),
+            ),
+            ("Slice".to_string(), Value::from(slice.to_string())),
+            ("Type".to_string(), Value::from("simple".to_string())),
+            (
+                "CollectMode".to_string(),
+                Value::from("inactive-or-failed".to_string()),
+            ),
+            (
+                "BindsTo".to_string(),
+                Value::from(vec![socket_unit_name.to_string()]),
+            ),
+            (
+                "After".to_string(),
+                Value::from(vec![socket_unit_name.to_string()]),
+            ),
+            (
+                "ExecStart".to_string(),
+                Value::from(vec![(exec_path.to_string(), argv, false)]),
+            ),
+        ];
+        svc_props.extend(service_extra_props);
+
+        let aux: Vec<(String, Vec<(String, Value<'_>)>)> =
+            vec![(service_unit_name.to_string(), svc_props)];
+        self.start_transient_with_aux(socket_unit_name, sock_props, aux)
+            .await
+    }
+
+    async fn start_transient_and_wait(
+        &self,
+        unit_name: &str,
+        props: Vec<(String, Value<'_>)>,
+    ) -> Result<(), String> {
+        self.start_transient_with_aux(unit_name, props, Vec::new())
+            .await
+    }
+
+    async fn start_transient_with_aux(
+        &self,
+        unit_name: &str,
+        props: Vec<(String, Value<'_>)>,
+        aux: Vec<(String, Vec<(String, Value<'_>)>)>,
+    ) -> Result<(), String> {
+        let reply = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "StartTransientUnit",
+                &(unit_name, "replace", props, aux),
+            )
+            .await
+            .map_err(|e| format!("StartTransientUnit({unit_name}): {e}"))?;
+
+        let job_path: OwnedObjectPath = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("deserialize job path: {e}"))?;
+        self.wait_for_job(&job_path, unit_name).await?;
+        if unit_name.ends_with(".service") || unit_name.ends_with(".socket") {
+            let obs = self.observe_unit(unit_name).await;
+            if obs.unit_state() == UnitState::Absent {
+                return Err(format!("unit {unit_name} failed to reach active state"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops `unit_name` idempotently (succeeds if the unit does not exist).
+    ///
+    /// # Errors
+    /// Returns an error if systemd refuses to stop an existing unit.
+    pub async fn stop_unit(&self, unit_name: &str) -> Result<(), String> {
+        let res = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "StopUnit",
+                &(unit_name, "replace"),
+            )
+            .await;
+
+        match res {
+            Ok(reply) => {
+                let job_path: OwnedObjectPath = reply
+                    .body()
+                    .deserialize()
+                    .map_err(|e| format!("deserialize stop job: {e}"))?;
+                self.wait_for_job(&job_path, unit_name).await?;
+                let _ = self.reset_failed_unit(unit_name).await;
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("NoSuchUnit") || msg.contains("not loaded") {
+                    Ok(())
+                } else {
+                    Err(format!("StopUnit({unit_name}): {msg}"))
+                }
+            }
+        }
+    }
+
+    /// Freezes the cgroup of `unit_name`.
+    ///
+    /// # Errors
+    /// Returns an error if systemd fails to freeze the unit.
+    pub async fn freeze_unit(&self, unit_name: &str) -> Result<(), String> {
+        self.conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "FreezeUnit",
+                &(unit_name,),
+            )
+            .await
+            .map_err(|e| format!("FreezeUnit({unit_name}): {e}"))?;
+        Ok(())
+    }
+
+    /// Thaws the cgroup of `unit_name` idempotently.
+    ///
+    /// # Errors
+    /// Returns an error if thawing an active frozen unit fails.
+    pub async fn thaw_unit(&self, unit_name: &str) -> Result<(), String> {
+        let res = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "ThawUnit",
+                &(unit_name,),
+            )
+            .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("NoSuchUnit") || msg.contains("not loaded") {
+                    Ok(())
+                } else {
+                    Err(format!("ThawUnit({unit_name}): {msg}"))
+                }
+            }
+        }
+    }
+
+    /// Clears a unit's failed state if present.
+    pub async fn reset_failed_unit(&self, unit_name: &str) -> Result<(), String> {
+        let _ = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "ResetFailedUnit",
+                &(unit_name,),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// Lists all loaded systemd units matching `pattern` (e.g. `"aos-sandbox-*"`).
+    ///
+    /// # Errors
+    /// Returns an error if the D-Bus query fails.
+    pub async fn list_units_matching(&self, pattern: &str) -> Result<Vec<String>, String> {
+        let states: Vec<&str> = Vec::new();
+        let patterns = vec![pattern];
+        let reply = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "ListUnitsByPatterns",
+                &(states, patterns),
+            )
+            .await
+            .map_err(|e| format!("ListUnitsByPatterns({pattern}): {e}"))?;
+
+        type Entry = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            OwnedObjectPath,
+            u32,
+            String,
+            OwnedObjectPath,
+        );
+        let entries: Vec<Entry> = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("deserialize unit list: {e}"))?;
+        Ok(entries.into_iter().map(|e| e.0).collect())
+    }
+
+    /// Observes live unit state and cgroup v2 resource metrics for `unit_name`.
+    pub async fn observe_unit(&self, unit_name: &str) -> ObservedUnit {
+        let Ok(reply) = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "GetUnit",
+                &(unit_name,),
+            )
+            .await
+        else {
+            return ObservedUnit {
+                state: Some(UnitState::Absent),
+                ..ObservedUnit::default()
+            };
+        };
+
+        let Ok(unit_path) = reply.body().deserialize::<OwnedObjectPath>() else {
+            return ObservedUnit {
+                state: Some(UnitState::Absent),
+                ..ObservedUnit::default()
+            };
+        };
+
+        let active_state = self
+            .get_string_prop(&unit_path, "org.freedesktop.systemd1.Unit", "ActiveState")
+            .await
+            .unwrap_or_default();
+        let freezer_state = self
+            .get_string_prop(&unit_path, "org.freedesktop.systemd1.Unit", "FreezerState")
+            .await
+            .unwrap_or_else(|| "running".to_string());
+
+        let state = match active_state.as_str() {
+            "active" | "activating" | "deactivating" => {
+                if matches!(freezer_state.as_str(), "frozen" | "freezing") {
+                    UnitState::Frozen
+                } else {
+                    UnitState::Running
+                }
+            }
+            _ => UnitState::Absent,
+        };
+
+        let mut obs = ObservedUnit {
+            state: Some(state),
+            ..ObservedUnit::default()
+        };
+
+        if state != UnitState::Absent
+            && let Some(cgroup) = self
+                .get_string_prop(
+                    &unit_path,
+                    "org.freedesktop.systemd1.Service",
+                    "ControlGroup",
+                )
+                .await
+        {
+            obs.cgroup = cgroup.clone();
+            read_cgroup_metrics(&cgroup, &mut obs);
+        }
+
+        obs
+    }
+
+    async fn get_string_prop(
+        &self,
+        path: &OwnedObjectPath,
+        interface: &str,
+        prop: &str,
+    ) -> Option<String> {
+        let reply = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(interface, prop),
+            )
+            .await
+            .ok()?;
+        let val: zbus::zvariant::OwnedValue = reply.body().deserialize().ok()?;
+        String::try_from(val).ok()
+    }
+
+    async fn wait_for_job(
+        &self,
+        job_path: &OwnedObjectPath,
+        unit_name: &str,
+    ) -> Result<(), String> {
+        // Poll the job object until systemd removes it, then inspect final unit ActiveState.
+        for _ in 0..600 {
+            let exists = self
+                .conn
+                .call_method(
+                    Some("org.freedesktop.systemd1"),
+                    job_path.as_str(),
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Get",
+                    &("org.freedesktop.systemd1.Job", "State"),
+                )
+                .await
+                .is_ok();
+            if !exists {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Err(format!("timed out waiting for systemd job on {unit_name}"))
+    }
+}
+
+fn read_cgroup_metrics(cgroup: &str, obs: &mut ObservedUnit) {
+    let rel = cgroup.trim_start_matches('/');
+    let base = Path::new("/sys/fs/cgroup").join(rel);
+
+    obs.memory_current = read_u64_file(&base.join("memory.current")).unwrap_or(0);
+    obs.memory_peak = read_u64_file(&base.join("memory.peak")).unwrap_or(0);
+    obs.tasks_current = read_u64_file(&base.join("pids.current")).unwrap_or(0);
+
+    if let Ok(cpu_stat) = fs::read_to_string(base.join("cpu.stat")) {
+        for line in cpu_stat.lines() {
+            if let Some(val) = line.strip_prefix("usage_usec ") {
+                obs.cpu_usage = val.trim().parse().unwrap_or(0);
+            } else if let Some(val) = line.strip_prefix("throttled_usec ") {
+                obs.cpu_throttled = val.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    if let Ok(mem_events) = fs::read_to_string(base.join("memory.events")) {
+        for line in mem_events.lines() {
+            if let Some(val) = line.strip_prefix("oom_kill ") {
+                obs.oom_kills = val.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+}
+
+fn read_u64_file(path: &Path) -> io::Result<u64> {
+    let raw = fs::read_to_string(path)?;
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}

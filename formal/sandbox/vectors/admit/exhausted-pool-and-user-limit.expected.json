@@ -1,0 +1,24 @@
+{
+  "admitted": [
+    false,
+    false,
+    true
+  ],
+  "gateway": "10.200.0.1",
+  "identities": [
+    {
+      "address": "10.200.0.2",
+      "project": 10000,
+      "slot": 0,
+      "uidFirst": 1048576,
+      "uidLast": 1114111
+    },
+    {
+      "address": "10.200.0.3",
+      "project": 10001,
+      "slot": 1,
+      "uidFirst": 1114112,
+      "uidLast": 1179647
+    }
+  ]
+}

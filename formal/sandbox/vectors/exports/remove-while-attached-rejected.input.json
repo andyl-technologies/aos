@@ -1,0 +1,38 @@
+{
+  "owners": [
+    {
+      "id": 1,
+      "owner": 1000
+    },
+    {
+      "id": 2,
+      "owner": 1000
+    }
+  ],
+  "ops": [
+    {
+      "do": "publish",
+      "id": 1,
+      "name": 1,
+      "tree": "artifact"
+    },
+    {
+      "do": "attach",
+      "consumer": 2,
+      "exporter": 1,
+      "name": 1
+    },
+    {
+      "do": "remove",
+      "id": 1
+    },
+    {
+      "do": "remove",
+      "id": 2
+    },
+    {
+      "do": "remove",
+      "id": 1
+    }
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "spec": {
+    "version": 1,
+    "name": "dev",
+    "base": "/nix/store/x/../y",
+    "limits": {
+      "memory": 2147483648,
+      "cpu": 200,
+      "tasks": 4096,
+      "disk": 10737418240
+    },
+    "roots": [
+      "/nix/store",
+      "/etc/passwd"
+    ],
+    "workdir": "relative",
+    "attachments": [
+      {
+        "name": "a",
+        "host": "/home/../etc"
+      },
+      {
+        "name": "b",
+        "host": "/"
+      }
+    ],
+    "secrets": [
+      {
+        "name": "s",
+        "file": "x"
+      }
+    ],
+    "caches": [
+      {
+        "path": "/nix/cache"
+      },
+      {
+        "path": "/work/target"
+      },
+      {
+        "path": "/mnt"
+      },
+      {
+        "path": "/var/cache/x",
+        "seed": "../y"
+      }
+    ]
+  }
+}

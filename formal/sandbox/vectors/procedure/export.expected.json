@@ -1,0 +1,6 @@
+{"effects":
+ ["lock 42",
+  "check authorize",
+  "audit",
+  "call aos-sbx-tree export --id=42 --name=r1",
+  "reply"]}

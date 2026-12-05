@@ -1,0 +1,5 @@
+{"words": ["snapshot", "create"],
+ "sends": "snapshot",
+ "rest": [],
+ "flags": [],
+ "args": ["dev", "before"]}

@@ -1,0 +1,36 @@
+{
+  "id": 42,
+  "address": "10.207.0.5",
+  "gateway": "10.207.0.1",
+  "subnet": "10.207.0.0/24",
+  "peers": [],
+  "network": {},
+  "packets": [
+    {
+      "source": "10.207.0.5",
+      "dest": "8.8.8.8",
+      "transport": "tcp",
+      "port": 443,
+      "route": "external",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.1",
+      "transport": "udp",
+      "port": 53,
+      "route": "host",
+      "established": false
+    },
+    {
+      "source": "10.207.0.5",
+      "dest": "10.207.0.6",
+      "transport": "tcp",
+      "port": 22,
+      "route": {
+        "sandbox": 7
+      },
+      "established": false
+    }
+  ]
+}

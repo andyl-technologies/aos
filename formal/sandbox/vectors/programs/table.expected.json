@@ -1,0 +1,402 @@
+{
+  "commands": [
+    "activation",
+    "admit",
+    "attach",
+    "audit",
+    "caches",
+    "cli",
+    "commands",
+    "confine",
+    "disclosure",
+    "environment",
+    "exports",
+    "firewall",
+    "frame",
+    "ids",
+    "layers",
+    "layout",
+    "netsteps",
+    "network",
+    "ports",
+    "procedure",
+    "programs",
+    "proxy",
+    "proxy-session",
+    "quota",
+    "reply",
+    "report",
+    "request",
+    "requests",
+    "secrets",
+    "spec",
+    "tree",
+    "unit",
+    "update",
+    "values"
+  ],
+  "modules": [
+    "Sandbox.Activation",
+    "Sandbox.Addr",
+    "Sandbox.Alloc",
+    "Sandbox.Attach",
+    "Sandbox.Authz",
+    "Sandbox.Caches",
+    "Sandbox.Cli",
+    "Sandbox.Confine",
+    "Sandbox.Daemon",
+    "Sandbox.Disclosure",
+    "Sandbox.Exec",
+    "Sandbox.Exports",
+    "Sandbox.Firewall",
+    "Sandbox.Helpers",
+    "Sandbox.HostPolicy",
+    "Sandbox.Ids",
+    "Sandbox.Init",
+    "Sandbox.Layers",
+    "Sandbox.Layout",
+    "Sandbox.Lifecycle",
+    "Sandbox.Limits",
+    "Sandbox.Net",
+    "Sandbox.NixProxy",
+    "Sandbox.Observe",
+    "Sandbox.Policy",
+    "Sandbox.Programs",
+    "Sandbox.Proxy",
+    "Sandbox.Relation",
+    "Sandbox.Report",
+    "Sandbox.Secrets",
+    "Sandbox.Spec",
+    "Sandbox.Store.Closure",
+    "Sandbox.Store.Reconcile",
+    "Sandbox.Store.Update",
+    "Sandbox.System",
+    "Sandbox.Text",
+    "Sandbox.Tree",
+    "Sandbox.Unit",
+    "Sandbox.Wire"
+  ],
+  "programs": [
+    {
+      "denied": [
+        "hostRoot",
+        "nftablesWrite",
+        "storeMount",
+        "bindMount",
+        "rootfsWrite",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "nixDaemon"
+      ],
+      "identity": "caller",
+      "modules": [
+        "Sandbox.Cli",
+        "Sandbox.Wire",
+        "Sandbox.Init"
+      ],
+      "name": "aos-sandbox",
+      "role": "Command line client: parses arguments, sends framed requests to aos-sandboxd, streams seeds and exec stdio/PTY, and maps replies to exit codes.",
+      "vectors": [
+        "cli",
+        "values",
+        "frame",
+        "request",
+        "reply"
+      ]
+    },
+    {
+      "denied": [
+        "nftablesWrite",
+        "storeMount",
+        "bindMount",
+        "rootfsWrite"
+      ],
+      "identity": "root",
+      "modules": [
+        "Sandbox.Daemon",
+        "Sandbox.Wire",
+        "Sandbox.Authz",
+        "Sandbox.Lifecycle",
+        "Sandbox.System",
+        "Sandbox.Ids",
+        "Sandbox.Spec",
+        "Sandbox.HostPolicy",
+        "Sandbox.Unit",
+        "Sandbox.Activation",
+        "Sandbox.Secrets",
+        "Sandbox.Observe",
+        "Sandbox.Report",
+        "Sandbox.Limits",
+        "Sandbox.Policy",
+        "Sandbox.Disclosure",
+        "Sandbox.Alloc",
+        "Sandbox.Layout",
+        "Sandbox.Helpers",
+        "Sandbox.Confine"
+      ],
+      "name": "aos-sandboxd",
+      "role": "Socket-activated daemon: authenticates peers via SO_PEERCRED, checks specs and host policy, allocates slots/quotas/IDs, audits requests, manages units, and invokes helpers.",
+      "vectors": [
+        "procedure",
+        "requests",
+        "request",
+        "spec",
+        "admit",
+        "unit",
+        "audit",
+        "frame",
+        "activation",
+        "ports",
+        "quota",
+        "ids",
+        "secrets",
+        "disclosure",
+        "report",
+        "layout",
+        "confine"
+      ]
+    },
+    {
+      "denied": [
+        "hostRoot",
+        "nftablesWrite",
+        "storeMount",
+        "bindMount",
+        "rootfsWrite",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "nixDaemon",
+        "network"
+      ],
+      "identity": "payload",
+      "modules": [
+        "Sandbox.Init",
+        "Sandbox.Confine",
+        "Sandbox.Exec"
+      ],
+      "name": "aos-sbx-init",
+      "role": "PID 1 inside each sandbox: installs the seccomp filter, reaps children, runs attached and detached commands, captures bounded output, and sends 8-byte replies.",
+      "vectors": [
+        "reply",
+        "commands",
+        "confine"
+      ]
+    },
+    {
+      "denied": [
+        "nftablesWrite",
+        "storeMount",
+        "bindMount",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "nixDaemon",
+        "network"
+      ],
+      "identity": "root",
+      "modules": [
+        "Sandbox.Helpers",
+        "Sandbox.Layout",
+        "Sandbox.Layers",
+        "Sandbox.Caches",
+        "Sandbox.Alloc"
+      ],
+      "name": "aos-sbx-rootfs",
+      "role": "Manages sandbox persistent directories, XFS project quotas, ID-mapped overlay root filesystems, snapshots, forks, and private cache layers.",
+      "vectors": [
+        "layout",
+        "layers",
+        "caches"
+      ]
+    },
+    {
+      "denied": [
+        "nftablesWrite",
+        "storeMount",
+        "bindMount",
+        "rootfsWrite",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "nixDaemon",
+        "network"
+      ],
+      "identity": "root",
+      "modules": [
+        "Sandbox.Helpers",
+        "Sandbox.Tree",
+        "Sandbox.Exports",
+        "Sandbox.Layout"
+      ],
+      "name": "aos-sbx-tree",
+      "role": "Unpacks client workspace seed NARs into work/ and creates sanitized immutable exports and read-only no-exec host views.",
+      "vectors": [
+        "tree",
+        "exports",
+        "layout"
+      ]
+    },
+    {
+      "denied": [
+        "storeMount",
+        "bindMount",
+        "rootfsWrite",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "nixDaemon"
+      ],
+      "identity": "root",
+      "modules": [
+        "Sandbox.Helpers",
+        "Sandbox.Firewall",
+        "Sandbox.Net",
+        "Sandbox.Confine",
+        "Sandbox.Layout"
+      ],
+      "name": "aos-sbx-net",
+      "role": "Sole writer of inet aos_sbx nftables table: configures per-sandbox network namespaces, veth interfaces, conntrack cleanup, and guest sysctls.",
+      "vectors": [
+        "firewall",
+        "network",
+        "netsteps",
+        "layout",
+        "confine"
+      ]
+    },
+    {
+      "denied": [
+        "nftablesWrite",
+        "bindMount",
+        "rootfsWrite",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "network"
+      ],
+      "identity": "root",
+      "modules": [
+        "Sandbox.Helpers",
+        "Sandbox.Store.Closure",
+        "Sandbox.Store.Reconcile",
+        "Sandbox.Store.Update",
+        "Sandbox.Layout"
+      ],
+      "name": "aos-sbx-store",
+      "role": "Computes store closures, registers/drops per-sandbox indirect GC roots, and reconciles dependency-ordered read-only /nix/store staging mounts.",
+      "vectors": [
+        "update",
+        "layout"
+      ]
+    },
+    {
+      "denied": [
+        "nftablesWrite",
+        "storeMount",
+        "rootfsWrite",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "nixDaemon",
+        "network"
+      ],
+      "identity": "root",
+      "modules": [
+        "Sandbox.Helpers",
+        "Sandbox.Attach",
+        "Sandbox.Layout"
+      ],
+      "name": "aos-sbx-bind",
+      "role": "Opens host directories and exports under owner credentials and reconciles /mnt staging mounts using MOVE_MOUNT_BENEATH.",
+      "vectors": [
+        "attach",
+        "layout"
+      ]
+    },
+    {
+      "denied": [
+        "hostRoot",
+        "nftablesWrite",
+        "storeMount",
+        "bindMount",
+        "rootfsWrite",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "network"
+      ],
+      "identity": {
+        "system": "nobody"
+      },
+      "modules": [
+        "Sandbox.NixProxy",
+        "Sandbox.Proxy"
+      ],
+      "name": "aos-sbx-nixproxy",
+      "role": "Unprivileged Nix worker-protocol proxy: refuses administrative ops, strips SetOptions overrides, and triggers store sync after realizations.",
+      "vectors": [
+        "proxy",
+        "proxy-session"
+      ]
+    },
+    {
+      "denied": [
+        "nftablesWrite",
+        "storeMount",
+        "bindMount",
+        "rootfsWrite",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "nixDaemon"
+      ],
+      "identity": "root",
+      "modules": [
+        "Sandbox.Helpers",
+        "Sandbox.Init",
+        "Sandbox.Exec",
+        "Sandbox.Layout"
+      ],
+      "name": "aos-sbx-exec",
+      "role": "Relays exec/job requests to PID 1 over exec.sock, validates returned PTY master descriptors, builds sanitized command environments, and dials sandbox loopback ports.",
+      "vectors": [
+        "environment",
+        "reply",
+        "report"
+      ]
+    },
+    {
+      "denied": [
+        "nftablesWrite",
+        "storeMount",
+        "bindMount",
+        "rootfsWrite",
+        "secretRead",
+        "auditWrite",
+        "unitControl",
+        "nixDaemon",
+        "network"
+      ],
+      "identity": "root",
+      "modules": [
+        "Sandbox.Helpers",
+        "Sandbox.Report",
+        "Sandbox.Layout"
+      ],
+      "name": "aos-sbx-logs",
+      "role": "Reads per-sandbox console entries from aos-sandbox journal and daemon audit records from aos-audit, read-only.",
+      "vectors": [
+        "report",
+        "audit"
+      ]
+    }
+  ],
+  "shared": [
+    "Sandbox.Addr",
+    "Sandbox.Programs",
+    "Sandbox.Relation",
+    "Sandbox.Text"
+  ]
+}

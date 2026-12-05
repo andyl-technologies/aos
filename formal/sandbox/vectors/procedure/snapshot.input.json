@@ -1,0 +1,5 @@
+{
+  "do": "snapshot",
+  "sandbox": 42,
+  "name": "before"
+}

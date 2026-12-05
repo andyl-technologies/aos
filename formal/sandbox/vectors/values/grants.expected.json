@@ -1,0 +1,7 @@
+{"results":
+ [{"user": "alice", "role": "viewer"},
+  {"role": "operator", "group": "dev"},
+  null,
+  null,
+  null,
+  null]}

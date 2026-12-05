@@ -1,0 +1,38 @@
+{
+  "id": 7,
+  "address": "10.0.0.2",
+  "gateway": "10.0.0.1",
+  "subnet": "10.0.0.0/24",
+  "network": {
+    "dns": false,
+    "allow": [],
+    "publish": []
+  },
+  "peers": [],
+  "packets": [
+    {
+      "source": "10.0.0.2",
+      "dest": "1.1.1.1",
+      "transport": "tcp",
+      "port": 443,
+      "route": "external",
+      "established": true
+    },
+    {
+      "source": "10.0.0.99",
+      "dest": "1.1.1.1",
+      "transport": "tcp",
+      "port": 443,
+      "route": "external",
+      "established": true
+    },
+    {
+      "source": "10.0.0.99",
+      "dest": "10.0.0.1",
+      "transport": "udp",
+      "port": 53,
+      "route": "host",
+      "established": true
+    }
+  ]
+}

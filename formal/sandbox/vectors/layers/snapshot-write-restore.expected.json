@@ -1,0 +1,24 @@
+{
+  "base": "/nix/store/base-img",
+  "forkRoots": [
+    "/nix/store/a",
+    "/nix/store/b"
+  ],
+  "forkUpper": "v1",
+  "results": [
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok",
+    "ok"
+  ],
+  "roots": [
+    "/nix/store/a",
+    "/nix/store/b"
+  ],
+  "snapshots": [
+    1
+  ],
+  "upper": "v1"
+}
