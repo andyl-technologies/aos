@@ -51,9 +51,14 @@ use crate::state::{
     peek_next_id, take_next_id, write_access, write_meta, write_spec,
 };
 use crate::sys::{
-    FileLock, atomic_write_file, lookup_user, open_under_allowed_roots_as_user, peer_cred,
+    FileLock, atomic_write_file, lchown_path, lookup_user, open_under_allowed_roots_as_user,
+    peer_cred,
 };
 use crate::systemd::SystemdClient;
+use crate::terrane_bridge::{
+    materialize_terrane_tree, probe_terrane_health, publish_dir_to_terrane,
+    resolve_terrane_tree_verified,
+};
 use crate::xfs::{get_project_usage, set_project_quota};
 
 /// Daemon runtime configuration resolved from environment or defaults.
@@ -191,7 +196,7 @@ async fn run_startup_recovery(config: &DaemonConfig, systemd: &SystemdClient) {
                 let _ = run_net_rules_helper(config, pol, &sbx, &all);
                 let _ = run_store_sync_helper(config, pol, &sbx);
                 let _ = run_bind_sync_helper(config, pol, &sbx);
-                if helper_exists(config, "aos-sbx-nixproxy") {
+                if sbx.spec.store != StoreMode::Local && helper_exists(config, "aos-sbx-nixproxy") {
                     spawn_nix_proxy_sync_listener(*id, config.clone(), pol.clone());
                 }
             }
@@ -344,10 +349,7 @@ async fn handle_connection(
 
     match request {
         Request::List => {
-            let show_all = raw_req
-                .get("all")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let show_all = raw_req.get("all").and_then(Value::as_bool).unwrap_or(false);
             let audit = AuditRecord {
                 verb: "list".to_string(),
                 sandbox: None,
@@ -403,6 +405,7 @@ async fn handle_connection(
             };
             let body = if allowed {
                 let mut obj = policy.to_json().as_object().cloned().unwrap_or_default();
+                obj.insert("terrane".to_string(), probe_terrane_health(&policy.terrane));
                 obj.insert("version".to_string(), json!(1));
                 obj.insert("result".to_string(), json!("ok"));
                 Value::Object(obj)
@@ -430,6 +433,7 @@ async fn handle_connection(
                 .get("dry_run")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let seed_terrane = raw_req.get("seed_terrane").cloned();
             handle_create(
                 config,
                 &policy,
@@ -439,6 +443,7 @@ async fn handle_connection(
                 spec,
                 grants,
                 seed,
+                seed_terrane,
                 dry_run,
                 &mut stream,
             )?;
@@ -486,8 +491,9 @@ async fn handle_connection(
                     .get("dry_run")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-            let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
-                .map_err(|e| format!("lock sandbox {id}: {e}"))?
+            let Some(_lock) =
+                FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+                    .map_err(|e| format!("lock sandbox {id}: {e}"))?
             else {
                 send_simple_audited(
                     config,
@@ -1029,8 +1035,9 @@ async fn handle_connection(
         }
 
         Request::Restore { id, name } => {
-            let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
-                .map_err(|e| format!("lock {id}: {e}"))?
+            let Some(_lock) =
+                FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+                    .map_err(|e| format!("lock {id}: {e}"))?
             else {
                 send_simple_audited(
                     config,
@@ -1179,8 +1186,9 @@ async fn handle_connection(
         }
 
         Request::Share { id, grants } => {
-            let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
-                .map_err(|e| format!("lock {id}: {e}"))?
+            let Some(_lock) =
+                FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+                    .map_err(|e| format!("lock {id}: {e}"))?
             else {
                 send_simple_audited(
                     config,
@@ -1287,6 +1295,10 @@ async fn handle_connection(
             attachment,
             replace,
         } => {
+            let refresh = raw_req
+                .get("refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             handle_attach(
                 config,
                 systemd,
@@ -1296,6 +1308,7 @@ async fn handle_connection(
                 id,
                 attachment,
                 replace,
+                refresh,
                 &mut stream,
             )
             .await?;
@@ -1316,18 +1329,33 @@ async fn handle_connection(
         }
 
         Request::Export { id, name, subpath } => {
-            handle_export(
-                config,
-                systemd,
-                &policy,
-                &peer,
-                cred.pid,
-                id,
-                name,
-                subpath,
-                &mut stream,
-            )
-            .await?;
+            if let Some(terrane_req) = raw_req.get("terrane") {
+                handle_export_terrane(
+                    config,
+                    systemd,
+                    &policy,
+                    &peer,
+                    cred.pid,
+                    id,
+                    subpath,
+                    terrane_req,
+                    &mut stream,
+                )
+                .await?;
+            } else {
+                handle_export(
+                    config,
+                    systemd,
+                    &policy,
+                    &peer,
+                    cred.pid,
+                    id,
+                    name,
+                    subpath,
+                    &mut stream,
+                )
+                .await?;
+            }
         }
 
         Request::ExportDelete { id, name } => {
@@ -1402,6 +1430,7 @@ fn handle_create(
     spec: Spec,
     grants: Vec<Grant>,
     seed: bool,
+    seed_terrane: Option<Value>,
     dry_run: bool,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
@@ -1445,7 +1474,12 @@ fn handle_create(
         if next_slot.is_none() {
             exhausted.push(json!("capacityFull"));
         }
-        if !admit(policy, &existing_summaries(&existing), peer.uid, spec.limits.disk) {
+        if !admit(
+            policy,
+            &existing_summaries(&existing),
+            peer.uid,
+            spec.limits.disk,
+        ) {
             exhausted.push(json!("quotaOrUserLimit"));
         }
         let would_admit = problems.is_empty()
@@ -1704,6 +1738,87 @@ fn handle_create(
         let _ = write_json_frame(
             stream,
             &json!({"version": 1, "result": "ok", "sandbox": fresh_id}),
+        );
+    } else if let Some(st) = seed_terrane {
+        let terrane_ref = st
+            .get("ref")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let terrane_domain = st
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or("public")
+            .to_string();
+        let allowed = policy.terrane.enabled
+            && !policy.terrane.store.is_empty()
+            && aos_sandbox_core::spec::valid_terrane_ref(&terrane_ref)
+            && aos_sandbox_core::spec::valid_terrane_domain(&terrane_domain)
+            && (policy.terrane.domains.is_empty()
+                || policy.terrane.domains.iter().any(|d| d == &terrane_domain));
+        if !allowed {
+            let _ = run_helper(
+                config,
+                &HelperCall::RootfsDestroy(fresh_id),
+                &json!({"project": proj}),
+                None,
+            );
+            let _ = write_json_frame(
+                stream,
+                &json!({
+                    "version": 1,
+                    "result": "refused",
+                    "refusals": [{"refusal": "attachment", "subject": "seed-terrane"}],
+                }),
+            );
+            return Ok(());
+        }
+        let work_dir = PathBuf::from(Item::Work.path(fresh_id));
+        let resolved = match resolve_terrane_tree_verified(
+            &policy.terrane.store,
+            &terrane_domain,
+            &terrane_ref,
+            "",
+            &policy.terrane.issuers,
+            true,
+        ) {
+            Ok(r) => r,
+            Err(msg) => {
+                let _ = run_helper(
+                    config,
+                    &HelperCall::RootfsDestroy(fresh_id),
+                    &json!({"project": proj}),
+                    None,
+                );
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "failed", "step": "seed", "message": msg}),
+                );
+                return Ok(());
+            }
+        };
+        if let Err(msg) = materialize_terrane_tree(&resolved, &work_dir, None) {
+            let _ = run_helper(
+                config,
+                &HelperCall::RootfsDestroy(fresh_id),
+                &json!({"project": proj}),
+                None,
+            );
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "seed", "message": msg}),
+            );
+            return Ok(());
+        }
+        lchown_tree_recursive(&work_dir, spec.user, spec.group);
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "ok",
+                "sandbox": fresh_id,
+                "commit": resolved.commit_hex,
+            }),
         );
     } else {
         let _ = write_json_frame(
@@ -2361,7 +2476,7 @@ async fn start_sandbox_resources(
     // Start unprivileged Nix proxy unit with daemon-bound listener (FD 3) and
     // per-sandbox realization sync socketpair (FD 4).
     let nix_sock_path = Runtime::NixSocket.path(id);
-    if helper_exists(config, "aos-sbx-nixproxy") {
+    if sbx.spec.store != StoreMode::Local && helper_exists(config, "aos-sbx-nixproxy") {
         let _ = fs::remove_file(&nix_sock_path);
         let nix_listener = UnixListener::bind(&nix_sock_path)
             .map_err(|e| ("proxy", format!("bind nix.sock: {e}")))?;
@@ -2425,7 +2540,12 @@ async fn start_sandbox_resources(
             let parent_dir = Path::new(&sock.path)
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
-                .ok_or_else(|| ("sockets", format!("socket `{}` has no parent dir", sock.path)))?;
+                .ok_or_else(|| {
+                    (
+                        "sockets",
+                        format!("socket `{}` has no parent dir", sock.path),
+                    )
+                })?;
             let _parent_fd = open_under_allowed_roots_as_user(
                 &policy.socket_roots,
                 owner_home,
@@ -2435,7 +2555,12 @@ async fn start_sandbox_resources(
                 owner_groups,
                 true,
             )
-            .map_err(|e| ("sockets", format!("verify socket `{}` under socketRoots: {e}", sock.path)))?;
+            .map_err(|e| {
+                (
+                    "sockets",
+                    format!("verify socket `{}` under socketRoots: {e}", sock.path),
+                )
+            })?;
 
             let base_name = socket_unit(id, &sock.name);
             let sock_unit = format!("{base_name}.socket");
@@ -3559,9 +3684,11 @@ async fn handle_configure(
 
     let all = list_sandboxes().unwrap_or_default();
     if new_spec.name != sbx.spec.name
-        && all
-            .values()
-            .any(|other| other.meta.id != id && other.meta.owner == sbx.meta.owner && other.spec.name == new_spec.name)
+        && all.values().any(|other| {
+            other.meta.id != id
+                && other.meta.owner == sbx.meta.owner
+                && other.spec.name == new_spec.name
+        })
     {
         send_simple_audited(
             config,
@@ -3626,7 +3753,8 @@ async fn handle_configure(
     if new_spec.limits.disk != sbx.spec.limits.disk {
         let proj = project_id(policy.project_base, sbx.meta.slot);
         if let Ok(proj_u32) = u32::try_from(proj)
-            && let Err(err) = set_project_quota(Path::new(STATE_ROOT), proj_u32, new_spec.limits.disk)
+            && let Err(err) =
+                set_project_quota(Path::new(STATE_ROOT), proj_u32, new_spec.limits.disk)
         {
             // Tolerate ENOTTY/EOPNOTSUPP on non-XFS test filesystems while failing on real quota errors.
             if !matches!(
@@ -3794,6 +3922,7 @@ async fn handle_attach(
     id: u64,
     attachment: aos_sandbox_core::spec::Attachment,
     replace: bool,
+    refresh: bool,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
     let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
@@ -3850,6 +3979,56 @@ async fn handle_attach(
             peer_pid,
             WireResult::Decided(Response::Rejected),
         );
+        return Ok(());
+    }
+
+    if refresh {
+        let existing_terrane = sbx.spec.attachments.iter().find(|a| {
+            a.name == attachment.name
+                && matches!(
+                    a.source,
+                    aos_sandbox_core::spec::AttachSource::Terrane { .. }
+                )
+        });
+        if existing_terrane.is_none() {
+            send_simple_audited(
+                config,
+                stream,
+                "attach",
+                Some(id),
+                peer,
+                peer_pid,
+                WireResult::Decided(Response::NotFound),
+            );
+            return Ok(());
+        }
+        if write_audit(
+            &config.audit_socket,
+            &AuditRecord {
+                verb: "attach".to_string(),
+                sandbox: Some(id),
+                peer_uid: peer.uid,
+                peer_pid,
+                result: WireResult::Decided(Response::Ok),
+                created: None,
+                detail: Some(format!("refresh:{}", attachment.name)),
+            },
+        )
+        .is_err()
+        {
+            let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+            return Ok(());
+        }
+        if phase.active()
+            && let Err(msg) = run_bind_sync_helper(config, policy, &sbx)
+        {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "binds", "message": msg}),
+            );
+            return Ok(());
+        }
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
         return Ok(());
     }
 
@@ -4106,6 +4285,201 @@ async fn handle_export(
         stream,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_export_terrane(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    policy: &HostPolicy,
+    peer: &Peer,
+    peer_pid: u32,
+    id: u64,
+    subpath: String,
+    terrane_req: &Value,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(_lock) = FileLock::lock_existing_dir_exclusive(Path::new(&Item::Lock.path(id)))
+        .map_err(|e| format!("lock {id}: {e}"))?
+    else {
+        send_simple_audited(
+            config,
+            stream,
+            "export",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let Some(sbx) = load_sandbox(id).map_err(|e| format!("load {id}: {e}"))? else {
+        send_simple_audited(
+            config,
+            stream,
+            "export",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    };
+    let authz_pol = policy.authz_policy();
+    let obs = systemd.observe_unit(&unit(id)).await;
+    let phase = observe_phase(true, obs.unit_state());
+    let rec = sbx.authz_record(phase);
+    if !may_operate(&authz_pol, peer, &rec, Op::Export) {
+        send_simple_audited(
+            config,
+            stream,
+            "export",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    if next(phase, Op::Export).is_none() {
+        send_simple_audited(
+            config,
+            stream,
+            "export",
+            Some(id),
+            peer,
+            peer_pid,
+            WireResult::Decided(Response::Rejected),
+        );
+        return Ok(());
+    }
+
+    let ref_raw = terrane_req.get("ref").and_then(Value::as_str).unwrap_or("");
+    let domain = terrane_req
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or("public");
+    let message = terrane_req
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("sandbox export");
+
+    if !aos_sandbox_core::spec::valid_terrane_ref(ref_raw)
+        || !aos_sandbox_core::spec::valid_terrane_domain(domain)
+        || !aos_sandbox_core::spec::valid_subpath(&subpath)
+    {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "invalid",
+                "problems": [{"problem": "attachmentTerrane", "subject": ref_raw}],
+            }),
+        );
+        return Ok(());
+    }
+
+    let allowed = policy.terrane.enabled
+        && !policy.terrane.store.is_empty()
+        && (policy.terrane.domains.is_empty()
+            || policy.terrane.domains.iter().any(|d| d == domain));
+    if !allowed {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": [{"refusal": "attachment", "subject": domain}],
+            }),
+        );
+        return Ok(());
+    }
+
+    let mut source_dir = PathBuf::from(Item::Work.path(id));
+    if !subpath.is_empty() {
+        for seg in subpath.split('/').filter(|s| !s.is_empty()) {
+            source_dir.push(seg);
+        }
+    }
+    if !source_dir.is_dir() {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "failed",
+                "step": "export",
+                "message": format!("export source `{}` is not a directory", source_dir.display()),
+            }),
+        );
+        return Ok(());
+    }
+
+    if write_audit(
+        &config.audit_socket,
+        &AuditRecord {
+            verb: "export".to_string(),
+            sandbox: Some(id),
+            peer_uid: peer.uid,
+            peer_pid,
+            result: WireResult::Decided(Response::Ok),
+            created: None,
+            detail: Some(format!("terrane:{domain}:{ref_raw}")),
+        },
+    )
+    .is_err()
+    {
+        let _ = write_json_frame(stream, &json!({"version": 1, "result": "unavailable"}));
+        return Ok(());
+    }
+
+    let author = format!("sandbox:{}:uid:{}", id, peer.uid);
+    match publish_dir_to_terrane(
+        &policy.terrane.store,
+        domain,
+        ref_raw,
+        &source_dir,
+        &author,
+        message,
+    ) {
+        Ok(pub_commit) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({
+                    "version": 1,
+                    "result": "ok",
+                    "commit": pub_commit.commit,
+                    "tree": pub_commit.tree,
+                    "ref": pub_commit.ref_name,
+                    "domain": pub_commit.domain,
+                    "seq": pub_commit.seq,
+                    "files": pub_commit.files,
+                    "bytes": pub_commit.bytes,
+                }),
+            );
+        }
+        Err(msg) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "export", "message": msg}),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn lchown_tree_recursive(root: &Path, uid: u32, gid: u32) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let _ = lchown_path(&path, uid, gid);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_dir()
+            && let Ok(entries) = fs::read_dir(&path)
+        {
+            for entry in entries.flatten() {
+                stack.push(entry.path());
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4620,6 +4994,8 @@ fn run_store_sync_helper(
         "desired": sbx.spec.roots,
         "init": policy.init,
         "base": sbx.spec.base,
+        "slot": sbx.meta.slot,
+        "uidBase": policy.uid_base,
     });
     run_helper(config, &HelperCall::StoreSync(sbx.meta.id), &job, None).map(|_| ())
 }
@@ -4645,9 +5021,8 @@ fn spawn_nix_proxy_sync_listener(id: u64, config: DaemonConfig, policy: HostPoli
             let Ok(stream) = incoming else {
                 break;
             };
-            let allowed = peer_cred(stream.as_fd()).is_ok_and(|cred| {
-                cred.uid == 0 || expected_uid.is_some_and(|u| cred.uid == u)
-            });
+            let allowed = peer_cred(stream.as_fd())
+                .is_ok_and(|cred| cred.uid == 0 || expected_uid.is_some_and(|u| cred.uid == u));
             if !allowed {
                 continue;
             }
@@ -4785,6 +5160,9 @@ fn run_bind_sync_helper(
         "slot": sbx.meta.slot,
         "uidBase": policy.uid_base,
         "attachRoots": attach_roots,
+        "terraneStore": policy.terrane.store,
+        "terraneIpcDir": policy.terrane.ipc_dir,
+        "terraneIssuers": policy.terrane.issuers,
         "attachments": sbx.spec.attachments.iter().map(|a| a.to_json()).collect::<Vec<_>>(),
     });
     run_helper(config, &HelperCall::BindSync(sbx.meta.id), &job, None).map(|_| ())
@@ -4852,15 +5230,8 @@ fn read_file_as_owner(
     gid: u32,
     groups: &[u32],
 ) -> io::Result<Vec<u8>> {
-    let fd = open_under_allowed_roots_as_user(
-        secret_roots,
-        owner_home,
-        path,
-        uid,
-        gid,
-        groups,
-        false,
-    )?;
+    let fd =
+        open_under_allowed_roots_as_user(secret_roots, owner_home, path, uid, gid, groups, false)?;
     let file = fs::File::from(fd);
     let max_bytes = aos_sandbox_core::spec::MAX_SECRET_BYTES;
     let mut data = Vec::new();

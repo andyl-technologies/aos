@@ -190,19 +190,44 @@ fn flock_retry_intr(fd: BorrowedFd<'_>, op: FlockOperation) -> Result<(), Errno>
 
 /// RAII guard for a shard `flock` file descriptor.
 struct ShardLock {
-    file: File,
+    file: Option<File>,
 }
 
 impl ShardLock {
     fn acquire(locks_dir: &Path, shard_name: &str, op: FlockOperation) -> Result<Self, StoreError> {
         let locks_fd = open_dir_nofollow(CWD, locks_dir)?;
-        let fd = openat(
-            locks_fd.as_fd(),
-            shard_name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o666),
-        )
-        .map_err(|errno| StoreError::Io(std::io::Error::from(errno)))?;
+        let fd = match op {
+            FlockOperation::LockShared => match openat(
+                locks_fd.as_fd(),
+                shard_name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => match openat(
+                    locks_fd.as_fd(),
+                    shard_name,
+                    OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_raw_mode(0o666),
+                ) {
+                    Ok(fd) => fd,
+                    Err(Errno::ACCESS | Errno::ROFS) => {
+                        // Read-only reader on a shard with no lockfile yet: atomic
+                        // `linkat`/`rename` makes unlocked reads crash-consistent.
+                        return Ok(Self { file: None });
+                    }
+                    Err(errno) => return Err(StoreError::Io(std::io::Error::from(errno))),
+                },
+                Err(errno) => return Err(StoreError::Io(std::io::Error::from(errno))),
+            },
+            _ => openat(
+                locks_fd.as_fd(),
+                shard_name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o666),
+            )
+            .map_err(|errno| StoreError::Io(std::io::Error::from(errno)))?,
+        };
         let file = File::from(fd);
 
         let op_name = match op {
@@ -212,13 +237,15 @@ impl ShardLock {
         };
         flock_retry_intr(file.as_fd(), op)
             .map_err(|errno| StoreError::from_errno(op_name, errno))?;
-        Ok(Self { file })
+        Ok(Self { file: Some(file) })
     }
 }
 
 impl Drop for ShardLock {
     fn drop(&mut self) {
-        let _ = flock(&self.file, FlockOperation::Unlock);
+        if let Some(ref file) = self.file {
+            let _ = flock(file, FlockOperation::Unlock);
+        }
     }
 }
 
