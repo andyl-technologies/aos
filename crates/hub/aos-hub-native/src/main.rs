@@ -1990,10 +1990,11 @@ async fn main() -> Result<()> {
                             {
                                 tracing::warn!(error = %format!("{error:#}"), "hybrid OCI GC deletion pass failed");
                             }
-                        }
-                        if let Err(error) = conditional_delete_probes.run_due(now_secs(), 10).await
-                        {
-                            tracing::warn!(error = %format!("{error:#}"), "hybrid conditional-delete probe failed");
+                            if let Err(error) =
+                                conditional_delete_probes.run_due(now_secs(), 10).await
+                            {
+                                tracing::warn!(error = %format!("{error:#}"), "hybrid conditional-delete probe failed");
+                            }
                         }
                         let caches = match inventory_db.list_binary_caches().await {
                             Ok(caches) => caches,

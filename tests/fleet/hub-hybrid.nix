@@ -507,7 +507,13 @@
     aos.services.hub.environment.variables = {
       HUB_OCI_PULL_ENABLED = "true";
       HUB_OCI_PUSH_ENABLED = "true";
-      HUB_OCI_GC_ENABLED = "true";
+      # The main External direct-upload Worker does not configure a delete
+      # consumer; Managed and External OCI pairs start their own Native
+      # processes with HUB_OCI_GC_ENABLED=true when testing GC.
+      HUB_OCI_GC_ENABLED =
+        if externalDirect
+        then "false"
+        else "true";
     };
     environment.etc."tmpfiles.d/hub-hybrid-fleet-credentials.conf".text = ''
       d /run/credentials/@system 0700 root root -
