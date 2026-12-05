@@ -71,11 +71,6 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     if targetPackages != null
     then targetPackages
     else self;
-  packageSets = {
-    build = resolvedBuildPackages;
-    host = self;
-    target = resolvedTargetPackages;
-  };
 
   splicing = import ./build-support/_splicing.nix {
     inherit lib stdenv resolvedBuildPackages self;
@@ -574,8 +569,8 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       inherit maintenanceInventory;
       inherit platformSupport targetPackageNamesFor targetPackagesFor;
       inherit mkAccacheEnvironment;
-      inherit (bazelSupport) mkAosBazelToolchains mkAosBazelCrossToolchains mkAosBazelBpfTools mkAosBazelNativeLibraries mkAosBazelStaticLibraries mkAosBazelCargoDeps mkAosBazelRuntimeTools;
-      inherit (bazelSupport) aosBazelModules aosBazelToolchains aosBazelCrates aosBazelNativeLibraries aosBazelRepositories;
+      inherit (bazelSupport) mkAosBazelToolchains mkAosBazelCrossToolchains mkAosBazelBpfTools mkAosBazelNativeLibraries mkAosBazelStaticLibraries mkAosBazelRuntimeTools;
+      inherit (bazelSupport) aosBazelToolchains aosBazelCrates aosBazelRepositories;
       inherit (bazelSupport) mkAosBazelWorkspace mkAosBazelBuild mkAosBazelPackage mkAosBazelCheck;
       inherit (bazelSupport) aosBazelWorkspace mkAosBazelShell aosBazelLauncher;
       inherit mkCargoPackage mkAosCargoPackage mkCargoArtifacts mkCargoNextestCheck mkGoPackage mkBazelPackage;
@@ -588,7 +583,6 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       buildPackages = resolvedBuildPackages;
       hostPackages = self;
       targetPackages = resolvedTargetPackages;
-      inherit packageSets;
       inherit spliceBuildDependency;
       fakeHash = lib.fakeHash;
       inherit stdenv;
@@ -615,10 +609,6 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         callPackage ./filesystem/zfs.nix {inherit kernel;};
       nvidiaOpenForKernel = kernel:
         callPackage ./kernel/nvidia-open.nix {inherit kernel;};
-      crucibleQemuPluginFor = qemuPackage:
-        callPackage ./emulation/crucible-qemu-plugin.nix {
-          qemu-crucible = qemuPackage;
-        };
       crucible-controller = callPackage ./tools/crucible/crucible.nix {
         controllerOnly = true;
       };

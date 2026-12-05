@@ -15,7 +15,7 @@
 #   Every platform exposes a `constraints` attrset ({ cpu, os, abi }) and may
 #   add open-ended feature identities supplied by the selected environment.
 #   Its `canExecute` list describes ISA-compatible architectures.
-#   Verification functions (satisfies, canRun, canBuildOn) check compatibility
+#   Verification functions (satisfies, canRun) check compatibility
 #   at evaluation time.
 let
   # CPU properties deliberately exclude OS-specific triples and ABI details.
@@ -233,53 +233,11 @@ let
         ) (builtins.attrNames targetConstraints)
     ) (builder.canExecute or []);
 
-  # Can `system` (string) build a derivation with the given BUILD constraint?
-  canBuildOn = system: buildConstraint: let
-    platform = mkPlatform system;
-  in
-    canRun platform buildConstraint;
-
   # Backward-compatible compatibility for a meta.platforms system list.
   platformIsCompatible = system: platforms: let
     build = mkPlatform system;
   in
     builtins.any (p: p == system || canRun build (mkPlatform p).constraints) platforms;
-
-  # Priority-ordered list of constraint sets a platform can execute natively.
-  # Self is first (highest priority), followed by ISA-compatible architectures.
-  executionTargets = platform:
-    [platform.constraints] ++ (platform.canExecute or []);
-
-  # Pick the best execution platform for a given constraint set.
-  # Returns the first (highest-priority) execution target that satisfies the
-  # requirement, or null if no match.
-  resolveTarget = buildPlatform: requiredConstraints: let
-    targets = executionTargets buildPlatform;
-    match =
-      builtins.filter (
-        t:
-          builtins.all (
-            key: let
-              req = requiredConstraints.${key};
-            in
-              !(t ? ${key})
-              || (
-                if builtins.isList req
-                then builtins.elem t.${key} req
-                else t.${key} == req
-              )
-          ) (builtins.attrNames requiredConstraints)
-      )
-      targets;
-  in
-    if match == []
-    then null
-    else builtins.head match;
-
-  # Construct a full platform record from a constraint set.
-  # Inverse of platform.constraints — goes from { cpu, os } to mkPlatform.
-  mkPlatformFromConstraints = constraints:
-    mkPlatform "${constraints.cpu}-${constraints.os}";
 
   # Can a toolchain targeting `target` produce code that runs on `execute`?
   # Both args are constraint sets. Compatible = for every key present in both,
@@ -306,15 +264,9 @@ let
 in {
   inherit
     mkPlatform
-    cpus
-    kernels
     satisfies
     canRun
-    canBuildOn
     platformIsCompatible
     constraintsCompatible
-    executionTargets
-    resolveTarget
-    mkPlatformFromConstraints
     ;
 }
