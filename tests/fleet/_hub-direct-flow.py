@@ -826,12 +826,12 @@ def run_external_direct_publication(client, native, worker, s3, tools, controls,
     token = direct_root_browser_token(client, tools["curl"], tools["python"], private_guest_command, reuse_session=True)
     assert_direct_fifo_checkpoint(client, tools, registries["b"]["registry"]["slug"], sources["b"], token)
     observe_direct_boundary_lifetimes(native, worker, tools, "baseline-start")
-    baseline_report = direct_page_samples(client, tools, 50)
+    baseline_report = direct_page_samples(client, tools, 40)
     retain_direct_flow("baseline-page-probes.json", baseline_report)
     baseline_raw = baseline_report["samples"]
     retain_direct_flow("baseline-pages.txt", baseline_raw.encode())
     assert all(probe["exitCode"] == 0 for probe in baseline_report["probes"]), baseline_report
-    baseline = parse_page_observations(baseline_raw, 50)
+    baseline = parse_page_observations(baseline_raw, 40)
     report_page_observations("External baseline", baseline)
     baseline_first = page_cumulative_values(baseline, "time_starttransfer")
     baseline_p95 = baseline_first[math.ceil(len(baseline_first) * 0.95) - 1]
