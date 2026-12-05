@@ -220,38 +220,6 @@ pub fn verify_slot(slot: BootSlot) -> Result<VerifiedSlot, VerificationError> {
     mount_esp_read_only(&layout.esp)?;
 
     let candidates = matching_ukis(&manifest.uki_sha256)?;
-    if candidates.len() != 1 {
-        return Err(VerificationError::UkiMatch {
-            count: candidates.len(),
-        });
-    }
-    let uki = candidates
-        .first()
-        .ok_or_else(|| VerificationError::Internal("unique UKI disappeared".into()))?;
-
-    if trust::verify_uki(uki).is_err() {
-        return Err(VerificationError::UkiSignature);
-    }
-
-    let cmdline = extract_text_section(uki, ".cmdline", "normal.cmdline")?;
-    let identity = parse_normal(&cmdline)
-        .map_err(|error| VerificationError::BootIdentity(error.to_string()))?;
-    if identity.slot != slot {
-        return Err(VerificationError::SlotMismatch);
-    }
-    if identity.root_hash != manifest.root_hash {
-        return Err(VerificationError::RootHashMismatch);
-    }
-
-    let os_release = extract_text_section(uki, ".osrel", "normal.osrel")?;
-    let release = release_version(&os_release)?;
-    if release != manifest.release {
-        return Err(VerificationError::ReleaseIdentity(format!(
-            "UKI release `{release}` does not match manifest `{}`",
-            manifest.release
-        )));
-    }
-
     let (root_data, root_hash_device) = match slot {
         BootSlot::A => (&layout.root_a, &layout.root_a_hash),
         BootSlot::B => (&layout.root_b, &layout.root_b_hash),
@@ -262,19 +230,62 @@ pub fn verify_slot(slot: BootSlot) -> Result<VerifiedSlot, VerificationError> {
     let root_hash_device = root_hash_device
         .to_str()
         .ok_or_else(|| VerificationError::Helper("hash device is not UTF-8".into()))?;
-    if !run_success(
-        "/bin/veritysetup",
-        [
-            "verify",
-            root_data,
-            root_hash_device,
-            manifest.root_hash.as_str(),
-        ],
+
+    verify_slot_boundaries(
+        slot,
+        &manifest,
+        &candidates,
+        |uki| trust::verify_uki(uki).map_err(|_| VerificationError::UkiSignature),
+        extract_text_section,
+        |root_hash| {
+            run_success(
+                "/bin/veritysetup",
+                ["verify", root_data, root_hash_device, root_hash],
+            )
+            .map_err(|_| VerificationError::Verity)
+        },
     )
-    .is_ok()
-    {
-        return Err(VerificationError::Verity);
+}
+
+fn verify_slot_boundaries(
+    slot: BootSlot,
+    manifest: &ManifestSlot,
+    candidates: &[PathBuf],
+    verify_uki_signature: impl Fn(&Path) -> Result<(), VerificationError>,
+    extract_section: impl Fn(&Path, &str, &str) -> Result<String, VerificationError>,
+    verify_verity: impl Fn(&str) -> Result<(), VerificationError>,
+) -> Result<VerifiedSlot, VerificationError> {
+    if candidates.len() != 1 {
+        return Err(VerificationError::UkiMatch {
+            count: candidates.len(),
+        });
     }
+    let uki = candidates
+        .first()
+        .ok_or_else(|| VerificationError::Internal("unique UKI disappeared".into()))?;
+
+    verify_uki_signature(uki)?;
+
+    let cmdline = extract_section(uki, ".cmdline", "normal.cmdline")?;
+    let identity = parse_normal(&cmdline)
+        .map_err(|error| VerificationError::BootIdentity(error.to_string()))?;
+    if identity.slot != slot {
+        return Err(VerificationError::SlotMismatch);
+    }
+    if identity.root_hash != manifest.root_hash {
+        return Err(VerificationError::RootHashMismatch);
+    }
+
+    let os_release = extract_section(uki, ".osrel", "normal.osrel")?;
+    let release = release_version(&os_release)?;
+    if release != manifest.release {
+        return Err(VerificationError::ReleaseIdentity(format!(
+            "UKI release `{release}` does not match manifest `{}`",
+            manifest.release
+        )));
+    }
+
+    verify_verity(manifest.root_hash.as_str())?;
 
     let entry_id = uki
         .file_name()
@@ -370,11 +381,19 @@ fn mount_esp_read_only(device: &Path) -> Result<(), VerificationError> {
 
 fn matching_ukis(expected_sha256: &str) -> Result<Vec<PathBuf>, VerificationError> {
     let directory = Path::new(ESP_MOUNT).join("EFI/Linux");
-    let canonical_directory = fs::canonicalize(&directory)?;
+    matching_ukis_in(&directory, expected_sha256, sha256)
+}
+
+fn matching_ukis_in(
+    directory: &Path,
+    expected_sha256: &str,
+    hash_file: impl Fn(&Path) -> Result<String, VerificationError>,
+) -> Result<Vec<PathBuf>, VerificationError> {
+    let canonical_directory = fs::canonicalize(directory)?;
     let mut matches = Vec::new();
     let mut inspected = 0_usize;
 
-    for entry in fs::read_dir(&directory)? {
+    for entry in fs::read_dir(directory)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             continue;
@@ -396,7 +415,7 @@ fn matching_ukis(expected_sha256: &str) -> Result<Vec<PathBuf>, VerificationErro
             ));
         }
         bounded_file(&canonical, MAX_UKI_BYTES)?;
-        if sha256(&canonical)? == expected_sha256 {
+        if hash_file(&canonical)? == expected_sha256 {
             matches.push(canonical);
         }
     }
@@ -413,18 +432,37 @@ fn extract_text_section(
     section: &str,
     output_name: &str,
 ) -> Result<String, VerificationError> {
-    let output_path = Path::new(WORK_DIR).join(output_name);
+    extract_text_section_in(
+        Path::new(WORK_DIR),
+        uki,
+        section,
+        output_name,
+        |uki_path, sec, out_path| {
+            let output = Command::new("/bin/objcopy")
+                .args(["-O", "binary", "--only-section", sec])
+                .arg(uki_path)
+                .arg(out_path)
+                .output()?;
+            if !output.status.success() {
+                return Err(VerificationError::Helper(stderr_reason(&output)));
+            }
+            Ok(())
+        },
+    )
+}
+
+fn extract_text_section_in(
+    work_dir: &Path,
+    uki: &Path,
+    section: &str,
+    output_name: &str,
+    extract: impl Fn(&Path, &str, &Path) -> Result<(), VerificationError>,
+) -> Result<String, VerificationError> {
+    let output_path = work_dir.join(output_name);
     if output_path.exists() {
         fs::remove_file(&output_path)?;
     }
-    let output = Command::new("/bin/objcopy")
-        .args(["-O", "binary", "--only-section", section])
-        .arg(uki)
-        .arg(&output_path)
-        .output()?;
-    if !output.status.success() {
-        return Err(VerificationError::Helper(stderr_reason(&output)));
-    }
+    extract(uki, section, &output_path)?;
     bounded_file(&output_path, MAX_TEXT_SECTION_BYTES)?;
     let mut bytes = fs::read(output_path)?;
     while bytes.last() == Some(&0) {
@@ -513,7 +551,93 @@ fn stderr_reason(output: &Output) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::release_version;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> io::Result<Self> {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "aos-recovery-verify-{label}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Builds a minimal valid PE/COFF binary containing the named sections.
+    fn build_synthetic_pe(sections: &[(&str, &[u8])]) -> Vec<u8> {
+        let pe_offset: usize = 0x80;
+        let coff_size: usize = 24;
+        let section_table_offset = pe_offset + coff_size;
+        let data_start = (section_table_offset + sections.len() * 40).div_ceil(0x200) * 0x200;
+
+        let mut image = vec![0_u8; data_start];
+        image[0..2].copy_from_slice(b"MZ");
+        image[60..64].copy_from_slice(&(pe_offset as u32).to_le_bytes());
+
+        image[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
+        image[pe_offset + 4..pe_offset + 6].copy_from_slice(&0x8664_u16.to_le_bytes());
+        image[pe_offset + 6..pe_offset + 8]
+            .copy_from_slice(&(sections.len() as u16).to_le_bytes());
+
+        let mut cursor = data_start;
+        for (index, (name, payload)) in sections.iter().enumerate() {
+            let entry = section_table_offset + index * 40;
+            let raw_name = name.as_bytes();
+            let copy_len = raw_name.len().min(8);
+            image[entry..entry + copy_len].copy_from_slice(&raw_name[..copy_len]);
+
+            let raw_size = payload.len().max(1).div_ceil(0x200) * 0x200;
+            image[entry + 8..entry + 12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            image[entry + 16..entry + 20].copy_from_slice(&(raw_size as u32).to_le_bytes());
+            image[entry + 20..entry + 24].copy_from_slice(&(cursor as u32).to_le_bytes());
+
+            image.resize(cursor + raw_size, 0);
+            image[cursor..cursor + payload.len()].copy_from_slice(payload);
+            cursor += raw_size;
+        }
+        image
+    }
+
+    fn copy_pe_section(uki: &Path, section: &str, out: &Path) -> Result<(), VerificationError> {
+        let stripped = section.strip_prefix('.').unwrap_or(section);
+        aos_boot_identity::pe::copy_section(uki, stripped, out)
+            .map_err(|error| VerificationError::Helper(error.to_string()))
+    }
+
+    fn valid_cmdline(slot: BootSlot, root_hash: &str) -> String {
+        let (data, hash) = match slot {
+            BootSlot::A => (
+                "/dev/disk/by-partlabel/root-a",
+                "/dev/disk/by-partlabel/root-a-hash",
+            ),
+            BootSlot::B => (
+                "/dev/disk/by-partlabel/root-b",
+                "/dev/disk/by-partlabel/root-b-hash",
+            ),
+        };
+        format!(
+            "root=/dev/mapper/root roothash={root_hash} systemd.verity=yes \
+             systemd.verity_root_data={data} systemd.verity_root_hash={hash} rd.luks=0"
+        )
+    }
 
     #[test]
     fn accepts_one_canonical_signed_release_version() {
@@ -526,5 +650,252 @@ mod tests {
         assert!(release_version("NAME=\"AOS\"\n").is_err());
         assert!(release_version("VERSION=2026.08\n").is_err());
         assert!(release_version("VERSION=\"a\"\nVERSION=\"b\"\n").is_err());
+    }
+
+    #[test]
+    fn bounded_file_enforces_regular_nonempty_size_bounds() -> io::Result<()> {
+        let dir = ScratchDir::new("bounded")?;
+        let exact = dir.path().join("exact.bin");
+        fs::write(&exact, b"1234")?;
+        assert!(bounded_file(&exact, 4).is_ok());
+        assert!(matches!(
+            bounded_file(&exact, 3),
+            Err(VerificationError::Helper(_))
+        ));
+
+        let empty = dir.path().join("empty.bin");
+        fs::write(&empty, b"")?;
+        assert!(matches!(
+            bounded_file(&empty, 16),
+            Err(VerificationError::Helper(_))
+        ));
+
+        let link = dir.path().join("link.bin");
+        symlink(&exact, &link)?;
+        assert!(matches!(
+            bounded_file(&link, 16),
+            Err(VerificationError::Helper(_))
+        ));
+
+        assert!(matches!(
+            bounded_file(dir.path(), 16),
+            Err(VerificationError::Helper(_))
+        ));
+        assert!(matches!(
+            bounded_file(dir.path().join("missing.bin"), 16),
+            Err(VerificationError::Io(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn matching_ukis_filters_matches_and_enforces_entry_cap() -> io::Result<()> {
+        let dir = ScratchDir::new("ukis")?;
+        let target = dir.path().join("aos-2026.08.efi");
+        let other = dir.path().join("other.efi");
+        let ignored = dir.path().join("readme.txt");
+        let linked = dir.path().join("alias.efi");
+        fs::write(&target, b"target-uki")?;
+        fs::write(&other, b"other-uki")?;
+        fs::write(&ignored, b"not-an-efi")?;
+        symlink(&target, &linked)?;
+
+        let expected_hash = "aa".repeat(32);
+        let found = matching_ukis_in(dir.path(), &expected_hash, |path| {
+            let bytes = fs::read(path)?;
+            if bytes == b"target-uki" {
+                Ok(expected_hash.clone())
+            } else {
+                Ok("bb".repeat(32))
+            }
+        });
+        assert!(matches!(found.as_deref(), Ok([single]) if single == &fs::canonicalize(&target)?));
+
+        // Exceeding MAX_NORMAL_UKIS fails closed.
+        let overflow = ScratchDir::new("ukis-overflow")?;
+        for i in 0..=MAX_NORMAL_UKIS {
+            fs::write(overflow.path().join(format!("entry-{i:03}.efi")), b"x")?;
+        }
+        assert!(matches!(
+            matching_ukis_in(overflow.path(), &expected_hash, |_| Ok("bb".repeat(32))),
+            Err(VerificationError::Helper(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn extract_text_section_handles_nul_padding_interior_nul_and_utf8() -> io::Result<()> {
+        let dir = ScratchDir::new("section")?;
+        let work = dir.path().join("work");
+        fs::create_dir(&work)?;
+
+        // Trailing NUL bytes are stripped from valid PE sections.
+        let valid_pe = build_synthetic_pe(&[
+            (".cmdline", b"root=/dev/mapper/root\0\0\0"),
+            (".badnul", b"abc\0def"),
+            (".badutf8", &[0xff, 0xfe]),
+        ]);
+        let uki = dir.path().join("valid.efi");
+        fs::write(&uki, valid_pe)?;
+
+        let cmdline =
+            extract_text_section_in(&work, &uki, ".cmdline", "out.cmdline", copy_pe_section);
+        assert!(matches!(cmdline.as_deref(), Ok("root=/dev/mapper/root")));
+
+        let interior_nul =
+            extract_text_section_in(&work, &uki, ".badnul", "out.nul", copy_pe_section);
+        assert!(matches!(interior_nul, Err(VerificationError::Helper(_))));
+
+        let invalid_utf8 =
+            extract_text_section_in(&work, &uki, ".badutf8", "out.utf8", copy_pe_section);
+        assert!(matches!(invalid_utf8, Err(VerificationError::Helper(_))));
+
+        // Oversized section exceeding MAX_TEXT_SECTION_BYTES is rejected.
+        let oversized = extract_text_section_in(&work, &uki, ".big", "out.big", |_, _, out| {
+            fs::write(out, vec![b'a'; (MAX_TEXT_SECTION_BYTES + 1) as usize])?;
+            Ok(())
+        });
+        assert!(matches!(oversized, Err(VerificationError::Helper(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_slot_boundaries_enforces_every_security_gate() -> io::Result<()> {
+        let dir = ScratchDir::new("slot")?;
+        let work = dir.path().join("work");
+        fs::create_dir(&work)?;
+
+        let root_hash = "0123456789abcdef".repeat(4);
+        let cmdline_a = valid_cmdline(BootSlot::A, &root_hash);
+        let osrel = "NAME=\"AOS\"\nVERSION=\"2026.08\"\n";
+        let uki_path = dir.path().join("aos-2026.08+3-0.efi");
+        fs::write(
+            &uki_path,
+            build_synthetic_pe(&[
+                (".cmdline", cmdline_a.as_bytes()),
+                (".osrel", osrel.as_bytes()),
+            ]),
+        )?;
+
+        let manifest = ManifestSlot {
+            release: "2026.08".to_owned(),
+            root_hash: root_hash.clone(),
+            uki_sha256: "cc".repeat(32),
+        };
+        let extract = |path: &Path, sec: &str, name: &str| {
+            extract_text_section_in(&work, path, sec, name, copy_pe_section)
+        };
+
+        // Happy path succeeds and detects sd-boot counted entry suffix `+`.
+        let verified = verify_slot_boundaries(
+            BootSlot::A,
+            &manifest,
+            std::slice::from_ref(&uki_path),
+            |_| Ok(()),
+            extract,
+            |_| Ok(()),
+        );
+        assert!(matches!(
+            verified,
+            Ok(VerifiedSlot {
+                slot: BootSlot::A,
+                counted: true,
+                ref entry_id,
+                ref release,
+            }) if entry_id == "aos-2026.08+3-0.efi" && release == "2026.08"
+        ));
+
+        // Missing or duplicate UKI candidate fails with UkiMatch.
+        assert!(matches!(
+            verify_slot_boundaries(BootSlot::A, &manifest, &[], |_| Ok(()), extract, |_| Ok(())),
+            Err(VerificationError::UkiMatch { count: 0 })
+        ));
+        assert!(matches!(
+            verify_slot_boundaries(
+                BootSlot::A,
+                &manifest,
+                &[uki_path.clone(), uki_path.clone()],
+                |_| Ok(()),
+                extract,
+                |_| Ok(()),
+            ),
+            Err(VerificationError::UkiMatch { count: 2 })
+        ));
+
+        // Signature failure stops before section extraction.
+        assert!(matches!(
+            verify_slot_boundaries(
+                BootSlot::A,
+                &manifest,
+                std::slice::from_ref(&uki_path),
+                |_| Err(VerificationError::UkiSignature),
+                extract,
+                |_| Ok(()),
+            ),
+            Err(VerificationError::UkiSignature)
+        ));
+
+        // Opposite slot in UKI cmdline fails with SlotMismatch.
+        assert!(matches!(
+            verify_slot_boundaries(
+                BootSlot::B,
+                &manifest,
+                std::slice::from_ref(&uki_path),
+                |_| Ok(()),
+                extract,
+                |_| Ok(()),
+            ),
+            Err(VerificationError::SlotMismatch)
+        ));
+
+        // Root hash disagreement fails with RootHashMismatch.
+        let wrong_hash_manifest = ManifestSlot {
+            release: "2026.08".to_owned(),
+            root_hash: "fedcba9876543210".repeat(4),
+            uki_sha256: "cc".repeat(32),
+        };
+        assert!(matches!(
+            verify_slot_boundaries(
+                BootSlot::A,
+                &wrong_hash_manifest,
+                std::slice::from_ref(&uki_path),
+                |_| Ok(()),
+                extract,
+                |_| Ok(()),
+            ),
+            Err(VerificationError::RootHashMismatch)
+        ));
+
+        // Release identity mismatch fails with ReleaseIdentity.
+        let wrong_release_manifest = ManifestSlot {
+            release: "2026.09".to_owned(),
+            root_hash,
+            uki_sha256: "cc".repeat(32),
+        };
+        assert!(matches!(
+            verify_slot_boundaries(
+                BootSlot::A,
+                &wrong_release_manifest,
+                std::slice::from_ref(&uki_path),
+                |_| Ok(()),
+                extract,
+                |_| Ok(()),
+            ),
+            Err(VerificationError::ReleaseIdentity(_))
+        ));
+
+        // Verity verification failure fails with Verity.
+        assert!(matches!(
+            verify_slot_boundaries(
+                BootSlot::A,
+                &manifest,
+                std::slice::from_ref(&uki_path),
+                |_| Ok(()),
+                extract,
+                |_| Err(VerificationError::Verity),
+            ),
+            Err(VerificationError::Verity)
+        ));
+        Ok(())
     }
 }

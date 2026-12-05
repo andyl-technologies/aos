@@ -14,6 +14,8 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+//! Language classification, color-mode settings, and top-level parse outcomes.
+
 use std::path::Path;
 use serde::{Serialize, Deserialize};
 
@@ -46,22 +48,35 @@ macro_rules! try_or_cannot_cache {
     }};
 }
 
+/// Source language inferred from file extension or explicit compiler `-x` flags.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Language {
+    /// Assembly source requiring C preprocessing (`.S`, `.sx`).
     AssemblerToPreprocess,
+    /// Raw assembly source (`.s`).
     Assembler,
+    /// C translation unit (`.c`).
     C,
+    /// C++ translation unit (`.cc`, `.cpp`, `.cxx`, etc.).
     Cxx,
+    /// Header file whose C vs. C++ dialect depends on the compiler driver (`.h`).
     GenericHeader,
+    /// Explicit C header file.
     CHeader,
+    /// Preprocessed C source (`.i`).
     CPreprocessed,
+    /// C++ header file (`.hh`, `.hpp`, `.hxx`, etc.).
     CxxHeader,
+    /// Preprocessed C++ source (`.ii`).
     CxxPreprocessed,
+    /// Rust crate root (`.rs`).
     Rust,
+    /// C++20 module interface unit (`.cppm`, `.ixx`).
     CxxModule,
 }
 
 impl Language {
+    /// Infers a [`Language`] from the extension of `file`, if recognized.
     pub fn from_file_name(file: &Path) -> Option<Self> {
         match file.extension().and_then(|e| e.to_str()) {
             // gcc: https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html
@@ -85,6 +100,7 @@ impl Language {
         }
     }
 
+    /// Returns the canonical cache-key string identifier for this language.
     pub fn as_str(self) -> &'static str {
         match self {
             Language::AssemblerToPreprocess => "assemblerToPreprocess",
@@ -101,6 +117,7 @@ impl Language {
         }
     }
 
+    /// Returns whether compiling this language runs the C preprocessor.
     pub fn needs_c_preprocessing(self) -> bool {
         !matches!(
             self,
@@ -111,6 +128,7 @@ impl Language {
         )
     }
 
+    /// Returns whether this language represents a C or C++ header file.
     pub fn is_c_like_header(self) -> bool {
         matches!(
             self,
@@ -118,6 +136,7 @@ impl Language {
         )
     }
 
+    /// Maps a preprocessable language to its corresponding preprocessed variant.
     pub fn to_c_preprocessed_language(self) -> Option<Language> {
         match self {
             Language::AssemblerToPreprocess => Some(Language::Assembler),

@@ -6,7 +6,7 @@ use super::{
     read_package_provenance_transparency_log_state,
 };
 use crate::registry_ops::git::{commit_index_unsigned, commit_registry_paths, stage_paths};
-use crate::registry_ops::provenance::staged::validate_staged_package_provenance_transparency_log;
+use crate::registry_ops::provenance::staged::validate_staged_transparency_log;
 use crate::registry_ops::provenance::statement::package_provenance_transparency_entry_hash;
 use crate::registry_ops::sha256_hex;
 use crate::registry_ops::test_support::{
@@ -280,7 +280,7 @@ fn validate_staged_package_provenance_transparency_log_rejects_statement_digest_
     )
     .unwrap();
 
-    let err = validate_staged_package_provenance_transparency_log(&repo).unwrap_err();
+    let err = validate_staged_transparency_log(&repo).unwrap_err();
 
     assert!(format!("{err:#}").contains("digest mismatch"));
 }
@@ -364,7 +364,7 @@ fn validate_staged_package_provenance_transparency_log_rejects_statement_body_mi
     )
     .unwrap();
 
-    let err = validate_staged_package_provenance_transparency_log(&repo).unwrap_err();
+    let err = validate_staged_transparency_log(&repo).unwrap_err();
 
     assert!(format!("{err:#}").contains("externalParameters.package mismatch"));
 }
@@ -421,7 +421,7 @@ fn validate_staged_package_provenance_transparency_log_rejects_binding_measureme
     )
     .unwrap();
 
-    let err = validate_staged_package_provenance_transparency_log(&repo).unwrap_err();
+    let err = validate_staged_transparency_log(&repo).unwrap_err();
 
     assert!(format!("{err:#}").contains("measurement does not match runtime binding digest"));
 }
@@ -458,7 +458,7 @@ fn validate_staged_package_provenance_transparency_log_accepts_matching_package_
     )
     .unwrap();
 
-    validate_staged_package_provenance_transparency_log(&repo).unwrap();
+    validate_staged_transparency_log(&repo).unwrap();
 }
 
 #[test]
@@ -493,7 +493,7 @@ fn validate_staged_package_provenance_transparency_log_rejects_package_toml_mism
     )
     .unwrap();
 
-    let err = validate_staged_package_provenance_transparency_log(&repo).unwrap_err();
+    let err = validate_staged_transparency_log(&repo).unwrap_err();
 
     assert!(format!("{err:#}").contains("measurement mismatch"));
 }
@@ -620,7 +620,7 @@ fn validate_staged_package_provenance_transparency_log_rejects_duplicate_package
     )
     .unwrap();
 
-    let err = validate_staged_package_provenance_transparency_log(&repo).unwrap_err();
+    let err = validate_staged_transparency_log(&repo).unwrap_err();
 
     assert!(format!("{err:#}").contains("duplicate webapp 1.0.0 x86_64-linux"));
 }

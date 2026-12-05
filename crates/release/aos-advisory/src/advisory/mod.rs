@@ -30,17 +30,22 @@ use self::inventory::{
 };
 use self::snapshot::{SnapshotRefreshReport, load_exceptions, load_snapshot};
 
+/// Schema identifier for JSON envelopes emitted by `aos maintain advisory`.
 pub const ADVISORY_CLI_SCHEMA: &str = "aos.maintain.advisory/v1";
 pub(crate) const SNAPSHOT_SCHEMA: &str = "aos.advisory-snapshot/v1";
 pub(crate) const EXCEPTIONS_SCHEMA: &str = "aos.advisory-exceptions/v1";
 pub(crate) const NATIVE_INVENTORY_SCHEMA: &str = "aos.native-advisory-inventory/v1";
 pub(crate) const ADVISORY_DISPOSITION_V1: &str = "aos.release.advisory-disposition/v1";
 
+/// Maximum lifetime in calendar days permitted for any advisory exception.
 pub const MAX_EXCEPTION_DAYS: i64 = 90;
 const EXPIRING_SOON_DAYS: i64 = 14;
 
+/// Repository-relative path to the checked-in advisory snapshot.
 pub const SNAPSHOT_REL_PATH: &str = "security/advisories/snapshot.json";
+/// Repository-relative path to the checked-in advisory exceptions policy file.
 pub const EXCEPTIONS_REL_PATH: &str = "security/advisories/exceptions.json";
+/// Repository-relative path to the native package advisory inventory file.
 pub const NATIVE_INVENTORY_REL_PATH: &str = "security/advisories/native-inventory.json";
 
 /// Locates the repository root containing `security/advisories/snapshot.json`
@@ -58,6 +63,7 @@ pub fn locate_repository_root_from(start: &Path) -> Result<PathBuf> {
     bail!("cannot locate repository root containing {SNAPSHOT_REL_PATH}");
 }
 
+/// Proleptic Gregorian calendar date (`YYYY-MM-DD`) used for advisory policy deadlines.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct CalendarDate {
     year: i32,
@@ -66,6 +72,12 @@ pub struct CalendarDate {
 }
 
 impl CalendarDate {
+    /// Parses a strict `YYYY-MM-DD` ISO calendar date.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the string length, separators, or numeric calendar
+    /// bounds are invalid.
     pub fn parse_iso(value: &str) -> Result<Self> {
         let bytes = value.as_bytes();
         if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
@@ -131,10 +143,12 @@ impl CalendarDate {
         }
     }
 
+    /// Returns the signed day offset `self - earlier`.
     pub fn days_since(self, earlier: Self) -> i64 {
         self.days_since_epoch() - earlier.days_since_epoch()
     }
 
+    /// Formats this date as an RFC 3339 UTC midnight timestamp (`YYYY-MM-DDT00:00:00Z`).
     pub fn format_rfc3339_midnight(self) -> String {
         format!("{self}T00:00:00Z")
     }
@@ -165,6 +179,12 @@ fn days_in_month(year: i32, month: u8) -> u8 {
     }
 }
 
+/// Parses an optional `--today` override or resolves the current UTC date.
+///
+/// # Errors
+///
+/// Returns an error if `override_today` is malformed or the system clock is
+/// before the UNIX epoch.
 pub fn parse_today(override_today: Option<&str>) -> Result<CalendarDate> {
     match override_today {
         Some(raw) => CalendarDate::parse_iso(raw),
@@ -172,7 +192,7 @@ pub fn parse_today(override_today: Option<&str>) -> Result<CalendarDate> {
     }
 }
 
-
+/// Top-level JSON output wrapper emitted by `aos maintain advisory` commands.
 #[derive(Clone, Debug, Serialize)]
 pub struct AdvisoryJsonEnvelope<'a, T> {
     pub schema_version: &'static str,
@@ -181,6 +201,7 @@ pub struct AdvisoryJsonEnvelope<'a, T> {
     pub payload: &'a T,
 }
 
+/// Aggregated repository advisory health report emitted by `advisory status`.
 #[derive(Clone, Debug, Serialize)]
 pub struct AdvisoryStatusReport {
     pub today: String,
@@ -192,6 +213,7 @@ pub struct AdvisoryStatusReport {
     pub repology_vulnerable: Vec<RepologyVulnerableUnit>,
 }
 
+/// Freshness and finding-count summary for `security/advisories/snapshot.json`.
 #[derive(Clone, Debug, Serialize)]
 pub struct SnapshotStatusSummary {
     pub generated_on: String,
@@ -203,6 +225,7 @@ pub struct SnapshotStatusSummary {
     pub native_findings_count: usize,
 }
 
+/// Version-alignment and patch-verification summary for tracked native components.
 #[derive(Clone, Debug, Serialize)]
 pub struct NativeInventorySummary {
     pub tracked_components: usize,
@@ -213,6 +236,7 @@ pub struct NativeInventorySummary {
     pub components: Vec<ComponentStatus>,
 }
 
+/// Integrity status of one tracked native component in the repository.
 #[derive(Clone, Debug, Serialize)]
 pub struct ComponentStatus {
     pub name: String,
@@ -224,6 +248,7 @@ pub struct ComponentStatus {
     pub issues: Vec<String>,
 }
 
+/// Lifecycle breakdown of all checked-in advisory exceptions.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExceptionsSummary {
     pub total: usize,
@@ -234,15 +259,21 @@ pub struct ExceptionsSummary {
     pub entries: Vec<ExceptionStatusEntry>,
 }
 
+/// Lifecycle classification of a single advisory exception entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExceptionLifecycle {
+    /// Active and more than 14 days before expiry.
     Active,
+    /// Active and expiring within 14 days.
     ExpiringSoon,
+    /// Past its `expires_on` date.
     Expired,
+    /// Exceeds [`MAX_EXCEPTION_DAYS`].
     Oversized,
 }
 
+/// Evaluated status of a single advisory exception.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExceptionStatusEntry {
     pub id: String,
@@ -253,6 +284,7 @@ pub struct ExceptionStatusEntry {
     pub status: ExceptionLifecycle,
 }
 
+/// Maintenance unit flagged as vulnerable by cached Repology discovery data.
 #[derive(Clone, Debug, Serialize)]
 pub struct RepologyVulnerableUnit {
     pub unit_id: String,
@@ -263,6 +295,7 @@ pub struct RepologyVulnerableUnit {
     pub candidate_versions: Vec<String>,
 }
 
+/// Complete report emitted by `aos maintain advisory check`.
 #[derive(Clone, Debug, Serialize)]
 pub struct AdvisoryCheckReport {
     pub today: String,
@@ -272,6 +305,7 @@ pub struct AdvisoryCheckReport {
     pub failures: Vec<CheckFailure>,
 }
 
+/// Result of one individual advisory policy check.
 #[derive(Clone, Debug, Serialize)]
 pub struct CheckItemResult {
     pub name: String,
@@ -279,6 +313,7 @@ pub struct CheckItemResult {
     pub summary: String,
 }
 
+/// Structured failure and remediation hint reported by `advisory check`.
 #[derive(Clone, Debug, Serialize)]
 pub struct CheckFailure {
     pub code: String,
@@ -286,7 +321,12 @@ pub struct CheckFailure {
     pub remediation: String,
 }
 
-
+/// Evaluates repository advisory status from snapshot, exceptions, and native inventory.
+///
+/// # Errors
+///
+/// Returns an error if the snapshot, exceptions, or native inventory files
+/// cannot be loaded or contain malformed dates.
 pub fn evaluate_status(
     repo: &Path,
     today: CalendarDate,

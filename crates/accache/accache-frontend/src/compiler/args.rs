@@ -14,6 +14,8 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+//! Declarative compiler argument table definitions and binary-search tokenizer.
+
 use std::cmp::Ordering;
 use std::error::Error;
 use std::ffi::OsString;
@@ -23,14 +25,21 @@ use std::path::{Path, PathBuf};
 use std::result::Result as StdResult;
 use std::str;
 
+/// Result type returned by compiler argument parsers.
 pub type ArgParseResult<T> = StdResult<T, ArgParseError>;
+/// Result type returned when converting a parsed argument to a UTF-8 string.
 pub type ArgToStringResult = StdResult<String, ArgToStringError>;
+/// Callback transforming host paths during argument stringification.
 pub type PathTransformerFn<'a> = &'a mut dyn FnMut(&Path) -> Option<String>;
 
+/// Error returned when a compiler argument cannot be parsed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ArgParseError {
+    /// A flag requiring a value appeared at the end of the argument list.
     UnexpectedEndOfArgs,
+    /// An argument requiring UTF-8 contained non-UTF-8 bytes.
     InvalidUnicode(OsString),
+    /// A flag-specific parser rejected the value.
     Other(&'static str),
 }
 
@@ -51,9 +60,12 @@ impl Error for ArgParseError {
     }
 }
 
+/// Error returned when converting a parsed argument back to a UTF-8 string.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ArgToStringError {
+    /// The caller-provided path transformer rejected a path argument.
     FailedPathTransform(PathBuf),
+    /// The argument contained non-UTF-8 bytes.
     InvalidUnicode(OsString),
 }
 
@@ -77,6 +89,7 @@ impl Error for ArgToStringError {
     }
 }
 
+/// Optional ASCII byte separating a flag name from its concatenated value (for example `b'='`).
 pub type Delimiter = Option<u8>;
 
 /// Representation of a parsed argument
@@ -111,8 +124,11 @@ pub enum ArgDisposition {
     Concatenated(Delimiter),
 }
 
+/// Target disposition for [`Argument::normalize`].
 pub enum NormalizedDisposition {
+    /// Emit flag and value as two separate argv elements.
     Separated,
+    /// Emit flag and value concatenated in one argv element.
     Concatenated,
 }
 
@@ -134,6 +150,7 @@ impl<T: ArgumentValue> Argument<T> {
         }
     }
 
+    /// Returns the flag token or raw argument as an [`OsString`].
     pub fn to_os_string(&self) -> OsString {
         match *self {
             Argument::Raw(ref s) | Argument::UnknownFlag(ref s) => s.clone(),
@@ -141,6 +158,7 @@ impl<T: ArgumentValue> Argument<T> {
         }
     }
 
+    /// Returns the matched static flag name, or `None` for raw/unknown arguments.
     pub fn flag_str(&self) -> Option<&'static str> {
         match *self {
             Argument::Flag(s, _) | Argument::WithValue(s, _, _) => Some(s),
@@ -148,6 +166,7 @@ impl<T: ArgumentValue> Argument<T> {
         }
     }
 
+    /// Returns the parsed payload associated with a known flag or option argument.
     pub fn get_data(&self) -> Option<&T> {
         match *self {
             Argument::Flag(_, ref d) => Some(d),
@@ -178,6 +197,7 @@ impl<T: ArgumentValue> Argument<T> {
     }
 }
 
+/// Iterator yielding the argv [`OsString`] elements represented by an [`Argument`].
 pub struct Iter<'a, T> {
     arg: &'a Argument<T>,
     emitted: usize,
@@ -226,6 +246,7 @@ impl<T: ArgumentValue> Iterator for Iter<'_, T> {
     }
 }
 
+/// Iterator yielding UTF-8 stringified argv elements with path transformation applied.
 #[cfg(feature = "dist-client")]
 pub struct IterStrings<'a, T, F> {
     arg: &'a Argument<T>,
@@ -331,17 +352,31 @@ macro_rules! ArgData {
     };
 }
 
-// The value associated with a parsed argument
+/// Marker trait for typed values attached to parsed compiler arguments.
 pub trait ArgumentValue: IntoArg + Clone + Debug {}
 
 impl<T: IntoArg + Clone + Debug> ArgumentValue for T {}
 
+/// Converts a raw [`OsString`] argument value into a typed payload.
 pub trait FromArg: Sized {
+    /// Parses `arg` into `Self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ArgParseError`] if `arg` cannot be converted into `Self`.
     fn process(arg: OsString) -> ArgParseResult<Self>;
 }
 
+/// Converts a parsed argument value back into argv representation.
 pub trait IntoArg: Sized {
+    /// Converts `self` back into a raw [`OsString`] argv element.
     fn into_arg_os_string(self) -> OsString;
+
+    /// Converts `self` into a UTF-8 string, transforming paths via `transformer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ArgToStringError`] if UTF-8 decoding or path transformation fails.
     fn into_arg_string(self, transformer: PathTransformerFn<'_>) -> ArgToStringResult;
 }
 
@@ -394,12 +429,17 @@ impl IntoArg for () {
     }
 }
 
+/// Splits a UTF-8 [`OsString`] argument on the first occurrence of `split`.
+///
+/// # Errors
+///
+/// Returns [`ArgParseError::InvalidUnicode`] if `val` is not valid UTF-8.
 pub fn split_os_string_arg(val: OsString, split: &str) -> ArgParseResult<(String, Option<String>)> {
     let val = val.into_string().map_err(ArgParseError::InvalidUnicode)?;
-    let mut split_it = val.splitn(2, split);
-    let s1 = split_it.next().expect("splitn with no values");
-    let maybe_s2 = split_it.next();
-    Ok((s1.to_owned(), maybe_s2.map(|s| s.to_owned())))
+    match val.split_once(split) {
+        Some((s1, s2)) => Ok((s1.to_owned(), Some(s2.to_owned()))),
+        None => Ok((val, None)),
+    }
 }
 
 /// The description of how an argument may be parsed
@@ -617,6 +657,7 @@ where
         }
     }
 
+    /// Enables POSIX `--` end-of-options handling so subsequent tokens parse as raw arguments.
     pub fn with_double_dashes(mut self) -> Self {
         self.seen_double_dashes = Some(false);
         self

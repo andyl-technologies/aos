@@ -65,9 +65,8 @@ pub async fn list(
         names.sort();
 
         for name in names {
-            let meta = match reg.get(name) {
-                Some(m) => m,
-                None => continue,
+            let Some(meta) = reg.get(name) else {
+                continue;
             };
 
             let installed = installed_by_source_map
@@ -83,8 +82,7 @@ pub async fn list(
             // Determine held status.
             let is_held = installed
                 .and_then(|m| m.apm.as_ref())
-                .map(|a| a.held)
-                .unwrap_or(false);
+                .is_some_and(|a| a.held);
 
             // Determine upgradable: installed but registry has different store path hash.
             let is_upgradable = installed.map_or_else(
@@ -317,9 +315,7 @@ pub async fn orphans(config: &ApmConfig, printer: &Printer) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
 /// Load all enabled registries from the config.
 pub(super) fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
@@ -490,7 +486,5 @@ pub(super) fn build_status_string(
     parts.join(",")
 }
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 

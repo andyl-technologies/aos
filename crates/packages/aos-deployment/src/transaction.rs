@@ -1061,3 +1061,365 @@ fn verify_journal_pair(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use aos_activation::activation::CompletedTransaction;
+    use aos_deployment_format::model::Artifact;
+    use aos_module_format::graph::Effect;
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct MockStore {
+        retained: Rc<RefCell<Vec<String>>>,
+        released: Rc<RefCell<Vec<String>>>,
+        fail_release: Rc<RefCell<bool>>,
+    }
+
+    impl HandlerArtifacts for MockStore {
+        fn retain(&mut self, _effect: &Effect) -> Result<()> {
+            Ok(())
+        }
+
+        fn release(&mut self, _effect: &Effect) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl DeploymentStore for MockStore {
+        fn retain_generation(&mut self, generation: &str, _deployment: &Deployment) -> Result<()> {
+            self.retained.borrow_mut().push(generation.to_owned());
+            Ok(())
+        }
+
+        fn release_generation(&mut self, generation: &str, _deployment: &Deployment) -> Result<()> {
+            if *self.fail_release.borrow() {
+                anyhow::bail!("injected release failure");
+            }
+            self.released.borrow_mut().push(generation.to_owned());
+            Ok(())
+        }
+    }
+
+    fn empty_deployment(scope: &[&str], tag: &str) -> Result<Deployment> {
+        let store_path = format!("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-{tag}");
+        let artifact = Artifact {
+            name: tag.to_owned(),
+            version: "1.0.0".to_owned(),
+            path: store_path.clone(),
+            outputs: [("out".to_owned(), store_path.clone())].into(),
+            main_program: None,
+        };
+        let resolved = ResolvedPackages {
+            system: "x86_64-linux".to_owned(),
+            artifacts: vec![artifact.clone()],
+            modules: vec![],
+        };
+        let document = json!({
+            "schema": "aos.package.transaction",
+            "scope": scope,
+            "system": "x86_64-linux",
+            "artifacts": [artifact],
+            "packages": [],
+            "inputs": [store_path],
+            "retire": [],
+            "graph": { "schema": "aos.activation.graph", "nodes": {}, "order": [] }
+        });
+        Deployment::decode(&serde_json::to_vec(&document)?, &resolved)
+    }
+
+    fn prepared_event(sequence: u64, deployment: &Deployment, policy: ExecutionPolicy) -> Result<Event> {
+        Ok(Event::Prepared {
+            sequence,
+            document: serde_json::from_slice(&deployment.canonical_bytes()?)?,
+            packages: deployment.resolved(),
+            policy,
+        })
+    }
+
+    #[test]
+    fn replay_enforces_state_machine_invariants() -> Result<()> {
+        let first = empty_deployment(&["profile", "test"], "gen1")?;
+        let second = empty_deployment(&["profile", "test"], "gen2")?;
+        let other_scope = empty_deployment(&["profile", "other"], "gen3")?;
+        let mut state = GenerationState::default();
+
+        // Commit before prepare is rejected.
+        assert!(
+            state
+                .replay(&Event::Committed {
+                    sequence: 1,
+                    outputs: BTreeMap::new(),
+                    deferred: BTreeSet::new(),
+                })
+                .is_err()
+        );
+
+        // Wrong initial sequence is rejected.
+        assert!(
+            state
+                .replay(&prepared_event(2, &first, ExecutionPolicy::Complete)?)
+                .is_err()
+        );
+
+        // Prepare and commit generation 1.
+        state.replay(&prepared_event(1, &first, ExecutionPolicy::Complete)?)?;
+        assert!(state.next_sequence().is_err());
+
+        // Duplicate prepare while pending or wrong commit sequence are rejected.
+        assert!(
+            state
+                .replay(&prepared_event(2, &second, ExecutionPolicy::Complete)?)
+                .is_err()
+        );
+        assert!(
+            state
+                .replay(&Event::Committed {
+                    sequence: 2,
+                    outputs: BTreeMap::new(),
+                    deferred: BTreeSet::new(),
+                })
+                .is_err()
+        );
+
+        state.replay(&Event::Committed {
+            sequence: 1,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        })?;
+        assert_eq!(state.current().map(|g| g.sequence), Some(1));
+
+        // Scope change on next generation is rejected.
+        assert!(
+            state
+                .replay(&prepared_event(2, &other_scope, ExecutionPolicy::Complete)?)
+                .is_err()
+        );
+
+        // Reconciliation attempt and completion checks.
+        let content1 = first.id()?;
+        assert!(
+            state
+                .replay(&Event::ReconciliationPrepared {
+                    sequence: 1,
+                    attempt: 2,
+                    content: content1.clone(),
+                    policy: ExecutionPolicy::Complete,
+                })
+                .is_err()
+        );
+        assert!(
+            state
+                .replay(&Event::ReconciliationPrepared {
+                    sequence: 1,
+                    attempt: 1,
+                    content: "wrong-content".to_owned(),
+                    policy: ExecutionPolicy::Complete,
+                })
+                .is_err()
+        );
+        state.replay(&Event::ReconciliationPrepared {
+            sequence: 1,
+            attempt: 1,
+            content: content1,
+            policy: ExecutionPolicy::Complete,
+        })?;
+        assert!(
+            state
+                .replay(&Event::Reconciled {
+                    sequence: 1,
+                    attempt: 2,
+                    outputs: BTreeMap::new(),
+                    deferred: BTreeSet::new(),
+                })
+                .is_err()
+        );
+        state.replay(&Event::Reconciled {
+            sequence: 1,
+            attempt: 1,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        })?;
+
+        // Cannot prune current generation 1 or unknown generation 99.
+        assert!(state.replay(&Event::Pruning { sequence: 1 }).is_err());
+        assert!(state.replay(&Event::Pruning { sequence: 99 }).is_err());
+
+        // Prepare and commit generation 2, then prune generation 1.
+        state.replay(&prepared_event(2, &second, ExecutionPolicy::Complete)?)?;
+        state.replay(&Event::Committed {
+            sequence: 2,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        })?;
+        state.replay(&Event::Pruning { sequence: 1 })?;
+        assert!(state.replay(&Event::Pruned { sequence: 2 }).is_err());
+        state.replay(&Event::Pruned { sequence: 1 })?;
+        assert!(!state.generations.contains_key(&1));
+        assert!(state.generations.contains_key(&2));
+        Ok(())
+    }
+
+    #[test]
+    fn check_receipt_rejects_mismatched_outputs_and_deferred_sets() -> Result<()> {
+        let deployment = empty_deployment(&["profile", "receipt"], "pkg")?;
+        check_receipt(
+            &deployment,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            ExecutionPolicy::Complete,
+        )?;
+
+        let mut extra_outputs = BTreeMap::new();
+        extra_outputs.insert("phantom".to_owned(), json!({}));
+        assert!(
+            check_receipt(
+                &deployment,
+                &extra_outputs,
+                &BTreeSet::new(),
+                ExecutionPolicy::Complete,
+            )
+            .is_err()
+        );
+
+        let mut extra_deferred = BTreeSet::new();
+        extra_deferred.insert("phantom".to_owned());
+        assert!(
+            check_receipt(
+                &deployment,
+                &BTreeMap::new(),
+                &extra_deferred,
+                ExecutionPolicy::Complete,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_journal_pair_detects_cross_journal_divergence() -> Result<()> {
+        let deployment = empty_deployment(&["profile", "pair"], "pkg")?;
+        let mut state = GenerationState::default();
+
+        // Both empty is valid.
+        verify_journal_pair(&state, None, None)?;
+
+        // Active activation transaction with no pending generation is rejected.
+        assert!(
+            verify_journal_pair(
+                &state,
+                Some((
+                    "package-1-missing",
+                    deployment.graph().document(),
+                    ExecutionPolicy::Complete,
+                )),
+                None,
+            )
+            .is_err()
+        );
+
+        // Committed generation without an activation receipt is rejected.
+        state.replay(&prepared_event(1, &deployment, ExecutionPolicy::Complete)?)?;
+        state.replay(&Event::Committed {
+            sequence: 1,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        })?;
+        assert!(verify_journal_pair(&state, None, None).is_err());
+
+        let expected_tx = package_identity(1, &deployment.id()?);
+        let expected_fingerprint =
+            ExecutionPolicy::Complete.content_fingerprint(deployment.graph(), deployment.retire())?;
+        let valid_receipt = CompletedTransaction {
+            transaction: expected_tx,
+            content: expected_fingerprint,
+            policy: ExecutionPolicy::Complete,
+            outputs: BTreeMap::new(),
+            deferred: BTreeSet::new(),
+        };
+        verify_journal_pair(&state, None, Some(&valid_receipt))?;
+
+        // Wrong transaction id is rejected.
+        let mut wrong_tx = valid_receipt.clone();
+        wrong_tx.transaction = "package-1-other".to_owned();
+        assert!(verify_journal_pair(&state, None, Some(&wrong_tx)).is_err());
+
+        // Wrong content fingerprint is rejected.
+        let mut wrong_content = valid_receipt.clone();
+        wrong_content.content = "0".repeat(64);
+        assert!(verify_journal_pair(&state, None, Some(&wrong_content)).is_err());
+
+        // Policy mismatch is rejected.
+        let mut wrong_policy = valid_receipt;
+        wrong_policy.policy = ExecutionPolicy::Installation;
+        assert!(verify_journal_pair(&state, None, Some(&wrong_policy)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_prune_crash_recovery_and_restore_retention() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let limits = journal_limits();
+        let cancel = CancellationToken::default();
+        let first = empty_deployment(&["profile", "crash"], "v1")?;
+        let second = empty_deployment(&["profile", "crash"], "v2")?;
+
+        let store = MockStore::default();
+        let mut tx = Transactions::open(dir.path(), store.clone(), limits)?;
+
+        // Reconcile before any commit fails cleanly.
+        assert!(tx.reconcile_current(&cancel).is_err());
+
+        // Apply generation 1, then reconcile it without bumping generation sequence.
+        let gen1 = tx.apply(&first, &cancel)?;
+        assert_eq!(gen1.sequence, 1);
+        let reconciled = tx.reconcile_current(&cancel)?;
+        assert_eq!(reconciled.sequence, 1);
+        assert_eq!(reconciled.content, gen1.content);
+
+        // Apply generation 2 and verify current generation cannot be pruned.
+        let gen2 = tx.apply(&second, &cancel)?;
+        assert_eq!(gen2.sequence, 2);
+        assert!(tx.prune(2).is_err());
+        assert!(tx.prune(99).is_err());
+
+        // Inject a failure during release_generation to simulate crash mid-prune.
+        *store.fail_release.borrow_mut() = true;
+        assert!(tx.prune(1).is_err());
+        drop(tx);
+
+        // Read-only inspect sees pending pruning work.
+        let snapshot = inspect(dir.path(), limits)?;
+        assert!(snapshot.has_pending_work());
+        assert_eq!(snapshot.generations().len(), 2);
+        drop(snapshot);
+
+        // Reopen with a fresh store: restore_retention skips the pruning generation
+        // (seq 1) and retains only live generation 2.
+        let recovered_store = MockStore::default();
+        let mut reopened = Transactions::open(dir.path(), recovered_store.clone(), limits)?;
+        reopened.restore_retention()?;
+        let expected_gen2_id = package_identity(2, &gen2.content);
+        assert_eq!(*recovered_store.retained.borrow(), vec![expected_gen2_id]);
+
+        // Completing recovery finishes pruning generation 1 durably.
+        assert!(reopened.resume(&cancel)?.is_none());
+        assert_eq!(
+            *recovered_store.released.borrow(),
+            vec![package_identity(1, &gen1.content)]
+        );
+        assert!(!reopened.generations().contains_key(&1));
+        assert!(reopened.generations().contains_key(&2));
+        drop(reopened);
+
+        let clean = inspect(dir.path(), limits)?;
+        assert!(!clean.has_pending_work());
+        assert_eq!(clean.generations().len(), 1);
+        Ok(())
+    }
+}

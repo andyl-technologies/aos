@@ -403,10 +403,10 @@ impl NixRunner {
                 if dir.join("default.nix").is_file() {
                     return Ok(dir.to_path_buf());
                 }
-                match dir.parent() {
-                    Some(parent) => dir = parent,
-                    None => break,
-                }
+                let Some(parent) = dir.parent() else {
+                    break;
+                };
+                dir = parent;
             }
         }
 

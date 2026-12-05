@@ -8,7 +8,7 @@
 //! unintended requirement.
 //!
 //! - [`aos_release_coordinator::readback`] checks public object identity.
-//! - [`aos_release_coordinator::projection`] prepares the machine surface layout.
+//! - [`aos_release_coordinator::surface_layout`] prepares the machine surface layout.
 //! - `hub` implements the client over the Hub publication RPCs.
 //! - `static_` implements it over `aos_nix_cache` static-origin backends, with
 //!   locally signed receipts and compare-and-swap channel generations.

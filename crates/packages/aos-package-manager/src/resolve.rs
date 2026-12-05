@@ -26,9 +26,7 @@ use super::registry::{RegistrySet, store_path_hash};
 use crate::error::PackageError;
 use aos_registry_format::consumer::PackageMeta;
 
-// ---------------------------------------------------------------------------
 // Resolved closure
-// ---------------------------------------------------------------------------
 
 /// A resolved package with its full transitive closure.
 #[derive(Debug)]
@@ -44,9 +42,7 @@ pub struct ResolvedClosure {
     pub total_nar_size: u64,
 }
 
-// ---------------------------------------------------------------------------
 // Single-package resolution
-// ---------------------------------------------------------------------------
 
 /// Resolve a single package and its full closure from a registry.
 ///
@@ -67,7 +63,7 @@ pub fn resolve_closure(
     name: &str,
     registry_filter: Option<&str>,
 ) -> Result<ResolvedClosure> {
-    // Step 1: find the root package.
+    // Find the root package.
     let (registry_name, root) = if let Some(filter) = registry_filter {
         let reg = registries
             .get_registry(filter)
@@ -86,12 +82,11 @@ pub fn resolve_closure(
         (reg.config.name.clone(), meta.clone())
     };
 
-    // Step 2: walk the store/ graph when the registry publishes one;
+    // Walk the store/ graph when the registry publishes one;
     // otherwise fall back to references BFS for legacy registries.
     let has_graph = registries
         .store_map_in(&registry_name)
-        .map(|m| m.is_present())
-        .unwrap_or(false);
+        .is_some_and(|m| m.is_present());
     if has_graph {
         resolve_via_store(registries, &registry_name, root)
     } else {
@@ -218,9 +213,7 @@ fn visit_dependencies_first(
     closure.push(current);
 }
 
-// ---------------------------------------------------------------------------
 // Multi-package resolution
-// ---------------------------------------------------------------------------
 
 /// Resolve multiple package roots.
 ///
@@ -250,9 +243,7 @@ pub fn resolve_multiple(
     Ok(closures)
 }
 
-// ---------------------------------------------------------------------------
 // Deduplication helper
-// ---------------------------------------------------------------------------
 
 /// Collect all unique `PackageMeta`s from multiple closures.
 ///
@@ -273,10 +264,6 @@ pub fn collect_unique_metas(closures: &[ResolvedClosure]) -> Vec<&PackageMeta> {
 
     result
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -461,9 +448,7 @@ mod tests {
         assert!(resolved.total_nar_size > 0);
     }
 
-    // -----------------------------------------------------------------------
     // store/-graph-based resolution
-    // -----------------------------------------------------------------------
 
     // 11. When a store/ graph is present, resolution walks its edges.
     #[test]

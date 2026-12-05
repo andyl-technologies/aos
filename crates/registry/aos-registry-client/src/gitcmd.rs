@@ -21,7 +21,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 /// Environment overrides hiding the host's git configuration.
 const HERMETIC_ENV: [(&str, &str); 2] = [
@@ -29,7 +29,7 @@ const HERMETIC_ENV: [(&str, &str); 2] = [
     ("GIT_CONFIG_SYSTEM", "/dev/null"),
 ];
 
-static SSH_KEYGEN: OnceLock<Option<PathBuf>> = OnceLock::new();
+static SSH_KEYGEN: LazyLock<Option<PathBuf>> = LazyLock::new(find_working_ssh_keygen);
 
 /// Build a git command for local object and ref operations.
 ///
@@ -121,7 +121,7 @@ pub fn ssh_keygen() -> std::process::Command {
 /// Returns the cached path to a working `ssh-keygen` binary capable of
 /// `ssh-keygen -Y sign`, if one was found in the environment.
 pub fn ssh_keygen_path() -> Option<&'static Path> {
-    SSH_KEYGEN.get_or_init(find_working_ssh_keygen).as_deref()
+    SSH_KEYGEN.as_deref()
 }
 
 fn find_working_ssh_keygen() -> Option<PathBuf> {

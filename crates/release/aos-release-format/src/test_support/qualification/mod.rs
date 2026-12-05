@@ -199,6 +199,11 @@ pub fn native_adapter_matrix_spec() -> Result<NativeAdapterMatrixSpec> {
     serde_json::from_value(value).context("decoding synthetic native adapter matrix spec")
 }
 
+/// Builds synthetic `aos.image.metadata/v2` JSON with minimal capabilities for tests.
+///
+/// # Errors
+///
+/// Returns an error if the synthetic metadata cannot be constructed.
 pub fn metadata() -> Result<Value> {
     let capabilities = ImageCapabilities {
         configuration: Vec::new(),
@@ -225,6 +230,11 @@ pub fn metadata() -> Result<Value> {
     )
 }
 
+/// Builds synthetic image capability evidence when `case` targets an image.
+///
+/// # Errors
+///
+/// Returns an error if synthetic metadata construction fails.
 pub fn capabilities(case: &ReleaseTest) -> Result<Option<CapabilityEvidence>> {
     if !case
         .target
@@ -244,6 +254,11 @@ pub fn capabilities(case: &ReleaseTest) -> Result<Option<CapabilityEvidence>> {
         .transpose()
 }
 
+/// Builds a synthetic [`EnvironmentInventory`] matching the test case target scope.
+///
+/// # Errors
+///
+/// Returns an error if capability metadata decoding or digesting fails.
 pub fn environment(case: &ReleaseTest) -> Result<Option<EnvironmentInventory>> {
     let Some(scope) = case.target.as_ref().map(|target| &target.environment) else {
         return Ok(None);
@@ -326,6 +341,7 @@ pub fn environment(case: &ReleaseTest) -> Result<Option<EnvironmentInventory>> {
     }))
 }
 
+/// Returns baseline synthetic measurement counters satisfying contract floors.
 pub fn measurements() -> BTreeMap<String, u64> {
     [
         ("reboot_cycles", 10),
@@ -340,6 +356,11 @@ pub fn measurements() -> BTreeMap<String, u64> {
     .collect()
 }
 
+/// Builds a synthetic [`CompatibilityAssessment`] bound to the target environment profile.
+///
+/// # Errors
+///
+/// Returns an error if canonical digest computation for the environment profile fails.
 pub fn assessment(case: &ReleaseTest) -> Result<Option<CompatibilityAssessment>> {
     case.target
         .as_ref()

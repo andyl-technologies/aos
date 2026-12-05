@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// Evaluates all repository advisory checks against `repo` for the given date.
 pub fn evaluate_check(repo: &Path, today: CalendarDate, offline: bool) -> AdvisoryCheckReport {
     let mut checks = Vec::new();
     let mut failures = Vec::new();

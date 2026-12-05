@@ -13,7 +13,7 @@ use aos_registry_client::provenance::{
 use serde_json::Value;
 use std::path::Path;
 
-pub(in crate::registry_ops) fn validate_package_provenance_transparency_statement(
+pub(in crate::registry_ops) fn validate_transparency_statement(
     entry: &PackageProvenanceTransparencyLogEntry,
     statement: &Value,
     registry_name: &str,

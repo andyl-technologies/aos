@@ -56,11 +56,11 @@ fn resolve_system_config_dir(value: Option<&str>) -> PathBuf {
 /// The value is resolved once per process and cached; later environment
 /// changes have no effect.
 fn apm_system_config_dir() -> &'static Path {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
+    static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
         let value = std::env::var("APM_SYSTEM_CONFIG_DIR").ok();
         resolve_system_config_dir(value.as_deref())
-    })
+    });
+    &DIR
 }
 
 /// Resolve system-wide APM state from `$AOS_ROOT`.
@@ -82,14 +82,14 @@ fn resolve_apm_state_dir(root: Option<&str>) -> PathBuf {
 
 /// The system-wide APM state directory, honoring `$AOS_TARGET_ROOT` and legacy `$AOS_ROOT`.
 fn apm_state_dir() -> &'static Path {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
+    static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
         let value = std::env::var(AOS_TARGET_ROOT_ENV)
             .ok()
             .filter(|value| !value.is_empty())
             .or_else(|| std::env::var(AOS_ROOT_ENV).ok());
         resolve_apm_state_dir(value.as_deref())
-    })
+    });
+    &DIR
 }
 
 /// Resolve the current user's home directory.

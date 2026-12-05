@@ -14,6 +14,8 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+//! GCC command-line flag tables, `@file` response expansion, and argument parsing.
+
 use super::args::*;
 use super::c::{ArtifactDescriptor, CCompilerKind, ParsedArguments};
 use super::{ColorMode, CompilerArguments, Language, clang};
@@ -684,12 +686,14 @@ fn module_artifact_descriptor(
     }
 }
 
+/// Iterator expanding GCC/Clang `@file` response-file arguments recursively.
 pub struct ExpandIncludeFile<'a> {
     cwd: &'a Path,
     stack: Vec<OsString>,
 }
 
 impl<'a> ExpandIncludeFile<'a> {
+    /// Creates an iterator expanding `@file` entries in `args` relative to `cwd`.
     pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
         ExpandIncludeFile {
             stack: args.iter().rev().map(|a| a.to_owned()).collect(),
@@ -704,10 +708,10 @@ impl Iterator for ExpandIncludeFile<'_> {
     fn next(&mut self) -> Option<OsString> {
         loop {
             let arg = self.stack.pop()?;
-            let file = match arg.split_prefix("@") {
-                Some(arg) => self.cwd.join(arg),
-                None => return Some(arg),
+            let Some(suffix) = arg.split_prefix("@") else {
+                return Some(arg);
             };
+            let file = self.cwd.join(suffix);
 
             // According to gcc [1], @file means:
             //

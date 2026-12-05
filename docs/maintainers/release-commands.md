@@ -1,12 +1,12 @@
 # Release commands
 
-Reference for the `aos maintain release` porcelain and its work directory.
+Reference for the `aos maintain release` workflow commands and their work directory.
 Follow the [release checklist](release-checklist.md) for operator sequence and
 [release step commands](release-step-commands.md) for underlying fail-closed
 operations. Part of the [canonical release coordinator](canonical-releases.md)
 reference.
 
-## Porcelain commands
+## Workflow commands
 
 Run `aos maintain release <subcommand> --help` for full flag syntax. Every
 command accepts `--config PATH`

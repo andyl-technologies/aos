@@ -526,12 +526,182 @@ fn path_text(path: &Path) -> Result<&str> {
 
 #[cfg(test)]
 mod tests {
+    use aos_release_format::platform::Platform;
+
+    use crate::assembly::{
+        EfiFilenamesV1, ImageBudgetsV1, ImageCommandLinesV1, ImageLayoutV1, ImageSignerRolesV1,
+        PartitionGuidsV1, PartitionTypeGuidsV1, SbatPolicyV1, UNSIGNED_IMAGE_ASSEMBLY_V1,
+    };
+
     use super::*;
+
+    fn sample_assembly(
+        sector_size: u64,
+        alignment_sectors: u64,
+        esp_start_sector: u64,
+        esp_size_mib: u64,
+        root_partition_mib: u64,
+        verity_partition_mib: u64,
+    ) -> UnsignedImageAssemblyV1 {
+        UnsignedImageAssemblyV1 {
+            schema_version: UNSIGNED_IMAGE_ASSEMBLY_V1.to_owned(),
+            release_id: "2026.08".to_owned(),
+            version: "2026.08.0".to_owned(),
+            platform: Platform::X86_64Linux,
+            system_variant: "server".to_owned(),
+            kernel_release: "6.12.0".to_owned(),
+            recovery_abi: 1,
+            sbat_generation: 1,
+            sbat: SbatPolicyV1 {
+                component: "aos".to_owned(),
+                vendor: "Andyl".to_owned(),
+                package: "aos".to_owned(),
+                url: "https://aos.andyl.org".to_owned(),
+            },
+            command_lines: ImageCommandLinesV1 {
+                slot_a: "root=/dev/mapper/root".to_owned(),
+                slot_b: "root=/dev/mapper/root".to_owned(),
+                recovery: "aos.recovery=1".to_owned(),
+            },
+            signer_roles: ImageSignerRolesV1 {
+                secure_boot: "sb".to_owned(),
+                module: "mod".to_owned(),
+                pcr: "pcr".to_owned(),
+            },
+            layout: ImageLayoutV1 {
+                sector_size,
+                alignment_sectors,
+                esp_start_sector,
+                esp_size_mib,
+                root_partition_mib,
+                verity_partition_mib,
+                root_filesystem_type: "erofs".to_owned(),
+                root_filesystem_uuid: "00000000-0000-4000-8000-000000000001".to_owned(),
+                root_filesystem_label: "aos-root".to_owned(),
+                erofs_compression_level: 3,
+                verity_uuid: "00000000-0000-4000-8000-000000000002".to_owned(),
+                verity_salt: "01".repeat(32),
+                esp_extra_free_mib: 16,
+                disk_guid: "11111111-1111-4111-8111-111111111111".to_owned(),
+                partition_type_guids: PartitionTypeGuidsV1 {
+                    esp: "C12A7328-F81F-11D2-BA4B-00A0C93EC93B".to_owned(),
+                    root: "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709".to_owned(),
+                    verity: "2C7357ED-EBD2-46D9-AEC1-23D437EC2BF5".to_owned(),
+                },
+                partition_guids: PartitionGuidsV1 {
+                    esp: "22222222-2222-4222-8222-222222222221".to_owned(),
+                    root_a: "22222222-2222-4222-8222-222222222222".to_owned(),
+                    root_a_hash: "22222222-2222-4222-8222-222222222223".to_owned(),
+                    root_b: "22222222-2222-4222-8222-222222222224".to_owned(),
+                    root_b_hash: "22222222-2222-4222-8222-222222222225".to_owned(),
+                },
+                fat_volume_id: "A0512345".to_owned(),
+                efi_filenames: EfiFilenamesV1 {
+                    fallback: "BOOTX64.EFI".to_owned(),
+                    systemd_boot: "systemd-bootx64.efi".to_owned(),
+                    normal_uki: "aos-2026.08.efi".to_owned(),
+                },
+            },
+            budgets: ImageBudgetsV1 {
+                root_mib: 640,
+                initrd_mib: 132,
+                uki_mib: 160,
+                download_mib: 768,
+                converted_download_mib: None,
+                recovery_bundle_mib: None,
+            },
+            initrd_contract: None,
+            files: Vec::new(),
+            tools: Vec::new(),
+        }
+    }
 
     #[test]
     fn alignment_is_checked() {
         assert_eq!(align(2048, 2048).ok(), Some(2048));
         assert_eq!(align(2049, 2048).ok(), Some(4096));
+        assert!(align(2048, 0).is_err());
         assert!(align(u64::MAX, 2048).is_err());
+        assert_eq!(sectors_to_bytes(2048, 512).ok(), Some(1024 * 1024));
+        assert!(sectors_to_bytes(u64::MAX, 512).is_err());
+    }
+
+    #[test]
+    fn derive_computes_aligned_non_overlapping_ab_verity_geometry() -> Result<()> {
+        // 512B sectors => 2048 sectors/MiB; ESP=256 MiB, root=512 MiB, verity=64 MiB.
+        let assembly = sample_assembly(512, 2048, 2048, 256, 512, 64);
+        let layout = FinalDiskLayoutV1::derive(&assembly)?;
+
+        assert_eq!(layout.esp_start, 2048);
+        assert_eq!(layout.esp_sectors, 256 * 2048);
+        assert_eq!(layout.root_a_start, 2048 + 256 * 2048);
+        assert_eq!(layout.root_sectors, 512 * 2048);
+        assert_eq!(layout.root_a_hash_start, layout.root_a_start + 512 * 2048);
+        assert_eq!(layout.hash_sectors, 64 * 2048);
+        assert_eq!(layout.root_b_start, layout.root_a_hash_start + 64 * 2048);
+        assert_eq!(layout.root_b_hash_start, layout.root_b_start + 512 * 2048);
+        assert_eq!(
+            layout.disk_sectors,
+            layout.root_b_hash_start + 64 * 2048 + 2048
+        );
+
+        // Verify unaligned esp_start_sector rounds root_a_start up to alignment_sectors.
+        let unaligned = sample_assembly(512, 2048, 2049, 1, 2, 1);
+        let rounded = FinalDiskLayoutV1::derive(&unaligned)?;
+        assert_eq!(rounded.root_a_start % 2048, 0);
+        assert_eq!(rounded.root_a_start, 6144);
+
+        // Reject invalid sector sizes and overflow.
+        assert!(FinalDiskLayoutV1::derive(&sample_assembly(0, 2048, 2048, 1, 2, 1)).is_err());
+        assert!(FinalDiskLayoutV1::derive(&sample_assembly(500, 2048, 2048, 1, 2, 1)).is_err());
+        assert!(FinalDiskLayoutV1::derive(&sample_assembly(512, 0, 2048, 1, 2, 1)).is_err());
+        assert!(
+            FinalDiskLayoutV1::derive(&sample_assembly(512, 2048, 2048, u64::MAX, 2, 1)).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_partition_and_verify_zero_partition_enforce_bounds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let disk_path = dir.path().join("disk.raw");
+        let mut disk = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&disk_path)?;
+        disk.set_len(16 * 512)?;
+
+        let payload = dir.path().join("root-a.img");
+        fs::write(&payload, vec![0xAB; 1024])?;
+        write_partition(&mut disk, &payload, 2, 4)?;
+
+        // Slot B (sectors 8..12) remains all zeroes.
+        verify_zero_partition(&mut disk, 8, 4)?;
+        // Slot A (sectors 2..6) is non-zero and must fail zero verification.
+        assert!(verify_zero_partition(&mut disk, 2, 4).is_err());
+
+        // Empty or oversized partition payloads are rejected.
+        let empty = dir.path().join("empty.img");
+        fs::write(&empty, b"")?;
+        assert!(write_partition(&mut disk, &empty, 8, 2).is_err());
+
+        let too_large = dir.path().join("too-large.img");
+        fs::write(&too_large, vec![0xCD; 5 * 512])?;
+        assert!(write_partition(&mut disk, &too_large, 8, 4).is_err());
+
+        // sfdisk partition script includes all five canonical partitions.
+        let assembly = sample_assembly(512, 2048, 2048, 16, 32, 4);
+        let layout = FinalDiskLayoutV1::derive(&assembly)?;
+        let table = dir.path().join("table.sfdisk");
+        write_partition_table(&table, &assembly, &layout)?;
+        let rendered = fs::read_to_string(&table)?;
+        assert!(rendered.contains("label: gpt"));
+        assert!(rendered.contains("name=\"ESP\""));
+        assert!(rendered.contains("name=\"root-a\""));
+        assert!(rendered.contains("name=\"root-a-hash\""));
+        assert!(rendered.contains("name=\"root-b\""));
+        assert!(rendered.contains("name=\"root-b-hash\""));
+        Ok(())
     }
 }

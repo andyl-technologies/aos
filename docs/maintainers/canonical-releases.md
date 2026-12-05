@@ -24,7 +24,7 @@ before any build or signing occurs.
   dm-verity, signed recovery, audit, firewalling, and hardened runtime.
   SELinux is explicitly excluded until labeled-root construction and an
   enforcing boot gate exist.
-- **Command layers:** `aos maintain release` porcelain (`new`, `advance`,
+- **Command layers:** `aos maintain release` workflow commands (`new`, `advance`,
   `publish`, `status`, `list`, `explain`, `review`, `sign`, `abort`, `discard`,
   `retire`, `template`, `fitness`) drives `aos maintain release step ...`
   in-process against a [maintainer configuration](release-maintainer-machine.md#maintainer-configuration)
@@ -42,7 +42,7 @@ implementation design.
 
 | Page | Contents |
 | --- | --- |
-| [Release commands](release-commands.md) | `aos maintain release` porcelain, multi-party signing, overrides, and work directory layout |
+| [Release commands](release-commands.md) | `aos maintain release` workflow commands, multi-party signing, overrides, and work directory layout |
 | [Release maintainer machine and configuration](release-maintainer-machine.md) | Coordinator services, release tooling closure, maintainer config, and Hub credentials |
 | [Release step commands](release-step-commands.md) | Every fail-closed `aos maintain release step` operation and recovery rules |
 | [Static release surfaces](release-static-surfaces.md) | Origin schemes, supported surface pairs, surface identity, layout, channels, and receipts without a Hub |

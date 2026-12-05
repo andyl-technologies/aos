@@ -132,7 +132,7 @@ impl WritePrecondition {
 ///
 /// # Examples
 ///
-/// ```
+/// ```rust
 /// let version = aos_transfer::protocol::conditional::content_version(b"");
 /// assert_eq!(
 ///     version,
@@ -148,7 +148,7 @@ pub fn content_version(bytes: &[u8]) -> String {
 ///
 /// # Examples
 ///
-/// ```
+/// ```rust
 /// use aos_transfer::protocol::conditional::lock_file_name;
 ///
 /// assert_eq!(lock_file_name("generation"), ".generation.lock");

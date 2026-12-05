@@ -14,9 +14,16 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+//! OS-string prefix helpers used during compiler argument parsing.
+
 use std::ffi::{OsStr,OsString};
+
+/// Prefix-matching helpers on [`OsStr`] without requiring UTF-8 conversion.
 pub trait OsStrExt {
+    /// Returns whether this OS string starts with the UTF-8 prefix `s`.
     fn starts_with(&self, s: &str) -> bool;
+
+    /// Strips the UTF-8 prefix `s` and returns the remainder as an [`OsString`].
     fn split_prefix(&self, s: &str) -> Option<OsString>;
 }
 

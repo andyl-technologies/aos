@@ -14,6 +14,8 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+//! Clang-specific compiler flags and argument parsing extensions over GCC.
+
 use super::args::*;
 use super::gcc::{self, ArgData::*};
 use std::{ffi::OsString, path::{Path,PathBuf}};

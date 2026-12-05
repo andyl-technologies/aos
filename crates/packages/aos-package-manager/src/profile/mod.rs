@@ -34,9 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use aos_registry_client::types::ProfileScope;
 
-// ---------------------------------------------------------------------------
 // Profile — a system or per-user profile directory
-// ---------------------------------------------------------------------------
 
 /// A profile (system-package or per-user) that manages installed packages.
 ///
@@ -87,9 +85,7 @@ impl Default for ProfileState {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Profile methods
-// ---------------------------------------------------------------------------
 
 impl Profile {
     /// Open or initialize a profile directory.
@@ -368,9 +364,7 @@ impl Profile {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Generation methods
-// ---------------------------------------------------------------------------
 
 impl Generation {
     /// List all `usr/{hash}` roots in this generation.
@@ -398,9 +392,7 @@ impl Generation {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
 
 /// Parse a generation number from a directory name like `gen-3`.
 fn parse_gen_number(name: &str) -> Result<u32> {
@@ -443,10 +435,6 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     aos_fs::write_atomic(path, data, aos_fs::AtomicWriteOptions::new().mode(0o644))
         .with_context(|| format!("atomically writing {}", path.display()))
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

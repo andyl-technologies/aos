@@ -998,7 +998,7 @@ fn root_closure_for_view(
     }
 
     let view_config = state.views.get_view(view);
-    if view_config.map(|v| v.source_mirror).unwrap_or(true) {
+    if view_config.is_none_or(|v| v.source_mirror) {
         let source_ttl = view_config.and_then(|v| v.source_ttl);
         if let Err(e) = state.views.create_source_roots(view, drv_path, source_ttl) {
             tracing::warn!(view = %view, drv = %drv_path, error = %e, "failed to create source roots");

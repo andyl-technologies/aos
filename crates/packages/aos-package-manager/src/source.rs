@@ -36,9 +36,7 @@ use aos_deployment_format::inventory::InstalledPackageRecord;
 use aos_nix::aos_nix_env;
 use aos_registry_format::consumer::PackageMeta;
 
-// ---------------------------------------------------------------------------
 // apm verify <package>
-// ---------------------------------------------------------------------------
 
 /// Verify an installed package's NAR hash against the registry.
 ///
@@ -64,7 +62,7 @@ pub async fn run_verify(config: &ApmConfig, package: &str, printer: &Printer) ->
 
     let installed = all_meta
         .iter()
-        .find(|m| m.apm.as_ref().map(|a| a.name == package).unwrap_or(false))
+        .find(|m| m.apm.as_ref().is_some_and(|a| a.name == package))
         .ok_or_else(|| PackageError::PackageNotFound {
             name: package.to_string(),
         })?;
@@ -94,8 +92,7 @@ pub async fn run_verify(config: &ApmConfig, package: &str, printer: &Printer) ->
     let installed_hash = store_path_hash(&pkg_meta.store_path);
     let source_graph_present = reg_set
         .get_registry(&installed_apm.registry)
-        .map(|reg| reg.store_map().is_present())
-        .unwrap_or(false);
+        .is_some_and(|reg| reg.store_map().is_present());
     let blessed = reg_set
         .get_registry(&installed_apm.registry)
         .map(|reg| reg.store_map().blessed_nars(installed_hash))
@@ -238,9 +235,7 @@ fn resolve_installed_source_metadata(
     })
 }
 
-// ---------------------------------------------------------------------------
 // apm source <package>
-// ---------------------------------------------------------------------------
 
 /// Show or fetch the source derivation for a package.
 ///
@@ -283,7 +278,7 @@ pub async fn run_source(
         let all_meta = meta::list_meta(&profile)?;
         let installed = all_meta
             .iter()
-            .find(|m| m.apm.as_ref().map(|a| a.name == package).unwrap_or(false))
+            .find(|m| m.apm.as_ref().is_some_and(|a| a.name == package))
             .ok_or_else(|| PackageError::PackageNotFound {
                 name: package.to_string(),
             })?;
@@ -581,17 +576,10 @@ fn find_installed_package<'a>(
     installed: &'a [InstalledPackageRecord],
     package: &str,
 ) -> Option<&'a InstalledPackageRecord> {
-    installed.iter().find(|meta| {
-        meta.apm
-            .as_ref()
-            .map(|apm| apm.name == package)
-            .unwrap_or(false)
-    })
+    installed
+        .iter()
+        .find(|meta| meta.apm.as_ref().is_some_and(|apm| apm.name == package))
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -935,7 +923,7 @@ references = []
         let all_meta = meta::list_meta(&profile).unwrap();
         let found = all_meta
             .iter()
-            .find(|m| m.apm.as_ref().map(|a| a.name == "curl").unwrap_or(false));
+            .find(|m| m.apm.as_ref().is_some_and(|a| a.name == "curl"));
         assert!(found.is_some());
         assert!(found.unwrap().store_path.contains("curl"));
     }
@@ -946,12 +934,9 @@ references = []
         let profile = Profile::open_at(tmp.path().to_path_buf(), ProfileScope::User).unwrap();
 
         let all_meta = meta::list_meta(&profile).unwrap();
-        let found = all_meta.iter().find(|m| {
-            m.apm
-                .as_ref()
-                .map(|a| a.name == "nonexistent")
-                .unwrap_or(false)
-        });
+        let found = all_meta
+            .iter()
+            .find(|m| m.apm.as_ref().is_some_and(|a| a.name == "nonexistent"));
         assert!(found.is_none());
     }
 }

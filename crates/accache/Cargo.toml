@@ -3,5 +3,8 @@
 resolver = "3"
 members = ["accache", "accache-frontend"]
 
+[workspace.package]
+edition = "2024"
+
 [profile.release]
 strip = true

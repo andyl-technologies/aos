@@ -7,12 +7,12 @@ use crate::registry_ops::git::{
 use crate::registry_ops::provenance::statement::{
     ensure_safe_git_index_path, ensure_safe_git_jsonl_index_path,
     ensure_safe_package_provenance_statement_path,
-    validate_package_provenance_transparency_statement,
+    validate_transparency_statement,
 };
 use crate::registry_ops::provenance::{
     PACKAGE_PROVENANCE_TRANSPARENCY_LOG, PackageProvenanceTransparencyLogEntry,
     PackageTomlPlatformKey, StagedPackageProvenanceMeta,
-    ensure_package_provenance_transparency_bytes_extend_head,
+    ensure_transparency_bytes_extend_head,
     head_package_provenance_transparency_log, package_provenance_trusted_keys,
     parse_package_provenance_transparency_log,
 };
@@ -42,7 +42,7 @@ pub(in crate::registry_ops) fn git_tree_file_bytes(
     read_tree_or_index_blob(dir, treeish, path)
 }
 
-pub(in crate::registry_ops) fn staged_package_provenance_transparency_validation_needed(
+pub(in crate::registry_ops) fn staged_transparency_validation_needed(
     dir: &Path,
 ) -> Result<bool> {
     let changed = staged_changed_paths(dir)?;
@@ -71,13 +71,13 @@ pub(in crate::registry_ops) fn staged_package_provenance_transparency_validation
     Ok(false)
 }
 
-pub(in crate::registry_ops) fn validate_staged_package_provenance_transparency_log(
+pub(in crate::registry_ops) fn validate_staged_transparency_log(
     dir: &Path,
 ) -> Result<()> {
     let log = git_index_file_bytes(dir, PACKAGE_PROVENANCE_TRANSPARENCY_LOG)?
         .context("staged package provenance transparency log is missing")?;
     if let Some(head_log) = head_package_provenance_transparency_log(dir)? {
-        ensure_package_provenance_transparency_bytes_extend_head(
+        ensure_transparency_bytes_extend_head(
             dir,
             &log,
             &head_log,
@@ -138,7 +138,7 @@ pub(in crate::registry_ops) fn validate_staged_package_provenance_transparency_l
                 entry.body.statement.path
             )
         })?;
-        validate_package_provenance_transparency_statement(
+        validate_transparency_statement(
             entry,
             &statement,
             &registry_name,
@@ -159,7 +159,7 @@ fn validate_staged_package_toml_provenance_entries(
     Ok(())
 }
 
-pub(in crate::registry_ops) fn validate_staged_package_toml_provenance_requirements(
+pub(in crate::registry_ops) fn validate_staged_toml_requirements(
     dir: &Path,
 ) -> Result<()> {
     for path in staged_changed_paths(dir)? {

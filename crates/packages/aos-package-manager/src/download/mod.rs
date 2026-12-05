@@ -105,9 +105,7 @@ impl MetadataBudget {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Request / result types
-// ---------------------------------------------------------------------------
 
 /// A NAR to download. After Option A, this is just the store-path identity
 /// and the cache base URL; everything else (URL on disk, file hash, size,
@@ -192,9 +190,7 @@ pub(crate) fn resolved_downloads_json(resolved: &[ResolvedDownload]) -> Vec<serd
         .collect()
 }
 
-// ---------------------------------------------------------------------------
 // URL helpers
-// ---------------------------------------------------------------------------
 
 /// Join a cache base URL with a path component.
 ///
@@ -285,9 +281,7 @@ fn is_not_found(err: &anyhow::Error) -> bool {
     false
 }
 
-// ---------------------------------------------------------------------------
 // Narinfo fetch
-// ---------------------------------------------------------------------------
 
 
 mod closure;

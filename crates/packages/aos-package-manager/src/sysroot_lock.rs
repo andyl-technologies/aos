@@ -19,9 +19,7 @@ use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::store_path_hash;
 use aos_registry_format::platform::native_platform;
 
-// ---------------------------------------------------------------------------
 // Sysroot-lock violation
-// ---------------------------------------------------------------------------
 
 /// A single sysroot-lock violation: a package name appears in both the
 /// sysroot's closure and the to-be-installed package's closure, but at
@@ -94,9 +92,7 @@ fn build_name_map(
     map
 }
 
-// ---------------------------------------------------------------------------
 // Integration helpers
-// ---------------------------------------------------------------------------
 
 /// Parse the `--ignore-sysroot-lock` flag value.
 ///
@@ -305,17 +301,11 @@ pub fn format_violation_error(
     msg
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // -----------------------------------------------------------------------
     // check_sysroot_lock
-    // -----------------------------------------------------------------------
 
     fn make_lookup() -> HashMap<String, (String, String, String)> {
         let mut m = HashMap::new();
@@ -437,9 +427,7 @@ mod tests {
         assert!(violations.is_empty());
     }
 
-    // -----------------------------------------------------------------------
     // IgnoreSysrootLock
-    // -----------------------------------------------------------------------
 
     #[test]
     fn ignore_parse_none_is_enforce() {
@@ -536,9 +524,7 @@ mod tests {
         assert_eq!(filtered[0].name, "zlib");
     }
 
-    // -----------------------------------------------------------------------
     // format_violation_error
-    // -----------------------------------------------------------------------
 
     #[test]
     fn format_violation_error_message() {

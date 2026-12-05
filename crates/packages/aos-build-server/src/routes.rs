@@ -272,9 +272,8 @@ async fn cache_info_handler(
     if let Err(resp) = validate_view_name(&view) {
         return resp;
     }
-    let view_config = match state.views.get_view(&view) {
-        Some(v) => v,
-        None => return (StatusCode::NOT_FOUND, "unknown view").into_response(),
+    let Some(view_config) = state.views.get_view(&view) else {
+        return (StatusCode::NOT_FOUND, "unknown view").into_response();
     };
 
     if let Err(response) = require_rest_read_access(&auth, &view, view_config.anonymous_read) {
@@ -302,9 +301,8 @@ async fn narinfo_handler(
     if let Err(resp) = validate_view_name(&view) {
         return resp;
     }
-    let view_config = match state.views.get_view(&view) {
-        Some(v) => v,
-        None => return (StatusCode::NOT_FOUND, "unknown view").into_response(),
+    let Some(view_config) = state.views.get_view(&view) else {
+        return (StatusCode::NOT_FOUND, "unknown view").into_response();
     };
 
     if let Err(response) = require_rest_read_access(&auth, &view, view_config.anonymous_read) {
@@ -312,9 +310,8 @@ async fn narinfo_handler(
         return response;
     }
 
-    let hash = match hash_narinfo.strip_suffix(".narinfo") {
-        Some(h) => h,
-        None => return (StatusCode::BAD_REQUEST, "expected .narinfo suffix").into_response(),
+    let Some(hash) = hash_narinfo.strip_suffix(".narinfo") else {
+        return (StatusCode::BAD_REQUEST, "expected .narinfo suffix").into_response();
     };
     let hash = match parse_store_hash(hash) {
         Ok(hash) => hash,
@@ -354,9 +351,8 @@ async fn nar_handler(
     if let Err(resp) = validate_view_name(&view) {
         return resp;
     }
-    let view_config = match state.views.get_view(&view) {
-        Some(v) => v,
-        None => return (StatusCode::NOT_FOUND, "unknown view").into_response(),
+    let Some(view_config) = state.views.get_view(&view) else {
+        return (StatusCode::NOT_FOUND, "unknown view").into_response();
     };
 
     if let Err(response) = require_rest_read_access(&auth, &view, view_config.anonymous_read) {
@@ -376,13 +372,12 @@ async fn nar_handler(
     };
 
     if let Some(range) = headers.get(header::RANGE) {
-        let range = match range
+        let Some(range) = range
             .to_str()
             .ok()
             .and_then(|value| ByteRangeSpec::parse(value).ok())
-        {
-            Some(range) => range,
-            None => return invalid_range_response(None),
+        else {
+            return invalid_range_response(None);
         };
         let permit = match try_nar_materialization_permit(&state.nar_materialization_admission) {
             Ok(permit) => permit,
@@ -678,9 +673,8 @@ async fn upload_path_handler(
     }
 
     if let Some(content_range) = headers.get(header::CONTENT_RANGE) {
-        let content_range = match content_range.to_str() {
-            Ok(value) => value,
-            Err(_) => return upload_session_error(SessionError::MalformedRange),
+        let Ok(content_range) = content_range.to_str() else {
+            return upload_session_error(SessionError::MalformedRange);
         };
         let range = match UploadRange::parse(content_range) {
             Ok(range) => range,

@@ -1,7 +1,7 @@
 [package]
 name = "aos-platform-metadata"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "Platform facts acquisition, configuration authorization, and first-boot network values"
 

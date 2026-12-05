@@ -19,9 +19,7 @@ use ssh_key::{HashAlg, LineEnding, PrivateKey};
 
 use crate::registry::repo;
 
-// ---------------------------------------------------------------------------
 // Key types
-// ---------------------------------------------------------------------------
 
 /// Where a trusted key came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,9 +70,7 @@ const REVOKED_LINE_PREFIX: &str = "# revoked:";
 /// image anchors and configuration cannot silently restore removed trust.
 const BOOTSTRAP_DISABLED_LINE: &str = "# bootstrap disabled";
 
-// ---------------------------------------------------------------------------
 // Key store
-// ---------------------------------------------------------------------------
 
 /// Manages trusted signing keys stored on disk.
 ///
@@ -588,9 +584,7 @@ fn parse_revoked_line(line: &str) -> Option<String> {
     Some(format!("{registry}:{algorithm}:{public_key}"))
 }
 
-// ---------------------------------------------------------------------------
 // Commit signature verification
-// ---------------------------------------------------------------------------
 
 /// Parse a `registry:Ed25519:<base64>` trust line into a validated
 /// [`TrustedEd25519Key`].
@@ -719,9 +713,7 @@ pub fn verify_payload_signature(
     .is_ok())
 }
 
-// ---------------------------------------------------------------------------
 // Downgrade check
-// ---------------------------------------------------------------------------
 
 /// Relationship between two git commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -771,9 +763,7 @@ pub fn check_downgrade(
     Ok(DowngradeStatus::Diverged)
 }
 
-// ---------------------------------------------------------------------------
 // Key parsing / fingerprinting
-// ---------------------------------------------------------------------------
 
 /// Parse a signing key string in `registry:algorithm:base64key` format.
 ///
@@ -823,10 +813,6 @@ pub fn key_fingerprint(public_key: &str) -> String {
     let full_hex = hex::encode(hash);
     full_hex[..8].to_string()
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {

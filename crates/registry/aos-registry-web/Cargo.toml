@@ -1,7 +1,7 @@
 [package]
 name = "aos-registry-web"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "The registry web-surface SPA: a Leptos client-side-rendered WASM app that progressively enhances a registry's static no-JS pages and verifies channel partitions in the browser using the hub's own surface reader"
 

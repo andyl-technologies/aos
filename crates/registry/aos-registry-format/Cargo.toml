@@ -1,7 +1,7 @@
 [package]
 name = "aos-registry-format"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 description = "Pure-Rust, no-IO reader for the AOS registry wire surface: loose git objects, SSHSIG verification, signed tags, and refs — compiles to wasm32 for in-browser verification"
 

@@ -70,7 +70,7 @@ use crate::options::{
     ReleaseComposeSurfaceArgs, ReleaseRecordArgs, ReleaseTimestampCommand,
     ReleaseTimestampPublishArgs, ReleaseTimestampRefreshArgs, ReleaseTufArgs,
 };
-use aos_release_coordinator::{projection as project, readback};
+use aos_release_coordinator::{readback, surface_layout};
 
 /// Exact schema identifier of the recorded surface TUF state.
 const SURFACE_TUF_STATE: &str = "aos.release.surface-tuf-state/v1";
@@ -828,11 +828,12 @@ impl Driver<'_> {
             // timestamp publish` needs: the projected bundle plus metadata.
             let trusted_keys = keys::trusted(config)?;
             let bundle = verify::verified_bundle(&work.bundle(), &trusted_keys)?;
-            let projection = project::plan_projection(&work.bundle(), &bundle.manifest.payload)?;
-            let projected = project::materialize(
+            let layout =
+                surface_layout::plan_surface_layout(&work.bundle(), &bundle.manifest.payload)?;
+            let projected = surface_layout::materialize(
                 &work.bundle(),
                 &bundle.captured.files,
-                &projection,
+                &layout,
                 &bundle.captured.manifest_bytes,
                 None,
             )?;

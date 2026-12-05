@@ -172,12 +172,9 @@ pub(super) fn installed_apm_by_hash(
 
 /// Whether any profile metadata entry names this package.
 pub(super) fn has_installed_package(package: &str, installed: &[InstalledPackageRecord]) -> bool {
-    installed.iter().any(|inst| {
-        inst.apm
-            .as_ref()
-            .map(|apm| apm.name == package)
-            .unwrap_or(false)
-    })
+    installed
+        .iter()
+        .any(|inst| inst.apm.as_ref().is_some_and(|apm| apm.name == package))
 }
 
 /// Comma-joined sorted list of installed versions of `package`, if any.
@@ -529,7 +526,5 @@ pub(super) fn walk_dir(root: &Path, current: &Path, files: &mut Vec<String>) -> 
 }
 
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 

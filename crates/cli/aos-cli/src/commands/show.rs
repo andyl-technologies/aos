@@ -134,7 +134,7 @@ pub fn run(nix: &NixRunner, printer: &Printer, package: &str) -> Result<()> {
                 .unwrap_or("unknown")
                 .to_string()
         } else {
-            format!("{license}")
+            license.to_string()
         };
         printer.kv("License", &license_str);
     }

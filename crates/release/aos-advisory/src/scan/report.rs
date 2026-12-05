@@ -37,6 +37,11 @@ pub(super) fn collect_snapshot_native_findings(
     output
 }
 
+/// Deduplicates raw vulnerability findings and classifies each against active exceptions.
+///
+/// # Errors
+///
+/// Returns an error if any exception entry contains an invalid ISO calendar date.
 pub fn evaluate_findings_with_exceptions(
     raw: Vec<RawVulnerability>,
     exceptions: &[AdvisoryExceptionFile],
@@ -143,6 +148,10 @@ pub fn evaluate_findings_with_exceptions(
 
 /// Renders scan findings into standard OSV report JSON consumable by
 /// `aos maintain advisory generate-disposition --osv-report`.
+///
+/// # Errors
+///
+/// Returns an error if JSON serialization of the rendered OSV report fails.
 pub fn render_osv_report_bytes(findings: &[AdvisoryScanFinding]) -> Result<Vec<u8>> {
     let mut by_pkg = BTreeMap::<(String, String, String), Vec<&AdvisoryScanFinding>>::new();
     for finding in findings {
@@ -286,10 +295,7 @@ pub(super) fn read_optional_token(env_name: &str) -> Result<Option<String>> {
         .filter(|value| !value.is_empty()))
 }
 
-// ---------------------------------------------------------------------------
-// Human table renderer
-// ---------------------------------------------------------------------------
-
+/// Renders an [`AdvisoryScanReport`] as a human-readable summary table.
 pub fn render_scan_human(report: &AdvisoryScanReport, _screen_reader: bool, printer: &Printer) {
     printer.header("AOS Dependency Advisory Scan");
     printer.kv("Date (UTC)", &report.today);

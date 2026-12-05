@@ -300,7 +300,7 @@ pub(in crate::registry_ops) fn append_package_provenance_transparency_log(
     provenance_file_path: &Path,
 ) -> Result<PathBuf> {
     let path = dir.join(PACKAGE_PROVENANCE_TRANSPARENCY_LOG);
-    ensure_package_provenance_transparency_log_extends_head(dir, &path)?;
+    ensure_transparency_log_extends_head(dir, &path)?;
     let (sequence, previous_entry_hash) = read_package_provenance_transparency_log_state(&path)?;
     let root_digest = artifact
         .attestation
@@ -493,7 +493,7 @@ pub(in crate::registry_ops) fn parse_package_provenance_transparency_log(
     Ok((next_sequence, previous_entry_hash, entries))
 }
 
-fn ensure_package_provenance_transparency_log_extends_head(dir: &Path, path: &Path) -> Result<()> {
+fn ensure_transparency_log_extends_head(dir: &Path, path: &Path) -> Result<()> {
     let Some(head_log) = head_package_provenance_transparency_log(dir)? else {
         return Ok(());
     };
@@ -502,7 +502,7 @@ fn ensure_package_provenance_transparency_log_extends_head(dir: &Path, path: &Pa
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
     };
-    ensure_package_provenance_transparency_bytes_extend_head(
+    ensure_transparency_bytes_extend_head(
         dir,
         &current,
         &head_log,
@@ -510,7 +510,7 @@ fn ensure_package_provenance_transparency_log_extends_head(dir: &Path, path: &Pa
     )
 }
 
-pub(in crate::registry_ops) fn ensure_package_provenance_transparency_bytes_extend_head(
+pub(in crate::registry_ops) fn ensure_transparency_bytes_extend_head(
     dir: &Path,
     current: &[u8],
     head_log: &[u8],

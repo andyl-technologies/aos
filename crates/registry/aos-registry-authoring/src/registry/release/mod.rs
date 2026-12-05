@@ -43,18 +43,7 @@ use verify_surface::{
 };
 
 #[cfg(test)]
-use sign::request_signature;
-#[cfg(test)]
-use transaction::{
-    AuthoringLock, is_native_companion, prepare_registry, validate_publication,
-    validate_release_identity_and_entries,
-};
-#[cfg(test)]
-use verify_surface::{
-    collect_files, container_release_parent, digest_roots, is_identifier_byte, is_lower_hex,
-    is_output_name_byte, require_head, require_single_link, require_worktree_changes,
-    set_container_release, sha256_bytes, validate_registry_identity, validate_source,
-};
+use verify_surface::{require_head, require_worktree_changes, set_container_release};
 
 /// Coordinates shared pack generation and publication after role-bound signing.
 pub struct RegistryReleaseLifecycle;

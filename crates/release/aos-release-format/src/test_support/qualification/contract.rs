@@ -13,6 +13,11 @@ use serde_json::{Value, json};
 /// The production contract comes from the Nix module fixed point. This value
 /// deliberately contains only synthetic test identities and the validation
 /// floors required by [`QualificationContract::validate`].
+///
+/// # Errors
+///
+/// Returns an error if the synthetic JSON fixture fails deserialization or
+/// contract validation.
 pub fn contract() -> Result<QualificationContract> {
     let requirements = [
         ("ability-native-adapter-matrix", "staging", "release", true),

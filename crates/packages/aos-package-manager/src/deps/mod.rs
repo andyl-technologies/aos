@@ -32,9 +32,7 @@ use aos_cli_ui::output::{OutputMode, Printer};
 use aos_deployment_format::inventory::InstalledPackageRecord;
 use aos_registry_format::consumer::PackageMeta;
 
-// ---------------------------------------------------------------------------
 // Dependency tree node
-// ---------------------------------------------------------------------------
 
 /// A node in the dependency tree built from store path references.
 struct DepNode {
@@ -66,9 +64,7 @@ struct InstalledPackageRef {
     store_path: String,
 }
 
-// ---------------------------------------------------------------------------
 // Public commands
-// ---------------------------------------------------------------------------
 
 /// `apm depends <package>` -- walk store references and display as a tree.
 ///
@@ -177,9 +173,8 @@ pub async fn rdepends(config: &ApmConfig, package: &str, printer: &Printer) -> R
     let mut dependents: Vec<(String, String)> = Vec::new();
 
     for inst in &installed {
-        let apm = match &inst.apm {
-            Some(a) => a,
-            None => continue,
+        let Some(apm) = &inst.apm else {
+            continue;
         };
 
         // Skip the target package itself.
@@ -411,9 +406,7 @@ pub async fn files(config: &ApmConfig, package: &str, printer: &Printer) -> Resu
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Internal helpers
-// ---------------------------------------------------------------------------
 
 
 mod tree;

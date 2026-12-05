@@ -121,6 +121,12 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Validates that `event` is a legal transition from the current journal state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `event` violates activation ordering, restoration,
+    /// graph membership, or lifecycle invariants.
     pub fn check(&self, event: &Event) -> Result<()> {
         self.check_event(event).map(|_| ())
     }
@@ -399,6 +405,7 @@ impl State {
         Ok(None)
     }
 
+    /// Returns whether `effect` may be removed under the active execution policy.
     pub fn removal_allowed(&self, effect: &Effect) -> bool {
         if self.policy == ExecutionPolicy::Complete {
             return true;
@@ -410,6 +417,11 @@ impl State {
                 .is_ok_and(|id| self.startup_established.contains(&id))
     }
 
+    /// Returns whether effect `id` can reuse its prior installation-phase result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reconstructing the authorized invocation for `id` fails.
     pub fn can_reuse_installation(&self, id: &str) -> Result<bool> {
         if self.policy != ExecutionPolicy::Complete
             || self.completed_policy != ExecutionPolicy::Installation
@@ -436,6 +448,11 @@ impl State {
     }
 
     /// Reconstructs the only application authorized by the active graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no graph is active, `id` is not in the graph,
+    /// deferred input resolution fails, or revision serialization fails.
     pub fn application(&self, id: &str) -> Result<Invocation> {
         let graph = self
             .active
@@ -479,6 +496,12 @@ impl State {
         })
     }
 
+    /// Validates and applies `event` to advance the activation journal state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `event` is invalid for the current state or
+    /// produces an inconsistent transition.
     pub fn apply(&mut self, event: &Event) -> Result<()> {
         let checked_graph = self.check_event(event)?;
         match event {

@@ -492,12 +492,11 @@ impl TransferEngine {
                 Err(err) => {
                     // Check for 401 and attempt token refresh.
                     if !token_refreshed {
-                        let err_msg = format!("{err}");
+                        let err_msg = err.to_string();
                         let is_401 = err
                             .downcast_ref::<reqwest::Error>()
                             .and_then(|e| e.status())
-                            .map(|s| s == reqwest::StatusCode::UNAUTHORIZED)
-                            .unwrap_or(false)
+                            .is_some_and(|s| s == reqwest::StatusCode::UNAUTHORIZED)
                             || err_msg.contains("HTTP 401");
 
                         if is_401 {

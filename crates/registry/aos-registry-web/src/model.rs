@@ -154,7 +154,7 @@ pub struct PackageSnapshot {
 ///
 /// # Examples
 ///
-/// ```
+/// ```rust
 /// use aos_registry_web::model::homepage_href;
 ///
 /// assert_eq!(
