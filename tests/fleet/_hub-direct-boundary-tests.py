@@ -243,6 +243,25 @@ class BoundaryEvidenceRefusals(unittest.TestCase):
         with self.assertRaises(ValueError):
             boundary.provider_boundary_observations(json.dumps(raw), callers)
 
+    def test_aborted_put_with_short_http_bytes_classifies_zero_but_200_refuses(self):
+        callers = {"client": "10.0.0.1", "worker": "10.0.0.2", "native": "10.0.0.3",
+            "provider": "127.0.0.1"}
+        aborted = {"method": "PUT", "operation": "multipart_session", "caller": "10.0.0.1",
+            "path": "/synthetic/payload", "status": "400", "request_http_bytes": "7733922",
+            "request_body_bytes": "8388608", "transfer_encoding": "", "response_http_bytes": "0",
+            "response_body_bytes": "0", "etag": "", "content_md5": "", "elapsed_seconds": "0.343"}
+        receipts = boundary.provider_boundary_observations(json.dumps(aborted), callers)
+        self.assertIsNone(receipts["receipts"][0]["request_body_bytes"])
+        original = {"sessionDigest": "1" * 64, "originalDigest": "2" * 64,
+            "placementDigest": "3" * 64, "publicationId": "4" * 32,
+            "dependencyPhase": "content", "stagePathSha256": receipts["receipts"][0]["pathSha256"],
+            "finalPathSha256": "5" * 64}
+        classified = boundary.classify_direct_provider_object_receipts(receipts, {"originals": [original]})
+        self.assertEqual(classified["unresolvedReceiptIndexes"], [])
+        self.assertEqual(classified["classified"][0]["objectTransferBytes"], 0)
+        with self.assertRaises(ValueError):
+            boundary.provider_boundary_observations(json.dumps({**aborted, "status": "200"}), callers)
+
 
 if __name__ == "__main__":
     unittest.main()

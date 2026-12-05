@@ -68,10 +68,17 @@ def provider_boundary_observations(text, callers):
         )
         if not 100 <= receipt["status"] <= 599:
             raise ValueError("provider receipt has an invalid status")
-        if (receipt["request_body_bytes"] is not None
-                and receipt["request_body_bytes"] > receipt["request_http_bytes"]
-                or receipt["response_body_bytes"] > receipt["response_http_bytes"]):
+        if receipt["response_body_bytes"] > receipt["response_http_bytes"]:
             raise ValueError("provider receipt bodies exceed actual HTTP counts")
+        if (receipt["request_body_bytes"] is not None
+                and receipt["request_body_bytes"] > receipt["request_http_bytes"]):
+            # A client killed mid-upload (e.g. sparse-gap SIGKILL) leaves nginx's
+            # declared Content-Length larger than the received request_length and
+            # logs a 400/408/499 abort; record its partial body size as unknown.
+            if receipt["method"] == "PUT" and receipt["status"] in {400, 408, 499}:
+                receipt["request_body_bytes"] = None
+            else:
+                raise ValueError("provider receipt bodies exceed actual HTTP counts")
         receipts.append(receipt)
     if not receipts:
         raise ValueError("actual provider boundary receipts are absent")
@@ -505,7 +512,10 @@ def classify_direct_provider_object_receipts(boundary, mapping, optional_absent_
                 and request_bytes is not None and request_bytes <= DIRECT_CONTROL_BODY_LIMIT):
             object_bytes = 0
             metadata_bytes = request_bytes + receipt["response_body_bytes"]
-        elif status >= 400 and request_bytes == 0 and receipt["response_body_bytes"] <= DIRECT_CONTROL_BODY_LIMIT:
+        elif (status >= 400
+                and (request_bytes == 0
+                     or (method == "PUT" and status in {400, 408, 499} and request_bytes is None))
+                and receipt["response_body_bytes"] <= DIRECT_CONTROL_BODY_LIMIT):
             object_bytes = 0
             metadata_bytes = receipt["response_body_bytes"]
         if object_bytes is None or metadata_bytes > DIRECT_CONTROL_BODY_LIMIT:
