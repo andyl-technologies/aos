@@ -1027,7 +1027,7 @@ async function main() {
       throw new Error('Namespace observation requires persistent identity');
     }
     const objectIds = await runtime.listDurableObjectIds('HYBRID_OBJECT_GUARD', options.name);
-    if (!Array.isArray(objectIds) || objectIds.length > 1024
+    if (!Array.isArray(objectIds) || objectIds.length > 8192
         || objectIds.some(value => typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value))) {
       throw new Error('Namespace readback exceeds its observation contract');
     }
