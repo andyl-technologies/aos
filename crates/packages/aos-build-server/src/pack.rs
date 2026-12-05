@@ -23,7 +23,7 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-pub use aos_nar::pack::PackEntry;
+pub use aos_nar::pack::PackPath;
 use aos_nix::aos_nix_env;
 
 /// Parses a pack from its wire format into its entries using [`aos_nar::pack::parse_pack`].
@@ -32,7 +32,7 @@ use aos_nix::aos_nix_env;
 ///
 /// Returns a descriptive message if the pack fails integrity, framing, policy,
 /// or memory-reservation checks.
-pub fn parse_pack(data: &[u8], maximum_entries: usize) -> Result<Vec<PackEntry>, String> {
+pub fn parse_pack(data: &[u8], maximum_entries: usize) -> Result<Vec<PackPath>, String> {
     aos_nar::pack::parse_pack(data, maximum_entries).map_err(|error| error.to_string())
 }
 
@@ -42,7 +42,7 @@ pub fn parse_pack(data: &[u8], maximum_entries: usize) -> Result<Vec<PackEntry>,
 ///
 /// Returns a descriptive message if any store hash is not 32 ASCII bytes or the
 /// entry count overflows `u32`.
-pub fn create_pack(entries: &[PackEntry]) -> Result<Vec<u8>, String> {
+pub fn create_pack(entries: &[PackPath]) -> Result<Vec<u8>, String> {
     aos_nar::pack::create_pack(entries).map_err(|error| error.to_string())
 }
 
@@ -142,7 +142,7 @@ pub async fn validate_imported_path(store_path: &str) -> Result<(), String> {
 ///
 /// Returns a reason string if spawning or waiting on `nix-store --import`
 /// fails, the import exits non-zero, or an imported path fails validation.
-pub async fn import_pack(entries: &[PackEntry]) -> Result<Vec<String>, String> {
+pub async fn import_pack(entries: &[PackPath]) -> Result<Vec<String>, String> {
     tracing::info!(count = entries.len(), "importing pack entries");
     let mut paths = Vec::with_capacity(entries.len());
 

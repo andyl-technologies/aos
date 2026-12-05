@@ -8,7 +8,7 @@
 //!
 //! The pipeline runs in three stages:
 //!
-//! 1. **Mirror resolution** ([`resolve_mirror`]): pick the cache base URL
+//! 1. **Mirror resolution** ([`resolve_mirror_chain`]): pick the cache base URLs
 //!    for a registry from its committed `[caches]` stack, falling back to the
 //!    registry URL.
 //! 2. **Narinfo fetch** ([`fetch_narinfos`], [`fetch_narinfo_closure`]):
@@ -214,43 +214,14 @@ pub fn narinfo_url(mirror_url: &str, store_path: &str) -> String {
     join_cache_url(mirror_url, &format!("{store_hash}.narinfo"))
 }
 
-/// Determine the cache base URL for a registry.
-///
-/// First checks the local registry clone under `registries_base` for a
-/// `registry.toml` with a `[caches]` stack (flattened in preference order). Falls back
-/// to the registry URL itself. The returned value is a base — apm appends
-/// `<storeHash>.narinfo` and the narinfo-supplied `URL:` field to it.
-///
-/// `registries_base` is the active scope's registry-storage directory (see
-/// [`ProfileScope::registries_path`]); the registry's own name is joined onto
-/// it to locate the clone. Passing the scope path rather than deriving one
-/// from `$HOME` keeps user- and system-scope lookups consistent.
-///
-/// [`ProfileScope::registries_path`]: aos_registry_client::types::ProfileScope::registries_path
-pub fn resolve_mirror(registries_base: &Path, registry: &RegistryConfig) -> String {
-    let registries_dir = registries_base.join(&registry.name);
-
-    let mirrors = aos_registry_client::registry::mirrors::resolve_mirrors_for_registry(
-        &registries_dir,
-        registry,
-    );
-    if let Some(cache) = mirrors.first() {
-        return cache.url.trim_end_matches('/').to_string();
-    }
-
-    registry.url.trim_end_matches('/').to_string()
-}
-
 /// Determine the full ordered cache base-URL chain for a registry.
 ///
-/// Like [`resolve_mirror`], but returns *every* committed-plus-client cache
-/// base URL in descending priority (trailing slashes trimmed), enabling
-/// miss-fallthrough: the narinfo/NAR fetch tries each in turn and only fails
-/// when all return not-found. The first element matches what [`resolve_mirror`]
-/// returns; the rest become a [`DownloadRequest`]'s
+/// Returns every committed-plus-client cache base URL in descending priority
+/// (trailing slashes trimmed), enabling miss-fallthrough: the narinfo/NAR fetch
+/// tries each in turn and only fails when all return not-found. The remaining
+/// entries become a [`DownloadRequest`]'s
 /// [`fallback_mirrors`](DownloadRequest::fallback_mirrors). When no cache is
-/// committed or configured, falls back to the single registry URL — identical
-/// to [`resolve_mirror`].
+/// committed or configured, falls back to the single registry URL.
 ///
 /// [`fallback_mirrors`]: DownloadRequest::fallback_mirrors
 pub fn resolve_mirror_chain(registries_base: &Path, registry: &RegistryConfig) -> Vec<String> {
@@ -1242,8 +1213,8 @@ mod tests {
         };
         // No local clone exists at this base, so it falls back to the URL.
         assert_eq!(
-            resolve_mirror(Path::new("/nonexistent/registries"), &reg),
-            "https://registry.aos.dev/core"
+            resolve_mirror_chain(Path::new("/nonexistent/registries"), &reg),
+            vec!["https://registry.aos.dev/core"]
         );
     }
 

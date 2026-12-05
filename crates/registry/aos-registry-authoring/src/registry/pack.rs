@@ -191,26 +191,6 @@ pub async fn zstd_compress(path: &Path, dict: Option<&Path>) -> Result<PathBuf> 
     Ok(out)
 }
 
-/// Train a zstd dictionary over a release line's delta packs.
-///
-/// # Errors
-///
-/// Returns an error if `packs` is empty or `zstd --train` fails.
-pub async fn train_dictionary(packs: &[PathBuf], out: &Path) -> Result<PathBuf> {
-    if packs.is_empty() {
-        bail!("cannot train a zstd dictionary without input packs");
-    }
-
-    let mut cmd = Command::new("zstd");
-    cmd.arg("--train");
-    for pack in packs {
-        cmd.arg(pack);
-    }
-    cmd.arg("-o").arg(out);
-    run_status(cmd, "zstd --train").await?;
-    Ok(out.to_path_buf())
-}
-
 /// Append `candidate` to `bases` if it is published and not already present.
 fn push_if_published(
     bases: &mut Vec<semver::Version>,

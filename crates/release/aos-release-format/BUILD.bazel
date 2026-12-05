@@ -36,14 +36,12 @@ rust_library(
         "semver",
         "serde",
         "serde_json",
-        "sha2",
     ]),
 )
 
 rust_test(
     name = "aos_release_format_test",
     crate = ":aos_release_format",
-    deps = ["@aos_crates//:tempfile"],
 )
 
 rust_test(

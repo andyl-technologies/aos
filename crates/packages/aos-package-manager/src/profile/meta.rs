@@ -7,14 +7,11 @@
 //! dependency, the hold flag, and source-derivation provenance.
 //!
 //! The profile-level `meta/` always describes the *current* generation.
-//! Two recovery paths keep rollback exact:
-//!
-//! - [`snapshot_profile_meta_to_generation`] copies the entries for a
-//!   generation's roots into `gen-N/meta/` when the generation is created.
-//! - [`rebuild_meta`] (used by rollback) repopulates the profile `meta/`
-//!   from a generation's roots, preferring the generation snapshot, then
-//!   registry data by hash, then a minimal entry — so packages whose
-//!   registry entries have since been retired still restore correctly.
+//! [`rebuild_meta`] (used by rollback) repopulates the profile `meta/`
+//! from a generation's roots, preferring any generation snapshot in
+//! `gen-N/meta/`, then registry data by hash, then a minimal entry — so
+//! packages whose registry entries have since been retired still restore
+//! correctly.
 //!
 //! All writes are atomic (temp file + rename); unparseable entries are
 //! skipped with a warning rather than failing whole-profile listings.
@@ -92,50 +89,6 @@ pub fn delete_meta(profile: &Profile, hash: &str) -> Result<()> {
 
 /// Snapshot the current profile metadata into a generation-local `meta/` dir.
 ///
-/// Rollback normally rebuilds profile metadata from registry metadata, but a
-/// package can remain installed after its registry entry is retired. Keeping a
-/// per-generation copy lets rollback restore the exact installed package state
-/// even when the registry no longer advertises that store path.
-///
-/// Only entries matching the generation's `usr/` roots are snapshotted; any
-/// stale `gen-N/meta/*.json` files are cleared first.
-///
-/// # Errors
-///
-/// Returns an error if the generation's roots cannot be read or the
-/// snapshot files cannot be written.
-pub fn snapshot_profile_meta_to_generation(
-    profile: &Profile,
-    generation: &Generation,
-) -> Result<()> {
-    let roots: HashSet<String> = generation
-        .roots()?
-        .into_iter()
-        .map(|(hash, _)| hash)
-        .collect();
-    let meta_dir = generation.path.join("meta");
-    std::fs::create_dir_all(&meta_dir)
-        .with_context(|| format!("creating generation meta directory {}", meta_dir.display()))?;
-
-    if meta_dir.is_dir() {
-        for entry in std::fs::read_dir(&meta_dir)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().ends_with(".json") {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-
-    for meta in list_meta(profile)? {
-        let hash = store_path_hash(&meta.store_path);
-        if roots.contains(hash) {
-            write_generation_meta(generation, hash, &meta)?;
-        }
-    }
-
-    Ok(())
-}
-
 /// Write one snapshot entry to `gen-N/meta/<hash>.json` atomically.
 fn write_generation_meta(
     generation: &Generation,
@@ -253,27 +206,6 @@ fn apply_current_flags(profile: &Profile, meta: &mut InstalledPackageRecord) -> 
     Ok(())
 }
 
-/// Find all metadata entries from a specific registry.
-///
-/// # Errors
-///
-/// Returns an error if the metadata directory cannot be listed.
-pub fn meta_by_registry(
-    profile: &Profile,
-    registry_name: &str,
-) -> Result<Vec<InstalledPackageRecord>> {
-    let all = list_meta(profile)?;
-    Ok(all
-        .into_iter()
-        .filter(|m| {
-            m.apm
-                .as_ref()
-                .map(|a| a.registry == registry_name)
-                .unwrap_or(false)
-        })
-        .collect())
-}
-
 /// Find installed packages whose source registry is no longer configured.
 ///
 /// A package becomes *orphaned* when the registry it was installed from is
@@ -305,19 +237,6 @@ pub fn orphaned_by_registry(
                 .map(|a| !configured_registries.contains(a.registry.as_str()))
                 .unwrap_or(false)
         })
-        .collect())
-}
-
-/// Find all metadata entries where `apm.explicit = false` (auto-installed deps).
-///
-/// # Errors
-///
-/// Returns an error if the metadata directory cannot be listed.
-pub fn auto_installed(profile: &Profile) -> Result<Vec<InstalledPackageRecord>> {
-    let all = list_meta(profile)?;
-    Ok(all
-        .into_iter()
-        .filter(|m| m.apm.as_ref().map(|a| !a.explicit).unwrap_or(false))
         .collect())
 }
 
@@ -600,7 +519,7 @@ mod tests {
         add_usr_root(&generation, "abc123", &meta.store_path);
 
         write_meta(&profile, "abc123", &meta).unwrap();
-        snapshot_profile_meta_to_generation(&profile, &generation).unwrap();
+        write_generation_meta(&generation, "abc123", &meta).unwrap();
         delete_meta(&profile, "abc123").unwrap();
 
         let registries = RegistrySet::new(vec![]);
@@ -637,37 +556,6 @@ mod tests {
 
         let all = list_meta(&profile).unwrap();
         assert_eq!(all.len(), 3);
-    }
-
-    // 6. meta_by_registry filters correctly
-    #[test]
-    fn meta_by_registry_filters() {
-        let tmp = TempDir::new().unwrap();
-        let profile = test_profile(&tmp);
-
-        write_meta(
-            &profile,
-            "aaa111",
-            &sample_meta("curl", "core", true, false),
-        )
-        .unwrap();
-        write_meta(
-            &profile,
-            "bbb222",
-            &sample_meta("zlib", "core", false, false),
-        )
-        .unwrap();
-        write_meta(&profile, "ccc333", &sample_meta("jq", "extra", true, true)).unwrap();
-
-        let core_pkgs = meta_by_registry(&profile, "core").unwrap();
-        assert_eq!(core_pkgs.len(), 2);
-
-        let extra_pkgs = meta_by_registry(&profile, "extra").unwrap();
-        assert_eq!(extra_pkgs.len(), 1);
-        assert_eq!(extra_pkgs[0].apm.as_ref().unwrap().name, "jq");
-
-        let none_pkgs = meta_by_registry(&profile, "nonexistent").unwrap();
-        assert!(none_pkgs.is_empty());
     }
 
     // 6b. orphaned_by_registry returns packages from unconfigured registries
@@ -726,31 +614,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-    }
-
-    // 7. auto_installed returns only explicit=false entries
-    #[test]
-    fn auto_installed_filters() {
-        let tmp = TempDir::new().unwrap();
-        let profile = test_profile(&tmp);
-
-        write_meta(
-            &profile,
-            "aaa111",
-            &sample_meta("curl", "core", true, false),
-        )
-        .unwrap();
-        write_meta(
-            &profile,
-            "bbb222",
-            &sample_meta("zlib", "core", false, false),
-        )
-        .unwrap();
-        write_meta(&profile, "ccc333", &sample_meta("jq", "extra", true, true)).unwrap();
-
-        let auto = auto_installed(&profile).unwrap();
-        assert_eq!(auto.len(), 1);
-        assert_eq!(auto[0].apm.as_ref().unwrap().name, "zlib");
     }
 
     // 8. held_packages returns only held=true entries
@@ -815,7 +678,7 @@ mod tests {
 
         add_usr_root(&generation, "abc123", &meta.store_path);
         write_meta(&profile, "abc123", &meta).unwrap();
-        snapshot_profile_meta_to_generation(&profile, &generation).unwrap();
+        write_generation_meta(&generation, "abc123", &meta).unwrap();
         profile.switch_to(&generation).unwrap();
 
         set_held(&profile, "abc123", true).unwrap();

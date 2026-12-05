@@ -345,21 +345,6 @@ impl ReleasePlan {
             .ok_or_else(|| anyhow::anyhow!("release plan has no destination {name}"))
     }
 
-    /// Returns the planned destination for a surface role and channel name.
-    ///
-    /// # Errors
-    /// Returns an error when the plan has no such destination.
-    pub fn destination_for(
-        &self,
-        surface: SurfaceRole,
-        channel: &str,
-    ) -> Result<&PlannedDestination> {
-        self.destinations
-            .iter()
-            .find(|destination| destination.surface == surface && destination.channel == channel)
-            .ok_or_else(|| anyhow::anyhow!("release plan has no destination {surface}/{channel}"))
-    }
-
     /// Returns the union of every destination's gates.
     #[must_use]
     pub fn all_gates(&self) -> BTreeSet<GateRequirement> {

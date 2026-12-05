@@ -24,7 +24,10 @@
 #![forbid(unsafe_code)]
 
 pub mod consumption;
-pub mod diagnostic;
+/// Stable failure codes for canonical evidence admission.
+pub mod diagnostic {
+    pub use aos_core::diagnostic::DiagnosticCode;
+}
 pub mod document;
 pub mod identity;
 pub mod limits;

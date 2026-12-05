@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 # Enables the native fleet fixture and runtime audit binaries in the
 # separately retained testSupport output.
-release-fleet-fixture = []
+release-fleet-fixture = ["dep:aos-module-format", "dep:rustls-pemfile"]
 
 [[bin]]
 name = "aos"
@@ -58,7 +58,7 @@ aos-nix.workspace = true
 aos-cli-ui.workspace = true
 aos-artifact-evidence.workspace = true
 rustix = { workspace = true, features = ["process"] }
-aos-module-format = { workspace = true }
+aos-module-format = { workspace = true, optional = true }
 aos-activation = { workspace = true }
 aos-core = { workspace = true }
 aos-transfer = { workspace = true, features = ["transfer"] }
@@ -104,14 +104,12 @@ semver = { workspace = true }
 rand = { workspace = true }
 axum = { workspace = true }
 tokio-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
+rustls-pemfile = { workspace = true, optional = true }
 tokio-util = { workspace = true }
 hyper-util = { workspace = true }
-tower = { workspace = true }
 libc = { workspace = true }
 ed25519-dalek = { workspace = true }
 url = { workspace = true }
-zeroize = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 ratatui = { workspace = true }
@@ -123,7 +121,6 @@ aos-hub-native = { workspace = true }
 aos-hub-db = { workspace = true }
 aos-hub-model = { workspace = true }
 aos-hub-service = { workspace = true, features = ["test-fixtures"] }
-flate2 = { workspace = true }
 tar = { workspace = true }
 uuid = { workspace = true }
 zstd = { workspace = true }

@@ -194,14 +194,6 @@ pub struct Realisation {
     pub deps: Vec<DepEdge>,
 }
 
-impl Realisation {
-    /// Returns the canonical content-address spelling when present.
-    #[must_use]
-    pub fn ca_hash(&self) -> Option<String> {
-        self.ca.as_ref().map(|digest| format!("sha256:{digest}"))
-    }
-}
-
 /// Every blessed realization recorded for one input-addressed store path.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoreEntry {

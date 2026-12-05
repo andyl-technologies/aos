@@ -27,7 +27,7 @@ use crate::error::CliError;
 use aos_cli_ui::output::{OutputMode, Printer, TransferProgress};
 use aos_nix::NixRunner;
 use aos_transfer::{
-    HashAlgorithm, HashDownloadRequest, TransferEngineConfig, TransferEvent, TransferManager,
+    HashAlgorithm, HashDownloadRequest, TransferEngine, TransferEngineConfig, TransferEvent,
     TransferObserver,
 };
 
@@ -81,7 +81,7 @@ struct FetchOk {
 /// Try each mirror URL in order. Returns the first successful result or the
 /// last error if all mirrors fail.
 async fn fetch_hash(
-    manager: &TransferManager,
+    manager: &TransferEngine,
     urls: &[String],
     progress: TransferProgress,
     name: &str,
@@ -486,7 +486,7 @@ async fn prefetch_entries(
     manager_config.min_speed_duration = speed_window;
 
     let semaphore = Arc::new(Semaphore::new(jobs));
-    let manager = Arc::new(TransferManager::new(manager_config));
+    let manager = Arc::new(TransferEngine::new(manager_config));
     let overall = Arc::new(printer.items("Prefetching sources", entries.len() as u64));
 
     let mut handles = Vec::new();
