@@ -468,9 +468,7 @@ fn cmd_snapshot(id: u64, name: &str, job: &Value) -> Result<(), (i32, String)> {
             Ok(status) => {
                 return Err((
                     1,
-                    format!(
-                        "nix-store --add-root failed for `{root}` with status {status}"
-                    ),
+                    format!("nix-store --add-root failed for `{root}` with status {status}"),
                 ));
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -545,7 +543,10 @@ fn cmd_fork(parent: u64, child: u64, job: &Value) -> Result<(), (i32, String)> {
     {
         let snap_dir = PathBuf::from(Item::Snapshot(snap).path(parent));
         if !snap_dir.is_dir() {
-            return Err((1, format!("snapshot `{snap}` not found on sandbox {parent}")));
+            return Err((
+                1,
+                format!("snapshot `{snap}` not found on sandbox {parent}"),
+            ));
         }
         (snap_dir.join("upper"), snap_dir.join("work"))
     } else {
@@ -612,7 +613,7 @@ fn unmount_all_under(root: &Path) {
     }
 }
 
-fn is_mountpoint(path: &Path) -> bool {
+pub(crate) fn is_mountpoint(path: &Path) -> bool {
     let target = path.to_string_lossy();
     let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
         return false;
@@ -648,7 +649,10 @@ const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 /// `fsuid` from 0 clears filesystem capabilities from the effective set, so we
 /// re-enable `permitted -> effective` via `capset(2)` before invoking `f`, then
 /// restore `0:0` and the original effective capabilities before returning.
-fn with_idmap_fsuid<T>(uid_first: u64, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn with_idmap_fsuid<T>(
+    uid_first: u64,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     let uid = u32::try_from(uid_first)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "uid_first out of u32 range"))?;
     let mut hdr = CapUserHeader {
@@ -684,7 +688,7 @@ fn with_idmap_fsuid<T>(uid_first: u64, f: impl FnOnce() -> io::Result<T>) -> io:
     res
 }
 
-fn mount_overlay_idmapped(
+pub(crate) fn mount_overlay_idmapped(
     uid_first: u64,
     opts: &str,
     target: &Path,
