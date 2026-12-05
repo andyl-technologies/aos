@@ -7,8 +7,8 @@ use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser};
 
 use crate::cli::{
-    AbilityCommand, ApmCli, ApmCommand, AprCli, AprCommand, Cli, ColorChoice, Commands,
-    DocCmd, GcCmd, MaintainCommand, ProgressChoice,
+    AbilityCommand, ApmCli, ApmCommand, AprCli, AprCommand, Cli, ColorChoice, Commands, DocCmd,
+    GcCmd, MaintainCommand, ProgressChoice,
 };
 use crate::commands;
 use crate::error::CliError;
@@ -48,6 +48,20 @@ pub async fn aos_main() {
         }
         let code = aos_sandbox::cli_app::run_cli_with_name("aos sandbox", &forwarded);
         process::exit(code);
+    }
+    if let Commands::Terrane { args } = &cli.command {
+        let mut forwarded = args.clone();
+        if cli.json && !forwarded.iter().any(|a| a == "--json") {
+            forwarded.push("--json".to_string());
+        }
+        let status = process::Command::new("terrane").args(&forwarded).status();
+        match status {
+            Ok(st) => process::exit(st.code().unwrap_or(1)),
+            Err(err) => {
+                eprintln!("aos terrane: failed to execute `terrane`: {err}");
+                process::exit(127);
+            }
+        }
     }
     if let Commands::Maintain(args) = &cli.command {
         if let Some(MaintainCommand::Release { command }) = &args.command {
@@ -580,7 +594,9 @@ async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
         Commands::Hub { .. } => unreachable!(),
         Commands::Image { .. } => unreachable!(),
         Commands::Container { .. } => unreachable!(),
-        Commands::Vm { .. } | Commands::Sandbox { .. } => unreachable!(),
+        Commands::Vm { .. } | Commands::Sandbox { .. } | Commands::Terrane { .. } => {
+            unreachable!()
+        }
         Commands::LanguageServer { .. } => unreachable!(),
         Commands::Ability { .. } => unreachable!(),
     }

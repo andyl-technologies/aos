@@ -130,6 +130,35 @@ aos sandbox events dev --audit-only --json-lines
 aos sandbox job kill dev 1 --signal TERM
 ```
 
+## Terrane content-addressed trees & in-sandbox builds
+
+When `aos.terrane.enable = true`, sandboxes automatically enable native Terrane
+support (`aos.sandbox.terrane.enable` defaults to `config.aos.terrane.enable`),
+and Terrane store commands are available under `aos terrane`:
+
+```sh
+# Check host sandbox limits and Terrane store/cache readiness
+aos sandbox limits --json
+aos terrane status --store file:///var/lib/terrane/store --ref heads/artifacts --json
+
+# Publish a sandbox workspace (or subpath) to a Terrane ref (NAR-sanitized, Ed25519-signed)
+aos sandbox export terrane --freeze --subpath out producer heads/artifacts
+
+# Attach a Terrane ref or commit read-only inside a running sandbox
+aos sandbox attach --follow consumer art terrane:heads/artifacts
+aos sandbox attach --noexec --subpath bin --domain private/team-a consumer tools terrane:heads/tools
+
+# Atomically hot-swap a live Terrane attachment to the ref's latest commit
+aos sandbox refresh consumer art
+
+# Seed a new sandbox from Terrane with an isolated local writable /nix/store
+aos sandbox create worker --store local --seed terrane:heads/artifacts
+
+# Short aliases for everyday operations
+aos sandbox ls
+aos sandbox rm worker
+```
+
 ## Shell completions
 
 ```sh
