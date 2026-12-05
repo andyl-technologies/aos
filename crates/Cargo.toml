@@ -104,6 +104,7 @@ members = [
 
     "sandbox/aos-sandbox",
     "sandbox/aos-sandbox-core",
+    "sandbox/aos-sbx-init",
 
     "terrane/terrane-authz",
     "terrane/terrane-cache-core",
@@ -357,6 +358,7 @@ aos-hub-cutover = { path = "hub/aos-hub-cutover" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
+aos-sbx-init = { path = "sandbox/aos-sbx-init" }
 aos-sandbox = { path = "sandbox/aos-sandbox" }
 terrane-authz = { path = "terrane/terrane-authz" }
 terrane-cache-core = { path = "terrane/terrane-cache-core" }
